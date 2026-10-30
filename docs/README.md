@@ -19,6 +19,7 @@ an implemented capability.
 | Choose or build the main sequencer | [Sequencer evaluation](sequencer-evaluation.md) |
 | Port chillbeast's Modular instrument | [Modular engine evaluation](modular-engine-evaluation.md) |
 | Design parts, routing, mixer, plugin editors or control assignments | [Performance UI RFC](rfcs/0011-performance-ui-and-editors.md) (proposed) |
+| Drive external MIDI/CV gear, sync clocks or link several devices in one setlist | [Sync and multi-device RFC](rfcs/0012-sync-external-midi-and-multi-device.md) (proposed) |
 | Save, reopen, import or export a Performance | [Format and behavior](performance-format.md), [JSON Schema](performance.schema.json) |
 | Emit parameter-lock lanes from a sequencer | [Parameter-target extension](rfcs/0002-param-target.md) |
 | Add a desktop panel layout | [Layout format](../hosts/standalone/layouts/README.md) |
