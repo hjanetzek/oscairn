@@ -23,3 +23,10 @@ OSCAIRN_QUANTUM=128
 # no pinning.
 #OSCAIRN_AUDIO_CPUS=4-7
 #OSCAIRN_UI_CPUS=4-7
+
+# Lenovo Duet only (oscairn-quirks-google-kukui, applied as root before each session): the CPU
+# frequency governor for both clusters (schedutil; performance keeps the clock up; empty leaves
+# the kernel's ondemand) and the CPUs kept out of idle states deeper than WFI (4-7, the A73s;
+# empty: none).
+#OSCAIRN_GOVERNOR=schedutil
+#OSCAIRN_IDLE_CPUS=4-7

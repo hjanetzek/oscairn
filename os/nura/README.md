@@ -19,7 +19,7 @@ Unlike the Buildroot image in [`os/buildroot`](../README.md), this uses a ready 
 |---|---|
 | `oscairn/` | Builds Oscairn from this checkout for musl: `/usr/bin/Oscairn` (the app), `/usr/bin/oscairn-engine` (its audio engine helper), `oscairn-plugin-worker`, `oscairn-plugin-scan`, `oscairn-render`, `oscairn-midi-monitor`, the CLAP plugins in `/usr/lib/clap`, the themes in `/usr/share/oscairn/themes`; with LV2 hosting (Lilv); debug info in `oscairn-dbg` |
 | `postmarketos-ui-oscairn/` | Kiosk UI: `postmarketos-base-ui-cage` + `oscairn` + `pipewire-alsa`. `/etc/cage-ui/oscairn.sh` keeps the outputs at scale 1, waits for PipeWire and forces its quantum to the engine's block; `/usr/libexec/oscairn/oscairn-kiosk` starts the app with the device's profile and restarts it if it exits; settings in `/etc/default/oscairn`; a `tinydm.service` drop-in raises the real-time and locked-memory limits |
-| `oscairn-quirks-google-kukui/` | Lenovo Duet only: udev rule that rotates the touchscreen and pen (the Kick image's rule); installed automatically (`install_if` the device package and the Oscairn UI) |
+| `oscairn-quirks-google-kukui/` | Lenovo Duet only: udev rule that rotates the touchscreen and pen (the Kick image's rule), and the CPU governor and idle settings applied before each session; installed automatically (`install_if` the device package and the Oscairn UI) |
 | `deploy.sh` | Builds packages (`oscairn` from this checkout) and installs them on a running device over SSH (`pmbootstrap sideload`), optionally restarting the session |
 | `seed-distfiles.sh` | Puts JUCE (its wayland branch, pinned) and the Sampler into pmbootstrap's distfiles cache, so `oscairn` builds offline |
 
@@ -201,6 +201,33 @@ done
 The engine's audio thread itself is JUCE's ALSA thread and runs as `SCHED_OTHER`; the real-time
 work is PipeWire's data loop (`SCHED_FIFO`) and the workers' threads (`SCHED_FIFO` 70).
 
+### CPU frequency and idle
+
+The kernel boots with the `ondemand` governor on both clusters (793 MHz to 1.99 GHz), and the
+A73s may enter `cpu-sleep` and `cluster-sleep-1`, which take 400 and 650 µs to leave: up to a
+quarter of a 128-frame block (2.7 ms). `oscairn-quirks-google-kukui` installs
+`/usr/libexec/oscairn/oscairn-duet-cpu`, which `tinydm.service` runs as root before each session
+(`tinydm.service.d/60-oscairn-duet-cpu.conf`; a failure does not stop the session):
+
+- **Governor `schedutil`** on both clusters: it raises the clock at once for real-time threads
+  (PipeWire's data loop, the plugin workers) and quickly for the UI. `performance` keeps 1.99 GHz.
+- **No idle deeper than WFI** (1 µs) on CPUs 4–7; the A53s keep their deep states, for the
+  battery.
+
+`OSCAIRN_GOVERNOR` and `OSCAIRN_IDLE_CPUS` in `/etc/default/oscairn` change both (empty: leave
+the governor, keep all idle states); a reboot restores the kernel's defaults. The script logs
+what it set to the journal (`journalctl -u tinydm | grep oscairn-duet-cpu`). Check with:
+
+```sh
+cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+grep . /sys/devices/system/cpu/cpu4/cpuidle/state*/disable
+```
+
+A kernel built with `-mcpu=cortex-a73` would gain little: the kernel uses no NEON, its hot paths
+are hand-written assembly, and the A73 adds no instructions over the A53's ARMv8.0. The kernel
+is already fully preemptible (`SMP PREEMPT`); `threadirqs` on the command line or a `PREEMPT_RT`
+kernel are the next steps if xruns remain.
+
 ### Profile
 
 `lenovo-duet` (built into the app, `hosts/standalone/profiles/lenovo-duet.json`): the touch
@@ -247,6 +274,7 @@ starts (remove them with `sudo apk del postmarketos-ui-kick postmarketos-ui-zynt
 - JUCE's ALSA thread, which calls the engine's audio callback, runs as `SCHED_OTHER` (JUCE asks
   for high, not real-time, priority); PipeWire's data loop in the engine is `SCHED_FIFO`. Seen on
   a desktop; whether the callback needs real-time priority on the Duet is to be measured.
-- The effect of the CPU pinning (and of `-mcpu=cortex-a73`) on the Duet is not measured yet.
+- The effect of the CPU pinning, the governor and idle settings and `-mcpu=cortex-a73` on the
+  Duet is not measured yet (`pw-top` xruns and DSP load before and after).
 - OpenGL through Panfrost on the Duet is not measured yet (Kick's OpenGL renderer needed about
   61 % of a core at 1920×1200); compare with `OSCAIRN_RENDERER=software`.
