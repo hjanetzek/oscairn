@@ -11,7 +11,7 @@
 # Without WAYLAND_DISPLAY it falls back to X11; OSCAIRN_RENDERER=software draws in software.
 pkgname=oscairn
 pkgver=0.1.0_git20261104
-pkgrel=1
+pkgrel=2
 pkgdesc="Open instrument platform: plugin host, CLAP plugins and performance app"
 url="https://github.com/oscairn/oscairn"
 arch="aarch64 x86_64"
@@ -84,6 +84,16 @@ build() {
 	# musl hides stat64 and the other *64 types without this.
 	export CFLAGS="$CFLAGS -D_LARGEFILE64_SOURCE"
 	export CXXFLAGS="$CXXFLAGS -D_LARGEFILE64_SOURCE"
+	# Tuned for the Lenovo Duet's Cortex-A73 cores (MT8183: 4x A73, 4x A53), where the engine and
+	# the UI run (OSCAIRN_AUDIO_CPUS, OSCAIRN_UI_CPUS). JUCE's bundled libraries (HarfBuzz, libpng,
+	# zlib, ...) are built with it too. The A73's instruction set is ARMv8.0 with CRC, so the
+	# package still runs on the A53s and on other ARMv8 boards (a Raspberry Pi 4's A72).
+	case "$CARCH" in
+	aarch64)
+		export CFLAGS="$CFLAGS -mcpu=cortex-a73"
+		export CXXFLAGS="$CXXFLAGS -mcpu=cortex-a73"
+		;;
+	esac
 
 	# The flags are passed explicitly: CMake takes them from the environment only when it first
 	# configures a build directory, and pmbootstrap --lax keeps that directory.

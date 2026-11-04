@@ -11,7 +11,7 @@ Unlike the Buildroot image in [`os/buildroot`](../README.md), this uses a ready 
 
 | Target | Nura device | Profile | Status |
 |---|---|---|---|
-| Lenovo IdeaPad Duet (Chromebook) | `google-kukui` (mainline MediaTek kernel) | `lenovo-duet` | packages written; musl build checked in Alpine edge (x86_64), not yet on the device |
+| Lenovo IdeaPad Duet (Chromebook) | `google-kukui` (mainline MediaTek kernel) | `lenovo-duet` | boots into Oscairn: native Wayland, OpenGL, touch |
 
 ## Packages
 
@@ -145,31 +145,108 @@ tinydm` applies them:
 | `OSCAIRN_ARGS` | empty | more arguments, e.g. `--play` or `--buffer-frames 256` |
 | `OSCAIRN_QUANTUM` | `128` | PipeWire's quantum for the whole graph; empty lets PipeWire choose |
 | `OSCAIRN_SCALE` | unset | UI scale, for the desktop profile (a panel profile fills the screen by itself) |
+| `OSCAIRN_RENDERER` | `opengl` | `software` draws without OpenGL |
+| `OSCAIRN_AUDIO_CPUS`, `OSCAIRN_UI_CPUS` | `4-7` on the Duet, else unset | CPUs for the engine and for the UI (see Lenovo Duet, CPU pinning) |
 
 ## Lenovo Duet
 
-- **Profile** `lenovo-duet` (built into the app, `hosts/standalone/profiles/lenovo-duet.json`):
-  the 1920×1200 touch panel shows the KICK's screen layout (`kick-screen`), scaled to the whole
-  display; 128-frame audio blocks; reliability `instrument`. Compute and audio values are
-  estimates until measured on the device.
-- **Display**: the app sets its window to the display's bounds, and the outputs stay at scale 1
-  so it draws at the panel's resolution. Kick needed a workaround because JUCE missed cage's first resize of a
-  desktop-sized window; Oscairn's panel window asks for the whole display itself, so this
-  should not apply. If the window stays small until the first touch, port Kick's
-  `kick_rearrange_when_placed` from its `kick.sh`.
-- **Touch**: `oscairn-quirks-google-kukui` rotates the touchscreen and pen with libinput's
-  calibration matrix and maps them to `DSI-1` (details in the Kick README, "Lenovo Duet
-  touchscreen").
-- **Audio**: WirePlumber sets up the card from the Chromebook UCM profiles; the engine plays
-  through ALSA `default` (PipeWire). USB hubs for audio and MIDI: Kick's `DUET.md`.
+Everything specific to the Lenovo IdeaPad Duet (board krane, Nura device `google-kukui`).
+Booting it from USB, Wi-Fi without a screen keyboard and USB hubs for audio and MIDI are in the
+Kick README and its `DUET.md`; they apply unchanged.
+
+### Hardware
+
+| | |
+|---|---|
+| SoC | MediaTek MT8183 (Helio P60T), mainline kernel |
+| CPUs | 0–3 Cortex-A53 (`CPU part 0xd03`, capacity 741), 4–7 Cortex-A73 (`0xd09`, capacity 1024), all up to 1.99 GHz |
+| GPU | Mali-G72 MP3, Panfrost (Mesa) |
+| Display | 1920×1200 DSI panel (`DSI-1`), mounted rotated (output transform 90) |
+| Input | touchscreen and pen; keyboard cover (Google Hammer, USB) |
+| Audio | built-in speakers and microphone, ALSA UCM profiles from `alsa-ucm-conf-cros`; no headphone jack |
+| USB | one USB-C port, USB 2.0 only, behind a built-in multi-TT hub |
+
+Check the CPU layout on the device with
+`grep -E "processor|CPU part" /proc/cpuinfo` or `cat /sys/devices/system/cpu/cpu*/cpu_capacity`.
+
+### Build
+
+The `oscairn` package is compiled with `-mcpu=cortex-a73` on aarch64, JUCE and its bundled
+libraries (HarfBuzz, libpng, zlib, …) included: tuned for the A73s, where the engine and the UI
+run. The A73's instruction set is ARMv8.0 with CRC, so the same package runs on the A53s and on
+other ARMv8 boards.
+
+### CPU pinning
+
+The kiosk (`oscairn-kiosk`) recognises the Duet from its device tree (`google,krane`) and sets:
+
+| Variable | Duet default | Pins |
+|---|---|---|
+| `OSCAIRN_AUDIO_CPUS` | `4-7` | the engine process at its start, so all its threads: the audio device's thread, PipeWire's real-time data loop (`data-loop.0`, created by its ALSA plugin), and the plugin workers it starts, with their real-time threads |
+| `OSCAIRN_UI_CPUS` | `4-7` | the app at its start, with its OpenGL renderer thread |
+
+Both take a CPU list (`4-7`, `4,5`, `0,4-7`); set one empty in `/etc/default/oscairn` for no
+pinning, or to other CPUs, e.g. the UI on the A53s with `OSCAIRN_UI_CPUS=0-3` to leave the A73s
+to audio. The app logs `oscairn: UI on CPUs …`, the engine `oscairn-engine: on CPUs …` (in its
+log, `/tmp/oscairn-*/engine-*.sock.log`). With the engine started inside the app
+(`--in-process`), the audio callback thread and the workers' real-time threads pin themselves
+to `OSCAIRN_AUDIO_CPUS`. Check on the device:
+
+```sh
+for p in $(pgrep -x oscairn-engine) $(pgrep -x Oscairn); do
+	for t in /proc/$p/task/*; do echo "$(cat $t/comm) $(grep Cpus_allowed_list $t/status | cut -f2)"; done
+done
+```
+
+The engine's audio thread itself is JUCE's ALSA thread and runs as `SCHED_OTHER`; the real-time
+work is PipeWire's data loop (`SCHED_FIFO`) and the workers' threads (`SCHED_FIFO` 70).
+
+### Profile
+
+`lenovo-duet` (built into the app, `hosts/standalone/profiles/lenovo-duet.json`): the touch
+panel shows the KICK's screen layout (`kick-screen`), scaled to the whole display; 128-frame
+audio blocks; reliability `instrument`. Compute and audio values are estimates until measured.
+
+### Display and drawing
+
+- The app is a native Wayland client of cage (JUCE's `wayland` branch) and draws with OpenGL
+  through EGL on Panfrost; `OSCAIRN_RENDERER=software` draws in software for comparison.
+- It sets its window to the display's bounds, and the outputs stay at scale 1, so it draws at
+  the panel's resolution.
+- Kick (under XWayland) needed a workaround because JUCE missed cage's first resize of a
+  desktop-sized window; Oscairn's panel window asks for the whole display itself and fills it.
+
+### Touch
+
+`oscairn-quirks-google-kukui` rotates the touchscreen and pen with libinput's calibration matrix
+(`0 -1 1 1 0 0`, 90° clockwise) and maps them to `DSI-1`. The compositor rotates the output but
+not touch input. The rule works in libinput, so it applies to Wayland and X11 clients alike;
+details in the Kick README, "Lenovo Duet touchscreen".
+
+### Audio
+
+WirePlumber sets up the card from the Chromebook UCM profiles ("Built-in Audio Speaker" and the
+internal microphone); the engine plays through ALSA `default`, i.e. PipeWire, at the forced
+128-frame quantum. A USB audio interface appears as a second card; make it the default sink
+with `wpctl set-default <id>` (the session waits for *a* default sink, which may be the
+speaker).
+
+### Device access
+
+The image's hostname depends on the image: the Duet that ran Kick first is still `kick-duet`.
+Reach it as `ssh jeff@kick-duet.local` (mDNS can take a few seconds); deploy with
+`os/nura/deploy.sh -H kick-duet.local …`. Only one kiosk UI package may be installed: the cage
+session sources every `/etc/cage-ui/*.sh` in alphabetical order and the last `CAGE_UI_COMMAND`
+wins, so with `postmarketos-ui-kick` or `postmarketos-ui-zynthian` also installed, another app
+starts (remove them with `sudo apk del postmarketos-ui-kick postmarketos-ui-zynthian`).
 
 ## Known issues
 
-- Not yet built with pmbootstrap or run on the device.
 - The 128-frame quantum is a starting point; check `pw-top` for xruns and raise
   `OSCAIRN_QUANTUM` (and `--buffer-frames`) if it crackles.
-- JUCE's ALSA thread asks for high, not real-time, priority; whether the engine's audio
-  callback gets `SCHED_FIFO` through PipeWire's ALSA plugin is still to be checked
-  (`chrt -p` on the engine's threads).
+- JUCE's ALSA thread, which calls the engine's audio callback, runs as `SCHED_OTHER` (JUCE asks
+  for high, not real-time, priority); PipeWire's data loop in the engine is `SCHED_FIFO`. Seen on
+  a desktop; whether the callback needs real-time priority on the Duet is to be measured.
+- The effect of the CPU pinning (and of `-mcpu=cortex-a73`) on the Duet is not measured yet.
 - OpenGL through Panfrost on the Duet is not measured yet (Kick's OpenGL renderer needed about
   61 % of a core at 1920×1200); compare with `OSCAIRN_RENDERER=software`.

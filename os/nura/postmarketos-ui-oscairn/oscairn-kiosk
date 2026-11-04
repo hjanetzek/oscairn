@@ -5,12 +5,16 @@
 
 [ -f /etc/default/oscairn ] && . /etc/default/oscairn
 
-# The device's profile: from /etc/default/oscairn, else the device this image was built for.
-if [ -z "${OSCAIRN_PROFILE:-}" ]; then
-	case $(cat /sys/firmware/devicetree/base/compatible 2>/dev/null | tr '\0' ' ') in
-		*google,krane* | *google,kukui*) OSCAIRN_PROFILE=lenovo-duet ;;
-	esac
-fi
+# The device: its profile and CPUs, unless /etc/default/oscairn sets them.
+case $(cat /sys/firmware/devicetree/base/compatible 2>/dev/null | tr '\0' ' ') in
+	*google,krane* | *google,kukui*)
+		# Lenovo IdeaPad Duet (MT8183): CPUs 0-3 are Cortex-A53, 4-7 Cortex-A73. The engine (with
+		# its plugin workers and PipeWire's data loop in it) and the UI run on the A73s.
+		: "${OSCAIRN_PROFILE:=lenovo-duet}"
+		: "${OSCAIRN_AUDIO_CPUS=4-7}"
+		: "${OSCAIRN_UI_CPUS=4-7}"
+		;;
+esac
 
 # The engine and its workers, started by the app, lock their memory (RFC 0025) and lock future
 # mappings only under an unlimited RLIMIT_MEMLOCK; tinydm.service.d/50-oscairn-realtime.conf
@@ -19,6 +23,8 @@ ulimit -l unlimited 2>/dev/null || echo "oscairn-kiosk: locked memory limited to
 
 [ -n "${OSCAIRN_SCALE:-}" ] && export OSCAIRN_SCALE
 [ -n "${OSCAIRN_RENDERER:-}" ] && export OSCAIRN_RENDERER
+[ -n "${OSCAIRN_AUDIO_CPUS:-}" ] && export OSCAIRN_AUDIO_CPUS
+[ -n "${OSCAIRN_UI_CPUS:-}" ] && export OSCAIRN_UI_CPUS
 
 while true; do
 	# shellcheck disable=SC2086 # OSCAIRN_ARGS is a list of arguments

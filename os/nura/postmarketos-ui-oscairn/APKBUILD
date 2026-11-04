@@ -1,7 +1,7 @@
 # Kiosk UI for postmarketOS/Nura: boots straight into Oscairn (cage, XWayland, PipeWire).
 pkgname=postmarketos-ui-oscairn
 pkgver=1
-pkgrel=1
+pkgrel=2
 pkgdesc="Oscairn instrument platform as a kiosk (Wayland, cage)"
 arch="noarch"
 url="https://github.com/oscairn/oscairn"
@@ -33,7 +33,7 @@ package() {
 
 sha512sums="
 4b0e54a9c9ede0fda459b88b02045653e00abd6a83685e43a2d1acc66d9905f4dfc53e74b6752a0da2e08d24fea2baa8be3d0d655f55976ad3d5dcfd2f239b8d  oscairn.sh
-8d9a91c333142d6068f03fe492dd2876a106741e74ca29f32603fe5df4824a6c6e1b2b6fb1b3f8d4e8a15f4e884f0470e7679654ac24a7af620c373345f0d1bf  oscairn-kiosk
-307324088f6a34bb7ebacf8985ce16007423c39f004fb358bdcfaafb8acb222a5d33cdf47da9f081650be29d7ee3db4223f65d0f5a8fb7904efe9bb69416311b  oscairn.default
+d4425e3a36cd5fd94553c655ef256f94248e6f979eda73bd2f0860be2c8a49250f6042885851b25d9afb30ecfc52cb5904da5c90f85c6003bfe7054e14063fdf  oscairn-kiosk
+b2ad3379b8078dbb7edbaaf980b324581064e023e1fe41dd980dbb94fbd06f27864ee7294359b6906bdefec5bed7747fa8e394a924ac8bdf6e6fba9909993fc2  oscairn.default
 5e357c413a8fe059971099dd02f9c9f5fd9b9a59e2e618bd00f5e8b63c6b7d321f7e30dbdcc79cfc796c9e6fadacbe8cb4db9ae6f21fb00feec1e10d5d041dff  50-oscairn-realtime.conf
 "

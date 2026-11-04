@@ -17,3 +17,9 @@ OSCAIRN_QUANTUM=128
 
 # How the app draws: opengl (the package's default, EGL on Wayland) or software.
 #OSCAIRN_RENDERER=software
+
+# CPUs for the engine (with its plugin workers) and for the app's UI, as "4-7" or "4,5". On the
+# Lenovo Duet both default to 4-7, its Cortex-A73 cores; set one empty (OSCAIRN_UI_CPUS=) for
+# no pinning.
+#OSCAIRN_AUDIO_CPUS=4-7
+#OSCAIRN_UI_CPUS=4-7
