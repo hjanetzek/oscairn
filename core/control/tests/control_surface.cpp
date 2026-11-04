@@ -4,6 +4,7 @@
 // transport and parts, and fed back (LEDs, faders, scribble strips); values sent back to a
 // controller's knobs whose profile takes them. No device: messages in, messages out.
 #include "oscairn/control_surface.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
