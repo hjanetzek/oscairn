@@ -1,0 +1,20 @@
+# Lenovo IdeaPad Duet (google-kukui) settings for the Oscairn kiosk. Installed automatically on
+# images with both the device package and the Oscairn UI.
+pkgname=oscairn-quirks-google-kukui
+pkgver=1
+pkgrel=0
+pkgdesc="Oscairn kiosk: touchscreen rotation for the Lenovo IdeaPad Duet"
+arch="noarch"
+url="https://github.com/oscairn/oscairn"
+license="AGPL-3.0-or-later"
+options="!check"
+install_if="device-google-kukui postmarketos-ui-oscairn"
+source="90-oscairn-touchscreen.rules"
+
+package() {
+	install -Dm644 "$srcdir"/90-oscairn-touchscreen.rules -t "$pkgdir"/usr/lib/udev/rules.d/
+}
+
+sha512sums="
+cc93d0c923c09030af7d707fda80fa5fc82ad3005f9fcb293e0512536417556d965d7565b14a0c1dc035ce2a2dbb44a7ebd0e94216bf15469c0341de698e93f3  90-oscairn-touchscreen.rules
+"

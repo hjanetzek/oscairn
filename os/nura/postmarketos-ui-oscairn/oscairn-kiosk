@@ -1,0 +1,28 @@
+#!/bin/sh
+# Oscairn in the cage kiosk session (CAGE_UI_COMMAND, set by /etc/cage-ui/oscairn.sh): the app,
+# restarted if it exits, so a crash does not end the session. Output goes to tinydm's log
+# (~/.local/state/tinydm.log).
+
+[ -f /etc/default/oscairn ] && . /etc/default/oscairn
+
+# The device's profile: from /etc/default/oscairn, else the device this image was built for.
+if [ -z "${OSCAIRN_PROFILE:-}" ]; then
+	case $(cat /sys/firmware/devicetree/base/compatible 2>/dev/null | tr '\0' ' ') in
+		*google,krane* | *google,kukui*) OSCAIRN_PROFILE=lenovo-duet ;;
+	esac
+fi
+
+# The engine and its workers, started by the app, lock their memory (RFC 0025) and lock future
+# mappings only under an unlimited RLIMIT_MEMLOCK; tinydm.service.d/50-oscairn-realtime.conf
+# allows it.
+ulimit -l unlimited 2>/dev/null || echo "oscairn-kiosk: locked memory limited to $(ulimit -l) kB"
+
+[ -n "${OSCAIRN_SCALE:-}" ] && export OSCAIRN_SCALE
+[ -n "${OSCAIRN_RENDERER:-}" ] && export OSCAIRN_RENDERER
+
+while true; do
+	# shellcheck disable=SC2086 # OSCAIRN_ARGS is a list of arguments
+	/usr/bin/Oscairn --plugins /usr/lib/clap ${OSCAIRN_PROFILE:+--profile "$OSCAIRN_PROFILE"} ${OSCAIRN_ARGS:-}
+	echo "oscairn-kiosk: Oscairn exited ($?), restarting"
+	sleep 2
+done

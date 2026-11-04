@@ -11,6 +11,9 @@ Buildroot itself stays unmodified and easy to upgrade.
 | NXP i.MX8M Mini EVK (`imx8mm-evk`), the KICK's SoC | `oscairn_imx8mm_evk_defconfig` | Builds; never booted (no board here). See [i.MX8M Mini EVK](#imx8m-mini-evk) |
 | Roland FANTOM-0: not an image but a root filesystem for a chroot on its stock Linux (`os/fantom-bundle.sh`) | `oscairn_fantom_bundle_defconfig` | Builds; ran on a FANTOM-07 on November 12 and 13, 2026 (the Rust UI not yet run on the unit). See [running on a FANTOM-0](../docs/fantom-0.md#running-in-a-chroot-on-rolands-linux) |
 
+Images on Nura (postmarketOS), starting with the Lenovo IdeaPad Duet, are built from
+Alpine packages instead: see [`os/nura`](nura/README.md).
+
 QEMU has no model of the RK3588 or the KICK's i.MX8M Mini, so the QEMU image uses the
 generic `virt` machine with a Cortex-A76 CPU (code is built for the RK3588's
 Cortex-A76/A55). It tests the toolchain, packaging and startup, not board-specific parts

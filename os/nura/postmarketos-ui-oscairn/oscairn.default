@@ -1,0 +1,19 @@
+# Settings for the Oscairn kiosk session (/etc/cage-ui/oscairn.sh, /usr/libexec/oscairn/oscairn-kiosk).
+# Read when the session starts: sudo systemctl restart tinydm after a change.
+
+# Device profile (oscairn --profile): a built-in name or a .json file. Empty: lenovo-duet on the
+# Lenovo IdeaPad Duet, else the computer's own (desktop) profile.
+#OSCAIRN_PROFILE=lenovo-duet
+
+# More arguments for the app, e.g. "--play" or "--buffer-frames 256".
+OSCAIRN_ARGS=""
+
+# PipeWire's quantum for the whole graph, in frames at 48 kHz; match the engine's block (the
+# profile's, or --buffer-frames). Empty: let PipeWire choose.
+OSCAIRN_QUANTUM=128
+
+# UI scale (e.g. 1.5). A panel profile fills the screen without it; for the desktop profile.
+#OSCAIRN_SCALE=
+
+# How the app draws: opengl (the package's default, EGL on Wayland) or software.
+#OSCAIRN_RENDERER=software
