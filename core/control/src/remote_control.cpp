@@ -462,7 +462,7 @@ namespace oscairn
             apply(r);
         }
         // Sends the read and returns: service() takes its replies as they come.
-        void refreshLater(){if(reading){again=true;return;}reading.emplace();send(*reading);}
+        void refreshLater(){if(reading){again=true;return;}reading.emplace(GraphRead{});send(*reading);}
         // Reads sent without waiting (the views' polls, a gap's snapshots): service() hands each
         // reply's result to its reader. One read of a kind is out at a time.
         struct Fetch { std::string key; std::function<void(V)> read; };
