@@ -11,7 +11,7 @@
 # Without WAYLAND_DISPLAY it falls back to X11; OSCAIRN_RENDERER=software draws in software.
 pkgname=oscairn
 pkgver=0.1.0_git20261104
-pkgrel=2
+pkgrel=3
 pkgdesc="Open instrument platform: plugin host, CLAP plugins and performance app"
 url="https://github.com/oscairn/oscairn"
 arch="aarch64 x86_64"
@@ -36,6 +36,7 @@ depends="
 makedepends="
 	alsa-lib-dev
 	cmake
+	curl-dev
 	fontconfig-dev
 	freetype-dev
 	libsndfile-dev
