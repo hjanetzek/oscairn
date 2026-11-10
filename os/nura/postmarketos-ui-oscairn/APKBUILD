@@ -1,7 +1,7 @@
 # Kiosk UI for postmarketOS/Nura: boots straight into Oscairn (cage, XWayland, PipeWire).
 pkgname=postmarketos-ui-oscairn
 pkgver=1
-pkgrel=3
+pkgrel=4
 pkgdesc="Oscairn instrument platform as a kiosk (Wayland, cage)"
 arch="noarch"
 url="https://github.com/oscairn/oscairn"
@@ -21,19 +21,26 @@ source="
 	oscairn-kiosk
 	oscairn.default
 	50-oscairn-realtime.conf
+	oscairn-device-profile
+	oscairn-audio-cores
+	60-oscairn-audio-cores.conf
 	"
 
 package() {
 	install -Dm644 "$srcdir"/oscairn.sh -t "$pkgdir"/etc/cage-ui/
 	install -Dm755 "$srcdir"/oscairn-kiosk -t "$pkgdir"/usr/libexec/oscairn/
 	install -Dm644 "$srcdir"/oscairn.default "$pkgdir"/etc/default/oscairn
-	install -Dm644 "$srcdir"/50-oscairn-realtime.conf \
+	install -Dm644 "$srcdir"/50-oscairn-realtime.conf "$srcdir"/60-oscairn-audio-cores.conf \
 		-t "$pkgdir"/usr/lib/systemd/system/tinydm.service.d/
+	install -Dm755 "$srcdir"/oscairn-device-profile "$srcdir"/oscairn-audio-cores -t "$pkgdir"/usr/libexec/oscairn/
 }
 
 sha512sums="
 4b0e54a9c9ede0fda459b88b02045653e00abd6a83685e43a2d1acc66d9905f4dfc53e74b6752a0da2e08d24fea2baa8be3d0d655f55976ad3d5dcfd2f239b8d  oscairn.sh
-d4425e3a36cd5fd94553c655ef256f94248e6f979eda73bd2f0860be2c8a49250f6042885851b25d9afb30ecfc52cb5904da5c90f85c6003bfe7054e14063fdf  oscairn-kiosk
-470e827453317c44a37396f2126916a3ac9b715df510f30c018129890a0de2b20f4d114f5a790fb262e64f3ee87fdffc8046fcd4d80a183ff8df9f768435731a  oscairn.default
+7456c422593624d9869b680b5d85aec1abdb21b0a5e385987febfde10f64eeeebd27d6a0b4f6b9de9da9591765081db0522503171d2e5f80c68e20a13d09bac0  oscairn-kiosk
+baf28020854d39768fea5784e2c9d15a37d14192dd9db761d02bee8f35351887fc43a1c535c6bf7dd07145c00796d51f8b56405ee7b6821907e970e5aaaf0b1c  oscairn.default
 5e357c413a8fe059971099dd02f9c9f5fd9b9a59e2e618bd00f5e8b63c6b7d321f7e30dbdcc79cfc796c9e6fadacbe8cb4db9ae6f21fb00feec1e10d5d041dff  50-oscairn-realtime.conf
+5f86c68653ca6823ec02d8552f59557e2386ab021bcba58a8257d237f15e597817a68ae0b17b1918acbda5ab802a9d278578885d214cf69beb71869f9f413a5a  oscairn-device-profile
+d5306391c05506212a3552b642bc4b99a7334af0eb1e4ff6a33cedb2495b8902edc0f6d45d2daff77f020a822b20726bbf5879fb2ad49e8fc4d51b338bbb46f1  oscairn-audio-cores
+ae168652d7f82444bf43d757e71264d6cf61203bcd0bed525870458cd06adc1ac169be59cfd731ec7ce12d669d628fb2d574b8778321e10e37b933a0129d4a19  60-oscairn-audio-cores.conf
 "

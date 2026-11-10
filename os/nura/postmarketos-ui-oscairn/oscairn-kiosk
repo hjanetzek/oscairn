@@ -5,14 +5,16 @@
 
 [ -f /etc/default/oscairn ] && . /etc/default/oscairn
 
-# The device: its profile and CPUs, unless /etc/default/oscairn sets them.
-case $(cat /sys/firmware/devicetree/base/compatible 2>/dev/null | tr '\0' ' ') in
-	*google,krane* | *google,kukui*)
-		# Lenovo IdeaPad Duet (MT8183): CPUs 0-3 are Cortex-A53, 4-7 Cortex-A73. The engine (with
-		# its plugin workers and PipeWire's data loop in it) and the UI run on the A73s.
-		: "${OSCAIRN_PROFILE:=lenovo-duet}"
-		: "${OSCAIRN_AUDIO_CPUS=4-7}"
-		: "${OSCAIRN_UI_CPUS=4-7}"
+# The device's profile (oscairn-device-profile: /etc/default/oscairn, else the device tree's). Its
+# audio cores (compute.realtimeCores, RFC 0035) the app works out and passes to the engine, which
+# pins itself and its workers there; oscairn-audio-cores set their governor, idle states and
+# interrupts before the session. The UI goes where the profile's device has room for it.
+OSCAIRN_PROFILE=$(/usr/libexec/oscairn/oscairn-device-profile)
+case $OSCAIRN_PROFILE in
+	lenovo-duet)
+		# MT8183: CPUs 0-3 Cortex-A53, 4-7 Cortex-A73; the audio cores are 5-7, the UI takes the
+		# A73 left over.
+		: "${OSCAIRN_UI_CPUS=4}"
 		;;
 esac
 
@@ -23,7 +25,7 @@ ulimit -l unlimited 2>/dev/null || echo "oscairn-kiosk: locked memory limited to
 
 [ -n "${OSCAIRN_SCALE:-}" ] && export OSCAIRN_SCALE
 [ -n "${OSCAIRN_RENDERER:-}" ] && export OSCAIRN_RENDERER
-[ -n "${OSCAIRN_AUDIO_CPUS:-}" ] && export OSCAIRN_AUDIO_CPUS
+[ -n "${OSCAIRN_AUDIO_CPUS:-}" ] && export OSCAIRN_AUDIO_CPUS # replaces the profile's audio cores
 [ -n "${OSCAIRN_UI_CPUS:-}" ] && export OSCAIRN_UI_CPUS
 
 while true; do

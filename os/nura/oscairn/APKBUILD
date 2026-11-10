@@ -11,7 +11,7 @@
 # Without WAYLAND_DISPLAY it falls back to X11; OSCAIRN_RENDERER=software draws in software.
 pkgname=oscairn
 pkgver=0.1.0_git20261104
-pkgrel=3
+pkgrel=4
 pkgdesc="Open instrument platform: plugin host, CLAP plugins and performance app"
 url="https://github.com/oscairn/oscairn"
 arch="aarch64 x86_64"
@@ -136,6 +136,9 @@ package() {
 	# Benchmarks of the CLAP host, for development machines.
 	rm -f "$pkgdir"/usr/bin/kick-clap-bench "$pkgdir"/usr/bin/kick-clap-benchmark-matrix \
 		"$pkgdir"/usr/bin/kick-clap-device-bench
+	# The device profiles as files, for the kiosk's root script (postmarketos-ui-oscairn's
+	# oscairn-audio-cores reads their audio cores); the app has them built in.
+	install -Dm644 hosts/standalone/profiles/*.json -t "$pkgdir"/usr/share/oscairn/profiles/
 	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
 	install -Dm644 hosts/standalone/themes/oscairn-dark/fonts/OFL.txt \
 		"$pkgdir"/usr/share/licenses/$pkgname/Inter-OFL.txt

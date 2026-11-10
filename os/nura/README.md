@@ -146,7 +146,7 @@ tinydm` applies them:
 | `OSCAIRN_QUANTUM` | `128` | PipeWire's quantum for the whole graph; empty lets PipeWire choose |
 | `OSCAIRN_SCALE` | unset | UI scale, for the desktop profile (a panel profile fills the screen by itself) |
 | `OSCAIRN_RENDERER` | `opengl` | `software` draws without OpenGL |
-| `OSCAIRN_AUDIO_CPUS`, `OSCAIRN_UI_CPUS` | `4-7` on the Duet, else unset | CPUs for the engine and for the UI (see Lenovo Duet, CPU pinning) |
+| `OSCAIRN_AUDIO_CPUS`, `OSCAIRN_UI_CPUS` | the profile's audio cores (the Duet's 5-7); the UI on the Duet 4, else unset | CPUs for the engine and for the UI (see Lenovo Duet, Audio cores) |
 
 ## Lenovo Duet
 
@@ -176,51 +176,46 @@ libraries (HarfBuzz, libpng, zlib, …) included: tuned for the A73s, where the 
 run. The A73's instruction set is ARMv8.0 with CRC, so the same package runs on the A53s and on
 other ARMv8 boards.
 
-### CPU pinning
+### Audio cores (RFC 0035)
 
-The kiosk (`oscairn-kiosk`) recognises the Duet from its device tree (`google,krane`) and sets:
+The audio cores come from the profile, as for a Buildroot image (`os/scripts/audio-cores.py`):
+the last `compute.realtimeCores` of `compute.cores`, at the instrument and pass-through levels,
+with at least one core left for housekeeping. `lenovo-duet` has `realtimeCores: 3`, so the audio
+cores are **5–7** (three of the four A73s) and the housekeeping cores 0–4; core 4, the A73 left
+over, takes the UI.
 
-| Variable | Duet default | Pins |
-|---|---|---|
-| `OSCAIRN_AUDIO_CPUS` | `4-7` | the engine process at its start, so all its threads: the audio device's thread, PipeWire's real-time data loop (`data-loop.0`, created by its ALSA plugin), and the plugin workers it starts, with their real-time threads |
-| `OSCAIRN_UI_CPUS` | `4-7` | the app at its start, with its OpenGL renderer thread |
+- **The engine on the audio cores:** the app works the cores out from its profile and passes them
+  to the engine (`OSCAIRN_AUDIO_CPUS`), which pins itself at its start, so all its threads run
+  there: JUCE's ALSA thread (`SCHED_FIFO` 80 at its first callback), PipeWire's real-time data
+  loop (`data-loop.0`, created by its ALSA plugin), the graph's helpers, and the plugin workers it
+  starts (`SCHED_FIFO` 70). The engine logs `oscairn-engine: on CPUs 5-7`, the app `oscairn: audio
+  cores 5-7 (the profile's)`.
+- **Before each session,** `postmarketos-ui-oscairn`'s `/usr/libexec/oscairn/oscairn-audio-cores`
+  runs as root (`tinydm.service.d/60-oscairn-audio-cores.conf`; a failure does not stop the
+  session). It reads the profile from `/usr/share/oscairn/profiles` and, as a Buildroot image's
+  session does, sets the audio cores' governor to `performance`, turns off their idle states slower
+  to leave than a tenth of a block (on the Duet the A73s' `cpu-sleep` and `cluster-sleep-1`, 400
+  and 650 µs, against 266 µs) and moves every interrupt it can to the housekeeping cores. It logs
+  to the journal (`journalctl -u tinydm | grep oscairn-audio-cores`); a reboot restores the
+  kernel's defaults. The Duet's A73s share one frequency policy, so core 4 runs at full clock too.
+- **The UI:** the kiosk pins the app to core 4 (`OSCAIRN_UI_CPUS`, the app logs `oscairn: UI on
+  CPUs 4`), with its OpenGL renderer thread.
+- **Unlike a Buildroot image** the audio cores are not an isolated cpuset partition: the session
+  here is a user's under systemd, which cannot move itself into a cgroup outside its own subtree,
+  and a partition nested under systemd's slices needs every ancestor to be one. Only the engine is
+  pinned; other processes may still run on the audio cores, and the kernel's command line has no
+  `nohz_full`.
 
-Both take a CPU list (`4-7`, `4,5`, `0,4-7`); set one empty in `/etc/default/oscairn` for no
-pinning, or to other CPUs, e.g. the UI on the A53s with `OSCAIRN_UI_CPUS=0-3` to leave the A73s
-to audio. The app logs `oscairn: UI on CPUs …`, the engine `oscairn-engine: on CPUs …` (in its
-log, `/tmp/oscairn-*/engine-*.sock.log`). With the engine started inside the app
-(`--in-process`), the audio callback thread and the workers' real-time threads pin themselves
-to `OSCAIRN_AUDIO_CPUS`. Check on the device:
+`OSCAIRN_AUDIO_CPUS` and `OSCAIRN_UI_CPUS` in `/etc/default/oscairn` replace the profile's cores
+for the engine and the UI's (CPU lists, `5-7`, `4,5`; `OSCAIRN_UI_CPUS=` for no pinning). Check on
+the device:
 
 ```sh
 for p in $(pgrep -x oscairn-engine) $(pgrep -x Oscairn); do
 	for t in /proc/$p/task/*; do echo "$(cat $t/comm) $(grep Cpus_allowed_list $t/status | cut -f2)"; done
 done
-```
-
-The engine's audio thread itself is JUCE's ALSA thread and runs as `SCHED_OTHER`; the real-time
-work is PipeWire's data loop (`SCHED_FIFO`) and the workers' threads (`SCHED_FIFO` 70).
-
-### CPU frequency and idle
-
-The kernel boots with the `ondemand` governor on both clusters (793 MHz to 1.99 GHz), and the
-A73s may enter `cpu-sleep` and `cluster-sleep-1`, which take 400 and 650 µs to leave: up to a
-quarter of a 128-frame block (2.7 ms). `oscairn-quirks-google-kukui` installs
-`/usr/libexec/oscairn/oscairn-duet-cpu`, which `tinydm.service` runs as root before each session
-(`tinydm.service.d/60-oscairn-duet-cpu.conf`; a failure does not stop the session):
-
-- **Governor `schedutil`** on both clusters: it raises the clock at once for real-time threads
-  (PipeWire's data loop, the plugin workers) and quickly for the UI. `performance` keeps 1.99 GHz.
-- **No idle deeper than WFI** (1 µs) on CPUs 4–7; the A53s keep their deep states, for the
-  battery.
-
-`OSCAIRN_GOVERNOR` and `OSCAIRN_IDLE_CPUS` in `/etc/default/oscairn` change both (empty: leave
-the governor, keep all idle states); a reboot restores the kernel's defaults. The script logs
-what it set to the journal (`journalctl -u tinydm | grep oscairn-duet-cpu`). Check with:
-
-```sh
 cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
-grep . /sys/devices/system/cpu/cpu4/cpuidle/state*/disable
+grep . /sys/devices/system/cpu/cpu5/cpuidle/state*/disable
 ```
 
 A kernel built with `-mcpu=cortex-a73` would gain little: the kernel uses no NEON, its hot paths
@@ -231,8 +226,8 @@ kernel are the next steps if xruns remain.
 ### Profile
 
 `lenovo-duet` (built into the app, `hosts/standalone/profiles/lenovo-duet.json`): the touch
-panel shows the KICK's screen layout (`kick-screen`), scaled to the whole display; 128-frame
-audio blocks; reliability `instrument`. Compute and audio values are estimates until measured.
+panel (255 mm across, for its density) shows the KICK's screen layout (`kick-screen`), filling the
+screen; 128-frame audio blocks; reliability `instrument`; three audio cores (`realtimeCores`). Compute and audio values are estimates until measured.
 
 ### Display and drawing
 

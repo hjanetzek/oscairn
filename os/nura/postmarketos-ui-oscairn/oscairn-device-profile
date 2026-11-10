@@ -1,0 +1,14 @@
+#!/bin/sh
+# Prints the Oscairn profile of this device: OSCAIRN_PROFILE from /etc/default/oscairn, else the
+# built-in profile of the device the device tree names, else nothing (the app's desktop profile).
+# Used by the kiosk (oscairn-kiosk) and by the root script before it (oscairn-audio-cores).
+
+OSCAIRN_PROFILE=
+[ -f /etc/default/oscairn ] && . /etc/default/oscairn
+if [ -z "$OSCAIRN_PROFILE" ]; then
+	compatible=/sys/firmware/devicetree/base/compatible
+	case $([ -r $compatible ] && tr '\0' ' ' < $compatible) in
+		*google,krane* | *google,kukui*) OSCAIRN_PROFILE=lenovo-duet ;; # Lenovo IdeaPad Duet (MT8183)
+	esac
+fi
+echo "$OSCAIRN_PROFILE"

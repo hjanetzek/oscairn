@@ -1,0 +1,58 @@
+#!/bin/sh
+# RFC 0035's audio cores for the Oscairn kiosk, run as root by tinydm.service before each session
+# (tinydm.service.d/60-oscairn-audio-cores.conf; a failure does not stop the session).
+#
+# The cores come from the device's profile as for a Buildroot image (os/scripts/audio-cores.py,
+# board/common/session-juce-x11/usr/libexec/oscairn-session): the last compute.realtimeCores of
+# compute.cores, at the instrument and pass-through levels and with a core left for housekeeping.
+# Here, as there, for as long as the system runs:
+# - the audio cores' frequency governor is performance;
+# - their idle states slower to leave than a tenth of the profile's block are turned off;
+# - every interrupt that can be moved goes to the housekeeping cores.
+# Unlike a Buildroot image, the cores are not an isolated cpuset partition: the session here is a
+# user's under systemd, which cannot move itself into a cgroup outside its own. The app passes the
+# cores to the engine instead (OSCAIRN_AUDIO_CPUS), which pins itself and its workers there; other
+# processes may still run on them. A reboot restores the kernel's defaults.
+
+say() { echo "oscairn-audio-cores: $*"; }
+
+profile=$(/usr/libexec/oscairn/oscairn-device-profile)
+[ -n "$profile" ] || exit 0
+case $profile in
+	*.json) file=$profile ;;
+	*) file=/usr/share/oscairn/profiles/$profile.json ;;
+esac
+[ -f "$file" ] || { say "no profile file $file; nothing set"; exit 0; }
+
+# audio, housekeeping, first, last (the audio cores) and limit (microseconds), or nothing.
+cores=$(jq -r '
+	def span(a; b): if a == b then "\(a)" else "\(a)-\(b)" end;
+	(.compute.cores // 0) as $total | (.compute.realtimeCores // 0) as $audio |
+	if (.reliability == "instrument" or .reliability == "pass-through") and $audio >= 1 and $total - $audio >= 1 then
+		((.audio.block // 128)) as $block | ((.audio.rates // [48000]) | min) as $rate |
+		"audio=\(span($total - $audio; $total - 1)) housekeeping=\(span(0; $total - $audio - 1)) first=\($total - $audio) last=\($total - 1) limit=\($block / $rate * 1e6 / 10 | floor)"
+	else empty end' "$file") || { say "cannot read $file"; exit 0; }
+[ -n "$cores" ] || { say "$profile keeps no audio cores"; exit 0; }
+eval "$cores"
+
+held=
+for cpu in $(seq "$first" "$last"); do
+	d=/sys/devices/system/cpu/cpu$cpu
+	[ -w "$d/cpufreq/scaling_governor" ] && echo performance > "$d/cpufreq/scaling_governor" 2>/dev/null && held="$held cpu$cpu-performance"
+	for s in "$d"/cpuidle/state[0-9]*; do
+		[ -f "$s/latency" ] || continue
+		if [ "$(cat "$s/latency")" -gt "$limit" ]; then
+			echo 1 > "$s/disable" && held="$held cpu$cpu-$(cat "$s/name")-off"
+		else
+			echo 0 > "$s/disable"
+		fi
+	done
+done
+
+set=0 fixed=0
+for irq in /proc/irq/[0-9]*; do
+	if echo "$housekeeping" > "$irq/smp_affinity_list" 2>/dev/null; then set=$((set + 1)); else fixed=$((fixed + 1)); fi
+done
+
+say "$profile: audio cores $audio (the engine pins itself there); interrupts on $housekeeping: $set, not movable: $fixed; held:${held:- nothing}"
+exit 0
