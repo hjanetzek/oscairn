@@ -7,6 +7,11 @@ status: one box per build step or deliverable, checked in the same change that b
 tests it, with a note on what remains of a step that is partly done. The
 [roadmap](../roadmap.md) keeps the same boxes at a coarser grain.
 
+A draft written outside the main line (on a branch not merged yet) has no number: its file is
+named by its subject alone (`mpc-plugins.md`) and it is cited by that name ("RFC
+mpc-plugins (draft)"), so a number taken meanwhile cannot clash. It gets the next free number
+when it is merged, and its citations are changed then. Drafts are listed below the numbered RFCs.
+
 | RFC | Title | Status |
 | --- | --- | --- |
 | [0001](0001-license.md) | License | accepted; done, frozen |
@@ -59,3 +64,4 @@ tests it, with a note on what remains of a step that is partly done. The
 | [0048](0048-plugin-sdk.md) | Plugin SDK: plugins with their own UI on every device, and export beyond Oscairn | proposed; not built |
 | [0049](0049-control-layer-in-rust.md) | The control layer in Rust (#23 stage 4, with stage 3) | accepted 2026-12-06; not built (steps start now) |
 | [0050](0050-packages-with-multiple-part-types.md) | Repository packages with multiple part types | accepted 2026-12-06; built as RFC 0049 step 2 |
+| [draft](mpc-plugins.md) | Akai MPC plugins, rebuilt from source | draft, 2026-11-17: nothing built |
