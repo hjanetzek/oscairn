@@ -60,6 +60,12 @@ none of it settles is in
   SAMPLING, PAD MODE, CLIP BOARD, BANK and HOLD; 16 pads; HOLD, CTRL1 and CTRL2 pedal jacks; MIDI
   IN and OUT; USB COMPUTER, USB MEMORY and an external USB device port. Roland's spec counts
   **eight** control knobs and **eight** sliders on the FANTOM-0 (not four).
+  **MASTER VOLUME is analog and never reaches the engine.** It has no number in Roland's
+  panel tables, so it never appears on the panel bus and the engine never sees it; it
+  attenuates the output in the analog path (or on the BMC side) [inferred]. The engine's
+  software master level and the knob are therefore independent: moving the knob neither
+  reads as a control in the engine nor changes its master level, and the knob does not move
+  with the engine.
 
 ## What the unit shows
 
@@ -420,15 +426,14 @@ files stay off the repository.
 
   passes it to the panel (inferred).
   level's low seven bits.
-- **The numbers** (the test tool): 0 WHEEL1; 1 and 2 TEMPO (green, and its other color); 3
   to 18 the tone category buttons; 19 PLAY, 20 REC, 21 PAD MODE, 22 SAMPLING, 23 CLIP BOARD, 24
-  RHYTHM PTN; 35 PARAM, 36 FILTER TYPE and 37 to 40 its four type lamps; 41 WRITE, 42 MASTER
-  FX, 43 MOTIONAL PAD, 44 DAW CTRL, 45 MENU; 46 SCENE SELECT, 47 SCENE CHAIN, 48 ZONE VIEW, 49
-  UP; 66 to 73 ZONE 1 to 8 in green and 74 to 81 in their other color; 82 S1, 83 S2; 84 to
-  99 the pads, 100 to 115 their green and 116 to 131 their blue.
-  the switches' lamps (`lamp`) by the numbers above where the names agree; DEC and INC are not
-  in the list and have no number yet (55 and 57 are the gaps), nor do the zone buttons, TEMPO and
-  the pads, which have two or three colors each. Not yet seen lit on the unit by Oscairn. With
+  lamps above FILTER TYPE; 41 and 45 WRITE and MENU, unconfirmed which is which; 42 MASTER
+  their blue.
+  per control). DEC and INC are not in the list and have no number yet (55 and 57 are the gaps).
+  A control can carry only one lamp in the map, so the wheels' shared light (0, on analog controls),
+  TEMPO (1 and 2, a gpio key not on the panel bus), the four FILTER TYPE lamps (37 to 40), the zone
+  buttons' other color (74 to 81) and the pads' green and blue (100 to 115 and 116 to 131) are
+  known but not in the map. Not yet seen lit on the unit by Oscairn. With
 
 ### The audio link's channels
 
@@ -1246,7 +1251,9 @@ half-damper pedal reads as one; the CTRL jacks are `pedal:1` and `pedal:2` (anal
 Not in the map, with Roland's numbers for them:
 
 - **MASTER VOLUME:** Roland's tables have no number for it. It never reaches the i.MX as a panel
-  message (inferred: it acts on the BMC side or in the analog path).
+  message (inferred: it acts on the BMC side or in the analog path): an analog master-level
+  control, independent of the engine — the engine's master level neither drives it nor is
+  driven by it.
 - **WRITE, MENU and TEMPO:** numbers 104 to 106 in Roland's tables, but the panel bus never
   carries them (pressed on the unit, they sent nothing there): they are GPIO keys, and Roland's
   programs make the messages themselves from `/dev/input/event1`. The engine reads them there
