@@ -427,13 +427,13 @@ files stay off the repository.
   passes it to the panel (inferred).
   level's low seven bits.
   to 18 the tone category buttons; 19 PLAY, 20 REC, 21 PAD MODE, 22 SAMPLING, 23 CLIP BOARD, 24
-  lamps above FILTER TYPE; 41 and 45 WRITE and MENU, unconfirmed which is which; 42 MASTER
   their blue.
   per control). DEC and INC are not in the list and have no number yet (55 and 57 are the gaps).
   A control can carry only one lamp in the map, so the wheels' shared light (0, on analog controls),
-  TEMPO (1 and 2, a gpio key not on the panel bus), the four FILTER TYPE lamps (37 to 40), the zone
-  buttons' other color (74 to 81) and the pads' green and blue (100 to 115 and 116 to 131) are
-  known but not in the map. Not yet seen lit on the unit by Oscairn. With
+  TEMPO (1 and 2, a gpio key not on the panel bus), the four FILTER TYPE lamps (37 to 40) and
+  WRITE and MENU (41 and 45) are no control in the map yet; the zone buttons' other color (74 to 81)
+  and the pads' green and blue (100 to 115 and 116 to 131) are the same buttons' second and third
+  colors, known but not in the map. Not yet seen lit on the unit by Oscairn. With
 
 ### The audio link's channels
 
