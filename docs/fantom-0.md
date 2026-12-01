@@ -427,9 +427,7 @@ files stay off the repository.
   passes it to the panel (inferred).
   level's low seven bits.
   their blue.
-  (0, on analog controls) is not in the map, and TEMPO (1 and 2, a gpio key not on the panel bus),
-  the four FILTER TYPE lamps (37 to 40) and WRITE and MENU (41 and 45) are no control in the map
-  yet. Not yet seen lit on the unit by Oscairn. With
+  seen lit on the unit by Oscairn. With
 
 ### The audio link's channels
 
