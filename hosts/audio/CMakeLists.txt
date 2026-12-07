@@ -8,7 +8,7 @@ endif()
 
 # Device and controller profiles (RFC 0024): the app reads them, and the engine its controllers'.
 # The profiles' JSON as strings in a generated header (ProfileData::all), in one place, written only when it changes.
-set(OSCAIRN_PROFILE_FILES qemu-aarch64 kick imx8mm-evk fantom-07 modx-m ignite smk37-elite modx-m-usb)
+set(OSCAIRN_PROFILE_FILES qemu-aarch64 kick imx8mm-evk fantom-07 modx-m ignite smk37-elite modx-m-usb lenovo-duet)
 set(OSCAIRN_PROFILE_ENTRIES "")
 foreach(profile IN LISTS OSCAIRN_PROFILE_FILES)
     set(file "${CMAKE_CURRENT_SOURCE_DIR}/../common/profiles/${profile}.json")

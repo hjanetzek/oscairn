@@ -225,7 +225,7 @@ kernel are the next steps if xruns remain.
 
 ### Profile
 
-`lenovo-duet` (built into the app, `hosts/standalone/profiles/lenovo-duet.json`): the touch
+`lenovo-duet` (built into the app, `hosts/common/profiles/lenovo-duet.json`): the touch
 panel (255 mm across, for its density) shows the KICK's screen layout (`kick-screen`), filling the
 screen; 128-frame audio blocks; reliability `instrument`; three audio cores (`realtimeCores`). Compute and audio values are estimates until measured.
 

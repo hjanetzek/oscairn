@@ -138,7 +138,7 @@ package() {
 		"$pkgdir"/usr/bin/kick-clap-device-bench
 	# The device profiles as files, for the kiosk's root script (postmarketos-ui-oscairn's
 	# oscairn-audio-cores reads their audio cores); the app has them built in.
-	install -Dm644 hosts/standalone/profiles/*.json -t "$pkgdir"/usr/share/oscairn/profiles/
+	install -Dm644 hosts/common/profiles/*.json -t "$pkgdir"/usr/share/oscairn/profiles/
 	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
 	install -Dm644 hosts/standalone/themes/oscairn-dark/fonts/OFL.txt \
 		"$pkgdir"/usr/share/licenses/$pkgname/Inter-OFL.txt

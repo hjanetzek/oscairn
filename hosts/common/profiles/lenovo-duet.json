@@ -1,0 +1,15 @@
+{
+  "format": "oscairn.profile",
+  "version": 2,
+  "id": "lenovo-duet",
+  "name": "Lenovo IdeaPad Duet",
+  "platform": { "os": "linux", "cpu": "arm64", "runtime": "nura-edge", "board": "google-kukui" },
+  "compute": { "cores": 8, "realtimeCores": 3, "audioThreadCores": [5, 6, 7], "memory": 4096, "storage": 65536 },
+  "audio": { "inputs": 2, "outputs": 2, "rates": [48000], "block": 128 },
+  "screens": [ { "width": 1920, "height": 1200, "touch": true, "diagonal": 255, "surface": "panel", "layout": "kick-screen" } ],
+  "midi": { "usbHost": true },
+  "network": { "wifi": true },
+  "reliability": "instrument",
+  "apps": ["oscairn.performance", "oscairn.groovebox", "oscairn.library", "oscairn.setlist", "oscairn.settings"],
+  "estimated": ["compute", "audio"]
+}

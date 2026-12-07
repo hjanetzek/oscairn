@@ -35,15 +35,18 @@ int main()
     try
     {
         auto all = builtInProfiles();
-        check(all.size() == 8, "eight built-in profiles: " + std::to_string(all.size()));
+        check(all.size() == 9, "nine built-in profiles: " + std::to_string(all.size()));
         std::erase_if(all, [](const auto& p) { return Profile::parse(p.second).controller(); }); // the devices'
-        check(all.size() == 6, "six of them devices'");
+        check(all.size() == 7, "seven of them devices'");
         for(const auto& [id, json] : all)
         {
             const auto p = Profile::parse(json);
             check(p.id == id && p.screen() && p.screen()->surface == "panel" && p.audio.block == 128 && p.reliability == "instrument", id + " parses as a panel instrument");
             check(p.offers("oscairn.library") && p.offers("oscairn.settings") && !p.offers("oscairn.nothing"), id + " offers its apps");
         }
+        // The Lenovo Duet (os/nura): its last three cores for the audio threads, its realtime cores.
+        const auto duet = loadProfile("lenovo-duet");
+        check(duet.compute.cores == 8 && duet.compute.realtimeCores == 3 && duet.compute.audioThreadCores == std::vector<int>{5, 6, 7}, "the Lenovo Duet's audio threads on cores 5 to 7");
         const auto kick = loadProfile("kick"), ignite = loadProfile("ignite"), qemu = loadProfile("qemu-aarch64"), modx = loadProfile("modx-m");
         // Issue 272: only the FANTOM-07's profile says it can start Roland's system at the next power-on; the
         // desktop and every other device read no, so Settings shows no "Start Roland next time" row on them.
