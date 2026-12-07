@@ -64,8 +64,15 @@ endif()
 # In samplepack's folder, so rustup takes its pinned release; never installing one at configure time.
 execute_process(COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} --version
     WORKING_DIRECTORY "${samplepack_SOURCE_DIR}" RESULT_VARIABLE rust_result OUTPUT_VARIABLE rust_found ERROR_VARIABLE rust_error OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT rust_result EQUAL 0 OR NOT rust_found MATCHES "^cargo ${OSCAIRN_RUST_VERSION}[ ]")
-    message(FATAL_ERROR "Oscairn needs Rust ${OSCAIRN_RUST_VERSION} to build samplepack; ${SAMPLEPACK_CARGO} gives \"${rust_found}${rust_error}\": ${rust_help}")
+# A distribution's package builds with the distribution's own Rust (a later release than the pin, and no rustup to
+# take rust-toolchain.toml), with SAMPLEPACK_RUST_TARGET set to its triple (aarch64-alpine-linux-musl): os/nura.
+option(OSCAIRN_SYSTEM_RUST "Build with the cargo found whatever its Rust release, in place of the pinned one" OFF)
+if(NOT rust_result EQUAL 0)
+    message(FATAL_ERROR "${SAMPLEPACK_CARGO} --version failed: \"${rust_found}${rust_error}\": ${rust_help}")
+elseif(OSCAIRN_SYSTEM_RUST)
+    message(STATUS "Oscairn builds with ${rust_found} (OSCAIRN_SYSTEM_RUST), not the pinned Rust ${OSCAIRN_RUST_VERSION}")
+elseif(NOT rust_found MATCHES "^cargo ${OSCAIRN_RUST_VERSION}[ ]")
+    message(FATAL_ERROR "Oscairn needs Rust ${OSCAIRN_RUST_VERSION} to build samplepack; ${SAMPLEPACK_CARGO} gives \"${rust_found}${rust_error}\": ${rust_help} (or -DOSCAIRN_SYSTEM_RUST=ON for a distribution's Rust)")
 endif()
 list(APPEND CMAKE_MODULE_PATH "${samplepack_SOURCE_DIR}/cmake")
 include(SamplePack) # samplepack::samplepack
