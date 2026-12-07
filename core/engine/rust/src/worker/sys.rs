@@ -578,6 +578,7 @@ pub fn apply_memory_policy(oom_score_adj: i32) -> String {
             fn pthread_attr_setstacksize(attributes: *mut [u64; 16], size: usize) -> c_int;
             fn pthread_attr_destroy(attributes: *mut [u64; 16]) -> c_int;
             fn pthread_setattr_default_np(attributes: *const [u64; 16]) -> c_int;
+            #[cfg(target_env = "gnu")] // glibc's allocator only: musl has neither mallopt nor arenas
             fn mallopt(parameter: c_int, value: c_int) -> c_int;
         }
         let mut missed = String::new();
@@ -589,6 +590,7 @@ pub fn apply_memory_policy(oom_score_adj: i32) -> String {
         let sized = unsafe {
             let sized = pthread_attr_init(&mut stack) == 0 && pthread_attr_setstacksize(&mut stack, 512 << 10) == 0 && pthread_setattr_default_np(&stack) == 0;
             pthread_attr_destroy(&mut stack);
+            #[cfg(target_env = "gnu")]
             mallopt(-8, 2);
             sized
         };
