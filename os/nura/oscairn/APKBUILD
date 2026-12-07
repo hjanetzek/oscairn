@@ -1,98 +1,91 @@
-# Oscairn for postmarketOS/Nura: the core, the CLAP plugins (/usr/lib/clap), the app
-# (/usr/bin/Oscairn) and its audio engine helper (/usr/bin/oscairn-engine).
+# Oscairn for postmarketOS/Nura: the Rust UI (/usr/bin/oscairn-ui, the program), the engine
+# (/usr/bin/oscairn-engine, with its plugin worker and the audio device library in /usr/lib), the
+# CLAP plugins (/usr/lib/clap) and the themes and device profiles (/usr/share/oscairn).
 #
 # There is no published source tarball yet: build from a local checkout with
 #   pmbootstrap build --src=/path/to/oscairn oscairn
-# --src skips $source, so put JUCE and the Sampler into pmbootstrap's distfiles cache first
-# (os/nura/seed-distfiles.sh). The build then needs no network.
+# --src skips $source, so put samplepack into pmbootstrap's distfiles cache first
+# (os/nura/seed-distfiles.sh). prepare() vendors the Rust crates the build needs from
+# crates.io (cargo vendor, by the lock files: the network once, in prepare); build() is offline.
 #
-# Built against JUCE's wayland branch (OSCAIRN_JUCE_WAYLAND) and drawing with OpenGL
-# (OSCAIRN_OPENGL): in the cage session the app is a native Wayland client with an EGL context.
-# Without WAYLAND_DISPLAY it falls back to X11; OSCAIRN_RENDERER=software draws in software.
+# Built with Alpine's Rust, not the release Oscairn pins (OSCAIRN_SYSTEM_RUST): Alpine's rustc
+# has only its own target's standard library, so the triple is Alpine's ($CARCH-alpine-linux-musl).
+# In the cage session oscairn-ui is a Wayland client (winit, Slint's software renderer), which
+# loads the Wayland client and xkbcommon libraries itself: they are listed in depends.
 pkgname=oscairn
-pkgver=0.1.0_git20261104
-pkgrel=4
-pkgdesc="Open instrument platform: plugin host, CLAP plugins and performance app"
+pkgver=0.1.0_git20261207
+pkgrel=0
+pkgdesc="Open instrument platform: plugin host, CLAP plugins and performance UI"
 url="https://github.com/oscairn/oscairn"
 arch="aarch64 x86_64"
-license="AGPL-3.0-or-later AND OFL-1.1 AND ISC"
-# The tests need an audio-less X display and run long under qemu; run them on the build host.
-options="!check"
-# JUCE dlopen()s Wayland (its client, EGL and keyboard libraries) and X11 (XInput2 for
-# multitouch), so abuild cannot find these itself.
+# Oscairn; Slint (GPL-3.0-only, which an AGPL program may combine with); the Inter font; the
+# vendored CLAP, Jalv worker, miniz and Monocypher code; Lucide icons; the Rust crates.
+license="AGPL-3.0-or-later AND GPL-3.0-only AND OFL-1.1 AND ISC AND MIT AND (MIT OR Apache-2.0) AND BSD-2-Clause"
+# The tests need an audio device or a display and run long under qemu; run them on the build host.
+options="!check net"
 depends="
 	so:libwayland-client.so.0
 	so:libwayland-cursor.so.0
-	so:libwayland-egl.so.1
 	so:libxkbcommon.so.0
-	so:libX11.so.6
-	so:libXcursor.so.1
-	so:libXext.so.6
-	so:libXi.so.6
-	so:libXinerama.so.1
-	so:libXrandr.so.2
-	so:libXrender.so.1
 	"
 makedepends="
 	alsa-lib-dev
+	cargo
 	cmake
 	curl-dev
 	fontconfig-dev
-	freetype-dev
-	libsndfile-dev
-	libx11-dev
-	libxcursor-dev
-	libxext-dev
-	libxi-dev
-	libxinerama-dev
-	libxrandr-dev
-	libxrender-dev
 	lilv-dev
 	linux-headers
-	mesa-dev
 	pkgconf
+	python3
+	rust
 	samurai
 	"
 subpackages="$pkgname-dbg"
-# Keep _jucecommit the same as OSCAIRN_JUCE_WAYLAND_COMMIT in CMakeLists.txt, and
-# _samplercommit as OSCAIRN_SAMPLER_COMMIT in plugins/CMakeLists.txt.
-_jucecommit=01efc93b9ba2cf58e6d1bf6768d3007d7f6b59be
-_samplercommit=ca1805622f8eb7d1d3685625769afc4f76c638cf
+# Keep _samplepackcommit the same as OSCAIRN_SAMPLEPACK_COMMIT in CMakeLists.txt.
+_samplepackcommit=c87aa70d2aec4445e70140172e7dfad038ae31d0
 source="
-	JUCE-$_jucecommit.tar.gz::https://github.com/juce-framework/JUCE/archive/$_jucecommit.tar.gz
-	oscairn-sampler-$_samplercommit.tar.gz::https://github.com/oscairn/sampler/archive/$_samplercommit.tar.gz
+	samplepack-$_samplepackcommit.tar.gz::https://github.com/oscairn/samplepack/archive/$_samplepackcommit.tar.gz
 	"
 builddir="$srcdir/$pkgname"
+
+export CARGO_HOME="$srcdir"/cargo
 
 prepare() {
 	default_prepare
 
 	# With --src, abuild has not fetched or unpacked $source: use the distfiles cache.
-	local f
-	for f in JUCE-$_jucecommit.tar.gz oscairn-sampler-$_samplercommit.tar.gz; do
-		[ -e "$SRCDEST/$f" ] || [ -e "$srcdir/$f" ] || die "$f missing from $SRCDEST: run os/nura/seed-distfiles.sh"
-	done
-	[ -d "$srcdir"/JUCE-$_jucecommit ] || tar -xzf "$SRCDEST"/JUCE-$_jucecommit.tar.gz -C "$srcdir"
-	[ -d "$srcdir"/sampler-$_samplercommit ] || tar -xzf "$SRCDEST"/oscairn-sampler-$_samplercommit.tar.gz -C "$srcdir"
+	local f=samplepack-$_samplepackcommit.tar.gz
+	[ -e "$SRCDEST/$f" ] || [ -e "$srcdir/$f" ] || die "$f missing from $SRCDEST: run os/nura/seed-distfiles.sh"
+	[ -d "$srcdir"/samplepack-$_samplepackcommit ] || tar -xzf "$SRCDEST/$f" -C "$srcdir"
+	grep -q "set(OSCAIRN_SAMPLEPACK_COMMIT $_samplepackcommit)" CMakeLists.txt ||
+		die "_samplepackcommit differs from OSCAIRN_SAMPLEPACK_COMMIT in CMakeLists.txt"
 
-	grep -q "set(OSCAIRN_SAMPLER_COMMIT $_samplercommit)" plugins/CMakeLists.txt ||
-		die "_samplercommit differs from OSCAIRN_SAMPLER_COMMIT in plugins/CMakeLists.txt"
-	grep -q "set(OSCAIRN_JUCE_WAYLAND_COMMIT $_jucecommit)" CMakeLists.txt ||
-		die "_jucecommit differs from OSCAIRN_JUCE_WAYLAND_COMMIT in CMakeLists.txt"
+	# Every crate the three lock files name (the UI's, the audio device library's, and the core
+	# workspace's crates.io ones), in one directory source the build reads offline
+	# (OSCAIRN_UI_VENDOR). samplepack has none; the CLAP host's are vendored in the checkout.
+	rm -rf "$srcdir"/vendor
+	cargo vendor --locked --versioned-dirs \
+		--manifest-path ui/Cargo.toml \
+		--sync hosts/audio-device/Cargo.toml \
+		--sync core/Cargo.toml \
+		"$srcdir"/vendor >/dev/null
 }
 
 build() {
 	# musl hides stat64 and the other *64 types without this.
 	export CFLAGS="$CFLAGS -D_LARGEFILE64_SOURCE"
 	export CXXFLAGS="$CXXFLAGS -D_LARGEFILE64_SOURCE"
-	# Tuned for the Lenovo Duet's Cortex-A73 cores (MT8183: 4x A73, 4x A53), where the engine and
-	# the UI run (OSCAIRN_AUDIO_CPUS, OSCAIRN_UI_CPUS). JUCE's bundled libraries (HarfBuzz, libpng,
-	# zlib, ...) are built with it too. The A73's instruction set is ARMv8.0 with CRC, so the
-	# package still runs on the A53s and on other ARMv8 boards (a Raspberry Pi 4's A72).
+	# Tuned for the Lenovo Duet's Cortex-A73 cores (MT8183: 4x A73, 4x A53), where the engine's
+	# audio threads run (the profile's audioThreadCores). The A73's instruction set is ARMv8.0 with
+	# CRC, so the package still runs on the A53s and on other ARMv8 boards (a Raspberry Pi 4's A72).
+	# The engine core and samplepack (the audio path's Rust) take the same CPU.
+	local rustcpu=""
 	case "$CARCH" in
 	aarch64)
 		export CFLAGS="$CFLAGS -mcpu=cortex-a73"
 		export CXXFLAGS="$CXXFLAGS -mcpu=cortex-a73"
+		rustcpu="-C;target-cpu=cortex-a73"
 		;;
 	esac
 
@@ -109,16 +102,19 @@ build() {
 		-DCMAKE_SHARED_LINKER_FLAGS="$LDFLAGS" \
 		-DCMAKE_MODULE_LINKER_FLAGS="$LDFLAGS" \
 		-DOSCAIRN_STANDALONE=ON \
+		-DOSCAIRN_ENGINE=ON \
+		-DOSCAIRN_UI=ON \
 		-DOSCAIRN_LV2=ON \
-		-DOSCAIRN_JUCE_WAYLAND=ON \
-		-DOSCAIRN_OPENGL=ON \
 		-DOSCAIRN_AUDIO_BUFFER_FRAMES=128 \
+		-DOSCAIRN_SYSTEM_RUST=ON \
+		-DSAMPLEPACK_CARGO=/usr/bin/cargo \
+		-DSAMPLEPACK_RUST_TARGET="$CARCH-alpine-linux-musl" \
+		-DSAMPLEPACK_RUSTFLAGS="$rustcpu" \
+		-DOSCAIRN_UI_VENDOR="$srcdir"/vendor \
 		-DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-		-DFETCHCONTENT_SOURCE_DIR_JUCE="$srcdir"/JUCE-$_jucecommit \
-		-DFETCHCONTENT_SOURCE_DIR_OSCAIRN_SAMPLER="$srcdir"/sampler-$_samplercommit
+		-DFETCHCONTENT_SOURCE_DIR_SAMPLEPACK="$srcdir"/samplepack-$_samplepackcommit
 	# pmbootstrap's job count (JOBS, its "jobs" setting, default one per core), but at most one
-	# job per 1.5 GB of available memory: JUCE's modules are a few very large translation units
-	# (over 1 GB each), and every JUCE target compiles its own.
+	# job per 1.5 GB of available memory: the Rust crates link with LTO in one unit each.
 	local jobs="${JOBS:-$(nproc)}" memjobs
 	memjobs=$(awk '/^MemAvailable:/ { print int($2 / 1500000) }' /proc/meminfo)
 	[ "${memjobs:-0}" -ge 1 ] || memjobs=1
@@ -129,22 +125,27 @@ build() {
 
 package() {
 	DESTDIR="$pkgdir" cmake --install build-nura
-	# JUCE's own install rules (its headers and CMake package, for building against JUCE).
-	rm -rf "$pkgdir"/usr/include/JUCE-* "$pkgdir"/usr/lib/cmake/JUCE-*
-	rmdir "$pkgdir"/usr/include 2>/dev/null || true
-	rmdir "$pkgdir"/usr/lib/cmake 2>/dev/null || true
 	# Benchmarks of the CLAP host, for development machines.
 	rm -f "$pkgdir"/usr/bin/kick-clap-bench "$pkgdir"/usr/bin/kick-clap-benchmark-matrix \
 		"$pkgdir"/usr/bin/kick-clap-device-bench
-	# The device profiles as files, for the kiosk's root script (postmarketos-ui-oscairn's
-	# oscairn-audio-cores reads their audio cores); the app has them built in.
+	# The device profiles as files, for the kiosk's scripts (postmarketos-ui-oscairn's
+	# oscairn-audio-cores reads their audio cores); the programs have them built in.
 	install -Dm644 hosts/common/profiles/*.json -t "$pkgdir"/usr/share/oscairn/profiles/
-	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
-	install -Dm644 hosts/standalone/themes/oscairn-dark/fonts/OFL.txt \
-		"$pkgdir"/usr/share/licenses/$pkgname/Inter-OFL.txt
+
+	# The licenses, as the release tarballs carry them (tools/release-licenses.sh), and Slint's.
+	local licenses="$pkgdir"/usr/share/licenses/$pkgname deps="$srcdir"/licenses-deps
+	mkdir -p "$licenses" "$deps"
+	ln -sfn "$srcdir"/samplepack-$_samplepackcommit "$deps"/samplepack-src
+	. tools/release-licenses.sh
+	copy_licenses "$licenses" "$deps"
+	# Slint's licenses as its crate carries them (LICENSES/, the GPL-3.0-only one among them).
+	local slint
+	slint=$(find "$srcdir"/vendor -maxdepth 1 -type d -name 'slint-[0-9]*' | head -n 1)
+	[ -d "$slint"/LICENSES ] || die "no LICENSES in the vendored slint crate ($slint)"
+	mkdir -p "$licenses"/Slint
+	cp "$slint"/LICENSES/* "$licenses"/Slint/
 }
 
 sha512sums="
-45979c3c434634650f43caff808c3734900fcf879436b09a2b4d9c049a217f4c168a43efe6cf6e40eb07db9610dde7ed75c62d2d1fac570e453c0e18735f1f3e  JUCE-01efc93b9ba2cf58e6d1bf6768d3007d7f6b59be.tar.gz
-343a6295a0ae4b085f5a2f3d67a2202c597387215732d4d12ef5f05aa7d40b157ac0a03618a8cc1180dcafd823b4082ac92a1a8394d6d1ab40178b020864027a  oscairn-sampler-ca1805622f8eb7d1d3685625769afc4f76c638cf.tar.gz
+085bb75f55d16f43779d6bbcb0d1fb8dc2fd797737add90143241d57068e4ea6c6f861c20024ece987abeb770ed6183d4a8e5f3718e39dcba29bd5e5b032c1c3  samplepack-c87aa70d2aec4445e70140172e7dfad038ae31d0.tar.gz
 "

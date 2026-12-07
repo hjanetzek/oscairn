@@ -1,6 +1,7 @@
 #!/bin/sh
-# Put the remote sources of the oscairn package (JUCE's wayland branch, the Sampler) into pmbootstrap's distfiles
-# cache, so that "pmbootstrap build --src=... oscairn" (which skips $source) builds without network.
+# Put the remote sources of the oscairn package (samplepack, at the commit Oscairn pins) into pmbootstrap's distfiles
+# cache, so that "pmbootstrap build --src=... oscairn" (which skips $source) finds them. The Rust crates are not
+# among them: the package's prepare() vendors those itself (cargo vendor, by the lock files).
 # Usage: seed-distfiles.sh [pmbootstrap config]   (needs sudo: the cache is owned by root)
 set -eu
 
@@ -14,10 +15,10 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Read the "name::url" entries and the sha512sums from the APKBUILD.
 apkbuild="$here/oscairn/APKBUILD"
-_jucecommit=$(sed -n 's/^_jucecommit=//p' "$apkbuild")
-_samplercommit=$(sed -n 's/^_samplercommit=//p' "$apkbuild")
+# Each _name=value line of the APKBUILD (the pinned commits) substituted into the entries.
+subst=$(sed -n 's/^\(_[a-z]*\)=\(.*\)$/s|$\1|\2|g;/p' "$apkbuild")
 sed -n '/^source="/,/^"/p' "$apkbuild" | grep '::' | sed 's/^\t//' |
-	sed "s/\$_jucecommit/$_jucecommit/g; s/\$_samplercommit/$_samplercommit/g" |
+	sed "$subst" |
 	while IFS= read -r entry; do
 		name=${entry%%::*}
 		url=${entry#*::}
