@@ -21,7 +21,8 @@ arch="aarch64 x86_64"
 # Oscairn; Slint (GPL-3.0-only, which an AGPL program may combine with); the Inter font; the
 # vendored CLAP, Jalv worker, miniz and Monocypher code; Lucide icons; the Rust crates.
 license="AGPL-3.0-or-later AND GPL-3.0-only AND OFL-1.1 AND ISC AND MIT AND (MIT OR Apache-2.0) AND BSD-2-Clause"
-# The tests need an audio device or a display and run long under qemu; run them on the build host.
+# The tests are not built (build() builds the installed programs only, as tools/release-linux.sh does): run them on
+# a build host. net: prepare() vendors the crates.
 options="!check net"
 depends="
 	so:libwayland-client.so.0
@@ -41,7 +42,6 @@ makedepends="
 	rust
 	samurai
 	"
-subpackages="$pkgname-dbg"
 # Keep _samplepackcommit the same as OSCAIRN_SAMPLEPACK_COMMIT in CMakeLists.txt.
 _samplepackcommit=c87aa70d2aec4445e70140172e7dfad038ae31d0
 source="
@@ -50,9 +50,18 @@ source="
 builddir="$srcdir/$pkgname"
 
 export CARGO_HOME="$srcdir"/cargo
+export CARGO_INCREMENTAL=0
+
+# pmbootstrap sets RUSTC_WRAPPER=sccache; where the chroot has no sccache (nura-builds' CI), cargo cannot run.
+_no_missing_wrapper() {
+	if [ -n "${RUSTC_WRAPPER:-}" ] && ! command -v "$RUSTC_WRAPPER" >/dev/null; then
+		unset RUSTC_WRAPPER
+	fi
+}
 
 prepare() {
 	default_prepare
+	_no_missing_wrapper
 
 	# With --src, abuild has not fetched or unpacked $source: use the distfiles cache.
 	local f=samplepack-$_samplepackcommit.tar.gz
@@ -73,6 +82,7 @@ prepare() {
 }
 
 build() {
+	_no_missing_wrapper
 	# musl hides stat64 and the other *64 types without this.
 	export CFLAGS="$CFLAGS -D_LARGEFILE64_SOURCE"
 	export CXXFLAGS="$CXXFLAGS -D_LARGEFILE64_SOURCE"
@@ -92,9 +102,9 @@ build() {
 	# The flags are passed explicitly: CMake takes them from the environment only when it first
 	# configures a build directory, and pmbootstrap --lax keeps that directory.
 	# build-nura/ matches .gitignore, so pmbootstrap's rsync of the checkout neither copies nor
-	# deletes it. abuild splits the debug info into oscairn-dbg.
+	# deletes it. Release, as tools/release-linux.sh builds; abuild strips the programs.
 	cmake -S . -B build-nura -G Ninja \
-		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
+		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_INSTALL_PREFIX=/usr \
 		-DCMAKE_C_FLAGS="$CFLAGS" \
 		-DCMAKE_CXX_FLAGS="$CXXFLAGS" \
@@ -115,12 +125,16 @@ build() {
 		-DFETCHCONTENT_SOURCE_DIR_SAMPLEPACK="$srcdir"/samplepack-$_samplepackcommit
 	# pmbootstrap's job count (JOBS, its "jobs" setting, default one per core), but at most one
 	# job per 1.5 GB of available memory: the Rust crates link with LTO in one unit each.
+	# Only what package() installs: the app's programs (oscairn_standalone: the engine, its
+	# worker and scan helper, the audio device library, the bundled plugins), oscairn-ui, and the
+	# command-line tools; not the tests, about two thirds of the build's time and most of its disk.
 	local jobs="${JOBS:-$(nproc)}" memjobs
 	memjobs=$(awk '/^MemAvailable:/ { print int($2 / 1500000) }' /proc/meminfo)
 	[ "${memjobs:-0}" -ge 1 ] || memjobs=1
 	[ "$jobs" -le "$memjobs" ] || jobs=$memjobs
 	msg "Building with $jobs jobs"
-	cmake --build build-nura -j "$jobs"
+	cmake --build build-nura -j "$jobs" --target oscairn_standalone oscairn_ui \
+		oscairn-render oscairn_midi_monitor oscairn-engine-timing kick-clap-scan kick-clap-bench
 }
 
 package() {
