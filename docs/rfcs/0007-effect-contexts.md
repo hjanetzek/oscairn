@@ -29,6 +29,8 @@ must arrange in a complicated rack.
 Yamaha's [MONTAGE M effect documentation](https://manual.yamaha.com/mi/synth/montage_m/en/om01basicoperation0100.html)
 describes per-Part insertion effects, shared system effects and master effects. That is
 useful workflow precedent, not evidence about Yamaha's internal allocation or DSP sharing.
+The shared-infrastructure/independent-state distinction below is a design choice; it does
+not rest on measured savings or on the hardware implementation.
 
 ## Logical effects and shared processing resources
 
