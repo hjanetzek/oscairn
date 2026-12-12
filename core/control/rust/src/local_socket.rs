@@ -568,7 +568,7 @@ mod tests {
     const HELLO: &str = r#"{"jsonrpc":"2.0","id":1,"method":"session.hello"}"#;
 
     fn session() -> Session {
-        Session::new(48000.0, 64)
+        Session::new(48000.0, 64).unwrap()
     }
 
     /// A raw end for a test to write and read by hand, nonblocking as the C++ test's pair.
