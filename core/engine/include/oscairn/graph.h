@@ -21,6 +21,11 @@
 #include <utility>
 #include <vector>
 
+struct oscairn_graph_routes;
+struct oscairn_graph_notes;
+struct oscairn_graph_nodes;
+struct oscairn_graph_node;
+
 namespace oscairn
 {
     /// Keeps the audio thread out of a block while the control thread changes what blocks use (a
@@ -61,6 +66,7 @@ namespace oscairn
     };
 
     struct NoteRoute;
+    struct GraphFacts;
     class AudioHelpers;
     using NodeId = uint32_t;
 
@@ -375,7 +381,7 @@ namespace oscairn
         /// main thread; setParameter is safe while the graph is processing.
         const PluginHost& host( NodeId node ) const;
         PluginHost&       host( NodeId node );
-        bool                    contains( NodeId node ) const { return nodes_.count( node ) != 0; }
+        bool                    contains( NodeId node ) const { return hosts_.count( node ) != 0; }
 
         struct NodeInfo
         {
@@ -565,14 +571,12 @@ namespace oscairn
             std::shared_ptr<std::array<std::atomic<float>,meterChannels>> peaks=std::make_shared<std::array<std::atomic<float>,meterChannels>>(); // see takePeaks
             uint32_t                          audioInputs = 0, audioOutputs = 0; // channels
         };
-        Node node( NodeId id ) const { return nodes_.at( id ); }
+        Node node( NodeId id ) const;
         /// Staged like add: puts a held node back under its ID, replacing (and retiring) any node
         /// there now; the node's connections are the caller's to make again.
         void restore( NodeId id, const Node& node );
 
     private:
-        void connectAudioBatch(const std::vector<AudioConnection>&);
-        uint32_t resolve( const AudioEndpoint&, bool source, uint32_t count ) const;
         struct Plan;
         std::vector<std::shared_ptr<PluginHost>> removedHosts_; // control thread ownership until plan retirement
         std::atomic<uint64_t> eventDrops_{0};
@@ -592,8 +596,18 @@ namespace oscairn
         };
 
         Plan* compile(bool ramped = false) const; // ramped: for commit(true), whose gains ramp (no plugin groups)
-        void  checkSource( NodeId from, bool audio ) const;
-        void  checkDestination( NodeId to, bool audio ) const;
+        // The staged audio routes and the edits' checks (graph_edit.h, RFC 0049): Rust or C++ as OSCAIRN_GRAPH_PLAN says;
+        // with "both", a second copy in the Rust, each edit made on both and compared. Facts answers them for this graph.
+        oscairn_graph_routes* routes_ = nullptr;
+        oscairn_graph_routes* routesBoth_ = nullptr;
+        // The staged note side likewise (graph_edit.h's note edits): connections with their ledgers and zones, draining
+        // marks, taps and harmonies.
+        oscairn_graph_notes* notes_ = nullptr;
+        oscairn_graph_notes* notesBoth_ = nullptr;
+        friend struct GraphFacts;
+        template<class Op> auto edit( Op&& op ) const;
+        template<class Op> void noteEdit( Op&& op );
+        std::vector<AudioConnection> audioRoutes() const;
 
         double   sampleRate_;
         uint32_t maxFrames_;
@@ -605,25 +619,32 @@ namespace oscairn
         const AudioLayout& audioLayout() const noexcept { return audioLayout_; }
     private:
         uint32_t inputChannels_=0, outputChannels_=0;
-        std::vector<AudioConnection> audioRoutes_;
         NodeId   nextId_ = 1;
         uint64_t replacementSerial_=0;
 
-        std::map<NodeId, Node>                nodes_;
+        // The node table (graph_edit.h's node edits, RFC 0049): each node's data, in the Rust or C++ as OSCAIRN_GRAPH_PLAN
+        // says, with "both" a second Rust copy compared after each change. The C++ objects stay in hosts_, keyed alike.
+        oscairn_graph_nodes* nodes_ = nullptr;
+        oscairn_graph_nodes* nodesBoth_ = nullptr;
+        struct Hosted
+        {
+            std::shared_ptr<PluginHost> host;
+            std::shared_ptr<Activity> activity;
+            std::shared_ptr<char> effectGroup; // its address is the table's group
+            std::shared_ptr<std::array<std::atomic<float>,meterChannels>> peaks;
+        };
+        std::map<NodeId, Hosted>              hosts_;
+        void put( NodeId id, const Node& node ); // into the table and hosts_
+        template<class Op> void nodeEdit( Op&& op );
+        struct oscairn_graph_node row( NodeId id ) const; // throws std::out_of_range for none
         // RFC 0021 slice 3: each shared engine's cost as the budget measures it, kept across plans.
         mutable std::map<const PluginHost*, std::shared_ptr<Activity>> engineCosts_;
         const Activity* instanceActivity( NodeId node ) const; // a sound context's shared instance's, else the node's own; null for none
-        std::map<std::pair<NodeId, NodeId>,std::shared_ptr<NoteRoute>> noteEdges_;
-        std::map<std::pair<NodeId, NodeId>,std::vector<NoteZone>> noteZones_;
-        std::set<std::pair<NodeId, NodeId>> draining_;
         // shortcut: after 2^31 notes recreate the graph; add safe ID recycling for longer lifetimes.
         uint32_t nextNoteId_=0; // audio thread; IDs are never reused within this graph
         std::map<std::pair<NodeId, uint32_t>, std::pair<NodeId, clap_id>> paramTargets_; // (source, lane) -> (target, param)
         ControlTargets controlTargets_; // see setControlTargets
 
-        std::vector<std::pair<MidiTap, std::shared_ptr<NoteRoute>>> taps_; // see setMidiTaps
-        struct HeldKeys; // a harmony's keys held at its input, kept across plans
-        std::vector<std::pair<Harmony, std::shared_ptr<HeldKeys>>> harmonies_; // see setHarmonies
         std::array<MidiMessage, maxMidiOut> midiOut_{}; // audio thread
         uint32_t midiOutCount_ = 0;
         std::atomic<Plan*> pending_{ nullptr };
@@ -644,7 +665,7 @@ namespace oscairn
         uint64_t plansCompiled_ = 0; // control thread
         std::map<NodeId, const PluginHost*> planned_; // control thread: see planned()
         std::vector<NodeId> grouped_; // control thread: see grouped()
-        void notePlanned() { planned_.clear(); for( const auto& [id, node] : nodes_ ) planned_[id] = node.host.get(); }
+        void notePlanned() { planned_.clear(); for( const auto& [id, node] : hosts_ ) planned_[id] = node.host.get(); }
         std::array<std::atomic<float>, liveGains> liveTarget_; // see setLiveGain; set to 1 by the constructor
         std::array<std::atomic<bool>, liveGains> liveJump_{};  // see setLiveGain's ramp
         std::array<float, liveGains> liveFrom_{}, liveTo_{};    // audio thread: each slot at the last block's start and this one's
