@@ -6,8 +6,17 @@ license = "AGPL-3.0-or-later"
 description = "The control layer in Rust (RFC 0049 step 4): the Session and its JSON-RPC protocol, grown section by section beside the C++"
 publish = false
 
+# The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Windows: AF_UNIX sockets as std's Unix ones, and the endpoint's DACL, at the versions the UI's lock has (ui/Cargo.toml).
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"

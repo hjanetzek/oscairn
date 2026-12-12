@@ -28,10 +28,13 @@ error messages left out (codes, data and which call fails are compared; the word
 in the order they first appear in the transcript (equal values stay equal, different ones different).
 Audio hashes are compared only with --audio, between runs on one machine.
 
-  replay.py run --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
+  replay.py run [--socket] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
       Replays each transcript through each driver: the first driver's run is compared with the
       transcript, each later one with the first, audio included (the Rust against the C++, or a
-      second run of one build for determinism).
+      second run of one build for determinism). With --socket the drivers carry each client's
+      lines over a connection of its own to a local server, which polls every connection at its own
+      ticks and closes one that sends a line past the message limit: polls, and messages past the
+      limit, are left out of the comparison, with what they answered.
   replay.py bless --driver D [--fixture KEY=PATH]... TRANSCRIPT...
       Writes into each transcript what the driver answers now, normalized, in place of its answers;
       its requests, host lines, comments and repeats stay as they are. Read the diff.
@@ -49,6 +52,8 @@ from decimal import Decimal
 MASKED = set()
 # Fields whose values are identities taken from a clock: which ones are equal is compared, not the values.
 RENAMED = {'parameterRevision'}
+# The longest message the control layer takes (JsonRpc::maxMessageBytes); a socket closes on a longer line.
+MESSAGE_BYTES = 65536
 
 
 def fixtures_of(lines):
@@ -184,10 +189,20 @@ def parse(payload, audio, names, render):
     return canonical(value, audio, names, render)
 
 
-def compare(expected, got, audio=False, limit=5):
+def over_socket(events):
+    """The events a socket replay compares: no polls, no message past the limit, nor what they answered."""
+    def kept(e):
+        said = e[4] if e[2] == b'<' else e[3]
+        return not (e[2] in (b'!', b'<') and said.startswith(b'poll ')) and not (e[2] in (b'>', b'<') and len(said) > MESSAGE_BYTES)
+    return [e for e in events if kept(e)]
+
+
+def compare(expected, got, audio=False, limit=5, socket=False):
     """The differences between two transcripts' lines, as text; empty when equal."""
     lines, numbers = unroll(expected)
     a, b = events(normalize(lines), numbers), events(normalize(got))
+    if socket:
+        a, b = over_socket(a), over_socket(b)
     out = []
     names = ({}, {})
     for i in range(max(len(a), len(b))):
@@ -236,11 +251,11 @@ def lines_of(path):
     return data.split(b'\n')[:-1] if data.endswith(b'\n') else data.split(b'\n') if data else []
 
 
-def replay(driver, fixtures, transcript):
+def replay(driver, fixtures, transcript, socket=False):
     """The driver's transcript of a replay, and its stderr."""
     with tempfile.TemporaryDirectory() as folder:
         out = os.path.join(folder, 'transcript')
-        args = [driver]
+        args = [driver] + (['--socket'] if socket else [])
         for f in fixtures:
             args += ['--fixture', f]
         proc = subprocess.run(args + [transcript], env=dict(os.environ, OSCAIRN_TRANSCRIPT=out),
@@ -274,7 +289,8 @@ def options(argv):
 
 
 def run(argv):
-    drivers, fixtures, paths = options(argv)
+    socket = '--socket' in argv
+    drivers, fixtures, paths = options([a for a in argv if a != '--socket'])
     if not drivers or not paths:
         sys.exit(__doc__)
     failed = 0
@@ -284,12 +300,12 @@ def run(argv):
         first = None
         problems = []
         for n, driver in enumerate(drivers):
-            got, error = replay(driver, fixtures, path)
+            got, error = replay(driver, fixtures, path, socket)
             if error:
                 problems.append(f'run {n + 1}: {error.strip()}')
             against, audio = (recorded, False) if first is None else (first, True)
             problems += [f'run {n + 1} against {"the transcript" if first is None else "run 1"}: {d}'
-                         for d in compare(against, got, audio)]
+                         for d in compare(against, got, audio, socket=socket)]
             first = got if first is None else first
         print(f'{"ok" if not problems else "DIFFERS"}: {name}')
         for p in problems:
@@ -412,6 +428,13 @@ def self_test():
         failures.append(f'a Windows path in its extended form: should compare equal, got {d}')
     if not compare(base, changed(b'0123456789abcdef', b'fedcba9876543210'), audio=True):
         failures.append('an audio hash with --audio: should differ, compared equal')
+    # Over sockets: the server's polls, at its own ticks, and a message past the limit (no answer, the connection closed) are left out.
+    long = b'> {"x":"' + b'a' * (MESSAGE_BYTES + 1 - 8) + b'"}'  # one byte past the limit
+    sockets = [l for l in base if not l.startswith(b'2')] + [b'2! poll 1', b'2< []', b'2! poll 2', b'2< []']
+    if d := compare(base + [long, b'< {"error":{"code":-32006}}'], sockets, socket=True):
+        failures.append(f'polls and a message past the limit, over sockets: should compare equal, got {d}')
+    if not compare(base, changed(b'"key":60', b'"key":61'), socket=True) or not compare(base, base[:5] + base[6:], socket=True):
+        failures.append('a request or a response missing, over sockets: should differ, compared equal')
     # Repeats: written once, compared as written out; bless fills answers in and keeps the repeat.
     once = [b'! session 48000 512', b'! repeat 3', b'> {"id":1}', b'< {"r":1}', b'! end', b'> {"id":2}', b'< {"r":2}']
     out = [b'! session 48000 512'] + [b'> {"id":1}', b'< {"r":1}'] * 3 + [b'> {"id":2}', b'< {"r":2}']
@@ -433,7 +456,7 @@ def self_test():
         pass
     for f in failures:
         print('FAIL: ' + f)
-    print(f'{len(same) + len(differ) + 7 - len(failures)} of {len(same) + len(differ) + 7} comparison checks pass')
+    print(f'{len(same) + len(differ) + 9 - len(failures)} of {len(same) + len(differ) + 9} comparison checks pass')
     return 1 if failures else 0
 
 

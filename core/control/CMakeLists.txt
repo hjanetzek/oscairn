@@ -138,7 +138,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 # The protocol cases of json_rpc.py and json_rpc.cpp moved there (json_protocol, pads, budget, assignments, roland_next_boot).
 add_executable(oscairn-replay tests/replay.cpp)
 target_include_directories(oscairn-replay PRIVATE ../clap-host/tests)
-target_link_libraries(oscairn-replay PRIVATE oscairn_control_json)
+target_link_libraries(oscairn-replay PRIVATE oscairn_control_socket oscairn_local_transport) # --socket's server and connections
 target_compile_options(oscairn-replay PRIVATE "${oscairn_warnings}")
 # RFC 0049 step 4: the control layer in Rust (rust/, the oscairn-control crate), grown section by section beside the C++.
 # OSCAIRN_CONTROL picks the one control-replay replays: cpp (the default) over every transcript, or rust over those its
@@ -183,7 +183,11 @@ if(Python3_Interpreter_FOUND)
             --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> ${control_rust_transcripts})
         add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
-        set_tests_properties(control-replay-rust control-envelope-fuzz PROPERTIES TIMEOUT 120)
+        # The same over sockets: each client a connection of its own to the server of each layer (replay.py run --socket).
+        add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket
+            --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> ${control_rust_transcripts})
+        set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
     set_tests_properties(control-replay PROPERTIES TIMEOUT 60)
