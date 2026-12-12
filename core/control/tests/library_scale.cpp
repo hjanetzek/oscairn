@@ -8,6 +8,7 @@
 // item run with its timing gate is for optimized builds.
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "oscairn/plugin_host.h"
 #include "oscairn/assets.h"
 #include "../../plugin-host/src/StateFiles.h"
@@ -73,7 +74,7 @@ int main(int argc, char** argv)
             write(stage.path / "Types/com.example.scale/track.json", R"({"format":"oscairn.type","version":1,"id":"com.example.scale.track","name":"Track","plural":"Tracks",
                 "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"ScaleTracks","identity":"content"})");
             Package p; p.id = "com.example.scale"; p.name = "Scale"; p.kind = "library";
-            writePackage(temp.path / "Scale.olib", p, stage.path);
+            test::writeLibrary4(temp.path / "Scale.olib", p, stage.path);
         }
         fs::create_directories(home);
         ::setenv("OSCAIRN_DATA_HOME", home.c_str(), 1);

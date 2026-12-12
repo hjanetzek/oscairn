@@ -11,8 +11,10 @@
 //   oscairn-sample-packs-test FIXTURE.clap SAMPLEPACK_CLI TYPES_FOLDER
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include "../../engine/tests/sample_source.h"
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -47,7 +49,7 @@ namespace
             fs::create_directories((stage / name).parent_path()); fs::copy_file(f, stage / name);
             p.contents.push_back(name);
         }
-        writePackage(file, p, stage);
+        test::writeLibrary4(file, p, stage);
     }
     // What the fixture says it decoded, by sample id: "<frames> <hash>".
     std::map<std::string, std::string> decoded(const fs::path& report)
@@ -87,7 +89,7 @@ int main(int argc, char** argv)
             const auto stage = temp.path / "types.stage";
             fs::create_directories(stage / "Types"); fs::copy(types, stage / "Types" / "org.oscairn.sample-types", fs::copy_options::recursive);
             Package p; p.id = "org.oscairn.sample-types"; p.name = "Sample pack types"; p.kind = "library";
-            writePackage(typesArchive, p, stage);
+            test::writeLibrary4(typesArchive, p, stage);
         }
         const auto content = temp.path / "content.olib", more = temp.path / "more.olib";
         archive(content, types, {s[1].pack, s[0].pack, waveFile, s[2].pack, s[3].pack});
@@ -99,21 +101,22 @@ int main(int argc, char** argv)
         {
             device(temp.path / "z");
             Session z(48000, 64);
-            // As an unpacked package folder: writePackage packs only the folders of types it knows.
-            const auto bare = temp.path / "bare";
+            const auto stage = temp.path / "bare.stage", bare = temp.path / "bare.olib";
             const auto name = "Samples/" + s[0].pack.filename().string();
-            fs::create_directories(bare / "Samples"); fs::copy_file(s[0].pack, bare / name);
-            Package p; p.id = "bare"; p.name = "bare"; p.kind = "library"; p.files[name] = assets::sha256File(bare / name);
+            fs::create_directories(stage / "Samples"); fs::copy_file(s[0].pack, stage / name);
+            Package p; p.id = "bare"; p.name = "bare"; p.kind = "library";
             p.packageDependencies = {{"org.oscairn.sample-types", "1.0.0"}};
-            std::ofstream(bare / "library.json", std::ios::binary) << manifestJson(p);
+            test::writeLibrary4(bare, p, stage);
             const auto why = refusal([&] { z.installArchive(bare.string(), true); });
             check(why.find("no item type this device knows") != std::string::npos && why.find("org.oscairn.sample-types 1.0.0") != std::string::npos,
                   "without the types package, a sample package is refused naming it: " + why);
             z.installArchive(typesArchive.string(), true);
             const auto done = z.installArchive(bare.string(), true);
             check(z.assets().samples().find(s[0].id) && done.notes.empty(), "with it, the sample package installs: " + (done.notes.empty() ? std::string() : done.notes[0]));
-            check(refusal([&] { z.uninstallLibrary("org.oscairn.sample-types"); }).find("needed by bare") != std::string::npos, "and the types package stays while it is needed");
-            z.uninstallLibrary("bare"); z.uninstallLibrary("org.oscairn.sample-types");
+            // A package with parts (RFC 0050) is removed as a package.
+            const auto kept = refusal([&] { z.uninstallPackage("org.oscairn.sample-types", {}, {}, false, false); });
+            check(kept.find("used by bare") != std::string::npos, "and the types package stays while it is needed: " + kept);
+            z.uninstallPackage("bare", {}, {}, false, false); z.uninstallPackage("org.oscairn.sample-types", {}, {}, false, false);
         }
         std::string sound;
         {
@@ -127,8 +130,11 @@ int main(int argc, char** argv)
             check(refusal([&] { addItemType(readItemType(head + R"("recognize":{"extensions":[".osp"]},"storage":"content","identity":"content","handler":"sample"})")); }).find("kept by its handler") != std::string::npos, "two types never name one handler");
             a.installArchive(content.string(), false);
             check(held(a) == 4, "four samples installed");
+            // The archive's order is its listing's, by path (RFC 0050): the samples' files are named by their IDs.
+            std::vector<const ss::Sample*> listed{&s[1], &s[0], &s[2], &s[3]};
+            std::sort(listed.begin(), listed.end(), [](const auto* x, const auto* y) { return x->pack.filename() < y->pack.filename(); });
             uint64_t last = 0; bool ordered = true;
-            for(const auto* x : {&s[1], &s[0], &s[2], &s[3]}) { const auto at = a.assets().samples().find(x->id); ordered = ordered && at && at->offset > last; last = at ? at->offset : last; }
+            for(const auto* x : listed) { const auto at = a.assets().samples().find(x->id); ordered = ordered && at && at->offset > last; last = at ? at->offset : last; }
             check(ordered, "in the archive's order");
             check(fs::exists(a.assets().waveforms().path(wave)), "the waveform installed");
             const auto size = bytes(a);
