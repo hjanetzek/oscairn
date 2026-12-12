@@ -2,7 +2,7 @@
 //
 // For the tests: a library package of format 4 (RFC 0050), written through the Rust writer
 // (writePackage4), in place of version 3's writePackage. `root`'s files become one required library
-// part with the package's ID, version 1 and name, listing `p`'s items; `p`'s package dependencies
+// part with the package's ID, `version` and name, listing `p`'s items; `p`'s package dependencies
 // are the package's. Signed whole by `key` when given.
 #pragma once
 #include "oscairn/package.h"
@@ -23,7 +23,7 @@ namespace oscairn::test
         return out + '"';
     }
 
-    inline void writeLibrary4(const std::filesystem::path& archive, const Package& p, const std::filesystem::path& root, const signing::Key* key = nullptr)
+    inline void writeLibrary4(const std::filesystem::path& archive, const Package& p, const std::filesystem::path& root, const signing::Key* key = nullptr, const std::string& version = "1")
     {
         std::string items, needs;
         for(const auto& i : p.items)
@@ -35,9 +35,9 @@ namespace oscairn::test
         }
         for(const auto& d : p.packageDependencies) needs += (needs.empty() ? "" : ",") + ("{\"id\":" + jsonText(d.id) + ",\"version\":" + jsonText(d.version) + "}");
         // The listing and installed size are placeholders: the writer fills them in from the folder.
-        const auto manifest = "{\"format\":\"oscairn.package\",\"version\":4,\"id\":" + jsonText(p.id) + ",\"name\":" + jsonText(p.name) + ",\"release\":\"1\"" +
+        const auto manifest = "{\"format\":\"oscairn.package\",\"version\":4,\"id\":" + jsonText(p.id) + ",\"name\":" + jsonText(p.name) + ",\"release\":" + jsonText(version) +
                               (needs.empty() ? "" : ",\"dependencies\":{\"packages\":[" + needs + "]}") + ",\"plugins\":[],\"parts\":[{\"kind\":\"library\",\"role\":\"required\",\"id\":" +
-                              jsonText(p.id) + ",\"version\":\"1\",\"name\":" + jsonText(p.name) + ",\"listing\":{\"sha256\":\"" + std::string(63, '0') + "1\",\"size\":1},\"installed\":1,\"items\":[" + items + "]}]}";
+                              jsonText(p.id) + ",\"version\":" + jsonText(version) + ",\"name\":" + jsonText(p.name) + ",\"listing\":{\"sha256\":\"" + std::string(63, '0') + "1\",\"size\":1},\"installed\":1,\"items\":[" + items + "]}]}";
         writePackage4(archive, manifest, {root}, key);
     }
 }
