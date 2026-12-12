@@ -4,12 +4,14 @@
 //! it answers is recorded through OSCAIRN_TRANSCRIPT, which replay.py sets and then compares.
 //!   oscairn-replay-rust [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-
 //! With "-" the lines come from stdin and each answer also goes to stdout, one line per line that
-//! has one. Host lines the Rust Session cannot do yet (startup, render) stop the replay with an error.
+//! has one. Host lines the Rust Session cannot do yet (repeat, env) stop the replay with an error.
 //! With --socket each client is a connection of its own to a LocalServer in this process, as
 //! replay.cpp's --socket (which says what a socket cannot carry and how replay.py compares it).
 
+
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
+use oscairn_control::session::SessionAudio;
 use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -75,6 +77,7 @@ impl Sockets {
 struct Replay {
     fixtures: BTreeMap<String, String>, // KEY: its path, written "<KEY>" in the transcript
     session: Option<Session>,
+    audio: Option<SessionAudio>,
     clients: BTreeMap<u32, JsonRpc>,
     sockets: Option<Sockets>,
     live: bool,
@@ -102,6 +105,34 @@ impl Replay {
     fn client(&mut self, n: u32) -> Result<(&mut Session, &mut JsonRpc), String> {
         let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
         Ok((session, self.clients.entry(n).or_default()))
+    }
+    /// `blocks` blocks of `length` frames, each between two control ticks: whether all were silent, and an FNV-1a hash
+    /// of their samples' bits, left then right, block by block.
+    fn render(&mut self, blocks: u32, length: u32) -> Result<(), String> {
+        let (Some(session), Some(audio)) = (self.session.as_mut(), self.audio.as_mut()) else { return Err("no '! session' line before this one".into()) };
+        if length == 0 || length > session.frames {
+            return Err("render: frames beyond the session's block".into());
+        }
+        let (mut left, mut right) = (vec![0f32; length as usize], vec![0f32; length as usize]);
+        let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
+        let mut silent = true;
+        for _ in 0..blocks {
+            session.service();
+            if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
+                return Err("render failed".into());
+            }
+            session.service();
+            for x in left.iter().chain(&right) {
+                silent = silent && x.abs() <= 1e-6;
+                for b in x.to_bits().to_le_bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        let reply = format!(r#"{{"silent":{silent},"hash":"{hash:016x}"}}"#);
+        mark(format!("< {reply}").as_bytes());
+        self.answer(&reply);
+        Ok(())
     }
     fn line(&mut self, text: &[u8]) -> Result<(), String> {
         if text.is_empty() || text.first() == Some(&b'#') {
@@ -176,13 +207,31 @@ impl Replay {
                 if self.session.is_some() || rate <= 0.0 || frames == 0 {
                     return Err("one session, with a rate and a block size".into());
                 }
-                self.session = Some(Session::new(rate, frames));
+                let mut session = Session::new(rate, frames)?;
+                self.audio = session.take_audio();
+                self.session = Some(session);
                 mark(text);
                 if let Some(sockets) = &mut self.sockets {
                     sockets.server.listen(&sockets.path).map_err(|e| e.to_string())?;
                 }
             }
-            word @ ("startup" | "render") => return Err(format!("'! {word}' is not in the Rust control layer yet (RFC 0049 step 4)")),
+            "startup" => {
+                // As an engine starts: a node played from the notes in, into the output, committed.
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let (name, path) = line.get(8..).and_then(|rest| rest.split_once(' ')).ok_or("startup NAME PATH")?;
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let node = session.add(name, path)?;
+                session.connect_notes(oscairn_control::session::GRAPH_INPUT, node)?;
+                session.connect_audio(node, oscairn_control::session::GRAPH_OUTPUT)?;
+                session.commit()?;
+                mark(format!("! {line}").as_bytes());
+            }
+            "render" => {
+                let blocks: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let length: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                mark(text);
+                self.render(blocks, length)?;
+            }
             _ => return Err("unknown host line".into()),
         }
         Ok(())
@@ -296,6 +345,7 @@ fn run() -> i32 {
     }
     r.clients.clear();
     r.sockets = None;
+    r.audio = None;
     r.session = None;
     let _ = std::fs::remove_dir_all(&data);
     if socket {

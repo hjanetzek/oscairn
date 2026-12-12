@@ -13,6 +13,7 @@ mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
+pub mod graph;
 mod notes;
 #[cfg(feature = "package")]
 mod package;
@@ -26,7 +27,7 @@ mod worker_host;
 
 use audio::{Audio, Bus};
 use bindings::*;
-use event::Event;
+pub use event::Event;
 use notes::{Key, Notes, Rendered, SoundContext, Source, Step, Timing, VoiceNote};
 use route::{NoteRoute, Zones};
 use run::{Block, Control, HarmonySource, Run, Tap};

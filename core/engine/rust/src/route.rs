@@ -150,6 +150,15 @@ impl Zones {
     pub(crate) fn every_note(part: u32) -> Zones {
         Zones { zones: [Zone { low_key: 0, high_key: 127, low_velocity: 0.0, high_velocity: 1.0, channels: 0xffff, curve: 1.0, sources: !0, max_notes: 128, part, priority: 5, ..Zone::default() }; 8], count: 1 }
     }
+    /// A connection's zones, as Graph::compile copies them into a NoteZones (at most eight).
+    pub(crate) fn of(list: &[Zone]) -> Zones {
+        let mut zones = Zones::default();
+        for (to, from) in zones.zones.iter_mut().zip(list) {
+            *to = *from;
+        }
+        zones.count = list.len().min(8);
+        zones
+    }
 }
 
 impl Zones {
