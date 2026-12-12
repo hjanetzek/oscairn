@@ -47,11 +47,11 @@ unsafe impl Sync for Held {}
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Note {
-    from: u32,
-    to: u32,
-    ledger: *mut NoteRoute,
-    zones: *const Zone,
-    zone_count: u32,
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) ledger: *mut NoteRoute,
+    pub(crate) zones: *const Zone,
+    pub(crate) zone_count: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -147,18 +147,18 @@ impl Notes {
     }
 }
 
-unsafe extern "C" fn create() -> *mut Notes {
+pub(crate) unsafe extern "C" fn create() -> *mut Notes {
     let mut n = Notes::default();
     n.listed();
     Box::into_raw(Box::new(n))
 }
-unsafe extern "C" fn destroy(n: *mut Notes) {
+pub(crate) unsafe extern "C" fn destroy(n: *mut Notes) {
     if !n.is_null() {
         // SAFETY: made by create or save, destroyed once.
         drop(unsafe { Box::from_raw(n) });
     }
 }
-unsafe extern "C" fn connect(n: *mut Notes, from: u32, to: u32, zones: *const Zone, count: u32, ports: u32, clap: u16, fade_frames: u32) {
+pub(crate) unsafe extern "C" fn connect(n: *mut Notes, from: u32, to: u32, zones: *const Zone, count: u32, ports: u32, clap: u16, fade_frames: u32) {
     // SAFETY: graph_edit.h's contract.
     let (n, zones) = unsafe { (&mut *n, copied(zones, count)) };
     n.edges.entry((from, to)).or_insert_with(|| Arc::new(Ledger::new(ports, clap, fade_frames)));
@@ -288,11 +288,11 @@ unsafe extern "C" fn set_harmonies(n: *mut Notes, harmonies: *const HarmonyStage
     n.harmonies = taken;
     n.listed();
 }
-unsafe extern "C" fn connections(n: *const Notes, data: *mut *const Note) -> u32 {
+pub(crate) unsafe extern "C" fn connections(n: *const Notes, data: *mut *const Note) -> u32 {
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).list }, data)
 }
-unsafe extern "C" fn draining(n: *const Notes, pairs: *mut *const u32) -> u32 {
+pub(crate) unsafe extern "C" fn draining(n: *const Notes, pairs: *mut *const u32) -> u32 {
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).draining_list }, pairs) / 2
 }
@@ -304,13 +304,13 @@ unsafe extern "C" fn harmonies(n: *const Notes, data: *mut *const HarmonyStaged)
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).harmony_list }, data)
 }
-unsafe extern "C" fn hold(n: *const Notes) -> *mut Hold {
+pub(crate) unsafe extern "C" fn hold(n: *const Notes) -> *mut Hold {
     // SAFETY: graph_edit.h's contract.
     let n = unsafe { &*n };
     let ledgers = n.edges.values().chain(n.taps.iter().map(|t| &t.2)).cloned().collect();
     Box::into_raw(Box::new(Hold { _ledgers: ledgers, _held: n.harmonies.iter().map(|h| h.3.clone()).collect() }))
 }
-unsafe extern "C" fn release(h: *mut Hold) {
+pub(crate) unsafe extern "C" fn release(h: *mut Hold) {
     if !h.is_null() {
         // SAFETY: made by hold, released once.
         drop(unsafe { Box::from_raw(h) });
