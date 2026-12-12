@@ -46,6 +46,7 @@
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
 #include "oscairn/layout.h"
+#include "library_package4.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include <algorithm>
 #include <cmath>
@@ -157,20 +158,22 @@ namespace
             if(f.extension() != ".osp" && f.extension() != ".owf") throw std::runtime_error("--asset " + name + ": only samples (.osp) and waveforms (.owf) are supported, not " + f.filename().string());
             const auto entry = std::string(f.extension() == ".osp" ? "Samples/" : "Waveforms/") + f.filename().string();
             fs::create_directories((stage / entry).parent_path()); fs::copy_file(f, stage / entry);
-            p.contents.push_back(entry);
         }
-        writePackage(archive, p, stage);
+        test::writeLibrary4(archive, p, stage);
     }
     // The plugin as a plugin package, as oscairn-sign plugin-package makes one (its license is a stand-in: only this check installs it).
     void pluginPackage(const fs::path& archive, const std::string& plugin, const std::string& id, const std::string& version, const fs::path& stage)
     {
+        // Format 4 (RFC 0050): one build part for this platform, the bundle at the top of its folder.
         const fs::path build = plugin;
-        const auto inside = fs::path("Plugins") / "clap" / pluginFolderName(id, version) / platform() / build.filename();
-        fs::create_directories((stage / inside).parent_path());
-        fs::copy(build, stage / inside, fs::copy_options::recursive);
-        Package p; p.kind = "plugin"; p.id = id; p.name = id; p.license = "MIT";
-        p.plugins.push_back({"clap", id, version, id, {{platform(), inside.generic_string(), bundleDigest(build), {}, 0, 0}}});
-        writePackage(archive, p, stage);
+        fs::create_directories(stage);
+        fs::copy(build, stage / build.filename(), fs::copy_options::recursive);
+        using test::jsonText;
+        const auto plugin4 = "{\"format\":\"clap\",\"id\":" + jsonText(id) + ",\"version\":" + jsonText(version);
+        writePackage4(archive, "{\"format\":\"oscairn.package\",\"version\":4,\"id\":" + jsonText(id) + ",\"name\":" + jsonText(id) + ",\"release\":" + jsonText(version) +
+                      ",\"license\":\"MIT\",\"plugins\":[" + plugin4 + ",\"name\":" + jsonText(id) + "}],\"parts\":[{\"kind\":\"build\",\"role\":\"required\",\"platform\":" + jsonText(platform()) +
+                      ",\"license\":\"MIT\",\"listing\":{\"sha256\":\"" + std::string(63, '0') + "1\",\"size\":1},\"installed\":1,\"builds\":[" + plugin4 + ",\"path\":" +
+                      jsonText(build.filename().generic_string()) + ",\"sha256\":" + jsonText(bundleDigest(build)) + ",\"signatures\":[]}]}]}", {stage});
     }
     // Opened without a stand-in: the plugin itself, not a silent placeholder.
     void opened(Session& s, const std::string& what)
