@@ -262,7 +262,7 @@ if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (
 add_executable(oscairn-archives-test tests/archives.cpp)
 target_include_directories(oscairn-archives-test SYSTEM PRIVATE third_party)
 target_link_libraries(oscairn-archives-test PRIVATE oscairn_control)
-add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
+add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> "${package_sign}" $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
