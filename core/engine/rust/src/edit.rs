@@ -34,36 +34,36 @@ const HARMONY: i32 = 14;
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct Endpoint {
-    node: u32,
-    port: u32,
-    channel: u32,
+    pub(crate) node: u32,
+    pub(crate) port: u32,
+    pub(crate) channel: u32,
 }
 /// oscairn_graph_route (AudioConnection's layout).
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Route {
-    from: Endpoint,
-    to: Endpoint,
-    channels: u32,
-    gain: f64,
-    live: [u8; 4],
+    pub(crate) from: Endpoint,
+    pub(crate) to: Endpoint,
+    pub(crate) channels: u32,
+    pub(crate) gain: f64,
+    pub(crate) live: [u8; 4],
 }
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Port {
-    id: u32,
-    channels: u32,
+    pub id: u32,
+    pub channels: u32,
 }
 #[repr(C)]
 pub struct Facts {
-    context: *mut c_void,
-    exists: unsafe extern "C" fn(*mut c_void, u32) -> bool,
-    ports: unsafe extern "C" fn(*mut c_void, u32, bool, *mut Port, u32) -> u32,
-    main_ports: unsafe extern "C" fn(*mut c_void, u32, bool, *mut u32, u32) -> u32,
-    rings_out: unsafe extern "C" fn(*mut c_void, u32) -> bool,
-    channels: unsafe extern "C" fn(*mut c_void, u32, bool) -> u32,
-    retiring: unsafe extern "C" fn(*mut c_void, u32) -> bool,
-    note_ports: unsafe extern "C" fn(*mut c_void, u32, bool) -> u32,
+    pub(crate) context: *mut c_void,
+    pub(crate) exists: unsafe extern "C" fn(*mut c_void, u32) -> bool,
+    pub(crate) ports: unsafe extern "C" fn(*mut c_void, u32, bool, *mut Port, u32) -> u32,
+    pub(crate) main_ports: unsafe extern "C" fn(*mut c_void, u32, bool, *mut u32, u32) -> u32,
+    pub(crate) rings_out: unsafe extern "C" fn(*mut c_void, u32) -> bool,
+    pub(crate) channels: unsafe extern "C" fn(*mut c_void, u32, bool) -> u32,
+    pub(crate) retiring: unsafe extern "C" fn(*mut c_void, u32) -> bool,
+    pub(crate) note_ports: unsafe extern "C" fn(*mut c_void, u32, bool) -> u32,
 }
 #[repr(C)]
 pub struct Tap {
@@ -357,18 +357,18 @@ pub(crate) unsafe fn slice<'a, T>(data: *const T, count: u32) -> &'a [T] {
     }
 }
 
-unsafe extern "C" fn create(inputs: *const Port, ni: u32, outputs: *const Port, no: u32) -> *mut Routes {
+pub(crate) unsafe extern "C" fn create(inputs: *const Port, ni: u32, outputs: *const Port, no: u32) -> *mut Routes {
     // SAFETY: graph_edit.h's contract.
     let (inputs, outputs) = unsafe { (slice(inputs, ni).to_vec(), slice(outputs, no).to_vec()) };
     let sum = |p: &[Port]| p.iter().fold(0u32, |a, p| a.wrapping_add(p.channels));
     let (input_channels, output_channels) = (sum(&inputs), sum(&outputs));
     Box::into_raw(Box::new(Routes { routes: Vec::new(), inputs, outputs, input_channels, output_channels }))
 }
-unsafe extern "C" fn destroy(routes: *mut Routes) {
+pub(crate) unsafe extern "C" fn destroy(routes: *mut Routes) {
     // SAFETY: made by create, used by nothing else now.
     drop(unsafe { Box::from_raw(routes) });
 }
-unsafe extern "C" fn get(routes: *const Routes, data: *mut *const Route) -> u32 {
+pub(crate) unsafe extern "C" fn get(routes: *const Routes, data: *mut *const Route) -> u32 {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         *data = (*routes).routes.as_ptr();
@@ -379,7 +379,7 @@ unsafe extern "C" fn set(routes: *mut Routes, data: *const Route, count: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes = slice(data, count).to_vec() };
 }
-unsafe extern "C" fn connect(routes: *mut Routes, facts: *const Facts, data: *const Route, count: u32) -> i32 {
+pub(crate) unsafe extern "C" fn connect(routes: *mut Routes, facts: *const Facts, data: *const Route, count: u32) -> i32 {
     // SAFETY: graph_edit.h's contract.
     unsafe { code((*routes).connect(&*facts, slice(data, count))) }
 }
@@ -471,7 +471,7 @@ unsafe extern "C" fn ring_out_routes(routes: *const Routes, node: u32) -> u64 {
 fn no_routes() -> Routes {
     Routes { routes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), input_channels: 0, output_channels: 0 }
 }
-unsafe extern "C" fn check_notes(facts: *const Facts, from: u32, to: u32, zones: *const Zone, count: u32) -> i32 {
+pub(crate) unsafe extern "C" fn check_notes(facts: *const Facts, from: u32, to: u32, zones: *const Zone, count: u32) -> i32 {
     // SAFETY: graph_edit.h's contract.
     let (f, zones) = unsafe { (&*facts, slice(zones, count)) };
     let none = no_routes();

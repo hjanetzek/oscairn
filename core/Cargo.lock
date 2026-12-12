@@ -201,6 +201,11 @@ dependencies = [
 [[package]]
 name = "oscairn-control"
 version = "0.1.0"
+dependencies = [
+ "clap-sys",
+ "oscairn-clap-host",
+ "oscairn-engine-core",
+]
 
 [[package]]
 name = "oscairn-engine-core"

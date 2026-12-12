@@ -15,182 +15,192 @@ const MAX_GROUP_ROUTES: u32 = 64; // PluginHost::maxGroupRoutes
 const BAD_CHANNELS: u32 = 0xFFFF_FFFF;
 
 #[derive(Default, Clone, Copy)]
-struct Port {
-    id: u32,
-    channels: u32,
+pub(crate) struct Port {
+    pub(crate) id: u32,
+    pub(crate) channels: u32,
 }
 #[derive(Default)]
-struct Param {
-    id: u32,
-    minimum: f64,
-    maximum: f64,
-    stepped: bool,
-    readonly: bool,
+pub(crate) struct Param {
+    pub(crate) id: u32,
+    pub(crate) minimum: f64,
+    pub(crate) maximum: f64,
+    pub(crate) stepped: bool,
+    pub(crate) readonly: bool,
 }
 #[derive(Default)]
-struct Node {
-    id: u32,
-    host: u32,
-    group: u32,
-    retiring: bool,
-    audio_inputs: u32,
-    audio_outputs: u32,
-    inputs: Vec<Port>,
-    outputs: Vec<Port>,
-    rings_out: bool,
-    context: bool,
-    engine: u32,
-    bus: u32,
-    channel: u16,
-    engine_inputs: u32,
-    engine_outputs: u32,
-    engine_buses: Vec<u32>,
-    lane: u32,
-    groupable: bool,
-    late: bool,
-    params: Vec<Param>,
+pub(crate) struct Node {
+    pub(crate) id: u32,
+    pub(crate) host: u32,
+    pub(crate) group: u32,
+    pub(crate) retiring: bool,
+    pub(crate) audio_inputs: u32,
+    pub(crate) audio_outputs: u32,
+    pub(crate) inputs: Vec<Port>,
+    pub(crate) outputs: Vec<Port>,
+    pub(crate) rings_out: bool,
+    pub(crate) context: bool,
+    pub(crate) engine: u32,
+    pub(crate) bus: u32,
+    pub(crate) channel: u16,
+    pub(crate) engine_inputs: u32,
+    pub(crate) engine_outputs: u32,
+    pub(crate) engine_buses: Vec<u32>,
+    pub(crate) lane: u32,
+    pub(crate) groupable: bool,
+    pub(crate) late: bool,
+    pub(crate) params: Vec<Param>,
 }
 #[derive(Default, Clone, Copy)]
-struct Endpoint {
-    node: u32,
-    port: u32,
-    channel: u32,
+pub(crate) struct Endpoint {
+    pub(crate) node: u32,
+    pub(crate) port: u32,
+    pub(crate) channel: u32,
 }
 #[derive(Default)]
-struct Route {
-    from: Endpoint,
-    to: Endpoint,
-    channels: u32,
-    gain: f64,
-    live: [u8; 4],
+pub(crate) struct Route {
+    pub(crate) from: Endpoint,
+    pub(crate) to: Endpoint,
+    pub(crate) channels: u32,
+    pub(crate) gain: f64,
+    pub(crate) live: [u8; 4],
 }
 #[derive(Default)]
-struct NoteEdge {
-    from: u32,
-    to: u32,
-    route: u32,
-    zones: u32,
-    part: u32,
-    draining: bool,
+pub(crate) struct NoteEdge {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) route: u32,
+    pub(crate) zones: u32,
+    pub(crate) part: u32,
+    pub(crate) draining: bool,
 }
 #[derive(Default)]
-struct Mapping {
-    source: u32,
-    lane: u32,
-    target: u32,
-    param: u32,
+pub(crate) struct Mapping {
+    pub(crate) source: u32,
+    pub(crate) lane: u32,
+    pub(crate) target: u32,
+    pub(crate) param: u32,
 }
 #[derive(Default)]
-struct ControlTarget {
-    target: u32,
-    param: u32,
+pub(crate) struct ControlTarget {
+    pub(crate) target: u32,
+    pub(crate) param: u32,
 }
 #[derive(Default)]
-struct ControlLane {
-    source: u32,
-    lane: u32,
-    targets: Vec<ControlTarget>,
+pub(crate) struct ControlLane {
+    pub(crate) source: u32,
+    pub(crate) lane: u32,
+    pub(crate) targets: Vec<ControlTarget>,
 }
 #[derive(Default)]
-struct Input {
-    ramped: bool,
-    worker_groups: bool,
-    worker_rest: u8,
-    max_frames: u32,
-    layout_inputs: Vec<Port>,
-    layout_outputs: Vec<Port>,
-    nodes: Vec<Node>,
-    routes: Vec<Route>,
-    notes: Vec<NoteEdge>,
-    mappings: Vec<Mapping>,
-    controls: Vec<ControlLane>,
-    taps: Vec<u32>,
-    harmonies: Vec<Vec<u32>>,
+pub(crate) struct Input {
+    pub(crate) ramped: bool,
+    pub(crate) worker_groups: bool,
+    pub(crate) worker_rest: u8,
+    pub(crate) max_frames: u32,
+    pub(crate) layout_inputs: Vec<Port>,
+    pub(crate) layout_outputs: Vec<Port>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) routes: Vec<Route>,
+    pub(crate) notes: Vec<NoteEdge>,
+    pub(crate) mappings: Vec<Mapping>,
+    pub(crate) controls: Vec<ControlLane>,
+    pub(crate) taps: Vec<u32>,
+    pub(crate) harmonies: Vec<Vec<u32>>,
 }
 
 #[derive(Default, Clone, Copy)]
-struct AudioRoute {
-    source: i32,
-    from: u32,
-    to: u32,
-    gain: f32,
-    live: [u8; 4],
+pub(crate) struct AudioRoute {
+    pub(crate) source: i32,
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) gain: f32,
+    pub(crate) live: [u8; 4],
 }
-struct Context {
-    node: u32,
-    channel: i16,
-    offset: u32,
-    channels: u32,
+pub(crate) struct Context {
+    pub(crate) node: u32,
+    pub(crate) channel: i16,
+    pub(crate) offset: u32,
+    pub(crate) channels: u32,
 }
-struct NoteSource {
-    step: i32,
-    edge: u32,
-    draining: bool,
-    peers: Vec<u32>,
-    channel: i16,
+pub(crate) struct NoteSource {
+    pub(crate) step: i32,
+    pub(crate) edge: u32,
+    pub(crate) draining: bool,
+    pub(crate) peers: Vec<u32>,
+    pub(crate) channel: i16,
 }
-struct LaneRoute {
-    lane: u32,
-    target: i32,
-    param: u32,
-    minimum: f64,
-    maximum: f64,
-    stepped: bool,
-    notes: i16,
-    channel: i16,
-    control: i32,
+pub(crate) struct LaneRoute {
+    pub(crate) lane: u32,
+    pub(crate) target: i32,
+    pub(crate) param: u32,
+    pub(crate) minimum: f64,
+    pub(crate) maximum: f64,
+    pub(crate) stepped: bool,
+    pub(crate) notes: i16,
+    pub(crate) channel: i16,
+    pub(crate) control: i32,
 }
-struct Fused {
-    source: i32,
-    from: u32,
-    to: u32,
-    gain: f32,
-    live: [u8; 4],
-    first: bool,
+pub(crate) struct Fused {
+    pub(crate) source: i32,
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) gain: f32,
+    pub(crate) live: [u8; 4],
+    pub(crate) first: bool,
 }
-struct Link {
-    step: u32,
-    gain: f32,
-}
-#[derive(Default)]
-struct Step {
-    node: u32,
-    shared: bool,
-    audio_inputs: u32,
-    audio_outputs: u32,
-    ring_out: bool,
-    contexts: Vec<Context>,
-    notes: Vec<NoteSource>,
-    harmony: i32,
-    routes: Vec<LaneRoute>,
-    lanes_in: bool,
-    lane: u32,
-    in_process: bool,
-    late: bool,
-    may_rest: bool,
-    fused: Vec<Fused>,
-    sources: Vec<AudioRoute>,
-    next: Vec<Link>,
+pub(crate) struct Link {
+    pub(crate) step: u32,
+    pub(crate) gain: f32,
 }
 #[derive(Default)]
-struct Output {
-    costs: Vec<u32>,
-    steps: Vec<Step>,
-    waves: Vec<u32>,
-    grouped: Vec<u32>,
-    outputs: Vec<AudioRoute>,
-    taps: Vec<(u32, i32)>,
-    controls: Vec<(u32, u32)>,
-    lanes: u32,
+pub(crate) struct Step {
+    pub(crate) node: u32,
+    pub(crate) shared: bool,
+    pub(crate) audio_inputs: u32,
+    pub(crate) audio_outputs: u32,
+    pub(crate) ring_out: bool,
+    pub(crate) contexts: Vec<Context>,
+    pub(crate) notes: Vec<NoteSource>,
+    pub(crate) harmony: i32,
+    pub(crate) routes: Vec<LaneRoute>,
+    pub(crate) lanes_in: bool,
+    pub(crate) lane: u32,
+    pub(crate) in_process: bool,
+    pub(crate) late: bool,
+    pub(crate) may_rest: bool,
+    pub(crate) fused: Vec<Fused>,
+    pub(crate) sources: Vec<AudioRoute>,
+    pub(crate) next: Vec<Link>,
+}
+#[derive(Default)]
+pub(crate) struct Output {
+    pub(crate) costs: Vec<u32>,
+    pub(crate) steps: Vec<Step>,
+    pub(crate) waves: Vec<u32>,
+    pub(crate) grouped: Vec<u32>,
+    pub(crate) outputs: Vec<AudioRoute>,
+    pub(crate) taps: Vec<(u32, i32)>,
+    pub(crate) controls: Vec<(u32, u32)>,
+    pub(crate) lanes: u32,
 }
 
 /// What Graph::compile throws: a cycle (std::runtime_error), an invalid route (std::invalid_argument), or
 /// a node, port or step the plan names and does not have (std::out_of_range; the graph never stages one).
 #[derive(Debug, PartialEq)]
-enum Fail {
+pub(crate) enum Fail {
     Cycle,
     Invalid(&'static str),
     Range,
+}
+impl Fail {
+    /// What the C++ threw with it.
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Fail::Cycle => "the graph's connections form a cycle",
+            Fail::Invalid(m) => m,
+            Fail::Range => "graph plan: no such node, port or step",
+        }
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -374,9 +384,9 @@ impl Writer {
     fn output(&mut self, out: &Output, fail: Option<&Fail>) {
         let (error, message): (u8, &str) = match fail {
             None => (0, ""),
-            Some(Fail::Cycle) => (1, "the graph's connections form a cycle"),
+            Some(Fail::Cycle) => (1, Fail::Cycle.message()),
             Some(Fail::Invalid(m)) => (2, m),
-            Some(Fail::Range) => (3, "graph plan: no such node, port or step"),
+            Some(Fail::Range) => (3, Fail::Range.message()),
         };
         self.put(&[error]);
         self.count(message.len());
@@ -403,7 +413,7 @@ impl Writer {
 
 type Edge = (u32, u32);
 
-fn plan(input: &Input, out: &mut Output) -> Result<(), Fail> {
+pub(crate) fn plan(input: &Input, out: &mut Output) -> Result<(), Fail> {
     let nodes: BTreeMap<u32, &Node> = input.nodes.iter().map(|n| (n.id, n)).collect();
     let has = |id: u32| nodes.contains_key(&id);
     let at = |id: u32| nodes.get(&id).copied().ok_or(Fail::Range);
