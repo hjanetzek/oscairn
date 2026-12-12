@@ -81,7 +81,7 @@ pub struct Slot {
 }
 
 /// NoteZone (note_zone.h).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[repr(C)]
 pub struct Zone {
     low_key: u8,
@@ -102,6 +102,21 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// NoteZone::valid.
+    pub(crate) fn valid(&self) -> bool {
+        self.low_key <= self.high_key
+            && self.high_key <= 127
+            && self.low_velocity >= 0.0
+            && self.low_velocity <= self.high_velocity
+            && self.high_velocity <= 1.0
+            && self.channels != 0
+            && self.transpose >= -127
+            && self.curve.is_finite()
+            && self.curve > 0.0
+            && self.curve <= 16.0
+            && self.fixed_velocity >= 0.0
+            && self.fixed_velocity <= 1.0
+    }
     fn hears(&self, source: u8) -> bool {
         source >= MAX_SOURCES || self.sources >> source & 1 != 0
     }
@@ -311,6 +326,10 @@ impl NoteRoute {
         self.frames.saturating_sub(self.slot(i).born)
     }
     /// The notes it holds until their plugin ends them, released and fading ones included.
+    /// What it was made with (new's arguments).
+    pub fn shape(&self) -> (u32, u16, u32) {
+        (self.ports, self.clap.iter().enumerate().fold(0, |bits, (p, &c)| bits | u16::from(c) << p), self.fade_frames)
+    }
     pub fn live(&self) -> u32 {
         self.used.count()
     }

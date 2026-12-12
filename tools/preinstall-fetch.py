@@ -108,7 +108,7 @@ def main():
     work = a.out.parent / (a.out.name + '.check')
     work.mkdir()
     try:
-        (work / 'index-key').write_text(index_key + '\n')
+        (work / 'index-key').write_bytes((index_key + '\n').encode())
         (work / 'index-key.sig').write_text(json.dumps([{'key': ROOT_KEY, 'signature': root['indexKey']['signature']}]))
         if sign(a.oscairn_sign, 'verify-file', work / 'index-key', work / 'index-key.sig').split()[2:] != [ROOT_KEY]:
             fail('the index key is not signed by the official root key')
