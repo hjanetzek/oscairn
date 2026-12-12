@@ -296,7 +296,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(control-repository PROPERTIES TIMEOUT 120)
     # Packages that need packages, of any kind, installed in order from a repository (dependencies.packages).
     add_test(NAME control-package-dependencies COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_dependencies.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/types/org.oscairn.sample-types/sample.json")
     set_tests_properties(control-package-dependencies PROPERTIES TIMEOUT 120)
     # Removing an installed package of any kind: what uses it, and what nothing else would use (packages.removal, packages.uninstall).
