@@ -10,6 +10,7 @@
 // oscairn-extractors-test <hostile extractor fixture> <oscairn-plugin-scan>
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "oscairn/plugin_host.h"
 #include "oscairn/assets.h"
 #include "oscairn/item_types.h"
@@ -137,7 +138,7 @@ int main(int argc, char** argv)
                 "recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Tracks","identity":"payload","extractor":"audio",
                 "fields":[{"id":"artist","name":"Artist","facet":true},{"id":"bpm","name":"BPM"}]})");
             Package p; p.id = "com.example.tracks"; p.name = "Tracks"; p.kind = "library";
-            writePackage(temp.path / "Tracks.olib", p, stage.path);
+            test::writeLibrary4(temp.path / "Tracks.olib", p, stage.path);
         }
         {
             auto session = std::make_unique<Session>(48000, 64);

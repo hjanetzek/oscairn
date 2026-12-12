@@ -10,6 +10,7 @@
 //   oscairn-install-memory-test SAMPLEPACK_CLI TYPES_FOLDER
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "oscairn/plugin_host.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include "../../engine/tests/sample_source.h"
@@ -80,7 +81,7 @@ int main(int argc, char** argv)
             p.contents.push_back(name); ids.push_back(s.id);
             records += fs::file_size(stage / name); largest = std::max<uint64_t>(largest, fs::file_size(stage / name));
         }
-        writePackage(archive, p, stage);
+        test::writeLibrary4(archive, p, stage);
         fs::remove_all(stage);
 
         ::setenv("OSCAIRN_RELIABILITY", "instrument", 1);
