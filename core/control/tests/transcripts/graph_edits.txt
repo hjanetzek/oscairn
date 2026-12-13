@@ -147,3 +147,14 @@
 < {"jsonrpc":"2.0","id":60,"result":{"revision":6}}
 ! render 4 512
 < {"silent":true,"hash":"be7fb0911be00383"}
+# A node with notes in and audio out removed with its wires joined: a wire is joined only to one of its own kind (#599).
+> {"jsonrpc":"2.0","id":61,"method":"graph.add","params":{"name":"again","path":"<basic_synth>"}}
+< {"jsonrpc":"2.0","id":61,"result":{"node":4}}
+> {"jsonrpc":"2.0","id":62,"method":"graph.connect","params":{"kind":"notes","from":4294967294,"to":"again"}}
+< {"jsonrpc":"2.0","id":62,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":63,"method":"graph.connect","params":{"kind":"audio","from":"again","to":4294967295}}
+< {"jsonrpc":"2.0","id":63,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":64,"method":"graph.remove","params":{"node":"again","userWires":"reconnect"}}
+< {"jsonrpc":"2.0","id":64,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":65,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":65,"result":{"revision":6,"staged":true,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[],"connections":[],"mappings":[],"parts":[],"wires":[],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
