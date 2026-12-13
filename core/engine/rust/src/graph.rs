@@ -390,6 +390,36 @@ impl Graph {
         Ok(())
     }
 
+    /// Graph::disconnectRoute: the channel pairs of `c` through the same live gains, staged.
+    pub fn disconnect_route(&mut self, c: &Connection) -> Result<(), Refused> {
+        let route = AudioRoute {
+            from: edit::Endpoint { node: c.from.0, port: c.from.1, channel: c.from.2 },
+            to: edit::Endpoint { node: c.to.0, port: c.to.1, channel: c.to.2 },
+            channels: c.channels,
+            gain: c.gain,
+            live: c.live,
+        };
+        let facts = self.facts();
+        // SAFETY: this graph's table and facts, the route read during the call.
+        refused(unsafe { edit::disconnect(self.routes, &facts, &route, true) })
+    }
+
+    /// Graph::disconnectNotes: the note connection and its zones, staged.
+    pub fn disconnect_notes(&mut self, from: u32, to: u32) {
+        // SAFETY: this graph's table.
+        unsafe { edit_notes::disconnect(self.notes, from, to) };
+    }
+
+    /// Graph::remove: the node and its connections, staged. The plan playing holds its plugin until it is let go.
+    pub fn remove(&mut self, node: u32) {
+        self.hosts.remove(&node);
+        // SAFETY: this graph's tables.
+        unsafe {
+            edit::erase_node(self.routes, node);
+            edit_notes::erase_node(self.notes, node, true);
+        }
+    }
+
     /// Graph::commit: the staged graph compiled and handed to the audio thread; a cycle changes nothing.
     pub fn commit(&mut self, ramped: bool) -> Result<(), Refused> {
         let plan = self.compile(ramped)?;

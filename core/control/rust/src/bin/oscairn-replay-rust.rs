@@ -220,7 +220,7 @@ impl Replay {
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
                 let (name, path) = line.get(8..).and_then(|rest| rest.split_once(' ')).ok_or("startup NAME PATH")?;
                 let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
-                let node = session.add(name, path)?;
+                let node = session.add(name, path, "")?;
                 session.connect_notes(oscairn_control::session::GRAPH_INPUT, node)?;
                 session.connect_audio(node, oscairn_control::session::GRAPH_OUTPUT)?;
                 session.commit()?;
