@@ -402,7 +402,7 @@ impl Session {
             for &(from, to, gain) in compiled.iter().flatten() {
                 let mut slots = [0u8; 4];
                 if live_master {
-                    slots[0] = MASTER_SLOTS[usize::from(stereo && to != 0)] as u8;
+                    slots[0] = (if stereo && to != 0 { MASTER_SLOTS[1] } else { MASTER_SLOTS[0] }) as u8;
                 }
                 *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), slots)).or_insert(0.0) += w.level * gain;
             }

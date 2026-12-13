@@ -428,6 +428,30 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             }
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        // shortcut: only tests set a hardware service (hardware::setCurrent), so this is the CPU-only one's answer; port core/hardware when a product sets one.
+        "hardware.capabilities" => {
+            fields(p, &[])?;
+            Ok(r#"{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}"#.to_owned())
+        }
+        "audio.devices" | "audio.set" => {
+            if method == "audio.set" {
+                fields(p, &["output", "input", "sampleRate", "bufferSize"])?;
+                for f in ["output", "input"] {
+                    if p.member(f).is_some() {
+                        string(p.member(f))?;
+                    }
+                }
+                for f in ["sampleRate", "bufferSize"] {
+                    if p.member(f).is_some() {
+                        integer(p.member(f), u32::MAX)?;
+                    }
+                }
+            } else {
+                fields(p, &[])?;
+            }
+            // shortcut: no host hands the Rust Session an audio device list yet (the C++ Session::setAudioHost); the standalone app's port brings one.
+            Err(Failure::new(-32005, "This engine has no audio device to choose"))
+        }
         "graph.get" => {
             fields(p, &[])?;
             Ok(graph_json(session))
