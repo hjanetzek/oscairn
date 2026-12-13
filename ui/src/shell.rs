@@ -419,6 +419,11 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_pill_tapped(move || with_app(id, |a| a.bar_pill()));
     ui.global::<Bar>().on_back_tapped(move || with_app(id, |a| a.bar_back()));
     ui.on_key(move |text| key_in(id, &text));
+    ui.on_shortcut(move |text, shift| {
+        let mut taken = false;
+        with_app(id, |a| taken = a.shortcut(&text, shift));
+        taken
+    });
     ui.on_key_released(move |text| {
         with_app(id, |a| {
             let _ = a.on_piano(|p| p.typed(&text, false));
@@ -1469,6 +1474,19 @@ impl App {
             return true;
         }
         nav::from_key(text).map(|a| self.act(a)).is_some()
+    }
+
+    /// A key with Command held (Control off a Mac): Command-Z and Shift-Command-Z are the top bar's Undo and Redo, where the
+    /// screen shown offers them and they are enabled, as the JUCE window had them. True when taken.
+    fn shortcut(&mut self, text: &str, shift: bool) -> bool {
+        if !text.eq_ignore_ascii_case("z") {
+            return false;
+        }
+        let what = if shift { topbar::Do::Redo } else { topbar::Do::Undo };
+        if self.bar_list.iter().any(|a| a.what == what && a.enabled) {
+            self.bar_run(what);
+        }
+        true
     }
 
     fn act(&mut self, action: Action) {
