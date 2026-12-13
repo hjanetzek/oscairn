@@ -16,7 +16,8 @@ use crate::edit_notes::{self, Hold, Note, Notes as NoteTable};
 use crate::event::Event;
 use crate::notes::Notes;
 use crate::plan;
-use crate::route::{Zone, Zones};
+pub use crate::route::Zone;
+use crate::route::Zones;
 use crate::run::Run;
 use clap_sys::events::clap_event_transport;
 use oscairn_clap_host::{Instance, TransportWatch};
@@ -376,6 +377,11 @@ impl Graph {
     /// The staged note connections.
     pub fn note_connections(&self) -> Vec<(u32, u32)> {
         self.note_edges().iter().map(|n| (n.from, n.to)).collect()
+    }
+    /// A staged note connection's zones (Graph::describe's noteZones): none when it passes every note or is not there.
+    pub fn note_zones(&self, from: u32, to: u32) -> Vec<Zone> {
+        // SAFETY: the table's own zone list for the connection, read before its next edit.
+        self.note_edges().iter().find(|n| (n.from, n.to) == (from, to)).map_or_else(Vec::new, |n| unsafe { edit::slice(n.zones, n.zone_count) }.to_vec())
     }
 
     /// Graph::connectNotes: a note connection, with a new ledger for the destination's note ports.
