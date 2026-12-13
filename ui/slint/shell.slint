@@ -157,6 +157,31 @@ export component Shell inherits Window {
     out property <length> pane-content-w: pane.content-w;
     out property <length> grid-x: grid.x;
     out property <length> grid-width: grid.width;
+    // Part Edit: the chosen plugin does not play (bypassed, or silent off), said at the top of its pane.
+    property <length> edit-note-h: root.part-edit && EditState.off-note != "" ? Theme.body + 2 * Theme.pad-tight : 0px;
+    if root.edit-note-h > 0px: Rectangle {
+        x: pane.x;
+        y: root.content-top;
+        width: pane.width;
+        height: root.edit-note-h;
+        background: Theme.background;
+        Text {
+            x: Theme.margin;
+            width: parent.width - 2 * Theme.margin;
+            height: parent.height;
+            text: EditState.off-note;
+            color: EditState.off-red ? Theme.danger : Theme.muted;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            y: parent.height - Theme.hair;
+            width: parent.width;
+            height: Theme.hair;
+            background: Theme.border;
+        }
+    }
     list := Part {
         list-only: root.screen == 13 && LibraryState.list-only;
         x: root.screen == 14 ? settings.content-x - Theme.margin : root.screen == 13 ? library.content-x - Theme.margin : pane.x;
@@ -191,9 +216,9 @@ export component Shell inherits Window {
     }
     grid := Grid {
         x: pane.x;
-        y: root.content-top;
+        y: root.content-top + root.edit-note-h;
         width: pane.width;
-        height: root.content-bottom - root.content-top;
+        height: root.content-bottom - root.content-top - root.edit-note-h;
         visible: root.screen == 7;
     }
     // The bar of what the screen's knobs do, on the edge the device's knobs are on (the profile's

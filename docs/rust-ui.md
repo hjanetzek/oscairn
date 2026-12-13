@@ -613,11 +613,18 @@ A part opens (from Play, the Parts list, Routing) as Part Edit: a chain column a
 `slint/partedit.slint`) and the chosen tile's editor in the pane beside it (`src/shell/edit_glue.rs`). The column
 lists PART, the chain's plugins in signal order (a split's lanes one after another, each tile named with its
 "Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A tile's
-stripe has the Parts list's chip colors; its dot is filled while it plays, a ring with the signal line through it
-when switched off. PART and a send show the Part screen in the pane, a plugin its parameter page; "+ Add" opens the
-chain screen for now. The part opens with PART chosen and the dial in its settings; Back goes from the pane to the
-column (the dial then walks the tiles, the pane following, and Confirm goes back in), and from the column to where
-the part was opened from. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
+stripe has the Parts list's chip colors; its dot is filled while it plays. A plugin that does not play is drawn from
+`graph.get`'s `offMode` (issue #477): bypassed (`bypassTrails` or `bypassNoTrails`) is a hollow ring with the signal
+line through it, the tile dimmed and "Bypassed · passes through" at the top of its pane; silent off (`silent`) is a
+red square, the tile outlined in the danger color and "Off · silent" there. An engine that sends no `offMode` (main)
+says only `enabled`, and every off plugin is drawn bypassed, which is what it does in a chain. PART and a send show
+the Part screen in the pane, a plugin its parameter page; "+ Add" opens the Add menu. The part opens with PART chosen
+and the dial in its settings; Back goes from the pane to the column (the dial then walks the tiles, the pane
+following), and from the column to where the part was opened from. On a plugin tile, Confirm (or a tap on the chosen
+tile) opens its actions: Parameters, which puts the dial in the pane, and Move up and Move down, which send
+`parts.move` (with the split and lane inside one) then `graph.commit` and keep the moved tile chosen; the first
+plugin's Move up and the last one's Move down are greyed, and PART, the sends and "+ Add" offer no move. A tap on
+another tile chooses it. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
 to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
 (no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
 keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.

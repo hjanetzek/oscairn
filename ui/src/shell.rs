@@ -301,6 +301,8 @@ pub struct App {
     bar_menu: bool,
     /// The "+ Add" menu of Part Edit is open: what each of its choices adds.
     edit_adds: Vec<crate::edit::Add>,
+    /// The action menu of a Part Edit plugin tile is open: what each of its choices does.
+    edit_acts: Vec<crate::edit::Act>,
     /// A plugin "+ Add" chose is being inserted: its node is chosen when the graph has it.
     edit_adding: bool,
     /// The plugins "+ Add" added, the latest first (shortcut: this session only, not kept across restarts).
@@ -659,6 +661,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             bar_more: false,
             bar_menu: false,
             edit_adds: Vec::new(),
+            edit_acts: Vec::new(),
             edit_adding: false,
             recent_plugins: Vec::new(),
             bar_rows,
@@ -2347,6 +2350,9 @@ impl App {
                     self.show_bar();
                     return;
                 }
+                if !self.edit_acts.is_empty() {
+                    return self.edit_act_choice(id);
+                }
                 if !self.edit_adds.is_empty() {
                     return self.edit_add(id);
                 }
@@ -2379,6 +2385,7 @@ impl App {
                 self.menu = None;
                 self.bar_menu = false;
                 self.edit_adds.clear();
+                self.edit_acts.clear();
             }
             _ => {}
         }

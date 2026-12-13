@@ -3,7 +3,7 @@
 //! "+ Add"), the one chosen, and whether the dial moves the column's cursor or the pane's. The pane
 //! is the Part screen (part.rs) or a plugin's page (params.rs); the shell switches it (shell/edit_glue.rs).
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::{EditState, EditTile, Shell};
@@ -18,15 +18,56 @@ pub enum Kind {
     Add = 5,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// It plays (or, off an engine that reports no `offMode`, it may still be ringing out).
+    Plays = 0,
+    /// Off, and what reached it passes around it (`offMode` `bypassTrails` or `bypassNoTrails`).
+    Bypassed = 1,
+    /// Off, and nothing passes (`offMode` `silent`).
+    Silent = 2,
+}
+
+/// What the engine says a plugin does while off: `graph.get`'s `offMode` (`bypassTrails`, `bypassNoTrails` or
+/// `silent`, issue #477). An engine before that field (main) sends none: what reached an off plugin passes
+/// around it in a part's chain (docs/control-protocol.md, `graph.enable`), so it is drawn bypassed.
+fn look(node: &Value) -> Look {
+    if node["enabled"] != false {
+        return Look::Plays;
+    }
+    match node["offMode"].as_str() {
+        Some("silent") => Look::Silent,
+        _ => Look::Bypassed,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     /// The plugin's node (0 for PART, a send and Add).
     pub node: u64,
     pub name: String,
     pub kind: Kind,
-    pub off: bool,
+    pub look: Look,
     /// The lane of a split the tile is in, "" in the part's own chain.
     pub branch: String,
+    /// The chain the plugin is in: its split and lane (0, 0 in the part's own), its place there, and how many
+    /// entries that chain has (a split is one entry), as `parts.move` counts them.
+    pub split: u64,
+    pub lane: usize,
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Tile {
+    /// A tile that is not a plugin: PART, a send or Add.
+    fn plain(name: String, kind: Kind) -> Tile {
+        Tile { node: 0, name, kind, look: Look::Plays, branch: String::new(), split: 0, lane: 0, index: 0, count: 0 }
+    }
+
+    /// A plugin tile: a plugin moves, PART, a send and Add never do.
+    pub fn moves(&self) -> bool {
+        matches!(self.kind, Kind::Instrument | Kind::Effect | Kind::Other)
+    }
 }
 
 /// The part's tiles in signal order. A split's lanes are listed one after another, each node
@@ -34,18 +75,19 @@ pub struct Tile {
 pub fn tiles(graph: &Value, part: u32) -> Vec<Tile> {
     let parts = graph["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
     let Some(p) = parts.iter().find(|p| p["id"].as_u64() == Some(part as u64)) else { return vec![] };
-    let mut out = vec![Tile { node: 0, name: "PART".into(), kind: Kind::Part, off: false, branch: String::new() }];
-    chain(graph, p, &p["chain"], "", 0, &mut out);
+    let mut out = vec![Tile::plain("PART".into(), Kind::Part)];
+    chain(graph, p, &p["chain"], "", 0, 0, 0, &mut out);
     for s in p["sends"].as_array().into_iter().flatten() {
         let bus = parts.iter().find(|b| b["id"] == s["bus"]).and_then(|b| b["name"].as_str()).unwrap_or("a bus");
-        out.push(Tile { node: 0, name: format!("Send to {bus}"), kind: Kind::Send, off: false, branch: String::new() });
+        out.push(Tile::plain(format!("Send to {bus}"), Kind::Send));
     }
-    out.push(Tile { node: 0, name: "+ Add".into(), kind: Kind::Add, off: false, branch: String::new() });
+    out.push(Tile::plain("+ Add".into(), Kind::Add));
     out
 }
 
-fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, depth: usize, out: &mut Vec<Tile>) {
-    for e in chain.as_array().into_iter().flatten() {
+fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, split: u64, lane: usize, depth: usize, out: &mut Vec<Tile>) {
+    let entries = chain.as_array().map(Vec::as_slice).unwrap_or_default();
+    for (index, e) in entries.iter().enumerate() {
         if let Some(n) = e.as_u64() {
             let Some(node) = graph["nodes"].as_array().and_then(|l| l.iter().find(|x| x["id"].as_u64() == Some(n))) else { continue };
             let kind = match crate::parts::role_of(node) {
@@ -53,12 +95,14 @@ fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, depth: usize,
                 "Effect" => Kind::Effect,
                 _ => Kind::Other,
             };
-            out.push(Tile { node: n, name: node["name"].as_str().unwrap_or("a plugin").into(), kind, off: node["enabled"] == false, branch: branch.into() });
-        } else if let Some(split) = part["splits"].as_array().and_then(|s| s.iter().find(|s| s["id"] == e["split"])).filter(|_| depth < 8) {
-            let word = if split["kind"].as_str().unwrap_or("copy") == "copy" { "Zone" } else { "Lane" };
-            for (k, lane) in split["lanes"].as_array().into_iter().flatten().enumerate() {
+            let name = node["name"].as_str().unwrap_or("a plugin").into();
+            out.push(Tile { node: n, name, kind, look: look(node), branch: branch.into(), split, lane, index, count: entries.len() });
+        } else if let Some(s) = part["splits"].as_array().and_then(|s| s.iter().find(|s| s["id"] == e["split"])).filter(|_| depth < 8) {
+            let word = if s["kind"].as_str().unwrap_or("copy") == "copy" { "Zone" } else { "Lane" };
+            let id = s["id"].as_u64().unwrap_or(0);
+            for (k, lane) in s["lanes"].as_array().into_iter().flatten().enumerate() {
                 let name = if branch.is_empty() { format!("{word} {}", k + 1) } else { format!("{branch}.{}", k + 1) };
-                self::chain(graph, part, &lane["chain"], &name, depth + 1, out);
+                self::chain(graph, part, &lane["chain"], &name, id, k, depth + 1, out);
             }
         }
     }
@@ -89,6 +133,15 @@ pub enum Add {
     Plugin { node: u64, after: bool, plugin: crate::scan::Plugin },
     /// A send to a bus.
     Send(u64),
+}
+
+/// What a choice of a plugin tile's action menu does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Its editor in the pane, with the dial.
+    Parameters,
+    MoveUp,
+    MoveDown,
 }
 
 impl Column {
@@ -125,6 +178,48 @@ impl Column {
 
     pub fn chosen(&self) -> Option<&Tile> {
         self.tiles.get(self.at)
+    }
+
+    /// The chosen plugin's action menu, as the chain screen offers its actions: its parameters, and Move up and
+    /// Move down, greyed at the first and the last place of its chain. None for PART, a send and "+ Add".
+    pub fn tile_menu(&self) -> Option<(String, Vec<crate::menu::Item>, Vec<Act>)> {
+        let t = self.chosen().filter(|t| t.moves())?;
+        let item = |label: &str, id: usize, on: bool| {
+            let item = crate::menu::Item::choice(label, id);
+            if on { item } else { item.off() }
+        };
+        let items = vec![
+            crate::menu::Item::choice("Parameters", 0),
+            item("Move up", 1, t.index > 0),
+            item("Move down", 2, t.index + 1 < t.count),
+        ];
+        Some((t.name.clone(), items, vec![Act::Parameters, Act::MoveUp, Act::MoveDown]))
+    }
+
+    /// `parts.move` for the chosen plugin one place up or down its chain, as the chain screen sends it (with the
+    /// split and lane when it is in one); None at the ends and for a tile that does not move.
+    pub fn move_params(&self, down: bool) -> Option<Value> {
+        let t = self.chosen().filter(|t| t.moves())?;
+        let to = if down { t.index + 1 } else { t.index.checked_sub(1)? };
+        if to >= t.count {
+            return None;
+        }
+        let mut params = json!({"part": self.part, "from": t.index, "to": to});
+        if t.split != 0 {
+            params["split"] = json!(t.split);
+            params["lane"] = json!(t.lane);
+        }
+        Some(params)
+    }
+
+    /// The chosen plugin's state, said at the top of its pane: bypassed passes what reaches it, silent passes
+    /// nothing. (Whether the tile is red.)
+    pub fn off_note(&self) -> (&'static str, bool) {
+        match self.chosen().map(|t| t.look) {
+            Some(Look::Bypassed) => ("Bypassed · passes through", false),
+            Some(Look::Silent) => ("Off · silent", true),
+            _ => ("", false),
+        }
     }
 
     /// The cursor moved by `by` tiles, held at the ends; whether it moved.
@@ -206,7 +301,7 @@ impl Column {
 
     pub fn show(&self, ui: &Shell) {
         let state = ui.global::<EditState>();
-        let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile { name: t.name.as_str().into(), kind: t.kind as i32, off: t.off, failed: false, branch: t.branch.as_str().into() }).collect();
+        let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile { name: t.name.as_str().into(), kind: t.kind as i32, look: t.look as i32, failed: false, branch: t.branch.as_str().into() }).collect();
         let model = state.get_tiles();
         let same = model.row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| model.row_data(i).as_ref() == Some(r));
         if !same {
@@ -214,6 +309,9 @@ impl Column {
         }
         state.set_chosen(self.at as i32);
         state.set_column_focus(!self.pane);
+        let (note, red) = self.off_note();
+        state.set_off_note(note.into());
+        state.set_off_red(red);
     }
 }
 
@@ -240,10 +338,10 @@ mod tests {
     #[test]
     fn the_column_lists_part_plugins_lanes_sends_and_add_in_signal_order() {
         let t = tiles(&graph(), 1);
-        let names: Vec<(&str, Kind, bool, &str)> = t.iter().map(|t| (t.name.as_str(), t.kind, t.off, t.branch.as_str())).collect();
+        let names: Vec<(&str, Kind, Look, &str)> = t.iter().map(|t| (t.name.as_str(), t.kind, t.look, t.branch.as_str())).collect();
         assert_eq!(
             names,
-            [("PART", Kind::Part, false, ""), ("B3", Kind::Instrument, false, ""), ("Drive", Kind::Effect, true, ""), ("Delay", Kind::Effect, false, "Zone 1"), ("Chorus", Kind::Effect, false, "Zone 2"), ("Send to Reverb", Kind::Send, false, ""), ("+ Add", Kind::Add, false, "")]
+            [("PART", Kind::Part, Look::Plays, ""), ("B3", Kind::Instrument, Look::Plays, ""), ("Drive", Kind::Effect, Look::Bypassed, ""), ("Delay", Kind::Effect, Look::Plays, "Zone 1"), ("Chorus", Kind::Effect, Look::Plays, "Zone 2"), ("Send to Reverb", Kind::Send, Look::Plays, ""), ("+ Add", Kind::Add, Look::Plays, "")]
         );
     }
 
@@ -259,5 +357,25 @@ mod tests {
         assert_eq!(c.title(&g), "Part 1 · Organ");
         assert!(!c.step(-9) || c.at == 0);
         assert_eq!(c.at, 0);
+    }
+
+    #[test]
+    fn a_move_is_sent_where_the_plugin_sits() {
+        let mut c = Column::default();
+        c.open(1, &graph(), Some(11));
+        assert_eq!(c.move_params(false), Some(json!({"part": 1, "from": 1, "to": 2})), "past the split, as the chain screen moves it");
+        assert_eq!(c.move_params(true), Some(json!({"part": 1, "from": 1, "to": 0})));
+        c.choose_node(Some(10));
+        assert_eq!(c.move_params(true), None, "the first plugin cannot move up");
+        c.choose_node(None);
+        assert_eq!(c.move_params(true), None, "PART never moves");
+        c.choose_node(Some(12));
+        assert_eq!(c.move_params(false), None, "alone in its lane, Delay cannot move");
+        let lane = json!({
+            "parts": [{"id": 1, "name": "P", "chain": [{"split": 5}], "splits": [{"id": 5, "kind": "copy", "lanes": [{"chain": [12, 13]}, {"chain": [14]}]}]}],
+            "nodes": [{"id": 12, "name": "Delay"}, {"id": 13, "name": "Chorus"}, {"id": 14, "name": "Hall"}],
+        });
+        c.open(1, &lane, Some(12));
+        assert_eq!(c.move_params(false), Some(json!({"part": 1, "from": 0, "to": 1, "split": 5, "lane": 0})), "inside its lane");
     }
 }
