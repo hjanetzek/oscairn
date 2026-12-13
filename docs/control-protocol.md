@@ -595,6 +595,7 @@ Example:
 | -32007 | Recording refused; `data.reason` says why ([Recording](#recording)) |
 | -32008 | Not open to this app's connection; `data.permissions` lists what would do ([Permissions](#permissions)) |
 | -32009 | The engine is busy with another client's long request; this one did not run. `data.busy` names that request, `data.ms` how long it has run ([Long requests](#long-requests)) |
+| -32010 | This app is sending too much; this did not run. `data.retryMs` says when its budget has room ([Permissions](#permissions)) |
 
 Input is limited to 65,536 bytes, 32 nested arrays/objects and 64 requests per batch.
 The adapter checks byte/depth limits before parsing and batch size before dispatching any
@@ -808,7 +809,19 @@ identities (`library.load {id}`).
 
 The local socket's path stays open to any process of the user's, which then connects as a trusted
 client: grants hold an app to what the shell gave it only once its sandbox keeps it from the
-socket (RFC 0022 step 6). Rate limits per app are not built.
+socket (RFC 0022 step 6).
+
+An app's connections share one budget, by app id, on both threads that read requests (the
+control thread and the helper that answers during a long request). Trusted clients have none.
+A line costs one token per request in it (a batch, one each) from a bucket for every request,
+and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
+installs) cost one from a second, smaller bucket too. A request without room is answered at
+once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
+than the expensive bucket holds, which can never run), and is not run; a notification
+without room is dropped. An app refused continually for 3 seconds has every connection closed,
+which its shell treats as a crash. The figures are proposals, to be tuned on a device: 500
+requests a second with a burst of 500, and 4 expensive ones a second with a burst of 16
+(`appRate`, `appBurst`, `costlyRate`, `costlyBurst`, `appFlood` in `local_socket.cpp`).
 
 `LocalClient::call` waits for its matching response while retaining interleaved
 notifications. The default deadline is 1 second. Timeout, malformed response, mismatched

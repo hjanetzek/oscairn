@@ -10,6 +10,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
@@ -87,6 +88,16 @@ namespace oscairn
         // or play the open Performance through queues and atomics, and call no plugin's main-thread API.
         // Not controls.set: a parameter of a plugin in a worker is a round trip under that worker's lock,
         // which a load into the same plugin host holds for as long as the plugin's state takes.
+        // An app's budget (RFC 0022 step 4), per app id: token buckets, one for every request and a smaller one for the expensive ones.
+        // Proposed figures, to be tuned on a device like the RFC's hang timings. An app refused continually for appFlood is closed.
+        constexpr double appRate=500,appBurst=500;           // requests a second, and what it may spend at once
+        constexpr double costlyRate=4,costlyBurst=16;        // expensive requests (below)
+        constexpr uint64_t appFlood=3000000000,appFloodGap=1000000000; // ns: refused this long, a refusal each within a gap of the last
+        const std::set<std::string> costly{"graph.commit","graph.add","graph.replace","sounds.prepare","parts.loadSound","parts.fromSound","state.save",
+            "library.install","library.uninstall","library.save","library.load","library.delete","library.copy","library.edit","library.rescan","library.export","library.exportLibrary",
+            "library.addFolder","library.removeFolder","setlists.save","performance.save","performance.load","performance.reload","performance.prepare","performance.import","performance.export",
+            "assets.import","assets.register","assets.uninstall","plugins.addBuild","record.export","versions.move","packages.install","packages.uninstall",
+            "parts.saveSound","parts.useVersion"};
         const std::set<std::string> duringLoad{"session.status","parts.meters","wires.meters","notes.send","notes.panic","subscribe","unsubscribe"};
     }
 
@@ -114,6 +125,8 @@ namespace oscairn
             ~Peer(){local::closeSocket(kept);}
             void notice(std::string_view method,const std::string& params){notices.push_back("{\"jsonrpc\":\"2.0\",\"method\":"+quote(method)+",\"params\":"+params+'}');}
         };
+        struct Budget{double all=appBurst,costly=costlyBurst;uint64_t at=0,floodSince=0,floodLast=0;};
+        std::map<std::string,Budget> budgets; // by app id, under transport; an entry per app that ever spoke (apps.connect names are checked and few)
         std::vector<std::unique_ptr<Peer>> peers;
         std::vector<std::unique_ptr<Peer>> joining; // apps' connections made while peers are walked
         uint64_t nextPeer=1,lastPing=0;
@@ -307,6 +320,41 @@ namespace oscairn
             }
             return reply;
         }
+        // An app's line against its budget (both threads, under transport). True: refused, and `reply` is what to say (none for
+        // notifications, which are dropped). An app refused continually has every connection closed and this throws, which closes the peer.
+        bool overBudget(Peer& peer,const std::string& line,std::optional<std::string>& reply)
+        {
+            double cheap=1,dear=0;std::vector<const json_value_s*> asked;
+            Document doc(nullptr,&std::free);
+            if(detail::jsonPreflight(line,JsonRpc::maxDepth).empty())doc.reset(json_parse(line.data(),line.size()));
+            auto count=[&](const json_value_s* r){asked.push_back(r);dear+=r->type==json_type_object && costly.count(methodOf(r));};
+            if(doc && doc->type==json_type_object)count(doc.get());
+            else if(doc && doc->type==json_type_array)
+            {
+                for(auto* e=static_cast<const json_array_s*>(doc->payload)->start;e;e=e->next)count(e->value);
+                cheap=std::max<double>(1,double(asked.size()));
+            }
+            const auto now=clock();
+            auto& b=budgets[peer.app];
+            const double dt=now>b.at&&b.at?double(now-b.at)/1e9:0;b.at=now;
+            b.all=std::min(appBurst,b.all+dt*appRate);b.costly=std::min(costlyBurst,b.costly+dt*costlyRate);
+            if(b.all>=cheap && b.costly>=dear){b.all-=cheap;b.costly-=dear;return false;}
+            const auto wait=std::max(std::max(cheap-b.all,0.)/appRate,std::max(dear-b.costly,0.)/costlyRate);
+            b.floodSince=b.floodLast && now-b.floodLast<appFloodGap?b.floodSince:now;b.floodLast=now;
+            if(now-b.floodSince>=appFlood)
+            {
+                for(auto* list:{&peers,&joining})for(auto& p:*list)if(p->app==peer.app)p->stream.close();
+                throw std::runtime_error("An app sending too much");
+            }
+            // More expensive requests than the bucket holds can never run: a plain refusal, with no time to wait for.
+            const auto retry=dear>costlyBurst?std::string():",\"data\":{\"retryMs\":"+std::to_string(uint64_t(std::ceil(wait*1000))+1)+'}';
+            std::string out;size_t n=0;
+            for(const auto* r:asked)
+                if(const auto* id=r->type==json_type_object?member(r,"id"):nullptr)
+                    out+=(n++?",":"")+std::string("{\"jsonrpc\":\"2.0\",\"id\":")+idToken(id)+",\"error\":{\"code\":-32010,\"message\":"+quote("This app is sending too much; this did not run.")+retry+"}}";
+            if(!n)reply.reset();else reply=doc->type==json_type_array?"["+out+"]":out;
+            return true;
+        }
         // The helper's answer to a line it reads while a request runs; nullopt sets held: a
         // notification (or a batch with one) has no reply to say it did not run, so it waits.
         std::optional<std::string> refuse(Peer& peer,const std::string& line)
@@ -409,6 +457,7 @@ namespace oscairn
                             if(stream.line(line))
                             {
                                 if(line.size()>JsonRpc::maxMessageBytes)throw std::runtime_error("Request too large");
+                                if(!peer.app.empty()){std::optional<std::string> over;if(overBudget(peer,line,over)){answer(peer,over);++requests;peer.spoke=true;continue;}}
                                 auto reply=refuse(peer,line);
                                 if(peer.held){stream.input.insert(0,line+'\n');break;}
                                 answer(peer,reply);++requests;peer.spoke=true;
@@ -557,6 +606,7 @@ namespace oscairn
                     if(stream.line(line))
                     {
                         if(line.size()>JsonRpc::maxMessageBytes)throw std::runtime_error("Request too large");
+                        if(!peer->app.empty()){std::optional<std::string> over;if(s.overBudget(*peer,line,over)){s.answer(*peer,over);++requests;peer->spoke=true;continue;}}
                         const bool wasAttached=peer->rpc.attached(),wasReleased=peer->rpc.released();
                         s.answer(*peer,s.run(*peer,line,lock));
                         if(!wasAttached && peer->rpc.attached()){s.everAttached=true;s.abandoned=false;} // a UI back after a crash keeps it again
