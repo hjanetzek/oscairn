@@ -43,6 +43,8 @@ pub struct LayoutPage {
 pub struct Item {
     pub heading: String,
     pub param: usize,
+    /// A `range`'s high end: the second parameter of its pair.
+    pub high: Option<usize>,
     pub widget: &'static str,
     pub visible: Option<(usize, f64)>,
     /// A table's selection rule: shown only while the selected row of the table (its `id`) is one of these.
@@ -107,9 +109,25 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
         for e in page["elements"].as_array().filter(|e| !e.is_empty()).ok_or("a page has no elements")? {
             let (visible, rows) = rules(e, &tables, params)?;
             match e["element"].as_str().unwrap_or_default() {
-                kind @ ("knob" | "slider" | "drawbar" | "switch" | "list") => {
+                kind @ ("knob" | "slider" | "drawbar" | "switch" | "list" | "stepper") => {
                     let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
-                    out.items.push(Item { heading: heading.clone(), param: resolve(&e["parameter"], None, params)?, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)? });
+                    let param = resolve(&e["parameter"], None, params)?;
+                    if kind == "stepper" && !params[param].stepped {
+                        return Err("a stepper needs a whole-number parameter".into());
+                    }
+                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)? });
+                }
+                "range" => {
+                    let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
+                    let low = resolve(&e["parameter"], None, params)?;
+                    let high = resolve(&e["high"], None, params)?;
+                    if low == high {
+                        return Err("a range's ends are the same parameter".into());
+                    }
+                    if kind_of(&params[low]) != kind_of(&params[high]) {
+                        return Err("a range's low and high ends are of different kinds".into());
+                    }
+                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)? });
                 }
                 "label" => heading = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string(),
                 "table" => {
@@ -119,7 +137,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                     for row in 1..=rows_n {
                         for c in e["columns"].as_array().ok_or("a table has no columns")? {
                             let param = resolve(&c["parameter"], Some(row), params)?;
-                            out.items.push(Item { heading: format!("{name} {row}"), param, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None });
+                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None });
                         }
                     }
                     tables.push((id, rows_n, name));
@@ -131,20 +149,38 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                         let title = e["label"].as_str().map_or_else(|| format!("{name} {row} detail"), String::from);
                         for c in e["elements"].as_array().ok_or("a detail has no elements")? {
                             let kind = c["element"].as_str().unwrap_or_default();
-                            if !["knob", "slider", "drawbar", "switch", "list"].contains(&kind) {
-                                continue; // shortcut: a detail's other elements are not drawn yet
-                            }
                             // The detail's own rules apply to what it holds, unless the control has its own.
                             let (cv, cr) = rules(c, &tables, params)?;
+                            let label = c["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
+                            if kind == "range" {
+                                let low = resolve(&c["parameter"], Some(row), params)?;
+                                let high = resolve(&c["high"], Some(row), params)?;
+                                if low == high {
+                                    return Err("a range's ends are the same parameter".into());
+                                }
+                                if kind_of(&params[low]) != kind_of(&params[high]) {
+                                    return Err("a range's low and high ends are of different kinds".into());
+                                }
+                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None });
+                                continue;
+                            }
+                            if !["knob", "slider", "drawbar", "switch", "list", "stepper"].contains(&kind) {
+                                continue; // shortcut: a detail's other elements are not drawn yet
+                            }
+                            let param = resolve(&c["parameter"], Some(row), params)?;
+                            if kind == "stepper" && !params[param].stepped {
+                                return Err("a stepper needs a whole-number parameter".into());
+                            }
                             out.items.push(Item {
                                 heading: title.clone(),
-                                param: resolve(&c["parameter"], Some(row), params)?,
+                                param,
+                                high: None,
                                 widget: widget(kind),
                                 visible: cv.or(visible),
                                 rows: cr.or_else(|| rows.clone()),
                                 table: None,
                                 detail: Some((from.to_string(), row)),
-                                label: c["label"].as_str().filter(|l| !l.is_empty()).map(String::from),
+                                label,
                                 place: None,
                             });
                         }
@@ -163,7 +199,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                         return Err(format!("the plugin has no parameters for the {name} view"));
                     }
                     let title = e["label"].as_str().unwrap_or_default().to_string();
-                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None }));
+                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None }));
                 }
                 "image" => {} // not drawn yet: see the module's shortcut
                 other => return Err(format!("unknown element \"{other}\"")),
@@ -207,12 +243,24 @@ fn rules(e: &Value, tables: &[(String, u64, String)], params: &[Param]) -> Resul
     Ok((visible, rows))
 }
 
+/// A parameter's kind for a range's pair: the keys of a key range and the velocities of a velocity range are not mixed
+/// (a key's 0 to 127 and a velocity's 1 to 127 look alike, but name different things).
+fn kind_of(p: &Param) -> u8 {
+    match p.field.as_str() {
+        "keyLow" | "keyHigh" => 1,
+        "velocityLow" | "velocityHigh" => 2,
+        _ => 0,
+    }
+}
+
 fn widget(kind: &str) -> &'static str {
     match kind {
         "knob" => "knob",
         "slider" => "slider",
         "drawbar" => "drawbar",
         "switch" => "switch",
+        "stepper" => "stepper",
+        "range" => "range",
         _ => "list",
     }
 }

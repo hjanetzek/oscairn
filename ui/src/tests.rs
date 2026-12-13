@@ -1859,6 +1859,7 @@ mod panel;
 mod layout;
 mod plugin_layout;
 mod drawbars;
+mod widgets;
 mod param_list;
 mod fm_layout;
 mod light_theme;
