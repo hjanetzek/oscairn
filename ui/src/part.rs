@@ -3,8 +3,7 @@
 //! PartsModel.cpp's partFields) has them for the stage, on the shell. Opened from Play by selecting
 //! a part. A list of settings (level, pan, mute, solo, which devices play it, its key range and
 //! transpose, and the sustain, sostenuto and soft pedals each: every pedal, none or its devices')
-//! with a border cursor, "Edit sound" opening the instrument's parameter page in one press (#267),
-//! and what the part is made of beside it, read only: its sound and engine,
+//! with a border cursor, and what the part is made of beside it, read only: its sound and engine,
 //! where it plays and its sends, its insert effects.
 //!
 //! Without touch: the left knob (pane 0) or the dial moves the cursor; a press on a value starts changing it,
@@ -60,8 +59,6 @@ pub enum Outcome {
     /// The insert chain, and the sound chooser.
     Chain,
     Sound,
-    /// The part's instrument's parameter page (its node and name), one press from here (#267).
-    Params(u64, String),
     /// The on-screen playing keyboard for this input (empty: the built-in keys).
     Keys(String),
     /// A press on the name: the on-screen keyboard, with this title and text; `entered` takes the result.
@@ -72,8 +69,6 @@ pub enum Outcome {
 enum Item {
     Name,
     Sound,
-    /// The instrument's editor, opened straight from here.
-    EditSound,
     Effects,
     Level,
     Pan,
@@ -357,11 +352,7 @@ impl Screen {
         if !self.input_wires().is_empty() {
             items.push(Item::InputOn);
         }
-        items.push(Item::Sound);
-        if self.instrument().is_some() {
-            items.push(Item::EditSound);
-        }
-        items.push(Item::Effects);
+        items.extend([Item::Sound, Item::Effects]);
         if self.instrument().is_some() {
             items.push(Item::PluginOn);
         }
@@ -549,7 +540,6 @@ impl Screen {
             }
             Item::Keyboard => ("Keyboard".into(), "plays this part ›".into(), 2, false),
             Item::Sound => ("Sound".into(), self.sound_name() + " ›", 2, false),
-            Item::EditSound => ("Edit sound".into(), "›".into(), 2, false),
             Item::Effects => ("Insert effects".into(), "›".into(), 2, false),
             Item::Remove => ("Remove part".into(), if self.removing { "Press again to remove" } else { "Press twice" }.into(), 2, self.removing),
         };
@@ -841,7 +831,7 @@ impl Screen {
                     self.edit("parts.send", params);
                 }
             }
-            Item::Mute | Item::Solo | Item::InputOn | Item::PluginOn | Item::Devices | Item::MidiOut | Item::Name | Item::Remove | Item::Sound | Item::EditSound | Item::Effects | Item::Keyboard => {}
+            Item::Mute | Item::Solo | Item::InputOn | Item::PluginOn | Item::Devices | Item::MidiOut | Item::Name | Item::Remove | Item::Sound | Item::Effects | Item::Keyboard => {}
         }
     }
 
@@ -984,10 +974,6 @@ impl Screen {
                 return Outcome::Prompt("Name of the part".into(), self.part["name"].as_str().unwrap_or_default().into());
             }
             Item::Sound => return Outcome::Sound,
-            Item::EditSound => {
-                let Some(node) = self.instrument() else { return Outcome::Stay };
-                return Outcome::Params(node, self.sound_name());
-            }
             Item::Keyboard => return Outcome::Keys(self.keys_input()),
             Item::Effects => return Outcome::Chain,
             Item::Remove if !self.removing => self.removing = true,
