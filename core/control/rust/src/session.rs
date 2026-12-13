@@ -420,12 +420,12 @@ impl Session {
 
     /// Session::connectAudio(from, to): a user audio wire from the source's main output to the destination's main input.
     pub fn connect_audio(&mut self, from: u32, to: u32) -> Result<(), String> {
-        let exists = |n: u32| n == GRAPH_INPUT || n == GRAPH_OUTPUT || self.graph.contains(n);
+        let exists = |n: u32, end: u32| n == end || self.graph.contains(n);
         if !sends_audio(&self.graph, from) {
-            return Err(if exists(from) { "the source has no audio outputs" } else { "no such source node" }.into());
+            return Err(if exists(from, GRAPH_INPUT) { "the source has no audio outputs" } else { "no such source node" }.into());
         }
         if !takes_audio(&self.graph, to) {
-            return Err(if exists(to) { "the destination has no audio inputs" } else { "no such destination node" }.into());
+            return Err(if exists(to, GRAPH_OUTPUT) { "the destination has no audio inputs" } else { "no such destination node" }.into());
         }
         let (from_port, to_port) = (main_port(&self.graph, from, false)?, main_port(&self.graph, to, true)?);
         self.connect_wire(Wire { id: 0, kind: WireKind::Audio, from, to, from_port, to_port, channels: Vec::new(), level: 1.0, pan: 0.0, connected: true })
