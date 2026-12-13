@@ -625,8 +625,7 @@ keeps the margin, and a bar docked to its bottom spans its full width. Tests: `s
 ### Insert chain, parameter pages and the sound chooser
 
 Three screens opened from the Part screen's "Insert effects", "Sound" rows and a plugin's
-"Parameters" action (the part's instrument's page also straight from the Part screen's "Edit sound" row, one press,
-Back returning there), sharing the Part component through `browser.rs` (the list, its cursor and the
+"Parameters" action, sharing the Part component through `browser.rs` (the list, its cursor and the
 panel; `Nav` turns an action into a press, a dial step, the right knob or back). Their tests are
 `src/tests/pages.rs` and `shellpages.rs`.
 
