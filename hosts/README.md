@@ -221,6 +221,17 @@ UI having both screens. The engine still reads app manifests (`common/AppManifes
 program, else `share/oscairn/apps`) for the memory an always-available app reserves
 (`SessionSetup.cpp`); none ships.
 
+The Rust UI is their host (`ui/src/apps/`, RFC 0022 step 3). It reads the manifests in `OSCAIRN_APPS`, else the same
+folders, and starts an app when it is asked for something: on a connection of its own to the engine it asks for the
+app's (`apps.connect`, with the manifest's `permissions`), and starts the app's build with that connection as
+descriptor 3 (`OSCAIRN_CONTROL_FD`), its data folder (`OSCAIRN_APP_DATA`, `AppData/<id>/`) and its stdout and stderr
+appended to `Logs/apps/<id>.log` (begun afresh past 1 MB). An app's own requests go to the app the musician chose for
+the action. Where two apps or more offer one action (the Library's Add to setlist, which the shell's own Setlist
+offers too), the first request asks which, and the choice is kept in `apps.json` in the configuration folder, changed
+on Settings' Apps page. Quitting the UI stops its apps. Not yet: the step 2 supervision the JUCE supervisor had
+(restarts bounded, the hang rule, the memory limit; an app that exits is started again when next asked), and apps on
+Windows (no descriptor passing).
+
 `-DOSCAIRN_STANDALONE=ON` builds both the desktop and helper. To build only the live
 engine, use `-DOSCAIRN_ENGINE=ON`. Both options default to OFF. Their audio and MIDI devices are Rust crates (`audio-device/`) cargo fetches, and no JUCE. Linux and macOS are supported.
 On Linux they also need libcurl's development files, for HTTPS to package repositories

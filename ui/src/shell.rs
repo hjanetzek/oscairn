@@ -47,6 +47,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod apps_glue;
 mod edit_glue;
 mod library_glue;
 mod recorder_glue;
@@ -191,6 +192,12 @@ pub struct App {
     on_device: bool,
     ui: slint::Weak<Shell>,
     client: Arc<Client<Request>>,
+    /// The engine's socket, and the way to the UI thread, for the apps' host (apps_glue.rs).
+    socket: PathBuf,
+    post: apps_glue::Post,
+    /// The host of apps that run as programs of their own, made when one is first asked for; dropped, it stops them.
+    #[cfg(unix)]
+    apps_host: Option<crate::apps::host::Host>,
     device_memory: u64,
     shown: Shown,
     /// What the bar of the screen's knobs says now (issue #473), as last set: only a change is written.
@@ -414,7 +421,9 @@ pub fn show_settings(ui: &Shell, settings: MeterSettings) {
 /// Starts the shell of window `id` on `ui`, a client of the engine's socket at `socket`. `post` takes each of the
 /// client's events, on its reader thread, to the UI thread, which hands it to `dispatch`.
 pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: impl Fn(Event<Request>) + Send + 'static) -> std::io::Result<()> {
-    let client = Client::start(socket, post)?;
+    let post: apps_glue::Post = Arc::new(std::sync::Mutex::new(Box::new(post)));
+    let to_ui = post.clone();
+    let client = Client::start(socket.clone(), move |e| apps_glue::post(&to_ui, e))?;
     ui.set_engine("connecting".into());
     let home = Home::new(&profile.apps, ui.get_home_columns().max(1) as usize);
     let tiles = Rc::new(VecModel::<TileData>::default());
@@ -591,6 +600,10 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             on_device: profile.on_device,
             ui: ui.as_weak(),
             client,
+            socket,
+            post,
+            #[cfg(unix)]
+            apps_host: None,
             device_memory: profile.memory,
             shown: Shown::default(),
             last_meters: None,
@@ -907,6 +920,7 @@ impl App {
             Event::Busy { method } => self.busy_with(method),
             Event::Notification { method, params } => match method.as_str() {
                 "status" => self.status(&params),
+                apps_glue::ANSWERED => self.app_answered(&params),
                 "engine.busy" => self.busy_over(),
                 "record" => {
                     self.on_recorder(recorder::Screen::changed);
@@ -2987,6 +3001,8 @@ impl App {
         if screen == Screen::Library && was != Screen::Library {
             // The Setlist app's own state file, which says which setlist Add to setlist adds to.
             self.library.set_state_file(crate::settings::data_dir().map(|d| d.join("AppData/oscairn.setlist/state.json")));
+            // The apps and the choices made of them, read again each time: an app installed or a choice changed meanwhile.
+            self.library.apps = crate::apps::Registry::found();
             self.on_library(library::Screen::open);
             self.on_library(library::Screen::shown);
         }

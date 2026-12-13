@@ -51,6 +51,7 @@ hardware target (only a given instrument has it). A page shows only where the de
 | MIDI controllers | U | every profile |
 | Package repositories | U | every profile |
 | Signing keys | U | every profile |
+| Apps | U | every profile: which app answers an action two or more offer (RFC 0022 step 3) |
 | Start | U | every profile |
 | About | U | every profile |
 | Audio | D, and H where a device chooses | every profile: it holds the capture length (`capture.buffer`, issue #19), which every profile has; where `audio.device` is fixed (the keyboard's profile, the engine says `fixed: true`) the device shows read-only and the rate, size and capture length stay |
@@ -108,6 +109,13 @@ screen and the other way round.
 | T2 | 1 | U | RAM, the same choices, "How much of the device's memory is in use." | `TopBarPage.cpp:32-34` | `top-bar.json` `ram` | the same | [x] the same |
 | T3 | 1 | U | A change is stored at once (the file made, its folder created, replaced whole); when it cannot be written the page says "Not saved: PATH cannot be written." in the danger color | `TopBarPage.cpp:36-44` | `top-bar.json` | - | [x] tests/settings.rs `the_top_bar_says_why_it_was_not_saved` |
 | T4 | 1 | U | The bar changes at once (the reference: the next time the Rust Home opens) | `docs/rust-ui.md` "What shows" | `shell::show_settings` | - | [x] `Ctx::meters`; tests/settings.rs `the_top_bar_choices_are_stored_and_shown`, tests/settings_shell.rs `a_choice_is_a_menu_over_the_screen` |
+
+## P. Apps (kind U)
+
+| # | Cut | Kind | Item | Ref | Request or file | No touch | Status |
+|---|---|---|---|---|---|---|---|
+| P1 | 1 | U | A row per action two or more apps offer (the shell's own Setlist among them), its value the app chosen or "Ask each time"; one faint row "Choices: None to make" when there is none; the panel lists the apps that offer the row's action | RFC 0022 "Third-party apps" | file `<config>/apps.json` (`defaults`), the apps' `app.json` | rows of a list | [x] src/settings_apps.rs; `the_page_lists_the_actions_several_apps_offer_and_keeps_the_choice` |
+| P2 | 1 | U | A press lists "Ask each time" and each app that offers it, the one chosen ticked; a choice is kept at once (the file replaced whole), the same one the Library's chooser keeps; one that cannot be written says "Not saved" and why in the danger color | RFC 0022 "Outcome" | `apps.json` | press, then the choices | [x] the same test; `Registry::choose` (src/apps/mod.rs) |
 
 ## D. Audio (kind D; H where the device chooses; on every profile, a fixed device read-only)
 
