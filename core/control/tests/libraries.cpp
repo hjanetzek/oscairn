@@ -7,7 +7,7 @@
 // parser survives every truncation and thousands of random corruptions. oscairn-sign
 // plugin-package refuses such a build unless told to pack it anyway, and says so. Every plugin
 // named on the command line (Oscairn's own) passes.
-//   oscairn-libraries-test OSCAIRN-SIGN [PLUGIN...]
+//   oscairn-libraries-test OSCAIRN-SIGN-4 [PLUGIN...]
 #include "oscairn/package.h"
 #include <cstdio>
 #include <cstdlib>
