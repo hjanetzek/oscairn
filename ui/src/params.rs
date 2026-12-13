@@ -297,6 +297,7 @@ pub struct Screen {
     selected: HashMap<String, u64>,
     /// A layout `range`'s pair: the low parameter's id to its high end's.
     ranges: HashMap<u32, u32>,
+    /// What the plugin declares of its pages and tabs, for the generated editor.
     declared: Option<tabs::Declared>,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
