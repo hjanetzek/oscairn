@@ -121,3 +121,124 @@ fn the_host_starts_the_app_chosen_and_relays_requests_both_ways() {
     assert!(result.is_err(), "{result:?}");
     drop(host); // the shell quits: its apps stop
 }
+
+/// Sends `line` to `to` with `fd` riding on it (SCM_RIGHTS), as the engine sends an apps.connect reply.
+fn send_with_fd(to: &std::os::unix::net::UnixStream, line: &str, fd: std::os::fd::RawFd) {
+    use std::os::fd::AsRawFd;
+    let mut control = [0u64; 4];
+    let mut io = libc::iovec { iov_base: line.as_ptr() as *mut _, iov_len: line.len() };
+    // SAFETY: plain data; every pointer is to a live buffer of the length given, for the call.
+    unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut io;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) as _;
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(header).cast::<i32>(), fd);
+        assert_eq!(libc::sendmsg(to.as_raw_fd(), &message, 0), line.len() as isize);
+    }
+}
+
+/// With a stand-in engine (no OSCAIRN_ENGINE needed): the connection asked for carries exactly the manifest's
+/// permissions, never more, and the app started with it ends when the shell quits.
+#[test]
+fn the_host_asks_for_exactly_the_manifests_permissions_and_its_apps_end_when_it_quits() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let root = std::env::temp_dir().join(format!("oscairn-ui-apps-quit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (apps, data, socket) = (root.join("apps"), root.join("data"), root.join("engine.sock"));
+    app(&apps, "gig", "com.example.gig", &[SEND_PERFORMANCE], "#!/bin/sh\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nexec sleep 60\n");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let engine = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let connect: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(connect["method"], "apps.connect");
+        let (theirs, ours) = UnixStream::pair().unwrap();
+        send_with_fd(&stream, &format!("{}\n", json!({"jsonrpc": "2.0", "id": connect["id"], "result": {"connected": true}})), theirs.as_raw_fd());
+        drop(theirs);
+        // The request that follows is taken and answered with a request number; the app's end is kept open.
+        let request: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let _ = (&stream).write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": request["id"], "result": {"request": 1}})).as_bytes());
+        (connect["params"].clone(), ours, stream)
+    });
+    let gig = Registry::load(Some(&apps), None).app("com.example.gig").unwrap().clone();
+    assert_eq!(gig.permissions, ["library"]);
+    let host = Host::start(socket, Some(data.clone()), Registry::default, |_, _| {});
+    host.ask(gig, SEND_PERFORMANCE, "p1", 1);
+    let (params, _app_end, _engine_end) = engine.join().unwrap();
+    assert_eq!(params, json!({"app": "com.example.gig", "permissions": ["library"]}), "exactly the manifest's grants");
+    let pid_file = data.join("AppData/com.example.gig/pid");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<libc::pid_t>().ok()) {
+            break pid;
+        }
+        assert!(std::time::Instant::now() < until, "the app did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // SAFETY: signal 0 only asks whether the process is there.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the app runs");
+    drop(host); // the shell quits
+    // SAFETY: as above.
+    let gone = unsafe { libc::kill(pid, 0) } != 0;
+    if !gone {
+        // SAFETY: the app this test started, ended so a failure leaves nothing behind.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "the app ends when the shell quits");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A refused apps.connect takes no descriptor: the one riding with the next app's reply (here in the same write, so it
+/// is received before the refusal is read) still goes to that app.
+#[test]
+fn a_refused_connection_does_not_take_the_next_apps_descriptor() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let root = std::env::temp_dir().join(format!("oscairn-ui-apps-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (apps, data, socket) = (root.join("apps"), root.join("data"), root.join("engine.sock"));
+    let started = "#!/bin/sh\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nexec sleep 60\n";
+    app(&apps, "first", "com.example.first", &[SEND_PERFORMANCE], started);
+    app(&apps, "second", "com.example.second", &[SEND_PERFORMANCE], started);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let engine = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let mut next = || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
+        let (first, second) = (next(), next());
+        let (theirs, ours) = UnixStream::pair().unwrap();
+        let refused = json!({"jsonrpc": "2.0", "id": first["id"], "error": {"code": -32602, "message": "refused"}});
+        let made = json!({"jsonrpc": "2.0", "id": second["id"], "result": {"connected": true}});
+        send_with_fd(&stream, &format!("{refused}\n{made}\n"), theirs.as_raw_fd());
+        drop(theirs);
+        (ours, stream)
+    });
+    let registry = Registry::load(Some(&apps), None);
+    let (tx, rx) = mpsc::channel();
+    let host = Host::start(socket, Some(data.clone()), Registry::default, move |t, r| {
+        let _ = tx.send((t, r));
+    });
+    host.ask(registry.app("com.example.first").unwrap().clone(), SEND_PERFORMANCE, "p1", 1);
+    host.ask(registry.app("com.example.second").unwrap().clone(), SEND_PERFORMANCE, "p2", 2);
+    let (token, result) = answer(&rx, String::new);
+    assert_eq!(token, 1);
+    assert!(result.is_err(), "{result:?}");
+    let _ends = engine.join().unwrap();
+    let pid_file = data.join("AppData/com.example.second/pid");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !pid_file.exists() {
+        assert!(std::time::Instant::now() < until, "the second app started with its own connection");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}

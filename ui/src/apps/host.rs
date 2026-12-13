@@ -37,6 +37,10 @@ const LOG_LIMIT: u64 = 1 << 20;
 /// The longest line taken from the engine on this connection.
 const MAX_LINE: usize = 2 << 20;
 
+/// Held around this host's spawns and, where recvmsg cannot mark a received descriptor close-on-exec itself, from the
+/// recvmsg to the mark: an app started meanwhile never inherits another app's connection.
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 enum Msg {
     /// From the shell: `action` with `argument` for `app`, answered through `post` with `token`.
     Ask { app: Box<Manifest>, action: String, argument: String, token: u64 },
@@ -248,7 +252,9 @@ impl Worker {
                 (e, _) => self.answer(to, Err(e.unwrap_or_else(|| "the engine's answer has no request".into()))),
             },
             Pending::Connect(app) => {
-                let fd = self.fds.pop_front();
+                // Only a reply that made a connection carries one: a refusal takes none, so the next app's is not
+                // paired with this reply.
+                let fd = if error.is_none() { self.fds.pop_front() } else { None };
                 let Some(manifest) = self.starting.remove(&app) else { return };
                 match (error, fd) {
                     (Some(e), _) => self.fail_waiting(&app, &format!("the engine made no connection for {}: {e}", manifest.name)),
@@ -343,7 +349,10 @@ impl Worker {
                 Ok(())
             });
         }
-        let child = command.spawn().map_err(|e| e.to_string());
+        let child = {
+            let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            command.spawn().map_err(|e| e.to_string())
+        };
         drop(fd); // the app holds its end now; this process's copy goes
         child
     }
@@ -381,7 +390,7 @@ fn read(stream: UnixStream, generation: u64, tx: Sender<Msg>) {
     loop {
         let (n, fds) = match receive(&stream, &mut chunk) {
             Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => continue,
             Err(_) => break,
         };
         for fd in fds {
@@ -406,8 +415,21 @@ fn read(stream: UnixStream, generation: u64, tx: Sender<Msg>) {
     let _ = tx.send(Msg::Closed(generation));
 }
 
-/// One `recvmsg`: the bytes read and any descriptors with them, each close-on-exec.
+/// One `recvmsg`: the bytes read and any descriptors with them, each close-on-exec from the moment it is received:
+/// on Linux by `MSG_CMSG_CLOEXEC`, elsewhere (macOS has no such flag) with `SPAWNING` held until it is marked.
 fn receive(stream: &UnixStream, into: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let (flags, _held) = {
+        // Waited for without the lock, so a spawn is never held up by a quiet connection; then read without blocking.
+        let mut ready = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, live for the call.
+        if unsafe { libc::poll(&mut ready, 1, -1) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (libc::MSG_DONTWAIT, SPAWNING.lock().unwrap_or_else(|e| e.into_inner()))
+    };
     // Room for a few descriptors' control message; the engine sends one per apps.connect reply.
     let mut control = [0u64; 16];
     let mut io = libc::iovec { iov_base: into.as_mut_ptr().cast(), iov_len: into.len() };
@@ -418,7 +440,7 @@ fn receive(stream: &UnixStream, into: &mut [u8]) -> std::io::Result<(usize, Vec<
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = std::mem::size_of_val(&control) as _;
     // SAFETY: the descriptor is the stream's own and the message's buffers outlive the call.
-    let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, 0) };
+    let n = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, flags) };
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -432,6 +454,7 @@ fn receive(stream: &UnixStream, into: &mut [u8]) -> std::io::Result<(usize, Vec<
                 let count = ((*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
                 for i in 0..count {
                     let fd = std::ptr::read_unaligned(data.add(i));
+                    #[cfg(not(target_os = "linux"))]
                     libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                     fds.push(OwnedFd::from_raw_fd(fd));
                 }
