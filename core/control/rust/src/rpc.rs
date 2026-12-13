@@ -463,11 +463,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             if p.member("set").is_some() {
                 if boolean(p.member("set"))? {
                     std::fs::File::create(path).map_err(|_| Failure::new(-32005, format!("cannot write {}", path.display())))?;
-                } else if let Err(e) = std::fs::remove_file(path)
-                    .or_else(|_| std::fs::remove_dir(path)) // std::filesystem::remove takes an empty folder too
-                    .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-                {
-                    return Err(Failure::new(-32005, format!("cannot remove {}: {e}", path.display())));
+                } else {
+                    remove(path).map_err(|words| Failure::new(-32005, format!("cannot remove {}: {words}", path.display())))?;
                 }
             }
             Ok(format!(r#"{{"supported":true,"set":{}}}"#, path.try_exists().unwrap_or(false)))
@@ -833,6 +830,17 @@ fn wire_json(w: &crate::session::Wire) -> String {
         encode(w.pan),
         w.connected
     )
+}
+
+/// std::filesystem::remove: a file, or a folder if empty; one not there is no error. A failure in the system's words
+/// alone, as std::error_code::message gives them (no " (os error N)").
+fn remove(path: &std::path::Path) -> std::result::Result<(), String> {
+    let e = match std::fs::symlink_metadata(path).and_then(|m| if m.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) }) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => e,
+        _ => return Ok(()),
+    };
+    let words = e.to_string();
+    Err(e.raw_os_error().and_then(|n| words.strip_suffix(&format!(" (os error {n})"))).unwrap_or(&words).to_owned())
 }
 
 /// pads.get: the pad map.
@@ -1289,6 +1297,25 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":"é\u0001","method":"session.hello"}"#)
             .unwrap()
             .starts_with(r#"{"jsonrpc":"2.0","id":"é\u0001","result":{"protocolVersion":1"#));
+    }
+
+    // A file the system will not let go is "Permission denied", as the C++ says, not a folder's error (#599).
+    #[cfg(unix)]
+    #[test]
+    fn remove_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("oscairn-remove-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("f");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (removed, kept) = (remove(&file), file.exists());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        if kept {
+            assert_eq!(removed, Err("Permission denied".to_owned())); // root removes it anyway
+        }
+        assert_eq!(remove(&folder.join("absent")), Ok(()));
     }
 
     #[test]

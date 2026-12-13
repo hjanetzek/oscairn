@@ -23,18 +23,20 @@ The C++ JsonRpc writes the client lines when OSCAIRN_TRANSCRIPT names a file; th
 the host (oscairn-replay). Two transcripts are equal when they have the same lines in the same order:
 requests and host lines equal as bytes, responses and notifications equal as parsed JSON (key order
 aside, numbers by value, true never 1), once both are normalized: the fixtures' paths written <KEY>,
-error messages left out (codes, data and which call fails are compared; the wording may differ: RFC
-0049, decided 2026-12-06), the values of MASKED fields left out, and those of RENAMED fields numbered
+error messages left out unless --messages (codes, data and which call fails are compared; the
+wording may differ: RFC 0049, decided 2026-12-06; the Rust is held to the C++'s wording), the values of MASKED fields left out, and those of RENAMED fields numbered
 in the order they first appear in the transcript (equal values stay equal, different ones different).
 Audio hashes are compared only with --audio, between runs on one machine.
 
-  replay.py run [--socket] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
+  replay.py run [--socket] [--messages] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
       Replays each transcript through each driver: the first driver's run is compared with the
       transcript, each later one with the first, audio included (the Rust against the C++, or a
       second run of one build for determinism). With --socket the drivers carry each client's
       lines over a connection of its own to a local server, which polls every connection at its own
       ticks and closes one that sends a line past the message limit: polls, and messages past the
-      limit, are left out of the comparison, with what they answered.
+      limit, are left out of the comparison, with what they answered. With --messages each later
+      run's error messages are compared with the first's too (not the transcript's: an error from
+      the system is worded by the machine replaying).
   replay.py bless --driver D [--fixture KEY=PATH]... TRANSCRIPT...
       Writes into each transcript what the driver answers now, normalized, in place of its answers;
       its requests, host lines, comments and repeats stay as they are. Read the diff.
@@ -153,12 +155,12 @@ class Pairs(list):
     pass
 
 
-def canonical(value, audio, names, render=False):
+def canonical(value, audio, names, render=False, messages=False):
     """A value equal for equal JSON: objects as sorted pairs (duplicates kept), types tagged."""
     if isinstance(value, Pairs):
         members = [(k, v) for k, v in value]
         keys = [k for k, _ in members]
-        if 'jsonrpc' in keys:  # a response: its error's message is not compared
+        if 'jsonrpc' in keys and not messages:  # a response: its error's message is not compared
             members = [(k, Pairs((ek, ev) for ek, ev in v if ek != 'message') if k == 'error' and isinstance(v, Pairs) else v)
                        for k, v in members]
         out = []
@@ -168,10 +170,10 @@ def canonical(value, audio, names, render=False):
             elif k in RENAMED and not isinstance(v, (Pairs, list)):
                 out.append((k, ('renamed', names.setdefault((k, v), len(names)))))
             else:
-                out.append((k, canonical(v, audio, names)))
+                out.append((k, canonical(v, audio, names, messages=messages)))
         return ('object', tuple(sorted(out, key=lambda kv: kv[0])))
     if isinstance(value, list):
-        return ('array', tuple(canonical(v, audio, names) for v in value))
+        return ('array', tuple(canonical(v, audio, names, messages=messages) for v in value))
     if isinstance(value, bool):
         return ('bool', value)
     if value is None:
@@ -181,12 +183,12 @@ def canonical(value, audio, names, render=False):
     return ('string', value)
 
 
-def parse(payload, audio, names, render):
+def parse(payload, audio, names, render, messages=False):
     try:
         value = json.loads(payload.decode('utf-8'), object_pairs_hook=Pairs, parse_float=Decimal, parse_int=Decimal)
     except (ValueError, UnicodeDecodeError):
         return ('raw', payload)
-    return canonical(value, audio, names, render)
+    return canonical(value, audio, names, render, messages)
 
 
 def over_socket(events):
@@ -197,7 +199,7 @@ def over_socket(events):
     return [e for e in events if kept(e)]
 
 
-def compare(expected, got, audio=False, limit=5, socket=False):
+def compare(expected, got, audio=False, limit=5, socket=False, messages=False):
     """The differences between two transcripts' lines, as text; empty when equal."""
     lines, numbers = unroll(expected)
     a, b = events(normalize(lines), numbers), events(normalize(got))
@@ -216,7 +218,7 @@ def compare(expected, got, audio=False, limit=5, socket=False):
             break  # the two have gone different ways: what follows is not comparable
         if x[2] == b'<':
             render = x[4].startswith(b'render ')
-            u, v = parse(x[3], audio, names[0], render), parse(y[3], audio, names[1], render)
+            u, v = parse(x[3], audio, names[0], render, messages), parse(y[3], audio, names[1], render, messages)
             if u != v:
                 out.append(f'line {x[0]}: answered differently at {where(u, v)}\n   expected {show(x)}\n        got {show(y)}')
                 if len(out) >= limit:
@@ -289,8 +291,8 @@ def options(argv):
 
 
 def run(argv):
-    socket = '--socket' in argv
-    drivers, fixtures, paths = options([a for a in argv if a != '--socket'])
+    socket, messages = '--socket' in argv, '--messages' in argv
+    drivers, fixtures, paths = options([a for a in argv if a not in ('--socket', '--messages')])
     if not drivers or not paths:
         sys.exit(__doc__)
     failed = 0
@@ -305,7 +307,7 @@ def run(argv):
                 problems.append(f'run {n + 1}: {error.strip()}')
             against, audio = (recorded, False) if first is None else (first, True)
             problems += [f'run {n + 1} against {"the transcript" if first is None else "run 1"}: {d}'
-                         for d in compare(against, got, audio, socket=socket)]
+                         for d in compare(against, got, audio, socket=socket, messages=messages and first is not None)]
             first = got if first is None else first
         print(f'{"ok" if not problems else "DIFFERS"}: {name}')
         for p in problems:
@@ -428,6 +430,11 @@ def self_test():
         failures.append(f'a Windows path in its extended form: should compare equal, got {d}')
     if not compare(base, changed(b'0123456789abcdef', b'fedcba9876543210'), audio=True):
         failures.append('an audio hash with --audio: should differ, compared equal')
+    if not compare(base, changed(b'Unknown node', b'No such node'), messages=True):
+        failures.append('an error message reworded, with --messages: should differ, compared equal')
+    batch = [b'> []', b'< [{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown node"}}]']
+    if not compare(batch, [batch[0], batch[1].replace(b'Unknown', b'unknown')], messages=True):
+        failures.append('an error message reworded in a batch, with --messages: should differ, compared equal')
     # Over sockets: the server's polls, at its own ticks, and a message past the limit (no answer, the connection closed) are left out.
     long = b'> {"x":"' + b'a' * (MESSAGE_BYTES + 1 - 8) + b'"}'  # one byte past the limit
     sockets = [l for l in base if not l.startswith(b'2')] + [b'2! poll 1', b'2< []', b'2! poll 2', b'2< []']
@@ -456,7 +463,7 @@ def self_test():
         pass
     for f in failures:
         print('FAIL: ' + f)
-    print(f'{len(same) + len(differ) + 9 - len(failures)} of {len(same) + len(differ) + 9} comparison checks pass')
+    print(f'{len(same) + len(differ) + 11 - len(failures)} of {len(same) + len(differ) + 11} comparison checks pass')
     return 1 if failures else 0
 
 
