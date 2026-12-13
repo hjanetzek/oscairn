@@ -13,7 +13,7 @@ impl App {
         }
     }
 
-    /// A part opened (Play, the Parts list, Routing, the part switcher): PART chosen, its settings in the pane with the dial.
+    /// A part opened (Play, the Parts list, Routing): PART chosen, its settings in the pane with the dial.
     pub(super) fn edit_open(&mut self, id: u32) {
         self.edit.open(id, &self.last_graph, None);
         self.edit.pane = true;
@@ -137,22 +137,13 @@ impl App {
         }
     }
 
-    /// The bar's own actions of Part Edit: the part switcher, then Routing.
-    pub(super) fn edit_tool(&mut self, i: usize) {
-        match i {
-            0 | 1 => {
-                if let Some(id) = self.edit.neighbor(&self.last_graph, if i == 0 { -1 } else { 1 }) {
-                    self.edit_open(id);
-                }
-            }
-            _ => {
-                self.routing.opened();
-                if let Some(node) = self.edit.chosen().map(|t| t.node).filter(|&n| n != 0) {
-                    self.routing.choose_node(node);
-                }
-                self.start_scan();
-                self.go(Screen::Routing);
-            }
+    /// The bar's own action of Part Edit: Routing, with the chosen plugin chosen there.
+    pub(super) fn edit_tool(&mut self, _: usize) {
+        self.routing.opened();
+        if let Some(node) = self.edit.chosen().map(|t| t.node).filter(|&n| n != 0) {
+            self.routing.choose_node(node);
         }
+        self.start_scan();
+        self.go(Screen::Routing);
     }
 }
