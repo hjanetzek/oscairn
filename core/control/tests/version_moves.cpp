@@ -13,7 +13,7 @@
 //  - at instrument, a move is refused while the transport runs;
 //  - comparing by audition (step 4): switching sides loads neither again, keeping side b equals the
 //    move, and over the budget the compare is refused naming both.
-//   oscairn-version-moves-test FIXTURE-V1 FIXTURE-V2 FIXTURE-V2-CHANGED FIXTURE-V2-PORTS OSCAIRN-SIGN [WORKER]
+//   oscairn-version-moves-test FIXTURE-V1 FIXTURE-V2 FIXTURE-V2-CHANGED FIXTURE-V2-PORTS OSCAIRN-SIGN-4 [WORKER]
 #include "oscairn/session.h"
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
@@ -116,7 +116,7 @@ int main(int argc, char** argv)
     if(argc > 6) ::setenv("OSCAIRN_PLUGIN_WORKER", argv[6], 1);
     state_files::TemporaryDirectory scratch;
     temp = scratch.path;
-    check(run(sign + " key " + shell(temp / "author.key")) == 0, "a key is made");
+    check(!signing::makeKey(temp / "author.key").publicKey.empty(), "a key is made");
 
     // Version 2, claiming version 1's state.
     {

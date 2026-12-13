@@ -14,7 +14,7 @@
 //    left with only copies is cleaned at a start while one holding anything else is kept;
 //  - isolation (oscairn-moves-review-test ... isolation): a state that never loads and one that takes
 //    too much memory each refuse their item, in a worker, and a cancel ends a waiting item at once.
-//   oscairn-moves-review-test FIXTURE-V1 FIXTURE-V2 OSCAIRN-SIGN [isolation FIXTURE-V2-HANG FIXTURE-V2-HOG]
+//   oscairn-moves-review-test FIXTURE-V1 FIXTURE-V2 OSCAIRN-SIGN-4 [isolation FIXTURE-V2-HANG FIXTURE-V2-HOG]
 //   oscairn-moves-review-test --crash-move|--crash-undo HOME   (with OSCAIRN_MOVE_CRASH_AT set: the child)
 #include "oscairn/session.h"
 #include "oscairn/package.h"
@@ -148,8 +148,8 @@ int main(int argc, char** argv)
     sign = shell(argv[3]);
     state_files::TemporaryDirectory scratch;
     temp = scratch.path;
-    check(run(sign + " key " + shell(temp / "author.key")) == 0, "a key is made");
-    check(run(sign + " key " + shell(temp / "other.key")) == 0, "another key is made");
+    check(!signing::makeKey(temp / "author.key").publicKey.empty(), "a key is made");
+    check(!signing::makeKey(temp / "other.key").publicKey.empty(), "another key is made");
 
     if(argc == 7 && std::string(argv[4]) == "isolation")
     {
