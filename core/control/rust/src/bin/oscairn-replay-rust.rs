@@ -4,7 +4,7 @@
 //! it answers is recorded through OSCAIRN_TRANSCRIPT, which replay.py sets and then compares.
 //!   oscairn-replay-rust [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-
 //! With "-" the lines come from stdin and each answer also goes to stdout, one line per line that
-//! has one. Host lines the Rust Session cannot do yet (repeat, env) stop the replay with an error.
+//! has one. Host lines the Rust Session cannot do yet (repeat) stop the replay with an error.
 //! With --socket each client is a connection of its own to a LocalServer in this process, as
 //! replay.cpp's --socket (which says what a socket cannot carry and how replay.py compares it).
 
@@ -231,6 +231,21 @@ impl Replay {
                 let length: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
                 mark(text);
                 self.render(blocks, length)?;
+            }
+            "env" | "unenv" => {
+                // A variable the control layer reads, set or removed (replay.cpp's env).
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let set = line.starts_with("env ");
+                let rest = line.split_once(' ').map_or("", |(_, r)| r);
+                let (name, value) = rest.split_once(' ').map_or((rest, None), |(n, v)| (n, Some(v)));
+                if name.is_empty() || set != value.is_some() || name.contains('=') || line.contains('\0') {
+                    return Err("env NAME VALUE, unenv NAME".into());
+                }
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+                mark(format!("! {line}").as_bytes());
             }
             _ => return Err("unknown host line".into()),
         }
