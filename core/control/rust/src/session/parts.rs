@@ -138,7 +138,8 @@ const REGEX: usize = 2;
 /// The two syntaxes agree on what device names call for (literals, `.`, `*`, `+`, `?`, `{m,n}`, `|`, groups, classes,
 /// `^`, `$`, `\d`, `\w`, `\s`, `\b`); ECMAScript's backreferences and lookarounds are refused here (an invalid rule),
 /// and the crate's own extensions (inline flags such as `(?i)`, `\A`, `\z`, named groups) are taken where the C++
-/// refuses them.
+/// refuses them. A pattern past the crate's compiled size limit (nested counted repeats, `a{1000}{1000}`) is refused too,
+/// which bounds the time a hostile one takes.
 fn regex(pattern: &str) -> Option<regex::bytes::Regex> {
     regex::bytes::RegexBuilder::new(pattern).unicode(false).case_insensitive(true).build().ok()
 }
@@ -715,7 +716,7 @@ mod tests {
             assert!(!rule(ALL, REGEX, p).valid(), "{p}");
         }
         // ECMAScript's backreferences and lookarounds, which std::regex takes: refused here.
-        for p in [r"(a)\1", "a(?=b)", "a(?!b)"] {
+        for p in [r"(a)\1", "a(?=b)", "a(?!b)", "a{1000}{1000}"] {
             assert!(!rule(ALL, REGEX, p).valid(), "{p}");
         }
         // The pattern's length, for every kind and match; usbNamed needs one.
