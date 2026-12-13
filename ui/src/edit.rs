@@ -85,12 +85,26 @@ pub struct Column {
     pub at: usize,
     /// The dial and buttons work in the pane (the editor), not the column.
     pub pane: bool,
+    /// The plugin chosen before the cursor went to "+ Add" (0: PART or a send): an effect goes after it.
+    pub last: u64,
+    /// What "+ Add" just added (a node, else a send's tile name): chosen once the graph has it.
+    pub want: Option<(u64, String)>,
+}
+
+/// What a choice of the "+ Add" menu adds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Add {
+    /// A plugin inserted after (or before) a node; node 0: at the end of the part's chain.
+    Plugin { node: u64, after: bool, plugin: crate::scan::Plugin },
+    /// A send to a bus.
+    Send(u64),
 }
 
 impl Column {
     /// The part's column with the tile of `node` chosen (PART when none or not found).
     pub fn open(&mut self, part: u32, graph: &Value, node: Option<u64>) {
         self.part = part;
+        self.last = 0;
         self.tiles = tiles(graph, part);
         self.choose_node(node);
     }
@@ -100,10 +114,17 @@ impl Column {
     }
 
     /// The graph read again: the tiles anew, the same plugin kept chosen when it is still there.
-    pub fn graph(&mut self, graph: &Value) {
+    /// Whether what "+ Add" added is there now and chosen.
+    pub fn graph(&mut self, graph: &Value) -> bool {
         let was = self.chosen().cloned();
         self.tiles = tiles(graph, self.part);
         self.at = was.and_then(|w| self.tiles.iter().position(|t| (t.node != 0 && t.node == w.node) || (t.node == 0 && t.kind == w.kind && t.name == w.name))).unwrap_or(0);
+        let wanted = self.want.as_ref().and_then(|(n, name)| self.tiles.iter().position(|t| if *n != 0 { t.node == *n } else { t.name == *name }));
+        if let Some(i) = wanted {
+            self.at = i;
+            self.want = None;
+        }
+        wanted.is_some()
     }
 
     /// The dial and buttons move the column's cursor (a part is open and the pane does not have them).
@@ -118,7 +139,66 @@ impl Column {
     /// The cursor moved by `by` tiles, held at the ends; whether it moved.
     pub fn step(&mut self, by: i32) -> bool {
         let to = (self.at as i64 + by as i64).clamp(0, self.tiles.len().saturating_sub(1) as i64) as usize;
+        self.go(to)
+    }
+
+    /// The cursor to tile `to`, the plugin it leaves remembered for "+ Add"; whether it moved.
+    pub fn go(&mut self, to: usize) -> bool {
+        if let Some(t) = self.chosen().filter(|t| !matches!(t.kind, Kind::Add | Kind::Send)) {
+            self.last = t.node;
+        }
         std::mem::replace(&mut self.at, to) != to
+    }
+
+    /// The "+ Add" menu (#531): Effect after the plugin chosen last (else at the chain's end), MIDI effect before the
+    /// instrument, Send to a bus not sent to yet, each a submenu of what fits, recently added plugins first. The
+    /// menu's items, and what each choice's id adds. shortcut: no Zone (Split / Layer) yet, it needs zone keys the chain screen does not set.
+    pub fn add_menu(&self, graph: &Value, found: (&[crate::scan::Plugin], bool), recent: &[String]) -> (Vec<crate::menu::Item>, Vec<Add>) {
+        use crate::menu::Item;
+        let (plugins, scanning) = found;
+        let mut adds = Vec::new();
+        let sub = |fits: &dyn Fn(&crate::scan::Plugin) -> bool, node: u64, after: bool, adds: &mut Vec<Add>| -> Vec<Item> {
+            let mut list: Vec<&crate::scan::Plugin> = plugins.iter().filter(|p| p.id != crate::chain::SPLIT_PLUGIN && p.id != crate::chain::JOIN_PLUGIN && fits(p)).collect();
+            list.sort_by_key(|p| recent.iter().position(|r| *r == p.id).unwrap_or(usize::MAX));
+            if list.is_empty() {
+                return vec![Item::choice(if scanning { "Finding plugins..." } else { "No plugins found" }, usize::MAX).off()];
+            }
+            list.into_iter()
+                .map(|p| {
+                    adds.push(Add::Plugin { node, after, plugin: p.clone() });
+                    Item::choice(p.name.as_str(), adds.len() - 1)
+                })
+                .collect()
+        };
+        let midi = |p: &crate::scan::Plugin| p.features.iter().any(|f| f == "note-effect");
+        let name = |n: u64| self.tiles.iter().find(|t| t.node == n && n != 0).map(|t| t.name.clone());
+        let mut items = Vec::new();
+        let effect = match name(self.last) {
+            Some(n) => format!("Effect after {n}"),
+            None => "Effect at the end".into(),
+        };
+        let node = if name(self.last).is_some() { self.last } else { 0 };
+        items.push(Item::sub(effect, sub(&|p| !p.is_instrument() && !midi(p), node, true, &mut adds)));
+        if let Some(i) = self.tiles.iter().find(|t| t.kind == Kind::Instrument) {
+            items.push(Item::sub(format!("MIDI effect before {}", i.name), sub(&midi, i.node, false, &mut adds)));
+        }
+        let parts = graph["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let me = parts.iter().find(|p| p["id"].as_u64() == Some(self.part as u64));
+        let sent = |bus: &Value| me.and_then(|p| p["sends"].as_array()).is_some_and(|s| s.iter().any(|s| s["bus"] == *bus));
+        let buses: Vec<Item> = parts
+            .iter()
+            .filter(|p| p["input"]["kind"] == "bus" && p["id"].as_u64() != Some(self.part as u64) && !sent(&p["id"]))
+            .filter_map(|p| {
+                adds.push(Add::Send(p["id"].as_u64()?));
+                Some(Item::choice(p["name"].as_str().unwrap_or("a bus"), adds.len() - 1))
+            })
+            .collect();
+        if buses.is_empty() {
+            items.push(Item::choice("Send (no bus to send to)", usize::MAX).off());
+        } else {
+            items.push(Item::sub("Send", buses));
+        }
+        (items, adds)
     }
 
     /// "Part N · name": N the part's place in the Performance.
