@@ -452,6 +452,25 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             // shortcut: no host hands the Rust Session an audio device list yet (the C++ Session::setAudioHost); the standalone app's port brings one.
             Err(Failure::new(-32005, "This engine has no audio device to choose"))
         }
+        // Roland's own system at the next power-on, where the device's start names the file its boot script honors.
+        "system.rolandNextBoot" => {
+            fields(p, &["set"])?;
+            let Some(file) = std::env::var_os("OSCAIRN_ROLAND_NEXT_BOOT").filter(|f| !f.is_empty()) else {
+                return Ok(r#"{"supported":false,"set":false}"#.to_owned());
+            };
+            let path = std::path::Path::new(&file);
+            if p.member("set").is_some() {
+                if boolean(p.member("set"))? {
+                    std::fs::File::create(path).map_err(|_| Failure::new(-32005, format!("cannot write {}", path.display())))?;
+                } else if let Err(e) = std::fs::remove_file(path)
+                    .or_else(|_| std::fs::remove_dir(path)) // std::filesystem::remove takes an empty folder too
+                    .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+                {
+                    return Err(Failure::new(-32005, format!("cannot remove {}: {e}", path.display())));
+                }
+            }
+            Ok(format!(r#"{{"supported":true,"set":{}}}"#, path.try_exists().unwrap_or(false)))
+        }
         "graph.get" => {
             fields(p, &[])?;
             Ok(graph_json(session))

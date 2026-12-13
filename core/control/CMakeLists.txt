@@ -153,7 +153,8 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/hardware_audio.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
-    list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt")
+    list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
 set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
