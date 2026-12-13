@@ -13,6 +13,7 @@
 //   oscairn-plugin-check-content-test CHECK_TOOL FIXTURE.clap SAMPLEPACK_CLI FIXTURE-V2.clap
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "../../engine/tests/sample_source.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include <cstdio>
@@ -72,7 +73,7 @@ int main(int argc, char** argv)
         const auto entry = "Samples/" + sample.pack.filename().string();
         fs::create_directories(stage / "Samples"); fs::copy_file(sample.pack, stage / entry);
         Package p; p.id = "samples"; p.name = "samples"; p.kind = "library"; p.contents.push_back(entry);
-        writePackage(temp.path / "samples.olib", p, stage);
+        test::writeLibrary4(temp.path / "samples.olib", p, stage);
         fs::create_directories(temp.path / "mk");
         ::setenv("OSCAIRN_DATA_HOME", (temp.path / "mk").c_str(), 1);
         Session mk(48000, 256);

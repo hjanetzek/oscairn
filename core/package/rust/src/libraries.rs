@@ -3,11 +3,23 @@
 //! core/control/src/libraries.cpp's outsideLibraries: Mach-O load commands and rpaths, ELF
 //! DT_NEEDED, RPATH/RUNPATH and symbol versions, read from the files themselves, so a macOS build
 //! is checked on Linux too. Every byte is untrusted: each read is bounds-checked, counts are
-//! capped, and a file that does not parse is said to, never trusted. (The C++'s allowance for a
-//! sanitizer build's own runtime is left out: this is never built with one.)
+//! capped, and a file that does not parse is said to, never trusted. A sanitizer build of the tests
+//! (feature `sanitized`, set by CMake with -fsanitize) accepts the sanitizer's runtime, as the C++.
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+
+/// A sanitizer build (tests, never a release) links its runtime into every binary it makes, so a
+/// check made for such a build accepts that runtime too; a normal build still refuses it.
+fn sanitizer_runtime(library: &str) -> bool {
+    let base = library.rsplit('/').next().unwrap_or(library);
+    cfg!(feature = "sanitized") && ["libtsan.so", "libasan.so", "libubsan.so", "liblsan.so", "libclang_rt."].iter().any(|p| base.starts_with(p))
+}
+
+/// The rpaths a sanitizer build adds on macOS so its runtime is found: the toolchain's clang folder.
+fn sanitizer_rpath(rpath: &str) -> bool {
+    cfg!(feature = "sanitized") && (rpath == "@executable_path" || rpath.contains("/lib/clang/"))
+}
 
 /// An archive's largest entry, as the C++.
 const MAX_BINARY: u64 = 2 << 30;
@@ -178,6 +190,8 @@ impl Checker<'_> {
         for r in &rpaths {
             if system_darwin(r) {
                 system_rpath = true;
+            } else if sanitizer_rpath(r) {
+                continue;
             } else if let Some(rest) = r.strip_prefix("@loader_path") {
                 own.push(rest.to_owned());
             } else {
@@ -185,7 +199,7 @@ impl Checker<'_> {
             }
         }
         for l in &libraries {
-            if system_darwin(l) {
+            if system_darwin(l) || sanitizer_runtime(l) {
                 continue;
             }
             if let Some(rest) = l.strip_prefix("@loader_path/") {
@@ -324,7 +338,7 @@ impl Checker<'_> {
         }
         for &offset in &needed {
             let library = name(offset)?;
-            if !library.contains('/') && IMAGE_LIBRARIES.contains(&library.as_str()) {
+            if !library.contains('/') && (IMAGE_LIBRARIES.contains(&library.as_str()) || sanitizer_runtime(&library)) {
                 continue;
             }
             if library.contains('/') || !own.iter().any(|r| self.present(from, &under(r, &library))) {
@@ -592,6 +606,9 @@ mod tests {
         write(&r.join("need.so.clap"), &elf(&["libc.so.6", "libfftw3f.so.3"], "", &[]));
         let needs = outside(&r.join("need.so.clap"));
         assert!(needs.len() == 1 && needs[0].contains("libfftw3f.so.3"), "{needs:?}");
+        // A sanitizer's runtime: accepted only by a sanitizer build of the check, as the C++.
+        write(&r.join("tsan.so.clap"), &elf(&["libc.so.6", "libtsan.so.2"], "", &[]));
+        assert_eq!(outside(&r.join("tsan.so.clap")).is_empty(), cfg!(feature = "sanitized"));
         write(&r.join("run.so.clap"), &elf(&["libc.so.6"], "/home/linuxbrew/.linuxbrew/lib:$ORIGIN", &[]));
         assert_eq!(outside(&r.join("run.so.clap")).len(), 1);
         write(&r.join("path.so.clap"), &elf(&["/usr/local/lib/libc.so.6"], "", &[]));

@@ -251,9 +251,17 @@ set_tests_properties(control-remote-parts PROPERTIES TIMEOUT 30)
 add_executable(oscairn-sign ../../tools/oscairn-sign/oscairn_sign.cpp)
 target_link_libraries(oscairn-sign PRIVATE oscairn_control)
 target_compile_options(oscairn-sign PRIVATE "${oscairn_warnings}")
+# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
+# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
+set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
+if(NOT CMAKE_CROSSCOMPILING)
+    add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
+        ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package ${package_sanitized} --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign (package format 4)" VERBATIM)
+endif()
 add_executable(oscairn-libraries-test tests/libraries.cpp)
 target_link_libraries(oscairn-libraries-test PRIVATE oscairn_control)
-add_test(NAME control-libraries COMMAND oscairn-libraries-test $<TARGET_FILE:oscairn-sign>
+add_test(NAME control-libraries COMMAND oscairn-libraries-test "${package_sign}"
     $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn_step_sequencer>
     $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:kick-clap-fixture-normal>
     "$<$<TARGET_EXISTS:oscairn_modular>:$<TARGET_FILE:oscairn_modular>>")
@@ -262,14 +270,14 @@ if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (
 add_executable(oscairn-archives-test tests/archives.cpp)
 target_include_directories(oscairn-archives-test SYSTEM PRIVATE third_party)
 target_link_libraries(oscairn-archives-test PRIVATE oscairn_control)
-add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
+add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> "${package_sign}" $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
-add_dependencies(oscairn-moves-review-test oscairn-sign)
+add_dependencies(oscairn-moves-review-test oscairn_package_sign)
 add_dependencies(oscairn-moves-review-test oscairn-plugin-worker kick-clap-fixture-v2 kick-clap-fixture-v2_hang kick-clap-fixture-v2_hog)
-add_test(NAME control-moves-review COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> $<TARGET_FILE:oscairn-sign>)
-add_test(NAME control-moves-review-isolation COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> $<TARGET_FILE:oscairn-sign>
+add_test(NAME control-moves-review COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}")
+add_test(NAME control-moves-review-isolation COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}"
     isolation $<TARGET_FILE:kick-clap-fixture-v2_hang> $<TARGET_FILE:kick-clap-fixture-v2_hog>)
 set_tests_properties(control-moves-review PROPERTIES TIMEOUT 300)
 set_tests_properties(control-moves-review-isolation PROPERTIES TIMEOUT 300 ENVIRONMENT "OSCAIRN_WORKER_MEMORY_MB=256")
@@ -279,15 +287,10 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME package-repository-index COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index.py" $<TARGET_FILE:oscairn-sign>)
     set_tests_properties(package-repository-index PROPERTIES TIMEOUT 120)
     # Its checks of revoked.json, at least as strict as a device's reading of the list.
-    add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" $<TARGET_FILE:oscairn-sign>)
+    add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" "${package_sign}")
     set_tests_properties(package-repository-revocations PROPERTIES TIMEOUT 300)
     if(NOT CMAKE_CROSSCOMPILING)
-        # Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
-        # (#541), built by cargo as the package tests are (core/CMakeLists.txt), and the index builder's version 4 path through it.
-        set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
-        add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
-            ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
-            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign (package format 4)" VERBATIM)
+        # The index builder's version 4 path through the Rust oscairn-sign.
         add_test(NAME package-repository-index-4 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index_v4.py" "${package_sign}")
         set_tests_properties(package-repository-index-4 PROPERTIES TIMEOUT 300)
         # Installing packages with parts (RFC 0050) from a file and from a repository, each install rule, through RPC.
@@ -297,19 +300,19 @@ if(Python3_Interpreter_FOUND)
     endif()
     # Installing from a repository that index builder made (RFC 0031 step 1), through RPC.
     add_test(NAME control-repository COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repository.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
     set_tests_properties(control-repository PROPERTIES TIMEOUT 120)
     # Packages that need packages, of any kind, installed in order from a repository (dependencies.packages).
     add_test(NAME control-package-dependencies COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_dependencies.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/types/org.oscairn.sample-types/sample.json")
     set_tests_properties(control-package-dependencies PROPERTIES TIMEOUT 120)
     # Removing an installed package of any kind: what uses it, and what nothing else would use (packages.removal, packages.uninstall).
     add_test(NAME control-package-removal COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_removal.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal>)
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal>)
     set_tests_properties(control-package-removal PROPERTIES TIMEOUT 120)
     # The packages that come with a release, from a repository snapshot (RFC 0031).
-    add_test(NAME control-preinstall COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/preinstall.py" $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal>
+    add_test(NAME control-preinstall COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/preinstall.py" "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal>
         "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>)
     set_tests_properties(control-preinstall PROPERTIES TIMEOUT 120)
 endif()
@@ -716,11 +719,11 @@ set_tests_properties(control-worker-prestart PROPERTIES TIMEOUT 120)
 # RFC 0043: moving library items to a newer plugin version, in process and with plugins in workers.
 add_executable(oscairn-version-moves-test tests/version_moves.cpp)
 target_link_libraries(oscairn-version-moves-test PRIVATE oscairn_control)
-add_dependencies(oscairn-version-moves-test oscairn-sign)
+add_dependencies(oscairn-version-moves-test oscairn_package_sign)
 add_test(NAME control-version-moves COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
-    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> $<TARGET_FILE:oscairn-sign>)
+    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> "${package_sign}")
 add_test(NAME control-version-moves-workers COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
-    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:oscairn-plugin-worker>)
+    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> "${package_sign}" $<TARGET_FILE:oscairn-plugin-worker>)
 set_tests_properties(control-version-moves control-version-moves-workers PROPERTIES TIMEOUT 120)
 endif()
 
