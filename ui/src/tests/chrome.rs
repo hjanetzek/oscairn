@@ -92,17 +92,25 @@ fn back_works_on_every_screen_by_touch_by_the_dial_and_by_the_devices_button() {
             assert!(ui.global::<Bar>().get_back(), "{at}: the bar has Back");
             // The screen's own cursor is somewhere, as it may be when the player wants out.
             shell::act(Action::Move { pane: None, by: 1 });
-            match how {
-                "touch" => ui.global::<Bar>().invoke_back_tapped(),
-                "dial" => {
-                    shell::act(Action::Move { pane: Some(2), by: 1 });
-                    assert!(ui.global::<Bar>().get_back_cursor() && ui.global::<crate::Theme>().get_bar_cursor(), "{at}: the dial reaches Back, the one cursor");
-                    shell::act(Action::Confirm(None));
+            // Part Edit's pane goes back to its chain column first, and the column's Back leaves (#531).
+            for k in 0..if screen == S::Part { 2 } else { 1 } {
+                if k > 0 && ui.get_screen() != screen as i32 {
+                    break; // no graph read here: no column
                 }
-                "escape" => assert!(shell::key(&slint::SharedString::from(slint::platform::Key::Escape)), "{at}"),
-                _ => {
-                    f.navigation(json!({"cancel": 0})); // the first read is a baseline
-                    f.navigation(json!({"cancel": 1}));
+                match how {
+                    "touch" => ui.global::<Bar>().invoke_back_tapped(),
+                    "dial" => {
+                        shell::act(Action::Move { pane: Some(2), by: 1 });
+                        assert!(ui.global::<Bar>().get_back_cursor() && ui.global::<crate::Theme>().get_bar_cursor(), "{at}: the dial reaches Back, the one cursor");
+                        shell::act(Action::Confirm(None));
+                    }
+                    "escape" => assert!(shell::key(&slint::SharedString::from(slint::platform::Key::Escape)), "{at}"),
+                    _ => {
+                        if k == 0 {
+                            f.navigation(json!({"cancel": 0})); // the first read is a baseline
+                        }
+                        f.navigation(json!({"cancel": k + 1}));
+                    }
                 }
             }
             // Chain, Sounds and Params go up a level of their own first, when they have one open; none has here.
@@ -302,6 +310,7 @@ fn pictures_of_every_screen_with_the_chrome() {
             shell::act(Action::Confirm(None));
             shoot(&mut f, "sounds");
             back(&mut f);
+            back(&mut f); // Part Edit's pane to its chain column (#531)
             back(&mut f);
             assert_eq!(ui.get_screen(), 3);
             ui.global::<Bar>().invoke_action(3); // Scene
