@@ -816,7 +816,8 @@ control thread and the helper that answers during a long request). Trusted clien
 A line costs one token per request in it (a batch, one each) from a bucket for every request,
 and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
 installs) cost one from a second, smaller bucket too. A request without room is answered at
-once with `-32010` ("this did not run") and `data.retryMs`, and is not run; a notification
+once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
+than the expensive bucket holds, which can never run), and is not run; a notification
 without room is dropped. An app refused continually for 3 seconds has every connection closed,
 which its shell treats as a crash. The figures are proposals, to be tuned on a device: 500
 requests a second with a burst of 500, and 4 expensive ones a second with a burst of 16
