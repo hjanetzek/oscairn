@@ -37,6 +37,7 @@ export component Shell inherits Window {
     // The screen shown: 0 Home; 1 Setlist; 3 Play, 4 Part, 5 chain, 6 sounds, 7 a grid page, 8 a scene's setup, 9 the Parts list, 10 the Mixer, 11 the Controls page, 12 Routing, 13 the Library, 14 the Settings app, 15 the Panel controls, 16 the Recorder app.
     in property <int> screen;
     callback key(string) -> bool; // a key's text; true when it was taken
+    callback shortcut(string, bool) -> bool; // a key's text with Command (Control off a Mac) held, and Shift; true when taken
     callback key-released(string);
     out property <length> resources-x: bar.resources-x;
     out property <length> resources-width: bar.resources-width;
@@ -86,6 +87,7 @@ export component Shell inherits Window {
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(event) => {
+            if (event.modifiers.control) { return root.shortcut(event.text, event.modifiers.shift) ? accept : reject; }
             if (root.key(event.text)) { return accept; }
             return reject;
         }
