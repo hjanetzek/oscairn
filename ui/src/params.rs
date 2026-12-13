@@ -295,6 +295,8 @@ pub struct Screen {
     generated: bool,
     /// The selected row of each table of the layout drawn, by the table's id (1 where none was chosen).
     selected: HashMap<String, u64>,
+    /// A layout `range`'s pair: the low parameter's id to its high end's.
+    ranges: HashMap<u32, u32>,
     /// What the plugin declares of its pages and tabs, for the generated editor.
     declared: Option<tabs::Declared>,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
@@ -381,6 +383,7 @@ impl Screen {
             picked: None,
             generated: false,
             selected: HashMap::new(),
+            ranges: HashMap::new(),
             declared: None,
             #[cfg(test)]
             grid: false,
@@ -459,6 +462,14 @@ impl Screen {
             return;
         }
         self.picked = pick;
+        self.ranges.clear();
+        if let Some(k) = pick {
+            for item in self.layouts[k].pages.iter().flat_map(|p| &p.items) {
+                if let Some(high) = item.high {
+                    self.ranges.insert(self.params[item.param].id, self.params[high].id);
+                }
+            }
+        }
         self.model = match pick {
             Some(k) => self.layouts[k].model(),
             None => Model::build(&self.params, self.declared.as_ref()),
@@ -491,7 +502,13 @@ impl Screen {
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
         let named = self.picked.and_then(|k| self.layouts[k].pages.get(page)?.items.iter().find(|x| x.param == i && !x.widget.is_empty()));
         match named {
-            Some(x) => grid::control(&Param { widget: x.widget.into(), ..p.clone() }, labels, &self.params),
+            Some(x) => {
+                let mut q = Param { widget: x.widget.into(), ..p.clone() };
+                if let Some(high) = x.high {
+                    q.range_high = Some(self.params[high].id);
+                }
+                grid::control(&q, labels, &self.params)
+            }
             None => grid::control(p, labels, &self.params),
         }
     }
@@ -813,10 +830,16 @@ impl Screen {
         for (_, members) in self.groups() {
             for i in members {
                 let p = self.params[i].clone();
-                ids.push(p.id);
-                // Only the ones a tile spells out all of (switch or buttons: few values); a list's are asked when it opens.
-                if p.stepped && p.values() <= BUTTONS_MOST && !p.readonly() {
-                    self.ask_labels(&p);
+                // A layout range's high end is no group member: its value and texts are asked here too.
+                let high = self.high(&p).cloned();
+                for q in std::iter::once(p).chain(high) {
+                    if !ids.contains(&q.id) {
+                        ids.push(q.id);
+                    }
+                    // Only the ones a tile spells out all of (switch or buttons: few values); a list's are asked when it opens.
+                    if q.stepped && q.values() <= BUTTONS_MOST && !q.readonly() {
+                        self.ask_labels(&q);
+                    }
                 }
             }
         }
@@ -972,7 +995,19 @@ impl Screen {
     }
 
     fn high(&self, p: &Param) -> Option<&Param> {
-        p.range_high.and_then(|h| self.params.iter().find(|q| q.id == h))
+        let id = self.ranges.get(&p.id).copied().or(p.range_high)?;
+        self.params.iter().find(|q| q.id == id)
+    }
+
+    /// A range's text: the pair of ends. Keys are named as notes ("C-1–G9"), as the keyboard and the Parts list name
+    /// them (`play::note_name`); other pairs read as the plugin writes each end.
+    fn range_text(&self, low: &Param, high: &Param) -> String {
+        if matches!(low.field.as_str(), "keyLow" | "keyHigh") {
+            let key = |p: &Param| crate::play::note_name(self.value(p).round() as i64);
+            format!("{}–{}", key(low), key(high))
+        } else {
+            format!("{} – {}", self.value_text(low), self.value_text(high))
+        }
     }
 
     /// The parameter a tile's part sets: a range's high end for part 1.
@@ -1013,7 +1048,7 @@ impl Screen {
         if t.control == Control::Range {
             if let Some(h) = self.high(p) {
                 high = h.norm(self.value(h)) as f32;
-                value = format!("{} – {}", value, self.value_text(h));
+                value = self.range_text(p, h);
             }
         }
         if t.control == Control::Switch {
@@ -1989,7 +2024,14 @@ impl Screen {
 
     fn drag_now(&mut self, tile: i32, part: i32, norm: f32) {
         let Some(p) = self.param_of(tile as usize, part as usize) else { return };
-        let to = p.denorm(norm as f64);
+        let mut to = p.denorm(norm as f64);
+        // A range's ends do not cross: the low end stays at or under the high, the high at or over the low.
+        if self.laid.tiles[tile as usize].control == Control::Range {
+            let low = self.params[self.laid.tiles[tile as usize].param].clone();
+            if let Some(h) = self.high(&low) {
+                to = if part == 1 { to.max(self.value(&low)) } else { to.min(self.value(h)) };
+            }
+        }
         if to != self.value(&p) {
             self.set(&p, to);
             self.show();
@@ -2110,6 +2152,13 @@ impl Screen {
             // A row tapped is chosen; a drag or a wheel changes it.
         } else if t.control == Control::Buttons && stop >= 0 {
             self.set_once(&p, p.min + stop as f64);
+        } else if t.control == Control::Stepper && stop >= 0 {
+            // The minus button (stop 0) and the plus (stop 1): one whole step, kept in the parameter's range.
+            let now = self.value(&p);
+            let to = (now + if stop == 1 { 1. } else { -1. }).clamp(p.min.min(p.max), p.max.max(p.min));
+            if to != now {
+                self.set_once(&p, to);
+            }
         } else {
             self.press(k);
         }
