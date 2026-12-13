@@ -97,8 +97,8 @@ so every screen that shows parameter pages gets it without code of its own.
 
 **The override.** Settings, Look, "Tab placement" (`tabPlacement` in the theme, [ui/THEME.md](../../ui/THEME.md))
 gains a first value, **Automatic** (the context's choice, the default), beside `top`, `side`, `bottom`. A
-person who picks a fixed placement gets it everywhere, over the context's choice. Which of a fixed setting and
-a plugin's own placement wins is [open question 1](#open-questions-for-the-owner).
+person who picks a fixed placement gets it everywhere, over the context's choice. A plugin's tabs follow the
+setting by default; a plugin whose layout places its tabs itself overrides it (decided by the owner, 2026-12-13).
 
 Without touch nothing changes: the strips are the tab family's ([ui/TABS.md](../../ui/TABS.md#without-touch)),
 and `page-prev` and `page-next` step pages wherever the strip is drawn.
@@ -437,7 +437,7 @@ A widget that several plugins want becomes vocabulary:
 2. It must be keyed on **standard fields**, never one plugin's parameters: the view's parameters are found by
    `oscairn.ui` fields (adding fields to `ui.h` in a new draft where needed), like `fm` and `envelope`.
 3. The host implements it as compiled Slint in `ui/slint/` (the widget's source may be the start when its
-   license allows; [open question 2](#open-questions-for-the-owner)), with tests, and adds its name to the
+   license allows; [decision 2](#decided-by-the-owner-2026-12-13)), with tests, and adds its name to the
    `view` names (or a new element kind) in the schema, `layout.cpp` and `layout-file.md`.
 4. Plugins switch their layout to the vocabulary name in their next version and drop the widget file. A host
    too old to know the name refuses the layout at install and draws the generated editor, as for any unknown
@@ -568,17 +568,18 @@ Not measured: anything on the FANTOM; the embedding options; the compiler's memo
 - **Licensing of widget files**: a `.slint` file is the author's text compiled by Slint inside an AGPL program
   that uses Slint under GPLv3. Whether that places any obligation on the widget's author is unverified (no
   lawyer's reading); it is the author's own file, not Slint's or Oscairn's code, and it is not linked into a
-  binary of theirs. See [open question 2](#open-questions-for-the-owner).
+  binary of theirs. See [decision 2](#decided-by-the-owner-2026-12-13).
 
-## Open questions for the owner
+## Decided by the owner (2026-12-13)
 
-1. **A plugin's placement and the person's setting.** When a person sets Tab placement to a fixed value and a
-   plugin's layout places its tabs itself, which wins? Proposed: the person's fixed setting wins for the first
-   level only; the plugin's deeper levels keep their placement.
-2. **Licenses for widget files.** Must a widget in a package in the official repository be under an open
-   license (so others can read it and the host can adopt it when upstreamed), or may it be closed? Proposed: any
-   license for the plugin's own package; upstreaming needs one compatible with the host's AGPL.
-3. **The device gates.** Are a compile under 20 ms, a frame under 2 ms and about 8 MB more in the shell binary
-   acceptable on the FANTOM, and may a smaller product leave widgets out and draw fallbacks?
-4. **Three levels of tabs.** Is three levels (16 entries each) enough, or should a plugin be able to nest
-   deeper?
+1. **A plugin's placement and the person's setting.** A plugin's tabs follow the person's Tab placement setting
+   by default. A plugin whose layout places its tabs itself overrides the setting.
+2. **Licenses for widget files.** A widget is under the plugin's own license; nothing more is required for the
+   plugin's package. A widget's `.slint` file is source text that ships in the package, so it can always be read.
+   Upstreaming one into the host's vocabulary needs a license compatible with the host's AGPL (or its author's
+   permission).
+3. **The device gates.** A compile under 20 ms, a frame under 2 ms and about 8 MB more in the shell binary are
+   acceptable on the FANTOM. A smaller product may leave widgets out; there the host draws each widget's
+   parameters with its standard elements (the element the parameter would get with no widget, or the one the
+   layout names as the widget's `fallback`), so every parameter stays reachable.
+4. **Three levels of tabs** (16 entries each) are enough.
