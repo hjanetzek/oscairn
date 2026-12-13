@@ -444,6 +444,11 @@ impl Graph {
         self.removed.retain(|h| !alone.contains(&Arc::as_ptr(h)));
     }
 
+    /// Graph::heldRemoved: the plugins taken out not freed yet.
+    pub fn held_removed(&self) -> usize {
+        self.removed.len()
+    }
+
     /// Graph::setLiveGain: slot 1 to 255's gain, from the next block; `ramp` false starts it there.
     pub fn set_live_gain(&self, slot: u32, gain: f32, ramp: bool) {
         if slot == 0 || slot as usize >= LIVE_GAINS {
