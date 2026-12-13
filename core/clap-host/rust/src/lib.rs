@@ -18,7 +18,7 @@ mod state;
 mod window;
 
 use bindings::*;
-pub use host::{Descriptor, Failure, Host, Parameter, Port};
+pub use host::{Descriptor, Failure, Host, Parameter, Port, TransportWatch};
 pub use instance::{precise, Instance, Statistics};
 /// For Rust callers of Instance: the asset table a plugin resolves through, and the failure kind that is a bad argument.
 pub use bindings::{oscairn_clap_assets, oscairn_clap_statistics, OSCAIRN_CLAP_INVALID_ARGUMENT as INVALID_ARGUMENT};

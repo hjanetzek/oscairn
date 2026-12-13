@@ -73,10 +73,14 @@ answers, and the diff is what to review.
 The Rust control layer (RFC 0049 step 4) grows in `rust/` (the `oscairn-control` crate) section by
 section, with `oscairn-replay-rust` as its driver. So far it has the JSON-RPC envelope: limits,
 JSON read as sheredom and `jsonPreflight` read it, requests, batches, IDs echoed as written, app
-grants, `session.hello` and the recorder; every other method answers -32601 there. In every build
-`control-replay-rust` replays the transcripts it covers through the C++ and the Rust and
-`control-envelope-fuzz` sends both random messages; `-DOSCAIRN_CONTROL=rust` makes `control-replay`
-replay the Rust over those transcripts instead of the C++ over all of them.
+grants, `session.hello` and the recorder; every other method answers -32601 there. It also has the
+local transport (`local_transport.rs`, `local_socket.rs`): private endpoints, framing, the client
+and per-tick limits, backpressure, the watcher and `LocalClient`, but not yet the apps relay or the
+load window. In every build `control-replay-rust` replays the transcripts it covers through the C++
+and the Rust, `control-replay-socket` does the same with each client on a connection of its own to
+each layer's server (`--socket`), and `control-envelope-fuzz` sends both random messages;
+`-DOSCAIRN_CONTROL=rust` makes `control-replay` replay the Rust over those transcripts instead of
+the C++ over all of them.
 
 `control-flow` checks coalescing under plugin-queue pressure, final-value/gesture ordering,
 held-note continuity, independent subscribers, history-gap reporting and staged graph edits.

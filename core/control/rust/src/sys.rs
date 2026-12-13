@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What the local transport needs from the system beyond std, each behind a safe function: poll() over sockets, the
+//! endpoint's privacy (POSIX: owner and mode; Windows: owner and DACL), its identity and its removal; on POSIX this user's
+//! ID and no SIGPIPE from a socket, on Windows a connection's peer process. The one module of the crate allowed unsafe
+//! code (the crate denies it): std has no poll, no geteuid and no ACLs, and Windows' AF_UNIX sockets come from
+//! uds_windows, whose descriptors these calls take.
+#![allow(unsafe_code)]
+
+/// An endpoint's identity on its file system, so cleanup removes only the endpoint it made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub device: u64,
+    pub file: u64,
+}
+
+/// One socket for `poll`, laid out as the system's pollfd (WSAPOLLFD on Windows).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollFd {
+    pub fd: Raw,
+    pub events: i16,
+    pub revents: i16,
+}
+
+impl PollFd {
+    pub fn new(fd: Raw, events: i16) -> Self {
+        PollFd { fd, events, revents: 0 }
+    }
+}
+
+/// The longest endpoint path, its terminating NUL left out: sun_path's size less one.
+pub const MAX_PATH_BYTES: usize = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd")) { 103 } else { 107 };
+
+#[cfg(unix)]
+pub use unix::*;
+#[cfg(windows)]
+pub use windows::*;
+
+#[cfg(unix)]
+mod unix {
+    use super::{Identity, PollFd};
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    pub use std::os::unix::net::{UnixListener, UnixStream};
+    pub type Raw = std::os::fd::RawFd;
+    pub const POLLIN: i16 = libc::POLLIN;
+    pub const POLLOUT: i16 = libc::POLLOUT;
+    pub const POLLERR: i16 = libc::POLLERR;
+    pub const POLLHUP: i16 = libc::POLLHUP;
+    pub const POLLNVAL: i16 = libc::POLLNVAL;
+    const _: () = assert!(std::mem::size_of::<PollFd>() == std::mem::size_of::<libc::pollfd>());
+
+    pub fn raw(socket: &impl std::os::fd::AsRawFd) -> Raw {
+        socket.as_raw_fd()
+    }
+
+    pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+        // SAFETY: PollFd is laid out as pollfd (checked above) and the slice holds fds.len() of them.
+        let n = unsafe { libc::poll(fds.as_mut_ptr().cast(), fds.len() as libc::nfds_t, timeout_ms) };
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Owned by this user and private to it: a folder of mode 0700 (or tighter), not a link.
+    pub fn private_folder(path: &Path) -> io::Result<bool> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(meta.is_dir() && meta.uid() == euid() && meta.mode() & 0o077 == 0)
+    }
+
+    /// A folder private to this user (0700, past the umask). One already there is an error.
+    pub fn make_private_folder(path: &Path) -> io::Result<()> {
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    }
+
+    /// The endpoint just bound made private to this user (0600), and its identity.
+    pub fn protect_endpoint(path: &Path) -> io::Result<Identity> {
+        let meta = std::fs::symlink_metadata(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Identity { device: meta.dev(), file: meta.ino() })
+    }
+
+    /// Removes the endpoint at `path` if it is still the socket `identity` names.
+    pub fn remove_endpoint(path: &Path, identity: &Identity) {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_socket() && meta.dev() == identity.device && meta.ino() == identity.file {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// No SIGPIPE from writing to this socket once its peer is gone: macOS's SO_NOSIGPIPE (Linux's send passes MSG_NOSIGNAL).
+    pub fn no_sigpipe(socket: &UnixStream) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let (fd, yes, mut on, mut size) = (raw(socket), 1 as libc::c_int, 0 as libc::c_int, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            let length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: fd is an open socket; the option values are c_ints of the lengths given.
+            let set = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&yes as *const libc::c_int).cast(), length) };
+            // A socket whose client closed before it was accepted refuses it again (EINVAL): what counts is that it is on.
+            // SAFETY: as above; `on` and `size` are valid for writing.
+            if set < 0
+                && (unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&mut on as *mut libc::c_int).cast(), &mut size) } < 0 || on == 0)
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = socket;
+        Ok(())
+    }
+
+    /// send(), with no SIGPIPE on Linux.
+    pub fn send(socket: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0;
+        // SAFETY: the socket is open and the buffer valid for its length.
+        let n = unsafe { libc::send(raw(socket), bytes.as_ptr().cast(), bytes.len(), flags) };
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{Identity, PollFd};
+    use std::ffi::c_void;
+    use std::io;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, WSAPoll, SOCKET, WSAPOLLFD};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER,
+        ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, FileAttributeTagInfo, FileDispositionInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, IO_REPARSE_TAG_AF_UNIX};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub use uds_windows::{UnixListener, UnixStream};
+    pub type Raw = SOCKET;
+    pub const POLLIN: i16 = windows_sys::Win32::Networking::WinSock::POLLIN;
+    pub const POLLOUT: i16 = windows_sys::Win32::Networking::WinSock::POLLOUT;
+    pub const POLLERR: i16 = windows_sys::Win32::Networking::WinSock::POLLERR;
+    pub const POLLHUP: i16 = windows_sys::Win32::Networking::WinSock::POLLHUP;
+    pub const POLLNVAL: i16 = windows_sys::Win32::Networking::WinSock::POLLNVAL;
+    const _: () = assert!(std::mem::size_of::<PollFd>() == std::mem::size_of::<WSAPOLLFD>());
+    // The peer's process ID of an AF_UNIX connection: _WSAIOR(IOC_VENDOR, 256), from afunix.h.
+    const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    pub fn raw(socket: &impl std::os::windows::io::AsRawSocket) -> Raw {
+        socket.as_raw_socket() as Raw
+    }
+
+    pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> io::Result<usize> {
+        // WSAPoll refuses an empty set at once rather than waiting.
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0)));
+            return Ok(0);
+        }
+        // SAFETY: PollFd is laid out as WSAPOLLFD (checked above) and the slice holds fds.len() of them.
+        let n = unsafe { WSAPoll(fds.as_mut_ptr().cast(), fds.len() as u32, timeout_ms) };
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Frees what LocalAlloc gave when it goes.
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer came from a call that allocates with LocalAlloc, and is freed once.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: an open handle of ours, closed once.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    /// `f` given this process's user's SID.
+    fn with_user<T>(f: impl FnOnce(PSID) -> io::Result<T>) -> io::Result<T> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the current process's pseudo-handle, and a place for the token.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Handle(token);
+        let mut buffer = [0u64; 128]; // 1 KiB, aligned for TOKEN_USER; a SID is at most 68 bytes
+        let mut size = 0u32;
+        // SAFETY: the buffer is writable for the length given.
+        if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), std::mem::size_of_val(&buffer) as u32, &mut size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetTokenInformation wrote a TOKEN_USER at the buffer's start, which outlives this use of its SID.
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        f(user.User.Sid)
+    }
+
+    /// This user's SID in SDDL's string form (S-1-5-21-...).
+    fn user_sddl() -> io::Result<String> {
+        with_user(|sid| {
+            let mut text: *mut u16 = std::ptr::null_mut();
+            // SAFETY: a valid SID; the string is allocated for us and freed by Local.
+            if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _free = Local(text.cast());
+            // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
+            let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+            // SAFETY: `length` u16s are readable there.
+            Ok(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) }))
+        })
+    }
+
+    /// A security descriptor from SDDL text, freed when it goes.
+    fn descriptor(sddl: &str) -> io::Result<Local> {
+        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: NUL-terminated text, and a place for the descriptor.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(text.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Local(sd))
+    }
+
+    /// Owned by this user, and nobody but it and SYSTEM allowed anything (inherit-only entries too: they reach the endpoint).
+    fn private_to_user(path: &Path) -> bool {
+        let (mut owner, mut dacl, mut sd): (PSID, *mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let name = wide(path);
+        // SAFETY: a NUL-terminated path and places for what it returns; the descriptor is freed by Local.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _free = Local(sd);
+        if status != ERROR_SUCCESS || owner.is_null() || dacl.is_null() {
+            return false; // no DACL: everyone has every right
+        }
+        let mut system = [0u64; 9]; // SECURITY_MAX_SID_SIZE (68 bytes), aligned
+        let mut size = std::mem::size_of_val(&system) as u32;
+        // SAFETY: the buffer is writable for the size given.
+        if unsafe { CreateWellKnownSid(WinLocalSystemSid, std::ptr::null_mut(), system.as_mut_ptr().cast(), &mut size) } == 0 {
+            return false;
+        }
+        with_user(|user| {
+            // SAFETY: owner and user are valid SIDs.
+            if unsafe { EqualSid(owner, user) } == 0 {
+                return Ok(false);
+            }
+            // SAFETY: dacl points into the descriptor, alive until _free goes.
+            let count = unsafe { (*dacl).AceCount };
+            for i in 0..u32::from(count) {
+                let mut entry: *mut c_void = std::ptr::null_mut();
+                // SAFETY: i is below the ACL's count.
+                if unsafe { GetAce(dacl, i, &mut entry) } == 0 {
+                    return Ok(false);
+                }
+                // SAFETY: every ACE starts with its header.
+                let kind = u32::from(unsafe { (*(entry as *const ACE_HEADER)).AceType });
+                if kind == ACCESS_DENIED_ACE_TYPE {
+                    continue;
+                }
+                if kind != ACCESS_ALLOWED_ACE_TYPE {
+                    return Ok(false); // object, callback and the rest: not ours to judge
+                }
+                // SAFETY: an allowed ACE's SID starts at its SidStart.
+                let who: PSID = unsafe { std::ptr::addr_of_mut!((*(entry as *mut ACCESS_ALLOWED_ACE)).SidStart) }.cast();
+                // SAFETY: valid SIDs.
+                if unsafe { EqualSid(who, user) } == 0 && unsafe { EqualSid(who, system.as_mut_ptr().cast()) } == 0 {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
+    /// A folder, not a reparse point, owned by this user, whose DACL allows only it and SYSTEM.
+    pub fn private_folder(path: &Path) -> io::Result<bool> {
+        let attributes = std::fs::symlink_metadata(path)?.file_attributes();
+        Ok(attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && private_to_user(path))
+    }
+
+    /// A folder this user owns (named owner: in an elevated session the default would be Administrators), that only the
+    /// user and SYSTEM may use, and that passes the same on to what is made in it.
+    pub fn make_private_folder(path: &Path) -> io::Result<()> {
+        let user = user_sddl()?;
+        let sd = descriptor(&format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"))?;
+        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+        // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns.
+        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The endpoint itself, not what its reparse point would lead to.
+    fn open_endpoint(path: &Path, access: u32) -> Handle {
+        // SAFETY: a NUL-terminated path; the handle is closed by Handle.
+        Handle(unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    fn identity_of(file: &Handle) -> io::Result<Identity> {
+        // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; an open handle and a place for its information.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { GetFileInformationByHandle(file.0, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Identity { device: u64::from(info.dwVolumeSerialNumber), file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow) })
+    }
+
+    /// As chmod 0600: the endpoint just bound gets a DACL of its own, the user and SYSTEM only, whatever its folder would
+    /// pass on; and its identity.
+    pub fn protect_endpoint(path: &Path) -> io::Result<Identity> {
+        let endpoint = open_endpoint(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES);
+        if endpoint.0 == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let identity = identity_of(&endpoint)?;
+        let sd = descriptor(&format!("D:P(A;;FA;;;{})(A;;FA;;;SY)", user_sddl()?))?;
+        let (mut present, mut defaulted, mut dacl) = (0, 0, std::ptr::null_mut());
+        // SAFETY: a descriptor from SDDL and places for its DACL, which lives as long as `sd`.
+        if unsafe { GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: an open handle with WRITE_DAC and a valid DACL.
+        let status = unsafe {
+            SetSecurityInfo(
+                endpoint.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(identity)
+    }
+
+    /// Removes the endpoint at `path` if it is still the one `identity` names, checked and deleted through one handle:
+    /// nothing put in its place meanwhile is removed.
+    pub fn remove_endpoint(path: &Path, identity: &Identity) {
+        let endpoint = open_endpoint(path, DELETE | FILE_READ_ATTRIBUTES);
+        if endpoint.0 == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
+        // SAFETY: an open handle and a place of the size given.
+        let tagged = unsafe {
+            GetFileInformationByHandleEx(
+                endpoint.0,
+                FileAttributeTagInfo,
+                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of_val(&tag) as u32,
+            )
+        };
+        if tagged == 0 || tag.ReparseTag != IO_REPARSE_TAG_AF_UNIX || identity_of(&endpoint).ok() != Some(*identity) {
+            return;
+        }
+        let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: an open handle with DELETE, and the information of the size given.
+        unsafe {
+            SetFileInformationByHandle(endpoint.0, FileDispositionInfo, (&gone as *const FILE_DISPOSITION_INFO).cast(), std::mem::size_of_val(&gone) as u32)
+        };
+    }
+
+    /// Nothing to do: Windows has no SIGPIPE.
+    pub fn no_sigpipe(_socket: &UnixStream) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn send(socket: &UnixStream, bytes: &[u8]) -> io::Result<usize> {
+        let mut socket = socket;
+        socket.write(bytes)
+    }
+
+    /// The process at the other end of an AF_UNIX connection.
+    pub fn peer_pid(socket: &UnixStream) -> io::Result<u32> {
+        let (mut pid, mut bytes) = (0u32, 0u32);
+        // SAFETY: an open socket, and an output buffer of the size given.
+        let status = unsafe {
+            WSAIoctl(raw(socket), SIO_AF_UNIX_GETPEERPID, std::ptr::null(), 0, (&mut pid as *mut u32).cast(), 4, &mut bytes, std::ptr::null_mut(), None)
+        };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
+    }
+}
