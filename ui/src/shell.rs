@@ -299,6 +299,12 @@ pub struct App {
     bar_more: bool,
     /// The menu open is the bar's "More": a choice is an action of `bar_list`.
     bar_menu: bool,
+    /// The "+ Add" menu of Part Edit is open: what each of its choices adds.
+    edit_adds: Vec<crate::edit::Add>,
+    /// A plugin "+ Add" chose is being inserted: its node is chosen when the graph has it.
+    edit_adding: bool,
+    /// The plugins "+ Add" added, the latest first (shortcut: this session only, not kept across restarts).
+    recent_plugins: Vec<String>,
     bar_rows: Rc<VecModel<BarAction>>,
     /// Clears what the last action said.
     notice: slint::Timer,
@@ -652,6 +658,9 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             bar_at: None,
             bar_more: false,
             bar_menu: false,
+            edit_adds: Vec::new(),
+            edit_adding: false,
+            recent_plugins: Vec::new(),
             bar_rows,
             notice: slint::Timer::default(),
             saving: None,
@@ -1146,6 +1155,10 @@ impl App {
                 return;
             }
             Request::Chain(r) => {
+                if let (chain::Request::Insert(node), Ok(_), true) = (&r, &result, self.edit_adding) {
+                    self.edit_adding = false;
+                    self.edit.want = Some((*node, String::new()));
+                }
                 if self.on_chain(|c| c.reply(r, result)) {
                     self.ask_performance();
                 }
@@ -2334,6 +2347,9 @@ impl App {
                     self.show_bar();
                     return;
                 }
+                if !self.edit_adds.is_empty() {
+                    return self.edit_add(id);
+                }
                 if screen == Some(Screen::Setlist) {
                     self.on_setlist(|s| s.chosen(id));
                 }
@@ -2362,6 +2378,7 @@ impl App {
             Some(menu::Outcome::Close) => {
                 self.menu = None;
                 self.bar_menu = false;
+                self.edit_adds.clear();
             }
             _ => {}
         }
