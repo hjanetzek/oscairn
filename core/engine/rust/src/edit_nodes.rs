@@ -61,6 +61,7 @@ unsafe extern "C" fn get(t: *const Nodes, id: u32, out: *mut Node) -> bool {
     // SAFETY: a live table and somewhere to write.
     match unsafe { (*t).at(id) } {
         Some(n) => {
+            // SAFETY: `out` is somewhere to write (above).
             unsafe { *out = *n };
             true
         }
@@ -70,12 +71,14 @@ unsafe extern "C" fn get(t: *const Nodes, id: u32, out: *mut Node) -> bool {
 unsafe extern "C" fn list(t: *const Nodes, data: *mut *const Node) -> u32 {
     // SAFETY: a live table and somewhere to write.
     let t = unsafe { &*t };
+    // SAFETY: `data` is somewhere to write (above).
     unsafe { *data = t.0.as_ptr() };
     t.0.len() as u32
 }
 unsafe extern "C" fn carry_over(t: *mut Nodes, current: *const Nodes, ids: *const u32, count: u32) {
     // SAFETY: live tables; `ids` holds `count` IDs, each in `current` (graph.cpp checks).
     let (t, current) = unsafe { (&mut *t, &*current) };
+    // SAFETY: `ids` holds `count` IDs (above).
     for &id in unsafe { crate::edit::slice(ids, count) } {
         let mut n = *current.at(id).expect("a carried-over node is in the current graph");
         n.retiring = false;

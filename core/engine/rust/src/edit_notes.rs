@@ -169,7 +169,7 @@ pub(crate) unsafe extern "C" fn connect(n: *mut Notes, from: u32, to: u32, zones
     }
     n.listed();
 }
-unsafe extern "C" fn disconnect(n: *mut Notes, from: u32, to: u32) {
+pub(crate) unsafe extern "C" fn disconnect(n: *mut Notes, from: u32, to: u32) {
     // SAFETY: graph_edit.h's contract.
     let n = unsafe { &mut *n };
     n.edges.remove(&(from, to));
@@ -187,7 +187,7 @@ unsafe extern "C" fn set_draining(n: *mut Notes, from: u32, to: u32, draining: b
     }
     n.listed();
 }
-unsafe extern "C" fn erase_node(n: *mut Notes, node: u32, draining: bool) {
+pub(crate) unsafe extern "C" fn erase_node(n: *mut Notes, node: u32, draining: bool) {
     // SAFETY: graph_edit.h's contract.
     let n = unsafe { &mut *n };
     let keep = |&(from, to): &Edge| from != node && to != node;
