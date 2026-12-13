@@ -176,47 +176,6 @@ fn part_edit_pictures() {
     }
 }
 
-// The keyboard's bar (1280x720 at 1.55, 826 across) has no room for the part switcher, Routing, Undo, Redo, Save,
-// Record and Capture even as icons, so by the bar's rule they fold into "More": there the switcher says what it does,
-// and the dial and a touch reach the next part and Routing through it.
-#[test]
-fn part_edit_folded_bar_by_the_dial_and_touch() {
-    let graph = super::part::part_graph();
-    let mut f = super::bar::play_on_the_shell("part-edit-more", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
-    quiet(&mut f, &graph);
-    let ui = f.screen.ui.clone_strong();
-    f.screen.resize(1280, 720);
-    f.screen.set_scale(1.55);
-    ui.global::<crate::PlayState>().invoke_part_tapped(0);
-    quiet(&mut f, &graph);
-    f.screen.frame();
-    f.screen.frame();
-    assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
-    let rows = || -> Vec<(String, bool)> { ui.global::<crate::MenuState>().get_rows().iter().map(|r| (r.label.to_string(), r.cursor)).collect() };
-    // By the dial: Back, then More (the bar's one other stop); a press opens it, the dial goes down to Next part.
-    shell::act(Action::Move { pane: Some(2), by: 1 });
-    assert!(ui.global::<Bar>().get_back_cursor());
-    shell::act(Action::Move { pane: None, by: 1 });
-    assert!(ui.global::<Bar>().get_more_cursor());
-    shell::act(Action::Confirm(None));
-    f.screen.frame();
-    f.screen.frame();
-    png(&f.screen, "part-edit-fantom-more");
-    let words: Vec<String> = rows().into_iter().map(|r| r.0).collect();
-    assert_eq!(words[..3], ["Previous part", "Next part", "Routing"], "{words:?}");
-    while !rows().iter().any(|r| r.1 && r.0 == "Next part") {
-        shell::act(Action::Move { pane: None, by: 1 });
-    }
-    shell::act(Action::Confirm(None));
-    quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 2 · Low", "PART", false), "Next part opens Part 2");
-    // By touch: More, then Routing.
-    f.screen.frame();
-    ui.global::<Bar>().invoke_more_tapped();
-    ui.global::<crate::MenuState>().invoke_tapped(2);
-    quiet(&mut f, &graph);
-    assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
-
 /// Answers as `quiet` does, `graph.add` with node 50, and the methods and params asked in `saw`.
 fn serve(f: &mut Fixture, graph: &serde_json::Value, saw: &mut Vec<(String, serde_json::Value)>) {
     while let Some(r) = f.engine.try_request(std::time::Duration::from_millis(30)) {
@@ -318,4 +277,46 @@ fn part_edit_add_menu_by_the_dial_and_touch() {
     f.pump();
     serve(&mut f, &sent, &mut saw);
     assert_eq!(at(&ui).2, "Send to Reverb", "the new send chosen");
+}
+
+// The keyboard's bar (1280x720 at 1.55, 826 across) has no room for the part switcher, Routing, Undo, Redo, Save,
+// Record and Capture even as icons, so by the bar's rule they fold into "More": there the switcher says what it does,
+// and the dial and a touch reach the next part and Routing through it.
+#[test]
+fn part_edit_folded_bar_by_the_dial_and_touch() {
+    let graph = super::part::part_graph();
+    let mut f = super::bar::play_on_the_shell("part-edit-more", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    quiet(&mut f, &graph);
+    let ui = f.screen.ui.clone_strong();
+    f.screen.resize(1280, 720);
+    f.screen.set_scale(1.55);
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    quiet(&mut f, &graph);
+    f.screen.frame();
+    f.screen.frame();
+    assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
+    let rows = || -> Vec<(String, bool)> { ui.global::<crate::MenuState>().get_rows().iter().map(|r| (r.label.to_string(), r.cursor)).collect() };
+    // By the dial: Back, then More (the bar's one other stop); a press opens it, the dial goes down to Next part.
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    assert!(ui.global::<Bar>().get_back_cursor());
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_more_cursor());
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-fantom-more");
+    let words: Vec<String> = rows().into_iter().map(|r| r.0).collect();
+    assert_eq!(words[..3], ["Previous part", "Next part", "Routing"], "{words:?}");
+    while !rows().iter().any(|r| r.1 && r.0 == "Next part") {
+        shell::act(Action::Move { pane: None, by: 1 });
+    }
+    shell::act(Action::Confirm(None));
+    quiet(&mut f, &graph);
+    assert_eq!(at(&ui), s(4, "Part 2 · Low", "PART", false), "Next part opens Part 2");
+    // By touch: More, then Routing.
+    f.screen.frame();
+    ui.global::<Bar>().invoke_more_tapped();
+    ui.global::<crate::MenuState>().invoke_tapped(2);
+    quiet(&mut f, &graph);
+    assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
 }
