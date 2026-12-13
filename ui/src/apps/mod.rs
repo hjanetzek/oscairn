@@ -235,6 +235,11 @@ impl Registry {
 
     /// The musician chose `app` for `action` (None: ask each time). Kept at once, the file replaced whole.
     pub fn choose(&mut self, action: &str, app: Option<&str>) -> Result<(), String> {
+        // The file is the one record of the choices: the Library and Settings each hold a Registry, so this one's copy
+        // is read again first and only this action changes, never another screen's choice made meanwhile.
+        if let Some(file) = &self.file {
+            self.defaults = Registry::load(None, file.parent()).defaults;
+        }
         match app {
             Some(app) => self.defaults.insert(action.into(), app.into()),
             None => self.defaults.remove(action),
@@ -357,6 +362,20 @@ mod tests {
         // Ask each time again.
         r.choose(SEND_PERFORMANCE, None).unwrap();
         assert!(Registry::load(Some(&apps), Some(&config)).defaults.is_empty());
+    }
+
+    #[test]
+    fn two_screens_choosing_keep_each_others_choices() {
+        let root = temp("two-screens");
+        let config = root.join("config");
+        // The Library and Settings each read the choices, then each makes one.
+        let (mut library, mut settings) = (Registry::load(None, Some(&config)), Registry::load(None, Some(&config)));
+        library.choose(SEND_PERFORMANCE, Some("com.example.gig")).unwrap();
+        settings.choose("com.example.open.pattern", Some("com.example.seq")).unwrap();
+        let kept = Registry::load(None, Some(&config)).defaults;
+        assert_eq!(kept.get(SEND_PERFORMANCE).map(String::as_str), Some("com.example.gig"), "{kept:?}");
+        assert_eq!(kept.get("com.example.open.pattern").map(String::as_str), Some("com.example.seq"), "{kept:?}");
+        assert_eq!(settings.defaults, kept, "the writer's copy is the file's");
     }
 
     #[test]

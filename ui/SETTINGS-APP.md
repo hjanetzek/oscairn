@@ -115,7 +115,7 @@ screen and the other way round.
 | # | Cut | Kind | Item | Ref | Request or file | No touch | Status |
 |---|---|---|---|---|---|---|---|
 | P1 | 1 | U | A row per action two or more apps offer (the shell's own Setlist among them), its value the app chosen or "Ask each time"; one faint row "Choices: None to make" when there is none; the panel lists the apps that offer the row's action | RFC 0022 "Third-party apps" | file `<config>/apps.json` (`defaults`), the apps' `app.json` | rows of a list | [x] src/settings_apps.rs; `the_page_lists_the_actions_several_apps_offer_and_keeps_the_choice` |
-| P2 | 1 | U | A press lists "Ask each time" and each app that offers it, the one chosen ticked; a choice is kept at once (the file replaced whole), the same one the Library's chooser keeps; one that cannot be written says "Not saved" and why in the danger color | RFC 0022 "Outcome" | `apps.json` | press, then the choices | [x] the same test; `Registry::choose` (src/apps/mod.rs) |
+| P2 | 1 | U | A press lists "Ask each time" and each app that offers it, the one chosen ticked; a choice is kept at once (the file read again and only that action changed, so this page and the Library's chooser never write over each other's choices); one that cannot be written says "Not saved" and why in the danger color | RFC 0022 "Outcome" | `apps.json` | press, then the choices | [x] the same test, `two_screens_choosing_keep_each_others_choices`; `Registry::choose` (src/apps/mod.rs) |
 
 ## D. Audio (kind D; H where the device chooses; on every profile, a fixed device read-only)
 
