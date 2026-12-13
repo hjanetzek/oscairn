@@ -2,7 +2,7 @@
 //! The Settings app (RFC 0022; hosts/standalone/apps/settings/ (deleted in #285) was the reference, ui/SETTINGS-APP.md the checklist):
 //! the pages a player sets the instrument with, each of a kind (universal, per desktop OS, per hardware target) and
 //! shown only where the device profile says it applies: Appearance (the theme), Top bar, MIDI controllers, Audio,
-//! Package repositories, Signing keys and About.
+//! Package repositories, Signing keys, Apps and About.
 //!
 //! On the shared list screen (`browser.rs`, the Part screen's component) with the pages as the shared tab family
 //! (`slint/settings.slint`, the theme's `tabPlacement` putting them in a strip or a rail), as the Library app is. A
@@ -45,13 +45,14 @@ pub enum Id {
     Installed,
     Available,
     Keys,
+    Apps,
     About,
     Start,
 }
 
 impl Id {
     /// In the order the tabs show them: what a player changes most first.
-    pub const ALL: [Id; 10] = [Id::Appearance, Id::TopBar, Id::Controllers, Id::Audio, Id::Repositories, Id::Installed, Id::Available, Id::Keys, Id::Start, Id::About];
+    pub const ALL: [Id; 11] = [Id::Appearance, Id::TopBar, Id::Controllers, Id::Audio, Id::Repositories, Id::Installed, Id::Available, Id::Keys, Id::Apps, Id::Start, Id::About];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -63,6 +64,7 @@ impl Id {
             Id::Installed => "Installed",
             Id::Available => "Available",
             Id::Keys => "Signing keys",
+            Id::Apps => "Apps",
             Id::About => "About",
             Id::Start => "Start",
         }
@@ -233,6 +235,7 @@ pub struct Screen {
     installed: Installed,
     available: Available,
     keys: Keys,
+    apps: crate::settings_apps::Apps,
     about: About,
     ctx: Ctx,
     /// Whether this screen is the one shown: the list and the tabs are written only then.
@@ -260,6 +263,7 @@ impl Screen {
             installed: Installed::default(),
             available: Available::default(),
             keys: Keys::default(),
+            apps: Default::default(),
             about: About::new().rolands_system(profile.roland_next_boot),
             ctx: Ctx::default(),
             active: false,
@@ -273,6 +277,7 @@ impl Screen {
     pub fn set_folders(&mut self, config: Option<std::path::PathBuf>, places: crate::theme::Places) {
         self.appearance.set_folders(config.clone(), places);
         self.top_bar.set_folder(config.clone());
+        self.apps.set_folders(None, config.clone());
         self.start.set_folder(config);
     }
 
@@ -315,6 +320,7 @@ impl Screen {
             Id::Installed => &self.installed,
             Id::Available => &self.available,
             Id::Keys => &self.keys,
+            Id::Apps => &self.apps,
             Id::About => &self.about,
             Id::Start => &self.start,
         }
@@ -331,6 +337,7 @@ impl Screen {
             Id::Installed => f(&mut self.installed, &mut self.ctx),
             Id::Available => f(&mut self.available, &mut self.ctx),
             Id::Keys => f(&mut self.keys, &mut self.ctx),
+            Id::Apps => f(&mut self.apps, &mut self.ctx),
             Id::About => f(&mut self.about, &mut self.ctx),
             Id::Start => f(&mut self.start, &mut self.ctx),
         };
@@ -644,7 +651,7 @@ mod tests {
     #[test]
     fn the_pages_are_the_tabs_each_its_own_title() {
         let titles: Vec<&'static str> = Id::ALL.iter().map(|&id| id.title()).collect();
-        assert_eq!(titles, ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Start", "About"]);
+        assert_eq!(titles, ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Apps", "Start", "About"]);
         let mut sorted = titles.clone();
         sorted.sort_unstable();
         sorted.dedup();

@@ -109,3 +109,53 @@ fn a_full_setlist_and_a_refusal_are_said() {
     add_via_menu(&mut r, "Brass Corner");
     assert_eq!(footer(r.ui()).0, "The disk is full");
 }
+
+// RFC 0022 step 3: a second app that takes Performances. The first Add to setlist asks which app adds it; the one chosen
+// gets the request (through the shell, to its process) and is kept, so the next Add goes to it without asking, and
+// nothing is saved in the shell's own setlist. Its answer is said; an empty one is a cancel.
+#[test]
+fn a_second_setlist_app_answers_once_chosen_and_the_choice_is_kept() {
+    let root = std::env::temp_dir().join(format!("oscairn-ui-lib-apps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (apps, config) = (root.join("apps"), root.join("config"));
+    std::fs::create_dir_all(apps.join("gig")).unwrap();
+    std::fs::write(
+        apps.join("gig/app.json"),
+        json!({"format": "oscairn.app", "version": 1, "id": "com.example.gig", "name": "Gig Setlist", "builds": {crate::apps::platform(): "gig"},
+            "offers": [{"action": crate::apps::SEND_PERFORMANCE}], "permissions": ["library"]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut r = Rig::new(library());
+    r.c.set_state_file(Some(state("apps", None)));
+    r.c.apps = crate::apps::Registry::load(Some(&apps), Some(&config));
+    r.e.calls.clear();
+    // Options > Add to setlist: the chooser.
+    let target = labels(r.ui()).iter().position(|l| l == "Brass Corner").unwrap();
+    r.act(Action::Move { pane: None, by: 1 });
+    r.act(Action::Move { pane: None, by: target as i32 });
+    r.tool("Options");
+    r.c.take_menu().unwrap();
+    r.c.chosen(2);
+    let (title, items) = r.c.take_menu().expect("which app adds it");
+    assert_eq!(title, "Add to setlist with");
+    assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Setlist", "Gig Setlist"]);
+    r.c.chosen(1);
+    r.settle();
+    assert!(r.e.methods().is_empty(), "the shell's own setlist is not touched: {:?}", r.e.methods());
+    let sent: Vec<_> = std::mem::take(&mut r.c.to_apps);
+    assert_eq!(sent.iter().map(|s| (s.0.id.as_str(), s.1, s.2.as_str())).collect::<Vec<_>>(), [("com.example.gig", crate::apps::SEND_PERFORMANCE, "p4")]);
+    r.c.app_answered(sent[0].3, Ok("done".into()));
+    assert_eq!(footer(r.ui()).0, "Added with Gig Setlist");
+    // Kept: read again, as the Library does each time it opens, the next Add goes to it without asking.
+    r.c.apps = crate::apps::Registry::load(Some(&apps), Some(&config));
+    r.tool("Options");
+    r.c.take_menu().unwrap();
+    r.c.chosen(2);
+    assert!(r.c.take_menu().is_none(), "no chooser once chosen");
+    let sent: Vec<_> = std::mem::take(&mut r.c.to_apps);
+    assert_eq!(sent.len(), 1);
+    r.c.app_answered(sent[0].3, Ok(String::new()));
+    assert_eq!(footer(r.ui()).0, "Gig Setlist did not add it");
+    assert!(r.e.methods().is_empty());
+}
