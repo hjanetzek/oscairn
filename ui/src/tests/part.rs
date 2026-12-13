@@ -320,7 +320,7 @@ fn part_on_the_shell() {
     nav(&mut f, "move:1", 0);
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
-    assert_eq!((ui.get_screen(), title(&ui), part.get_name().as_str()), (4, "Keys".to_string(), "Keys"), "a press on the part opens it");
+    assert_eq!((ui.get_screen(), title(&ui), part.get_name().as_str()), (4, "Part 1 · Keys".to_string(), "Keys"), "a press on the part opens it");
     // Moves on either pane move the cursor; a press on Pan, the dial; a tap on Mute.
     nav(&mut f, "move:0", 1);
     nav(&mut f, "move", 1);
@@ -366,13 +366,15 @@ fn part_on_the_shell() {
     f.screen.frame();
     f.screen.save("part");
     png(&f.screen, "part");
-    // Back (touch) to Play; a tap on a strip's name opens that part; Cancel goes back, and Play's
-    // Cancel goes to where Play was opened from.
+    // Back (touch) to Play, by Part Edit's chain column (#531); a tap on a strip's name opens that part; Cancel goes
+    // back, and Play's Cancel goes to where Play was opened from.
+    ui.global::<Bar>().invoke_back_tapped();
     ui.global::<Bar>().invoke_back_tapped();
     assert_eq!(ui.get_screen(), 3);
     ui.global::<crate::PlayState>().invoke_part_tapped(1);
     assert_eq!((ui.get_screen(), part.get_name().to_string()), (4, "Low".to_string()));
     assert_eq!(cursor_at(&ui), None, "a part opens with no cursor");
+    nav(&mut f, "cancel", 1); // to Part Edit's chain column (#531)
     nav(&mut f, "cancel", 1);
     assert_eq!(ui.get_screen(), 3);
     nav(&mut f, "cancel", 1);
@@ -735,7 +737,7 @@ fn part_reachable_from_home_by_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()), "the press on a part opens the Part screen");
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()), "the press on a part opens the Part screen");
     // The whole list the screen declares: the count its view's line ends with ("Settings 1–12 of N"),
     // read while the screen is up, before the walk starts.
     let declared = |ui: &Shell| -> usize {

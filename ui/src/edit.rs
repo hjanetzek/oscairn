@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Part Edit's chain column (#531): the part's tiles in signal order (PART, its plugins, its sends,
+//! "+ Add"), the one chosen, and whether the dial moves the column's cursor or the pane's. The pane
+//! is the Part screen (part.rs) or a plugin's page (params.rs); the shell switches it (shell/edit_glue.rs).
+
+use serde_json::Value;
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use crate::{EditState, EditTile, Shell};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Part = 0,
+    Instrument = 1,
+    Effect = 2,
+    Other = 3,
+    Send = 4,
+    Add = 5,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    /// The plugin's node (0 for PART, a send and Add).
+    pub node: u64,
+    pub name: String,
+    pub kind: Kind,
+    pub off: bool,
+    /// The lane of a split the tile is in, "" in the part's own chain.
+    pub branch: String,
+}
+
+/// The part's tiles in signal order. A split's lanes are listed one after another, each node
+/// marked with its lane (shortcut: no side-by-side branches or zone headers yet; #531 step 3 draws them).
+pub fn tiles(graph: &Value, part: u32) -> Vec<Tile> {
+    let parts = graph["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(p) = parts.iter().find(|p| p["id"].as_u64() == Some(part as u64)) else { return vec![] };
+    let mut out = vec![Tile { node: 0, name: "PART".into(), kind: Kind::Part, off: false, branch: String::new() }];
+    chain(graph, p, &p["chain"], "", 0, &mut out);
+    for s in p["sends"].as_array().into_iter().flatten() {
+        let bus = parts.iter().find(|b| b["id"] == s["bus"]).and_then(|b| b["name"].as_str()).unwrap_or("a bus");
+        out.push(Tile { node: 0, name: format!("Send to {bus}"), kind: Kind::Send, off: false, branch: String::new() });
+    }
+    out.push(Tile { node: 0, name: "+ Add".into(), kind: Kind::Add, off: false, branch: String::new() });
+    out
+}
+
+fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, depth: usize, out: &mut Vec<Tile>) {
+    for e in chain.as_array().into_iter().flatten() {
+        if let Some(n) = e.as_u64() {
+            let Some(node) = graph["nodes"].as_array().and_then(|l| l.iter().find(|x| x["id"].as_u64() == Some(n))) else { continue };
+            let kind = match crate::parts::role_of(node) {
+                "Instrument" => Kind::Instrument,
+                "Effect" => Kind::Effect,
+                _ => Kind::Other,
+            };
+            out.push(Tile { node: n, name: node["name"].as_str().unwrap_or("a plugin").into(), kind, off: node["enabled"] == false, branch: branch.into() });
+        } else if let Some(split) = part["splits"].as_array().and_then(|s| s.iter().find(|s| s["id"] == e["split"])).filter(|_| depth < 8) {
+            let word = if split["kind"].as_str().unwrap_or("copy") == "copy" { "Zone" } else { "Lane" };
+            for (k, lane) in split["lanes"].as_array().into_iter().flatten().enumerate() {
+                let name = if branch.is_empty() { format!("{word} {}", k + 1) } else { format!("{branch}.{}", k + 1) };
+                self::chain(graph, part, &lane["chain"], &name, depth + 1, out);
+            }
+        }
+    }
+}
+
+/// Part Edit's own actions on the top bar: the part switcher (previous, next), then Routing.
+pub fn bar_tools() -> Vec<crate::topbar::Tool> {
+    ["◀", "▶", "Routing"].map(crate::topbar::Tool::new).into()
+}
+
+#[derive(Default)]
+pub struct Column {
+    pub part: u32,
+    pub tiles: Vec<Tile>,
+    pub at: usize,
+    /// The dial and buttons work in the pane (the editor), not the column.
+    pub pane: bool,
+}
+
+impl Column {
+    /// The part's column with the tile of `node` chosen (PART when none or not found).
+    pub fn open(&mut self, part: u32, graph: &Value, node: Option<u64>) {
+        self.part = part;
+        self.tiles = tiles(graph, part);
+        self.choose_node(node);
+    }
+
+    pub fn choose_node(&mut self, node: Option<u64>) {
+        self.at = node.and_then(|n| self.tiles.iter().position(|t| t.node == n && n != 0)).unwrap_or(0);
+    }
+
+    /// The graph read again: the tiles anew, the same plugin kept chosen when it is still there.
+    pub fn graph(&mut self, graph: &Value) {
+        let was = self.chosen().cloned();
+        self.tiles = tiles(graph, self.part);
+        self.at = was.and_then(|w| self.tiles.iter().position(|t| (t.node != 0 && t.node == w.node) || (t.node == 0 && t.kind == w.kind && t.name == w.name))).unwrap_or(0);
+    }
+
+    /// The dial and buttons move the column's cursor (a part is open and the pane does not have them).
+    pub fn has_focus(&self) -> bool {
+        !self.pane && !self.tiles.is_empty()
+    }
+
+    pub fn chosen(&self) -> Option<&Tile> {
+        self.tiles.get(self.at)
+    }
+
+    /// The cursor moved by `by` tiles, held at the ends; whether it moved.
+    pub fn step(&mut self, by: i32) -> bool {
+        let to = (self.at as i64 + by as i64).clamp(0, self.tiles.len().saturating_sub(1) as i64) as usize;
+        std::mem::replace(&mut self.at, to) != to
+    }
+
+    /// "Part N · name": N the part's place in the Performance.
+    pub fn title(&self, graph: &Value) -> String {
+        let parts = graph["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let at = parts.iter().position(|p| p["id"].as_u64() == Some(self.part as u64));
+        let name = at.and_then(|i| parts[i]["name"].as_str()).unwrap_or_default();
+        match at {
+            Some(i) if !name.is_empty() => format!("Part {} · {name}", i + 1),
+            Some(i) => format!("Part {}", i + 1),
+            None => "Part".into(),
+        }
+    }
+
+    /// The part before (-1) or after (1) this one in the Performance, wrapping round.
+    pub fn neighbor(&self, graph: &Value, by: i32) -> Option<u32> {
+        let ids: Vec<u32> = graph["parts"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_u64()).map(|i| i as u32).collect();
+        let at = ids.iter().position(|&i| i == self.part)? as i64;
+        let n = ids.len() as i64;
+        Some(ids[(at + by as i64).rem_euclid(n) as usize]).filter(|&i| i != self.part)
+    }
+
+    pub fn show(&self, ui: &Shell) {
+        let state = ui.global::<EditState>();
+        let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile { name: t.name.as_str().into(), kind: t.kind as i32, off: t.off, failed: false, branch: t.branch.as_str().into() }).collect();
+        let model = state.get_tiles();
+        let same = model.row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| model.row_data(i).as_ref() == Some(r));
+        if !same {
+            state.set_tiles(ModelRc::new(VecModel::from(rows)));
+        }
+        state.set_chosen(self.at as i32);
+        state.set_column_focus(!self.pane);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn graph() -> Value {
+        json!({
+            "parts": [
+                {"id": 1, "name": "Organ", "chain": [10, 11, {"split": 5}], "splits": [{"id": 5, "kind": "copy", "lanes": [{"chain": [12]}, {"chain": [13]}]}], "sends": [{"bus": 2, "level": 0.5}]},
+                {"id": 2, "name": "Reverb", "input": {"kind": "bus"}, "chain": []},
+            ],
+            "nodes": [
+                {"id": 10, "name": "B3", "audioOutputs": [{"channels": 2}], "noteInputs": 1},
+                {"id": 11, "name": "Drive", "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}], "enabled": false},
+                {"id": 12, "name": "Delay", "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}]},
+                {"id": 13, "name": "Chorus", "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}]},
+            ]
+        })
+    }
+
+    #[test]
+    fn the_column_lists_part_plugins_lanes_sends_and_add_in_signal_order() {
+        let t = tiles(&graph(), 1);
+        let names: Vec<(&str, Kind, bool, &str)> = t.iter().map(|t| (t.name.as_str(), t.kind, t.off, t.branch.as_str())).collect();
+        assert_eq!(
+            names,
+            [("PART", Kind::Part, false, ""), ("B3", Kind::Instrument, false, ""), ("Drive", Kind::Effect, true, ""), ("Delay", Kind::Effect, false, "Zone 1"), ("Chorus", Kind::Effect, false, "Zone 2"), ("Send to Reverb", Kind::Send, false, ""), ("+ Add", Kind::Add, false, "")]
+        );
+    }
+
+    #[test]
+    fn the_column_keeps_its_plugin_chosen_and_switches_parts_round() {
+        let mut c = Column::default();
+        c.open(1, &graph(), Some(12));
+        assert_eq!(c.chosen().map(|t| t.name.as_str()), Some("Delay"));
+        let mut g = graph();
+        g["parts"][0]["chain"] = json!([11, 10, {"split": 5}]);
+        c.graph(&g);
+        assert_eq!(c.chosen().map(|t| t.name.as_str()), Some("Delay"), "the same plugin stays chosen when the chain changes");
+        assert_eq!(c.title(&g), "Part 1 · Organ");
+        assert_eq!((c.neighbor(&g, 1), c.neighbor(&g, -1)), (Some(2), Some(2)));
+        assert!(!c.step(-9) || c.at == 0);
+        assert_eq!(c.at, 0);
+    }
+}
