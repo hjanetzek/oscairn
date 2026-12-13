@@ -888,12 +888,17 @@ the fourth end (status 1), a second launch finding the engine and starting none,
 The window structure first (the owner, 2026-11-25: "make sure the things that are missing are on
 the todo list, including window structure"); none of this is built:
 
-1. **Separate windows**, each resizable and responsive, in place of one Rust window. Done so far: Settings (#25), on a
-   computer in a window of its own, one at a time, from Home's tile and the macOS app menu's Settings... (Command-comma);
-   the window is a second `Shell` with an app and an engine connection of its own (`settings_window.rs`; `shell.rs` keeps an
-   app per window), and a device keeps Settings as a screen in its one shell. The JUCE app's were Plugins and
-   appearance and Recordings, which are gone (#285); the Rust Settings has theme choice and install, but not the plugin folders
-   to scan (`plugin-folders.txt`) or the demo graph's slot editor.
+1. **Separate windows**, each resizable and responsive, in place of one Rust window (#25). A computer starts in multi-window
+   mode (the owner, 2026-12-13): Home is a window of its own and each app opens in another, one per app (Performance with all
+   its screens, Library, Setlist, Settings, Recordings), from Home's tiles and the macOS Window menu (Settings from the app
+   menu's Settings..., Command-comma); a second request brings the open window forward on the screen it is on, the close box or
+   Back from the app's first screen hides it, and the top bar's Home brings Home's window forward. Another app's screen asked
+   for in a window (the Setlist's Play) shows in that app's window. Each window is a `Shell` with an app and an engine
+   connection of its own (`windows.rs`; `shell.rs` keeps an app per window), so menus, pickers and questions are over the
+   window that asked; the quit question is over Home's, brought forward. `--single-window` keeps every app a screen in one
+   shell, as a device does. Not yet: the playing keyboard and a detached Performance tab in windows of their own. The JUCE
+   app's Plugins and appearance and Recordings windows are gone (#285); the Rust Settings has theme choice and install, but
+   not the plugin folders to scan (`plugin-folders.txt`) or the demo graph's slot editor.
 2. **Plugin editor windows**: a plugin's own GUI. The Rust UI opens it through `window.show` (#408); the
    JUCE Parts view that opened it (`showPluginWindow`) is deleted (#285).
 3. **The app with a window, tried**: not yet checked with a window: that the Rust window takes keyboard focus and shows

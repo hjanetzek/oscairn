@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The desktop's windows (#25, windows.rs): in multi-window mode Home is a window and each app opens in one of its own, once,
+//! closed on its own; another app's screen shows in that app's window; menus and questions land over the window that asked.
+//! Single-window mode and a device keep every app a screen in the one shell. Each app window talks to a fake engine of its
+//! own here, as it has a connection of its own in the program.
+
+use super::settings_fake::Settings as Fake;
+use super::settings_shell::Shelf;
+use super::*;
+use crate::shell::Screen;
+use crate::windows;
+use crate::{MenuState, NoticeState, PartState};
+use serde_json::Value;
+use std::time::Duration;
+
+struct Desk {
+    s: Shelf,
+    listener: UnixListener,
+    engines: Vec<FakeEngine>,
+    events: mpsc::Receiver<(usize, Event<Request>)>,
+}
+
+impl Desk {
+    /// Home's window on a computer's profile, in multi-window mode.
+    fn new(name: &str) -> Desk {
+        let s = Shelf::on(name, None, Fake::new());
+        let path = std::env::temp_dir().join(format!("oscairn-ui-windows-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, events) = mpsc::channel();
+        windows::post_to(tx);
+        windows::set_up(path, &crate::profile::Profile::load(None).unwrap(), &s.ui());
+        Desk { s, listener, engines: vec![], events }
+    }
+
+    fn home(&self) -> Shell {
+        self.s.ui()
+    }
+
+    /// Home's tile of an app tapped, and every window's engine answered.
+    fn tap(&mut self, name: &str) {
+        let home = self.home();
+        home.global::<HomeState>().invoke_tapped(tile_of(&home, name));
+        self.serve();
+    }
+
+    /// Answers what every window asks until all are quiet.
+    fn serve(&mut self) {
+        let mut quiet = 0;
+        while quiet < 3 {
+            self.s.serve();
+            let mut busy = false;
+            while let Ok((stream, _)) = self.listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                self.engines.push(FakeEngine::new(stream));
+                busy = true;
+            }
+            for e in &mut self.engines {
+                while let Some(r) = e.try_request(Duration::from_millis(20)) {
+                    busy = true;
+                    let result = answer(r["method"].as_str().unwrap_or_default());
+                    e.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": r["id"], "result": result})));
+                }
+            }
+            while let Ok((id, event)) = self.events.recv_timeout(Duration::from_millis(20)) {
+                shell::dispatch_in(id, event);
+                busy = true;
+            }
+            slint::platform::update_timers_and_animations();
+            quiet = if busy { 0 } else { quiet + 1 };
+        }
+    }
+}
+
+/// What a quiet engine answers an app window.
+fn answer(method: &str) -> Value {
+    match method {
+        "graph.get" => play_graph(),
+        "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
+        "edit.history" => json!({"undo": "", "redo": ""}),
+        "performance.reopen" => json!({"notice": ""}),
+        "library.query" => json!({"items": [], "total": 0}),
+        "packages.installed" => json!({"packages": []}),
+        "transport.get" => json!({"playing": false, "tempo": 120.0, "beat": 0, "clockSource": "internal", "clockOutputs": []}),
+        _ => json!({}),
+    }
+}
+
+fn same(a: &Shell, b: &Shell) -> bool {
+    std::ptr::eq(a.window(), b.window())
+}
+
+fn shown(id: usize) -> Option<i32> {
+    windows::window(id).filter(|w| w.window().is_visible()).map(|w| w.get_screen())
+}
+
+// The Performance tile opens the Performance app in a window of its own while Home stays Home; a second tap brings the same
+// window forward with the screen it was on; the close box hides it without ending the program, and it opens again on Play.
+#[test]
+fn an_app_opens_in_a_window_of_its_own_once() {
+    let mut d = Desk::new("win-once");
+    d.tap("Performance");
+    let window = windows::window(1).expect("the Performance window was made");
+    assert_eq!((d.home().get_screen(), shown(1)), (0, Some(3)), "Home stays Home, the window shows Play");
+    assert_eq!(title(&window), "Grand  ·  Chorus", "the window's own engine connection read the Performance");
+    shell::go_in(1, Screen::Parts);
+    d.serve();
+    d.tap("Performance");
+    assert!(same(&windows::window(1).unwrap(), &window), "not made again");
+    assert_eq!(shown(1), Some(9), "brought forward on the screen it was on");
+    window.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    d.serve();
+    assert!(!window.window().is_visible() && !shell::quit_done());
+    assert!(d.home().window().is_visible() && d.home().get_screen() == 0);
+    d.tap("Performance");
+    assert!(same(&windows::window(1).unwrap(), &window));
+    assert_eq!(shown(1), Some(3), "opened again on its first screen");
+    // Back from its first screen closes it the same way.
+    assert!(window.invoke_key(slint::SharedString::from(slint::platform::Key::Escape)));
+    assert!(!window.window().is_visible() && !shell::quit_done());
+}
+
+// Every app has its own window, all open at once beside Home, each closed on its own.
+#[test]
+fn every_app_has_a_window_of_its_own() {
+    let mut d = Desk::new("win-every");
+    for name in ["Performance", "Library", "Setlist", "Settings", "Recordings"] {
+        d.tap(name);
+    }
+    assert_eq!(d.home().get_screen(), 0);
+    assert_eq!((1..windows::COUNT).map(shown).collect::<Vec<_>>(), [Some(3), Some(13), Some(1), Some(14), Some(16)]);
+    windows::window(2).unwrap().window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    d.serve();
+    assert_eq!((1..windows::COUNT).map(shown).collect::<Vec<_>>(), [Some(3), None, Some(1), Some(14), Some(16)]);
+    assert!(d.home().window().is_visible() && !shell::quit_done());
+}
+
+// The Setlist's Play shows the Performance in the Performance app's window; the Setlist window stays the Setlist.
+#[test]
+fn another_apps_screen_shows_in_that_apps_window() {
+    let mut d = Desk::new("win-elsewhere");
+    d.tap("Setlist");
+    assert_eq!((shown(1), shown(3)), (None, Some(1)));
+    shell::go_in(3, Screen::Play);
+    d.serve();
+    assert_eq!((shown(1), shown(3), d.home().get_screen()), (Some(3), Some(1), 0));
+}
+
+// A menu opens over the window whose screen asked for it, and the quit question over Home's window, not over an app's.
+#[test]
+fn sheets_land_over_the_window_that_asked() {
+    let mut d = Desk::new("win-sheets");
+    d.tap("Settings");
+    let settings = windows::window(4).unwrap();
+    settings.global::<crate::SettingsState>().invoke_show_page(1);
+    d.serve();
+    settings.global::<MenuState>().set_rows_per_view(20);
+    settings.global::<PartState>().invoke_tapped(0);
+    d.serve();
+    assert!(settings.global::<MenuState>().get_open(), "the menu is over the Settings window");
+    assert!(!d.home().global::<MenuState>().get_open(), "and not over Home's");
+    d.tap("Performance");
+    shell::quit_requested();
+    let r = loop {
+        let r = d.s.f.engine.request();
+        if r["method"] == "performance.info" {
+            break r;
+        }
+        d.s.f.reply(&r, json!({"result": {}}));
+    };
+    d.s.f.reply(&r, json!({"result": {"id": "p1", "name": "Grand", "unsaved": true}}));
+    assert_eq!(d.home().global::<NoticeState>().get_title().as_str(), "Save changes to Grand before quitting?");
+    assert!(d.home().global::<NoticeState>().get_open());
+    assert!(!windows::window(1).unwrap().global::<NoticeState>().get_open(), "not over the Performance window");
+}
+
+// The top bar's Home in an app window brings Home's window forward and leaves the app window open where it was.
+#[test]
+fn home_in_an_app_window_brings_home_forward() {
+    let mut d = Desk::new("win-home");
+    d.tap("Library");
+    windows::window(2).unwrap().global::<Bar>().invoke_home();
+    d.serve();
+    assert_eq!((shown(2), d.home().get_screen()), (Some(13), 0));
+    assert!(d.home().window().is_visible());
+}
+
+// Single-window mode (`--single-window`: nothing set up) on a computer: every app is a screen in the one window, Settings too,
+// and no window is made.
+#[test]
+fn single_window_mode_keeps_every_app_a_screen() {
+    let mut s = Shelf::on("win-single", None, Fake::new());
+    let ui = s.ui();
+    for (name, screen) in [("Performance", 3), ("Library", 13), ("Setlist", 1), ("Settings", 14), ("Recordings", 16)] {
+        // (Not served: Play's meters keep a quiet engine busy; the screen is shown at once.)
+        ui.global::<HomeState>().invoke_tapped(tile_of(&ui, name));
+        assert_eq!(ui.get_screen(), screen, "{name}");
+        shell::goto(Screen::Home);
+    }
+    s.serve();
+    assert!(!windows::multi() && (1..windows::COUNT).all(|id| windows::window(id).is_none()));
+}
+
+// Pictures of the windows, for a look by eye: Home's, and the Performance and Library apps' own.
+#[test]
+fn pictures_of_the_windows() {
+    let mut d = Desk::new("win-shots");
+    d.tap("Performance");
+    let mut performance = super::Screen::adopt(windows::window(1).unwrap(), W, H);
+    d.tap("Library");
+    let mut library = super::Screen::adopt(windows::window(2).unwrap(), W, H);
+    d.serve();
+    d.s.f.screen.frame();
+    png(&d.s.f.screen, "windows-home");
+    for (s, name) in [(&mut performance, "performance"), (&mut library, "library")] {
+        s.frame();
+        png(s, &format!("windows-{name}"));
+    }
+}
