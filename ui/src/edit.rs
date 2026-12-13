@@ -363,10 +363,10 @@ mod tests {
     fn a_move_is_sent_where_the_plugin_sits() {
         let mut c = Column::default();
         c.open(1, &graph(), Some(11));
-        assert_eq!(c.move_params(false), Some(json!({"part": 1, "from": 1, "to": 2})), "past the split, as the chain screen moves it");
-        assert_eq!(c.move_params(true), Some(json!({"part": 1, "from": 1, "to": 0})));
+        assert_eq!(c.move_params(true), Some(json!({"part": 1, "from": 1, "to": 2})), "past the split, as the chain screen moves it");
+        assert_eq!(c.move_params(false), Some(json!({"part": 1, "from": 1, "to": 0})));
         c.choose_node(Some(10));
-        assert_eq!(c.move_params(true), None, "the first plugin cannot move up");
+        assert_eq!(c.move_params(false), None, "the first plugin cannot move up");
         c.choose_node(None);
         assert_eq!(c.move_params(true), None, "PART never moves");
         c.choose_node(Some(12));
@@ -376,6 +376,6 @@ mod tests {
             "nodes": [{"id": 12, "name": "Delay"}, {"id": 13, "name": "Chorus"}, {"id": 14, "name": "Hall"}],
         });
         c.open(1, &lane, Some(12));
-        assert_eq!(c.move_params(false), Some(json!({"part": 1, "from": 0, "to": 1, "split": 5, "lane": 0})), "inside its lane");
+        assert_eq!(c.move_params(true), Some(json!({"part": 1, "from": 0, "to": 1, "split": 5, "lane": 0})), "inside its lane");
     }
 }
