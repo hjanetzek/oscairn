@@ -16,8 +16,8 @@ rotated when it starts (not yet a pipe the shell reads), and after an engine res
 again rather than handed a fresh connection. The chooser is not built. Step 4's permissions are
 built (2026-11-11): the shell asks for an app's connection with its manifest's permissions, and
 the engine holds that connection, and those the app asks for itself, to them
-([control protocol](../control-protocol.md#permissions)), checked by `control-local-stream`; its
-rate limits are not. Step 3 is built (2026-12-13) in the Rust UI, which is now the apps' host (`ui/src/apps/`): it
+([control protocol](../control-protocol.md#permissions)), checked by `control-local-stream`, as are its rate limits
+(a budget per app, refused with `-32010`, a flooder disconnected; proposed figures, to be tuned on a device). Step 3 is built (2026-12-13) in the Rust UI, which is now the apps' host (`ui/src/apps/`): it
 reads the manifests, starts an app with the connection the engine makes for it, passes requests both ways, and where
 two apps or more offer an action, asks the musician once and keeps the choice (`apps.json`), changed on Settings' Apps
 page; checked by `ui-rust` (`apps_host` against the real engine with two apps that are small Python programs, and the
@@ -38,7 +38,7 @@ Checked when built and tested; the sections below say how.
 - [x] 1. In-process actions: the registry; Library picks (Performances and Sounds), Setlist takes Performances
 - [x] 2. Apps as processes: started and supervised by the shell, actions over the control API, manifests (the Setlist)
 - [x] 3. Choice and defaults (#152)
-- [ ] 4. Permissions and limits enforced per app (permissions and file paths built; rate limits, and the flood half of the gate, not) (#154)
+- [x] 4. Permissions and limits enforced per app (#154)
 - [ ] 5. Apps in packages: signed builds, install, update, removal, data folders (#156)
 - [ ] 6. Sandboxing on Linux and macOS, and a display path that keeps apps apart on the device (#158)
 - [ ] 7. The built-in apps moved out of the desktop process, in order (#160)
