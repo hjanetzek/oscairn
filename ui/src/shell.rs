@@ -733,6 +733,15 @@ pub fn dispatch_in(id: usize, event: Event<Request>) {
     with_app(id, |a| a.event(event))
 }
 
+/// App window `id` came to the front (brought forward, clicked): the engine is told its app is the one used last again, as
+/// the order it lets apps go in would otherwise be the order they were opened in.
+pub fn fronted(id: usize) {
+    with_app(id, |a| {
+        a.front = None;
+        a.front(crate::windows::app_of(a.screen));
+    })
+}
+
 /// Shows `screen` in window `id`.
 pub fn go_in(id: usize, screen: Screen) {
     with_app(id, |a| a.go(screen))
@@ -884,12 +893,20 @@ impl App {
                 // (a live screen, or the control popup on, issue #513), and its first message is not shown.
                 self.subscribed_controls = follows(self.screen, self.popup_on);
                 self.popup_first = self.subscribed_controls;
-                let mut topics = vec!["status", "graph.changed", "controllers", "record", "transport"];
+                let mut topics = vec!["graph.changed", "controllers", "record", "transport"];
+                // A hidden app window (on Home) does not follow the status; it does again when shown (`go`).
+                if self.id == 0 || self.screen != Screen::Home {
+                    topics.insert(0, "status");
+                }
                 if self.subscribed_controls {
                     topics.push("controls.changed");
                 }
                 self.send(Request::Subscribe, "subscribe", json!({"topics": topics}));
                 self.send_view();
+                // A new connection (a window just made, an engine started again) is told the app in front afresh: an
+                // apps.front sent before it was dropped, and a new engine knows none.
+                self.front = None;
+                self.front(crate::windows::app_of(self.screen));
                 // The session's setup is the engine's, from the profile (docs/rust-ui.md, "Session
                 // setup"); only this UI's own memory is the UI's to send.
                 if let Some(bytes) = self.memory_override.or_else(resident_bytes) {
@@ -3029,6 +3046,11 @@ impl App {
         self.show_bar();
         if has_actions(screen) {
             self.ask(Request::History, "edit.history");
+        }
+        // An app window hidden stops following the status (up to four a second), and follows it again when shown.
+        if self.id != 0 && (was == Screen::Home) != (screen == Screen::Home) {
+            let method = if screen == Screen::Home { "unsubscribe" } else { "subscribe" };
+            self.send(Request::Subscribe, method, json!({"topics": ["status"]}));
         }
         // An app window's Back from its first screen, its close box: the window goes away, the program stays.
         if self.id != 0 && screen == Screen::Home {

@@ -101,7 +101,8 @@ pub fn open(id: usize, screen: Option<Screen>) -> bool {
         return false;
     }
     let Some((socket, profile)) = SETUP.with(|s| s.borrow().as_ref().map(|s| (s.socket.clone(), s.profile.clone()))) else { return false };
-    if WINDOWS.with(|w| w.borrow()[id].is_none()) {
+    let made = WINDOWS.with(|w| w.borrow()[id].is_some());
+    if !made {
         match make(id, socket, &profile) {
             Ok(window) => WINDOWS.with(|w| w.borrow_mut()[id] = Some(window)),
             Err(e) => {
@@ -116,6 +117,10 @@ pub fn open(id: usize, screen: Option<Screen>) -> bool {
         Some(screen) => shell::go_in(id, screen),
         None if shell::screen_in(id) == Some(Screen::Home) => shell::go_in(id, APPS[id - 1].1),
         None => {}
+    }
+    // Brought forward: its app is the one used last again (a new window's `go` said so already).
+    if made {
+        shell::fronted(id);
     }
     if ui.show().is_ok() {
         focus(&ui);
@@ -181,6 +186,7 @@ fn make(id: usize, socket: PathBuf, profile: &Profile) -> Result<(Shell, slint::
         }
     };
     shell::start(id, &ui, socket, profile, post).map_err(|e| e.to_string())?;
+    on_focus(&ui, id);
     Ok((ui, watch))
 }
 
@@ -193,6 +199,23 @@ fn focus(ui: &Shell) {
 
 #[cfg(not(target_os = "macos"))]
 fn focus(_: &Shell) {}
+
+/// A click on the window makes its app the one used last again (`shell::fronted`), after the event, outside any app's turn.
+#[cfg(target_os = "macos")]
+fn on_focus(ui: &Shell, id: usize) {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    ui.window().on_winit_window_event(move |_, event| {
+        if matches!(event, WindowEvent::Focused(true)) {
+            let _ = slint::invoke_from_event_loop(move || shell::fronted(id));
+        }
+        EventResult::Propagate
+    });
+}
+
+// shortcut: winit is reached only on macOS (Cargo.toml), so a click elsewhere does not resend apps.front; Home's tiles and
+// the menu still do. Upgrade when winit is a dependency on Linux and Windows too.
+#[cfg(not(target_os = "macos"))]
+fn on_focus(_: &Shell, _: usize) {}
 
 #[cfg(test)]
 mod tests {
