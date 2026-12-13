@@ -7,6 +7,7 @@
 use super::*;
 use crate::params::Request;
 
+#[allow(clippy::too_many_arguments)]
 fn param(id: u32, name: &str, module: &str, field: &str, index: u64, min: f64, max: f64, default: f64) -> serde_json::Value {
     json!({"id": id, "name": name, "module": module, "field": field, "index": index, "minimum": min, "maximum": max,
         "defaultValue": default, "stepped": true, "flags": 0, "widget": "auto", "priority": 0, "group": 0})
@@ -224,9 +225,27 @@ fn a_stepper_steps_by_touch_by_the_dial_and_repeats_when_held() {
     s.frame();
     std::thread::sleep(std::time::Duration::from_millis(120));
     s.frame();
-    pointer(ui, "up", plus, middle);
     let held = sent_page(&p).into_iter().filter(|o| o.0 == "params.set").count();
     assert!(held >= 2, "a held plus repeats: {held} steps");
+    // Let go, it stops: no step for the release itself, and none later.
+    pointer(ui, "up", plus, middle);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    s.frame();
+    assert!(sent_page(&p).is_empty(), "a held plus stops when let go");
+    // The page left while the plus is held (a button leaves it, the finger stays): the steps stop.
+    pointer(ui, "down", plus, middle);
+    s.ui.set_screen(0);
+    p.borrow_mut().hidden();
+    s.frame();
+    sent_page(&p);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    s.frame();
+    assert!(sent_page(&p).is_empty(), "a held plus stops when the page is left");
+    pointer(ui, "up", plus, middle);
+    s.ui.set_screen(7);
+    p.borrow_mut().shown();
+    s.frame();
+    sent_page(&p);
 
     // The FANTOM's picture: Transpose 3, Octave -2, keys C-1 to G9, velocities 1 to 127.
     p.borrow_mut().reply(Request::Values, Ok(json!({"values": [

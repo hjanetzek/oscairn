@@ -191,6 +191,7 @@ component WaveIcon inherits Path {
 component StepButton inherits Rectangle {
     in property <string> glyph;
     in property <bool> lit;
+    in property <bool> live; // the screen is shown: a finger held while the page is left steps no more
     callback step();
     property <bool> held: touch.pressed;
     property <bool> repeating: false;
@@ -217,16 +218,17 @@ component StepButton inherits Rectangle {
         vertical-alignment: center;
     }
     touch := TouchArea {
-        clicked => { root.step(); }
+        // The release after a long press is no extra step.
+        clicked => { if root.live && !root.repeating { root.step(); } }
     }
     delay := Timer {
         interval: 400ms;
-        running: touch.pressed && !root.repeating;
+        running: root.live && touch.pressed && !root.repeating;
         triggered => { root.repeating = true; root.step(); }
     }
     repeat := Timer {
         interval: 80ms;
-        running: touch.pressed && root.repeating;
+        running: root.live && touch.pressed && root.repeating;
         triggered => { root.step(); }
     }
 }
@@ -236,6 +238,7 @@ component StepButton inherits Rectangle {
 component Stepper inherits Rectangle {
     in property <string> value;
     in property <bool> lit;
+    in property <bool> live;
     callback step(int);
     callback pick();
     property <length> side: min(self.height, self.width / 3);
@@ -245,6 +248,7 @@ component Stepper inherits Rectangle {
         height: parent.height;
         glyph: "−";
         lit: root.lit;
+        live: root.live;
         step => { root.step(0); }
     }
     StepButton {
@@ -253,6 +257,7 @@ component Stepper inherits Rectangle {
         height: parent.height;
         glyph: "+";
         lit: root.lit;
+        live: root.live;
         step => { root.step(1); }
     }
     Text {
@@ -412,6 +417,7 @@ component GhostStrip inherits Rectangle {
 component Tile inherits Rectangle {
     in property <GridTile> data;
     in property <int> index;
+    in property <bool> live: true; // the screen it is on is shown
     // What a touch does, said to whoever shows the tile: a page of the grid (`Grid`) or a row of tiles (`TileRow`).
     callback grab(int, int);
     callback drag(int, int, float);
@@ -483,6 +489,7 @@ component Tile inherits Rectangle {
         height: root.control-h;
         value: data.value;
         lit: root.lit;
+        live: root.live;
         step(part) => { root.tap(root.index, part); }
         pick => { root.tap(root.index, -1); }
     }
@@ -961,6 +968,7 @@ export component Grid inherits Rectangle {
         }
         if !GridState.list-rows: Rectangle {
             for t[i] in GridState.tiles: Tile {
+                live: root.visible;
                 x: t.x;
                 y: t.y - GridState.scroll;
                 width: t.w;
