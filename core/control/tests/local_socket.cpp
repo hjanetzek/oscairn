@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <system_error>
@@ -406,6 +407,82 @@ namespace
             check(has(app.call("engine.timing"), "engine.timing needs the system permission"), "engine.timing is a system diagnostic");
             check(has(host.call("engine.timing", R"({"reset":true})"), R"("warmupBlocks":512,"bucketBounds":[16,32,64,)") && has(host.call("engine.timing", R"({"reset":1})"), "-32602") &&
                   has(host.call("engine.timing", R"({"clear":true})"), "-32602"), "the host reads and resets it; its parameter checked");
+        });
+        ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
+    }
+    // An app's budget (RFC 0022 step 4): one flooding is refused with -32010 and nothing run, then disconnected
+    // (all its connections), while a trusted client's requests keep their timing; one at a normal pace is never refused.
+    void appBudget(const char* plugin)
+    {
+        const char* kept_ = std::getenv("OSCAIRN_DATA_HOME"); const std::string was_ = kept_ ? kept_ : "";
+        TemporaryDirectory home; ::setenv("OSCAIRN_DATA_HOME", home.path, 1);
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient flood, own, calm;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        auto count = [&](const std::string& text, const std::string& of) { size_t n = 0; for(auto at = text.find(of); at != std::string::npos; at = text.find(of, at + 1)) ++n; return n; };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.flood","permissions":["library"]})");
+            flood.adopt(host.takeDescriptor());
+            flood.call("apps.connect", "{}");
+            own.adopt(flood.takeDescriptor()); // its second connection shares the budget
+            host.call("apps.connect", R"({"app":"com.example.calm","permissions":["library"]})");
+            calm.adopt(host.takeDescriptor());
+            std::string seen; size_t sent = 0, refused = 0, saves = 0, refusedSaves = 0, refusedCheap = 0; std::set<uint64_t> saving; double slowest = 0; bool closed = false, retry = false;
+            const auto began = std::chrono::steady_clock::now();
+            while(!closed && std::chrono::steady_clock::now() - began < std::chrono::seconds(12))
+            {
+                try
+                {
+                    for(int i = 0; i < 10; ++i, ++sent)
+                    {
+                        if(i < 5) { saving.insert(flood.send("library.save", "{\"name\":\"flood " + std::to_string(sent) + "\",\"new\":true}")); ++saves; }
+                        else flood.send("session.status");
+                    }
+                    flood.poll();
+                    for(const auto& n : flood.takeNotifications())
+                    {
+                        if(has(n, "-32010"))
+                        {
+                            ++refused; retry = retry || has(n, "\"retryMs\":");
+                            const bool save = saving.count(std::stoull(n.substr(n.find("\"id\":") + 5)));
+                            refusedSaves += save; refusedCheap += !save;
+                        }
+                    }
+                }
+                catch(const std::exception&) { closed = true; }
+                const auto at = std::chrono::steady_clock::now();
+                check(has(host.call("session.status"), "\"result\""), "the trusted client is answered during the flood");
+                slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count());
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            for(int i = 0; i < 200 && !closed; ++i) { try { own.call("session.status"); } catch(const std::exception&) { closed = true; } }
+            check(refused > 0 && retry, "the flooding app is refused with -32010 and retryMs: " + std::to_string(refused));
+            check(closed, "the flooding app is disconnected");
+            bool second = false;
+            for(int i = 0; i < 100 && !second; ++i) { try { own.call("session.status"); } catch(const std::exception&) { second = true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+            check(second, "every connection of it, not the one that flooded alone");
+            check(slowest < 0.2, "the trusted client's slowest answer during the flood: " + std::to_string(slowest * 1000) + " ms");
+            // What was refused did not run: the library holds what was answered, and fewer than were sent.
+            const auto listed = host.call("library.query");
+            const auto held = count(listed, "\"path\":\"");
+            check(refusedCheap > 0 && refusedSaves > 0, "both budgets refuse: " + std::to_string(refusedCheap) + " cheap, " + std::to_string(refusedSaves) + " expensive");
+            check(held > 0 && held < saves, "refused saves did not run: " + std::to_string(held) + " saved of " + std::to_string(sent / 5));
+            check(held <= 16 + size_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * 4 + 1), "saves stayed within the expensive budget: " + std::to_string(held));
+            // A well-behaved app, at its own pace, is never refused (the flooder's budget is not its).
+            for(int i = 0; i < 60; ++i)
+            {
+                check(!has(calm.call(i % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused");
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            // A burst of 700 from a third app is charged, never fatal.
+            {
+                host.call("apps.connect", R"({"app":"com.example.hostile","permissions":["library"]})");
+                LocalClient hostile; hostile.adopt(host.takeDescriptor());
+                try { for(int i = 0; i < 700; ++i) { hostile.send("session.status"); if(i % 10 == 0) { hostile.poll(); hostile.takeNotifications(); } } } catch(const std::exception&) {} // it may be cut off, as a client reading too slowly is
+            }
+            check(has(host.call("session.status"), "\"result\""), "the engine goes on");
         });
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
     }
@@ -1254,7 +1331,7 @@ int main(int argc,char** argv)
 #ifdef _WIN32 // no descriptors handed over: no apps or permissions blocks, and the controller crash is --named's, by path
         framing(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);
 #else
-        framing(argv[1]);apps(argv[1]);permissions(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
+        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
 #endif
         std::cout<<"ok: real Unix streams, framing, backpressure, notifications, reconnect, continuing audio and client failures\n";
     }
