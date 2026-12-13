@@ -605,8 +605,8 @@ fn chain_splits_walked_from_home_with_panel_moves() {
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
     assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()), "a press on a part opens its PART page");
-    // The PART page's Sound, then its Insert effects: the chain.
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut |key, by| {
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
         nav(&mut f, key, by);
         settle(&mut f);
     });

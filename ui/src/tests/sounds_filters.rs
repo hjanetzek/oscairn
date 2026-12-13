@@ -354,7 +354,7 @@ fn the_sound_chooser_at_rest_costs_no_request_and_no_frame() {
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
     assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
-    super::part_page::choose(&ui, "Sound", "Load sound…", &mut |key, by| {
+    super::part_page::choose(&ui, "Load sound…", "", &mut |key, by| {
         nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
         settle(&mut f);
     });
@@ -545,7 +545,7 @@ fn sounds_reachable_from_home_by_panel_moves() {
     walk_settle(&mut f, &ctx);
     assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
     // The PART page: the dial onto Sound, pressed, and its Load sound: the chooser.
-    super::part_page::choose(&ui, "Sound", "Load sound…", &mut |key, by| {
+    super::part_page::choose(&ui, "Load sound…", "", &mut |key, by| {
         walk_nav(&mut f, &mut ctx, key, by);
         walk_settle(&mut f, &ctx);
     });

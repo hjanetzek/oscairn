@@ -2195,8 +2195,8 @@ impl App {
     /// The PART page shown (#531): the part's settings given to it again, as they now are.
     fn part_page(&mut self) {
         if self.screen == Screen::Params && self.params.is_local() {
-            let (list, values, texts) = self.part.page();
-            self.params.local(&list, &values, texts, self.part.said());
+            let (list, values, texts, edited) = self.part.page();
+            self.params.local(&list, &values, texts, edited, self.part.said());
             self.show_bar();
         }
     }

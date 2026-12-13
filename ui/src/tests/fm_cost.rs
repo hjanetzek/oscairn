@@ -170,7 +170,7 @@ fn page_on_the_shell() -> Fixture {
     settle(&mut f);
     f.screen.ui.global::<crate::PlayState>().invoke_part_tapped(0);
     settle(&mut f);
-    super::part_page::choose(&f.screen.ui.clone_strong(), "Sound", "Insert effects…", &mut super::part_page::by_actions); // the chain
+    super::part_page::choose(&f.screen.ui.clone_strong(), "Insert effects…", "", &mut super::part_page::by_actions); // the chain
     settle(&mut f);
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Move { pane: None, by: 1 });

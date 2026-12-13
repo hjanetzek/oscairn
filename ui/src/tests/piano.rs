@@ -254,7 +254,7 @@ fn piano_walked_from_home_by_panel_moves_only() {
     settle(&mut f);
     assert_eq!(ui.get_screen(), 7, "the press on a part opens its PART page");
     // The PART page: the Name's list, and its Play on the screen keys.
-    super::part_page::choose(&ui, "Name", "Play on the screen keys…", &mut |key, by| {
+    super::part_page::choose(&ui, "Play on the screen keys…", "", &mut |key, by| {
         nav(&mut f, key, by);
         settle(&mut f);
     });

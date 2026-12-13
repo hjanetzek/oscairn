@@ -273,7 +273,7 @@ fn the_chain_walked_from_home_by_panel_moves_only() {
     settle(&mut f, &saw);
     assert_eq!(ui.get_screen(), 7, "the press on a part opens its PART page");
     // The PART page: the dial onto the Sound tile, pressed, and its Insert effects chosen → the chain.
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut |key, by| {
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
         nav(&mut f, key, by);
         settle(&mut f, &saw);
     });
@@ -349,7 +349,7 @@ fn the_chain_walked_from_home_by_panel_moves_only() {
         assert!(back_in < 8, "could not return to the chain from Parts");
         mover("move:0", 1); // Parts' first part
         mover("confirm", 1);
-        super::part_page::choose(&ui, "Sound", "Insert effects…", &mut mover);
+        super::part_page::choose(&ui, "Insert effects…", "", &mut mover);
     }
     // "Scene controls...": the node's control map is asked (params.list) and a menu opens; Cancel
     // closes the menu, then back to the List.

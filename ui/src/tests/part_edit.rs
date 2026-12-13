@@ -96,13 +96,12 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     ui.global::<EditState>().invoke_tapped(2);
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // The PART page's Sound, its Insert effects: the chain screen; there a plugin's Parameters open Part Edit focused on it.
+    // The PART page's Insert effects: the chain screen; there a plugin's Parameters open Part Edit focused on it.
     ui.global::<EditState>().invoke_tapped(0);
     quiet(&mut f, &graph);
     let g = ui.global::<crate::GridState>();
-    let sound = g.get_tiles().iter().position(|t| t.name == "Sound").unwrap();
-    g.invoke_tap(sound as i32, 0);
-    g.invoke_choose(3);
+    let effects = g.get_tiles().iter().position(|t| t.name == "Insert effects…").unwrap();
+    g.invoke_tap(effects as i32, -1);
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 5);
     shell::act(Action::Move { pane: None, by: 1 }); // the first move shows the cursor
