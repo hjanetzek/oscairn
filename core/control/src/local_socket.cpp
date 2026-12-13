@@ -96,7 +96,8 @@ namespace oscairn
         const std::set<std::string> costly{"graph.commit","graph.add","graph.replace","sounds.prepare","parts.loadSound","parts.fromSound","state.save",
             "library.install","library.uninstall","library.save","library.load","library.delete","library.copy","library.edit","library.rescan","library.export","library.exportLibrary",
             "library.addFolder","library.removeFolder","setlists.save","performance.save","performance.load","performance.reload","performance.prepare","performance.import","performance.export",
-            "assets.import","assets.register","assets.uninstall","plugins.addBuild","record.export","versions.move","packages.install","packages.uninstall"};
+            "assets.import","assets.register","assets.uninstall","plugins.addBuild","record.export","versions.move","packages.install","packages.uninstall",
+            "parts.saveSound","parts.useVersion"};
         const std::set<std::string> duringLoad{"session.status","parts.meters","wires.meters","notes.send","notes.panic","subscribe","unsubscribe"};
     }
 
@@ -345,11 +346,12 @@ namespace oscairn
                 for(auto* list:{&peers,&joining})for(auto& p:*list)if(p->app==peer.app)p->stream.close();
                 throw std::runtime_error("An app sending too much");
             }
+            // More expensive requests than the bucket holds can never run: a plain refusal, with no time to wait for.
+            const auto retry=dear>costlyBurst?std::string():",\"data\":{\"retryMs\":"+std::to_string(uint64_t(std::ceil(wait*1000))+1)+'}';
             std::string out;size_t n=0;
             for(const auto* r:asked)
                 if(const auto* id=r->type==json_type_object?member(r,"id"):nullptr)
-                    out+=(n++?",":"")+std::string("{\"jsonrpc\":\"2.0\",\"id\":")+idToken(id)+",\"error\":{\"code\":-32010,\"message\":"+quote("This app is sending too much; this did not run.")+
-                         ",\"data\":{\"retryMs\":"+std::to_string(uint64_t(std::ceil(wait*1000))+1)+"}}}";
+                    out+=(n++?",":"")+std::string("{\"jsonrpc\":\"2.0\",\"id\":")+idToken(id)+",\"error\":{\"code\":-32010,\"message\":"+quote("This app is sending too much; this did not run.")+retry+"}}";
             if(!n)reply.reset();else reply=doc->type==json_type_array?"["+out+"]":out;
             return true;
         }

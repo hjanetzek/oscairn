@@ -30,6 +30,7 @@
 using ssize_t = std::ptrdiff_t;
 #else
 #include <fcntl.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -411,7 +412,9 @@ namespace
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
     }
     // An app's budget (RFC 0022 step 4): one flooding is refused with -32010 and nothing run, then disconnected
-    // (all its connections), while a trusted client's requests keep their timing; one at a normal pace is never refused.
+    // (all its connections), while a trusted client's controls keep their timing and another app at a normal pace,
+    // asking all through the flood, is never refused. A batch is charged a request each; one with more expensive
+    // requests than the bucket holds is refused plainly (no retryMs: it can never run).
     void appBudget(const char* plugin)
     {
         const char* kept_ = std::getenv("OSCAIRN_DATA_HOME"); const std::string was_ = kept_ ? kept_ : "";
@@ -429,7 +432,7 @@ namespace
             own.adopt(flood.takeDescriptor()); // its second connection shares the budget
             host.call("apps.connect", R"({"app":"com.example.calm","permissions":["library"]})");
             calm.adopt(host.takeDescriptor());
-            std::string seen; size_t sent = 0, refused = 0, saves = 0, refusedSaves = 0, refusedCheap = 0; std::set<uint64_t> saving; double slowest = 0; bool closed = false, retry = false;
+            std::string seen; size_t sent = 0, refused = 0, saves = 0, refusedSaves = 0, refusedCheap = 0, rounds = 0, calmAsked = 0; std::set<uint64_t> saving; double slowest = 0; bool closed = false, retry = false;
             const auto began = std::chrono::steady_clock::now();
             while(!closed && std::chrono::steady_clock::now() - began < std::chrono::seconds(12))
             {
@@ -452,8 +455,10 @@ namespace
                     }
                 }
                 catch(const std::exception&) { closed = true; }
+                // The other app, at its own pace, during the flood: its budget is not the flooder's.
+                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
                 const auto at = std::chrono::steady_clock::now();
-                check(has(host.call("session.status"), "\"result\""), "the trusted client is answered during the flood");
+                check(has(host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})"), "\"result\""), "the trusted client's control is answered during the flood");
                 slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count());
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
@@ -463,7 +468,8 @@ namespace
             bool second = false;
             for(int i = 0; i < 100 && !second; ++i) { try { own.call("session.status"); } catch(const std::exception&) { second = true; } std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
             check(second, "every connection of it, not the one that flooded alone");
-            check(slowest < 0.2, "the trusted client's slowest answer during the flood: " + std::to_string(slowest * 1000) + " ms");
+            check(calmAsked >= 20, "the calm app asked all through the flood: " + std::to_string(calmAsked));
+            check(slowest < 0.2, "the trusted client's slowest control during the flood: " + std::to_string(slowest * 1000) + " ms");
             // What was refused did not run: the library holds what was answered, and fewer than were sent.
             const auto listed = host.call("library.query");
             const auto held = count(listed, "\"path\":\"");
@@ -475,6 +481,36 @@ namespace
             {
                 check(!has(calm.call(i % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused");
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            // Batches: each request in one is charged, so ten batches of 64 overrun a burst of 500 at once; 17 expensive
+            // requests in one batch exceed the expensive bucket and are refused with no retryMs.
+            {
+                host.call("apps.connect", R"({"app":"com.example.batch","permissions":["library"]})");
+                const int raw = host.takeDescriptor();
+                auto exchange = [&](const std::string& line) {
+                    check(send(raw, line + "\n") == ssize_t(line.size() + 1), "a batch sent");
+                    std::string got; std::array<char, 8192> buffer;
+                    while(got.find('\n') == std::string::npos)
+                    {
+                        pollfd ready{raw, POLLIN, 0};
+                        check(::poll(&ready, 1, 2000) == 1, "a batch answered");
+                        const auto n = recv(raw, buffer.data(), buffer.size(), 0);
+                        check(n > 0, "a batch answered");
+                        got.append(buffer.data(), size_t(n));
+                    }
+                    return got;
+                };
+                auto batch = [](const char* method, const char* params, int n) {
+                    std::string out = "[";
+                    for(int i = 0; i < n; ++i) out += std::string(i ? "," : "") + "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(i + 1) + ",\"method\":\"" + method + "\",\"params\":" + params + "}";
+                    return out + "]";
+                };
+                const auto dear = exchange(batch("library.save", R"({"name":"never","new":true})", 17));
+                check(count(dear, "-32010") == 17 && !has(dear, "retryMs"), "17 expensive requests in a batch are refused plainly: " + dear.substr(0, 300));
+                size_t over = 0;
+                for(int i = 0; i < 10; ++i) over += count(exchange(batch("session.status", "{}", 64)), "-32010");
+                check(over > 0, "ten batches of 64 overrun the app's budget: each request is charged");
+                closeFd(raw);
             }
             // A burst of 700 from a third app is charged, never fatal.
             {
@@ -998,7 +1034,7 @@ namespace
             std::atomic<bool> loaded=false;std::string reply;double seconds=0;
             std::thread loading([&]{const auto began=Clock::now();try{reply=loader.call("performance.load","{\"directory\":\""+saved+"\"}",30000);}catch(const std::exception& e){reply=e.what();}
                 seconds=std::chrono::duration<double>(Clock::now()-began).count();loaded=true;});
-            double slowest=0;size_t busy=0,calls=0,joined=0,cutOff=0;bool connected=false,left=false;std::string prepare,edit,moved;
+            double slowest=0;size_t busy=0,calls=0,joined=0,cutOff=0,helperRefused=0;bool connected=false,left=false;std::string prepare,edit,moved;
             std::exception_ptr failed; // the load's thread joined first
             while(!loaded && !failed)try
             {
@@ -1019,7 +1055,14 @@ namespace
 #ifdef _WIN32 // refused there (no descriptor to hand over), but answered at once all the same
                 if(!connected)connected=shell.call("apps.connect",R"({"app":"com.example.setlist"})",1000).find("not on Windows yet")!=std::string::npos;
 #else
-                if(!connected){shell.call("apps.connect",R"({"app":"com.example.setlist"})",1000);const int fd=shell.takeDescriptor();connected=fd>=0;if(fd>=0)closeFd(fd);}
+                if(!connected){shell.call("apps.connect",R"({"app":"com.example.setlist"})",1000);const int fd=shell.takeDescriptor();connected=fd>=0;
+                    if(fd>=0) // the helper, answering during the load, charges an app's budget too: 600 at once overrun a burst of 500
+                    {
+                        LocalClient app;app.adopt(fd);
+                        auto take=[&]{app.poll();for(const auto& n:app.takeNotifications())helperRefused+=n.find("-32010")!=std::string::npos;};
+                        for(int i=0;i<600;++i){app.send("session.status");if(i%10==0)take();}
+                        for(int i=0;i<50 && !helperRefused;++i){take();std::this_thread::sleep_for(std::chrono::milliseconds(2));}
+                    }}
 #endif
                 if(prepare.empty())prepare=watcher.call("performance.prepare","{\"directory\":\""+saved+"\"}",1000);
                 if(edit.empty())edit=watcher.call("transport.set",R"({"tempo":90})",1000);
@@ -1036,6 +1079,9 @@ namespace
             if(mode==Load::takeOver)check(busy>=calls/2,"outside a window the safe requests are refused as busy too");
             else check(busy*4<calls,"the safe requests run during the load, not refused as busy");
             check(connected,"apps.connect answered during the load");
+#ifndef _WIN32
+            check(helperRefused>0,"an app flooding during the load is refused by the helper with -32010");
+#endif
             check(joined>LocalServer::maxClients && !cutOff,"clients connecting during the load are accepted and answered: "+std::to_string(joined)+" said hello, "+std::to_string(cutOff)+" cut off");
             check(prepare.find("-32009")!=std::string::npos,"a second long request during it is refused as busy: "+prepare);
             check(edit.find("-32009")!=std::string::npos,"an edit during it is refused as busy: "+edit);
