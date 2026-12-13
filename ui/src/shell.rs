@@ -161,7 +161,7 @@ pub enum Screen {
     Chain = 5,
     /// The sound chooser (sounds.rs), opened from the Part screen.
     Sounds = 6,
-    /// A plugin's parameter pages (params.rs), opened from the chain.
+    /// A plugin's parameter pages (params.rs), opened from the chain or the Part screen's Edit sound.
     Params = 7,
     /// The playing scene's setup (scene.rs), opened from Play's bar.
     Scene = 8,
@@ -277,6 +277,8 @@ pub struct App {
     play_from: Screen,
     /// Where the Part screen was opened from (Play or the Parts list), which Back returns to.
     part_from: Screen,
+    /// Where a plugin's page was opened from (the chain, or the Part screen's Edit sound), which Back returns to.
+    params_from: Screen,
     /// Asks for the meters while Play is shown, and only then.
     meters: slint::Timer,
     /// The open Performance's library ID (performance.info), which the setlist's slot playing is compared with.
@@ -419,6 +421,11 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_pill_tapped(move || with_app(id, |a| a.bar_pill()));
     ui.global::<Bar>().on_back_tapped(move || with_app(id, |a| a.bar_back()));
     ui.on_key(move |text| key_in(id, &text));
+    ui.on_shortcut(move |text, shift| {
+        let mut taken = false;
+        with_app(id, |a| taken = a.shortcut(&text, shift));
+        taken
+    });
     ui.on_key_released(move |text| {
         with_app(id, |a| {
             let _ = a.on_piano(|p| p.typed(&text, false));
@@ -630,6 +637,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             repeat: slint::Timer::default(),
             play_from: Screen::Home,
             part_from: Screen::Play,
+            params_from: Screen::Chain,
             meters: slint::Timer::default(),
             performance_id: String::new(),
             performance_name: String::new(),
@@ -1471,6 +1479,19 @@ impl App {
         nav::from_key(text).map(|a| self.act(a)).is_some()
     }
 
+    /// A key with Command held (Control off a Mac): Command-Z and Shift-Command-Z are the top bar's Undo and Redo, where the
+    /// screen shown offers them and they are enabled, as the JUCE window had them. True when taken.
+    fn shortcut(&mut self, text: &str, shift: bool) -> bool {
+        if !text.eq_ignore_ascii_case("z") {
+            return false;
+        }
+        let what = if shift { topbar::Do::Redo } else { topbar::Do::Undo };
+        if self.bar_list.iter().any(|a| a.what == what && a.enabled) {
+            self.bar_run(what);
+        }
+        true
+    }
+
     fn act(&mut self, action: Action) {
         if self.keyboard.is_some() {
             return self.keyboard_act(action);
@@ -1694,6 +1715,10 @@ impl App {
                     parts.push(state.get_name().to_string());
                     parts.push("Scene setup".into());
                 }
+            }
+            Screen::Params if self.params_from == Screen::Part => {
+                parts.push(self.part.name());
+                parts.push(self.params.name().to_string());
             }
             Screen::Params => {
                 parts.push(self.chain.part_name());
@@ -2148,6 +2173,7 @@ impl App {
                 self.go(Screen::Chain);
             }
             part::Outcome::Keys(input) => self.open_piano(&input),
+            part::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Part),
             part::Outcome::Sound => {
                 self.sounds.open(self.part.id());
                 self.go(Screen::Sounds);
@@ -2454,17 +2480,21 @@ impl App {
         r
     }
 
+    /// A plugin's page, from the chain or the Part screen, which Back returns to.
+    fn open_params(&mut self, node: u64, name: &str, from: Screen) {
+        self.params_from = from;
+        self.params.open(node, name);
+        let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
+        self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
+        // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
+        self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
+        self.go(Screen::Params);
+    }
+
     fn chain_act(&mut self, f: impl FnOnce(&mut chain::Screen) -> chain::Outcome) {
         match self.on_chain(f) {
             chain::Outcome::Back => self.go(Screen::Part),
-            chain::Outcome::Params(node, name) => {
-                self.params.open(node, &name);
-                let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
-                self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
-                // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
-                self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
-                self.go(Screen::Params);
-            }
+            chain::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Chain),
             chain::Outcome::Routing(node) => {
                 self.routing.opened();
                 self.routing.choose_node(node);
@@ -2522,7 +2552,7 @@ impl App {
 
     fn params_act(&mut self, f: impl FnOnce(&mut params::Screen) -> params::Outcome) {
         match self.on_params(f) {
-            params::Outcome::Back => self.go(Screen::Chain),
+            params::Outcome::Back => self.go(self.params_from),
             params::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Params, &title, &text),
             params::Outcome::Stay => {}
         }
