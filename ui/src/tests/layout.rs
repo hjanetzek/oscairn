@@ -153,7 +153,7 @@ fn list_screens_lay_out_again_when_the_theme_changes() {
     // The sound chooser, once the library has answered.
     shell::act(Action::End(1));
     shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -4 });
+    shell::act(Action::Move { pane: None, by: -5 });
     shell::act(Action::Confirm(None));
     assert_eq!(ui.get_screen(), 6);
     let r = loop {

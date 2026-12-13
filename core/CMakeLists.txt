@@ -63,6 +63,12 @@ endif()
 # (plugin-host/src/rust_worker_host.cpp) while the Session is C++. WorkerHost.cpp, which it replaced, is kept as recorded
 # vectors (engine/tests/worker-host-vectors, tools/worker-host-vectors.sh).
 set(engine_core_features --features package) # the package reader's C call (engine/rust/src/package.rs), for the installer
+# A sanitizer build: the Rust package check accepts the sanitizer's runtime, as the C++ one does (package/rust/src/libraries.rs).
+set(package_sanitized)
+if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
+    set(package_sanitized --features sanitized)
+    list(APPEND engine_core_features --features sanitized)
+endif()
 if(OSCAIRN_WORKER_TRANSCRIPT)
     list(APPEND engine_core_features --features transcript) # its transcript recorder, for the recording tests (below)
 endif()
@@ -404,7 +410,7 @@ set_tests_properties(engine-core-cargo PROPERTIES TIMEOUT 300)
 # The package reader (package/rust, RFC 0050), apart from the engine core: its tests are compiled with the build (fetching
 # its crates), so that ctest only runs them, offline, and compiling its crates never competes with timing-sensitive tests.
 if(NOT CMAKE_CROSSCOMPILING)
-    set(package_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked -p oscairn-package
+    set(package_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked -p oscairn-package ${package_sanitized}
         --target-dir "${CMAKE_BINARY_DIR}/package-cargo")
     add_custom_target(oscairn_package_tests ALL COMMAND ${package_cargo} ${core_cargo_source} --no-run WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/package/rust"
         COMMENT "cargo build the package reader's tests" VERBATIM)

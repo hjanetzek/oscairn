@@ -5,7 +5,7 @@
 //! answers "Method not found" (-32601) in the Rust control layer only.
 
 use crate::json::{self, Value};
-use crate::session::{Change, ChangeKind, Session};
+use crate::session::{Change, ChangeKind, PadMap, Session, PADS, PAD_BANKS};
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
@@ -510,7 +510,12 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "pads.get" => {
             fields(p, &[])?;
-            Ok(pads_json())
+            Ok(pads_json(session.pad_map()))
+        }
+        "pads.set" => {
+            fields(p, &["map"])?;
+            session.set_pad_map(pads_from(p.member("map"))?).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
         }
         "params.gesture" => {
             fields(p, &["node", "param", "begin"])?;
@@ -827,9 +832,6 @@ fn wire_json(w: &crate::session::Wire) -> String {
     )
 }
 
-/// pads.get: the pad map.
-// shortcut: pads.set comes with the pads section (PR 9), so the map is always the default: chromatic from C2 (36), each
-// bank the next 16 notes, wrapping past 127; any channel, the velocity played, polyphonic pressure.
 /// std::filesystem::remove: a file, or a folder if empty; one not there is no error. A failure in the system's words
 /// alone, as std::error_code::message gives them (no " (os error N)").
 fn remove(path: &std::path::Path) -> std::result::Result<(), String> {
@@ -841,15 +843,62 @@ fn remove(path: &std::path::Path) -> std::result::Result<(), String> {
     Err(e.raw_os_error().and_then(|n| words.strip_suffix(&format!(" (os error {n})"))).unwrap_or(&words).to_owned())
 }
 
-fn pads_json() -> String {
-    let banks: Vec<String> = (0..8u32)
-        .map(|b| {
-            let pads: Vec<String> =
-                (0..16u32).map(|pad| format!(r#"{{"note":{},"channel":-1,"velocity":0,"pressure":"poly"}}"#, (36 + 16 * b + pad) % 128)).collect();
+/// pads.get: the pad map.
+fn pads_json(map: &PadMap) -> String {
+    let banks: Vec<String> = map
+        .banks
+        .iter()
+        .map(|bank| {
+            let pads: Vec<String> = bank
+                .iter()
+                .map(|a| {
+                    let pressure = ["none", "poly", "channel"].get(usize::from(a.pressure)).unwrap_or(&"none");
+                    format!(r#"{{"note":{},"channel":{},"velocity":{},"pressure":"{pressure}"}}"#, a.note, a.channel, encode(a.velocity))
+                })
+                .collect();
             join(&pads)
         })
         .collect();
-    format!(r#"{{"bank":0,"banks":{}}}"#, join(&banks))
+    format!(r#"{{"bank":{},"banks":{}}}"#, map.bank, join(&banks))
+}
+
+/// pads.set's map (json_rpc.cpp's padsFrom), checked in the C++ order.
+fn pads_from(v: Option<&Value>) -> Result<PadMap> {
+    let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
+    fields(v, &["bank", "banks"])?;
+    let mut map = PadMap::default();
+    map.bank = integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8;
+    let banks = match v.member("banks") {
+        Some(Value::Array(banks)) if banks.len() == PAD_BANKS => banks,
+        _ => return Err(invalid("banks is eight arrays of 16 pads")),
+    };
+    for (to, bank) in map.banks.iter_mut().zip(banks) {
+        let Value::Array(pads) = bank else { return Err(invalid("A bank is 16 pads")) };
+        if pads.len() != PADS {
+            return Err(invalid("A bank is 16 pads"));
+        }
+        for (a, q) in to.iter_mut().zip(pads) {
+            fields(q, &["note", "channel", "velocity", "pressure"])?;
+            a.note = integer(q.member("note"), 127)? as u8;
+            let c = number(q.member("channel"))?;
+            if !(-1.0..=15.0).contains(&c) || c.floor() != c {
+                return Err(invalid("A pad channel is -1..15"));
+            }
+            a.channel = c as i8;
+            a.velocity = number(q.member("velocity"))?;
+            a.pressure = match string(q.member("pressure"))? {
+                "none" => 0,
+                "poly" => 1,
+                "channel" => 2,
+                _ => return Err(invalid("pressure is none, poly or channel")),
+            };
+        }
+    }
+    // As the C++ (json_rpc.cpp): a map out of range answers here, with its message, before the Session sees it.
+    if !map.valid() {
+        return Err(invalid("Invalid pad map"));
+    }
+    Ok(map)
 }
 
 fn string(v: Option<&Value>) -> Result<&str> {
@@ -1214,6 +1263,15 @@ mod tests {
 
     fn call(rpc: &mut JsonRpc, message: &str) -> Option<String> {
         rpc.dispatch(&mut Session::new(48000.0, 512).unwrap(), message.as_bytes())
+    }
+
+    #[test]
+    fn a_pad_map_out_of_range_answers_as_the_cpp() {
+        let pad = r#"{"note":36,"channel":-1,"velocity":2,"pressure":"poly"}"#;
+        let bank = format!("[{}]", vec![pad; 16].join(","));
+        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank.as_str(); 8].join(","));
+        let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
+        assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
     }
 
     #[test]

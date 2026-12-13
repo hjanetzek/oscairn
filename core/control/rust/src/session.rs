@@ -134,6 +134,45 @@ pub struct Wire {
     pub connected: bool,
 }
 
+/// One pad's assignment (pads.h's PadAssignment).
+#[derive(Clone, Copy)]
+pub struct Pad {
+    pub note: u8,
+    pub channel: i8,   // 0..15, or -1: the player's channel
+    pub velocity: f64, // 0: as played; up to 1: every press at this velocity
+    pub pressure: u8,  // 0 none, 1 poly aftertouch, 2 channel pressure
+}
+
+/// Which note each pad plays: eight banks of 16 (pads.h's PadMap).
+#[derive(Clone, Copy)]
+pub struct PadMap {
+    pub bank: u8,
+    pub banks: [[Pad; PADS]; PAD_BANKS],
+}
+pub const PADS: usize = 16;
+pub const PAD_BANKS: usize = 8;
+
+impl Default for PadMap {
+    /// Chromatic from C2 (36), each bank the next 16 notes, wrapping past 127; any channel, as played, poly pressure.
+    fn default() -> Self {
+        let mut banks = [[Pad { note: 0, channel: -1, velocity: 0.0, pressure: 1 }; PADS]; PAD_BANKS];
+        for (b, bank) in banks.iter_mut().enumerate() {
+            for (i, pad) in bank.iter_mut().enumerate() {
+                pad.note = ((36 + PADS * b + i) % 128) as u8;
+            }
+        }
+        PadMap { bank: 0, banks }
+    }
+}
+
+impl PadMap {
+    /// PadMap::valid.
+    pub fn valid(&self) -> bool {
+        usize::from(self.bank) < PAD_BANKS
+            && self.banks.iter().flatten().all(|a| a.note <= 127 && (-1..=15).contains(&a.channel) && (0.0..=1.0).contains(&a.velocity) && a.pressure <= 2)
+    }
+}
+
 /// Where the transport stands, as transport.get reads it.
 pub struct TransportState {
     pub playing: bool,
@@ -168,6 +207,7 @@ pub struct Session {
     info_revisions: BTreeMap<u32, (u64, u64)>,
     info_revision: u64,
     info_reserved: u64,
+    pads: PadMap,
 }
 
 /// The audio thread's Session.
@@ -305,6 +345,7 @@ impl Session {
             info_revisions: BTreeMap::new(),
             info_revision: 0,
             info_reserved: 0,
+            pads: PadMap::default(),
         })
     }
 
@@ -910,6 +951,18 @@ impl Session {
             ClockSource::Internal
         }
     }
+    pub fn pad_map(&self) -> &PadMap {
+        &self.pads
+    }
+    /// Session::setPadMap: held pads keep the notes they started.
+    // shortcut: no pads.play or pads.pressure yet, so nothing reads the map but pads.get; they come with the pads section.
+    pub fn set_pad_map(&mut self, map: PadMap) -> Result<(), String> {
+        if !map.valid() {
+            return Err("invalid pad map".into());
+        }
+        self.pads = map;
+        Ok(())
+    }
     /// Session::transportState: as the audio thread last saw it.
     pub fn transport_state(&self) -> TransportState {
         let s = &self.shared;
@@ -1027,5 +1080,34 @@ impl SessionAudio {
         self.transport.advance(frames);
         s.frames_processed.fetch_add(u64::from(frames), Relaxed);
         ok
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn block(audio: &mut SessionAudio) {
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.
+    #[test]
+    fn process_takes_tempo_changes() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_tempo(90.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 90.0);
+        session.ramp_tempo(180.0, 1.0, TempoCurve::Linear).unwrap();
+        block(&mut audio);
+        block(&mut audio);
+        let gliding = session.transport_state().tempo;
+        assert!(gliding > 90.0 && gliding < 180.0, "{gliding}");
+        session.set_tempo(60.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 60.0);
     }
 }

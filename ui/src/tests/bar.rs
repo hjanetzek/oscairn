@@ -729,3 +729,32 @@ fn the_edited_mark_clears_a_cut_title_and_the_loading_chip() {
         assert!(s.pixels != plain_frame, "{w}: the mark draws");
     }
 }
+
+// Command-Z and Shift-Command-Z (Control off a Mac) are Undo and Redo on a computer (issue #25), as the JUCE window had
+// them: typed on the window, they send what the top bar's Undo and Redo send, and a disabled one sends nothing.
+#[test]
+fn command_z_undoes_and_shift_command_z_redoes() {
+    use slint::platform::{Key, WindowEvent};
+    let mut f = play_on_the_shell("bar-shortcuts", json!({"id": "p1", "name": "Grand", "unsaved": true}), play_graph());
+    let ui = f.screen.ui.clone_strong();
+    let none = json!({"undo": "", "redo": ""});
+    let typed = |text: &str, shift: bool| {
+        let w = ui.window();
+        let keys: Vec<slint::SharedString> = [Some(Key::Control.into()), shift.then(|| Key::Shift.into()), Some(text.into())].into_iter().flatten().collect();
+        for k in &keys {
+            w.dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
+        }
+        for k in keys.iter().rev() {
+            w.dispatch_event(WindowEvent::KeyReleased { text: k.clone() });
+        }
+    };
+    typed("z", false);
+    let r = request(&mut f, "edit.undo", &none);
+    assert_eq!(r["method"], "edit.undo", "Command-Z undoes");
+    f.reply(&r, json!({"result": {"undo": "", "redo": "Volume of Keys"}}));
+    typed("z", false); // Undo is off now: nothing is sent, so the next request is the redo's
+    typed("Z", true);
+    let r = request(&mut f, "edit.redo", &none);
+    assert_eq!(r["method"], "edit.redo", "a disabled Undo sent nothing; Shift-Command-Z redoes");
+    assert_eq!(r["params"], json!({}), "nothing else is sent with it");
+}

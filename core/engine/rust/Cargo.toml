@@ -21,6 +21,8 @@ serde_json = { version = "1", default-features = false, features = ["std"], opti
 transcript = []
 # The package reader's C call for the C++ installer (src/package.rs, RFC 0050).
 package = ["dep:oscairn-package", "dep:serde_json"]
+# A sanitizer build: the package check accepts the sanitizer's runtime (package/rust's feature).
+sanitized = ["oscairn-package?/sanitized"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

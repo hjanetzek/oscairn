@@ -610,7 +610,8 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
 ### Insert chain, parameter pages and the sound chooser
 
 Three screens opened from the Part screen's "Insert effects", "Sound" rows and a plugin's
-"Parameters" action, sharing the Part component through `browser.rs` (the list, its cursor and the
+"Parameters" action (the part's instrument's page also straight from the Part screen's "Edit sound" row, one press,
+Back returning there), sharing the Part component through `browser.rs` (the list, its cursor and the
 panel; `Nav` turns an action into a press, a dial step, the right knob or back). Their tests are
 `src/tests/pages.rs` and `shellpages.rs`.
 
@@ -896,7 +897,7 @@ the todo list, including window structure"); none of this is built:
    Folder, Export) are removed (#285).
 8. **Drag and drop**: neither UI takes dropped files yet (no `FileDragAndDropTarget` in the JUCE
    app); decide what a drop does (a Performance, a Sound, a library, a sample).
-9. **Keyboard shortcuts**: the JUCE window's Cmd-Z and Shift-Cmd-Z and the menus' keys are removed (#285); the Rust UI has Escape for Back and the playing keyboard's keys.
+9. **Keyboard shortcuts**: Cmd-Z and Shift-Cmd-Z (Control off a Mac) are Undo and Redo again, where the screen's top bar offers them (`shell.rs` `shortcut`); the menus' keys are not (#285). The Rust UI also has Escape for Back and the playing keyboard's keys.
 10. **The Mac's audio and MIDI device choice**: the Rust Settings app's Audio and MIDI controllers
     pages (settings_audio.rs, settings_controllers.rs; AudioPage.cpp the reference) are not yet
     tried on a computer with the Rust UI as the interface.
