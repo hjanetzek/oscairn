@@ -102,6 +102,13 @@ impl Screen {
         Screen { ui, window, pixels: vec![Rgb8Pixel::default(); w * h], w, h, scale: 1.0, painted: 0 }
     }
 
+    /// The picture of a window the shell made itself (an app's window, windows.rs), the last one made, at `w` x `h`.
+    pub fn adopt(ui: Shell, w: usize, h: usize) -> Screen {
+        let window = WINDOW.with(|w| w.borrow_mut().take()).expect("a window made since the last was adopted");
+        window.set_size(PhysicalSize::new(w as u32, h as u32));
+        Screen { ui, window, pixels: vec![Rgb8Pixel::default(); w * h], w, h, scale: 1.0, painted: 0 }
+    }
+
     /// Renders what changed since the last frame: the bounding box of what was repainted, None for nothing.
     pub fn frame(&mut self) -> Option<Rect> {
         slint::platform::update_timers_and_animations();
@@ -1875,6 +1882,7 @@ mod library_tabs;
 mod panel_steps;
 mod theme_pictures;
 mod knobbar;
+mod windows;
 mod popup;
 
 // `apply` puts every property of a theme in the window's `Theme` global: the nine colors and the
