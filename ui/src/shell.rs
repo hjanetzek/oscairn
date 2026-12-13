@@ -161,7 +161,7 @@ pub enum Screen {
     Chain = 5,
     /// The sound chooser (sounds.rs), opened from the Part screen.
     Sounds = 6,
-    /// A plugin's parameter pages (params.rs), opened from the chain or the Part screen's Edit sound.
+    /// A plugin's parameter pages (params.rs), opened from the chain.
     Params = 7,
     /// The playing scene's setup (scene.rs), opened from Play's bar.
     Scene = 8,
@@ -277,8 +277,6 @@ pub struct App {
     play_from: Screen,
     /// Where the Part screen was opened from (Play or the Parts list), which Back returns to.
     part_from: Screen,
-    /// Where a plugin's page was opened from (the chain, or the Part screen's Edit sound), which Back returns to.
-    params_from: Screen,
     /// Asks for the meters while Play is shown, and only then.
     meters: slint::Timer,
     /// The open Performance's library ID (performance.info), which the setlist's slot playing is compared with.
@@ -637,7 +635,6 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             repeat: slint::Timer::default(),
             play_from: Screen::Home,
             part_from: Screen::Play,
-            params_from: Screen::Chain,
             meters: slint::Timer::default(),
             performance_id: String::new(),
             performance_name: String::new(),
@@ -1716,10 +1713,6 @@ impl App {
                     parts.push("Scene setup".into());
                 }
             }
-            Screen::Params if self.params_from == Screen::Part => {
-                parts.push(self.part.name());
-                parts.push(self.params.name().to_string());
-            }
             Screen::Params => {
                 parts.push(self.chain.part_name());
                 parts.push("Insert effects".into());
@@ -2173,7 +2166,6 @@ impl App {
                 self.go(Screen::Chain);
             }
             part::Outcome::Keys(input) => self.open_piano(&input),
-            part::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Part),
             part::Outcome::Sound => {
                 self.sounds.open(self.part.id());
                 self.go(Screen::Sounds);
@@ -2480,21 +2472,17 @@ impl App {
         r
     }
 
-    /// A plugin's page, from the chain or the Part screen, which Back returns to.
-    fn open_params(&mut self, node: u64, name: &str, from: Screen) {
-        self.params_from = from;
-        self.params.open(node, name);
-        let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
-        self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
-        // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
-        self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
-        self.go(Screen::Params);
-    }
-
     fn chain_act(&mut self, f: impl FnOnce(&mut chain::Screen) -> chain::Outcome) {
         match self.on_chain(f) {
             chain::Outcome::Back => self.go(Screen::Part),
-            chain::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Chain),
+            chain::Outcome::Params(node, name) => {
+                self.params.open(node, &name);
+                let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
+                self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
+                // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
+                self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
+                self.go(Screen::Params);
+            }
             chain::Outcome::Routing(node) => {
                 self.routing.opened();
                 self.routing.choose_node(node);
@@ -2552,7 +2540,7 @@ impl App {
 
     fn params_act(&mut self, f: impl FnOnce(&mut params::Screen) -> params::Outcome) {
         match self.on_params(f) {
-            params::Outcome::Back => self.go(self.params_from),
+            params::Outcome::Back => self.go(Screen::Chain),
             params::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Params, &title, &text),
             params::Outcome::Stay => {}
         }
