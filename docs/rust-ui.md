@@ -895,7 +895,8 @@ the todo list, including window structure"); none of this is built:
    Back from the app's first screen hides it, and the top bar's Home brings Home's window forward. Another app's screen asked
    for in a window (the Setlist's Play) shows in that app's window. Each window is a `Shell` with an app and an engine
    connection of its own (`windows.rs`; `shell.rs` keeps an app per window), so menus, pickers and questions are over the
-   window that asked; the quit question is over Home's, brought forward. `--single-window` keeps every app a screen in one
+   window that asked; the quit question is over Home's, brought forward. An app window brought forward (or, on macOS, clicked)
+   tells the engine its app is in front again (`apps.front`); a hidden one stops following `status` until shown. `--single-window` keeps every app a screen in one
    shell, as a device does. Not yet: the playing keyboard and a detached Performance tab in windows of their own. The JUCE
    app's Plugins and appearance and Recordings windows are gone (#285); the Rust Settings has theme choice and install, but
    not the plugin folders to scan (`plugin-folders.txt`) or the demo graph's slot editor.

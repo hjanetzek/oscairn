@@ -18,6 +18,8 @@ struct Desk {
     listener: UnixListener,
     engines: Vec<FakeEngine>,
     events: mpsc::Receiver<(usize, Event<Request>)>,
+    /// What the app windows asked their engines, in order: method and params.
+    asked: Vec<(String, Value)>,
 }
 
 impl Desk {
@@ -31,7 +33,7 @@ impl Desk {
         let (tx, events) = mpsc::channel();
         windows::post_to(tx);
         windows::set_up(path, &crate::profile::Profile::load(None).unwrap(), &s.ui());
-        Desk { s, listener, engines: vec![], events }
+        Desk { s, listener, engines: vec![], events, asked: vec![] }
     }
 
     fn home(&self) -> Shell {
@@ -59,6 +61,7 @@ impl Desk {
             for e in &mut self.engines {
                 while let Some(r) = e.try_request(Duration::from_millis(20)) {
                     busy = true;
+                    self.asked.push((r["method"].as_str().unwrap_or_default().to_string(), r["params"].clone()));
                     let result = answer(r["method"].as_str().unwrap_or_default());
                     e.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": r["id"], "result": result})));
                 }
@@ -246,4 +249,61 @@ fn each_window_is_titled_and_has_a_least_size() {
         s.frame();
         png(s, &format!("least-performance-{name}"));
     }
+}
+
+// Opening an app's window tells the engine that app is in front (apps.front, so it lets go the one used longest ago first);
+// bringing it forward again (Home's tile, a click on it: `fronted`) says so again, as another app may have come in between.
+#[test]
+fn an_app_window_in_front_tells_the_engine() {
+    let mut d = Desk::new("win-front");
+    // (The fake engines keep apps.front aside; a window just made may say it twice, as it opens and as it connects.)
+    let fronts = |d: &mut Desk| {
+        let mut asked: Vec<String> = d.engines.iter_mut().flat_map(|e| e.fronts.drain(..)).collect();
+        asked.dedup();
+        asked
+    };
+    d.tap("Performance");
+    assert_eq!(fronts(&mut d), ["oscairn.performance"], "opened");
+    d.tap("Library");
+    assert_eq!(fronts(&mut d), ["oscairn.library"]);
+    d.tap("Performance");
+    assert_eq!(fronts(&mut d), ["oscairn.performance"], "brought forward");
+    shell::fronted(2);
+    d.serve();
+    assert_eq!(fronts(&mut d), ["oscairn.library"], "clicked");
+}
+
+// The engine started again or given up (`engine_changed`): every open window works out its chip and banner again, not
+// only Home's.
+#[test]
+fn every_window_follows_the_engine_changing() {
+    let mut d = Desk::new("win-engine");
+    for name in ["Performance", "Library", "Setlist", "Settings", "Recordings"] {
+        d.tap(name);
+    }
+    let all: Vec<Shell> = std::iter::once(d.home()).chain((1..windows::COUNT).map(|id| windows::window(id).unwrap())).collect();
+    for ui in &all {
+        ui.set_engine("stale".into());
+    }
+    shell::engine_changed();
+    assert_eq!(all.iter().map(|ui| ui.get_engine().to_string()).collect::<Vec<_>>(), vec![String::new(); windows::COUNT]);
+}
+
+// A hidden app window stops following the engine's status (up to four a second) and follows it again when shown.
+#[test]
+fn a_hidden_window_stops_following_the_status() {
+    let mut d = Desk::new("win-status");
+    let status = |d: &mut Desk| {
+        // (A window just made may say it twice: once as it opens and once as its connection comes.)
+        let mut asked: Vec<String> = d.asked.drain(..).filter(|(m, p)| m.ends_with("subscribe") && p["topics"].as_array().is_some_and(|t| t.contains(&json!("status")))).map(|(m, _)| m).collect();
+        asked.dedup();
+        asked
+    };
+    d.tap("Library");
+    assert_eq!(status(&mut d), ["subscribe"], "shown");
+    windows::window(2).unwrap().window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    d.serve();
+    assert_eq!(status(&mut d), ["unsubscribe"], "hidden");
+    d.tap("Library");
+    assert_eq!(status(&mut d), ["subscribe"], "shown again");
 }
