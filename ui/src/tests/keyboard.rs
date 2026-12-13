@@ -165,7 +165,7 @@ fn keyboard_reachable_from_home_by_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()), "the press on a part opens the Part screen");
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()), "the press on a part opens the Part screen");
     // The Part list's cursor down to the name row, pressed: the text keyboard opens. The FANTOM-07
     // profile says textEntry is onScreen, so it shows its rows of keys.
     let part_rows = |ui: &Shell| ui.global::<crate::PartState>().get_rows().iter().collect::<Vec<_>>();

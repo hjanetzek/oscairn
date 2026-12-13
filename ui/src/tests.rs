@@ -1797,6 +1797,7 @@ mod play;
 mod row;
 mod scene;
 mod part;
+mod part_edit;
 mod keyboard;
 mod pages;
 mod chain;

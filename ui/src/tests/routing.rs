@@ -912,7 +912,8 @@ fn routing_opens_from_the_parts_list_and_its_actions_reach_the_engine() {
     ui.global::<RoutingState>().invoke_tapped(1, at(&ui, "Keys"));
     assert_eq!(panel(&ui)[0].1, ["Open part", "Expand"]);
     ui.global::<RoutingState>().invoke_panel_press(0, 0);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()));
+    crate::shell::act(Action::Cancel(None)); // to Part Edit's chain column (#531)
     crate::shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 12, "back to Routing, not the list");
     // A control's pill goes to the Controls page; its Back returns to the list.
