@@ -101,6 +101,9 @@ fn main() -> Result<(), slint::PlatformError> {
         std::env::set_var("SLINT_SCALE_FACTOR", profile.scale.to_string());
     }
     let ui = Shell::new()?;
+    if !profile.on_device {
+        windows::dress(&ui, "Oscairn");
+    }
     let places = theme::Places::found();
     theme::attach(&ui);
     ui.global::<crate::Theme>().set_touch_primary(profile.touch_primary);
