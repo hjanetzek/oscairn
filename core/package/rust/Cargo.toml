@@ -7,6 +7,10 @@ description = "Reads and verifies Oscairn packages, format version 4 (RFC 0050):
 publish = false
 
 # From crates.io; on a device, offline from the oscairn-ui-crates package, which downloads every crate core/Cargo.lock names.
+[features]
+# A sanitizer build of the tests: the outside-libraries check accepts the sanitizer's runtime (src/libraries.rs).
+sanitized = []
+
 [dependencies]
 # Raw inflate for packs' deflated entries; the zip records are parsed here (src/zip.rs), so every limit is checked on them.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
