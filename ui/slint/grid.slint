@@ -133,6 +133,8 @@ export global GridState {
     in property <[GridTile]> tiles;
     // The generated editor (no layout file): the tiles are a compact list's rows, each its name and value (#509).
     in property <bool> list-rows;
+    // The pages are tabs along the bottom of the pane (a host page's: the PART page, #531).
+    in property <bool> pages-bottom;
     callback wheel(int, int); // a wheel over a row: the row and -1 or 1
     in property <[GridCard]> cards;
     in property <[GridHeading]> headings;
@@ -911,6 +913,7 @@ export component Grid inherits Rectangle {
         width: root.width;
         height: root.height;
         reserve: root.footer;
+        bottom: GridState.pages-bottom;
         pages: GridState.pages;
         page-labels: GridState.page-labels;
         page-heading: GridState.page-heading;
@@ -1068,7 +1071,7 @@ export component Grid inherits Rectangle {
     }
     if GridState.message != "": Text {
         x: tabs.content-x;
-        y: root.height - Theme.margin - root.footer;
+        y: root.height - Theme.margin - root.footer - tabs.bottom-h;
         width: tabs.content-width;
         height: root.footer;
         vertical-alignment: center;

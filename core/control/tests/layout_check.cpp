@@ -126,6 +126,29 @@ int main()
               "a range's field the format does not define is refused");
     }
 
+    // The host's own layout file of the PART page (#531, ui/layouts/part.json) passes the same check, against the
+    // parameters the UI gives that page (ui/src/part/page.rs): module "Part", each referred to by id but the key and
+    // velocity ranges, by their fields of zone 1; the steppers' values whole.
+    {
+        std::vector<Control::ParamInfo> part;
+        const auto add = [&](uint32_t id, uint32_t field = 0, uint32_t index = 0) {
+            Control::ParamInfo p = param(id, "Part", field, index);
+            p.name = "P" + std::to_string(id);
+            p.stepped = id == 12 || id == 13 || id == 72;
+            part.push_back(p);
+        };
+        for(uint32_t id : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 12u, 13u, 20u, 21u, 22u, 40u, 41u, 42u, 70u, 71u, 72u, 80u, 81u, 90u, 91u, 92u, 93u}) add(id);
+        for(uint32_t id = 23; id <= 32; ++id) add(id);
+        for(uint32_t n = 1; n <= 8; ++n) { add(50 + n); add(60 + n); }
+        add(8, F_KEY_LOW, 1); add(9, F_KEY_HIGH, 1); add(10, F_VELOCITY_LOW, 1); add(11, F_VELOCITY_HIGH, 1);
+        std::FILE* in = std::fopen(OSCAIRN_PART_LAYOUT, "rb");
+        std::string text;
+        if(in) { char buf[4096]; std::size_t n; while((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n); std::fclose(in); }
+        check(!text.empty(), std::string("the PART page's layout file reads: ") + OSCAIRN_PART_LAYOUT);
+        const std::string e = layoutError(text, "part.json", part);
+        check(e.empty(), "the PART page's layout file passes the check" + (e.empty() ? "" : ": " + e));
+    }
+
     // Each kind of error is refused, naming the file, the JSON path and the problem.
     const auto expect = [&](const std::string& text, const char* file, const char* sub) {
         const std::string e = layoutError(text, file, ps);

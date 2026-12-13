@@ -557,7 +557,12 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     grid.on_grab(move |t, part| with_app(id, |a| a.on_params(|p| p.grab(t, part))));
     grid.on_drag(move |t, part, n| with_app(id, |a| a.on_params(|p| p.drag(t, part, n))));
     grid.on_release(move |t| with_app(id, |a| a.on_params(|p| p.release(t))));
-    grid.on_tap(move |t, stop| with_app(id, |a| a.on_params(|p| p.tap(t, stop))));
+    grid.on_tap(move |t, stop| {
+        with_app(id, |a| {
+            a.edit_focus_pane(true); // a tile touched in Part Edit's pane: the dial goes there too (#531)
+            a.on_params(|p| p.tap(t, stop))
+        })
+    });
     grid.on_wheel(move |t, by| with_app(id, |a| a.on_params(|p| p.wheel(t, by))));
     grid.on_choose(move |k| with_app(id, |a| a.on_params(|p| p.choose(k))));
     grid.on_show_page(move |k| with_app(id, |a| a.on_params(|p| p.show_page(k))));
@@ -1740,7 +1745,9 @@ impl App {
             }
             Screen::Params => {
                 parts.push(self.edit.title(&self.last_graph));
-                parts.push(self.params.name().to_string());
+                if !self.params.is_local() {
+                    parts.push(self.params.name().to_string());
+                }
             }
             Screen::Parts => parts.push("Parts".into()),
             Screen::Mixer => parts.extend(["Parts", "Mixer"].map(String::from)),
@@ -2108,7 +2115,7 @@ impl App {
     /// Whether `screen` shows lists, so a device's navigate controls navigate: Home's tiles and the Setlist's
     /// are; not where the knobs play what is shown (Play's knob row, a parameter page: its tiles by priority).
     fn shows_lists(&self, screen: Screen) -> bool {
-        (screen != Screen::Params || self.params.lists()) && !(screen == Screen::Play && self.play.plays_row())
+        (screen != Screen::Params || self.params.lists() || self.params.is_local()) && !(screen == Screen::Play && self.play.plays_row())
     }
 
     /// The panel's button lamps `screen` wants lit or off, by the panel map's control names ("dec", "inc"), while it
@@ -2181,7 +2188,17 @@ impl App {
         if self.screen == Screen::Part {
             self.show_bar();
         }
+        self.part_page();
         r
+    }
+
+    /// The PART page shown (#531): the part's settings given to it again, as they now are.
+    fn part_page(&mut self) {
+        if self.screen == Screen::Params && self.params.is_local() {
+            let (list, values, texts) = self.part.page();
+            self.params.local(&list, &values, texts, self.part.said());
+            self.show_bar();
+        }
     }
 
     /// A navigation action or tap for the Part screen, and where it takes the shell.
@@ -2493,6 +2510,22 @@ impl App {
     pub(crate) fn on_params<R>(&mut self, f: impl FnOnce(&mut params::Screen) -> R) -> R {
         let lists = self.params.lists();
         let r = f(&mut self.params);
+        if self.params.is_local() {
+            // The PART page asks the engine nothing: the values it set are the part's edits (part/page.rs).
+            let sets: Vec<(u32, f64)> = std::mem::take(&mut self.params.out)
+                .into_iter()
+                .filter(|o| o.0 == params::Request::Set)
+                .flat_map(|o| o.2["values"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| Some((v["param"].as_u64()? as u32, v["value"].as_f64()?)))
+                .collect();
+            if !sets.is_empty() {
+                self.part_act(|p| p.page_set(&sets));
+            }
+            if self.screen == Screen::Params {
+                self.show_bar();
+            }
+            return r;
+        }
         for (request, method, params) in std::mem::take(&mut self.params.out) {
             self.send(Request::Params(request), method, params);
         }
@@ -2533,7 +2566,7 @@ impl App {
 
     fn sounds_act(&mut self, f: impl FnOnce(&mut sounds::Screen) -> sounds::Outcome) {
         match self.on_sounds(f) {
-            sounds::Outcome::Back => self.go(Screen::Part),
+            sounds::Outcome::Back => self.edit_show_chosen(),
             sounds::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Sounds, &title, &text),
             sounds::Outcome::Stay => {}
         }

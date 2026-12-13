@@ -299,6 +299,9 @@ pub struct Screen {
     ranges: HashMap<u32, u32>,
     /// What the plugin declares of its pages and tabs, for the generated editor.
     declared: Option<tabs::Declared>,
+    /// The host's own page (the PART page, #531): its parameters, values and texts are given whole (`local`), nothing is
+    /// asked of the engine, and its pages are tabs along the bottom.
+    local: bool,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
     grid: bool,
@@ -329,6 +332,48 @@ impl Screen {
             self.grid = grid;
         }
         self.out.push((Request::List, "params.list", json!({"node": node})));
+        self.show();
+    }
+
+    /// The host's own page drawn from its layout file (the PART page, #531): nothing is asked of the engine; `local` gives
+    /// the parameters, and the values set go out as `params.set` for the shell to apply.
+    pub fn open_local(&mut self, name: &str, layout: &str) {
+        let ui = self.ui.clone();
+        #[cfg(test)]
+        let grid = self.grid;
+        *self = Screen { ui, name: name.into(), coalesce: self.coalesce, local: true, layout_texts: vec![layout.to_string()], ..Screen::new_detached() };
+        #[cfg(test)]
+        {
+            self.grid = grid;
+        }
+        self.show();
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// The host page's parameters (as `params.list` words them), values and value texts, whole: listed again only when
+    /// the parameters changed (the page and tab stay), a value being changed kept.
+    pub fn local(&mut self, list: &Value, values: &[(u32, f64)], texts: HashMap<(u32, u64), String>, message: &str) {
+        self.message = message.to_string();
+        if editor_parameters(grid::parse(list)) != self.params {
+            let entry = self.entry;
+            self.listed(list);
+            self.out.clear();
+            self.entry = entry.min(self.entries.len().saturating_sub(1));
+            self.relayout();
+        }
+        self.texts = texts;
+        let mut watched = false;
+        for &(id, v) in values {
+            if !self.gestures.contains(&id) && self.values.insert(id, v) != Some(v) {
+                watched |= self.picked.is_some_and(|k| self.params.iter().position(|p| p.id == id).is_some_and(|i| self.layouts[k].watches(i)));
+            }
+        }
+        if watched {
+            self.relayout();
+        }
         self.show();
     }
 
@@ -385,6 +430,7 @@ impl Screen {
             selected: HashMap::new(),
             ranges: HashMap::new(),
             declared: None,
+            local: false,
             #[cfg(test)]
             grid: false,
         }
@@ -1098,8 +1144,9 @@ impl Screen {
             compact: t.compact,
             // A master's detail follows the operator in front: its controls fill in that operator's color.
             op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
-            // A range is marked when either end differs; only a range tile shows (and resets) the high end.
-            default: differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))),
+            // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
+            // values have no plugin default to differ from: its marks are for what differs from the part's sound (#531).
+            default: !self.local && (differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h))))),
             // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
             ghost: self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32),
         }
@@ -1245,6 +1292,7 @@ impl Screen {
             g.set_panels(m);
         }
         g.set_list_rows(self.lists());
+        g.set_pages_bottom(self.local);
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
         let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() {
@@ -1534,6 +1582,9 @@ impl Screen {
                         // Past the last tile of the rows in view the rows go on: a row on, the cursor at its start.
                         self.page_rows(1);
                         At::Tile((fixed + (per - 1) * columns).min(self.laid.tiles.len().saturating_sub(1)))
+                    } else if forward && self.local && t + 1 >= n {
+                        // The host page's tabs are along the bottom: after the last tile.
+                        bars.first().map_or(At::Tile(t), |&stop| self.selected(stop))
                     } else if forward {
                         At::Tile((t + 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t == fixed && self.can_page(t, -1) {
@@ -1541,6 +1592,8 @@ impl Screen {
                         At::Tile((fixed + columns - 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t > 0 {
                         At::Tile(t - 1)
+                    } else if self.local {
+                        At::Tile(0)
                     } else {
                         match bars.last() {
                             Some(&stop) => self.selected(stop),
@@ -1560,11 +1613,13 @@ impl Screen {
                     } else if forward {
                         match bars.get(place + 1) {
                             Some(&next) => self.selected(next),
-                            None if n > 0 => At::Tile(0),
+                            None if n > 0 && !self.local => At::Tile(0),
                             None => at,
                         }
                     } else if place > 0 {
                         self.selected(bars[place - 1])
+                    } else if self.local && n > 0 {
+                        At::Tile(n - 1)
                     } else {
                         at
                     }
@@ -1918,7 +1973,7 @@ impl Screen {
 
     /// Whether the page has a search field: a plugin of more than 24 parameters, as the reference's.
     fn search_shown(&self) -> bool {
-        self.params.len() > TABBED_ABOVE
+        self.params.len() > TABBED_ABOVE && !self.local
     }
 
     /// The search text changed: its matches from every page are laid out from the top.
@@ -1956,7 +2011,7 @@ impl Screen {
             tools.push(crate::topbar::Tool::new(if self.search.is_empty() { "Search".to_string() } else { format!("Search: {}", self.search) }));
         }
         // The view toggle, where the plugin has a layout: on while the generated editor is shown.
-        if !self.layouts.is_empty() {
+        if !self.layouts.is_empty() && !self.local {
             tools.push(crate::topbar::Tool { on: self.generated, ..crate::topbar::Tool::new("Generated editor") });
         }
         tools
@@ -1973,6 +2028,10 @@ impl Screen {
 
     /// The cursor is on the first stop, whichever it is: moving up leaves for the top bar.
     pub fn at_top(&self) -> bool {
+        if self.local {
+            // The host page's tabs are along the bottom: its first tile is its top.
+            return self.at() == Some(At::Tile(0)) && self.edit == Edit::None;
+        }
         match self.at() {
             Some(At::Bar(Stop::Row(row), _)) => self.bars().first() == Some(&Stop::Row(row)) && self.edit == Edit::None,
             Some(At::Tile(0)) => self.bars().is_empty() && self.edit == Edit::None,

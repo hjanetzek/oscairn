@@ -353,22 +353,13 @@ fn the_sound_chooser_at_rest_costs_no_request_and_no_frame() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!(ui.get_screen(), 4, "a press on a part opens the Part screen");
-    let mut opened = false;
-    nav(&mut f, "move", 1); // the dial shows the cursor on the first row
-    settle(&mut f);
-    for _ in 0..30 {
-        let at = rows(&ui).iter().position(|r| r.cursor).expect("the cursor is on a row");
-        if rows(&ui)[at].label == "Sound" {
-            nav(&mut f, "confirm", 1);
-            settle(&mut f);
-            opened = ui.get_screen() == 6;
-            break;
-        }
-        nav(&mut f, "move", 1);
+    assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
+    super::part_page::choose(&ui, "Sound", "Load sound…", &mut |key, by| {
+        nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
         settle(&mut f);
-    }
-    assert!(opened, "the sound chooser opens from the Sound row by confirm");
+    });
+    let opened = ui.get_screen() == 6;
+    assert!(opened, "the sound chooser opens from the Sound's Load sound by confirm");
     assert_eq!(ui.global::<crate::PartState>().get_title().as_str(), "Sound", "the chooser is up");
     // At rest: nothing drawn, nothing asked; an unchanged status costs neither.
     f.screen.frame();
@@ -552,23 +543,13 @@ fn sounds_reachable_from_home_by_panel_moves() {
     walk_nav(&mut f, &mut ctx, "move:1", 1);
     walk_nav(&mut f, &mut ctx, "confirm:1", 1);
     walk_settle(&mut f, &ctx);
-    assert_eq!(ui.get_screen(), 4, "a press on a part opens the Part screen");
-    // The Part screen: the dial down to the Sound row, pressed, opens the chooser.
-    let mut moves = 0;
-    walk_nav(&mut f, &mut ctx, "move", 1); // the first move shows the cursor
-    walk_settle(&mut f, &ctx);
-    while {
-        let at = rows(&ui).iter().position(|r| r.cursor).expect("the Part screen has a cursor");
-        rows(&ui)[at].label != "Sound"
-    } {
-        walk_nav(&mut f, &mut ctx, "move", 1);
+    assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
+    // The PART page: the dial onto Sound, pressed, and its Load sound: the chooser.
+    super::part_page::choose(&ui, "Sound", "Load sound…", &mut |key, by| {
+        walk_nav(&mut f, &mut ctx, key, by);
         walk_settle(&mut f, &ctx);
-        moves += 1;
-        assert!(moves < 60, "the dial never reached the Sound row, which the Part screen offers");
-    }
-    walk_nav(&mut f, &mut ctx, "confirm", 1);
-    walk_settle(&mut f, &ctx);
-    assert_eq!(ui.get_screen(), 6, "the Sound row opens the chooser");
+    });
+    assert_eq!(ui.get_screen(), 6, "Load sound opens the chooser");
     assert_eq!(ui.global::<crate::PartState>().get_title().as_str(), "Sound");
 
     // What the List shows comes from the screen's own rows, so a new Sound is never skipped: capture
