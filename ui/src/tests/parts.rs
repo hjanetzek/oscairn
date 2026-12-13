@@ -480,7 +480,8 @@ fn edit_opens_the_list_and_a_part_goes_back_to_it() {
     // A press on the first part opens its Part screen, and Back returns here, not to Play.
     shell::act(Action::Move { pane: Some(0), by: 1 });
     shell::act(Action::Confirm(None));
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()));
+    shell::act(Action::Cancel(None)); // to Part Edit's chain column (#531)
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 9, "Cancel from the Part screen: the list it came from");
     assert!(rows(&ui).iter().all(|r| r.2 < 0), "the cursor went with the screen");
@@ -489,6 +490,7 @@ fn edit_opens_the_list_and_a_part_goes_back_to_it() {
     assert_eq!(ui.get_screen(), 3);
     ui.global::<PlayState>().invoke_part_tapped(0);
     assert_eq!(ui.get_screen(), 4);
+    ui.global::<Bar>().invoke_back_tapped(); // to Part Edit's chain column (#531)
     ui.global::<Bar>().invoke_back_tapped();
     assert_eq!(ui.get_screen(), 3);
     // The list's own Play action and Back button go to Play; Play's Cancel then goes Home, not back to the list.
@@ -726,8 +728,9 @@ fn the_parts_list_walks_from_home_without_touch() {
                 // The part's first cell: a press opens the part, and it comes back.
                 shell::act(Action::Confirm(None));
                 assert_eq!(ui.get_screen(), 4, "{}'s first cell opens the part", name);
-                assert_eq!(title(&ui), name);
+                assert!(title(&ui).ends_with(&format!("· {name}")), "{}", title(&ui));
                 settle(&mut f);
+                shell::act(Action::Cancel(None)); // to Part Edit's chain column (#531)
                 shell::act(Action::Cancel(None));
                 assert_eq!(ui.get_screen(), 9);
                 settle(&mut f);

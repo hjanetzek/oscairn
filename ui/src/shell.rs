@@ -47,6 +47,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod edit_glue;
 mod library_glue;
 mod recorder_glue;
 mod settings_glue;
@@ -231,6 +232,8 @@ pub struct App {
     setlist: setlist::Screen,
     play: play::Screen,
     part: part::Screen,
+    /// Part Edit's chain column (#531), beside the Part screen and a plugin's page.
+    edit: crate::edit::Column,
     parts: parts::Screen,
     mixer: mixer::Screen,
     controls: controls::Screen,
@@ -477,6 +480,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             }
         })
     });
+    ui.global::<crate::EditState>().on_tapped(move |i| with_app(id, |a| a.edit_tap(i as usize)));
     let part = ui.global::<PartState>();
     part.on_tapped(move |i| with_app(id, |a| a.list_tap(i)));
     part.on_scrolled(move |first| with_app(id, |a| a.list_scroll_to(first)));
@@ -638,6 +642,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             play_from: Screen::Home,
             part_from: Screen::Play,
             params_from: Screen::Chain,
+            edit: crate::edit::Column::default(),
             meters: slint::Timer::default(),
             performance_id: String::new(),
             performance_name: String::new(),
@@ -1285,6 +1290,7 @@ impl App {
                 self.on_piano(|p| p.graph(&r));
                 self.on_play(|p| p.graph(&r));
                 self.on_part(|p| p.graph(&r));
+                self.edit_graph();
                 self.on_parts(|p| p.graph(&r));
                 self.on_mixer(|m| m.graph(&r));
                 self.on_controls(|c| c.graph(&r));
@@ -1515,6 +1521,9 @@ impl App {
         if self.bar_enter(action) {
             return;
         }
+        if matches!(self.screen, Screen::Part | Screen::Params) && self.edit.has_focus() {
+            return self.edit_act(action);
+        }
         match (self.screen, action) {
             (Screen::Home, _) => {
                 if let Some(ui) = self.ui() {
@@ -1692,7 +1701,7 @@ impl App {
                 parts.push(if s.scene.is_empty() { s.performance.clone() } else { format!("{}  ·  {}", s.performance, s.scene) });
             }
             Screen::Part => {
-                part(&mut parts, &self.part.name());
+                parts.push(self.edit.title(&self.last_graph));
                 parts.extend(self.part.menu_name().map(String::from));
             }
             Screen::Chain | Screen::Sounds => {
@@ -1716,13 +1725,8 @@ impl App {
                     parts.push("Scene setup".into());
                 }
             }
-            Screen::Params if self.params_from == Screen::Part => {
-                parts.push(self.part.name());
-                parts.push(self.params.name().to_string());
-            }
             Screen::Params => {
-                parts.push(self.chain.part_name());
-                parts.push("Insert effects".into());
+                parts.push(self.edit.title(&self.last_graph));
                 parts.push(self.params.name().to_string());
             }
             Screen::Parts => parts.push("Parts".into()),
@@ -1744,7 +1748,8 @@ impl App {
             Screen::Routing => self.routing.bar_tools(),
             Screen::Mixer => self.mixer.bar_tools(),
             Screen::Panel => self.panel.bar_tools(),
-            Screen::Params => self.params.bar_tools(),
+            Screen::Part => crate::edit::bar_tools(),
+            Screen::Params => self.params.bar_tools().into_iter().chain(crate::edit::bar_tools()).collect(),
             Screen::Library => self.library.bar_tools(),
             Screen::Settings => self.settings.bar_tools(),
             Screen::Recorder => self.recorder.bar_tools(),
@@ -1905,7 +1910,11 @@ impl App {
             Screen::Routing => self.on_routing(|r| r.tap_tool(i as i32)),
             Screen::Mixer => self.on_mixer(|m| m.bar_tool(i)),
             Screen::Panel => self.on_panel(|p| p.bar_tool(i)),
-            Screen::Params => self.params_act(|p| p.tool(i)),
+            Screen::Part => self.edit_tool(i),
+            Screen::Params => match i.checked_sub(self.params.bar_tools().len()) {
+                Some(i) => self.edit_tool(i),
+                None => self.params_act(|p| p.tool(i)),
+            },
             Screen::Library => self.library_act(|l| l.tool(i)),
             Screen::Settings => self.settings_act(|s| s.tool(i)),
             Screen::Recorder => self.recorder_act(|s| s.tool(i)),
@@ -2165,7 +2174,8 @@ impl App {
     /// A navigation action or tap for the Part screen, and where it takes the shell.
     fn part_act(&mut self, f: impl FnOnce(&mut part::Screen) -> part::Outcome) {
         match self.on_part(f) {
-            part::Outcome::Back => self.go(self.part_from),
+            part::Outcome::Back => self.edit_back(),
+            part::Outcome::Removed => self.go(self.part_from),
             part::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Part, &title, &text),
             part::Outcome::Chain => {
                 self.chain.open(self.part.id());
@@ -2173,7 +2183,7 @@ impl App {
                 self.go(Screen::Chain);
             }
             part::Outcome::Keys(input) => self.open_piano(&input),
-            part::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Part),
+            part::Outcome::Params(node, name) => self.edit_open_node(node, &name, Screen::Part),
             part::Outcome::Sound => {
                 self.sounds.open(self.part.id());
                 self.go(Screen::Sounds);
@@ -2493,8 +2503,8 @@ impl App {
 
     fn chain_act(&mut self, f: impl FnOnce(&mut chain::Screen) -> chain::Outcome) {
         match self.on_chain(f) {
-            chain::Outcome::Back => self.go(Screen::Part),
-            chain::Outcome::Params(node, name) => self.open_params(node, &name, Screen::Chain),
+            chain::Outcome::Back => self.edit_chain_back(),
+            chain::Outcome::Params(node, name) => self.edit_open_node(node, &name, Screen::Chain),
             chain::Outcome::Routing(node) => {
                 self.routing.opened();
                 self.routing.choose_node(node);
@@ -2552,7 +2562,8 @@ impl App {
 
     fn params_act(&mut self, f: impl FnOnce(&mut params::Screen) -> params::Outcome) {
         match self.on_params(f) {
-            params::Outcome::Back => self.go(self.params_from),
+            params::Outcome::Back if self.params_from == Screen::Chain => self.go(Screen::Chain),
+            params::Outcome::Back => self.edit_back(),
             params::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Params, &title, &text),
             params::Outcome::Stay => {}
         }
@@ -2588,6 +2599,7 @@ impl App {
             Screen::Setlist if self.setlist.editing() => self.on_setlist(setlist::Screen::back_editor),
             Screen::Setlist => self.go(Screen::Home),
             Screen::Play => self.go(self.play_from),
+            Screen::Part | Screen::Params if self.edit.has_focus() => self.go(self.part_from),
             Screen::Part => self.part_act(|p| p.back()),
             Screen::Parts => self.go(Screen::Play),
             Screen::Mixer | Screen::Controls | Screen::Routing | Screen::Panel => self.go(Screen::Parts),
@@ -2602,6 +2614,9 @@ impl App {
     }
 
     fn list_tap(&mut self, i: i32) {
+        if self.screen == Screen::Part {
+            self.edit_focus_pane(true);
+        }
         match self.screen {
             Screen::Part => self.part_act(|p| p.tap(i)),
             Screen::Chain => self.chain_act(|c| c.tap(i)),
@@ -2754,8 +2769,7 @@ impl App {
     /// A part selected in Play: its settings.
     fn open_part(&mut self, id: u32) {
         self.part_from = if matches!(self.screen, Screen::Parts | Screen::Routing) { self.screen } else { Screen::Play };
-        self.part.open(id);
-        self.go(Screen::Part);
+        self.edit_open(id);
     }
 
     /// Previous and Next show on Play while the Performance open is the setlist's slot playing.

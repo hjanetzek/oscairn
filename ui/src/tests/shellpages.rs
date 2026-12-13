@@ -70,7 +70,7 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     assert_eq!(rows(&ui)[0].0, "Parameters");
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Confirm(None));
-    assert_eq!((ui.get_screen(), title(&ui)), (7, "Keys › Insert effects › Chorus".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys › Chorus".to_string()));
     let r = next(&mut f, "params.list");
     assert_eq!(r["params"], json!({"node": 2}));
     f.reply(&r, json!({"result": super::pages::param_list()}));
@@ -268,7 +268,7 @@ fn a_session_resync_reads_the_page_values_again() {
     shell::act(Action::Move { pane: None, by: 1 }); // the first move shows the cursor, on Parameters
     shell::act(Action::Confirm(None));
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (7, "Keys › Insert effects › Chorus".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys › Chorus".to_string()));
     assert_eq!(tiles(&ui)[0], ("Resonance".to_string(), "0.25".to_string()));
     // A `session.resync` (the engine's parameter-change history wrapped, or a pending command dropped:
     // docs/control-protocol.md) means the page's values may be stale: it reads them again, as an Undo

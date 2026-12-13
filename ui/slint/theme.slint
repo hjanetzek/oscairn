@@ -287,6 +287,19 @@ export global Theme {
     }
 }
 
+// A pane of a two-pane screen (#531): it runs from the splitter (or the screen's edge) to the right edge and the
+// bottom. Its content keeps the theme's margin on every side; a bar docked to its bottom (`dock-bottom` high)
+// ignores that margin on the sides it touches: it spans the pane's full width from `dock-y` to the bottom, outside
+// the content area, so no scroll lane narrows it.
+export component Pane inherits Rectangle {
+    in property <length> dock-bottom: 0px;
+    out property <length> content-x: Theme.margin;
+    out property <length> content-y: Theme.margin;
+    out property <length> content-w: max(0px, root.width - 2 * Theme.margin);
+    out property <length> content-h: max(0px, root.height - root.dock-bottom - 2 * Theme.margin);
+    out property <length> dock-y: root.height - root.dock-bottom;
+}
+
 // A section: a card, a tile, a strip (drawSection). Separate: rounded, with the theme's edge.
 // Joined: square, its line on the pixel it shares with the neighbors (the reference draws its top
 // and left one pixel outside; here its right and bottom, so the outer ones stay inside the area).
