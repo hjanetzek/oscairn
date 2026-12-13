@@ -331,3 +331,38 @@ fn the_menu_and_notice_have_no_size_color_or_time_literals() {
         }
     }
 }
+
+// A long message never pushes the notice's choices out of reach (issue #269): the message scrolls with the choices as
+// rows above them, the bar shows, the dial reaches the last choice and a press chooses it, and the dial back up past the
+// first choice scrolls the message's top into view with no choice under the cursor.
+#[test]
+fn a_long_message_scrolls_with_the_choices() {
+    let mut s = Screen::sized(800, 480);
+    let ui = s.ui.clone_strong();
+    let message = "This plugin was made by a source the library does not know, and its code runs inside the engine. ".repeat(16);
+    let mut n = Notice::open(&ui, "Open code from an unknown source?", &message, &["Open", "Open once", "Cancel"]);
+    s.frame();
+    s.frame();
+    let ns = ui.global::<NoticeState>();
+    assert!(ns.get_lead() > 1, "the message takes rows above the choices: {}", ns.get_lead());
+    assert!(ns.get_lead() + ns.get_total() > ns.get_per_view(), "the message and the choices do not fit the view");
+    assert_eq!(ui.get_notice_bar_w(), ui.global::<crate::Theme>().get_scroll_lane(), "the bar shows");
+    for _ in 0..3 {
+        n.act(crate::nav::Action::Move { pane: None, by: 1 });
+    }
+    s.frame();
+    let ns = ui.global::<NoticeState>();
+    assert_eq!(ns.get_cursor(), 2, "the dial reaches the last choice");
+    let last = ns.get_lead() + 2;
+    let top = ns.get_first() * 1000 + ns.get_shift();
+    assert!(top <= last * 1000 && (last + 1) * 1000 <= top + ns.get_rows_view(), "the last choice is wholly in view: offset {top}, view {}", ns.get_rows_view());
+    png(&s, "notice-long-message");
+    for _ in 0..3 + ns.get_lead() {
+        n.act(crate::nav::Action::Move { pane: None, by: -1 });
+    }
+    let ns = ui.global::<NoticeState>();
+    assert_eq!((ns.get_first(), ns.get_shift(), ns.get_cursor()), (0, 0, -1), "the dial up reaches the message's top, no choice under the cursor");
+    assert_eq!(n.act(crate::nav::Action::Confirm(None)), crate::notice::Outcome::Stay, "a press on the message chooses nothing");
+    n.act(crate::nav::Action::End(1));
+    assert_eq!(n.act(crate::nav::Action::Confirm(None)), crate::notice::Outcome::Choose(2), "a press on the last choice chooses it");
+}

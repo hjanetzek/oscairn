@@ -16,7 +16,8 @@
 // Asset libraries (RFC 0009 step 4): exports carry them whole, and garbage collection
 // from explicit roots (with the test sampler playing one). A whole library exported carries
 // what its items use from installed libraries, and installs without adding twice what is there.
-//   oscairn-archives-test FIXTURE.clap OSCAIRN-SIGN [SPLITTERS.clap [SAMPLER.clap]]
+//   oscairn-archives-test FIXTURE.clap OSCAIRN-SIGN OSCAIRN-SIGN-4 [SPLITTERS.clap [SAMPLER.clap]]
+// (OSCAIRN-SIGN: the C++ tool, for `key` and `archive`, which only it has until the cutover; OSCAIRN-SIGN-4: the Rust one, which packs)
 #include "oscairn/session.h"
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
@@ -25,12 +26,15 @@
 #include "sqlite/sqlite3.h"
 #include "oscairn/wav_file.h"
 #include "../../plugin-host/src/StateFiles.h"
+#include "library_package4.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <fstream>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -57,6 +61,33 @@ namespace
         while(const auto n = std::fread(buffer, 1, sizeof buffer, p)) out.append(buffer, n);
         return {::pclose(p), out};
     }
+    // A package with parts' entries holding one platform's build part (RFC 0050): its listing, and every blob a hash in the
+    // listing names (a packed file's hash names no entry, so taking it too is harmless).
+    std::vector<std::string> partEntries(const fs::path& archive, const std::string& pattern);
+    std::set<std::string> buildEntries(const fs::path& archive, const std::string& forPlatform)
+    {
+        const auto all = partEntries(archive, "\"platform\":\"" + forPlatform + "\",(?:\"license\":\"[^\"]*\",)?(?:\"source\":\\{[^}]*\\},)?\"listing\":\\{\"sha256\":\"([0-9a-f]{64})\"");
+        return {all.begin(), all.end()};
+    }
+    // A part's entries, the part found by `pattern` in the manifest (its first group the listing's hash): the listing first.
+    std::vector<std::string> partEntries(const fs::path& archive, const std::string& pattern)
+    {
+        mz_zip_archive in{}; mz_zip_reader_init_file(&in, archive.c_str(), 0);
+        auto entry = [&](const std::string& name) { size_t n = 0; void* p = mz_zip_reader_extract_file_to_heap(&in, name.c_str(), &n, 0); std::string out(static_cast<char*>(p), n); mz_free(p); return out; };
+        std::vector<std::string> out;
+        std::smatch m;
+        const auto manifest = entry("library.json");
+        if(std::regex_search(manifest, m, std::regex(pattern)))
+        {
+            const auto listing = m[1].str();
+            out.push_back("blobs/" + listing.substr(0, 2) + "/" + listing);
+            const auto text = entry("blobs/" + listing.substr(0, 2) + "/" + listing);
+            const std::regex hash("[0-9a-f]{64}");
+            for(std::sregex_iterator i(text.begin(), text.end(), hash), end; i != end; ++i) out.push_back("blobs/" + i->str().substr(0, 2) + "/" + i->str());
+        }
+        mz_zip_reader_end(&in);
+        return out;
+    }
     // A copy of an archive whose manifest each(a) rewrote; other entries are copied whole, those keep() takes.
     void rewriteArchive(const fs::path& from, const fs::path& to, const std::function<std::string(std::string)>& each, const std::function<bool(const std::string&)>& keep = {})
     {
@@ -68,20 +99,34 @@ namespace
             mz_zip_archive_file_stat st; mz_zip_reader_file_stat(&in, i, &st);
             if(std::string(st.m_filename) != "library.json") { if(!keep || keep(st.m_filename)) mz_zip_writer_add_from_zip_reader(&out, &in, i); continue; }
             std::string m(size_t(st.m_uncomp_size), '\0'); mz_zip_reader_extract_to_mem(&in, i, m.data(), m.size(), 0);
-            m = each(m);
-            mz_zip_writer_add_mem(&out, "library.json", m.data(), m.size(), MZ_DEFAULT_COMPRESSION);
+            const auto changed = each(m);
+            if(changed == m) { mz_zip_writer_add_from_zip_reader(&out, &in, i); continue; } // as it was: a package with parts' reader refuses miniz's data descriptors
+            mz_zip_writer_add_mem(&out, "library.json", changed.data(), changed.size(), MZ_NO_COMPRESSION);
         }
         mz_zip_writer_finalize_archive(&out); mz_zip_writer_end(&out); mz_zip_reader_end(&in);
+    }
+    // An archive as a package folder, the same tree (a package with parts' reader takes no zip entry miniz writes with a data descriptor).
+    void unzipTo(const fs::path& from, const fs::path& folder)
+    {
+        mz_zip_archive in{};
+        mz_zip_reader_init_file(&in, from.c_str(), 0);
+        for(mz_uint i = 0; i < mz_zip_reader_get_num_files(&in); ++i)
+        {
+            mz_zip_archive_file_stat st; mz_zip_reader_file_stat(&in, i, &st);
+            std::string m(size_t(st.m_uncomp_size), '\0'); mz_zip_reader_extract_to_mem(&in, i, m.data(), m.size(), 0);
+            fs::create_directories((folder / st.m_filename).parent_path()); std::ofstream(folder / st.m_filename, std::ios::binary) << m;
+        }
+        mz_zip_reader_end(&in);
     }
 }
 
 int main(int argc, char** argv)
 {
-    if(argc < 3) { std::fprintf(stderr, "usage: %s FIXTURE OSCAIRN-SIGN [SPLITTERS.clap [SAMPLER.clap]]\n", argv[0]); return 2; }
+    if(argc < 4) { std::fprintf(stderr, "usage: %s FIXTURE OSCAIRN-SIGN OSCAIRN-SIGN-4 [SPLITTERS.clap [SAMPLER.clap]]\n", argv[0]); return 2; }
     const char* fixture = argv[1];
-    const std::string tool = shell(argv[2]);
-    const char* splitters = argc > 3 ? argv[3] : nullptr;
-    const char* sampler = argc > 4 ? argv[4] : nullptr;
+    const std::string tool = shell(argv[2]), packer = shell(argv[3]);
+    const char* splitters = argc > 4 ? argv[4] : nullptr;
+    const char* sampler = argc > 5 ? argv[5] : nullptr;
     try
     {
         state_files::TemporaryDirectory temp;
@@ -111,11 +156,15 @@ int main(int argc, char** argv)
             const auto version = a.graphState().topology.nodes.at(0).plugin.version;
             bool here = false; try { a.addPluginBuild("clap", "org.kick.test.synth", version, platform(), fixture); } catch(const std::exception&) { here = true; }
             check(here, "this device's build is not added: it is the one it loads");
-            a.addPluginBuild("clap", "org.kick.test.synth", version, other, fixture);
+            // Another platform's build differs from this one's (a package holds one copy of identical files): the fixture and a byte.
+            const auto otherBuild = temp.path / "other" / fs::path(fixture).filename();
+            fs::create_directories(otherBuild.parent_path()); fs::copy(fixture, otherBuild, fs::copy_options::recursive);
+            if(fs::is_regular_file(otherBuild)) std::ofstream(otherBuild, std::ios::binary | std::ios::app) << '\n'; else std::ofstream(otherBuild / "Contents" / "other-platform", std::ios::binary) << "other\n";
+            a.addPluginBuild("clap", "org.kick.test.synth", version, other, otherBuild);
             check(a.exportPerformance(archive.string()).empty(), "nothing left out");
             const auto packed = readPackage(archive, {});
             check(packed.plugins.size() == 1 && packed.plugins[0].id == "org.kick.test.synth" && packed.plugins[0].builds.size() == 2 &&
-                  packed.plugins[0].builds[0].sha256 == bundleDigest(fixture) && packed.plugins[0].builds[1].sha256 == bundleDigest(fixture),
+                  std::count_if(packed.plugins[0].builds.begin(), packed.plugins[0].builds.end(), [&](const auto& b) { return b.sha256 == bundleDigest(b.platform == platform() ? fs::path(fixture) : otherBuild); }) == 2,
                   "the plugin it uses goes with it, this device's build and the other platform's");
             bool again = false; try { a.exportPerformance(archive.string()); } catch(const std::exception&) { again = true; }
             check(again, "an export never overwrites a file");
@@ -241,27 +290,22 @@ int main(int argc, char** argv)
         {
             device(temp.path / "c2");
             const auto made = temp.path / "Elsewhere.olib";
-            std::string here, there; // the two builds' paths
-            const auto exported = readPackage(archive, {}); // kept: a range over a temporary's member would dangle
-            for(const auto& b : exported.plugins.at(0).builds) (b.platform == platform() ? here : there) = b.path;
-            rewriteArchive(archive, made, [&](std::string m) {
-                auto cut = [&](size_t start, size_t end) { if(m[end] == ',') ++end; else if(m[start - 1] == ',') --start; m.erase(start, end - start); };
-                const auto build = m.find("{\"platform\":\"" + platform() + "\"");
-                cut(build, m.find('}', build) + 1); // unsigned: no braces inside
-                for(auto file = m.find("\"" + here); file != std::string::npos; file = m.find("\"" + here)) // its files (a bundle's several)
-                    cut(file, m.find('"', m.find("\":\"", file) + 3) + 1);
-                return m;
-            }, [&](const std::string& name) { return name.rfind(here, 0) != 0 && name.rfind(there, 0) != 0; });
-            const auto read = readPackage(made, {});
-            check(read.plugins.at(0).builds.empty() && read.plugins[0].absent == std::vector<std::string>{other}, "another platform's build may be left out of an archive");
+            // A package with parts made for another device leaves out this platform's build part, its manifest and signature unchanged.
+            const auto mine = buildEntries(archive, platform());
+            rewriteArchive(archive, made, [](std::string m) { return m; }, [&](const std::string& name) { return !mine.count(name); });
+            const auto read = readPackage(made, {}, ""); // no platform's build required
+            check(read.plugins.at(0).builds.size() == 1 && read.plugins[0].builds[0].platform == other && read.plugins[0].absent == std::vector<std::string>{platform()}, "a platform's build may be left out of an archive");
             Session c(48000, 64);
-            const auto installed = c.installArchive(made.string(), false, {}, true);
-            check(installed.added == 2 && std::any_of(installed.notes.begin(), installed.notes.end(), [](const auto& n) { return n.find("has no build for this device in the archive") != std::string::npos; }) &&
-                  !fs::exists(temp.path / "c2" / "Plugins" / "clap"), "its items install, and its plugin has no build for this device");
-            // This device's build listed and left out: the archive made for another device, refused.
-            rewriteArchive(archive, temp.path / "Other.olib", [](std::string m) { return m; }, [&](const std::string& name) { return name.rfind(here, 0) != 0; });
-            std::string why; try { c.installArchive((temp.path / "Other.olib").string(), false, {}, true); } catch(const std::exception& e) { why = e.what(); }
+            // This device's build listed and left out: the archive made for another device, refused (RFC 0050, "The container").
+            std::string why; try { c.installArchive(made.string(), false, {}, true); } catch(const std::exception& e) { why = e.what(); }
             check(why.find("no " + platform() + " build") != std::string::npos && why.find("another device") != std::string::npos, "this device's build left out is refused: " + why);
+            // Another platform's left out: its items install, and only this device's build goes into the store.
+            const auto theirs = buildEntries(archive, other);
+            rewriteArchive(archive, temp.path / "Here.olib", [](std::string m) { return m; }, [&](const std::string& name) { return !theirs.count(name); });
+            const auto installed = c.installArchive((temp.path / "Here.olib").string(), false, {}, true);
+            bool theirsStored = false;
+            for(const auto& e : fs::recursive_directory_iterator(temp.path / "c2" / "Plugins" / "clap")) theirsStored |= e.path().filename() == other;
+            check(installed.added == 2 && !theirsStored, "its items install, with this device's build alone");
         }
         // An install or export cut short by a crash or a kill leaves its hidden folder in the data
         // folder. The library clears, when it starts and before an install, one whose process is
@@ -399,7 +443,7 @@ int main(int argc, char** argv)
             Session h(48000, 64);
             h.add("synth", build.string(), "org.kick.test.synth"); h.commit();
             version = h.graphState().topology.nodes.at(0).plugin.version;
-            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
+            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
                   signing::readSignatures(build.string() + ".sig").size() == 1, "oscairn-sign signs a build, beside it");
             const auto mine = h.makeSigningKey("mine");
             struct stat st{};
@@ -435,20 +479,20 @@ int main(int argc, char** argv)
             refusedInto = run(tool + " verify --into " + shell(into) + " " + shell(signedArchive)).first != 0;
             check(refusedInto, "a --into folder that exists already is refused");
             fs::remove(into);
-            // The manifest's name changed under the archive's signature, every other entry as it was.
+            // The manifest's name changed under the archive's signature, every other entry as it was: as a package folder,
+            // the same tree unpacked (a package with parts' reader takes no zip entry miniz writes with a data descriptor).
             {
-                mz_zip_archive in{}, out{};
+                mz_zip_archive in{};
                 mz_zip_reader_init_file(&in, signedArchive.c_str(), 0);
-                mz_zip_writer_init_file(&out, (temp.path / "Changed.olib").c_str(), 0);
                 for(mz_uint i = 0; i < mz_zip_reader_get_num_files(&in); ++i)
                 {
                     mz_zip_archive_file_stat st; mz_zip_reader_file_stat(&in, i, &st);
-                    if(std::string(st.m_filename) != "library.json") { mz_zip_writer_add_from_zip_reader(&out, &in, i); continue; }
                     std::string m(size_t(st.m_uncomp_size), '\0'); mz_zip_reader_extract_to_mem(&in, i, m.data(), m.size(), 0);
-                    m.replace(m.find("\"Signed\""), 8, "\"Signer\"");
-                    mz_zip_writer_add_mem(&out, "library.json", m.data(), m.size(), MZ_DEFAULT_COMPRESSION);
+                    if(std::string(st.m_filename) == "library.json") m.replace(m.find("\"Signed\""), 8, "\"Signer\"");
+                    const auto to = temp.path / "Changed.olib" / st.m_filename;
+                    fs::create_directories(to.parent_path()); std::ofstream(to, std::ios::binary) << m;
                 }
-                mz_zip_writer_finalize_archive(&out); mz_zip_writer_end(&out); mz_zip_reader_end(&in);
+                mz_zip_reader_end(&in);
             }
             check(run(tool + " verify " + shell(temp.path / "Changed.olib")).first != 0, "oscairn-sign refuses an archive changed after it was signed");
             h.exportPerformance((temp.path / "Unsigned.olib").string());
@@ -483,7 +527,7 @@ int main(int argc, char** argv)
             check(j.archiveContents(signedArchive.string()).code.at(0).status == "revoked", "a revoked key's build is said to be revoked");
             const auto installed = j.installArchive(signedArchive.string(), false, {}, true);
             check(installed.added == 1 && installed.code.at(0).status == "revoked" && installed.notes.size() == 1 && installed.notes[0].find("revoked") != std::string::npos &&
-                  !fs::exists(temp.path / "j" / "Plugins"), "a revoked key's build is refused even with a yes, and noted");
+                  !fs::exists(temp.path / "j" / "Plugins" / "clap"), "a revoked key's build is refused even with a yes, and noted: " + std::to_string(installed.added) + " " + (installed.notes.empty() ? std::string() : installed.notes[0]) + " " + std::to_string(installed.notes.size()));
         }
         // Built-in publisher keys (RFC 0031, decided 2026-11-11): the official publisher's is
         // trusted out of the box, listed without being in trust.json. Its private key is no one
@@ -544,11 +588,11 @@ int main(int argc, char** argv)
             const auto build = temp.path / "p-build" / "Synth.clap";
             fs::create_directories(build.parent_path());
             fs::copy_file(fixture, build);
-            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
+            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
             const auto package = temp.path / "Synth.olib";
-            const auto packed = run(tool + " plugin-package --license MIT --key " + shell(author) + " " + shell(package) + " clap org.kick.test.synth " + shell(version) + " 'KICK Synth' " + platform() + "=" + shell(build));
-            check(packed.first == 0 && packed.second.find("with 1 builds, signed by " + signing::keyId(authorKey)) != std::string::npos, "oscairn-sign packs a plugin package: " + packed.second);
-            const auto wrongPlatform = run(tool + " plugin-package --license MIT " + shell(temp.path / "Wrong.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + other + "=" + shell(build) + " 2>&1");
+            const auto packed = run(packer + " plugin-package --license MIT --key " + shell(author) + " " + shell(package) + " clap org.kick.test.synth " + shell(version) + " 'KICK Synth' " + platform() + "=" + shell(build));
+            check(packed.first == 0 && packed.second.find("with 1 parts, signed by " + signing::keyId(authorKey)) != std::string::npos, "oscairn-sign packs a plugin package: " + packed.second);
+            const auto wrongPlatform = run(packer + " plugin-package --license MIT " + shell(temp.path / "Wrong.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + other + "=" + shell(build) + " 2>&1");
             check(wrongPlatform.first != 0 && wrongPlatform.second.find("not over this build") != std::string::npos && !fs::exists(temp.path / "Wrong.olib"),
                   "a build whose signature is for another platform is not packed: " + wrongPlatform.second);
             const auto read = readPackage(package, {});
@@ -556,7 +600,7 @@ int main(int argc, char** argv)
                   read.plugins[0].builds.at(0).signatures.at(0).key == authorKey, "it holds the plugin, the build's signature and the whole archive's");
             Session p(48000, 64);
             const auto contents = p.archiveContents(package.string());
-            check(contents.kind == "plugin" && contents.items.empty() && contents.code.size() == 1 && contents.code[0].name == "KICK Synth" && contents.code[0].status == "unknown",
+            check(contents.kind == "package" && contents.items.empty() && contents.code.size() == 1 && contents.code[0].name == "KICK Synth" && contents.code[0].status == "unknown",
                   "its contents list the build it adds, by a key not trusted here");
             std::string why; try { p.installArchive(package.string(), true); } catch(const std::exception& e) { why = e.what(); }
             check(why.find("by an unknown key") != std::string::npos && !fs::exists(temp.path / "p" / "Plugins"), "refused without a yes, installing nothing: " + why);
@@ -580,18 +624,18 @@ int main(int argc, char** argv)
             const auto build = temp.path / "c-build" / "Synth.clap";
             fs::create_directories(build.parent_path());
             fs::copy_file(fixture, build);
-            check(run(tool + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
+            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0, "the build is signed");
             const auto otherKey = temp.path / "claim-other.key";
             check(run(tool + " key " + shell(otherKey)).first == 0, "another key is made");
             const auto pack = [&](const fs::path& to, const std::string& options) {
-                return run(tool + " plugin-package --license MIT " + options + " --opens-state-from org.kick.test.synth 0.5 --sound-changes org.kick.test.synth 'Notes no longer stick.' " +
+                return run(packer + " plugin-package --license MIT " + options + " --opens-state-from org.kick.test.synth 0.5 --sound-changes org.kick.test.synth 'Notes no longer stick.' " +
                            shell(to) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
             };
             const auto claimed = temp.path / "Claimed.olib", unsignedClaim = temp.path / "UnsignedClaim.olib", otherClaim = temp.path / "OtherClaim.olib";
             check(pack(claimed, "--key " + shell(author)).first == 0 && pack(unsignedClaim, "").first == 0 && pack(otherClaim, "--key " + shell(otherKey)).first == 0, "packed with a claim");
             const auto read = readPackage(claimed, {});
             check(read.plugins.at(0).opensStateFrom == "0.5" && read.plugins[0].soundChanges == "Notes no longer stick.", "the manifest carries the claim");
-            const auto newer = run(tool + " plugin-package --license MIT --opens-state-from org.kick.test.synth 9 " + shell(temp.path / "Newer.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
+            const auto newer = run(packer + " plugin-package --license MIT --opens-state-from org.kick.test.synth 9 " + shell(temp.path / "Newer.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(build) + " 2>&1");
             check(newer.first != 0 && newer.second.find("newer than its version") != std::string::npos && !fs::exists(temp.path / "Newer.olib"), "a claim newer than the version is refused: " + newer.second);
             const auto installedClaim = [&](const fs::path& home, const fs::path& archive) {
                 device(home);
@@ -617,10 +661,10 @@ int main(int argc, char** argv)
         {
             device(temp.path / "e");
             const auto package = temp.path / "Estimated.olib";
-            const auto packed = run(tool + " plugin-package --license MIT --estimate " + platform() + " 0.95 100663296 " + shell(package) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture));
+            const auto packed = run(packer + " plugin-package --license MIT --estimate " + platform() + " 0.95 100663296 " + shell(package) + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture));
             const auto read = readPackage(package, {});
             check(packed.first == 0 && read.plugins.at(0).builds.at(0).cpu == .95 && read.plugins[0].builds[0].memory == 100663296, "the package carries its build's estimate");
-            const auto wild = run(tool + " plugin-package --license MIT --estimate " + platform() + " 99 1 " + shell(temp.path / "Wild.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture) + " 2>&1");
+            const auto wild = run(packer + " plugin-package --license MIT --estimate " + platform() + " 99 1 " + shell(temp.path / "Wild.olib") + " clap org.kick.test.synth " + shell(version) + " Synth " + platform() + "=" + shell(fixture) + " 2>&1");
             check(wild.first != 0 && wild.second.find("estimate is out of range") != std::string::npos && !fs::exists(temp.path / "Wild.olib"), "an estimate past any block is refused: " + wild.second);
             Session e(48000, 64);
             constexpr uint64_t MiB = 1ull << 20;
@@ -677,37 +721,38 @@ int main(int argc, char** argv)
             const auto build = temp.path / "s-build" / "oscairn-splitters.clap";
             fs::create_directories(build.parent_path());
             fs::copy(splitters, build, fs::copy_options::recursive);
-            const auto signedBoth = run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join 0.1.0 " + platform() + " " + shell(build));
+            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join 0.1.0 " + platform() + " " + shell(build));
             check(signedBoth.first == 0 && signing::readSignatures(build.string() + ".sig").size() == 2, "the bundle is signed for each plugin: " + signedBoth.second);
             const auto package = temp.path / "Splitters.olib";
             // Under the AGPL: its license text and source travel with it (§6), and it is refused without them.
             const auto copying = temp.path / "s-build" / "COPYING";
             std::ofstream(copying) << "GNU AFFERO GENERAL PUBLIC LICENSE\n";
             const auto pack = [&](const fs::path& to, const std::string& options) {
-                return run(tool + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later " + options + " --plugin org.oscairn.split 'Oscairn Split' --plugin org.oscairn.join 'Oscairn Join' " +
+                return run(packer + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later " + options + " --plugin org.oscairn.split 'Oscairn Split' --plugin org.oscairn.join 'Oscairn Join' " +
                            shell(to) + " clap org.oscairn.splitters 0.1.0 'Oscairn Splitters' " + platform() + "=" + shell(build) + " 2>&1");
             };
             const auto noSource = pack(temp.path / "Without.olib", "--license-file " + shell(copying));
-            check(noSource.first != 0 && noSource.second.find("carries no source") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its source is refused: " + noSource.second);
+            check(noSource.first != 0 && noSource.second.find("come without their source") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its source is refused: " + noSource.second);
             const auto noText = pack(temp.path / "Without.olib", "--source https://github.com/oscairn/oscairn v0.1.0");
-            check(noText.first != 0 && noText.second.find("no license texts") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its license text is refused: " + noText.second);
+            check(noText.first != 0 && noText.second.find("or a licenses part") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its license text is refused: " + noText.second);
             const auto packed = pack(package, "--license-file " + shell(copying) + " --source https://github.com/oscairn/oscairn 0123456789abcdef0123456789abcdef01234567");
-            check(packed.first == 0 && packed.second.find("packed clap org.oscairn.split, org.oscairn.join 0.1.0 with 1 builds") != std::string::npos, "oscairn-sign packs a bundle with two plugins: " + packed.second);
+            check(packed.first == 0 && packed.second.find("packed org.oscairn.splitters 0.1.0 with 2 parts") != std::string::npos, "oscairn-sign packs a bundle with two plugins: " + packed.second);
             const auto read = readPackage(package, {});
-            check(read.id == "org.oscairn.splitters" && read.plugins.size() == 2 && read.plugins[0].builds.at(0).path == read.plugins[1].builds.at(0).path &&
-                  read.plugins[0].builds[0].signatures.size() == 1 && read.plugins[1].builds[0].signatures.size() == 1, "the bundle is in it once, listed and signed for each plugin");
+            const auto parts = openPackage4(package).value().parts; // its build part, then its licenses part (RFC 0050)
+            check(read.id == "org.oscairn.splitters" && read.plugins.size() == 2 && parts.at(0).builds.size() == 2 && parts[0].builds[0].path == parts[0].builds[1].path &&
+                  parts[0].builds[0].signatures.size() == 1 && parts[0].builds[1].signatures.size() == 1, "the bundle is in it once, listed and signed for each plugin");
             check(read.license == "AGPL-3.0-or-later" && read.sourceUrl == "https://github.com/oscairn/oscairn" && read.sourceRevision == "0123456789abcdef0123456789abcdef01234567" &&
                   read.files.count("Licenses/COPYING"), "it carries its license, its license text and its source");
             mz_zip_archive z{}; mz_zip_reader_init_file(&z, package.c_str(), 0);
             const auto entries = mz_zip_reader_get_num_files(&z); mz_zip_reader_end(&z);
-            check(entries == 4, "the archive holds the bundle once, and the license text: " + std::to_string(entries) + " entries");
+            check(entries == 6, "the archive holds the bundle once, and the license text (its manifest, its signature, and each part's listing and pack): " + std::to_string(entries) + " entries");
             // A signature over another ID, such as a preset-discovery provider's, is not packed.
             const auto provider = temp.path / "s-provider" / "oscairn-splitters.clap";
             fs::create_directories(provider.parent_path());
             fs::copy(build, provider);
-            run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets 0.1.0 " + platform() + " " + shell(provider));
-            const auto extra = run(tool + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters 0.1.0 Splitters " + platform() + "=" + shell(provider) + " 2>&1");
-            check(extra.first != 0 && extra.second.find("not over this build of org.oscairn.split, org.oscairn.join") != std::string::npos && !fs::exists(temp.path / "Provider.olib"),
+            run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets 0.1.0 " + platform() + " " + shell(provider));
+            const auto extra = run(packer + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters 0.1.0 Splitters " + platform() + "=" + shell(provider) + " 2>&1");
+            check(extra.first != 0 && extra.second.find("is not over this build of any --plugin") != std::string::npos && !fs::exists(temp.path / "Provider.olib"),
                   "a signature over an ID not packed is refused: " + extra.second);
             Session s(48000, 64);
             s.setTrustedKey({"", authorKey, "Author", {"plugins"}});
@@ -724,6 +769,32 @@ int main(int argc, char** argv)
             check(fs::exists(split.parent_path().parent_path() / "Licenses" / "COPYING") && fs::exists(join.parent_path().parent_path() / "Licenses" / "COPYING"), "and the license text beside it");
             s.add("split", split.string(), "org.oscairn.split"); s.add("join", join.string(), "org.oscairn.join"); s.commit();
             check(s.sessionStatus().failures.empty() && s.graphState().topology.nodes.size() == 2, "both load from the store");
+            // A second copyleft plugin, from another repository: a Performance playing both exports each build part with its own source (RFC 0050, "Exports").
+            const auto otherBuild = temp.path / "s-other" / "Kick.clap";
+            fs::create_directories(otherBuild.parent_path());
+            fs::copy_file(fixture, otherBuild);
+            Session probe(48000, 64);
+            probe.add("other", otherBuild.string(), "org.kick.test.synth"); probe.commit();
+            const auto otherVersion = probe.graphState().topology.nodes.at(0).plugin.version;
+            check(run(packer + " build " + shell(author) + " clap org.kick.test.synth " + shell(otherVersion) + " " + platform() + " " + shell(otherBuild)).first == 0, "the other plugin is signed");
+            const auto otherPackage = temp.path / "Other.olib";
+            const auto otherPacked = run(packer + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later --license-file " + shell(copying) +
+                                         " --source https://example.com/other 1111111111111111111111111111111111111111 " + shell(otherPackage) + " clap org.kick.test.synth " + shell(otherVersion) + " 'KICK Synth' " +
+                                         platform() + "=" + shell(otherBuild) + " 2>&1");
+            check(otherPacked.first == 0 && s.installArchive(otherPackage.string(), false).code.size() == 1, "a second AGPL plugin package, from another repository: " + otherPacked.second);
+            const auto otherStored = temp.path / "s" / "Plugins" / "clap" / pluginFolderName("org.kick.test.synth", otherVersion);
+            s.add("other", (otherStored / platform() / otherBuild.filename()).string(), "org.kick.test.synth"); s.commit();
+            const auto pair = temp.path / "Pair.olib";
+            s.exportPerformance(pair.string());
+            const auto exported = readPackage(pair, {});
+            const auto sourceOf = [&](const char* id) { for(const auto& p : exported.plugins) if(p.id == id) return p.builds.at(0).sourceUrl + " " + p.builds.at(0).sourceRevision; return std::string("none"); };
+            check(sourceOf("org.oscairn.split") == "https://github.com/oscairn/oscairn 0123456789abcdef0123456789abcdef01234567" &&
+                  sourceOf("org.kick.test.synth") == "https://example.com/other 1111111111111111111111111111111111111111",
+                  "two AGPL plugins from two repositories export, each build part with its own source: " + sourceOf("org.oscairn.split") + " / " + sourceOf("org.kick.test.synth"));
+            // Without its source, a copyleft build part is refused, and no archive is left.
+            fs::remove(otherStored / "source.json");
+            std::string refused; try { s.exportPerformance((temp.path / "Refused.olib").string()); } catch(const std::exception& e) { refused = e.what(); }
+            check(refused.find("has no source") != std::string::npos && !fs::exists(temp.path / "Refused.olib"), "a copyleft build with no source is refused by an export: " + refused);
         }
         // Device V: the plugins in one bundle at their own versions (setBfree's organ and Leslie),
         // each given as <id>@<version>: signed, packed, installed and listed each at its own.
@@ -734,16 +805,17 @@ int main(int argc, char** argv)
             const auto build = temp.path / "v-build" / "oscairn-splitters.clap";
             fs::create_directories(build.parent_path());
             fs::copy(splitters, build, fs::copy_options::recursive);
-            const auto signedBoth = run(tool + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join@0.2.1 0.4.4 " + platform() + " " + shell(build));
+            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join@0.2.1 0.4.4 " + platform() + " " + shell(build));
             check(signedBoth.first == 0 && signedBoth.second.find("org.oscairn.split 0.4.4") != std::string::npos && signedBoth.second.find("org.oscairn.join 0.2.1") != std::string::npos,
                   "the bundle is signed for each plugin at its own version: " + signedBoth.second);
             const auto package = temp.path / "Versions.olib";
-            const auto packed = run(tool + " plugin-package --key " + shell(author) + " --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join@0.2.1 Join " +
+            const auto packed = run(packer + " plugin-package --key " + shell(author) + " --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join@0.2.1 Join " +
                                     shell(package) + " clap org.oscairn.splitters 0.4.4 Splitters " + platform() + "=" + shell(build) + " 2>&1");
-            check(packed.first == 0 && packed.second.find("packed clap org.oscairn.split, org.oscairn.join@0.2.1 0.4.4 with 1 builds") != std::string::npos, "oscairn-sign packs them: " + packed.second);
+            check(packed.first == 0 && packed.second.find("packed org.oscairn.splitters 0.4.4 with 1 parts") != std::string::npos, "oscairn-sign packs them: " + packed.second);
             const auto read = readPackage(package, {});
-            check(read.plugins.size() == 2 && read.plugins[0].version == "0.4.4" && read.plugins[1].version == "0.2.1" && read.plugins[0].builds.at(0).path == read.plugins[1].builds.at(0).path &&
-                  read.plugins[0].builds[0].signatures.size() == 1 && read.plugins[1].builds[0].signatures.size() == 1, "each is listed and signed at its own version, the bundle once");
+            const auto builds = openPackage4(package).value().parts.at(0).builds; // the one build part (RFC 0050)
+            check(read.plugins.size() == 2 && read.plugins[0].version == "0.4.4" && read.plugins[1].version == "0.2.1" && builds.size() == 2 && builds[0].path == builds[1].path &&
+                  builds[0].signatures.size() == 1 && builds[1].signatures.size() == 1, "each is listed and signed at its own version, the bundle once");
             Session s(48000, 64);
             s.setTrustedKey({"", authorKey, "Author", {"plugins"}});
             const auto installed = s.installArchive(package.string(), false);
@@ -767,18 +839,18 @@ int main(int argc, char** argv)
             std::ofstream(library / ".DS_Store") << "hidden";
             const auto notice = temp.path / "NOTICE"; std::ofstream(notice) << "Factory content";
             const auto pack = [&](const fs::path& to, const std::string& version) {
-                return run(tool + " asset-package --key " + shell(temp.path / "author.key") + " --license GPL-3.0-or-later --license-file " + shell(notice) + " " + shell(to) +
+                return run(packer + " asset-package --key " + shell(temp.path / "author.key") + " --license GPL-3.0-or-later --license-file " + shell(notice) + " --source https://example.com/factory v1 " + shell(to) +
                            " org.oscairn.sampler.init " + version + " 'Factory content' " + shell(library) + " 2>&1");
             };
             const auto packed = pack(temp.path / "Factory-1.0.olib", "1.0");
-            check(packed.first == 0 && packed.second.find("packed asset library org.oscairn.sampler.init 1.0 with 2 files") != std::string::npos, "oscairn-sign packs an asset package: " + packed.second);
+            check(packed.first == 0 && packed.second.find("packed org.oscairn.sampler.init 1.0 with 2 parts") != std::string::npos, "oscairn-sign packs an asset package: " + packed.second);
             const auto factory = readPackage(temp.path / "Factory-1.0.olib", {});
             check(factory.kind == "asset" && factory.assetVersion == "1.0" && factory.assets.size() == 2 && factory.assets[0].path == "patches/Leads/Saw Lead.fxp" && factory.assets[0].size == 16 &&
                   factory.assets[0].sha256 == assets::sha256("CcnK patch bytes") && factory.license == "GPL-3.0-or-later" && factory.files.count("Licenses/NOTICE"), "it lists each file by path, SHA-256 and size");
             // A plugin package that needs it, installed first: it says the library is missing.
             const auto needs = temp.path / "l-build" / "Analog.clap";
             fs::create_directories(needs.parent_path()); fs::copy_file(fixture, needs);
-            check(run(tool + " plugin-package --license MIT --asset-dependency org.oscairn.sampler.init 1.0 " + shell(temp.path / "Analog.olib") + " clap org.kick.test.synth 1 Analog " + platform() + "=" + shell(needs)).first == 0,
+            check(run(packer + " plugin-package --license MIT --asset-dependency org.oscairn.sampler.init 1.0 " + shell(temp.path / "Analog.olib") + " clap org.kick.test.synth 1 Analog " + platform() + "=" + shell(needs)).first == 0,
                   "a plugin package names its asset dependency");
             check(readPackage(temp.path / "Analog.olib", {}).assetDependencies.size() == 1, "and carries it");
             Session l(48000, 64);
@@ -803,22 +875,18 @@ int main(int argc, char** argv)
             const auto newer = tree.parent_path() / "1.1";
             check(fs::exists(newer / "wavetables" / "basic.wt") && !fs::exists(tree) && store.libraryRoot("org.oscairn.sampler.init", "1.1") == newer.string() && store.libraryVersion("org.oscairn.sampler.init") == "1.1",
                   "and replaces the old tree");
-            // A tampered file: the archive copied with one asset's bytes changed, its manifest as signed.
+            // A tampered file: the package as a folder with one byte of the assets part's pack changed, its manifest as signed.
             {
-                mz_zip_archive in{}, out{};
-                mz_zip_reader_init_file(&in, (temp.path / "Factory-1.1.olib").c_str(), 0);
-                mz_zip_writer_init_file(&out, (temp.path / "Tampered.olib").c_str(), 0);
-                for(mz_uint i = 0; i < mz_zip_reader_get_num_files(&in); ++i)
-                {
-                    mz_zip_archive_file_stat st; mz_zip_reader_file_stat(&in, i, &st);
-                    if(std::string(st.m_filename) != "Assets/wavetables/basic.wt") { mz_zip_writer_add_from_zip_reader(&out, &in, i); continue; }
-                    const std::string changed = "vawt table bytes, FIXED";
-                    mz_zip_writer_add_mem(&out, st.m_filename, changed.data(), changed.size(), MZ_DEFAULT_COMPRESSION);
-                }
-                mz_zip_writer_finalize_archive(&out); mz_zip_writer_end(&out); mz_zip_reader_end(&in);
+                unzipTo(temp.path / "Factory-1.1.olib", temp.path / "Tampered.olib");
+                const auto part = openPackage4(temp.path / "Factory-1.1.olib").value().parts.at(0).listing;
+                const auto listing = read(temp.path / "Tampered.olib" / "blobs" / part.substr(0, 2) / part);
+                const auto at = listing.find("\"packs\":[{\"sha256\":\"") + 20;
+                const auto pack = listing.substr(at, 64);
+                const auto blob = temp.path / "Tampered.olib" / "blobs" / pack.substr(0, 2) / pack;
+                auto bytes = read(blob); bytes[bytes.size() / 2] ^= 1; std::ofstream(blob, std::ios::binary | std::ios::trunc) << bytes;
             }
             std::string why; try { l.installArchive((temp.path / "Tampered.olib").string(), false); } catch(const std::exception& e) { why = e.what(); }
-            check(why.find("not what the manifest says: Assets/wavetables/basic.wt") != std::string::npos, "a tampered asset is refused: " + why);
+            check(why.find("not what its listing says") != std::string::npos, "a tampered asset is refused: " + why);
             check(store.libraryVersion("org.oscairn.sampler.init") == "1.1" && read(newer / "wavetables" / "basic.wt") == "vawt table bytes, fixed", "and the installed library is as it was");
             // A preset provider finds an installed library's folder through oscairn.assets'
             // library_root on the indexer (the fixture asks for org.kick.test.factory 1.0 or later)
@@ -832,7 +900,7 @@ int main(int argc, char** argv)
             check(presets() == "Quiet;Bright;", "without the library, only the plugin's own presets: " + presets());
             fs::create_directories(temp.path / "l-presets" / "Pads");
             std::ofstream(temp.path / "l-presets" / "Pads" / "Warm.kickpreset") << "preset";
-            check(run(tool + " asset-package --license MIT " + shell(temp.path / "Presets.olib") + " org.kick.test.factory 1.2 Presets " + shell(temp.path / "l-presets")).first == 0 &&
+            check(run(packer + " asset-package --license MIT " + shell(temp.path / "Presets.olib") + " org.kick.test.factory 1.2 Presets " + shell(temp.path / "l-presets")).first == 0 &&
                   l.installArchive((temp.path / "Presets.olib").string(), false).added == 1, "an asset library of presets installs");
             const auto found = presets();
             check(found == "Quiet;Bright;Warm;", "with it, the provider's location from library_root is indexed: " + found);
@@ -855,31 +923,30 @@ int main(int argc, char** argv)
             std::ofstream(vendorFiles / "piano.wav", std::ios::binary) << "vendor piano bytes";
             const auto terms = temp.path / "VENDOR-LICENSE", attribution = temp.path / "ATTRIBUTION";
             std::ofstream(terms) << "The vendor's own terms"; std::ofstream(attribution) << "Free sample by its recordist";
-            const auto refused = run(tool + " asset-package --license LicenseRef-Vendor " + shell(temp.path / "NoText.olib") + " org.test.vendor 2 Vendor " + shell(vendorFiles) + " 2>&1");
-            check(refused.first != 0 && refused.second.find("carries no license text") != std::string::npos && !fs::exists(temp.path / "NoText.olib"),
+            const auto refused = run(packer + " asset-package --license LicenseRef-Vendor " + shell(temp.path / "NoText.olib") + " org.test.vendor 2 Vendor " + shell(vendorFiles) + " 2>&1");
+            check(refused.first != 0 && refused.second.find("without a licenses part holding its text") != std::string::npos && !fs::exists(temp.path / "NoText.olib"),
                   "a LicenseRef- asset package without its license text is refused: " + refused.second);
-            check(run(tool + " asset-package --license CC-BY-4.0 --license-file " + shell(attribution) + " " + shell(temp.path / "Free.olib") + " org.test.free 1 Free " + shell(freeFiles)).first == 0 &&
-                  run(tool + " asset-package --license LicenseRef-Vendor --license-file " + shell(terms) + " " + shell(temp.path / "Vendor.olib") + " org.test.vendor 2 'Vendor piano' " + shell(vendorFiles)).first == 0,
+            check(run(packer + " asset-package --license CC-BY-4.0 --license-file " + shell(attribution) + " " + shell(temp.path / "Free.olib") + " org.test.free 1 Free " + shell(freeFiles)).first == 0 &&
+                  run(packer + " asset-package --license LicenseRef-Vendor --license-file " + shell(terms) + " " + shell(temp.path / "Vendor.olib") + " org.test.vendor 2 'Vendor piano' " + shell(vendorFiles)).first == 0,
                   "oscairn-sign packs them");
-            // The vendor's package as older tools wrote it, marked not to be passed on.
-            bool marked = false, unmarked = false;
-            rewriteArchive(temp.path / "Vendor.olib", temp.path / "Marked.olib", [&](std::string m) {
-                unmarked = m.find("redistribute") == std::string::npos;
-                const auto at = m.find("\"assets\":{");
-                if(at != std::string::npos) { m.insert(at + 10, "\"redistribute\":false,"); marked = true; }
-                return m;
-            });
-            check(unmarked, "a new asset package carries no redistribute mark");
-            check(marked && readPackage(temp.path / "Marked.olib", {}).assets.size() == 1, "an asset package with the old redistribute mark reads");
+            // The old `assets.redistribute` mark was version 3's; a package with parts (RFC 0050) has no such field.
+            {
+                size_t size = 0;
+                mz_zip_archive in{}; mz_zip_reader_init_file(&in, (temp.path / "Vendor.olib").c_str(), 0);
+                void* m = mz_zip_reader_extract_file_to_heap(&in, "library.json", &size, 0); mz_zip_reader_end(&in);
+                check(m && std::string(static_cast<const char*>(m), size).find("redistribute") == std::string::npos, "a new asset package carries no redistribute mark");
+                mz_free(m);
+            }
             Session m(48000, 64);
             m.installArchive((temp.path / "Free.olib").string(), false);
-            check(m.installArchive((temp.path / "Marked.olib").string(), false).added == 1, "an asset package with the old redistribute mark installs");
+            check(m.installArchive((temp.path / "Vendor.olib").string(), false).added == 1, "the vendor's asset package installs");
             const auto freeTerms = m.assets().libraryTerms("org.test.free"), vendorTerms = m.assets().libraryTerms("org.test.vendor");
-            check(freeTerms.license == "CC-BY-4.0" && read(freeTerms.licenses / "ATTRIBUTION") == "Free sample by its recordist" && !freeTerms.dependency &&
-                  vendorTerms.license == "LicenseRef-Vendor" && read(vendorTerms.licenses / "VENDOR-LICENSE") == "The vendor's own terms" && !vendorTerms.dependency,
+            check(freeTerms.license == "CC-BY-4.0" && read(freeTerms.licenses / "ATTRIBUTION") == "Free sample by its recordist" && freeTerms.dependency &&
+                  vendorTerms.license == "LicenseRef-Vendor" && read(vendorTerms.licenses / "VENDOR-LICENSE") == "The vendor's own terms" && vendorTerms.dependency,
                   "the device keeps each library's terms and license texts");
             const auto termsFile = vendorTerms.licenses.parent_path() / ".terms";
-            check(read(termsFile) == "LicenseRef-Vendor\t0\n", "a library's terms are its license and whether it is a dependency only: " + read(termsFile));
+            // A package's assets part is collectible once no package holds it, as a dependency is (RFC 0050, "Holders").
+            check(read(termsFile) == "LicenseRef-Vendor\t1\n", "a library's terms are its license and whether it is a dependency only: " + read(termsFile));
             // .terms as older installs wrote it, with a redistribute field before the dependency flag.
             std::ofstream(termsFile, std::ios::trunc) << "LicenseRef-Vendor\t0\t1\n";
             const auto older = m.assets().libraryTerms("org.test.vendor");
@@ -907,16 +974,14 @@ int main(int argc, char** argv)
             check(bare.notes.empty(), "a device without either library installs it whole: " + (bare.notes.empty() ? std::string() : bare.notes[0]));
             kick::clap::AssetReference piano{"org.test.vendor", "piano.wav", vendorHash}, free{"org.test.free", "free.wav", freeHash};
             check(!m2.assets().resolve(piano).empty() && !m2.assets().resolve(free).empty(), "both references resolve from the archive's files");
-            // An archive missing a sample (made by hand) still installs, and says which.
-            const auto pianoEntry = "\"Assets/" + vendorHash.substr(0, 16) + "/piano.wav\":\"" + keys.files.at("Assets/" + vendorHash.substr(0, 16) + "/piano.wav") + "\"";
-            rewriteArchive(temp.path / "Keys.olib", temp.path / "Thin.olib", [&](std::string m) {
-                if(const auto at = m.find(pianoEntry); at != std::string::npos) m.erase(m[at + pianoEntry.size()] == ',' ? at : at - 1, pianoEntry.size() + 1);
-                return m;
-            }, [&](const std::string& name) { return name.find("/piano.wav") == std::string::npos; });
+            // A package with parts cannot leave out a file its listing names: one missing its sample's blob is refused whole (RFC 0050).
+            const auto entries = partEntries(temp.path / "Keys.olib", "\"id\":\"" + keysId + "\",\"version\":\"[^\"]*\",\"name\":\"[^\"]*\",\"listing\":\\{\"sha256\":\"([0-9a-f]{64})\"");
+            const std::set<std::string> blobs(entries.size() > 1 ? entries.begin() + 1 : entries.end(), entries.end()); // its listing stays; the blobs it names go
+            rewriteArchive(temp.path / "Keys.olib", temp.path / "Thin.olib", [](std::string m) { return m; }, [&](const std::string& name) { return !blobs.count(name); });
             device(temp.path / "r3");
             Session m3(48000, 64);
-            const auto thin = m3.installArchive((temp.path / "Thin.olib").string(), false, {}, true);
-            check(thin.notes.size() == 1 && thin.notes[0].find("not in the archive or on this device: piano.wav") != std::string::npos, "a sample missing from the archive and the device is told");
+            std::string thin; try { m3.installArchive((temp.path / "Thin.olib").string(), false, {}, true); } catch(const std::exception& e) { thin = e.what(); }
+            check(thin.find("a blob it does not have") != std::string::npos || thin.find("pack") != std::string::npos, "a package missing a sample's blob is refused: " + thin);
         }
         // Device S: a whole library exported carries what its own items use from installed
         // libraries: a Performance's part's Sound from a locked library, and the sample that Sound
@@ -1027,7 +1092,7 @@ int main(int argc, char** argv)
             // A plugin package needing org.test.needed.
             const auto build = temp.path / "q-build" / "Needs.clap";
             fs::create_directories(build.parent_path()); fs::copy_file(fixture, build);
-            check(run(tool + " plugin-package --license MIT --asset-dependency org.test.needed 1 " + shell(temp.path / "Needs.olib") + " clap org.kick.test.needs 1 Needs " + platform() + "=" + shell(build)).first == 0,
+            check(run(packer + " plugin-package --license MIT --asset-dependency org.test.needed 1 " + shell(temp.path / "Needs.olib") + " clap org.kick.test.needs 1 Needs " + platform() + "=" + shell(build)).first == 0,
                   "a plugin package needing a library");
             q.installArchive((temp.path / "Needs.olib").string(), false, {}, true);
             auto users = [&](const std::string& id) { std::string all; for(const auto& u : q.assetLibraryUsers(id)) all += u + ";"; return all; };
@@ -1091,10 +1156,18 @@ int main(int argc, char** argv)
             p.items.push_back({"sound", "ab\"cd", "Bass", "Sounds/esc", {}});
             p.items.push_back({"performance", "perf", "Set", "Performances/esc-perf", {}});
             const auto escaped = temp.path / "Escaped.olib";
-            writePackage(escaped, p, root);
+            std::string written; try { test::writeLibrary4(escaped, p, root); } catch(const std::exception& e) { written = e.what(); }
+            check(written.find("an item's kind, ID or path is wrong") != std::string::npos && !fs::exists(escaped), "the writer refuses to pack it: " + written);
+            // Packed under a plain ID, then its manifest given the escaped one (an unsigned package: nothing signs the manifest).
+            p.items[0].id = "abQcd";
+            test::writeLibrary4(temp.path / "Plain.esc.olib", p, root);
+            unzipTo(temp.path / "Plain.esc.olib", escaped);
+            auto manifest = read(escaped / "library.json");
+            manifest.replace(manifest.find("abQcd"), 5, "ab\\\"cd");
+            std::ofstream(escaped / "library.json", std::ios::binary | std::ios::trunc) << manifest;
             Session k(48000, 64);
             std::string why; try { k.installArchive(escaped.string(), false); } catch(const std::exception& e) { why = e.what(); }
-            check(why.find("an item's kind or ID is wrong") != std::string::npos && items(k, "sound").empty() && items(k, "performance").empty(),
+            check(why.find("an item's kind, ID or path is wrong") != std::string::npos && items(k, "sound").empty() && items(k, "performance").empty(),
                   "an archive whose Sound's ID needs escaping is refused, installing nothing: " + why);
         }
         // A reverse-DNS library ID (RFC 0031's normal case) installs as a library: the folder is
@@ -1109,7 +1182,7 @@ int main(int argc, char** argv)
             Package p; p.id = "com.example.pack"; p.name = "Dotted";
             p.items.push_back({"sound", "tone", "Tone", "Sounds/tone", {}});
             const auto dotted = temp.path / "Dotted.olib";
-            writePackage(dotted, p, root);
+            test::writeLibrary4(dotted, p, root);
             Session l(48000, 64);
             check(l.installArchive(dotted.string(), true).added == 1, "a dotted ID installs as a library");
             check(l.libraries().size() == 1 && l.libraries()[0].id == "com.example.pack" && l.libraries()[0].items == 1,
@@ -1125,7 +1198,7 @@ int main(int argc, char** argv)
             check(l.installArchive(dotted.string(), true).added == 1, "the dotted library installs again");
             Package upper = p; upper.id = "Com.Example.Pack";
             const auto cased = temp.path / "Cased.olib";
-            writePackage(cased, upper, root);
+            test::writeLibrary4(cased, upper, root);
             std::string why; try { l.installArchive(cased.string(), true); } catch(const std::exception& e) { why = e.what(); }
             const auto listed = l.libraries();
             const auto items = [&](const char* id) { for(const auto& x : listed) if(x.id == id) return int(x.items); return -1; };
@@ -1154,7 +1227,7 @@ int main(int argc, char** argv)
             p.items.push_back({"sound", "one", "One", "Sounds/one", {}});
             p.items.push_back({"performance", "two", "Two", "Performances/two", {}});
             const auto cut = temp.path / "Cut.olib";
-            writePackage(cut, p, root);
+            test::writeLibrary4(cut, p, root);
             Session m(48000, 64);
             const auto home = temp.path / "m";
             const auto library = home / "Libraries" / "m.cut";
@@ -1221,7 +1294,7 @@ int main(int argc, char** argv)
             p.items.push_back({"sound", "same", "Same", "Sounds/same", {}});
             p.items.push_back({"performance", "set", "Set", "Performances/set", {}});
             const auto same = temp.path / "Same.olib";
-            writePackage(same, p, root);
+            test::writeLibrary4(same, p, root);
             fs::create_directories(temp.path / "n" / "Sounds" / "Same.osound");
             std::ofstream(temp.path / "n" / "Sounds" / "Same.osound" / "sound.json", std::ios::binary | std::ios::trunc)
                 << R"({"format":"oscairn.sound","version":8,"info":{"id":"same","name":"Same","description":"","tags":[],"color":"","revision":"r","parent":"","origin":{"library":"n.same","item":"same","hash":")" << zeros
@@ -1265,8 +1338,8 @@ int main(int argc, char** argv)
             p1.items = {{"sound", "changed", "Changed 1", "Sounds/changed"}, {"sound", "kept", "Kept", "Sounds/kept"}, {"sound", "removed", "Removed", "Sounds/removed"}, {"performance", "set", "Set 1", "Performances/set"}};
             Package p2 = p1;
             p2.items = {{"sound", "changed", "Changed 2", "Sounds/changed"}, {"sound", "kept", "Kept", "Sounds/kept"}, {"sound", "added", "Added", "Sounds/added"}, {"performance", "set", "Set 2", "Performances/set"}};
-            writePackage(temp.path / "Pack1.olib", p1, v1);
-            writePackage(temp.path / "Pack2.olib", p2, v2);
+            test::writeLibrary4(temp.path / "Pack1.olib", p1, v1);
+            test::writeLibrary4(temp.path / "Pack2.olib", p2, v2, nullptr, "2");
             const auto library = temp.path / "o" / "Libraries" / "o.pack";
             auto inode = [](const fs::path& p) { struct stat s{}; ::stat(p.c_str(), &s); return s.st_ino; };
             auto name = [&](Session& s, const std::string& id) { for(const auto& i : s.libraryQuery({}).items) if(i.id == id) return i.name; return std::string("(none)"); };
@@ -1309,8 +1382,9 @@ int main(int argc, char** argv)
                 device(home);
                 const auto build = home / "Synth.clap", otherBuild = home / "other" / "Synth.clap";
                 fs::create_directories(otherBuild.parent_path()); fs::copy_file(fixture, build); fs::copy_file(fixture, otherBuild);
-                check(run(tool + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
-                      run(tool + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + other + " " + shell(otherBuild)).first == 0, "the packer signs its builds");
+                std::ofstream(otherBuild, std::ios::binary | std::ios::app) << '\n'; // another platform's build differs: a package holds one copy of identical files
+                check(run(packer + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + platform() + " " + shell(build)).first == 0 &&
+                      run(packer + " build " + shell(key) + " clap org.kick.test.synth " + shell(version) + " " + other + " " + shell(otherBuild)).first == 0, "the packer signs its builds");
                 Session s(48000, 64);
                 const auto part = s.addPart("Synth"); s.insertIntoPart(part, 0, s.add("synth", build.string(), "org.kick.test.synth")); s.commit();
                 if(both) s.addPluginBuild("clap", "org.kick.test.synth", version, other, otherBuild.string());
@@ -1353,12 +1427,7 @@ int main(int argc, char** argv)
             a.exportLibraryItem(shared, newArchive.string());
             // A library of its own (a different ID) whose Performance keeps the shared ID: the newer
             // conversion, installed under the same Performance IDs as the first library.
-            rewriteArchive(newArchive, conv, [&](std::string m) {
-                const auto id = m.find("\"id\":\""); // the top-level package ID, before the items'
-                const auto end = m.find('"', id + 6);
-                m.replace(id + 6, end - (id + 6), "shadownew");
-                return m;
-            });
+            a.exportLibrary(conv.string(), "shadownew", {}); // a library of its own holding the newer revision, under the shared ID
             device(temp.path / "shadow-host");
             Session b(48000, 64);
             check(b.installArchive(oldArchive.string(), true, {}, true).added == 1, "the first library installs");

@@ -8,6 +8,7 @@
 // of the folders the user chose, where they are, never moving or removing them.
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "../../plugin-host/src/StateFiles.h"
 #include <algorithm>
 #include <cstdio>
@@ -44,7 +45,7 @@ namespace
         state_files::TemporaryDirectory stage;
         for(const auto& [path, text] : files) write(stage.path / path, text);
         Package p; p.id = id; p.name = id; p.kind = "library"; p.items = items;
-        writePackage(archive, p, stage.path);
+        test::writeLibrary4(archive, p, stage.path);
     }
 }
 
