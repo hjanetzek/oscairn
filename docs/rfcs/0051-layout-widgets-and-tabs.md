@@ -1,0 +1,584 @@
+# RFC 0051: Custom widgets in layout files, and tabs the host places
+
+Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); not
+built. Tracker: #620.
+Builds on the layout files of [RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)
+([format](../layout-file.md)), its focus map and theme tokens ([input](0048-plugin-sdk.md#3-input-on-devices),
+[theming](0048-plugin-sdk.md#theming)) and its UI channel ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)),
+the tab family of the Rust UI ([ui/TABS.md](../../ui/TABS.md)), the hints and views of `oscairn.ui`
+([ui.h](../../core/clap-ext/include/oscairn-clap/ui.h)), the plugin windows of
+[RFC 0019](0019-adaptive-ui.md#plugin-windows), the DAW plugin of [RFC 0047](0047-daw-plugin.md) and the package
+parts of [RFC 0050](0050-packages-with-multiple-part-types.md).
+
+## Progress
+
+Checked when built and tested; the sections below say how.
+
+- [ ] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
+      on the FANTOM (binary size, memory, parse and draw time) (#621)
+- [ ] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
+      sizes), the `bottom` placement, the Settings override (#622)
+- [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
+      side) (#623)
+- [ ] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
+      limits, fallback, focus stops, theme tokens, accessibility (#624)
+- [ ] 5. The widget check and layout format version 2: the `widget` element in the schema, `layout.cpp` and
+      `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
+- [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
+      workers; live positions through RFC 0048's UI channel (#626)
+- [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
+- [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
+      example widget, drift tests (#628)
+- [ ] 9. Upstreaming a widget into the host's vocabulary: the process, and the first one done (#629)
+
+## Problem
+
+Layout files ([RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)) let a plugin say which
+parameters go on which page and how each is shown, from a closed vocabulary the host draws: `knob`, `slider`,
+`drawbar`, `switch`, `list`, `stepper`, `range`, `table`, `detail` and the rich views `fm`, `envelope`, `keymap`
+and `waveform`. Two things are missing.
+
+- **Widgets of the plugin's own.** A plugin whose identity is a picture (a vowel space, a wavetable's frames,
+  a modulation matrix drawn as a graph, a Leslie's two rotors) cannot draw it: the vocabulary is closed, and the
+  next step up is a whole custom UI ([RFC 0048 section 1](0048-plugin-sdk.md#1-how-a-plugins-ui-runs-on-a-device)),
+  a separate program that needs the device's Wayland compositor and is far more work for the author.
+- **Where the tabs go.** The pages a layout declares are tabs, and today the theme's `tabPlacement` (`top`,
+  `side`, `auto`; [ui/TABS.md](../../ui/TABS.md#placement-the-two-forms-on-the-keyboards-screen-2026-11-16))
+  decides where they go for every screen alike. Part Edit's pane (#531) wants them along the bottom, a plugin's
+  own desktop window wants what fits its shape, and some plugins want to arrange them themselves.
+
+## Decided by the owner 2026-12-13
+
+1. **A layout simply declares its pages; the host puts the tabs in the best spot for the context:** along the
+   bottom in Part Edit's pane, elsewhere in a plugin's own desktop window, and what fits at the device's sizes.
+   A system setting overrides the host's choice. A plugin **may** take control if it wants: custom tab
+   placement, several layers, tabs on more than one side. The simple path needs no configuration.
+2. **The host holds no plugin-specific material.** Generic views keyed on standard parameter fields (`fm`,
+   `envelope`, `keymap`, `waveform`, `drawbar`, `stepper`, `range`) are the host's vocabulary. Each plugin's
+   layout lives in its own repository.
+3. **Plugin developers ship custom widgets with the layout.** Some stay plugin-specific; some are later
+   upstreamed into the host's vocabulary.
+
+## Outcome
+
+- A plugin's layout names a widget file in its own package beside the vocabulary elements. The host draws it
+  inside its own pages, themed, reachable by the dial and the knobs, in Part Edit, on the device, in a desktop
+  window and in the DAW plugin alike.
+- The widget is data the host interprets, never code it runs: it cannot reach files, the network, other
+  plugins or the audio path, and a bad one costs at most its own rectangle, which the host replaces with a
+  fallback.
+- Widgets that need math (a curve through the plugin's own envelope law, a wavetable frame) get the numbers from
+  the plugin through a CLAP extension and only draw them.
+- A layout that says nothing about tabs gets them where the host thinks best; the person can override that in
+  Settings; a plugin that wants its own arrangement declares it.
+
+## Tabs
+
+### The host's placement (step 2)
+
+A layout file declares pages (`pages[]`, unchanged), and the generated editor's pages and tabs come from module
+paths or from draft 6's `tab_count`, `tab` and `param_tab`, as now. The host decides where the strips go, by
+**context**:
+
+| Context | Placement | Why |
+| --- | --- | --- |
+| Part Edit's pane (#531) | `bottom` | the chain column is at the left and the top bar above; tabs along the bottom keep the editor's top edge in line with the column and sit by the screen knobs that play them |
+| A plugin's own desktop window | `auto` (the larger content area of `top` and `side`) | the person sizes the window; a tall narrow one wants rails, a wide one strips |
+| A full-screen plugin page on a device | `auto`, at the profile's size | as today ([ui/TABS.md](../../ui/TABS.md#placement-the-two-forms-on-the-keyboards-screen-2026-11-16)) |
+| The DAW plugin's editor | as a desktop window | it is one ([RFC 0047](0047-daw-plugin.md)) |
+
+`bottom` is new: `TabPages` in `ui/slint/theme.slint` today draws `top` (two strips over the content) and `side`
+(two rails at the left). `bottom` draws the strips under the content, the pages' strip lowest (nearest the
+knobs), the tabs' strip above it; `auto` stays the choice between `top` and `side` and never picks `bottom` on its
+own, since only a context does.
+
+The context's choice is a function of the screen (`params::Screen` is told its context when it is opened),
+so every screen that shows parameter pages gets it without code of its own.
+
+**The override.** Settings, Look, "Tab placement" (`tabPlacement` in the theme, [ui/THEME.md](../../ui/THEME.md))
+gains a first value, **Automatic** (the context's choice, the default), beside `top`, `side`, `bottom`. A
+person who picks a fixed placement gets it everywhere, over the context's choice. Which of a fixed setting and
+a plugin's own placement wins is [open question 1](#open-questions-for-the-owner).
+
+Without touch nothing changes: the strips are the tab family's ([ui/TABS.md](../../ui/TABS.md#without-touch)),
+and `page-prev` and `page-next` step pages wherever the strip is drawn.
+
+### A plugin's own placement (step 3)
+
+A layout file may add a `tabs` block. Nothing in it is required; a file without it gets the host's placement.
+
+```json
+"tabs": {
+  "levels": [
+    { "placement": "left" },
+    { "placement": "bottom" }
+  ]
+},
+"pages": [
+  { "id": "osc", "title": "Oscillators", "pages": [
+      { "id": "osc1", "title": "Osc 1", "elements": [ ... ] },
+      { "id": "osc2", "title": "Osc 2", "elements": [ ... ] } ] },
+  { "id": "fx", "title": "Effects", "elements": [ ... ] }
+]
+```
+
+- **Levels.** A page may hold `pages` in place of `elements`, a second level, and those a third. At most three
+  levels, at most 16 entries in each (the draft 6 limit, [ui.h](../../core/clap-ext/include/oscairn-clap/ui.h)),
+  so a page stays at most three presses away and the check can refuse a deeper file.
+- **Placement per level:** `top`, `bottom`, `left`, `right` or `host` (the default: the context's choice for
+  the first level, the tab family's rule for the levels under it). Two levels on different sides are allowed
+  (pages at the left, tabs at the bottom). Two levels on one side stack, the first level outermost.
+- **What it cannot say:** the tabs' look. The strips and rails stay the one tab family, themed
+  ([one style](../../ui/TABS.md#the-family-slintthemeslint)); a plugin says where, never how.
+- A level whose placement does not fit the surface (rails at the left of a pane too narrow for them) falls back
+  to the host's choice for that level, with no message: the pages stay reachable either way.
+- The check refuses a `tabs` block with more `levels` than the file's pages have, a placement outside the five,
+  or a page with both `elements` and `pages`.
+
+## Custom widgets
+
+### The proposed direction, evaluated
+
+The discussion proposed four parts. This RFC keeps (a), (b) and (d), and drops (c) for now.
+
+**(a) Slint components shipped with the layout, interpreted at run time.** The host already draws everything in
+Slint, so a widget written in Slint's language looks like the host's own, uses the same text and anti-aliasing,
+runs on the same software renderer on the device, the desktop and the DAW plugin, and costs no second toolkit.
+`slint-interpreter` (the same version the UI pins, 1.18.1) compiles a `.slint` file at run time. What the
+measurements and a read of the 1.18.1 crates show (all on this project's Mac, an Apple M5 Ultra, release build
+with the UI's own profile: opt-level 3, fat LTO, `panic = "abort"`, stripped; the harness is in
+[Measurements](#measurements)):
+
+- **Size.** A program with Slint's core and software renderer and nothing else is 5.68 MB on macOS arm64; the
+  same with `slint-interpreter` compiling and drawing a widget is 12.89 MB: **+7.2 MB**. On Linux arm64 (the
+  FANTOM's architecture, built and run in Docker on the same Mac): 5.84 MB and 13.83 MB, **+8.0 MB**. The shell already links the core and renderer, so the
+  delta is what the interpreter adds; the FANTOM's own number is step 1's.
+- **Parse time.** The sample widget below (2.3 KB: a path, four handles, a text) compiles in **2.0 to 2.2 ms**
+  in a fresh process, about 1.4 ms when the compiler is warm, and 26 ms once, on the first run right after the
+  build (cold pages). Creating an instance takes 0.08 to 0.1 ms. On Linux arm64 in Docker: 3.5 to 6 ms fresh (15 ms once), 1.4 ms warm, an instance 0.3 to 0.8 ms.
+- **Draw time.** Rendering it at 400 by 200 pixels into an RGB565 buffer, a value changing every frame, takes
+  0.06 ms (median of 200 frames); the first frame takes 5 to 6 ms (fonts load once).
+- **Memory.** The test program's resident size grows from 13.7 MB (no interpreter) to 26 to 28 MB with the
+  compiler having run 1 to 100 times. The compiler's working memory is most of it; step 1 measures what stays
+  after a parse on the device.
+- **Embedding is not a stable API in 1.18.1.** The way to put a runtime component inside a compiled tree is a
+  `ComponentContainer` element fed by a `ComponentFactory`. In 1.18.1 the element exists only in the compiler's
+  experimental type registry, `slint::ComponentFactory` is `#[doc(hidden)]` and marked "made public by mistake",
+  and the interpreter's `create_embedded` needs its `internal` feature. Two ways that need no unstable API:
+  render the widget into a buffer of its own (a `MinimalSoftwareWindow`) and show it as an `Image` in the host's
+  tree, forwarding pointer and key events; or interpret the host's page around it as well (rejected: the whole
+  page then pays the parse). Rendering into a buffer costs what is measured above plus a copy of the pixels,
+  but needs the platform to hand the interpreter a software window instead of a new top-level one, which the
+  default backend selector does not offer. **Step 1 is a spike that settles this**: offscreen through a
+  platform wrapper, or the experimental container with Slint pinned (as it is) and a test that fails when an
+  upgrade breaks it.
+- **What a `.slint` file can do, as data.** It has no loops but repeaters over models, and recursion is
+  refused when compiled (a recursive function is reported as a binding loop, measured), as is any binding
+  loop. It reads no host state but what the host passes in. But it is not inert by default:
+  - **The default file loader reads any path.** `import { X } from "/etc/passwd";` made the compiler open and
+    parse `/etc/passwd` (measured; it failed only because the file is not Slint). `@image-url` reads images
+    the same way. The host must install its own file loader (`Compiler::set_file_loader`) that serves only the
+    widget's own folder and the `@oscairn` library, and refuse everything else.
+  - **Some built-in functions and elements reach outside the widget:** `open-url` (a browser), timers
+    (`Timer`), popups and menus (new windows), text input and the clipboard, font registration by path, the
+    native menu bar and the system tray. The interpreter has no switch for them; the widget check refuses them
+    by an allow list ([Security](#security)).
+
+  So (a) is right, with the loader, the allow list and the check below. RFC 0048 ruled out **code** in the
+  shell's process; a widget is markup with expressions over values the host gives it, checked against a closed
+  list of elements and functions, which is the data side of that line.
+
+**(b) Plugin-computed data, drawn by the widget.** Kept. A widget's language has arithmetic but not the plugin's
+laws (an envelope's real segment shapes, a wavetable's frames, a filter's response): the plugin computes those
+and the widget draws them, so the picture is the sound's truth and the widget stays small. See
+[Data from the plugin](#data-from-the-plugin).
+
+**(c) A data-only declarative widget format.** Dropped for now. A format of shapes bound to parameters (a path
+whose points follow parameter values) is a second drawing language to design, check, document and keep in step
+with the first. A `.slint` widget restricted by the allow list already is that: declarative, bound to values,
+no I/O. Reconsidered only if step 1's device numbers make the interpreter too expensive for a product, in which
+case that product compiles widgets out and draws each widget's fallback instead ([Device cost](#device-cost)).
+
+**(d) The plugin's own window as the escape hatch.** Kept, as it is: on the desktop a plugin's CLAP GUI window
+([RFC 0019](0019-adaptive-ui.md#plugin-windows)), and on devices RFC 0048's UI module, a process of its own.
+Anything a widget cannot do (code, file access, its own animation clock, network) belongs there.
+
+### The widget element
+
+Layout format version 2 adds one element (version 1 files still read, unchanged):
+
+```json
+{ "element": "widget",
+  "source": "widgets/vowel.slint",          // a file in the plugin's Layouts/ folder
+  "component": "VowelSpace",                 // the exported component to draw
+  "api": 1,                                  // the widget contract it was written for
+  "parameters": [                            // bound in this order: the widget's values[0], values[1], ...
+    { "module": "Vowel", "field": "", "index": 0 },
+    { "id": 42 } ],
+  "data": ["formants"],                      // optional: plugin-computed feeds it draws (below)
+  "fallback": { "element": "range", "parameter": { "module": "Vowel", "field": "", "index": 0 },
+                "high": { "id": 42 } },      // drawn when the widget cannot be
+  "place": { "x": 0, "y": 0, "w": 6, "h": 4 } }
+```
+
+- `parameters` are ordinary parameter references, resolved and checked as now, `{i}` included inside a table
+  or detail; at most 64.
+- `fallback` is any vocabulary element (or a `label`): it is drawn where widgets are compiled out, where the
+  host does not support `api`, where the file fails to compile or breaks its limits at run time. Required, so
+  a widget never leaves a hole.
+- A widget has no `visible` of its own semantics: it takes the element's `visible` as every element does.
+
+### The contract (widget API version 1)
+
+A widget is a `.slint` file exporting one component that inherits `OscairnWidget` from the host's library:
+
+```slint
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+```
+
+**In** (properties the host sets; the widget only reads them):
+
+| Property | Type | What |
+| --- | --- | --- |
+| `values` | `[float]` | each bound parameter's value, normalized 0 to 1 in `parameters` order |
+| `texts` | `[string]` | each one's value text, as the plugin writes it (`params.text`) |
+| `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
+| `waiting` | `[float]` | where a physical control that has not picked the value up sits, or -1 (the hollow handle, [layout-file.md](../layout-file.md#a-physical-control-waiting-to-take-over)) |
+| `data` | `[[float]]` | each `data` feed's latest numbers ([below](#data-from-the-plugin)) |
+| `focused` | `int` | the focus stop the cursor is on, or -1 |
+| `width`, `height` | `length` | the rectangle the host gives it; a widget is responsive within it |
+
+`Theme` is a global the library exports and the host keeps current: the tab family's and the grid's colors
+(surface, ink, accent, the operator colors, focus), stroke widths, the type sizes, rounding, spacing and the
+density, plus the layout's `palette` names. A widget that uses only `Theme` follows every theme and every
+device's density without work.
+
+**Out** (callbacks the widget calls; the host acts on them):
+
+| Callback | What the host does |
+| --- | --- |
+| `set(index, value)` | sets bound parameter `index` to the normalized `value`, through the same path a tile's drag uses (live gains, undo, automation) |
+| `begin(index)`, `end(index)` | the parameter's gesture begin and end (`CLAP_EVENT_PARAM_GESTURE_BEGIN/END`) |
+| `select(stop)` | moves the cursor to a focus stop (a touch on a handle) |
+
+**Focus stops.** `out property <[Stop]> stops` lists where the cursor can rest: each a rectangle in the widget's
+own coordinates, a label (for the top bar and for accessibility), and what turning a knob on it does: `value`
+(a bound parameter's index; the host adjusts it itself, by a step or a hundredth of its range as on a list
+row, in a gesture), or `adjust` (the host calls `adjust(stop, delta)` and the widget decides, for a stop that
+is not one parameter, such as a 2-D point that moves two). `activate(stop)` is called on a press (ENTER, the
+dial's push). The vocabulary is RFC 0048's focus map ([section 3](0048-plugin-sdk.md#3-input-on-devices)):
+focus, activate, adjust.
+
+- The dial and the left screen knob move the page's cursor through the page's tiles and, inside a widget,
+  through its stops in the order the widget lists them; the right screen knob changes the stop's value. That is
+  the generated editor's own split ([the generated parameter page](../plugin-porting.md#the-generated-editor)).
+- The host draws the border cursor around the stop's rectangle, in the tab family's one cursor style, so a
+  widget never draws a cursor of its own (it may still highlight the focused part, from `focused`).
+- A widget with no stops is one stop: its whole rectangle, with `adjust` going to its first bound parameter.
+  So a widget always works without touch, and the check warns when it binds more parameters than it has stops
+  for, because those are then reachable only on the generated editor.
+- The screen knobs' role and priority mapping is unchanged: a widget never takes a parameter off a physical
+  control.
+
+**Version.** `api` is an integer. The host supports a range (version 1 only, at first) and draws the fallback
+for a version outside it. A version adds properties, callbacks or `Theme` entries; a widget reads what its
+version has. The library file is `@oscairn/widget-<api>.slint`, so an old widget keeps importing the version
+it was written for, and the host ships every supported version's file.
+
+**Caching.** A compiled widget (`ComponentDefinition`) is kept per plugin id, plugin version, file digest and the
+host's own build, for the session, at most 32 of them, least recently used out. An instance lives while its page
+is shown. The compiler runs on the UI thread, because a compiled definition cannot leave it, so a page's widgets
+are compiled when a plugin's editor opens and drawn as their fallbacks until done; with step 1's device numbers,
+the host may instead compile the installed plugins' widgets when the shell is idle.
+
+### Data from the plugin
+
+Two kinds of numbers, two paths, neither new in kind:
+
+- **Derived from parameters** (an envelope's curve through the plugin's own segment law, a filter's response,
+  a wavetable frame, a key map's scaling curve): `oscairn.widget-data` (draft 1), a new MIT header in
+  `core/clap-ext/include/oscairn-clap/` beside `ui.h`, in the style of `seconds()` and `algorithm()`:
+  - `feed_count()` and `feed(index, info)`: each feed's name (the `data` entries of a layout), its maximum length
+    (at most 4,096 floats) and whether it follows parameter changes or the plugin's own state.
+  - `feed_read(feed_id, float* out, uint32_t capacity) -> uint32_t`, main-thread: the feed's current numbers.
+  - The plugin calls a host function `feed_changed(feed_id)` (any thread, lock-free flag) when a feed's numbers
+    change; the host reads it on its main thread at most 30 times a second while a widget showing it is open,
+    and not at all otherwise.
+  For a plugin in a worker ([RFC 0010](0010-plugin-worker-isolation.md)) the read goes over the worker's control
+  requests like `params.text` does, bounded in size; a feed that does not answer within the request timeout keeps
+  its last numbers.
+- **Live positions** (where each voice is on its envelope, a playhead in a sample, an LFO's phase): these come
+  from `process()`, so they are RFC 0048's UI channel's `latest-value` channels
+  ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)), not a second mechanism. A widget names them in
+  `data` as it names feeds. The FM view's dots (`Along` in `ui/src/fm.rs`) are the first user, and the same
+  channel serves the host's own `envelope` view.
+
+A widget gets each feed as one `[float]` in `data`, in its `data` order. How it reads them (pairs, frames) is
+the plugin's and the widget's agreement; the host does not interpret them.
+
+### Input without touch
+
+As in [The contract](#the-contract-widget-api-version-1): every widget has at least one focus stop, the host's
+cursor and knobs do the moving, the widget gets `focused`, `adjust` and `activate`. The plugin check renders each
+widget headless and walks its stops with simulated dial turns, so a widget whose stops are empty, off its
+rectangle or overlapping is refused before a player meets it. Pointer and touch go to the widget's own
+`TouchArea`s, as on any Slint element, and a drag must be bracketed by `begin` and `end`.
+
+### Theming
+
+Widgets read `Theme` and the layout's `palette`, never fixed colors, for anything that should follow the theme;
+the check warns on color literals outside `palette` (a warning, because a widget may draw a fixed picture on
+purpose, a wood panel). Sizes come from `width`, `height` and `Theme`'s spacing and type sizes, which carry the
+device's density, so a widget is drawn at the right physical size on the FANTOM, a laptop and a 4K monitor
+without code of its own. The host passes the window's scale factor through the size, as it does to its own
+components.
+
+### Accessibility
+
+- Each focus stop has a label, required, which is what the top bar shows for the cursor and what the host
+  exposes to the desktop's screen reader as an accessible node (role from its kind, value from the bound
+  parameter's text). This matters because a widget drawn into a buffer of its own (step 1's offscreen option)
+  has no accessible tree of its own in the host's window; the stops give it one.
+- Text sizes come from `Theme`, so the host's larger-text setting reaches widgets.
+- The guide asks for meaning not carried by color alone (a selected operator thicker, not only brighter), as
+  the host's views do. The check cannot prove it; the guide's checklist says it.
+
+### Security
+
+A widget comes from a package, so it is hostile input ([working rules](../../AGENTS.md)): it must never crash,
+hang or leak through the shell. What a widget **can** do: draw within its rectangle from the values, texts, feeds
+and theme the host gives it; call `set`, `begin`, `end` and `select` for its own bound parameters; read images
+from its own folder. What it **cannot** do: read any other file, open a URL or a window, start a timer, read or
+write the clipboard, register fonts, see other parameters, other plugins or the Performance, or reach the audio
+path (the shell is a process apart from the engine, so even a hung widget cannot glitch the sound).
+
+Enforced in two places:
+
+- **At install, the widget check** (step 5), a Rust tool `oscairn-plugin-check` runs as a child process with a
+  timeout (5 s per file), a memory limit (256 MiB) and its stderr captured:
+  - file at most 64 KiB, at most 32 widget files and 2 MiB of images per plugin;
+  - compiles with the host's file loader (its own folder and `@oscairn/widget-<api>.slint` only) and
+    no diagnostics of error level;
+  - an **allow list** over the compiled document, not the text: the elements `Rectangle`, `Path` (and its
+    commands), `Text`, `Image` (a package path), `TouchArea`, `Flickable`, the layouts and the
+    library's own; the pure built-in functions (math, color, string formatting, array reads). Anything else
+    is refused, naming the file, the line and the element or function. The allow list reads the compiler's
+    object tree, an internal API of the pinned version, so it is part of a Slint upgrade's work, with a test
+    of a refused file per denied item;
+  - repeaters over a literal count at most 1,024, paths at most 4,096 commands, at most 2,000 elements once
+    instantiated;
+  - compiled, instantiated and drawn at its `place`'s size on the profile's screens, within the limits below.
+- **At run time, the host:**
+  - the same file loader and the same limits (an installed file is checked again if the host's Slint changed);
+  - a widget whose frame takes longer than 4 ms three frames running, or whose compile takes longer than
+    100 ms, is replaced by its fallback for the rest of the session and reported in `session.status` (calm, in
+    the editor's header, not a banner: [loading, not alarm](../design-language.md));
+  - the arrays the host passes are bounded by the contract (64 parameters, 4,096 floats a feed), so a
+    widget's work per frame is bounded by its own source.
+
+A frame cannot be interrupted in the UI thread: the run-time limit catches a slow widget after it has cost three
+frames, and the install check is what keeps a pathological one out. A crash in the interpreter on a checked
+file would be a Slint bug; the check's run in a child process is what finds it before the shell does.
+
+### Device cost
+
+Measured on the Mac, above. On the FANTOM, step 1 measures, through the project's device test scripts, a build
+of the measurement harness for linux-arm64 with the device's toolchain:
+
+- the shell's binary and image size with and without the interpreter (`widgets` cargo feature);
+- resident memory: before a widget, after its compile, after 32 cached;
+- compile time of the sample widget and of a 64 KiB stress widget, cold and warm;
+- draw time per frame at Part Edit's pane size and at a full page, at 1280 by 720 and scale 1.55, while a
+  Performance plays (the audio path's own deadline counters must not move);
+- the offscreen option's copy cost per frame.
+
+The numbers go into this section. Gates proposed (the owner may change them): a compile under 20 ms, a frame
+under 2 ms for a typical widget, the image within its partition's free space. A product whose numbers do not fit
+builds the shell without the `widgets` feature and draws each widget's fallback, which is why `fallback` is
+required.
+
+### Versioning and compatibility
+
+- The layout format goes to version 2 for `widget` and `tabs`. File formats may change freely until the first public
+  release ([working rules](../../AGENTS.md)); version 1 stays readable anyway, at no cost.
+- The widget API version is separate from the layout format and from Slint's version. A host supports a
+  range of widget API versions; it drops one only with a major release, and the fallback covers any host that
+  lacks it.
+- Slint's language is the risk: a Slint upgrade may refuse or change a file that compiled before. The host pins
+  Slint (as it does), every upgrade re-runs the widget check over a corpus (the example widget, the refused-file
+  tests, and the widgets of the plugins in the official repository), and the installed widgets are checked
+  again on first use after the shell's Slint changed.
+- A plugin version that changes a widget is a new plugin version ([plugin versions move with every binary
+  change](../plugin-porting.md#packages-and-signing)); widget files live in the build, so they move with it.
+
+### Packaging
+
+Widget files live in `Layouts/widgets/` (images in `Layouts/widgets/images/`) beside the build, as layout files
+do, so they are inside the `build` part of an [RFC 0050](0050-packages-with-multiple-part-types.md) package,
+covered by its digest and the publisher's signature, and installed with each plugin version. Identical files
+across the platforms' build parts are one blob (parts are stored by hash), so shipping them in every build costs
+nothing. No new part kind. RFC 0050's limits and path rules apply, and the widget check adds its own above.
+
+### The layout check
+
+`core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2: the
+`widget` element (its fields, its parameter references, a required `fallback` checked as an element, `source`
+inside `Layouts/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
+not compile Slint: `oscairn-plugin-check` runs the Rust widget checker for each `widget` element and reports
+its `FAIL:` lines under the layout file's name and JSON path, as it does now. The widget checker is Rust (new
+components are), lives in `ui/` beside the runtime that shares its loader, allow list and limits, and is built
+into the device image only if the device installs packages itself.
+
+### Upstreaming a widget
+
+A widget that several plugins want becomes vocabulary:
+
+1. Someone opens an issue proposing it, with the widget and the plugins that would use it.
+2. It must be keyed on **standard fields**, never one plugin's parameters: the view's parameters are found by
+   `oscairn.ui` fields (adding fields to `ui.h` in a new draft where needed), like `fm` and `envelope`.
+3. The host implements it as compiled Slint in `ui/slint/` (the widget's source may be the start when its
+   license allows; [open question 2](#open-questions-for-the-owner)), with tests, and adds its name to the
+   `view` names (or a new element kind) in the schema, `layout.cpp` and `layout-file.md`.
+4. Plugins switch their layout to the vocabulary name in their next version and drop the widget file. A host
+   too old to know the name refuses the layout at install and draws the generated editor, as for any unknown
+   view. The host keeps no copy of any plugin's widget.
+
+### The DAW plugin and desktop windows
+
+One renderer, one contract: the Rust UI is embedded in the DAW's window ([RFC 0047](0047-daw-plugin.md)) and
+opens separate windows on the desktop, and both draw layout pages with the same Slint, so a widget is the same
+file drawn the same way in Part Edit on the FANTOM, in a plugin's desktop window and inside a DAW. The scale
+factor comes through `width`, `height` and `Theme`'s density. Step 7 tests that: the example widget in each of the
+three, and the interpreter's file loader in the DAW's process, which must not read the DAW's own files.
+
+## Plugin developer documentation (step 8)
+
+Written for plugin developers, not for the host's contributors, kept current with each step:
+
+- **`docs/plugin-porting.md`**: its "Layout files" section gets "Tabs" (the host places them; the `tabs` block)
+  and "Custom widgets" (when to write one, when to use a vocabulary element, when the plugin's own window), each
+  a short summary that links to the guide below. "The plugin's window" says it is the escape hatch.
+- **`docs/layout-file.md`**: the format reference gains the `widget` element, the `tabs` block, version 2 and the
+  check's new refusals. The schema stays its machine-readable twin.
+- **A new guide, `docs/layout-widgets.md`**: "Writing a widget". The contract (in, out, stops, version), the
+  `@oscairn` library and `Theme`, data feeds and live positions, the allow list and limits, testing a widget with
+  `oscairn-plugin-check` and on the desktop before the device, a checklist (stops cover every bound parameter,
+  labels on every stop, theme colors, a fallback that makes sense, meaning not by color alone), and the
+  upstreaming process.
+- **The example widget**, in the guide and as a test fixture of the check (the host ships no plugin's widget,
+  so the fixture is a generic one): an ADSR curve with four handles, like this sketch, to be completed at step 8
+  with the library's real names.
+
+```slint
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+
+// Bound: values[0..3] = attack, decay, sustain, release.
+export component Adsr inherits OscairnWidget {
+    stops: [
+        { x: 0, y: 0, w: 0.25, h: 1, label: "Attack",  kind: "value", index: 0 },
+        { x: 0.25, y: 0, w: 0.25, h: 1, label: "Decay",   kind: "value", index: 1 },
+        { x: 0.5, y: 0, w: 0.25, h: 1, label: "Sustain", kind: "value", index: 2 },
+        { x: 0.75, y: 0, w: 0.25, h: 1, label: "Release", kind: "value", index: 3 },
+    ];
+    property <length> seg: self.width / 4;
+    property <length> ax: values[0] * seg;
+    property <length> dx: ax + values[1] * seg;
+    property <length> sy: (1 - values[2]) * self.height;
+    property <length> rx: dx + seg + values[3] * seg;
+    Path {
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: 0; y: root.height / 1px; }
+        LineTo { x: root.ax / 1px; y: 0; }
+        LineTo { x: root.dx / 1px; y: root.sy / 1px; }
+        LineTo { x: (root.dx + root.seg) / 1px; y: root.sy / 1px; }
+        LineTo { x: root.rx / 1px; y: root.height / 1px; }
+    }
+    Text { x: 4px; y: 4px; color: Theme.ink; font-size: Theme.small;
+           text: root.focused >= 0 ? root.texts[root.focused] : ""; }
+}
+```
+
+- **Drift tests:** the guide's contract tables are checked against the library file (`@oscairn/widget-1.slint`)
+  by a test that fails when a property or callback is added or renamed without the guide, as the plugins'
+  parameter documentation is checked ([working rules](../../AGENTS.md)); the example widget is compiled and
+  checked by the widget checker in CI.
+- **The SDK template** (RFC 0048 step 2) gets a `Layouts/` folder with one layout and the example widget, so a
+  new plugin starts with a working one.
+
+## Measurements
+
+Harness: a scratch Cargo project (not committed) with two binaries on the UI's `Cargo.lock`, Slint 1.18.1 with
+`std`, `compat-1-2`, `renderer-software` and `unstable-fontique-011`, the UI's release profile. `base` creates a
+compiled component on a `MinimalSoftwareWindow`; `interp` compiles a widget file with
+`slint_interpreter::Compiler::build_from_source` *n* times, creates an instance, and renders 200 frames at 400 by
+200 into an RGB565 buffer, changing a bound value each frame. The widget is the 2.3 KB envelope sketch above
+with fixed tokens in place of the library.
+
+| | macOS arm64 (M5 Ultra) | Linux arm64 (Docker on the same Mac) |
+| --- | --- | --- |
+| `base`, stripped | 5,676,816 bytes | 5,837,632 bytes |
+| `interp`, stripped | 12,893,152 bytes (+7.2 MB) | 13,834,616 bytes (+8.0 MB) |
+| compile, fresh process | 2.0–2.2 ms (26 ms once, first run after the build) | 3.5–6 ms (15 ms once) |
+| compile, warm (median of 30) | 1.3–1.4 ms | 1.4–1.5 ms |
+| instance | 0.08–0.11 ms | 0.3–0.8 ms |
+| frame, 400×200 (median of 200; first) | 0.06 ms; 5–6 ms | 0.06 ms; 1.2–3.3 ms |
+| resident size, `base` / `interp` | 13.7 MB / 26–28 MB | not measured |
+
+Hostile files, run through the same harness: a recursive function and a binding loop are refused at compile
+(reported as binding loops); `import` of `/etc/passwd` made the default loader read and parse it (refused only
+because it is not Slint), which is why the host installs its own loader. A repeater over a literal two million
+compiled in 1.6 ms; its instantiation and drawing were not measured properly (the harness did not draw it), so
+the limit on repeaters above is a proposal, and step 1 tests it.
+
+Not measured: anything on the FANTOM; the embedding options; the compiler's memory after it is dropped.
+
+## Alternatives considered
+
+- **WASM draw lists.** A plugin ships a WebAssembly module that turns values into a list of shapes the host
+  draws. Real code, well sandboxed (fuel and memory limits stop it), portable. But the host would design and keep
+  a drawing API, text measurement, hit testing, focus and theming for it, all of which Slint already has; a
+  runtime costs several megabytes (an optimizing one) or is slow (an interpreter); and the author writes a
+  program for what is mostly a picture. The math that would justify code is what plugin-computed feeds give,
+  from the plugin itself. Kept in mind if widgets need logic the language lacks.
+- **Bitmaps the plugin renders.** The plugin draws pixels into shared memory and the host shows them. No theme,
+  no density (the plugin must render at every scale), no focus or accessibility from the host, and the drawing
+  runs in the worker, beside the plugin's audio, on its main thread. It also differs per platform in practice.
+  Rejected.
+- **Web views.** Hundreds of megabytes resident and a large attack surface on the device; already ruled out by
+  [RFC 0048](0048-plugin-sdk.md#1-how-a-plugins-ui-runs-on-a-device). A plugin that wants one uses its own UI
+  module.
+- **A data-only widget format** ((c) above): a second drawing language beside a restricted Slint that already
+  is declarative. Dropped for now.
+- **Only the vocabulary, growing it on request.** The host would hold every plugin's picture, against decision
+  2, and every new widget would wait for a host release.
+
+## Risks
+
+- **Slint's embedding API and internals.** The container is experimental and the allow list reads internal
+  compiler structures. Both are pinned, tested, and part of every Slint upgrade; step 1 picks the path with the
+  least of it.
+- **The shell's process runs third-party markup.** The allow list, the loader, the limits, the child-process
+  check and the run-time fallback are the defense; a Slint bug that crashes on a checked file would still take
+  the shell down, so a widget that crashed the check once is never loaded in the shell.
+- **Device size and memory**, until step 1 measures them; the `widgets` feature and the fallbacks are the way
+  out for a product.
+- **Licensing of widget files**: a `.slint` file is the author's text compiled by Slint inside an AGPL program
+  that uses Slint under GPLv3. Whether that places any obligation on the widget's author is unverified (no
+  lawyer's reading); it is the author's own file, not Slint's or Oscairn's code, and it is not linked into a
+  binary of theirs. See [open question 2](#open-questions-for-the-owner).
+
+## Open questions for the owner
+
+1. **A plugin's placement and the person's setting.** When a person sets Tab placement to a fixed value and a
+   plugin's layout places its tabs itself, which wins? Proposed: the person's fixed setting wins for the first
+   level only; the plugin's deeper levels keep their placement.
+2. **Licenses for widget files.** Must a widget in a package in the official repository be under an open
+   license (so others can read it and the host can adopt it when upstreamed), or may it be closed? Proposed: any
+   license for the plugin's own package; upstreaming needs one compatible with the host's AGPL.
+3. **The device gates.** Are a compile under 20 ms, a frame under 2 ms and about 8 MB more in the shell binary
+   acceptable on the FANTOM, and may a smaller product leave widgets out and draw fallbacks?
+4. **Three levels of tabs.** Is three levels (16 entries each) enough, or should a plugin be able to nest
+   deeper?
