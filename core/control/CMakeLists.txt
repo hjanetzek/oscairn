@@ -341,6 +341,11 @@ add_executable(oscairn-layout-check tests/layout_check.cpp)
 target_link_libraries(oscairn-layout-check PRIVATE oscairn_control)
 add_test(NAME control-layout-check COMMAND oscairn-layout-check)
 set_tests_properties(control-layout-check PROPERTIES TIMEOUT 60)
+# The document's elements table and the schema name the same elements, and the schema takes a stepper
+# and a range while refusing one without its parameter or high end (docs/layout-file.md).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME control-layout-docs COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/layout_docs.py")
+endif()
 # RFC 0025's CPU estimates: a stall or a burst does not spoil them, and a spoiled one can be forgotten.
 # RFC 0025's admission per core: parallel parts spread over the cores, a chain within one block, uncertain figures allowed.
 add_executable(oscairn-admission-test tests/admission.cpp)

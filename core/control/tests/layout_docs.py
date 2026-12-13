@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The layout format's docs and schema agree (docs/layout-file.md, docs/layout-file.schema.json).
+
+The elements table in the document names every element the schema's enum has, so an element added to
+one and not the other fails here. A layout using a stepper and a range validates; a stepper without a
+parameter and a range without its high end do not. What the schema cannot know -- that a range's ends
+are of one kind, or that a stepper's parameter is a whole number -- is the check's job
+(core/control/src/layout.cpp, tested by layout_check.cpp)."""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[3]
+doc = (root / 'docs/layout-file.md').read_text()
+schema = json.loads((root / 'docs/layout-file.schema.json').read_text())
+
+# The Elements table: its first column names the elements, a cell holding one or more of them.
+table = doc.split('### Elements', 1)[1].split('###', 1)[0]
+named = set()
+for line in table.splitlines():
+    cell = re.match(r'\|\s*(.*?)\s*\|', line)
+    if cell:
+        names = re.findall(r'`([a-z]+)`', cell.group(1))
+        if names and names != ['element']:
+            named.update(names)
+schema_elements = set(schema['$defs']['element']['properties']['element']['enum'])
+assert named == schema_elements, f'docs name {sorted(named)}, the schema {sorted(schema_elements)}'
+
+try:
+    import jsonschema
+except ImportError:
+    if os.environ.get('CI') and sys.platform.startswith('linux'):
+        raise  # Linux CI installs it, so the schema is always checked there
+    print('JSON Schema validator not installed; the docs table still matches the schema')
+    raise SystemExit(0)
+
+jsonschema.Draft202012Validator.check_schema(schema)
+validator = jsonschema.Draft202012Validator(schema)
+base = {'format': 'oscairn.layout', 'version': 1, 'screen': {'mode': 'full', 'min': {'width': 960, 'height': 560}}}
+
+
+def refused(layout):
+    return [e.message for e in validator.iter_errors(layout)]
+
+
+# Both new elements, bound to a part's transpose and its key range (a host layout, as the PART page will be).
+stepper = {'element': 'stepper', 'label': 'Transpose', 'parameter': {'module': 'Part', 'field': '', 'index': 0}}
+range_ = {'element': 'range', 'label': 'Keys',
+          'parameter': {'module': 'Part', 'field': 'keyLow', 'index': 1},
+          'high': {'module': 'Part', 'field': 'keyHigh', 'index': 1}}
+good = {**base, 'pages': [{'id': 'p', 'title': 'Part', 'elements': [stepper, range_]}]}
+assert refused(good) == [], refused(good)
+
+assert refused({**base, 'pages': [{'id': 'p', 'title': 'Part', 'elements': [{'element': 'stepper'}]}]}), \
+    'a stepper without a parameter is refused'
+assert refused({**base, 'pages': [{'id': 'p', 'title': 'Part',
+                                   'elements': [{'element': 'range', 'parameter': range_['parameter']}]}]}), \
+    'a range without its high end is refused'
+assert refused({**base, 'pages': [{'id': 'p', 'title': 'Part',
+                                   'elements': [{'element': 'range', 'high': range_['high']}]}]}), \
+    'a range without its low end is refused'
+
+print('PASSED')

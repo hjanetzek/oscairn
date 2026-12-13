@@ -22,6 +22,8 @@ namespace
 
     // oscairn.ui's fields (core/clap-ext/include/oscairn-clap/ui.h), as the layout's "field" names.
     constexpr uint32_t F_ATTACK = 2, F_OPERATOR_LEVEL = 98, F_RATIO = 99, F_ALGORITHM = 96;
+    // The key and velocity map fields (ui.h): a range pairs two of one kind.
+    constexpr uint32_t F_KEY_LOW = 64, F_KEY_HIGH = 65, F_VELOCITY_LOW = 66, F_VELOCITY_HIGH = 67;
 
     Control::ParamInfo param(uint32_t id, const char* module, uint32_t field, uint32_t index)
     {
@@ -88,6 +90,41 @@ int main()
         R"(]}]})";
     const std::string good = layoutError(valid, "panel.json", ps);
     check(good.empty(), "a valid layout passes" + (good.empty() ? "" : ": " + good));
+
+    // A stepper and a range (#531): a whole-number value between minus and plus, and one lane for a
+    // parameter pair. The check knows the plugin's parameters, so it refuses a stepper on a value that
+    // is not whole, a range with one end, the same parameter twice, and ends of different kinds.
+    {
+        auto part = ps;
+        Control::ParamInfo transpose = param(200, "Part", 0, 0);
+        transpose.name = "Transpose"; transpose.minimum = -48; transpose.maximum = 48; transpose.stepped = true;
+        part.push_back(transpose);
+        part.push_back(param(201, "Part", F_KEY_LOW, 1));
+        part.push_back(param(202, "Part", F_KEY_HIGH, 1));
+        part.push_back(param(203, "Part", F_VELOCITY_LOW, 1));
+        part.push_back(param(204, "Part", F_VELOCITY_HIGH, 1));
+        const auto err = [&](const std::string& element) { return layoutError(layout(element), "widgets.json", part); };
+        const std::string keys = ref("Part", "keyLow", "1"), velocities = ref("Part", "velocityLow", "1");
+        const std::string highKey = ref("Part", "keyHigh", "1"), highVelocity = ref("Part", "velocityHigh", "1");
+        check(err(R"({"element":"stepper","label":"Transpose","parameter":{"module":"Part","field":"","index":0}})").empty(),
+              "a stepper on a whole-number parameter passes");
+        check(err(R"({"element":"range","label":"Keys","parameter":)" + keys + R"(,"high":)" + highKey + "}").empty(),
+              "a key range passes");
+        check(err(R"({"element":"range","label":"Velocity","parameter":)" + velocities + R"(,"high":)" + highVelocity + "}").empty(),
+              "a velocity range passes");
+        check(err(R"({"element":"stepper","label":"T"})").find("parameter reference is not an object") != std::string::npos,
+              "a stepper without a parameter is refused");
+        check(err(R"({"element":"stepper","label":"T","parameter":)" + ref("Master", "", "0") + "}").find("a stepper needs a whole-number parameter") != std::string::npos,
+              "a stepper on a continuous parameter is refused");
+        check(err(R"({"element":"range","label":"Keys","parameter":)" + keys + "}").find("needs a \"high\"") != std::string::npos,
+              "a range without its high end is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + velocities + "}").find("a range's low and high ends are of different kinds") != std::string::npos,
+              "a range of a key and a velocity is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + keys + "}").find("a range's ends are the same parameter") != std::string::npos,
+              "a range with one parameter at both ends is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + highKey + R"(,"low":)" + keys + "}").find("is a field the format does not define for a range") != std::string::npos,
+              "a range's field the format does not define is refused");
+    }
 
     // Each kind of error is refused, naming the file, the JSON path and the problem.
     const auto expect = [&](const std::string& text, const char* file, const char* sub) {

@@ -96,6 +96,8 @@ plugin declares.
 | --- | --- | --- |
 | `knob`, `slider`, `switch`, `list` | `parameter` (+ optional `label`) | a control of the parameter |
 | `drawbar` | `parameter` (+ optional `label`) | a vertical drawbar, as on an organ: a column pulled **down** for more, its minimum at the top and its maximum at the bottom, the fill running down from the top to the handle; `label` names it (an organ's footage, `16'`). Give it a `place` taller than it is wide; a row of them side by side is a drawbar set |
+| `stepper` | `parameter` (+ optional `label`) | a whole-number parameter's value between a minus and a plus button; a tap on either steps it by one, a long press repeats, and the dial or screen knobs step it too |
+| `range` | `parameter` (the low end), `high` (the high end) (+ optional `label`) | one thin lane with two draggable ends for a parameter pair (a key range, a velocity range); the dial moves the end a press chose, and the low end never passes the high; its text at the right reads the pair, keys as notes (`C-1–G9`) and other pairs as plain numbers |
 | `label` | (optional `text`) | static text |
 | `image` | `source` | an image from the package |
 | `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
@@ -138,7 +140,7 @@ shown only while the selected row of table `ops` is one of `rows` (each from 1 t
 - `waveform` — a waveform (`OSCAIRN_ICON_*`).
 
 A host draws a view where the parameter's tile is, beside the tiles; the elements (`knob`, `slider`,
-`drawbar`, `switch`, `list`) are how the host shows a parameter, the rich views how it shows a whole
+`drawbar`, `switch`, `list`, `stepper`, `range`) are how the host shows a parameter, the rich views how it shows a whole
 family of them.
 
 ## A physical control waiting to take over
@@ -204,12 +206,14 @@ the JSON path and the problem, when:
 - `screen` is missing, `screen.mode` is not `full` or `compact`, or `screen.min` has a `width` or
   `height` below one;
 - `pages` is empty or missing, or a page has no `elements`;
-- an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `label`, `image`,
-  `table`, `detail`, `view`;
+- an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `range`, `label`,
+  `image`, `table`, `detail`, `view`;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
   index, or (with `{i}`) one of the table's rows misses it; more than one parameter has that
   module, field and index; or an `{ "id" }` reference has other members or an id the plugin lacks;
+- a `stepper` names a parameter that is not a whole-number one, or a `range` misses its `high` end, has the same
+  parameter at both ends, or pairs ends of different kinds (a key field with a velocity field);
 - a `view` names a rich view other than `fm`, `envelope`, `keymap` or `waveform`;
 - a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, or a `detail` points to
   a `from` that is no table on the page;
