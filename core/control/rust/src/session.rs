@@ -21,6 +21,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Order
 use std::sync::Arc;
 
 mod parts;
+mod undo;
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
@@ -112,7 +113,7 @@ fn curve_of(n: u8) -> TempoCurve {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum WireKind {
     Audio,
     Notes,
@@ -200,7 +201,7 @@ impl Default for Wire {
 }
 
 /// One pad's assignment (pads.h's PadAssignment).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Pad {
     pub note: u8,
     pub channel: i8,   // 0..15, or -1: the player's channel
@@ -209,7 +210,7 @@ pub struct Pad {
 }
 
 /// Which note each pad plays: eight banks of 16 (pads.h's PadMap).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct PadMap {
     pub bank: u8,
     pub banks: [[Pad; PADS]; PAD_BANKS],
@@ -279,6 +280,15 @@ pub struct Session {
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
+    // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
+    undo: Vec<undo::Step>,
+    redo: Vec<undo::Step>,
+    baseline: Option<Arc<undo::Model>>,
+    quiet: u32,
+    mergeable: bool,
+    grouping: u32,
+    grouped: Vec<undo::ParameterChange>,
+    group_label: String,
 }
 
 /// The audio thread's Session.
@@ -393,7 +403,7 @@ impl Session {
             merged: vec![Event::default(); capacity].into_boxed_slice(),
             merged_sources: vec![0; capacity].into_boxed_slice(),
         };
-        Ok(Session {
+        let mut session = Session {
             rate,
             frames,
             graph,
@@ -422,7 +432,17 @@ impl Session {
             info_revision: 0,
             info_reserved: 0,
             pads: PadMap::default(),
-        })
+            undo: Vec::new(),
+            redo: Vec::new(),
+            baseline: None,
+            quiet: 0,
+            mergeable: false,
+            grouping: 0,
+            grouped: Vec::new(),
+            group_label: String::new(),
+        };
+        session.baseline = Some(Arc::new(session.model()));
+        Ok(session)
     }
 
     /// The audio thread's half, once.
@@ -660,12 +680,13 @@ impl Session {
     }
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
-    // shortcut: no controls, live-only edits, modulation or undo steps yet; they come with their sections.
+    // shortcut: no controls, live-only edits or modulation yet; they come with their sections.
     pub fn commit(&mut self) -> Result<(), String> {
         self.graph.commit(false).map_err(|r| r.0.to_owned())?;
         self.staged = false;
         self.revision += 1;
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        self.record(); // the edits up to a commit are one step
         Ok(())
     }
     /// Whether there are edits since the last commit.
@@ -684,6 +705,9 @@ impl Session {
     pub fn service(&mut self) {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
+        if !self.staged {
+            self.record(); // changes that need no commit (pads) are steps too
+        }
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
@@ -823,9 +847,9 @@ impl Session {
         }
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
     }
-    /// Session::setParameter (applyParameter): clamped to its range and stepped, then queued. False: the queue is full.
-    // shortcut: no undo steps yet (undo.cpp's record, beginStep and endStep); they come with undo (PR 5).
-    pub fn set_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<bool, String> {
+    /// Session::applyParameter: clamped to its range and stepped, then queued; not an edit. False: the queue is full.
+    /// Also the value applied.
+    fn apply_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<(bool, f64), String> {
         let p = self.find_parameter(node, param)?;
         if !value.is_finite() || p.flags & CLAP_PARAM_IS_READONLY != 0 {
             return Err("parameter value must be finite and parameter writable".into());
@@ -834,7 +858,7 @@ impl Session {
         if p.flags & CLAP_PARAM_IS_STEPPED != 0 {
             value = value.trunc();
         }
-        Ok(self.queue(node, param, ChangeKind::Value, value, true))
+        Ok((self.queue(node, param, ChangeKind::Value, value, true), value))
     }
     /// Session::parameterGesture: a gesture's start or end, queued with the values.
     pub fn parameter_gesture(&mut self, node: u32, param: u32, begin: bool) -> Result<bool, String> {

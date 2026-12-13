@@ -1,4 +1,5 @@
-//! A plugin taken out is freed once the plan that played it is let go (setlist_change.cpp's heldRemoved check, #599).
+//! A plugin taken out is freed once the plan that played it and the undo history let it go (setlist_change.cpp's
+//! heldRemoved check, #599).
 use oscairn_control::session::{Session, GRAPH_INPUT, GRAPH_OUTPUT};
 
 #[test]
@@ -27,6 +28,9 @@ fn removed_plugin_freed_once_rung_out() -> Result<(), String> {
     session.commit()?;
     assert_eq!(session.graph().held_removed(), 1, "held while the old plan may still play it");
     render(&mut session);
-    assert_eq!(session.graph().held_removed(), 0, "freed once the old plan is let go");
+    assert_eq!(session.graph().held_removed(), 1, "held while the undo history holds it (undo.cpp)");
+    session.clear_history(); // as a Performance change clears it
+    render(&mut session);
+    assert_eq!(session.graph().held_removed(), 0, "freed once the old plan and the history let it go");
     Ok(())
 }

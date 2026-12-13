@@ -512,6 +512,20 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
             Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
         }
+        "edit.undo" | "edit.redo" | "edit.history" => {
+            // An edit that needs no commit is a step when the history is answered, not at the tick.
+            let done = match method {
+                "edit.undo" => session.undo().map(drop),
+                "edit.redo" => session.redo().map(drop),
+                _ => {
+                    session.record_edits();
+                    Ok(())
+                }
+            };
+            done.map_err(|_| Failure::new(-32603, "Internal error"))?; // the C++'s uncaught exception
+            let (undo, redo) = session.history();
+            Ok(format!(r#"{{"undo":{},"redo":{}}}"#, json::quote(&undo), json::quote(&redo)))
+        }
         "pads.get" => {
             fields(p, &[])?;
             Ok(pads_json(session.pad_map()))
@@ -709,6 +723,16 @@ fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> 
         }
         changes.push((n, id, value));
     }
+    if !set {
+        return set_values(session, changes, false);
+    }
+    session.begin_step(); // the values of one request are one step to undo
+    let done = set_values(session, changes, true);
+    session.end_step();
+    done
+}
+
+fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -> Result<String> {
     let mut values = Vec::new();
     for (n, id, value) in changes {
         if set && !session.set_parameter(n, id, value).map_err(|e| invalid(&e))? {
