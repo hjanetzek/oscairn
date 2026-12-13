@@ -115,6 +115,9 @@ pub enum WireKind {
     Notes,
 }
 
+/// One channel's route by its ends (node, port, channel each) and its live gain slots, as compileWires keys them.
+type RouteKey = ((u32, u32, u32, u32, u32, u32), [u8; 4]);
+
 /// A user wire (parts.h's Wire, the fields a user wire made by a connection call has so far).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wire {
@@ -124,6 +127,8 @@ pub struct Wire {
     pub to: u32,
     pub from_port: u32,
     pub to_port: u32,
+    /// Explicit channel pairs (from, to); none follows the channel rules.
+    pub channels: Vec<(u32, u32)>,
     pub level: f64,
     pub pan: f64,
     pub connected: bool,
@@ -144,6 +149,8 @@ pub struct Session {
     audio: Option<SessionAudio>,
     shared: Arc<Shared>,
     nodes: BTreeMap<u32, String>,
+    // Edits since the last commit (Session::staged_).
+    staged: bool,
     wires: Vec<Wire>,
     next_wire: u32,
     active_outputs: BTreeMap<u32, u64>,
@@ -209,7 +216,16 @@ fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
 /// An audio wire's channel pairs and gains (parts.cpp's pairs), or none when the ports do not fit.
 fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
     let (n, m) = (channels_of(graph, w.from, w.from_port, false)?, channels_of(graph, w.to, w.to_port, true)?);
-    let mut result = if n == m {
+    let mut result = if !w.channels.is_empty() {
+        let mut list = Vec::with_capacity(w.channels.len());
+        for &(a, b) in &w.channels {
+            if a >= n || b >= m {
+                return None;
+            }
+            list.push((a, b, 1.0));
+        }
+        list
+    } else if n == m {
         (0..n).map(|c| (c, c, 1.0)).collect()
     } else if n == 1 && m == 2 {
         vec![(0, 0, 1.0), (0, 1, 1.0)]
@@ -273,6 +289,7 @@ impl Session {
             audio: Some(audio),
             shared,
             nodes: BTreeMap::new(),
+            staged: false,
             wires: Vec::new(),
             next_wire: 1,
             active_outputs: BTreeMap::new(),
@@ -318,17 +335,44 @@ impl Session {
 
     /// Session::add (addInstance): a plugin as a node of its own.
     // shortcut: no instance sharing (OSCAIRN_SHARING=memory) and no memory budget yet; they come with their sections.
-    pub fn add(&mut self, name: &str, path: &str) -> Result<u32, String> {
+    pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
         if !name.is_empty() && self.nodes.values().any(|n| n == name) {
             return Err(format!("duplicate node name: {name}"));
         }
-        let id = self.graph.add(path, "")?;
+        let id = self.graph.add(path, plugin_id)?;
         self.nodes.insert(id, name.to_owned());
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
             self.observed.extend(values);
         }
+        self.staged = true;
         Ok(id)
+    }
+
+    /// Session::dropNode: the node out of the graph and everything kept of it.
+    fn drop_node(&mut self, node: u32) {
+        self.graph.remove(node);
+        self.nodes.remove(&node);
+        self.output_drops.remove(&node);
+        self.parameter_revisions.remove(&node);
+        self.value_revisions.remove(&node);
+        let gone: usize = self.pending.iter().filter(|((n, _), _)| *n == node).map(|(_, q)| q.len()).sum();
+        self.command_count -= gone;
+        self.pending.retain(|(n, _), _| *n != node);
+        self.observed.retain(|(n, _), _| *n != node);
+    }
+
+    /// Session::editWires: an edit of the wires compiled into the graph; one that fails leaves them as they were.
+    fn edit_wires<T>(&mut self, edit: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+        let kept = self.wires.clone();
+        match edit(self).and_then(|t| self.sync_wires().map(|()| t)) {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                self.wires = kept;
+                let _ = self.sync_wires();
+                Err(e)
+            }
+        }
     }
 
     /// Session::connectPorts for a user wire; the wires compiled into the graph, staged.
@@ -346,13 +390,10 @@ impl Session {
                 }
             }
         }
-        let kept = self.wires.clone();
-        self.wires.push(wire);
-        if let Err(e) = self.sync_wires() {
-            self.wires = kept;
-            let _ = self.sync_wires();
-            return Err(e);
-        }
+        self.edit_wires(|s| {
+            s.wires.push(wire);
+            Ok(())
+        })?;
         self.next_wire += 1;
         Ok(self.next_wire - 1)
     }
@@ -362,7 +403,19 @@ impl Session {
         if self.wires.iter().any(|w| w.kind == WireKind::Notes && w.from == from && w.to == to) {
             return Ok(());
         }
-        self.connect_wire(Wire { id: 0, kind: WireKind::Notes, from, to, from_port: 0, to_port: 0, level: 1.0, pan: 0.0, connected: true }).map(|_| ())
+        self.connect_wire(Wire {
+            id: 0,
+            kind: WireKind::Notes,
+            from,
+            to,
+            from_port: 0,
+            to_port: 0,
+            channels: Vec::new(),
+            level: 1.0,
+            pan: 0.0,
+            connected: true,
+        })
+        .map(|_| ())
     }
 
     /// Session::connectAudio(from, to): a user audio wire from the source's main output to the destination's main input.
@@ -375,18 +428,111 @@ impl Session {
             return Err(if exists(to) { "the destination has no audio inputs" } else { "no such destination node" }.into());
         }
         let (from_port, to_port) = (main_port(&self.graph, from, false)?, main_port(&self.graph, to, true)?);
-        self.connect_wire(Wire { id: 0, kind: WireKind::Audio, from, to, from_port, to_port, level: 1.0, pan: 0.0, connected: true }).map(|_| ())
+        self.connect_wire(Wire { id: 0, kind: WireKind::Audio, from, to, from_port, to_port, channels: Vec::new(), level: 1.0, pan: 0.0, connected: true })
+            .map(|_| ())
+    }
+
+    /// Session::removePairs: the channel pairs of `c` taken out of every wire carrying them; a wire on the channel rules
+    /// becomes explicit first, and one left with none goes.
+    fn remove_pairs(&mut self, c: &Connection) {
+        let gone = |p: &(u32, u32)| p.0.wrapping_sub(c.from.2) < c.channels && p.1.wrapping_sub(c.to.2) == p.0.wrapping_sub(c.from.2);
+        for i in 0..self.wires.len() {
+            let Some(w) = self.wires.get(i) else { break };
+            if w.kind != WireKind::Audio || (w.from, w.from_port) != (c.from.0, c.from.1) || (w.to, w.to_port) != (c.to.0, c.to.1) {
+                continue;
+            }
+            let explicit = if w.channels.is_empty() { pairs(&self.graph, w).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
+            if let Some(w) = self.wires.get_mut(i) {
+                if let Some(list) = explicit {
+                    w.channels = list;
+                }
+                w.channels.retain(|p| !gone(p));
+                if w.channels.is_empty() {
+                    w.id = 0; // emptied
+                }
+            }
+        }
+        self.wires.retain(|w| w.kind != WireKind::Audio || w.id != 0);
+    }
+
+    /// Session::connectAudio(AudioConnection): a user wire on explicit channel pairs; reconnecting pairs replaces their gain.
+    pub fn connect_route(&mut self, c: &Connection) -> Result<(), String> {
+        if c.channels == 0 || c.channels > graph::MAX_AUDIO_CHANNELS || !c.gain.is_finite() {
+            return Err("invalid audio connection".into());
+        }
+        let channels = (0..c.channels).map(|i| (c.from.2.wrapping_add(i), c.to.2.wrapping_add(i))).collect();
+        let mut w = Wire {
+            id: 0,
+            kind: WireKind::Audio,
+            from: c.from.0,
+            to: c.to.0,
+            from_port: c.from.1,
+            to_port: c.to.1,
+            channels,
+            level: c.gain,
+            pan: 0.0,
+            connected: true,
+        };
+        if pairs(&self.graph, &w).is_none() {
+            return Err("no such audio port or channel range".into());
+        }
+        self.edit_wires(|s| {
+            s.remove_pairs(c);
+            w.id = s.next_wire;
+            s.next_wire += 1;
+            s.wires.push(w);
+            Ok(())
+        })
+    }
+    /// Session::disconnectAudio(AudioConnection).
+    pub fn disconnect_route(&mut self, c: &Connection) -> Result<(), String> {
+        self.edit_wires(|s| {
+            s.remove_pairs(c);
+            Ok(())
+        })
+    }
+    /// Session::disconnectAudio(from, to) and disconnectNotes: every wire of the kind between the two.
+    pub fn disconnect(&mut self, kind: WireKind, from: u32, to: u32) -> Result<(), String> {
+        self.edit_wires(|s| {
+            s.wires.retain(|w| !(w.kind == kind && w.from == from && w.to == to));
+            Ok(())
+        })
+    }
+
+    /// Session::remove: a node and its wires; with `reconnect`, each user wire into it joined to each of the same kind out.
+    // shortcut: no parts, splits, macros or scenes yet to take the node out of; they come with their sections.
+    pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        self.edit_wires(|s| {
+            if reconnect {
+                let mut joined = Vec::new();
+                for i in s.wires.iter().filter(|w| w.to == node) {
+                    for o in s.wires.iter().filter(|w| w.from == node && w.kind == i.kind) {
+                        joined.push(Wire { id: 0, to: o.to, to_port: o.to_port, channels: Vec::new(), ..i.clone() });
+                    }
+                }
+                for mut w in joined {
+                    w.id = s.next_wire;
+                    s.next_wire += 1;
+                    s.wires.push(w);
+                }
+            }
+            s.wires.retain(|w| w.from != node && w.to != node);
+            s.drop_node(node);
+            Ok(())
+        })
     }
 
     /// Session::syncWires (compileWires) for user wires: each audio wire's pairs at its level, into the main output
-    /// through the master's live gains; each note wire passing every note. Then the master's gains written and each
-    /// plugin told which outputs it plays.
-    // shortcut: no parts, faders, sends, solo, mute or zones yet, and no wire is removed, so nothing is disconnected;
-    // they come with the parts section (PR 4).
+    /// through the master's live gains; each note wire passing every note. Routes and note connections no wire makes
+    /// any more are disconnected. Then the master's gains written and each plugin told which outputs it plays.
+    // shortcut: no parts, faders, sends, solo, mute, zones or disabled nodes yet; they come with the parts section.
     fn sync_wires(&mut self) -> Result<(), String> {
         let main_out = |w: &Wire, g: &Graph| w.to == GRAPH_OUTPUT && g.output_ports().first().is_some_and(|p| p.id == w.to_port);
         let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
-        let mut audio: BTreeMap<((u32, u32, u32, u32, u32, u32), [u8; 4]), f64> = BTreeMap::new();
+        let mut audio: BTreeMap<RouteKey, f64> = BTreeMap::new();
         let mut notes = Vec::new();
         for w in &mut self.wires {
             if w.kind == WireKind::Notes {
@@ -407,15 +553,35 @@ impl Session {
                 *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), slots)).or_insert(0.0) += w.level * gain;
             }
         }
-        let present = self.graph.audio_routes();
-        for (&((fnode, fport, fch, tnode, tport, tch), live), &gain) in &audio {
-            let had = present.iter().any(|r| r.from == (fnode, fport, fch) && r.to == (tnode, tport, tch) && r.live == live && r.gain == gain);
-            if !had {
-                let c = Connection { from: (fnode, fport, fch), to: (tnode, tport, tch), channels: 1, gain, live };
-                self.graph.connect_audio(&c).map_err(|r| r.0.to_owned())?;
+        let mut existing = BTreeMap::new();
+        for r in self.graph.audio_routes() {
+            for i in 0..r.channels {
+                existing.insert(((r.from.0, r.from.1, r.from.2 + i, r.to.0, r.to.1, r.to.2 + i), r.live), r.gain);
+            }
+        }
+        let connection = |&((fnode, fport, fch, tnode, tport, tch), live): &RouteKey, gain: f64| Connection {
+            from: (fnode, fport, fch),
+            to: (tnode, tport, tch),
+            channels: 1,
+            gain,
+            live,
+        };
+        for (k, &gain) in &existing {
+            if !audio.contains_key(k) {
+                self.graph.disconnect_route(&connection(k, gain)).map_err(|r| r.0.to_owned())?;
+            }
+        }
+        for (k, &gain) in &audio {
+            if existing.get(k) != Some(&gain) {
+                self.graph.connect_audio(&connection(k, gain)).map_err(|r| r.0.to_owned())?;
             }
         }
         let connected = self.graph.note_connections();
+        for &(from, to) in &connected {
+            if !notes.contains(&(from, to)) {
+                self.graph.disconnect_notes(from, to);
+            }
+        }
         for (from, to) in notes {
             if !connected.contains(&(from, to)) {
                 self.graph.connect_notes(from, to, &[]).map_err(|r| r.0.to_owned())?;
@@ -425,6 +591,7 @@ impl Session {
         self.graph.set_live_gain(MASTER_SLOTS[0], 1.0, true);
         self.graph.set_live_gain(MASTER_SLOTS[1], 1.0, true);
         self.tell_active_outputs();
+        self.staged = true;
         Ok(())
     }
 
@@ -460,9 +627,14 @@ impl Session {
     // shortcut: no controls, live-only edits, modulation or undo steps yet; they come with their sections.
     pub fn commit(&mut self) -> Result<(), String> {
         self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        self.staged = false;
         self.revision += 1;
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         Ok(())
+    }
+    /// Whether there are edits since the last commit.
+    pub fn staged(&self) -> bool {
+        self.staged
     }
     /// The graph's revision, which each commit moves on.
     pub fn revision(&self) -> u64 {

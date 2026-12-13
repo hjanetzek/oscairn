@@ -8,6 +8,7 @@ use crate::json::{self, Value};
 use crate::session::{Change, ChangeKind, Session};
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
+use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
@@ -475,6 +476,41 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             fields(p, &[])?;
             Ok(graph_json(session))
         }
+        "graph.add" => {
+            fields(p, &["name", "path", "pluginId"])?;
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let path = string(p.member("path"))?;
+            let plugin = if p.member("pluginId").is_some() { string(p.member("pluginId"))? } else { "" };
+            if path.is_empty() || path.contains('\0') {
+                return Err(invalid("Invalid plugin path"));
+            }
+            // Session::add's invalid_argument: a name taken.
+            if !name.is_empty() && session.node_id(name).is_some() {
+                return Err(invalid(&format!("duplicate node name: {name}")));
+            }
+            let id = session.add(name, path, plugin).map_err(|e| Failure::new(-32004, &e))?;
+            Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "graph.remove" => {
+            fields(p, &["node", "userWires"])?;
+            let mut reconnect = false;
+            if p.member("userWires").is_some() {
+                match string(p.member("userWires"))? {
+                    "reconnect" => reconnect = true,
+                    "remove" => {}
+                    _ => return Err(invalid("userWires is remove or reconnect")),
+                }
+            }
+            let n = node(session, p.member("node"))?;
+            session.remove(n, reconnect).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "graph.connect" | "graph.disconnect" => graph_connect(session, p, method == "graph.connect"),
+        "graph.commit" => {
+            fields(p, &[])?;
+            session.commit().map_err(|e| Failure::new(-32003, &e))?;
+            Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
+        }
         "pads.get" => {
             fields(p, &[])?;
             Ok(pads_json())
@@ -511,10 +547,17 @@ const TOPICS: [&str; 7] = ["params.changed", "transport", "graph.changed", "stat
 
 /// A node by its name or ID (json_rpc.cpp's node): -32001 when there is none.
 fn node(session: &Session, v: Option<&Value>) -> Result<u32> {
+    lookup(session, v, false)
+}
+/// A node, or with `endpoint` the graph's own input or output too.
+fn lookup(session: &Session, v: Option<&Value>, endpoint: bool) -> Result<u32> {
     let id = match v {
         Some(Value::String(name)) => session.node_id(name).ok_or_else(|| Failure::new(-32001, "Unknown node"))?,
         _ => integer(v, u32::MAX)?,
     };
+    if endpoint && (id == crate::session::GRAPH_INPUT || id == crate::session::GRAPH_OUTPUT) {
+        return Ok(id);
+    }
     if !session.graph().contains(id) {
         return Err(Failure::new(-32001, "Unknown node"));
     }
@@ -723,8 +766,9 @@ fn graph_json(session: &mut Session) -> String {
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
     let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
     format!(
-        r#"{{"revision":{},"staged":false,"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":[],"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":[],"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
         session.revision(),
+        session.staged(),
         crate::session::GRAPH_INPUT,
         crate::session::GRAPH_OUTPUT,
         join(&outputs),
@@ -733,16 +777,53 @@ fn graph_json(session: &mut Session) -> String {
         join(&wires)
     )
 }
+/// graph.connect and graph.disconnect: a user wire between two nodes' main ports, or on explicit channel pairs.
+fn graph_connect(session: &mut Session, p: &Value, connect: bool) -> Result<String> {
+    use crate::session::WireKind;
+    fields(p, &["kind", "from", "to", "fromPort", "fromChannel", "toPort", "toChannel", "channels", "gain"])?;
+    let kind = string(p.member("kind"))?;
+    if kind != "audio" && kind != "notes" {
+        return Err(invalid("Unknown connection kind"));
+    }
+    let (from, to) = (lookup(session, p.member("from"), true)?, lookup(session, p.member("to"), true)?);
+    let explicit = ["fromPort", "fromChannel", "toPort", "toChannel", "channels", "gain"].iter().any(|f| p.member(f).is_some());
+    if explicit && kind != "audio" {
+        return Err(invalid("Port/channel routing requires an audio connection"));
+    }
+    let done = if explicit {
+        let (from_port, from_channel) = (integer(p.member("fromPort"), u32::MAX)?, integer(p.member("fromChannel"), u32::MAX)?);
+        let (to_port, to_channel) = (integer(p.member("toPort"), u32::MAX)?, integer(p.member("toChannel"), u32::MAX)?);
+        let channels = if p.member("channels").is_some() { integer(p.member("channels"), u32::MAX)? } else { 1 };
+        let gain = if p.member("gain").is_some() { number(p.member("gain"))? } else { 1.0 };
+        let c = Connection { from: (from, from_port, from_channel), to: (to, to_port, to_channel), channels, gain, live: [0; 4] };
+        if connect {
+            session.connect_route(&c)
+        } else {
+            session.disconnect_route(&c)
+        }
+    } else {
+        let kind = if kind == "audio" { WireKind::Audio } else { WireKind::Notes };
+        match (connect, kind) {
+            (true, WireKind::Audio) => session.connect_audio(from, to),
+            (true, WireKind::Notes) => session.connect_notes(from, to),
+            (false, _) => session.disconnect(kind, from, to),
+        }
+    };
+    done.map_err(|e| Failure::new(-32003, &e))?;
+    Ok(r#"{"accepted":true}"#.to_owned())
+}
+
 /// A user wire as graph.get writes it (json_rpc.cpp's wireJson).
 fn wire_json(w: &crate::session::Wire) -> String {
     let kind = if w.kind == crate::session::WireKind::Audio { "audio" } else { "notes" };
     format!(
-        r#"{{"id":{},"kind":"{kind}","owner":"user","from":{},"to":{},"fromPort":{},"toPort":{},"channels":[],"level":{},"pan":{},"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":{},"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0}}"#,
+        r#"{{"id":{},"kind":"{kind}","owner":"user","from":{},"to":{},"fromPort":{},"toPort":{},"channels":{},"level":{},"pan":{},"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":{},"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0}}"#,
         w.id,
         w.from,
         w.to,
         w.from_port,
         w.to_port,
+        join(&w.channels.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>()),
         encode(w.level),
         encode(w.pan),
         w.connected
