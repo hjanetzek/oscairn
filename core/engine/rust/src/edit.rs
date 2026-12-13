@@ -387,7 +387,7 @@ unsafe extern "C" fn connect_nodes(routes: *mut Routes, facts: *const Facts, fro
     // SAFETY: graph_edit.h's contract.
     unsafe { code((*routes).connect_nodes(&*facts, from, to)) }
 }
-unsafe extern "C" fn disconnect(routes: *mut Routes, facts: *const Facts, route: *const Route, same_live: bool) -> i32 {
+pub(crate) unsafe extern "C" fn disconnect(routes: *mut Routes, facts: *const Facts, route: *const Route, same_live: bool) -> i32 {
     // SAFETY: graph_edit.h's contract.
     unsafe { code((*routes).disconnect(&*facts, &*route, same_live)) }
 }
@@ -395,7 +395,7 @@ unsafe extern "C" fn disconnect_nodes(routes: *mut Routes, from: u32, to: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.retain(|c| !(c.from.node == from && c.to.node == to)) };
 }
-unsafe extern "C" fn erase_node(routes: *mut Routes, node: u32) {
+pub(crate) unsafe extern "C" fn erase_node(routes: *mut Routes, node: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.retain(|e| e.from.node != node && e.to.node != node) };
 }
