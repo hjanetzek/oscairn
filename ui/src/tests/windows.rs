@@ -218,3 +218,32 @@ fn pictures_of_the_windows() {
         png(s, &format!("windows-{name}"));
     }
 }
+
+// Each app's window is titled with the app's name and resizes down to the least size, where every screen is drawn for a look
+// by eye (target/screens/least-*.png).
+#[test]
+fn each_window_is_titled_and_has_a_least_size() {
+    let (w, h) = (windows::LEAST.0 as usize, windows::LEAST.1 as usize);
+    let mut d = Desk::new("win-least");
+    let mut shots = vec![];
+    for (id, name) in [(1, "Performance"), (2, "Library"), (3, "Setlist"), (4, "Settings"), (5, "Recordings")] {
+        d.tap(name);
+        let ui = windows::window(id).unwrap();
+        assert_eq!(ui.get_window_title().as_str(), name);
+        assert_eq!((ui.get_least_width(), ui.get_least_height()), windows::LEAST, "{name}");
+        shots.push((super::Screen::adopt(ui, w, h), name.to_lowercase()));
+    }
+    d.serve();
+    for (s, name) in &mut shots {
+        s.frame();
+        png(s, &format!("least-{name}"));
+    }
+    // The Performance app's other screens in its window at the same size.
+    for (screen, name) in [(Screen::Parts, "parts"), (Screen::Mixer, "mixer"), (Screen::Routing, "routing")] {
+        shell::go_in(1, screen);
+        d.serve();
+        let s = &mut shots[0].0;
+        s.frame();
+        png(s, &format!("least-performance-{name}"));
+    }
+}

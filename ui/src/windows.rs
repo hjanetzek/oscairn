@@ -23,6 +23,16 @@ pub const APPS: [(&str, Screen); 5] = [
     ("oscairn.recordings", Screen::Recorder),
 ];
 
+/// The least size of a computer's window in logical pixels (the JUCE main window's was the same): every screen fits it.
+pub const LEAST: (f32, f32) = (900., 620.);
+
+/// A computer's window: titled `title` (the app's name; "Oscairn" for Home's or the one window), resizable down to `LEAST`.
+pub fn dress(ui: &Shell, title: &str) {
+    ui.set_window_title(title.into());
+    ui.set_least_width(LEAST.0);
+    ui.set_least_height(LEAST.1);
+}
+
 /// Home's window and one per app.
 pub const COUNT: usize = APPS.len() + 1;
 
@@ -142,6 +152,7 @@ pub fn post_to(tx: Posted) {
 fn make(id: usize, socket: PathBuf, profile: &Profile) -> Result<(Shell, slint::Timer), String> {
     let ui = Shell::new().map_err(|e| e.to_string())?;
     let places = theme::Places::found();
+    dress(&ui, crate::home::APPS.iter().find(|a| a.id == APPS[id - 1].0).map_or("Oscairn", |a| a.name));
     theme::attach(&ui);
     ui.global::<crate::Theme>().set_touch_primary(profile.touch_primary);
     theme::apply(&ui, &theme::chosen(&places, &crate::settings::chosen_theme(), &profile.theme));
