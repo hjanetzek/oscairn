@@ -76,17 +76,9 @@ fn part_edit_by_buttons_and_the_dial() {
     // The send shows the part's settings (its level is there).
     shell::act(Action::Move { pane: None, by: 1 });
     assert_eq!(at(&ui), s(4, "Part 1 · Keys", "Send to Reverb", true));
-    // The bar's part switcher by the dial: Back's stop, then ▶, a press.
-    let next = ui.global::<Bar>().get_actions().iter().position(|a| a.label == "▶").expect("▶ on the bar");
-    for _ in 0..=next + 1 {
-        shell::act(Action::Move { pane: Some(2), by: 1 });
-    }
-    shell::act(Action::Confirm(None));
-    quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 2 · Low", "PART", false), "▶ opens the next part");
-    assert_eq!(tiles(&ui), ["PART", "Bass", "+ Add"]);
-    // Back twice: the column, then Play.
-    shell::act(Action::Cancel(None));
+    // No part switcher on the bar (owner, 2026-12-13): parts are chosen from Play or the Parts list.
+    assert!(ui.global::<Bar>().get_actions().iter().all(|a| a.label != "◀" && a.label != "▶"));
+    // Back from the column: Play.
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 3);
 }
@@ -132,12 +124,8 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     ui.global::<Bar>().invoke_back_tapped();
     quiet(&mut f, &graph);
     assert_eq!((ui.get_screen(), at(&ui).2), (4, "PART".to_string()));
-    // The bar's ◀ wraps to the last part; Routing opens the graph.
+    // Routing opens the graph.
     let actions = |ui: &Shell| -> Vec<String> { ui.global::<Bar>().get_actions().iter().map(|a| a.label.to_string()).collect() };
-    let prev = actions(&ui).iter().position(|a| a == "◀").unwrap();
-    ui.global::<Bar>().invoke_action(prev as i32);
-    quiet(&mut f, &graph);
-    assert_eq!(at(&ui).1, "Part 3 · Reverb");
     let routing = actions(&ui).iter().position(|a| a == "Routing").unwrap();
     ui.global::<Bar>().invoke_action(routing as i32);
     quiet(&mut f, &graph);
@@ -260,7 +248,12 @@ fn part_edit_add_menu_by_the_dial_and_touch() {
     shell::act(Action::Cancel(None));
     shell::act(Action::Cancel(None));
     // A send by touch, from Low (which sends nowhere yet): Send › Reverb, then the send's tile is chosen.
-    ui.global::<Bar>().invoke_action(1); // ▶
+    // Low from Play (no part switcher on the bar).
+    while ui.get_screen() != 3 {
+        ui.global::<Bar>().invoke_back_tapped();
+        serve(&mut f, &added, &mut saw);
+    }
+    ui.global::<crate::PlayState>().invoke_part_tapped(1);
     serve(&mut f, &added, &mut saw);
     assert_eq!(at(&ui).1, "Part 2 · Low");
     ui.global::<EditState>().invoke_tapped(tiles(&ui).iter().position(|t| t == "+ Add").unwrap() as i32);
@@ -296,7 +289,7 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     f.screen.frame();
     assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
     let rows = || -> Vec<(String, bool)> { ui.global::<crate::MenuState>().get_rows().iter().map(|r| (r.label.to_string(), r.cursor)).collect() };
-    // By the dial: Back, then More (the bar's one other stop); a press opens it, the dial goes down to Next part.
+    // By the dial: Back, then More (the bar's one other stop); a press opens it, Routing is first.
     shell::act(Action::Move { pane: Some(2), by: 1 });
     assert!(ui.global::<Bar>().get_back_cursor());
     shell::act(Action::Move { pane: None, by: 1 });
@@ -306,17 +299,14 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     f.screen.frame();
     png(&f.screen, "part-edit-fantom-more");
     let words: Vec<String> = rows().into_iter().map(|r| r.0).collect();
-    assert_eq!(words[..3], ["Previous part", "Next part", "Routing"], "{words:?}");
-    while !rows().iter().any(|r| r.1 && r.0 == "Next part") {
-        shell::act(Action::Move { pane: None, by: 1 });
-    }
-    shell::act(Action::Confirm(None));
-    quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 2 · Low", "PART", false), "Next part opens Part 2");
-    // By touch: More, then Routing.
+    assert_eq!(words[0], "Routing", "{words:?}");
+    assert!(!words.iter().any(|w| w.contains("part")), "no part switcher (owner, 2026-12-13): {words:?}");
+    assert!(rows()[0].1, "the dial's cursor on Routing");
+    // Close the menu; by touch: More, then Routing.
+    shell::act(Action::Cancel(None));
     f.screen.frame();
     ui.global::<Bar>().invoke_more_tapped();
-    ui.global::<crate::MenuState>().invoke_tapped(2);
+    ui.global::<crate::MenuState>().invoke_tapped(0);
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
 }

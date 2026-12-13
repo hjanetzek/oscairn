@@ -64,18 +64,9 @@ fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, depth: usize,
     }
 }
 
-/// Part Edit's own actions on the top bar: the part switcher (previous, next), then Routing.
+/// Part Edit's own action on the top bar: Routing. (No part switcher: the owner, 2026-12-13, switches parts from Play or the Parts list.)
 pub fn bar_tools() -> Vec<crate::topbar::Tool> {
-    ["◀", "▶", "Routing"].map(crate::topbar::Tool::new).into()
-}
-
-/// The words a bar tool has in the folded bar's "More" menu, where an arrow alone does not say what it does.
-pub fn menu_word(label: &str) -> &str {
-    match label {
-        "◀" => "Previous part",
-        "▶" => "Next part",
-        l => l,
-    }
+    vec![crate::topbar::Tool::new("Routing")]
 }
 
 #[derive(Default)]
@@ -213,14 +204,6 @@ impl Column {
         }
     }
 
-    /// The part before (-1) or after (1) this one in the Performance, wrapping round.
-    pub fn neighbor(&self, graph: &Value, by: i32) -> Option<u32> {
-        let ids: Vec<u32> = graph["parts"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_u64()).map(|i| i as u32).collect();
-        let at = ids.iter().position(|&i| i == self.part)? as i64;
-        let n = ids.len() as i64;
-        Some(ids[(at + by as i64).rem_euclid(n) as usize]).filter(|&i| i != self.part)
-    }
-
     pub fn show(&self, ui: &Shell) {
         let state = ui.global::<EditState>();
         let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile { name: t.name.as_str().into(), kind: t.kind as i32, off: t.off, failed: false, branch: t.branch.as_str().into() }).collect();
@@ -265,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn the_column_keeps_its_plugin_chosen_and_switches_parts_round() {
+    fn the_column_keeps_its_plugin_chosen() {
         let mut c = Column::default();
         c.open(1, &graph(), Some(12));
         assert_eq!(c.chosen().map(|t| t.name.as_str()), Some("Delay"));
@@ -274,7 +257,6 @@ mod tests {
         c.graph(&g);
         assert_eq!(c.chosen().map(|t| t.name.as_str()), Some("Delay"), "the same plugin stays chosen when the chain changes");
         assert_eq!(c.title(&g), "Part 1 · Organ");
-        assert_eq!((c.neighbor(&g, 1), c.neighbor(&g, -1)), (Some(2), Some(2)));
         assert!(!c.step(-9) || c.at == 0);
         assert_eq!(c.at, 0);
     }
