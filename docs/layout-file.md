@@ -30,6 +30,11 @@ build folder itself when the build is a directory, or in the folder that holds a
 `oscairn-plugin-check` finds and checks every `*.json` there. A package carries them inside the
 plugin's build, and installs them with it.
 
+The host uses the same format for a page of its own: the PART page of Part Edit (#531) is
+`ui/layouts/part.json`, read against the part's settings as parameters (module `Part`, referred to
+by id, the key and velocity ranges by their fields of zone 1; `ui/src/part/page.rs`) and checked
+by the same validation (`control-layout-check`). Its pages are tabs along the bottom of the pane.
+
 ## The format
 
 ```json

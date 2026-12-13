@@ -339,6 +339,8 @@ add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
 target_link_libraries(oscairn-layout-check PRIVATE oscairn_control)
+# The host's own layout file, the PART page's (#531), checked as a plugin's is.
+target_compile_definitions(oscairn-layout-check PRIVATE OSCAIRN_PART_LAYOUT="${PROJECT_SOURCE_DIR}/ui/layouts/part.json")
 add_test(NAME control-layout-check COMMAND oscairn-layout-check)
 set_tests_properties(control-layout-check PROPERTIES TIMEOUT 60)
 # The document's elements table and the schema name the same elements, and the schema takes a stepper

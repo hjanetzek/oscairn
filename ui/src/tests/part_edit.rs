@@ -53,14 +53,14 @@ fn part_edit_by_buttons_and_the_dial() {
     shell::act(Action::Move { pane: Some(1), by: 1 });
     shell::act(Action::Confirm(Some(1)));
     quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", false));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", false));
     assert_eq!(tiles(&ui), ["PART", "Chorus", "Rhodes", "Send to Reverb", "+ Add"], "the chain in signal order, its send, then + Add");
-    // The editor's pane starts on the splitter: the Part list moved right by the column, the column's width.
-    assert!(ui.get_edit_column_w() > 100. && ui.get_pane_x() == ui.get_edit_column_w() && ui.get_list_x() == ui.get_pane_x());
+    // The editor's pane starts on the splitter: the PART page moved right by the column, the column's width.
+    assert!(ui.get_edit_column_w() > 100. && ui.get_pane_x() == ui.get_edit_column_w() && ui.get_grid_x() == ui.get_pane_x());
     assert_eq!(ui.get_pane_width(), 1280. - ui.get_pane_x(), "the pane runs to the right edge");
     // Back: out of the pane to the column; the dial now walks the tiles and the pane follows.
     shell::act(Action::Cancel(None));
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", true));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", true));
     shell::act(Action::Move { pane: None, by: 1 });
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Chorus", "Chorus", true), "a plugin's tile shows its page");
@@ -73,9 +73,9 @@ fn part_edit_by_buttons_and_the_dial() {
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", false));
     shell::act(Action::Cancel(None));
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // The send shows the part's settings (its level is there).
+    // The send shows the PART page (its level is there).
     shell::act(Action::Move { pane: None, by: 1 });
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "Send to Reverb", true));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "Send to Reverb", true));
     // No part switcher on the bar (owner, 2026-12-13): parts are chosen from Play or the Parts list.
     assert!(ui.global::<Bar>().get_actions().iter().all(|a| a.label != "◀" && a.label != "▶"));
     // Back from the column: Play.
@@ -91,23 +91,18 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     let ui = f.screen.ui.clone_strong();
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", false));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", false));
     // A tap on a tile chooses it; the column has the dial.
     ui.global::<EditState>().invoke_tapped(2);
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // PART's Insert effects open the chain screen; there a plugin's Parameters open Part Edit focused on it.
+    // The PART page's Sound, its Insert effects: the chain screen; there a plugin's Parameters open Part Edit focused on it.
     ui.global::<EditState>().invoke_tapped(0);
-    shell::act(Action::Confirm(None));
     quiet(&mut f, &graph);
-    for _ in 0..40 {
-        let rows = ui.global::<crate::PartState>().get_rows();
-        if rows.iter().any(|r| r.cursor && r.label == "Insert effects") {
-            break;
-        }
-        shell::act(Action::Move { pane: None, by: 1 });
-    }
-    shell::act(Action::Confirm(None));
+    let g = ui.global::<crate::GridState>();
+    let sound = g.get_tiles().iter().position(|t| t.name == "Sound").unwrap();
+    g.invoke_tap(sound as i32, 0);
+    g.invoke_choose(3);
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 5);
     shell::act(Action::Move { pane: None, by: 1 }); // the first move shows the cursor
@@ -123,7 +118,7 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     ui.global::<Bar>().invoke_back_tapped();
     ui.global::<Bar>().invoke_back_tapped();
     quiet(&mut f, &graph);
-    assert_eq!((ui.get_screen(), at(&ui).2), (4, "PART".to_string()));
+    assert_eq!((ui.get_screen(), at(&ui).2), (7, "PART".to_string()));
     // Routing opens the graph.
     let actions = |ui: &Shell| -> Vec<String> { ui.global::<Bar>().get_actions().iter().map(|a| a.label.to_string()).collect() };
     let routing = actions(&ui).iter().position(|a| a == "Routing").unwrap();

@@ -217,7 +217,7 @@ fn play_reachable_from_home_by_panel_moves() {
         assert_eq!(state.get_strips().iter().position(|s| s.cursor), Some(i), "the dial is on strip {i}");
         nav(&mut f, "confirm:1", 1);
         settle(&mut f);
-        assert_eq!(ui.get_screen(), 4, "a press on strip {i} opens its Part screen");
+        assert_eq!(ui.get_screen(), 7, "a press on strip {i} opens its PART page");
         assert_eq!(title(&ui), format!("Part {} · {name}", i + 1), "the Part screen is “{name}”");
         nav(&mut f, "cancel", 1); // EXIT: Part Edit's chain column (#531)
         nav(&mut f, "cancel", 1); // EXIT
