@@ -154,6 +154,8 @@ pub enum Control {
     VSlider = 7,
     /// An organ's drawbar: upright, pulled down for more (a layout file's `drawbar`, #545).
     Drawbar = 8,
+    /// A whole-number value with a minus and a plus button and its value between (a layout file's `stepper`, #531).
+    Stepper = 9,
 }
 
 /// Off and On (or 0 and 1, a plugin without names for them): a switch, not two buttons.
@@ -173,6 +175,7 @@ pub fn control(p: &Param, labels: &[String], params: &[Param]) -> Control {
         "knob" => Control::Knob,
         "slider" => Control::Slider,
         "drawbar" => Control::Drawbar,
+        "stepper" if p.stepped => Control::Stepper,
         "buttons" if count <= 8 => Control::Buttons,
         "buttons" | "list" if count <= MAX_LISTED => Control::List,
         "buttons" | "list" => Control::Slider,
