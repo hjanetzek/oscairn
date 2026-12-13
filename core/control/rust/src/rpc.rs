@@ -762,7 +762,11 @@ fn pads_from(v: Option<&Value>) -> Result<PadMap> {
             };
         }
     }
-    Ok(map) // range checked by Session::set_pad_map
+    // As the C++ (json_rpc.cpp): a map out of range answers here, with its message, before the Session sees it.
+    if !map.valid() {
+        return Err(invalid("Invalid pad map"));
+    }
+    Ok(map)
 }
 
 fn string(v: Option<&Value>) -> Result<&str> {
@@ -1127,6 +1131,15 @@ mod tests {
 
     fn call(rpc: &mut JsonRpc, message: &str) -> Option<String> {
         rpc.dispatch(&mut Session::new(48000.0, 512).unwrap(), message.as_bytes())
+    }
+
+    #[test]
+    fn a_pad_map_out_of_range_answers_as_the_cpp() {
+        let pad = r#"{"note":36,"channel":-1,"velocity":2,"pressure":"poly"}"#;
+        let bank = format!("[{}]", vec![pad; 16].join(","));
+        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank.as_str(); 8].join(","));
+        let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
+        assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
     }
 
     #[test]
