@@ -19,6 +19,7 @@ mod chain;
 mod client;
 mod controls;
 mod desktop;
+mod edit;
 #[cfg(target_os = "macos")]
 mod macos;
 mod grid;

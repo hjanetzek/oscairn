@@ -320,7 +320,7 @@ fn part_on_the_shell() {
     nav(&mut f, "move:1", 0);
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
-    assert_eq!((ui.get_screen(), title(&ui), part.get_name().as_str()), (4, "Keys".to_string(), "Keys"), "a press on the part opens it");
+    assert_eq!((ui.get_screen(), title(&ui), part.get_name().as_str()), (4, "Part 1 · Keys".to_string(), "Keys"), "a press on the part opens it");
     // Moves on either pane move the cursor; a press on Pan, the dial; a tap on Mute.
     nav(&mut f, "move:0", 1);
     nav(&mut f, "move", 1);
@@ -366,13 +366,15 @@ fn part_on_the_shell() {
     f.screen.frame();
     f.screen.save("part");
     png(&f.screen, "part");
-    // Back (touch) to Play; a tap on a strip's name opens that part; Cancel goes back, and Play's
-    // Cancel goes to where Play was opened from.
+    // Back (touch) to Play, by Part Edit's chain column (#531); a tap on a strip's name opens that part; Cancel goes
+    // back, and Play's Cancel goes to where Play was opened from.
+    ui.global::<Bar>().invoke_back_tapped();
     ui.global::<Bar>().invoke_back_tapped();
     assert_eq!(ui.get_screen(), 3);
     ui.global::<crate::PlayState>().invoke_part_tapped(1);
     assert_eq!((ui.get_screen(), part.get_name().to_string()), (4, "Low".to_string()));
     assert_eq!(cursor_at(&ui), None, "a part opens with no cursor");
+    nav(&mut f, "cancel", 1); // to Part Edit's chain column (#531)
     nav(&mut f, "cancel", 1);
     assert_eq!(ui.get_screen(), 3);
     nav(&mut f, "cancel", 1);
@@ -465,13 +467,16 @@ fn edit_sound_opens_the_instruments_page_in_one_step() {
     f.screen.frame();
     png(&f.screen, "part-edit-sound");
     shell::act(Action::Confirm(None));
-    assert_eq!((ui.get_screen(), title(&ui)), (7, "Keys › Rhodes".to_string()), "the instrument's page, one press away");
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys › Rhodes".to_string()), "the instrument's page, one press away");
     ui.global::<Bar>().invoke_back_tapped();
-    assert_eq!(ui.get_screen(), 4, "Back returns to the Part screen");
+    assert_eq!((ui.get_screen(), ui.global::<crate::EditState>().get_column_focus()), (7, true), "Back goes to Part Edit's chain column (#531)");
+    ui.global::<crate::EditState>().invoke_tapped(0);
+    assert_eq!(ui.get_screen(), 4, "PART tapped: the part's settings");
     // By touch: one tap.
     ui.global::<crate::PartState>().invoke_tapped(at as i32);
     assert_eq!(ui.get_screen(), 7);
     shell::act(Action::Cancel(None));
+    ui.global::<crate::EditState>().invoke_tapped(0); // from Part Edit's chain column back to PART (#531)
     assert_eq!(ui.get_screen(), 4);
     // A part with no instrument has no such row.
     let mut graph = part_graph();
@@ -786,7 +791,7 @@ fn part_reachable_from_home_by_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()), "the press on a part opens the Part screen");
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()), "the press on a part opens the Part screen");
     // The whole list the screen declares: the count its view's line ends with ("Settings 1–12 of N"),
     // read while the screen is up, before the walk starts.
     let declared = |ui: &Shell| -> usize {
@@ -852,6 +857,13 @@ fn part_reachable_from_home_by_panel_moves() {
                         assert_ne!(ui.get_screen(), 4, "{label}: the press opens its screen");
                         nav(&mut f, "cancel", 1);
                         settle(&mut f);
+                        if label == "Edit sound" {
+                            // The instrument's page in Part Edit's pane: Back to the chain column, PART, then into its settings (#531).
+                            nav(&mut f, "cancel", 1);
+                            nav(&mut f, "move", -9);
+                            nav(&mut f, "confirm", 1);
+                            settle(&mut f);
+                        }
                         assert_eq!(ui.get_screen(), 4, "{label}: EXIT comes back to the Part screen");
                     }
                     "Remove part" => {
