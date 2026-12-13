@@ -2,7 +2,8 @@
 //! A question over the screen (slint/notice.slint), what the JUCE app asks in an alert window: a title, a message
 //! and the choices as buttons, a border cursor on one. Without touch: the dial, the knobs and the arrows move the
 //! cursor (none until the first move, as in a list), a press chooses, Cancel closes with nothing chosen. A tap
-//! outside the panel closes it too.
+//! outside the panel closes it too. The message scrolls with the choices, as rows above them (`lead`), so a long
+//! message never pushes the choices out of reach: the dial moves up into it, a drag or the bar scrolls it.
 
 use crate::nav::{Action, Cursor};
 use crate::{NoticeState, Shell};
@@ -22,7 +23,10 @@ pub struct Notice {
     choices: usize,
     /// The view's place over the choices, continuous (see `Cursor`), for its scroll bar; a drag or a tap on the bar asks for an offset.
     scroll: Cursor,
+    /// The cursor's row: the message's rows first (no choice under the cursor), then the choices.
     at: Option<usize>,
+    /// The message's height in rows (the panel's measure), above the choices in the scrolled view.
+    lead: usize,
     /// Whether the view follows the cursor's choice: a move does, a touch's scroll does not.
     follow: bool,
 }
@@ -38,7 +42,26 @@ impl Notice {
         state.set_shift(0);
         state.set_cursor(-1);
         state.set_open(true);
-        Notice { ui: ui.as_weak(), choices: choices.len(), scroll: Cursor::new(choices.len(), 1), at: None, follow: true }
+        Notice { ui: ui.as_weak(), choices: choices.len(), scroll: Cursor::new(choices.len(), 1), at: None, lead: 0, follow: true }
+    }
+
+    /// The message's rows as the panel measures them now (0 if unset); the cursor keeps its place when they change
+    /// (the window resized or rescaled), so it stays on the same choice.
+    fn sync_lead(&mut self) {
+        let lead = self.ui.upgrade().map_or(0, |ui| ui.global::<NoticeState>().get_lead().max(0) as usize);
+        if let Some(at) = self.at {
+            self.at = Some((at + lead).saturating_sub(self.lead));
+        }
+        self.lead = lead;
+    }
+
+    fn rows(&self) -> usize {
+        self.lead + self.choices
+    }
+
+    /// The choice under the cursor, if it is on one (not on the message).
+    fn chosen(&self) -> Option<usize> {
+        self.at.and_then(|a| a.checked_sub(self.lead)).filter(|c| *c < self.choices)
     }
 
     /// How many choices the window holds: the panel's, from how the notice fits the window. 0 if unset.
@@ -56,10 +79,10 @@ impl Notice {
     fn show(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let state = ui.global::<NoticeState>();
-        self.scroll = Cursor { at: self.at.filter(|_| self.follow), ..self.scroll }.fitted(self.choices, self.per_view(), self.view());
+        self.scroll = Cursor { at: self.at.filter(|_| self.follow), ..self.scroll }.fitted(self.rows(), self.per_view(), self.view());
         state.set_first(self.scroll.first as i32);
         state.set_shift(self.scroll.shift as i32);
-        state.set_cursor(self.at.map_or(-1, |a| a as i32));
+        state.set_cursor(self.chosen().map_or(-1, |c| c as i32));
     }
 
     pub fn close(&mut self) {
@@ -73,22 +96,23 @@ impl Notice {
             return;
         }
         let at = match self.at {
-            None => 0,
-            Some(at) => (at as i64 + by).clamp(0, self.choices as i64 - 1) as usize,
+            None => self.lead, // the first move lands on the first choice
+            Some(at) => (at as i64 + by).clamp(0, self.rows() as i64 - 1) as usize,
         };
         self.at = Some(at);
         self.follow = true;
     }
 
     pub fn act(&mut self, action: Action) -> Outcome {
+        self.sync_lead();
         match action {
             Action::Move { by, .. } => self.step(i64::from(by)),
             Action::Arrow { dx, dy } => self.step(i64::from(if dy != 0 { dy } else { dx })),
             Action::Page(by) | Action::End(by) => self.step(i64::from(by) * 100_000),
             Action::Confirm(_) => {
-                if let Some(at) = self.at {
+                if let Some(c) = self.chosen() {
                     self.close();
-                    return Outcome::Choose(at);
+                    return Outcome::Choose(c);
                 }
             }
             Action::Reset => {}
@@ -103,16 +127,18 @@ impl Notice {
 
     /// The window's size changed (the panel re-fits): the view reshown, so the cursor stays on a shown choice.
     pub fn reshown(&mut self) {
+        self.sync_lead();
         self.show();
     }
 
     /// The scroll bar's or a finger drag's view is `offset` thousandths of a choice from the top (a touch only): exactly
-    /// there, and the cursor, if there is one, drops to the first choice wholly in view so it sits on a shown one.
+    /// there, and the cursor, if there is one, drops to the first row wholly in view so it sits on a shown one.
     pub fn scroll_to(&mut self, offset: i32) {
-        self.scroll = Cursor { at: None, ..self.scroll }.fitted(self.choices, self.per_view(), self.view()).scrolled(offset.max(0) as usize);
+        self.sync_lead();
+        self.scroll = Cursor { at: None, ..self.scroll }.fitted(self.rows(), self.per_view(), self.view()).scrolled(offset.max(0) as usize);
         self.follow = false;
         if self.at.is_some() {
-            self.at = Some((self.scroll.first + usize::from(self.scroll.shift > 0)).min(self.choices.saturating_sub(1)));
+            self.at = Some((self.scroll.first + usize::from(self.scroll.shift > 0)).min(self.rows().saturating_sub(1)));
         }
         self.show();
     }
@@ -135,7 +161,7 @@ mod tests {
     /// A notice with no window: `show` and `close` upgrade an unset weak and are no-ops, so the
     /// cursor and the decisions are what is tested.
     fn notice(choices: usize) -> Notice {
-        Notice { ui: slint::Weak::default(), choices, scroll: Cursor::new(choices, 1), at: None, follow: true }
+        Notice { ui: slint::Weak::default(), choices, scroll: Cursor::new(choices, 1), at: None, lead: 0, follow: true }
     }
 
     #[test]

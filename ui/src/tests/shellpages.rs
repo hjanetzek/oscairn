@@ -94,10 +94,10 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     shell::act(Action::Cancel(None));
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 4);
-    // Sound: four rows up from the last, which turns the view back.
+    // Sound: five rows up from the last, which turns the view back.
     shell::act(Action::End(1));
     shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -4 });
+    shell::act(Action::Move { pane: None, by: -5 });
     assert!(rows(&ui).iter().any(|r| r.0 == "Sound"));
     shell::act(Action::Confirm(None));
     assert_eq!((ui.get_screen(), title(&ui)), (6, "Keys › Sound".to_string()));
