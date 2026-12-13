@@ -79,7 +79,8 @@ pub struct Connection {
     pub live: [u8; 4],
 }
 
-/// A node: its plugin, and what the plans share of it.
+/// A node: its plugin, and what the plans share of it. A copy is the same node (Graph::Node), as the undo history holds it.
+#[derive(Clone)]
 pub struct Hosted {
     pub host: Arc<Instance>,
     activity: Arc<Activity>,
@@ -415,6 +416,20 @@ impl Graph {
     pub fn disconnect_notes(&mut self, from: u32, to: u32) {
         // SAFETY: this graph's table.
         unsafe { edit_notes::disconnect(self.notes, from, to) };
+    }
+
+    /// Graph::restore: a held node put back under its ID, staged like add, replacing (and retiring) any node there now;
+    /// its connections are the caller's to make again.
+    pub fn restore(&mut self, id: u32, node: Hosted) -> Result<(), Refused> {
+        if id == 0 || id >= GRAPH_INPUT {
+            return Err(Refused("invalid node to restore"));
+        }
+        if self.hosts.contains_key(&id) {
+            self.remove(id);
+        }
+        self.hosts.insert(id, node);
+        self.next_id = self.next_id.max(id + 1);
+        Ok(())
     }
 
     /// Graph::remove: the node and its connections, staged. The plan playing holds its plugin until it is let go.
