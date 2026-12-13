@@ -706,7 +706,6 @@ fn param_json(v: &crate::session::ParamInfo) -> String {
 }
 
 /// params.get and params.set: the whole list checked before anything is queued.
-// shortcut: no undo step around a set's values yet (beginStep, endStep); it comes with undo (PR 5).
 fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> {
     fields(p, &["values"])?;
     let mut changes = Vec::new();
