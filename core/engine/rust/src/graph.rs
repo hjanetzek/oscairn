@@ -871,8 +871,8 @@ fn plugins(context: *mut c_void) -> oscairn_plugins {
 }
 
 impl GraphAudio {
-    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True when it is a new
-    /// one after none (the transport starts again: replacement plans are not made yet).
+    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. Always false for now:
+    /// true would mean a replacement plan (a new Performance, the transport starts again), and none are made yet.
     pub fn begin_block(&mut self) -> bool {
         let x = &*self.exchange;
         let (head, tail) = (x.head.load(Relaxed), x.tail.load(Acquire));
