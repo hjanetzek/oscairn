@@ -3,12 +3,20 @@
 // oscairn-replay (RFC 0049 step 3): the C++ control layer driven in process from a transcript's
 // requests and host lines; what it answers is recorded through OSCAIRN_TRANSCRIPT, which replay.py
 // sets and then compares (the format is there). The Rust control layer gets a driver of its own.
-//   oscairn-replay [--fixture KEY=PATH]... TRANSCRIPT|-
+//   oscairn-replay [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-
 // With "-" the lines come from stdin and each answer also goes to stdout, one line per line that
 // has one, for a test that drives it live.
+// With --socket each client is a connection of its own to a LocalServer in this process, sent one
+// line at a time, so the server records the clients' lines in the transcript's order. What a socket
+// cannot carry: restrict (an app's connection comes from apps.connect), so a client whose first line
+// restricts it stays in process; a poll, which the server makes of every connection at its own
+// ticks, so a connection's poll lines are the server's (replay.py run --socket leaves polls out);
+// and a line past the message limit, which closes the connection unanswered, as the driver checks.
 #include "oscairn/json_rpc.h"
+#include "oscairn/local_socket.h"
 #include "oscairn/session.h"
 #include "AllocationGuard.h"
+#include "local_transport.h"
 
 #include <cctype>
 #include <cmath>
@@ -44,6 +52,39 @@ namespace
         std::map<uint32_t,std::unique_ptr<oscairn::JsonRpc>> clients;
         uint32_t frames = 0;
         bool live = false;
+        std::string endpoint; // --socket's
+        std::unique_ptr<oscairn::LocalServer> server;
+        std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
+
+        bool overSocket( uint32_t n ) const { return server && !clients.contains(n); }
+        // A message to client n over its connection, made at its first line; what the server answered.
+        std::vector<std::string> send( uint32_t n, const std::string& message )
+        {
+            if( !streams.contains(n) ) streams[n] = std::make_unique<oscairn::local::Stream>(oscairn::local::connect(endpoint,1000));
+            auto& stream = streams[n];
+            if( !stream ) throw std::runtime_error("client " + std::to_string(n) + "'s connection was closed by the server");
+            stream->queue(message);
+            std::vector<std::string> replies;
+            for( int idle = 0; idle < 3 && !stream->eof; )
+            {
+                bool got = false;
+                try
+                {
+                    stream->flush();
+                    server->poll(0);
+                    while( stream->read(64 * oscairn::JsonRpc::maxMessageBytes) ) got = true;
+                }
+                catch( const std::exception& ) { stream->eof = true; } // the server closed it under the line
+                for( std::string line; stream->line(line); ) replies.push_back(line);
+                idle = got || !stream->output.empty() ? 0 : idle + 1;
+            }
+            const bool closed = stream->eof, over = message.size() > oscairn::JsonRpc::maxMessageBytes;
+            if( closed ) stream.reset();
+            if( over && !closed ) throw std::runtime_error("the server took a line of " + std::to_string(message.size()) + " bytes, past its limit");
+            if( !over && closed ) throw std::runtime_error("the server closed client " + std::to_string(n) + "'s connection");
+            if( replies.empty() ) replies.emplace_back();
+            return replies;
+        }
 
         void answer( const std::string& line ) { if( live ) std::cout << line << '\n' << std::flush; }
         std::string expand( std::string line, bool json ) const
@@ -114,11 +155,13 @@ namespace
             const char tag = text[at];
             const std::string rest = text.size() > at + 2 ? text.substr(at + 2) : "";
             if( tag == '<' ) return; // what was answered then; replay.py compares
+            if( tag == '>' && overSocket(n) ) { for( const auto& reply : send(n,expand(rest,true)) ) answer(reply); return; }
             if( tag == '>' ) { answer(client(n).dispatch(expand(rest,true)).value_or("")); return; }
             if( tag != '!' ) throw std::runtime_error("unknown tag");
             std::istringstream words(rest);
             std::string word;
             words >> word;
+            if( word == "poll" && overSocket(n) ) return; // the server's own, at its ticks
             if( word == "poll" )
             {
                 uint64_t now = 0;
@@ -127,7 +170,11 @@ namespace
                 for( const auto& event : client(n).notifications(now) ) list += ( list.size() > 1 ? "," : "" ) + event;
                 answer(list + ']');
             }
-            else if( word == "restrict" ) { uint32_t bits = 0; words >> bits; client(n).restrict(bits); }
+            else if( word == "restrict" )
+            {
+                if( streams.contains(n) ) throw std::runtime_error("over a socket, restrict is a client's first line");
+                uint32_t bits = 0; words >> bits; client(n).restrict(bits);
+            }
             else if( word == "fixture" )
             {
                 std::string key;
@@ -143,6 +190,7 @@ namespace
                 if( session || rate <= 0 || !frames ) throw std::runtime_error("one session, with a rate and a block size");
                 session = std::make_unique<oscairn::Session>(rate,frames);
                 mark(text);
+                if( !endpoint.empty() ) { server = std::make_unique<oscairn::LocalServer>(*session); server->listen(endpoint); }
             }
             else if( word == "startup" ) // as an engine starts: a node played from the notes in, into the output, and no edit in the history
             {
@@ -191,10 +239,12 @@ int main( int argc, char** argv )
 {
     Replay r;
     const char* from = nullptr;
+    bool socket = false;
     for( int i = 1; i < argc; ++i )
     {
         const std::string a = argv[i];
-        if( a == "--fixture" && i + 1 < argc )
+        if( a == "--socket" ) socket = true;
+        else if( a == "--fixture" && i + 1 < argc )
         {
             const std::string f = argv[++i];
             const auto eq = f.find('=');
@@ -204,7 +254,7 @@ int main( int argc, char** argv )
         else if( !from ) from = argv[i];
         else return 2;
     }
-    if( !from ) { std::cerr << "usage: oscairn-replay [--fixture KEY=PATH]... TRANSCRIPT|-\n"; return 2; }
+    if( !from ) { std::cerr << "usage: oscairn-replay [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-\n"; return 2; }
     // A data folder of the run's own, so a transcript never sees the user's: <data>.
     const auto data = fs::temp_directory_path() / ( "oscairn-replay-" + std::to_string(::getpid()) );
     fs::remove_all(data);
@@ -213,6 +263,14 @@ int main( int argc, char** argv )
     r.fixtures["data"] = data.generic_string();
     mark("! fixture data " + r.fixtures["data"]);
     r.live = std::strcmp(from,"-") == 0;
+    // The endpoint's folder, private as the transport requires; short, for sun_path.
+    const auto folder = fs::temp_directory_path() / ( "oscairn-cpp-" + std::to_string(::getpid()) );
+    if( socket )
+    {
+        try { oscairn::local::makePrivateDirectory(folder.string()); }
+        catch( const std::exception& e ) { std::cerr << "cannot make " << folder.string() << ": " << e.what() << '\n'; return 2; }
+        r.endpoint = ( folder / "c.sock" ).string();
+    }
     std::ifstream file;
     if( !r.live ) file.open(from,std::ios::binary);
     std::istream& in = r.live ? std::cin : file;
@@ -225,9 +283,12 @@ int main( int argc, char** argv )
         catch( const std::exception& e ) { std::cerr << from << ':' << number << ": " << e.what() << '\n'; status = 1; break; }
     }
     if( r.repeat && !status ) { std::cerr << from << ": ! repeat without ! end\n"; status = 1; }
+    r.streams.clear();
+    r.server.reset();
     r.clients.clear();
     r.session.reset();
     std::error_code ignored;
     fs::remove_all(data,ignored);
+    if( socket ) fs::remove_all(folder,ignored);
     return status;
 }

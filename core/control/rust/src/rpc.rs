@@ -5,8 +5,10 @@
 //! answers "Method not found" (-32601) in the Rust control layer only.
 
 use crate::json::{self, Value};
-use crate::session::Session;
+use crate::session::{Change, ChangeKind, Session};
 use crate::transcript;
+use crate::transport::{ClockSource, TempoCurve};
+use std::collections::BTreeMap;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -397,11 +399,452 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
     }
-    if method == "session.hello" {
-        fields(p, &[])?;
-        return Ok(HELLO.to_owned());
+    match method {
+        "session.hello" => {
+            fields(p, &[])?;
+            Ok(HELLO.to_owned())
+        }
+        "transport.get" => {
+            fields(p, &[])?;
+            Ok(transport(session))
+        }
+        "transport.set" => transport_set(session, p),
+        "notes.send" => notes_send(session, p),
+        "subscribe" | "unsubscribe" => {
+            fields(p, &["topics", "allChanges"])?;
+            let topics = array(p.member("topics"), 7, 1)?;
+            let all = if p.member("allChanges").is_some() { boolean(p.member("allChanges"))? } else { false };
+            for topic in topics {
+                if !TOPICS.contains(&string(Some(topic))?) {
+                    return Err(invalid("Unknown subscription topic"));
+                }
+            }
+            // shortcut: status, record, controllers and controls.changed come with their sections; not found until then.
+            if topics.iter().any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed"].contains(&s.as_str()))) {
+                return Err(Failure::new(-32601, "Method not found"));
+            }
+            for topic in topics {
+                client.subscription(session, string(Some(topic))?, method == "subscribe", all);
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "graph.get" => {
+            fields(p, &[])?;
+            Ok(graph_json(session))
+        }
+        "pads.get" => {
+            fields(p, &[])?;
+            Ok(pads_json())
+        }
+        "params.gesture" => {
+            fields(p, &["node", "param", "begin"])?;
+            let n = node(session, p.member("node"))?;
+            let id = parameter(session, n, p.member("param"))?;
+            if !session.parameter_gesture(n, id, boolean(p.member("begin"))?).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "Pending parameter command store full"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "params.list" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let values: Vec<String> = session.parameters(n).map_err(|e| invalid(&e))?.iter().map(param_json).collect();
+            Ok(format!(r#"{{"node":{n},"parameters":{}}}"#, join(&values)))
+        }
+        "params.get" | "params.set" => params_values(session, p, method == "params.set"),
+        "params.text" => {
+            fields(p, &["node", "param", "value"])?;
+            let n = node(session, p.member("node"))?;
+            let id = parameter(session, n, p.member("param"))?;
+            let text = session.parameter_text(n, id, number(p.member("value"))?).map_err(|e| invalid(&e))?;
+            Ok(format!(r#"{{"text":{}}}"#, json::quote(&text)))
+        }
+        _ => Err(Failure::new(-32601, "Method not found")),
     }
-    Err(Failure::new(-32601, "Method not found"))
+}
+
+/// The topics a client may subscribe to (some answered by sections still to come).
+const TOPICS: [&str; 7] = ["params.changed", "transport", "graph.changed", "status", "record", "controllers", "controls.changed"];
+
+/// A node by its name or ID (json_rpc.cpp's node): -32001 when there is none.
+fn node(session: &Session, v: Option<&Value>) -> Result<u32> {
+    let id = match v {
+        Some(Value::String(name)) => session.node_id(name).ok_or_else(|| Failure::new(-32001, "Unknown node"))?,
+        _ => integer(v, u32::MAX)?,
+    };
+    if !session.graph().contains(id) {
+        return Err(Failure::new(-32001, "Unknown node"));
+    }
+    Ok(id)
+}
+/// One of a node's parameters by its ID: -32002 when it has none such.
+fn parameter(session: &Session, node: u32, v: Option<&Value>) -> Result<u32> {
+    let id = integer(v, u32::MAX)?;
+    if !session.has_parameter(node, id) {
+        return Err(Failure::new(-32002, "Unknown parameter"));
+    }
+    Ok(id)
+}
+
+/// oscairn.ui's widgets, roles and view fields by name (control.h's widgetName, roleName, fieldName).
+fn widget_name(widget: u32) -> &'static str {
+    ["auto", "slider", "knob", "buttons", "switch", "list", "range"].get(widget as usize).copied().unwrap_or("auto")
+}
+fn role_name(role: u32) -> &'static str {
+    const NAMES: [&str; 36] = [
+        "",
+        "cutoff",
+        "resonance",
+        "filterEnvelope",
+        "keyTracking",
+        "filterAttack",
+        "filterDecay",
+        "filterSustain",
+        "filterRelease",
+        "attack",
+        "decay",
+        "sustain",
+        "release",
+        "hold",
+        "velocity",
+        "ampKeyTracking",
+        "level",
+        "lowGain",
+        "midGain",
+        "highGain",
+        "midFrequency",
+        "lowFrequency",
+        "highFrequency",
+        "midQ",
+        "eqOutput",
+        "level1",
+        "level2",
+        "level3",
+        "level4",
+        "level5",
+        "level6",
+        "level7",
+        "level8",
+        "mix",
+        "pan",
+        "outputBus",
+    ];
+    NAMES.get(role as usize).copied().unwrap_or("")
+}
+fn field_name(field: u32) -> String {
+    const STAGES: [&str; 6] = ["delay", "attack", "hold", "decay", "sustain", "release"];
+    const MAPS: [&str; 11] = [
+        "keyLow",
+        "keyHigh",
+        "velocityLow",
+        "velocityHigh",
+        "breakpoint",
+        "leftDepth",
+        "rightDepth",
+        "leftCurve",
+        "rightCurve",
+        "velocityDepth",
+        "velocityCurve",
+    ];
+    const FM: [&str; 7] = ["algorithm", "feedback", "operatorLevel", "ratio", "fine", "detune", "fixed"];
+    let at = |list: &[&str], from: u32| list.get((field - from) as usize).map_or_else(String::new, |s| (*s).to_owned());
+    match field {
+        1..=6 => at(&STAGES, 1),
+        16..=24 => format!("level{}", field - 16),
+        32..=39 => format!("time{}", field - 31),
+        40..=47 => format!("rate{}", field - 39),
+        64..=74 => at(&MAPS, 64),
+        80..=86 => at(&FM, 80),
+        _ => String::new(),
+    }
+}
+const WIDGET_RANGE: u32 = 6;
+
+/// A parameter as params.list writes it: its rich view's fields, a time field's seconds and an algorithm's routings too.
+fn param_json(v: &crate::session::ParamInfo) -> String {
+    let mut view = String::new();
+    if v.view != 0 {
+        view = format!(r#","view":{},"field":{},"index":{}"#, v.view, json::quote(&field_name(v.field)), v.index);
+        if !v.seconds.is_empty() {
+            view += &format!(r#","seconds":{}"#, join(&v.seconds.iter().map(|s| encode(*s)).collect::<Vec<_>>()));
+        }
+        if !v.algorithms.is_empty() {
+            let routings: Vec<String> = v
+                .algorithms
+                .iter()
+                .map(|a| {
+                    let inputs: Vec<String> = a.iter().take(8).map(u8::to_string).collect();
+                    let [.., carriers, from, to] = *a;
+                    format!(r#"{{"inputs":{},"carriers":{carriers},"feedbackFrom":{from},"feedbackTo":{to}}}"#, join(&inputs))
+                })
+                .collect();
+            view += &format!(r#","algorithms":{}"#, join(&routings));
+        }
+    }
+    format!(
+        r#"{{"id":{},"name":{},"minimum":{},"maximum":{},"defaultValue":{},"stepped":{},"flags":{},"module":{},"widget":{},"priority":{},"group":{}{}{}{view}}}"#,
+        v.id,
+        json::quote(&v.name.to_string_lossy()),
+        encode(v.minimum),
+        encode(v.maximum),
+        encode(v.default_value),
+        v.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0,
+        v.flags,
+        json::quote(&v.module.to_string_lossy()),
+        json::quote(widget_name(v.widget)),
+        v.priority,
+        v.group,
+        if v.widget == WIDGET_RANGE { format!(r#","rangeHigh":{}"#, v.range_high) } else { String::new() },
+        if v.role != 0 { format!(r#","role":{}"#, json::quote(role_name(v.role))) } else { String::new() },
+    )
+}
+
+/// params.get and params.set: the whole list checked before anything is queued.
+// shortcut: no undo step around a set's values yet (beginStep, endStep); it comes with undo (PR 5).
+fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> {
+    fields(p, &["values"])?;
+    let mut changes = Vec::new();
+    for v in array(p.member("values"), 128, 1)? {
+        fields(v, if set { &["node", "param", "value"] } else { &["node", "param"] })?;
+        let n = node(session, v.member("node"))?;
+        let id = parameter(session, n, v.member("param"))?;
+        if changes.iter().any(|&(m, i, _)| m == n && i == id) {
+            return Err(invalid("Duplicate parameter address"));
+        }
+        let value = if set { number(v.member("value"))? } else { 0.0 };
+        if set && session.find_parameter(n, id).is_ok_and(|p| p.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY != 0) {
+            return Err(invalid("Parameter is read-only"));
+        }
+        changes.push((n, id, value));
+    }
+    let mut values = Vec::new();
+    for (n, id, value) in changes {
+        if set && !session.set_parameter(n, id, value).map_err(|e| invalid(&e))? {
+            let at = values.len();
+            return Err(Failure::with_data(-32005, "Pending parameter command store full", format!(r#"{{"accepted":{at},"index":{at}}}"#)));
+        }
+        values.push(format!(r#"{{"node":{n},"param":{id},"value":{}}}"#, encode(session.parameter(n, id).map_err(|e| invalid(&e))?)));
+    }
+    Ok(format!(r#"{{"values":{}}}"#, join(&values)))
+}
+
+/// graph.get: the graph as the views read it.
+// shortcut: no parts, mappings, scenes, controls, roles, disabled or shared nodes yet: those lists are empty and the
+// master at unity, as a Session without those sections has them.
+fn graph_json(session: &mut Session) -> String {
+    let revisions = session.parameter_revisions();
+    let ports = |list: &[oscairn_clap_host::Port]| {
+        let items: Vec<String> = list
+            .iter()
+            .map(|p| format!(r#"{{"id":{},"name":{},"channels":{},"flags":{}}}"#, p.id, json::quote(&p.name.to_string_lossy()), p.channels, p.flags))
+            .collect();
+        join(&items)
+    };
+    let graph = session.graph();
+    let mut nodes = Vec::new();
+    for (id, n) in graph.nodes() {
+        let h = &n.host;
+        let (plugin_id, path, name, lanes) = h.descriptor(|d| {
+            let lanes: Vec<String> =
+                d.lanes.iter().map(|(lane, name)| format!(r#"{{"lane":{lane},"name":{}}}"#, json::quote(&name.to_string_lossy()))).collect();
+            (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
+        });
+        nodes.push(format!(
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":{}}}"#,
+            json::quote(session.node_name(id).unwrap_or_default()),
+            json::quote(&plugin_id),
+            json::quote(&path),
+            json::quote(&name),
+            h.ports(true, ports),
+            h.ports(false, ports),
+            h.note_input_ports(),
+            h.note_output_ports(),
+            revisions.get(&id).copied().unwrap_or(0),
+        ));
+    }
+    let mut connections: Vec<String> =
+        graph.note_connections().iter().map(|(from, to)| format!(r#"{{"kind":"notes","from":{from},"to":{to},"draining":false}}"#)).collect();
+    for r in graph.audio_routes() {
+        connections.push(format!(
+            r#"{{"kind":"audio","from":{},"to":{},"fromPort":{},"fromChannel":{},"toPort":{},"toChannel":{},"channels":{},"gain":{}}}"#,
+            r.from.0,
+            r.to.0,
+            r.from.1,
+            r.from.2,
+            r.to.1,
+            r.to.2,
+            r.channels,
+            encode(r.gain)
+        ));
+    }
+    let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
+    let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+    format!(
+        r#"{{"revision":{},"staged":false,"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":[],"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        session.revision(),
+        crate::session::GRAPH_INPUT,
+        crate::session::GRAPH_OUTPUT,
+        join(&outputs),
+        join(&nodes),
+        join(&connections),
+        join(&wires)
+    )
+}
+/// A user wire as graph.get writes it (json_rpc.cpp's wireJson).
+fn wire_json(w: &crate::session::Wire) -> String {
+    let kind = if w.kind == crate::session::WireKind::Audio { "audio" } else { "notes" };
+    format!(
+        r#"{{"id":{},"kind":"{kind}","owner":"user","from":{},"to":{},"fromPort":{},"toPort":{},"channels":[],"level":{},"pan":{},"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":{},"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0}}"#,
+        w.id,
+        w.from,
+        w.to,
+        w.from_port,
+        w.to_port,
+        encode(w.level),
+        encode(w.pan),
+        w.connected
+    )
+}
+
+/// pads.get: the pad map.
+// shortcut: pads.set comes with the pads section (PR 9), so the map is always the default: chromatic from C2 (36), each
+// bank the next 16 notes, wrapping past 127; any channel, the velocity played, polyphonic pressure.
+fn pads_json() -> String {
+    let banks: Vec<String> = (0..8u32)
+        .map(|b| {
+            let pads: Vec<String> =
+                (0..16u32).map(|pad| format!(r#"{{"note":{},"channel":-1,"velocity":0,"pressure":"poly"}}"#, (36 + 16 * b + pad) % 128)).collect();
+            join(&pads)
+        })
+        .collect();
+    format!(r#"{{"bank":0,"banks":{}}}"#, join(&banks))
+}
+
+fn string(v: Option<&Value>) -> Result<&str> {
+    match v {
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(invalid("Expected a string")),
+    }
+}
+fn number(v: Option<&Value>) -> Result<f64> {
+    let Some(Value::Number(text)) = v else { return Err(invalid("Expected a number")) };
+    text.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| invalid("Expected a finite representable number"))
+}
+fn integer(v: Option<&Value>, maximum: u32) -> Result<u32> {
+    let n = number(v)?;
+    if n < 0.0 || n > f64::from(maximum) || n.floor() != n {
+        return Err(invalid("Integer outside permitted range"));
+    }
+    Ok(n as u32)
+}
+fn boolean(v: Option<&Value>) -> Result<bool> {
+    match v {
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(invalid("Expected a boolean")),
+    }
+}
+/// A number as the C++ `encode` writes it (std::to_chars, shortest); its form may differ, its value does not.
+fn encode(n: f64) -> String {
+    format!("{n}")
+}
+
+/// transport.get's answer.
+fn transport(session: &Session) -> String {
+    let s = session.transport_state();
+    let source = if session.clock_source() == ClockSource::Internal { "internal" } else { "midi" };
+    // shortcut: clock outputs are not in the Rust layer yet (transport.set refuses them), so the list is empty.
+    format!(r#"{{"playing":{},"tempo":{},"beat":{},"clockSource":"{source}","clockOutputs":[]}}"#, s.playing, encode(s.tempo), encode(s.beat))
+}
+
+fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["playing", "tempo", "clockSource", "clockOutputs", "ramp"])?;
+    let (play, tempo, source, outputs, ramp) = (p.member("playing"), p.member("tempo"), p.member("clockSource"), p.member("clockOutputs"), p.member("ramp"));
+    if play.is_none() && tempo.is_none() && source.is_none() && outputs.is_none() && ramp.is_none() {
+        return Err(invalid("No transport fields supplied"));
+    }
+    if outputs.is_some() {
+        // shortcut: MIDI clock outputs (device rules) come with the MIDI outputs section; until then not found in the Rust.
+        return Err(Failure::new(-32601, "Method not found"));
+    }
+    let playing = if play.is_some() { boolean(play)? } else { false };
+    let bpm = if tempo.is_some() { number(tempo)? } else { 120.0 };
+    if !(1.0..=1000.0).contains(&bpm) {
+        return Err(invalid("Tempo must be between 1 and 1000 BPM"));
+    }
+    let clock = if source.is_some() { string(source)? } else { "internal" };
+    if clock != "internal" && clock != "midi" {
+        return Err(invalid("Unknown clock source"));
+    }
+    // A ramp: `seconds` or `beats` (one of them) and `curve`; it needs `tempo`.
+    let (mut length, mut curve) = (0.0, TempoCurve::Linear);
+    if let Some(ramp) = ramp {
+        fields(ramp, &["seconds", "beats", "curve"])?;
+        let (seconds, beats) = (ramp.member("seconds"), ramp.member("beats"));
+        if tempo.is_none() {
+            return Err(invalid("A tempo ramp needs a tempo"));
+        }
+        if seconds.is_some() && beats.is_some() {
+            return Err(invalid("A ramp is over seconds or beats, not both"));
+        }
+        if seconds.is_none() && beats.is_none() {
+            return Err(invalid("A ramp needs seconds or beats"));
+        }
+        length = if seconds.is_some() { number(seconds)? } else { -number(beats)? };
+        if length.abs() <= 0.0 || (if seconds.is_some() { length < 0.0 } else { length > 0.0 }) {
+            return Err(invalid("A ramp takes a positive length"));
+        }
+        if ramp.member("curve").is_some() {
+            curve = match string(ramp.member("curve"))? {
+                "linear" => TempoCurve::Linear,
+                "exponential" => TempoCurve::Exponential,
+                "s-curve" => TempoCurve::SCurve,
+                _ => return Err(invalid("Unknown tempo curve")),
+            };
+        }
+        if length == 0.0 {
+            return Err(invalid("A ramp needs a length of seconds or beats"));
+        }
+    }
+    if ramp.is_some() {
+        session.ramp_tempo(bpm, length, curve).map_err(|e| invalid(&e))?;
+    } else if tempo.is_some() {
+        session.set_tempo(bpm).map_err(|e| invalid(&e))?;
+    }
+    if play.is_some() {
+        session.set_playing(playing);
+    }
+    if source.is_some() {
+        session.set_clock_source(if clock == "internal" { ClockSource::Internal } else { ClockSource::MidiClock });
+    }
+    Ok(r#"{"accepted":true}"#.to_owned())
+}
+
+fn notes_send(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["on", "key", "velocity", "channel", "input"])?;
+    let on = boolean(p.member("on"))?;
+    let key = integer(p.member("key"), 127)?;
+    let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
+    let velocity = if p.member("velocity").is_some() {
+        number(p.member("velocity"))?
+    } else if on {
+        1.0
+    } else {
+        0.0
+    };
+    if !(0.0..=1.0).contains(&velocity) {
+        return Err(invalid("Velocity must be between 0 and 1"));
+    }
+    if p.member("input").is_some() {
+        if string(p.member("input"))?.is_empty() {
+            return Err(invalid("Empty input name"));
+        }
+        // shortcut: named MIDI inputs come with controller input (PR 9); until then not found in the Rust.
+        return Err(Failure::new(-32601, "Method not found"));
+    }
+    if !session.note(on, key as i32, velocity, channel as i32).map_err(|e| invalid(&e))? {
+        return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+    }
+    Ok(r#"{"accepted":true}"#.to_owned())
 }
 
 /// A key twice in any object of a request, at any depth (owner, 2026-12-11: neither first nor last wins).
@@ -464,6 +907,16 @@ fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<Str
 pub struct JsonRpc {
     client: u32,
     permissions: Option<u32>,
+    // Subscriptions: each topic's cursor or last value, and when it was last sent.
+    params: bool,
+    all_changes: bool,
+    params_cursor: u64,
+    last_params: Option<u64>,
+    transport: bool,
+    last_transport: Option<u64>,
+    last_transport_value: String,
+    graph: bool,
+    graph_cursor: u64,
 }
 
 impl JsonRpc {
@@ -510,9 +963,106 @@ impl JsonRpc {
         }
     }
 
-    /// The notifications due at `now` (nanoseconds). No topic can be subscribed to yet.
-    pub fn notifications(&mut self, _session: &mut Session, now: u64) -> Vec<String> {
-        let result = Vec::new();
+    /// A topic subscribed to or left (JsonRpc::subscription).
+    fn subscription(&mut self, session: &Session, topic: &str, enabled: bool, all_changes: bool) {
+        match topic {
+            "params.changed" => {
+                if enabled && !self.params {
+                    self.params_cursor = session.change_sequence();
+                    self.last_params = None;
+                }
+                self.params = enabled;
+                self.all_changes = all_changes;
+            }
+            "transport" => {
+                if enabled && !self.transport {
+                    self.last_transport = None;
+                    self.last_transport_value.clear();
+                }
+                self.transport = enabled;
+            }
+            "graph.changed" => {
+                if enabled && !self.graph {
+                    self.graph_cursor = session.change_sequence();
+                }
+                self.graph = enabled;
+            }
+            _ => {} // refused before (invoke)
+        }
+    }
+
+    /// The notifications due at `now` (nanoseconds): each topic at most 60 times a second, params.changed's values
+    /// coalesced to the latest per parameter unless the client asked for all changes.
+    pub fn notifications(&mut self, session: &mut Session, now: u64) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut send = |method: &str, params: &str| result.push(format!(r#"{{"jsonrpc":"2.0","method":{},"params":{params}}}"#, json::quote(method)));
+        let due = |last: Option<u64>| last.is_none_or(|last| now < last || now - last >= 16_666_667);
+        if self.params && (self.all_changes || due(self.last_params)) {
+            let changes = session.changes_after(self.params_cursor);
+            let mut values = Vec::new();
+            let mut latest: BTreeMap<(u32, u32), Change> = BTreeMap::new();
+            let append = |values: &mut Vec<String>, c: &Change| {
+                let kind = match c.kind {
+                    ChangeKind::Value => "value",
+                    ChangeKind::GestureBegin => "begin",
+                    _ => "end",
+                };
+                let value = if c.kind == ChangeKind::Value { format!(r#","value":{}"#, encode(c.value)) } else { String::new() };
+                values.push(format!(
+                    r#"{{"sequence":{},"node":{},"param":{},"kind":"{kind}","source":"{}"{value}}}"#,
+                    c.sequence,
+                    c.node,
+                    c.param,
+                    if c.plugin { "plugin" } else { "control" }
+                ));
+            };
+            let flush = |values: &mut Vec<String>, latest: &mut BTreeMap<(u32, u32), Change>| {
+                let mut ordered: Vec<Change> = latest.values().copied().collect();
+                ordered.sort_by_key(|c| c.sequence);
+                for c in &ordered {
+                    append(values, c);
+                }
+                latest.clear();
+            };
+            let mut lost = changes.lost;
+            for c in &changes.events {
+                match c.kind {
+                    ChangeKind::Resync => lost = true,
+                    ChangeKind::Graph => {}
+                    ChangeKind::Value if !self.all_changes => {
+                        latest.insert((c.node, c.param), *c);
+                    }
+                    _ => {
+                        flush(&mut values, &mut latest);
+                        append(&mut values, c);
+                    }
+                }
+            }
+            flush(&mut values, &mut latest);
+            if lost {
+                send("session.resync", r#"{"topic":"params.changed"}"#);
+            }
+            if !values.is_empty() {
+                send("params.changed", &format!(r#"{{"changes":{}}}"#, join(&values)));
+            }
+            self.params_cursor = changes.latest;
+            self.last_params = Some(now);
+        }
+        if self.transport && due(self.last_transport) {
+            let state = transport(session);
+            if state != self.last_transport_value {
+                send("transport", &state);
+                self.last_transport_value = state;
+            }
+            self.last_transport = Some(now);
+        }
+        if self.graph {
+            let changes = session.changes_after(self.graph_cursor);
+            if changes.lost || changes.events.iter().any(|c| c.kind == ChangeKind::Graph) {
+                send("graph.changed", &format!(r#"{{"revision":{}}}"#, session.revision()));
+            }
+            self.graph_cursor = changes.latest;
+        }
         if transcript::recording() {
             self.record(b'!', format!("poll {now}").as_bytes());
             self.record(b'<', join(&result).as_bytes());
@@ -531,7 +1081,7 @@ mod tests {
     use super::*;
 
     fn call(rpc: &mut JsonRpc, message: &str) -> Option<String> {
-        rpc.dispatch(&mut Session::new(48000.0, 512), message.as_bytes())
+        rpc.dispatch(&mut Session::new(48000.0, 512).unwrap(), message.as_bytes())
     }
 
     #[test]

@@ -61,6 +61,7 @@ impl Event {
     field!(i16_at, set_i16, i16, 2);
     field!(u32_at, set_u32, u32, 4);
     field!(i32_at, set_i32, i32, 4);
+    field!(i64_at, set_i64, i64, 8);
     field!(f64_at, set_f64, f64, 8);
 
     pub fn size(&self) -> u32 {
