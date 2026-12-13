@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Removing an installed package of any kind (packages.removal, packages.uninstall), through RPC.
 
-usage: package_removal.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap
+usage: package_removal.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap
 
 Packages installed from files: an engine (a plugin package needing an asset library) with its init
 library, two libraries sharing an asset package, and a library alone with one. What uses a package
@@ -39,7 +39,12 @@ def run(*command):
 with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
     temp = Path(temporary).resolve()  # the store compares paths as the engine resolved them
     key = temp / 'publisher.key'
-    public = run(tool, 'key', key).split()[2]
+    # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
+    key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
+    key.chmod(0o600)
+    (temp / 'probe').write_bytes(b'probe')
+    run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
+    public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()[2]
 
     def asset(package_id):
         folder = temp / 'trees' / package_id
@@ -49,7 +54,10 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
 
     def library(package_id, name, needs, least='1.0.0'):
         tree = temp / 'trees' / package_id
-        tree.mkdir(parents=True)
+        # A Sound that uses nothing: a library part is never empty (RFC 0050).
+        (tree / 'Sounds' / name).mkdir(parents=True)
+        (tree / 'Sounds' / name / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': {
+            'id': package_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'nodes': []}))
         run(tool, 'library-package', '--license', 'MIT', '--key', key, '--package-dependency', needs, least, temp / f'{package_id}.olib', package_id, name, tree)
 
     for a in ('org.kick.factory', 'org.kick.shared', 'org.kick.only'):
@@ -94,8 +102,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
             install(a, True)
         everything = installed()
         names = {r['id']: (r['name'], r['kind']) for r in rpc('packages.installed')['packages']}
-        check(len(everything) == 8 and names[SYNTH] == ('Test Synth', 'plugin') and names['org.kick.a'] == ('Pack A', 'library') and
-              names['org.kick.only'] == ('org.kick.only content', 'asset'), 'each installed package has a name to show: ' + json.dumps(names))
+        check(len(everything) == 8 and names[SYNTH] == ('Test Synth', 'package') and names['org.kick.a'] == ('Pack A', 'package') and
+              names['org.kick.only'] == ('org.kick.only content', 'package'), 'each installed package has a name to show: ' + json.dumps(names))
 
         for method in ('packages.removal', 'packages.uninstall'):
             check('no package org.kick.nothing' in rpc(method, {'id': 'org.kick.nothing'}, expect_error=True), method + ' refuses an unknown ID')
@@ -103,13 +111,13 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
 
         # A library alone with its asset package; two libraries sharing one.
         dependents, unused, whole = removal('org.kick.only')
-        check(dependents == [('library', 'org.kick.solo', 0)] and whole['dependents'][0]['name'] == 'Solo Pack' and
-              whole['package'] == {'id': 'org.kick.only', 'version': '1.0.0', 'kind': 'asset', 'name': 'org.kick.only content', 'bytes': whole['package']['bytes']},
+        check(dependents == [('package', 'org.kick.solo', 0)] and whole['dependents'][0]['name'] == 'Solo Pack' and
+              whole['package'] == {'id': 'org.kick.only', 'version': '1.0.0', 'kind': 'package', 'name': 'org.kick.only content', 'bytes': whole['package']['bytes']},
               'an asset package a library needs names the library: ' + json.dumps(whole))
         error = rpc('packages.uninstall', {'id': 'org.kick.only'}, expect_error=True)
         check('used by Solo Pack' in error and installed() == everything, 'and is not removed, nothing changed: ' + error)
         dependents, unused, whole = removal('org.kick.solo')
-        check(dependents == [] and unused == ['org.kick.only'] and whole['unused'][0]['bytes'] > 0 and whole['unused'][0]['kind'] == 'asset',
+        check(dependents == [] and unused == ['org.kick.only'] and whole['unused'][0]['bytes'] > 0 and whole['unused'][0]['kind'] == 'package',
               'a library whose asset package nothing else uses lists it as unused, with its size: ' + json.dumps(whole))
         check(removal('org.kick.a')[:2] == ([], []) and removal('org.kick.b')[:2] == ([], []), 'two libraries sharing an asset package: unused is empty for either')
         removed = rpc('packages.uninstall', {'id': 'org.kick.solo'})['removed']
@@ -126,9 +134,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
 
         # The engine: a plugin package, the asset library it needs, and its init library.
         dependents, unused, whole = removal(SYNTH)
-        check(dependents == [('library', 'org.kick.init', 0)] and unused == ['org.kick.factory'], 'an engine is needed by its init library, and its asset library would be unused: ' + json.dumps(whole))
+        check(dependents == [('package', 'org.kick.init', 0)] and unused == ['org.kick.factory'], 'an engine is needed by its init library, and its asset library would be unused: ' + json.dumps(whole))
         check(removal('org.kick.init')[1] == [SYNTH, 'org.kick.factory'], 'the init library\'s unused dependencies are the engine and, through it, its asset library')
-        check(removal('org.kick.factory')[0] == [('plugin', SYNTH, 0)], 'the asset library is needed by the engine')
+        check(removal('org.kick.factory')[0] == [('package', SYNTH, 0)], 'the asset library is needed by the engine')
         # A Performance that plays it: never removed under it; then one of the user's own, then a library's item.
         stored = next((home / 'Plugins' / 'clap').glob(f'*/{here}/*.clap'))
         node = rpc('graph.add', {'path': str(stored), 'pluginId': SYNTH, 'name': 'keys'})['node']
@@ -148,16 +156,20 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
         rpc('library.delete', {'id': item})
         rpc('library.install', {'file': str(temp / 'mine.olib'), 'asLibrary': True, 'acceptUnsignedCode': True})  # the test server's own synth is unsigned
         dependents, unused, whole = removal(SYNTH)
-        check(dependents == [('library', 'org.kick.init', 0), ('library', 'My-Pack', 1)], 'a library whose item uses it is named with its count: ' + json.dumps(whole['dependents']))
+        # An export installs as a package with parts (RFC 0050): its library is that package's.
+        check(dependents == [('package', 'org.kick.init', 0), ('package', 'My-Pack', 1)], 'a library whose item uses it is named with its count: ' + json.dumps(whole['dependents']))
         before = installed()
         error = rpc('packages.uninstall', {'id': SYNTH, 'withUnused': True}, expect_error=True)
         check('Synth Init' in error and 'My Pack (1 item)' in error and installed() == before and rpc('plugins.list')['plugins'] != [],
               'removing a plugin package libraries need is refused, naming them and the count, nothing removed: ' + error)
         removed = rpc('packages.uninstall', {'id': SYNTH, 'withUnused': True, 'evenIfUsed': True})['removed']
-        check([r['id'] for r in removed] == [SYNTH, 'org.kick.factory'] and installed() == ['My-Pack', 'org.kick.init'] and SYNTH not in [x['id'] for x in rpc('plugins.list')['plugins']],
+        # Its build stays while the export, a package holding it too, is installed (RFC 0050), and so does the asset library that build needs.
+        check([r['id'] for r in removed] == [SYNTH, 'org.kick.factory'] and SYNTH not in installed() and {'My-Pack', 'org.kick.init'} <= set(installed()) and
+              SYNTH in [x['id'] for x in rpc('plugins.list')['plugins']],
               'asked anyway it goes, with its unused asset library; the libraries stay: ' + json.dumps(removed))
 
-        # Two versions of a plugin package side by side, a library locking the newer: the older goes, the newer is refused naming the library.
+        # Two versions of a plugin side by side, a library locking the newer: the older goes, the newer is refused naming the library.
+        # A package is installed at one release at a time (RFC 0050), so each version comes in a package of its own.
         rpc('packages.uninstall', {'id': 'My-Pack'})
         rpc('packages.uninstall', {'id': 'org.kick.init'})
         for v in ('2', '3'):
@@ -165,23 +177,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
             b.parent.mkdir()
             shutil.copyfile(fixture, b)
             run(tool, 'build', key, 'clap', SYNTH, v, here, b)
-            run(tool, 'plugin-package', '--license', 'MIT', '--key', key, temp / f'synth-{v}.olib', 'clap', SYNTH, v, 'Test Synth', f'{here}={b}')
+            run(tool, 'package', '--license', 'MIT', '--key', key, '--id', f'{SYNTH}-{v}', '--name', 'Test Synth', '--release', v,
+                '--plugin', f'{SYNTH}@{v}', 'Test Synth', '--build', f'{here}={b}', temp / f'synth-{v}.olib')
             rpc('library.install', {'file': str(temp / f'synth-{v}.olib'), 'asLibrary': False})
-        library('org.kick.lock', 'Locked Pack', SYNTH, '3')
+        library('org.kick.lock', 'Locked Pack', f'{SYNTH}-3', '3')
         install('org.kick.lock', True)
-        versions = sorted(r['version'] for r in rpc('packages.installed')['packages'] if r['id'] == SYNTH)
-        check(versions == ['2', '3'], 'both versions are installed: ' + json.dumps(versions))
-        older = rpc('packages.removal', {'id': SYNTH, 'version': '2'})
+        versions = sorted(r['id'] for r in rpc('packages.installed')['packages'] if r['id'].startswith(SYNTH + '-'))
+        check(versions == [f'{SYNTH}-2', f'{SYNTH}-3'], 'both versions are installed: ' + json.dumps(versions))
+        older = rpc('packages.removal', {'id': f'{SYNTH}-2'})
         check(older['dependents'] == [], 'nothing needs the older: ' + json.dumps(older['dependents']))
-        newer = rpc('packages.removal', {'id': SYNTH, 'version': '3'})
+        newer = rpc('packages.removal', {'id': f'{SYNTH}-3'})
         check([d['id'] for d in newer['dependents']] == ['org.kick.lock'], 'the library locking the newer needs it: ' + json.dumps(newer['dependents']))
-        error = rpc('packages.uninstall', {'id': SYNTH, 'version': '3'}, expect_error=True)
+        error = rpc('packages.uninstall', {'id': f'{SYNTH}-3'}, expect_error=True)
         check('Locked Pack' in error, 'and its uninstall is refused naming the library, as the removal said: ' + error)
         error = rpc('plugins.remove', {'format': 'clap', 'id': SYNTH, 'version': '3'}, expect_error=True)
         check('needed by org.kick.lock' in error, 'as is removing its plugin alone: ' + error)
-        removed = rpc('packages.uninstall', {'id': SYNTH, 'version': '2'})['removed']
-        versions = sorted(r['version'] for r in rpc('packages.installed')['packages'] if r['id'] == SYNTH)
-        check([(r['id'], r['version']) for r in removed] == [(SYNTH, '2')] and versions == ['3'],
+        removed = rpc('packages.uninstall', {'id': f'{SYNTH}-2'})['removed']
+        versions = sorted(r['id'] for r in rpc('packages.installed')['packages'] if r['id'].startswith(SYNTH + '-'))
+        check([(r['id'], r['version']) for r in removed] == [(f'{SYNTH}-2', '2')] and versions == [f'{SYNTH}-3'],
               'the older uninstalls, as the removal said, and the newer stays: ' + json.dumps(removed))
     finally:
         p.stdin.close()
