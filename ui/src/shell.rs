@@ -1849,7 +1849,7 @@ impl App {
         // stop after the buttons when some actions are menu-only (a menu of those).
         if self.bar_more || (self.bar_extra() && stop == lead + self.bar_visible()) {
             let all = self.bar_more;
-            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, ..menu::Item::choice(a.label.as_str(), i) }).collect();
+            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, ..menu::Item::choice(crate::edit::menu_word(&a.label), i) }).collect();
             self.bar_menu = true;
             return self.open_menu(self.screen, "More", items);
         }

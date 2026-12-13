@@ -69,6 +69,15 @@ pub fn bar_tools() -> Vec<crate::topbar::Tool> {
     ["◀", "▶", "Routing"].map(crate::topbar::Tool::new).into()
 }
 
+/// The words a bar tool has in the folded bar's "More" menu, where an arrow alone does not say what it does.
+pub fn menu_word(label: &str) -> &str {
+    match label {
+        "◀" => "Previous part",
+        "▶" => "Next part",
+        l => l,
+    }
+}
+
 #[derive(Default)]
 pub struct Column {
     pub part: u32,
