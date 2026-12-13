@@ -68,7 +68,10 @@ fn part_edit_by_buttons_and_the_dial() {
     shell::act(Action::Move { pane: None, by: 1 });
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // Confirm: into the page; Back: to the column again.
+    // Confirm: the plugin's actions, Parameters first; a press there puts the dial in the page, Back returns to the column.
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", true), ("Move down", false)]);
     shell::act(Action::Confirm(None));
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", false));
     shell::act(Action::Cancel(None));
@@ -309,4 +312,148 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     ui.global::<crate::MenuState>().invoke_tapped(0);
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
+}
+
+// A plugin tile moves one place up or down its chain from its action menu (#531), as the chain screen moves it:
+// `parts.move` then `graph.commit`, the moved tile still chosen. By the dial and buttons, then by touch; the
+// first plugin cannot move up and the last cannot move down (greyed, not hidden); PART, a send and "+ Add" never move.
+#[test]
+fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
+    let graph = super::part::part_graph();
+    let mut f = super::bar::play_on_the_shell("part-edit-move", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    let mut saw = Vec::new();
+    serve(&mut f, &graph, &mut saw);
+    let ui = f.screen.ui.clone_strong();
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    serve(&mut f, &graph, &mut saw);
+    // By the dial: Back to the column, onto Chorus (its chain's first: Move up greyed, Move down there).
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert_eq!(at(&ui).2, "Chorus");
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), false, false), ("Move down".into(), true, false)]);
+    // Move down: parts.move 0 to 1, then graph.commit; the engine's graph with them swapped keeps Chorus chosen.
+    saw.clear();
+    shell::act(Action::Move { pane: None, by: 2 });
+    shell::act(Action::Confirm(None));
+    serve(&mut f, &graph, &mut saw);
+    let moves: Vec<(String, serde_json::Value)> = saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect();
+    assert_eq!(moves, [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))]);
+    let mut moved = graph.clone();
+    moved["parts"][0]["chain"] = json!([1, 2]);
+    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+    f.pump();
+    serve(&mut f, &moved, &mut saw);
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Chorus", "Chorus", true), "the moved tile stays chosen");
+    assert_eq!(tiles(&ui), ["PART", "Rhodes", "Chorus", "Send to Reverb", "+ Add"]);
+    // Rhodes is first now: Move up greyed, Move down there; Chorus last: Move down greyed.
+    shell::act(Action::Move { pane: None, by: -1 });
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), false, false), ("Move down".into(), true, false)]);
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), true, false), ("Move down".into(), false, false)]);
+    // By touch: Rhodes, a tap to choose and a tap again for its actions, Move down; it is sent and stays chosen.
+    shell::act(Action::Cancel(None));
+    saw.clear();
+    ui.global::<EditState>().invoke_tapped(1);
+    serve(&mut f, &moved, &mut saw);
+    assert_eq!(at(&ui).2, "Rhodes");
+    ui.global::<EditState>().invoke_tapped(1);
+    f.screen.frame();
+    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", false), ("Move down", true)]);
+    ui.global::<crate::MenuState>().invoke_tapped(2);
+    serve(&mut f, &moved, &mut saw);
+    let moves: Vec<(String, serde_json::Value)> = saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect();
+    assert_eq!(moves, [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))], "Rhodes, first, moves down");
+    let mut back = moved.clone();
+    back["parts"][0]["chain"] = json!([2, 1]);
+    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+    f.pump();
+    serve(&mut f, &back, &mut saw);
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
+    assert_eq!(tiles(&ui), ["PART", "Chorus", "Rhodes", "Send to Reverb", "+ Add"]);
+    // PART and the send open their editor, "+ Add" its menu: none of them offers a move.
+    shell::act(Action::Move { pane: None, by: -2 });
+    assert_eq!(at(&ui).2, "PART");
+    shell::act(Action::Confirm(None));
+    assert_eq!(at(&ui).3, false, "PART's settings, the dial in the pane");
+    assert!(!ui.global::<crate::MenuState>().get_open(), "PART has no move menu");
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 3 });
+    assert_eq!(at(&ui).2, "Send to Reverb");
+    shell::act(Action::Confirm(None));
+    assert_eq!(at(&ui).3, false, "the send shows the part's settings");
+    assert!(!ui.global::<crate::MenuState>().get_open(), "a send has no move menu");
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    assert!(menu_rows(&ui)[0].0.starts_with("Effect"), "the + Add menu, not a move");
+    assert!(!menu_rows(&ui).iter().any(|r| r.0.starts_with("Move")), "+ Add never moves");
+}
+
+// A plugin that does not play (#531, owner 2026-12-05): bypassed draws a hollow ring with the signal line through
+// it, the tile dimmed and "Bypassed · passes through" at the top of its pane; silent off draws a red square, the
+// tile outlined in the danger color and "Off · silent". `graph.get`'s `offMode` says which (#477); an engine
+// without that field (main) says only `enabled`, and every off plugin is drawn bypassed.
+#[test]
+fn part_edit_off_looks_by_the_dial_and_touch() {
+    let mut graph = super::part::part_graph();
+    graph["nodes"][1]["offMode"] = json!("bypassTrails"); // Chorus, off in the series chain
+    graph["nodes"][2]["enabled"] = json!(false);
+    graph["nodes"][2]["offMode"] = json!("silent"); // Hall, off and silent
+    graph["parts"][0]["chain"] = json!([2, 1, 3]);
+    let mut f = super::bar::play_on_the_shell("part-edit-off", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    let mut saw = Vec::new();
+    serve(&mut f, &graph, &mut saw);
+    let ui = f.screen.ui.clone_strong();
+    f.screen.resize(1280, 720);
+    f.screen.set_scale(1.55);
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    serve(&mut f, &graph, &mut saw);
+    let looks = |ui: &Shell| -> Vec<i32> { ui.global::<EditState>().get_tiles().iter().map(|t| t.look).collect() };
+    let note = |ui: &Shell| -> (String, bool) { (ui.global::<EditState>().get_off_note().to_string(), ui.global::<EditState>().get_off_red()) };
+    assert_eq!(looks(&ui), [0, 1, 0, 2, 0, 0], "PART, Chorus bypassed, Rhodes, Hall silent, the send, + Add");
+    // The chosen plugin's state at the top of its pane.
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert_eq!(note(&ui), ("Bypassed · passes through".to_string(), false));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-off-fantom-bypassed");
+    // Silent off: the red square and outline on the tile, the words in the pane.
+    shell::act(Action::Move { pane: None, by: 2 });
+    assert_eq!(at(&ui).2, "Hall");
+    assert_eq!(note(&ui), ("Off · silent".to_string(), true));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-off-fantom-silent");
+    // The middle plugin's action menu: both moves offered (the ends have one greyed).
+    shell::act(Action::Move { pane: None, by: -1 });
+    assert_eq!(at(&ui).2, "Rhodes");
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-off-fantom-actions");
+    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", true), ("Move down", true)]);
+    shell::act(Action::Cancel(None));
+    // By touch: a tap on Hall shows it silent off.
+    ui.global::<EditState>().invoke_tapped(3);
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(at(&ui).2, "Hall");
+    assert_eq!(note(&ui), ("Off · silent".to_string(), true));
+    // Main's engine (no offMode): both off plugins are drawn bypassed, what it can tell.
+    let mut old = graph.clone();
+    old["nodes"][1].as_object_mut().unwrap().remove("offMode");
+    old["nodes"][2].as_object_mut().unwrap().remove("offMode");
+    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+    f.pump();
+    serve(&mut f, &old, &mut saw);
+    assert_eq!(looks(&ui), [0, 1, 0, 1, 0, 0], "without offMode, both are bypassed");
+    assert_eq!(note(&ui), ("Bypassed · passes through".to_string(), false));
 }
