@@ -607,6 +607,21 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
   checklist is ui/PERFORMANCE-APP.md): splits and lanes, scenes editing, the knob row and Learn,
   Controls, Mixer and Routing (the Parts list has their buttons, disabled, saying so).
 
+### Part Edit (#531)
+
+A part opens (from Play, the Parts list, Routing) as Part Edit: a chain column at the left (`src/edit.rs`,
+`slint/partedit.slint`) and the chosen tile's editor in the pane beside it (`src/shell/edit_glue.rs`). The column
+lists PART, the chain's plugins in signal order (a split's lanes one after another, each tile named with its
+"Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A tile's
+stripe has the Parts list's chip colors; its dot is filled while it plays, a ring with the signal line through it
+when switched off. PART and a send show the Part screen in the pane, a plugin its parameter page; "+ Add" opens the
+chain screen for now. The part opens with PART chosen and the dial in its settings; Back goes from the pane to the
+column (the dial then walks the tiles, the pane following, and Confirm goes back in), and from the column to where
+the part was opened from. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
+to the chain. The top bar is "Part N · name" (then the plugin's name), with ◀ ▶ (the previous and next part, round)
+and Routing. The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
+keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
+
 ### Insert chain, parameter pages and the sound chooser
 
 Three screens opened from the Part screen's "Insert effects", "Sound" rows and a plugin's

@@ -604,7 +604,7 @@ fn chain_splits_walked_from_home_with_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()), "a press on a part opens the Part screen");
+    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()), "a press on a part opens the Part screen");
     // The Part screen → the dial down to Insert effects → the chain.
     nav(&mut f, "move", 1);
     settle(&mut f);

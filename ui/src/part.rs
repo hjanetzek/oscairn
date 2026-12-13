@@ -56,6 +56,8 @@ pub enum Outcome {
     Stay,
     /// Cancel with nothing to drop: back to Play.
     Back,
+    /// The part was removed: out of Part Edit, to where it was opened from.
+    Removed,
     /// The insert chain, and the sound chooser.
     Chain,
     Sound,
@@ -208,11 +210,6 @@ impl Screen {
     /// The cursor is on the first row, at rest: moving up leaves for the top bar's actions.
     pub fn at_top(&self) -> bool {
         self.cursor.at == Some(0) && !self.editing && self.menu.is_none()
-    }
-
-    /// The part's name, for the bar's title.
-    pub fn name(&self) -> String {
-        self.part["name"].as_str().unwrap_or_default().to_string()
     }
 
     /// The list the part's settings give way to (devices, outputs), named for the bar's title.
@@ -981,7 +978,7 @@ impl Screen {
                 self.removing = false;
                 let params = json!({"part": self.id});
                 self.edit("parts.remove", params);
-                return Outcome::Back;
+                return Outcome::Removed;
             }
             _ => self.editing = !self.editing,
         }
