@@ -162,7 +162,7 @@ pub enum Screen {
     Chain = 5,
     /// The sound chooser (sounds.rs), opened from the Part screen.
     Sounds = 6,
-    /// A plugin's parameter pages (params.rs), opened from the chain or the Part screen's Edit sound.
+    /// A plugin's parameter pages (params.rs), opened from the chain or Part Edit.
     Params = 7,
     /// The playing scene's setup (scene.rs), opened from Play's bar.
     Scene = 8,
@@ -280,7 +280,7 @@ pub struct App {
     play_from: Screen,
     /// Where the Part screen was opened from (Play or the Parts list), which Back returns to.
     part_from: Screen,
-    /// Where a plugin's page was opened from (the chain, or the Part screen's Edit sound), which Back returns to.
+    /// Where a plugin's page was opened from (the chain, or Part Edit), which Back returns to.
     params_from: Screen,
     /// Asks for the meters while Play is shown, and only then.
     meters: slint::Timer,
@@ -2183,7 +2183,6 @@ impl App {
                 self.go(Screen::Chain);
             }
             part::Outcome::Keys(input) => self.open_piano(&input),
-            part::Outcome::Params(node, name) => self.edit_open_node(node, &name, Screen::Part),
             part::Outcome::Sound => {
                 self.sounds.open(self.part.id());
                 self.go(Screen::Sounds);
@@ -2490,7 +2489,7 @@ impl App {
         r
     }
 
-    /// A plugin's page, from the chain or the Part screen, which Back returns to.
+    /// A plugin's page, from the chain or Part Edit, which Back returns to.
     fn open_params(&mut self, node: u64, name: &str, from: Screen) {
         self.params_from = from;
         self.params.open(node, name);
