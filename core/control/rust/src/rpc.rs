@@ -1146,8 +1146,7 @@ fn pads_json(map: &PadMap) -> String {
 fn pads_from(v: Option<&Value>) -> Result<PadMap> {
     let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
     fields(v, &["bank", "banks"])?;
-    let mut map = PadMap::default();
-    map.bank = integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8;
+    let mut map = PadMap { bank: integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8, ..PadMap::default() };
     let banks = match v.member("banks") {
         Some(Value::Array(banks)) if banks.len() == PAD_BANKS => banks,
         _ => return Err(invalid("banks is eight arrays of 16 pads")),
@@ -1549,7 +1548,7 @@ mod tests {
     fn a_pad_map_out_of_range_answers_as_the_cpp() {
         let pad = r#"{"note":36,"channel":-1,"velocity":2,"pressure":"poly"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
-        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank.as_str(); 8].join(","));
+        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, [bank.as_str(); 8].join(","));
         let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
         assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
     }
