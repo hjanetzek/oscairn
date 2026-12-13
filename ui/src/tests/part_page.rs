@@ -43,7 +43,7 @@ fn pages(ui: &Shell) -> (Vec<String>, i32) {
 }
 
 fn open(name: &str) -> (Fixture, serde_json::Value, Vec<(String, serde_json::Value)>) {
-    let graph = super::part::part_graph();
+    let graph = wired().1;
     let mut f = super::bar::play_on_the_shell(name, json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
     let mut saw = Vec::new();
     serve(&mut f, &graph, &mut saw);
@@ -53,11 +53,13 @@ fn open(name: &str) -> (Fixture, serde_json::Value, Vec<(String, serde_json::Val
     (f, graph, saw)
 }
 
-// Pictures: each tab at the keyboard's 1280x720 at 1.55 and a desktop window, in target/screens as part-page-*.png.
+// Pictures: each tab at the keyboard's 1280x720 at 1.55 and a desktop window, in the keyboard's theme (oscairn-block, the
+// mockups'), in target/screens as part-page-*.png.
 #[test]
 fn part_page_pictures() {
     let (mut f, graph, mut saw) = open("part-page-pics");
     let ui = f.screen.ui.clone_strong();
+    crate::theme::apply(&ui, &crate::theme::chosen(&crate::theme::Places::default(), "oscairn-block", ""));
     for (window, (w, h, scale)) in [("fantom", (1280, 720, 1.55f32)), ("desktop", (1600, 1000, 1.))] {
         f.screen.resize(w, h);
         f.screen.set_scale(scale);
@@ -119,12 +121,12 @@ fn asked(saw: &[(String, serde_json::Value)], from: usize, method: &str) -> Vec<
 
 // The PART page without touch: from Home by panel moves only (the device's dial, its press and EXIT), a part's page,
 // where the dial stops on every tile of every tab the page declares, a press on each does what its kind does (a value
-// is changed until the next press, a range's low end then its high, a switch flips and is flipped back with its
-// request, a list opens and a press keeps its value), the tabs along the bottom come after the tiles, and the Name's
-// Remove part chosen twice removes the part.
+// is changed until the next press, a range's low end then its high, a switch or a toggle button flips and is flipped
+// back with its request, a list opens and a press keeps its value), the tabs along the bottom come after the tiles, and
+// Remove part pressed twice removes the part.
 #[test]
 fn part_page_by_the_dial_and_buttons() {
-    let graph = super::part::part_graph();
+    let graph = wired().1;
     let mut f = Fixture::on("part-page-dial", Some("fantom-07"));
     f.engine.answer(); // session.hello
     f.pump();
@@ -165,20 +167,29 @@ fn part_page_by_the_dial_and_buttons() {
             let name = t.name.to_string();
             let from = saw.len();
             match t.kind {
-                // A switch flips, with its request, and flips back.
-                3 => {
-                    let was = t.value.to_string();
+                // A switch, or a toggle button, flips, with its request, and flips back.
+                3 | 10 if t.kind != 10 || ["Power", "Mute", "Solo"].contains(&name.as_str()) => {
+                    let was = t.on;
                     nav(&mut f, &mut saw, "confirm", 1);
-                    assert_ne!(tile(&ui, &name).1.value.to_string(), was, "{name}: a press flips it");
+                    assert_ne!(tile(&ui, &name).1.on, was, "{name}: a press flips it");
                     let method = match name.as_str() {
                         "Power" => "graph.enable",
                         "Mute" => "parts.level",
                         "Solo" => "parts.solo",
-                        _ => "wires.enable",
+                        "Key input" => "wires.enable",
+                        _ => "parts.input", // a receive
                     };
                     assert_eq!(asked(&saw, from, method).len(), 1, "{name}: {method} sent");
                     nav(&mut f, &mut saw, "confirm", 1);
-                    assert_eq!(tile(&ui, &name).1.value.to_string(), was, "{name}: and back");
+                    assert_eq!(tile(&ui, &name).1.on, was, "{name}: and back");
+                }
+                // An action's button (Rename, Load sound, Remove part...) leaves the page or asks again: the touch
+                // test and `every_request_the_part_page_sends` press them.
+                10 => {}
+                // A read-only value (the sound's name): a press does nothing.
+                6 => {
+                    nav(&mut f, &mut saw, "confirm", 1);
+                    assert!(saw[from..].iter().all(|(m, _)| !m.starts_with("parts.")), "{name}: nothing sent");
                 }
                 // A list opens on its value; a press keeps it, asking nothing.
                 4 => {
@@ -219,7 +230,7 @@ fn part_page_by_the_dial_and_buttons() {
         }
     }
     eprintln!("visited {visited:?}");
-    // Remove part: the Name's Remove part, chosen twice.
+    // Remove part, pressed twice.
     let from = saw.len();
     for _ in 0..4 {
         nav(&mut f, &mut saw, "move", -1);
@@ -231,9 +242,10 @@ fn part_page_by_the_dial_and_buttons() {
     for _ in 0..declared {
         step("move", -1); // from Main's tab onto its last tile, then back to its first
     }
-    choose(&ui, "Name", "Remove part…", step);
-    assert_eq!(tile(&ui, "Name").1.value.as_str(), "Remove part? Choose it again");
-    choose(&ui, "Name", "Remove part…", step);
+    choose(&ui, "Remove part", "", step);
+    assert_eq!(tile(&ui, "Remove part").1.value.as_str(), "Remove part? Press again");
+    assert!(tile(&ui, "Remove part").1.on, "lit while it waits");
+    choose(&ui, "Remove part", "", step);
     assert_eq!(asked(&saw, from, "parts.remove"), [json!({"part": 10})]);
     assert_eq!(ui.get_screen(), 3, "the part removed, the shell back on Play");
 }
@@ -249,6 +261,8 @@ fn part_page_by_touch_and_from_the_engine() {
     assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()));
     assert_eq!(tile(&ui, "Range").1.value.as_str(), "C2–C7");
     assert_eq!(tile(&ui, "Level").1.value.as_str(), "−6.0 dB");
+    assert!(tile(&ui, "Sound").1.default, "the sound edited since it was loaded is marked");
+    assert!(!tile(&ui, "Level").1.default, "nothing else has a reference to differ from");
     assert_eq!((tile(&ui, "Transpose").1.value.as_str(), tile(&ui, "Octave").1.value.as_str()), ("0", "−1"), "−12 is an octave down");
     // A tap on a switch flips it.
     let from = saw.len();
@@ -291,7 +305,7 @@ fn part_page_by_touch_and_from_the_engine() {
     // Input: the sostenuto pedal to None, from its list by touch.
     g.invoke_show_page(1);
     let from = saw.len();
-    g.invoke_tap(tile(&ui, "Sostenuto pedal").0 as i32, 0);
+    g.invoke_tap(tile(&ui, "Sostenuto").0 as i32, 0);
     assert!(g.get_list_open());
     g.invoke_choose(1);
     serve(&mut f, &graph, &mut saw);
@@ -345,15 +359,14 @@ fn part_page_by_touch_and_from_the_engine() {
     g.invoke_show_page(3);
     assert_eq!(tile(&ui, "Notes at once").1.value.as_str(), "8");
     g.invoke_show_page(0);
-    assert_eq!(tile(&ui, "Name").1.value.as_str(), "Stage");
+    assert_eq!(tile(&ui, "Name").1.value.as_str(), "Part 1 · Stage");
     f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "controls.changed", "params": {"parts": [{"part": 10, "level": 0.25, "mute": false}], "master": {"level": 1.0, "pan": 0.0}}})));
     f.pump();
     assert_eq!(tile(&ui, "Level").1.value.as_str(), "−12.0 dB");
-    // Rename: the Name's Rename opens the keyboard; Done sends parts.name and the commit.
+    // Rename: a tap on the name opens the keyboard; Done sends parts.name and the commit.
     let from = saw.len();
     shell::set_text_on_screen(true);
-    g.invoke_tap(tile(&ui, "Name").0 as i32, 0);
-    g.invoke_choose(1);
+    g.invoke_tap(tile(&ui, "Name").0 as i32, -1);
     let keys = ui.global::<crate::KeyboardState>();
     assert!(keys.get_open());
     assert_eq!(keys.get_before().as_str(), "Stage", "the caret after the name");
@@ -363,9 +376,8 @@ fn part_page_by_touch_and_from_the_engine() {
     serve(&mut f, &changed, &mut saw);
     assert_eq!(asked(&saw, from, "parts.name"), [json!({"part": 10, "name": "Stagep"})]);
     assert!(!asked(&saw, from, "graph.commit").is_empty());
-    // Sound: Load sound opens the chooser, whose Back is the PART page.
-    g.invoke_tap(tile(&ui, "Sound").0 as i32, 0);
-    g.invoke_choose(1);
+    // Load sound opens the chooser, whose Back is the PART page.
+    g.invoke_tap(tile(&ui, "Load sound…").0 as i32, -1);
     serve(&mut f, &changed, &mut saw);
     assert_eq!(ui.get_screen(), 6, "Load sound: the sound chooser");
     ui.global::<crate::Bar>().invoke_back_tapped();
@@ -413,11 +425,146 @@ fn the_part_layout_file_reads_against_the_page_parameters() {
     graph["parts"][0]["key"] = json!({"root": 2, "scale": [], "name": "Minor"});
     for id in [10, 12] {
         let part = super::part::part_screen(&s, &graph, id);
-        let (list, values, _) = part.page();
+        let (list, values, _, _) = part.page();
         let params = crate::params::editor_parameters(crate::grid::parse(&list));
         assert_eq!(params.len(), values.len(), "part {id}: every parameter has its value");
         let layout = crate::plugin_layout::parse(crate::part::PAGE_LAYOUT, &params).unwrap_or_else(|e| panic!("part {id}: {e}"));
         assert_eq!(layout.pages.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["Main", "Input", "Output", "Voices", "Key"]);
         assert_eq!(crate::plugin_layout::pick(&[layout], 826., 380.), Some(0), "it is the page at the FANTOM's pane");
     }
+}
+
+/// The part's graph with a note wire into Keys (so Key input shows) and its page's part screen.
+fn wired() -> (Screen, serde_json::Value) {
+    let mut graph = super::part::part_graph();
+    graph["wires"] = json!([{"id": 70, "owner": "part", "part": 10, "kind": "notes", "from": 4294967294u64, "to": 1, "enabled": true}]);
+    (Screen::new(), graph)
+}
+
+/// What one value set on the PART page sends: its requests (the commits after them left out) and where it leads.
+fn sets(part: &mut crate::part::Screen, id: u32, value: f64) -> (Vec<(&'static str, serde_json::Value)>, crate::part::Outcome) {
+    part.out.clear();
+    let o = part.page_set(&[(id, value)]);
+    (std::mem::take(&mut part.out).into_iter().map(|(_, m, p)| (m, p)).filter(|(m, _)| *m != "graph.commit").collect(), o)
+}
+
+/// The value of the page's parameter `id` as the page now gives it.
+fn value_of(part: &crate::part::Screen, id: u32) -> f64 {
+    part.page().1.into_iter().find(|v| v.0 == id).map(|v| v.1).unwrap_or(f64::NAN)
+}
+
+// Every value the PART page sets sends the request the Part settings list sent, with its exact parameters: each is
+// set on the page's part (Keys, part 10, with a note wire, a connected MIDI output and the harmony's scales) and what
+// goes out is compared whole. A request that halves the pan, swaps the velocity ends, names the wrong receive class or
+// loses an octave fails here.
+#[test]
+fn every_request_the_part_page_sends() {
+    use crate::part::Outcome;
+    let (s, graph) = wired();
+    let mut part = super::part::part_screen(&s, &graph, 10);
+    part.endpoints(&json!({"midiInputs": [{"source": 1, "name": "FANTOM", "kind": "usb", "port": 0}], "midiOutputs": [{"name": "Synth", "kind": "usb", "port": 0}]}));
+    let _ = part.reply(crate::part::Request::Harmony, Ok(json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]})));
+    let zone = |keys: [i64; 2], velocities: serde_json::Value, channels: u64, transpose: i64, curve: serde_json::Value| json!({"keys": keys, "velocities": velocities, "channels": channels, "transpose": transpose, "curve": curve, "fixedVelocity": 0});
+    let one = |r: (Vec<(&'static str, serde_json::Value)>, Outcome)| -> (&'static str, serde_json::Value) {
+        assert_eq!(r.0.len(), 1, "one request: {:?}", r.0);
+        r.0[0].clone()
+    };
+    let sent_input = |r: (Vec<(&'static str, serde_json::Value)>, Outcome)| -> serde_json::Value {
+        let (m, p) = one(r);
+        assert_eq!((m, &p["part"]), ("parts.input", &json!(10)));
+        p["input"].clone()
+    };
+    // The mixer's: level, pan (left and right), mute, solo, power.
+    let level = crate::play::level_at(0.5, 1.);
+    assert_eq!(one(sets(&mut part, 6, 0.5)), ("parts.level", json!({"part": 10, "level": level, "mute": false})));
+    assert_eq!(one(sets(&mut part, 7, 0.2)), ("parts.pan", json!({"part": 10, "pan": 0.2})));
+    assert_eq!(one(sets(&mut part, 7, -0.75)), ("parts.pan", json!({"part": 10, "pan": -0.75})));
+    assert_eq!(one(sets(&mut part, 3, 1.)), ("parts.level", json!({"part": 10, "level": level, "mute": true})));
+    assert_eq!(one(sets(&mut part, 4, 1.)), ("parts.solo", json!({"part": 10, "solo": true})));
+    assert_eq!(one(sets(&mut part, 2, 0.)), ("graph.enable", json!({"node": 1, "enabled": false})));
+    assert_eq!(one(sets(&mut part, 2, 1.)), ("graph.enable", json!({"node": 1, "enabled": true})));
+    // The keys: the low end, the high end stopping at the low one, the low end pushing the high one up.
+    assert_eq!(sent_input(sets(&mut part, 8, 40.))["zones"], json!([zone([40, 96], json!([0, 1]), 65535, -12, json!(1))]));
+    assert_eq!(sent_input(sets(&mut part, 9, 30.))["zones"][0]["keys"], json!([40, 40]), "the high end stops at the low one");
+    assert_eq!(sent_input(sets(&mut part, 9, 90.))["zones"][0]["keys"], json!([40, 90]));
+    assert_eq!(sent_input(sets(&mut part, 8, 100.))["zones"][0]["keys"], json!([100, 100]), "the low end pushes the high one");
+    // The velocities: each end where it was set, the high end stopping at the low one, 1 the zone's 0.
+    assert_eq!(sent_input(sets(&mut part, 10, 20.))["zones"][0]["velocities"], json!([20. / 127., 1.]));
+    assert_eq!(sent_input(sets(&mut part, 11, 100.))["zones"][0]["velocities"], json!([20. / 127., 100. / 127.]));
+    assert_eq!(sent_input(sets(&mut part, 11, 10.))["zones"][0]["velocities"], json!([20. / 127., 20. / 127.]), "the high end stops at the low one");
+    assert_eq!(sent_input(sets(&mut part, 10, 1.))["zones"][0]["velocities"], json!([0., 20. / 127.]), "1 is every velocity from 0");
+    assert_eq!((value_of(&part, 10), value_of(&part, 11)), (1., 20.));
+    // Transpose and octave from −12 (an octave down): a semitone, then the octave at −1 up to +1, kept as +1 and −1.
+    assert_eq!((value_of(&part, 13), value_of(&part, 12)), (-1., 0.));
+    assert_eq!(sent_input(sets(&mut part, 13, 0.))["zones"][0]["transpose"], json!(0));
+    assert_eq!(sent_input(sets(&mut part, 12, -1.))["zones"][0]["transpose"], json!(-1));
+    assert_eq!(sent_input(sets(&mut part, 13, 1.))["zones"][0]["transpose"], json!(11), "Octave + at −1: up twelve");
+    assert_eq!((value_of(&part, 13), value_of(&part, 12)), (1., -1.), "shown as Octave +1, Transpose −1");
+    assert_eq!(sent_input(sets(&mut part, 12, 1.))["zones"][0]["transpose"], json!(13));
+    assert_eq!((value_of(&part, 13), value_of(&part, 12)), (1., 1.));
+    assert_eq!(sent_input(sets(&mut part, 13, -2.))["zones"][0]["transpose"], json!(-23));
+    assert_eq!((value_of(&part, 13), value_of(&part, 12)), (-2., 1.));
+    // The velocity curve, each offered: Light (0.5), Light (0.7), Normal (1), Heavy (1.4), Heavy (2).
+    for (at, curve) in [(0, json!(0.5)), (1, json!(0.7)), (3, json!(1.4)), (4, json!(2)), (2, json!(1))] {
+        assert_eq!(sent_input(sets(&mut part, 33, at as f64))["zones"][0]["curve"], curve, "curve {at}");
+    }
+    // Input: a device ticked (the kinds come after Any device: built in first), the channel, key input.
+    assert_eq!(sent_input(sets(&mut part, 20, 2.))["devices"], json!([{"kind": "builtIn", "port": 0, "pattern": "", "match": "contains"}]));
+    let channel = sent_input(sets(&mut part, 21, 3.));
+    assert_eq!(channel["zones"][0]["channels"], json!(4), "channel 3 is the third bit");
+    assert_eq!(one(sets(&mut part, 22, 0.)), ("wires.enable", json!({"wire": 70, "enabled": false})));
+    // The pedals, each by name: its devices', then none, then every device's again (the class left out).
+    for (id, class) in [(23, "sustain"), (24, "sostenuto"), (25, "soft")] {
+        assert_eq!(sent_input(sets(&mut part, id, 2.))["receive"][class], json!("own"), "{class}");
+        assert_eq!(sent_input(sets(&mut part, id, 1.))["receive"][class], json!("none"), "{class}");
+        assert!(sent_input(sets(&mut part, id, 0.))["receive"].get(class).is_none(), "{class}: every device");
+    }
+    // The other classes, On and Off: off is none, on is every device's.
+    for (id, class) in [(26, "pitchBend"), (27, "modulation"), (28, "breath"), (29, "foot"), (30, "expression"), (31, "portamento"), (32, "aftertouch")] {
+        assert_eq!(sent_input(sets(&mut part, id, 0.))["receive"][class], json!("none"), "{class} off");
+        assert_eq!(value_of(&part, id), 0.);
+        assert!(sent_input(sets(&mut part, id, 1.))["receive"].get(class).is_none(), "{class} on");
+        assert_eq!(value_of(&part, id), 1.);
+    }
+    // Output: plays to the Reverb bus, its send at full and then none, MIDI out to Synth, its channel.
+    assert_eq!(one(sets(&mut part, 40, 1.)), ("parts.output", json!({"part": 10, "bus": 12})));
+    assert_eq!(one(sets(&mut part, 51, 1.)), ("parts.send", json!({"part": 10, "bus": 12, "level": 1.0})));
+    assert_eq!(one(sets(&mut part, 51, 0.)), ("parts.send", json!({"part": 10, "bus": 12})));
+    let synth = json!([{"kind": "usbNamed", "port": 0, "pattern": "Synth", "match": "equals"}]);
+    let (m, p) = one(sets(&mut part, 41, 2.)); // Off, then Synth
+    assert_eq!((m, &p["part"], &p["midiOut"]["devices"]), ("parts.midiOut", &json!(10), &synth));
+    let (m, p) = one(sets(&mut part, 42, 5.));
+    assert_eq!((m, &p["midiOut"]["channel"], &p["midiOut"]["devices"]), ("parts.midiOut", &json!(5), &synth));
+    // Voices: notes at once (any, 1, 2, 3, 4), reserved notes (none, 1, 2), priority.
+    assert_eq!(sent_input(sets(&mut part, 70, 4.))["maxNotes"], json!(4));
+    assert_eq!(sent_input(sets(&mut part, 71, 2.))["reserve"], json!(2));
+    assert_eq!(sent_input(sets(&mut part, 72, 7.))["priority"], json!(7));
+    // Key: a root of its own (the Performance's, C, C♯, D), then its scale.
+    assert_eq!(one(sets(&mut part, 80, 3.)), ("harmony.set", json!({"part": 10, "key": {"root": 2, "scale": "Major"}})));
+    assert_eq!(one(sets(&mut part, 81, 1.)), ("harmony.set", json!({"part": 10, "key": {"root": 2, "scale": "Minor"}})));
+    // The actions: each a press that leads somewhere, sending nothing itself; Remove part on the second press.
+    for (id, to) in [(1, Outcome::Prompt("Name of the part".into(), "Keys".into())), (14, Outcome::Sound), (15, Outcome::Sound), (16, Outcome::Chain)] {
+        let (sent, o) = sets(&mut part, id, 1.);
+        assert_eq!((sent.len(), o), (0, to), "action {id}");
+    }
+    assert!(matches!(sets(&mut part, 17, 1.).1, Outcome::Keys(_)), "Play on the screen keys");
+    assert_eq!(sets(&mut part, 18, 1.), (vec![], Outcome::Stay), "the first press of Remove part asks again");
+    assert_eq!(value_of(&part, 18), 1., "lit while it waits");
+    assert_eq!(sets(&mut part, 18, 0.), (vec![("parts.remove", json!({"part": 10}))], Outcome::Removed));
+}
+
+// The edited mark: on the sound when the part's sound is edited since it was loaded (the graph's `from.modified`),
+// nowhere when it is not; Power is only there for a part with an instrument.
+#[test]
+fn the_part_page_marks_an_edited_sound_and_hides_power_without_an_instrument() {
+    let (s, mut graph) = wired();
+    let part = super::part::part_screen(&s, &graph, 10);
+    assert_eq!(part.page().3, std::collections::HashSet::from([5]), "Keys' sound is edited");
+    graph["parts"][0]["from"]["modified"] = json!(false);
+    let part = super::part::part_screen(&s, &graph, 10);
+    assert!(part.page().3.is_empty());
+    let has = |part: &crate::part::Screen| part.page().1.into_iter().find(|v| v.0 == 94).map(|v| v.1);
+    assert_eq!(has(&part), Some(1.));
+    graph["parts"][0]["chain"] = json!([2]); // the Chorus alone: no instrument
+    assert_eq!(has(&super::part::part_screen(&s, &graph, 10)), Some(0.));
 }

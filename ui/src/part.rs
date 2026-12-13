@@ -185,6 +185,10 @@ pub struct Screen {
     pub keys: bool,
     /// What was said last (a refusal), for the PART page too.
     said: String,
+    /// The octave the PART page's steppers last showed when one was pressed: a transpose reads as it and the semitones
+    /// left while they stay within an octave of it (part/page.rs `octave_split`), so Octave + at −1 shows +1 and −1,
+    /// not 0 and +11, and Transpose + at −12 shows −1 and +1, not 0 and −11.
+    octave: Option<i64>,
     /// Requests for the shell to send.
     pub out: Vec<Out>,
 }
@@ -196,7 +200,7 @@ impl Screen {
         let state = window.global::<PartState>();
         state.set_rows(ModelRc::from(rows.clone()));
         state.set_info(ModelRc::from(info.clone()));
-        Screen { ui: window.as_weak(), graph: Value::Null, id: 0, part: Value::Null, inputs: vec![], outputs: vec![], perf_key: Value::Null, scales: vec![], removing: false, asking: false, active: false, cursor: Cursor::new(0, 1), editing: false, menu: None, info_cursor: Cursor::new(0, 1), rows, info, keys: true, said: String::new(), out: vec![] }
+        Screen { ui: window.as_weak(), graph: Value::Null, id: 0, part: Value::Null, inputs: vec![], outputs: vec![], perf_key: Value::Null, scales: vec![], removing: false, asking: false, active: false, cursor: Cursor::new(0, 1), editing: false, menu: None, info_cursor: Cursor::new(0, 1), rows, info, keys: true, said: String::new(), octave: None, out: vec![] }
     }
 
     /// The input that plays this part, for its keyboard: the first device rule that names a connected
@@ -243,6 +247,7 @@ impl Screen {
         self.menu = None;
         self.removing = false;
         self.asking = false;
+        self.octave = None;
         self.info_cursor = Cursor::new(0, 1);
         self.say(String::new());
         self.load();

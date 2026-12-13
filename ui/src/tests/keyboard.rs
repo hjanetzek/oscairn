@@ -168,7 +168,7 @@ fn keyboard_reachable_from_home_by_panel_moves() {
     assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()), "the press on a part opens its PART page");
     // The PART page's Name, pressed, and its Rename chosen: the text keyboard opens. The FANTOM-07 profile says
     // textEntry is onScreen, so it shows its rows of keys.
-    super::part_page::choose(&ui, "Name", "Rename…", &mut |key, by| {
+    super::part_page::choose(&ui, "Name", "", &mut |key, by| {
         nav(&mut f, key, by);
         settle(&mut f);
     });
@@ -274,7 +274,7 @@ fn keyboard_reachable_from_home_by_panel_moves() {
     settle(&mut f);
     assert!(!state.get_open(), "Cancel closes the keyboard");
     assert_eq!(ui.get_screen(), 7, "Cancel: EXIT comes back to the PART page");
-    super::part_page::choose(&ui, "Name", "Rename…", &mut |key, by| {
+    super::part_page::choose(&ui, "Name", "", &mut |key, by| {
         nav(&mut f, key, by);
         settle(&mut f);
     }); // the name's Rename again, a new keyboard

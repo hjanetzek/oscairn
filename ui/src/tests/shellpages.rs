@@ -55,8 +55,8 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     };
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     assert_eq!(ui.get_screen(), 7, "the PART page");
-    // The PART page's Sound, then its Insert effects: the chain.
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut super::part_page::by_actions);
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!((ui.get_screen(), title(&ui)), (5, "Keys › Insert effects".to_string()));
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
     // Chorus, then its Parameters.
@@ -91,7 +91,7 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 7);
     // Sound: its Load sound.
-    super::part_page::choose(&ui, "Sound", "Load sound…", &mut super::part_page::by_actions);
+    super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
     assert_eq!((ui.get_screen(), title(&ui)), (6, "Keys › Sound".to_string()));
     let r = next(&mut f, "library.query");
     assert_eq!(r["params"], json!({"kind": "sound", "limit": 1000}));
@@ -146,7 +146,7 @@ fn the_fm_page_opened_from_the_shell_keeps_the_connection() {
     settle(&mut f, "");
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     settle(&mut f, "");
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut super::part_page::by_actions); // the chain
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions); // the chain
     settle(&mut f, "");
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Move { pane: None, by: 1 });
@@ -237,7 +237,7 @@ fn a_session_resync_reads_the_page_values_again() {
     ui.global::<crate::PlayState>().invoke_part_tapped(0); // Performance: Play's Part
     settle(&mut f);
     assert_eq!(ui.get_screen(), 7, "the PART page");
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut super::part_page::by_actions); // the chain opens
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions); // the chain opens
     settle(&mut f);
     assert_eq!((ui.get_screen(), title(&ui)), (5, "Keys › Insert effects".to_string()));
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
@@ -344,7 +344,7 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
     };
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     assert_eq!(ui.get_screen(), 7, "the PART page");
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut super::part_page::by_actions);
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 5);
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
     // Chorus, then its Parameters.

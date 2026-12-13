@@ -105,7 +105,7 @@ fn only_one_cursor_shows_the_bars_or_the_screens() {
     assert!(focus_pixels(&f.screen, 0, 48) == 0, "the bar's cursor went with it");
 }
 
-// Play, the Part screen, the chain, the sound chooser and the Parts list count the rows their room holds again
+// Play, the chain, the sound chooser and the Parts list count the rows their room holds again
 // when the theme changes under them (spacing and type), with no help from the test: the window's own
 // change of size reaches them.
 #[test]
@@ -137,23 +137,23 @@ fn list_screens_lay_out_again_when_the_theme_changes() {
         seen.push((name.to_string(), before, tight, roomy));
     };
     check(&mut f, "play", &|ui| strips(ui));
-    // The chain, from the PART page's Sound (its Insert effects).
+    // The chain, from the PART page's Insert effects.
     ui.global::<PlayState>().invoke_part_tapped(0);
     assert_eq!(ui.get_screen(), 7);
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut super::part_page::by_actions);
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 5);
     check(&mut f, "chain", &|ui| list(ui));
     shell::act(Action::Cancel(None));
     assert_eq!(ui.get_screen(), 7);
-    // The sound chooser (the Sound's Load sound), once the library has answered.
-    super::part_page::choose(&ui, "Sound", "Load sound…", &mut super::part_page::by_actions);
+    // The sound chooser (the PART page's Load sound), once the library has answered.
+    super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 6);
     let r = loop {
         let r = request_in(&mut f, "library.query", &none, &graph);
         if r["method"] == "library.query" {
             break r;
         }
-        f.reply(&r, json!({"result": {"midiInputs": [], "failures": []}})); // session.status, asked by the Part screen
+        f.reply(&r, json!({"result": {"midiInputs": [], "failures": []}})); // session.status, asked by the PART page
     };
     let sounds: Vec<_> = (0..40).map(|i| json!({"id": format!("s{i}"), "name": format!("Sound {i}")})).collect();
     f.reply(&r, json!({"result": {"items": sounds, "total": 40}}));

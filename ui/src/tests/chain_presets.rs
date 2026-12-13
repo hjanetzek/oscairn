@@ -181,8 +181,8 @@ fn chain_at_rest_costs_no_request_and_no_frame() {
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
     assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
-    // The PART page's Sound, then its Insert effects: the chain.
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut |key, by| {
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
         nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
         settle(&mut f);
     });
@@ -318,8 +318,8 @@ fn every_preset_is_reached_and_pressed_from_home_by_panel_moves() {
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
     assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
-    // The PART page's Sound, then its Insert effects: the chain.
-    super::part_page::choose(&ui, "Sound", "Insert effects…", &mut |key, by| {
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
         nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
         settle(&mut f);
     });
