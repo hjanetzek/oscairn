@@ -610,7 +610,8 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
 ### Insert chain, parameter pages and the sound chooser
 
 Three screens opened from the Part screen's "Insert effects", "Sound" rows and a plugin's
-"Parameters" action, sharing the Part component through `browser.rs` (the list, its cursor and the
+"Parameters" action (the part's instrument's page also straight from the Part screen's "Edit sound" row, one press,
+Back returning there), sharing the Part component through `browser.rs` (the list, its cursor and the
 panel; `Nav` turns an action into a press, a dial step, the right knob or back). Their tests are
 `src/tests/pages.rs` and `shellpages.rs`.
 
