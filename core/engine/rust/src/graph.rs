@@ -186,6 +186,7 @@ pub struct Graph {
     routes: *mut Routes,
     notes: *mut NoteTable,
     hosts: BTreeMap<u32, Hosted>,
+    removed: Vec<Arc<Instance>>, // plugins taken out that a plan may still play: serviced until let go
     next_id: u32,
     exchange: Arc<Exchange>,
 }
@@ -279,7 +280,7 @@ impl Graph {
             worker_budget_us,
             audio_cores: audio_cores as f32,
         };
-        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), next_id: 1, exchange }, audio))
+        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), removed: Vec::new(), next_id: 1, exchange }, audio))
     }
 
     pub fn rate(&self) -> f64 {
@@ -412,7 +413,9 @@ impl Graph {
 
     /// Graph::remove: the node and its connections, staged. The plan playing holds its plugin until it is let go.
     pub fn remove(&mut self, node: u32) {
-        self.hosts.remove(&node);
+        if let Some(gone) = self.hosts.remove(&node) {
+            self.removed.push(gone.host);
+        }
         // SAFETY: this graph's tables.
         unsafe {
             edit::erase_node(self.routes, node);
@@ -432,9 +435,13 @@ impl Graph {
         Ok(())
     }
 
-    /// The plans the audio thread let go, freed.
+    /// The plans the audio thread let go, freed, and the plugins taken out that only this graph still holds.
     pub fn collect(&mut self) {
         while self.exchange.pop().is_some() {}
+        // A plugin may be listed more than once: each entry is one of the list's own holds.
+        let listed = |h: &Arc<Instance>| self.removed.iter().filter(|r| Arc::ptr_eq(r, h)).count();
+        let alone: Vec<*const Instance> = self.removed.iter().filter(|h| Arc::strong_count(h) == listed(h)).map(Arc::as_ptr).collect();
+        self.removed.retain(|h| !alone.contains(&Arc::as_ptr(h)));
     }
 
     /// Graph::setLiveGain: slot 1 to 255's gain, from the next block; `ramp` false starts it there.
@@ -452,11 +459,14 @@ impl Graph {
         }
     }
 
-    /// Graph::service: the plans let go freed, each plugin's main-thread work.
+    /// Graph::service: the plans let go freed, each plugin's main-thread work, those taken out but still playing too.
     pub fn service(&mut self) {
         self.collect();
         for node in self.hosts.values() {
             node.host.service();
+        }
+        for host in &self.removed {
+            host.service();
         }
     }
 
