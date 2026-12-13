@@ -248,7 +248,7 @@ target_compile_options(oscairn-sign PRIVATE "${oscairn_warnings}")
 set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
 if(NOT CMAKE_CROSSCOMPILING)
     add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
-        ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
+        ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package ${package_sanitized} --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign (package format 4)" VERBATIM)
 endif()
 add_executable(oscairn-libraries-test tests/libraries.cpp)
