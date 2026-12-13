@@ -81,7 +81,7 @@ pub struct Slot {
 }
 
 /// NoteZone (note_zone.h).
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 #[repr(C)]
 pub struct Zone {
     low_key: u8,
@@ -102,6 +102,16 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// A zone as note_zone.h's NoteZone defaults it, with these keys, velocities, MIDI channels (a bit each), transpose,
+    /// curve and fixed velocity: every source, no note limit, every pedal and controller.
+    pub fn new(keys: [u8; 2], velocities: [f64; 2], channels: u16, transpose: i8, curve: f64, fixed_velocity: f64) -> Zone {
+        let ([low_key, high_key], [low_velocity, high_velocity]) = (keys, velocities);
+        Zone { low_key, high_key, low_velocity, high_velocity, channels, transpose, curve, fixed_velocity, sources: !0, ..Zone::default() }
+    }
+    /// The sources it hears (a bit each) and whose pedals and controllers it takes (two bits a class, as NoteZone's).
+    pub fn hearing(self, sources: u64, pedals: u8, functions: u16) -> Zone {
+        Zone { sources, pedals, functions, ..self }
+    }
     /// NoteZone::valid.
     pub(crate) fn valid(&self) -> bool {
         self.low_key <= self.high_key
