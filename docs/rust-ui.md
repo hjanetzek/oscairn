@@ -618,8 +618,8 @@ when switched off. PART and a send show the Part screen in the pane, a plugin it
 chain screen for now. The part opens with PART chosen and the dial in its settings; Back goes from the pane to the
 column (the dial then walks the tiles, the pane following, and Confirm goes back in), and from the column to where
 the part was opened from. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
-to the chain. The top bar is "Part N · name" (then the plugin's name), with ◀ ▶ (the previous and next part, round)
-and Routing. The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
+to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
+(no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
 keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
 
 ### Insert chain, parameter pages and the sound chooser
