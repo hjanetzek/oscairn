@@ -857,3 +857,32 @@ impl SessionAudio {
         ok
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn block(audio: &mut SessionAudio) {
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.
+    #[test]
+    fn process_takes_tempo_changes() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_tempo(90.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 90.0);
+        session.ramp_tempo(180.0, 1.0, TempoCurve::Linear).unwrap();
+        block(&mut audio);
+        block(&mut audio);
+        let gliding = session.transport_state().tempo;
+        assert!(gliding > 90.0 && gliding < 180.0, "{gliding}");
+        session.set_tempo(60.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 60.0);
+    }
+}
