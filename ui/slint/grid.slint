@@ -14,7 +14,7 @@ export struct GridTile {
     y: length,
     w: length,
     h: length,
-    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar
+    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper
     name: string,
     value: string,
     norm: float, // the value from 0 to 1 (a range's low end)
@@ -185,6 +185,99 @@ component WaveIcon inherits Path {
     stroke-line-cap: round;
     commands: root.kind == 1 ? "M 2 13 L 10 3 L 10 13 L 18 3 L 18 13" : root.kind == 2 ? "M 2 13 L 2 3 L 9 3 L 9 13 L 16 13 L 16 3 L 22 3 L 22 13" : root.kind == 3 ? "M 2 8 C 5 0 9 0 12 8 C 15 16 19 16 22 8" : root.kind == 4 ? "M 2 8 L 7 3 L 17 13 L 22 8" : root.kind == 5 ? "M 2 8 L 4 3 L 6 12 L 8 5 L 10 13 L 12 4 L 14 11 L 16 3 L 18 12 L 20 6 L 22 9" : root.kind == 6 ? "M 2 13 L 2 3 L 6 3 L 6 13 L 14 13 L 14 3 L 18 3 L 18 13 L 22 13" : root.kind == 7 ? "M 2 3 L 10 13 L 10 3 L 18 13 L 18 3" : root.kind == 8 ? "M 2 10 L 5 10 L 5 4 L 9 4 L 9 12 L 14 12 L 14 6 L 17 6 L 17 13 L 22 13" : "M 0 0";
 }
+// A stepper's button: a tap steps once; held, it steps after a long press and then repeats until let go.
+// 400 ms and 80 ms are the screen's feel (no measured source): long enough that a tap never repeats, and
+// fast enough to cross a wide range without many presses.
+component StepButton inherits Rectangle {
+    in property <string> glyph;
+    in property <bool> lit;
+    in property <bool> live; // the screen is shown: a finger held while the page is left steps no more
+    callback step();
+    property <bool> held: touch.pressed;
+    property <bool> repeating: false;
+    changed held => { root.repeating = false; }
+    if Theme.depth == DepthStyle.soft: Rectangle {
+        y: Theme.shadow-offset;
+        border-radius: Theme.button-radius(root.height);
+        background: Theme.shadow;
+    }
+    Rectangle {
+        border-radius: Theme.button-radius(root.height);
+        background: touch.pressed ? Theme.raised.brighter(0.15) : touch.has-hover ? Theme.raised.brighter(0.07) : Theme.raised;
+        border-width: Theme.edge-width;
+        border-color: Theme.edge-color;
+    }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.glyph;
+        color: root.lit ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        // The release after a long press is no extra step.
+        clicked => { if root.live && !root.repeating { root.step(); } }
+    }
+    delay := Timer {
+        interval: 400ms;
+        running: root.live && touch.pressed && !root.repeating;
+        triggered => { root.repeating = true; root.step(); }
+    }
+    repeat := Timer {
+        interval: 80ms;
+        running: root.live && touch.pressed && root.repeating;
+        triggered => { root.step(); }
+    }
+}
+
+// A whole-number value between a minus and a plus (a layout file's `stepper`, #531). The value between them
+// selects the tile, so the dial and the screen knobs step it too.
+component Stepper inherits Rectangle {
+    in property <string> value;
+    in property <bool> lit;
+    in property <bool> live;
+    callback step(int);
+    callback pick();
+    property <length> side: min(self.height, self.width / 3);
+    StepButton {
+        x: 0;
+        width: root.side;
+        height: parent.height;
+        glyph: "−";
+        lit: root.lit;
+        live: root.live;
+        step => { root.step(0); }
+    }
+    StepButton {
+        x: parent.width - root.side;
+        width: root.side;
+        height: parent.height;
+        glyph: "+";
+        lit: root.lit;
+        live: root.live;
+        step => { root.step(1); }
+    }
+    Text {
+        x: root.side;
+        width: max(0px, parent.width - 2 * root.side);
+        height: parent.height;
+        text: root.value;
+        color: root.lit ? Theme.accent : Theme.text;
+        font-size: Theme.small;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        x: root.side;
+        width: parent.width - 2 * root.side;
+        clicked => { root.pick(); }
+    }
+}
 
 // A value's label with its waveform icon when it has one: both when they fit `room` wide, else the
 // icon alone; no icon, the label (shrunk to 80% where it would not fit, then cut).
@@ -324,6 +417,7 @@ component GhostStrip inherits Rectangle {
 component Tile inherits Rectangle {
     in property <GridTile> data;
     in property <int> index;
+    in property <bool> live: true; // the screen it is on is shown
     // What a touch does, said to whoever shows the tile: a page of the grid (`Grid`) or a row of tiles (`TileRow`).
     callback grab(int, int);
     callback drag(int, int, float);
@@ -356,7 +450,7 @@ component Tile inherits Rectangle {
     if !root.compact: Text {
         x: root.pad;
         y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
+        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
         text: data.name;
         color: Theme.muted;
         font-size: Theme.small;
@@ -368,7 +462,7 @@ component Tile inherits Rectangle {
     if root.compact: FitText {
         x: root.pad;
         y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 1 ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
+        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || data.kind == 1 ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
         height: Theme.compact-name;
         text: data.name;
         ink: Theme.muted;
@@ -377,7 +471,7 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4) || root.says) && !(root.compact && data.kind == 1): Text {
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9) || root.says) && !(root.compact && data.kind == 1): Text {
         x: root.upright ? root.pad : parent.width * 0.55;
         y: root.upright ? parent.height - root.foot : root.name-y;
         width: root.upright ? parent.width - 2 * root.pad : parent.width * 0.45 - root.pad;
@@ -387,6 +481,17 @@ component Tile inherits Rectangle {
         font-weight: data.kind == 6 ? 700 : 400;
         horizontal-alignment: root.upright ? center : right;
         overflow: elide;
+    }
+    if data.kind == 9: Stepper {
+        x: root.pad;
+        y: root.control-y;
+        width: parent.width - 2 * root.pad;
+        height: root.control-h;
+        value: data.value;
+        lit: root.lit;
+        live: root.live;
+        step(part) => { root.tap(root.index, part); }
+        pick => { root.tap(root.index, -1); }
     }
     if data.kind == 0 || data.kind == 5: SliderBar {
         x: root.pad + root.reach;
@@ -559,8 +664,9 @@ component Tile inherits Rectangle {
         norm: data.norm;
         ghost: data.ghost;
     }
-    // Touch: drag on knobs and sliders (a range takes the nearer end), tap on switches and dropdowns.
-    if data.kind != 2 && data.kind != 6: TouchArea {
+    // Touch: drag on knobs and sliders (a range takes the nearer end), tap on switches and dropdowns; a stepper's
+    // minus and plus take their own taps.
+    if data.kind != 2 && data.kind != 6 && data.kind != 9: TouchArea {
         property <float> start;
         property <int> end;
         property <float> across: (self.mouse-x - root.pad - root.reach) / max(1px, root.width - 2 * root.pad - 2 * root.reach);
@@ -862,6 +968,7 @@ export component Grid inherits Rectangle {
         }
         if !GridState.list-rows: Rectangle {
             for t[i] in GridState.tiles: Tile {
+                live: root.visible;
                 x: t.x;
                 y: t.y - GridState.scroll;
                 width: t.w;

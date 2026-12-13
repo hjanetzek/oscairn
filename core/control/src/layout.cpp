@@ -159,6 +159,33 @@ namespace oscairn
             if(!found) return problem(file, path, "resolves to no parameter \"" + (r.module.empty() ? "" : r.module) + "\"/" + (r.field.empty() ? "plain" : r.field) + "/" + std::to_string(idx));
             return {};
         }
+        // The parameter a reference names, once resolve has checked that it does: by id, or by module,
+        // field and index with {i} expanded for the table row or detail selection.
+        const Control::ParamInfo* resolved(const Ref& in, const std::optional<long long>& row, const std::vector<Control::ParamInfo>& ps)
+        {
+            if(in.id)
+            {
+                const auto p = std::find_if(ps.begin(), ps.end(), [&](const Control::ParamInfo& q) { return q.id == *in.id; });
+                return p == ps.end() ? nullptr : &*p;
+            }
+            Ref r = in;
+            if(row)
+                for(auto* s : {&r.module, &r.field, &r.index})
+                    for(auto at = s->find("{i}"); at != std::string::npos; at = s->find("{i}")) s->replace(at, 3, std::to_string(*row));
+            const long long idx = std::strtoll(r.index.c_str(), nullptr, 10);
+            const uint32_t field = fieldNamed(r.field);
+            for(const auto& p : ps)
+                if(p.module == r.module && p.field == field && p.index == uint64_t(idx)) return &p;
+            return nullptr;
+        }
+        // A range's ends are of one kind: a key's with a key's, a velocity's with a velocity's, and
+        // anything else with anything else.
+        int kindOf(uint32_t field)
+        {
+            if(field == OSCAIRN_FIELD_KEY_LOW || field == OSCAIRN_FIELD_KEY_HIGH) return 1;
+            if(field == OSCAIRN_FIELD_VELOCITY_LOW || field == OSCAIRN_FIELD_VELOCITY_HIGH) return 2;
+            return 0;
+        }
 
         // A visibility rule, one of two forms: a parameter's value (`parameter`, `value`), or the
         // selected row of one of the page's tables (`table`, `rows`: the row numbers it shows for).
@@ -229,7 +256,8 @@ namespace oscairn
                 if(auto e = stringMember(el, "element", file, here, kind); e) return e;
                 {
                     std::vector<const char*> allowed{"element", "label", "id", "place", "visible"};
-                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list") allowed.push_back("parameter");
+                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list" || kind == "stepper") allowed.push_back("parameter");
+                    else if(kind == "range") allowed.insert(allowed.end(), {"parameter", "high"});
                     else if(kind == "label") allowed.push_back("text");
                     else if(kind == "image") allowed.push_back("source");
                     else if(kind == "view") allowed.push_back("name");
@@ -281,12 +309,35 @@ namespace oscairn
                 }
                 else
                 {
-                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list")
+                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list" || kind == "stepper")
                     {
                         Ref r;
                         const std::string prPath = here + "/parameter";
                         if(auto e = ref(detail::member(el, "parameter"), file, prPath, r); e) return e;
                         if(auto e = resolve(r, rows, file, prPath, ps); e) return e;
+                        if(kind == "stepper")
+                        {
+                            const auto* p = resolved(r, rows, ps);
+                            if(p && !p->stepped) return problem(file, here, "a stepper needs a whole-number parameter");
+                        }
+                    }
+                    else if(kind == "range")
+                    {
+                        Ref lo, hi;
+                        const std::string loPath = here + "/parameter", hiPath = here + "/high";
+                        if(auto e = ref(detail::member(el, "parameter"), file, loPath, lo); e) return e;
+                        if(auto e = resolve(lo, rows, file, loPath, ps); e) return e;
+                        const V high = detail::member(el, "high");
+                        if(!high) return missing(file, here, "high");
+                        if(auto e = ref(high, file, hiPath, hi); e) return e;
+                        if(auto e = resolve(hi, rows, file, hiPath, ps); e) return e;
+                        const auto* l = resolved(lo, rows, ps);
+                        const auto* h = resolved(hi, rows, ps);
+                        if(l && h)
+                        {
+                            if(l == h) return problem(file, here, "a range's ends are the same parameter");
+                            if(kindOf(l->field) != kindOf(h->field)) return problem(file, here, "a range's low and high ends are of different kinds");
+                        }
                     }
                     else if(kind == "view")
                     {
