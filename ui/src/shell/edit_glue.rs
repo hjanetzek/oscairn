@@ -63,8 +63,41 @@ impl App {
     }
 
     pub(super) fn edit_graph(&mut self) {
-        self.edit.graph(&self.last_graph);
+        if self.edit.graph(&self.last_graph) && matches!(self.screen, Screen::Part | Screen::Params) {
+            // What "+ Add" added is chosen and its editor opens.
+            self.edit.pane = true;
+            return self.edit_show_chosen();
+        }
         self.edit_shown();
+    }
+
+    /// "+ Add": the menu of what can be added where (edit::Column::add_menu).
+    fn edit_add_menu(&mut self) {
+        self.start_scan();
+        self.edit_shown();
+        let (items, adds) = self.edit.add_menu(&self.last_graph, self.chain.found(), &self.recent_plugins);
+        self.open_menu(self.screen, "Add", items);
+        self.edit_adds = adds;
+    }
+
+    /// A choice of the "+ Add" menu: the plugin inserted, or the send made (at -6 dB, as a send's level starts).
+    pub(super) fn edit_add(&mut self, id: usize) {
+        let Some(add) = std::mem::take(&mut self.edit_adds).into_iter().nth(id) else { return };
+        let part = self.edit.part;
+        match add {
+            crate::edit::Add::Plugin { node, after, plugin } => {
+                self.recent_plugins.retain(|r| *r != plugin.id);
+                self.recent_plugins.insert(0, plugin.id.clone());
+                self.edit_adding = true;
+                self.on_chain(|c| c.insert(part, node, after, &plugin));
+            }
+            crate::edit::Add::Send(bus) => {
+                let name = self.last_graph["parts"].as_array().into_iter().flatten().find(|p| p["id"].as_u64() == Some(bus)).and_then(|p| p["name"].as_str()).unwrap_or("a bus");
+                self.edit.want = Some((0, format!("Send to {name}")));
+                self.send(Request::Chain(chain::Request::Edit), "parts.send", json!({"part": part, "bus": bus, "level": 0.5}));
+                self.send(Request::Chain(chain::Request::Edit), "graph.commit", json!({}));
+            }
+        }
     }
 
     /// A tap on a tile: it is chosen and the column has the dial; "+ Add" opens the insert effects.
@@ -72,7 +105,7 @@ impl App {
         if i >= self.edit.tiles.len() {
             return;
         }
-        self.edit.at = i;
+        self.edit.go(i);
         self.edit.pane = false;
         self.edit_enter_or_show(false);
     }
@@ -80,11 +113,7 @@ impl App {
     fn edit_enter_or_show(&mut self, enter: bool) {
         let Some(kind) = self.edit.chosen().map(|t| t.kind) else { return };
         if kind == Kind::Add {
-            // shortcut: "+ Add" opens the chain screen, where effects are added today, until #531's Add menu.
-            self.chain.open(self.edit.part);
-            self.start_scan();
-            self.go(Screen::Chain);
-            return;
+            return self.edit_add_menu();
         }
         if enter {
             self.edit.pane = true;
