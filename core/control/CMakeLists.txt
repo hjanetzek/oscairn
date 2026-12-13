@@ -290,7 +290,7 @@ add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
-if(TARGET oscairn_package_sign) # not in a cross build (no package tests run there)
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
     add_dependencies(oscairn-moves-review-test oscairn_package_sign)
 endif()
 add_dependencies(oscairn-moves-review-test oscairn-plugin-worker kick-clap-fixture-v2 kick-clap-fixture-v2_hang kick-clap-fixture-v2_hog)
@@ -742,7 +742,7 @@ set_tests_properties(control-worker-prestart PROPERTIES TIMEOUT 120)
 # RFC 0043: moving library items to a newer plugin version, in process and with plugins in workers.
 add_executable(oscairn-version-moves-test tests/version_moves.cpp)
 target_link_libraries(oscairn-version-moves-test PRIVATE oscairn_control)
-if(TARGET oscairn_package_sign) # not in a cross build
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
     add_dependencies(oscairn-version-moves-test oscairn_package_sign)
 endif()
 add_test(NAME control-version-moves COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
