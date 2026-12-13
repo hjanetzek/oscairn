@@ -907,7 +907,9 @@ the todo list, including window structure"); none of this is built:
 4. **Native scaling verified** on a Retina and a non-Retina display, and a window moved between
    them (main.rs sets `SLINT_SCALE_FACTOR` only from a profile's screen); not yet checked.
 5. **Resizable and responsive**: every Rust screen at small and large window sizes, and its least
-   size (the JUCE main window's limits are 900 by 620 to 1800 by 1200).
+   size. Each computer window is titled with its app and has a least size of 900 by 620 (the JUCE main window's least;
+   `windows::dress`); every app's first screen and the Performance app's Parts, Mixer and Routing are drawn at it in the
+   tests (`least-*.png`). A device's window sets neither. Larger sizes not yet looked at screen by screen.
 6. **Menus**: the JUCE menu bar (removed, #285) had: Performance (Save, Save As New,
    Export, Color, Save to Folder, Open Folder), Edit (Undo, Redo), View
    (layouts, input mode), Plugins, Appearance (themes, Manage themes), Apps (Recordings). The Part menu (Update from
