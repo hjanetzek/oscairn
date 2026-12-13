@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Apps that run as programs of their own (RFC 0022): their manifests (`app.json`), which app answers an action, and
+//! the musician's choice of one where several offer it (step 3). The shell is the host: it keeps the list, decides who
+//! answers, and starts that app (`host.rs`). An action no app offers is not shown; one that a single app offers goes to
+//! it; where two or more offer it, the musician chooses once and the choice is kept (`apps.json` in the configuration
+//! folder), changed on Settings' Apps page. Oscairn's own apps are on the list like any other and get no priority.
+
+#[cfg(unix)]
+pub mod host;
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The action the Library's "Add to setlist" asks for: a Performance sent to whoever takes it.
+pub const SEND_PERFORMANCE: &str = "oscairn.send.performance";
+
+/// The shell's own Setlist, which takes Performances (ui/src/library/setlist.rs), under the ID its state folder has.
+pub const SETLIST: &str = "oscairn.setlist";
+
+/// The actions the shell's own apps answer, by app, with its name: only those the shell routes through the choice (a
+/// built-in offer the shell could not hand to another app would make the choice a lie).
+const BUILT_IN: [(&str, &str, &str); 1] = [(SETLIST, "Setlist", SEND_PERFORMANCE)];
+
+/// The most a manifest says that is kept: a hostile one is refused rather than held whole.
+const MAX_MANIFEST: u64 = 256 * 1024;
+const MAX_LIST: usize = 64;
+
+/// An app's manifest, as much of it as the shell uses (RFC 0022, "The manifest"; hosts/common/AppManifest.cpp reads
+/// the same for the engine's memory reservations).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub folder: PathBuf,
+    /// This platform's build; None: it does not run here.
+    pub executable: Option<PathBuf>,
+    /// The actions it answers: (action, the name a menu shows).
+    pub offers: Vec<(String, String)>,
+    pub asks: Vec<String>,
+    /// What its connection may do (the engine refuses a name it does not know).
+    pub permissions: Vec<String>,
+    /// Memory in MiB: its reservation and its maximum (0: none declared).
+    pub reserve: u64,
+    pub maximum: u64,
+}
+
+/// 1 to 128 letters, digits, dots, hyphens and underscores: an app's ID, an action, a permission.
+fn named(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+}
+
+/// This build's platform, as package builds are named (core/package/rust/src/rules.rs).
+pub fn platform() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else {
+        "linux"
+    };
+    let cpu = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "other"
+    };
+    format!("{os}-{cpu}")
+}
+
+/// The manifest in `folder`, or what is wrong with it. Nothing in it is trusted: sizes, names and paths are checked.
+pub fn read(folder: &Path) -> Result<Manifest, String> {
+    let file = folder.join("app.json");
+    let meta = std::fs::metadata(&file).map_err(|_| format!("no app.json in {}", folder.display()))?;
+    if !meta.is_file() {
+        return Err(format!("no app.json in {}", folder.display()));
+    }
+    if meta.len() > MAX_MANIFEST {
+        return Err("app.json is too large".into());
+    }
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("app.json: {e}"))?;
+    let doc: Value = serde_json::from_str(&text).map_err(|_| "app.json is not a JSON object".to_string())?;
+    if !doc.is_object() {
+        return Err("app.json is not a JSON object".into());
+    }
+    if doc["format"] != "oscairn.app" || doc["version"] != 1 {
+        return Err("app.json is not a version 1 app manifest".into());
+    }
+    let id = doc["id"].as_str().filter(|s| named(s)).ok_or("an app's id is 1 to 128 letters, digits, dots, hyphens and underscores")?;
+    let name = doc["name"].as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 64).ok_or("an app's name is 1 to 64 characters")?;
+    let mut m = Manifest { id: id.into(), name: name.into(), version: doc["appVersion"].as_str().unwrap_or_default().chars().take(64).collect(), folder: folder.into(), ..Default::default() };
+    if let Some(path) = doc["builds"][platform()].as_str().filter(|p| !p.is_empty()) {
+        // Within its folder only: no absolute paths, no way out.
+        let p = Path::new(path);
+        if p.is_absolute() || path.starts_with('~') || path.starts_with('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err("an app's build is a path within its folder".into());
+        }
+        m.executable = Some(folder.join(p));
+    }
+    let list = |key: &str| doc[key].as_array().map_or(&[][..], Vec::as_slice);
+    if list("offers").len() > MAX_LIST || list("asks").len() > MAX_LIST || list("permissions").len() > MAX_LIST {
+        return Err(format!("an app lists at most {MAX_LIST} offers, asks and permissions"));
+    }
+    for o in list("offers") {
+        let action = o["action"].as_str().filter(|a| named(a)).ok_or("an offer names its action")?;
+        let label = o["name"].as_str().unwrap_or(action).chars().take(64).collect();
+        m.offers.push((action.into(), label));
+    }
+    m.asks = list("asks").iter().filter_map(Value::as_str).filter(|a| named(a)).map(String::from).collect();
+    m.permissions = list("permissions").iter().filter_map(Value::as_str).filter(|p| named(p)).map(String::from).collect();
+    m.reserve = doc["memory"]["reserve"].as_u64().unwrap_or(0);
+    m.maximum = doc["memory"]["max"].as_u64().unwrap_or(0);
+    Ok(m)
+}
+
+/// The apps in `folder`'s subfolders that hold an `app.json`, by ID; one that cannot be read is left out and said on
+/// stderr. An ID found twice keeps the first folder (by name).
+pub fn find(folder: &Path) -> Vec<Manifest> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return vec![] };
+    let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.join("app.json").is_file()).collect();
+    dirs.sort();
+    let mut out: Vec<Manifest> = Vec::new();
+    for dir in dirs.into_iter().take(1024) {
+        match read(&dir) {
+            Ok(m) if !out.iter().any(|o| o.id == m.id) => out.push(m),
+            Ok(m) => eprintln!("oscairn-ui: the app {} in {} is there already", m.id, dir.display()),
+            Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", dir.display()),
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Where apps are looked for: `OSCAIRN_APPS` when set (tests, a developer's folder), else `Apps/` beside this program,
+/// else `share/oscairn/apps` beside its `bin`, as hosts/common/AppManifest.cpp's `appsFolder`.
+pub fn folder() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("OSCAIRN_APPS").filter(|d| !d.is_empty()) {
+        return Some(dir.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    Some(if bin.join("Apps").is_dir() { bin.join("Apps") } else { bin.parent()?.join("share/oscairn/apps") })
+}
+
+/// One app that offers an action.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Offer {
+    pub app: String,
+    /// The app's name, as the chooser lists it.
+    pub name: String,
+    /// The shell's own app, answered in this process.
+    pub built_in: bool,
+}
+
+/// Who answers an action.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answerer {
+    /// No app offers it: it is not shown.
+    None,
+    One(Offer),
+    /// Several do and none is chosen: the musician chooses (and the choice is kept).
+    Choose(Vec<Offer>),
+}
+
+/// The apps known and the musician's choices: what decides who answers.
+#[derive(Clone, Debug, Default)]
+pub struct Registry {
+    pub apps: Vec<Manifest>,
+    /// The choice per action, by app ID.
+    pub defaults: BTreeMap<String, String>,
+    /// Where the choices are kept (`apps.json` in the configuration folder); None: not kept.
+    file: Option<PathBuf>,
+}
+
+impl Registry {
+    /// The apps in `apps` and the choices kept in `config`'s `apps.json`.
+    pub fn load(apps: Option<&Path>, config: Option<&Path>) -> Registry {
+        let file = config.map(|c| c.join("apps.json"));
+        let mut defaults = BTreeMap::new();
+        let doc = file.as_ref().filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() <= MAX_MANIFEST)).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if let Some(map) = doc.as_ref().and_then(|d| d["defaults"].as_object()) {
+            for (action, app) in map.iter().take(1024) {
+                if let Some(app) = app.as_str().filter(|a| named(a) && named(action)) {
+                    defaults.insert(action.clone(), app.to_string());
+                }
+            }
+        }
+        Registry { apps: apps.map(find).unwrap_or_default(), defaults, file }
+    }
+
+    /// As `load`, from where the shell finds them.
+    pub fn found() -> Registry {
+        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref())
+    }
+
+    pub fn app(&self, id: &str) -> Option<&Manifest> {
+        self.apps.iter().find(|m| m.id == id)
+    }
+
+    /// Every app that offers `action`: the shell's own first, then the others by ID. An app with no build for this
+    /// platform cannot answer, so it is not one.
+    pub fn offers(&self, action: &str) -> Vec<Offer> {
+        let mut out: Vec<Offer> = BUILT_IN.iter().filter(|b| b.2 == action).map(|b| Offer { app: b.0.into(), name: b.1.into(), built_in: true }).collect();
+        for m in self.apps.iter().filter(|m| m.executable.is_some()) {
+            if !out.iter().any(|o| o.app == m.id) && m.offers.iter().any(|o| o.0 == action) {
+                out.push(Offer { app: m.id.clone(), name: m.name.clone(), built_in: false });
+            }
+        }
+        out
+    }
+
+    /// Who answers `action`: the one app that offers it, else the one chosen while it still offers it, else a choice.
+    pub fn answerer(&self, action: &str) -> Answerer {
+        let mut offers = self.offers(action);
+        if offers.len() <= 1 {
+            return offers.pop().map_or(Answerer::None, Answerer::One);
+        }
+        match self.defaults.get(action).and_then(|d| offers.iter().find(|o| o.app == *d)) {
+            Some(o) => Answerer::One(o.clone()),
+            None => Answerer::Choose(offers),
+        }
+    }
+
+    /// The actions two or more apps offer: those a choice is made for.
+    pub fn contested(&self) -> Vec<String> {
+        let mut actions: Vec<String> = BUILT_IN.iter().map(|b| b.2.to_string()).collect();
+        actions.extend(self.apps.iter().flat_map(|m| m.offers.iter().map(|o| o.0.clone())));
+        actions.sort();
+        actions.dedup();
+        actions.retain(|a| self.offers(a).len() > 1);
+        actions
+    }
+
+    /// The musician chose `app` for `action` (None: ask each time). Kept at once, the file replaced whole.
+    pub fn choose(&mut self, action: &str, app: Option<&str>) -> Result<(), String> {
+        // The file is the one record of the choices: the Library and Settings each hold a Registry, so this one's copy
+        // is read again first and only this action changes, never another screen's choice made meanwhile.
+        if let Some(file) = &self.file {
+            self.defaults = Registry::load(None, file.parent()).defaults;
+        }
+        match app {
+            Some(app) => self.defaults.insert(action.into(), app.into()),
+            None => self.defaults.remove(action),
+        };
+        let file = self.file.as_ref().ok_or("there is no configuration folder")?;
+        let text = serde_json::to_string_pretty(&json!({"defaults": self.defaults})).unwrap_or_default() + "\n";
+        crate::settings_look::write_atomic(file, &text).map_err(|e| format!("{} cannot be written: {e}", file.display()))
+    }
+}
+
+/// An action's name for people: the menu name an offer gives it, else the words of its ID.
+pub fn action_name(registry: &Registry, action: &str) -> String {
+    if action == SEND_PERFORMANCE {
+        return "Add to setlist".into();
+    }
+    registry.apps.iter().flat_map(|m| m.offers.iter()).find(|o| o.0 == action).map(|o| o.1.clone()).unwrap_or_else(|| action.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oscairn-ui-apps-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn app(root: &Path, folder: &str, manifest: Value) -> PathBuf {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    fn setlist_app(id: &str, name: &str) -> Value {
+        json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
+            "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE, "name": "Add to setlist"}],
+            "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
+    }
+
+    #[test]
+    fn a_manifest_is_read_as_the_engine_reads_it() {
+        let root = temp("read");
+        let dir = app(&root, "stepper", setlist_app("com.example.stepper", "Stepper"));
+        let m = read(&dir).unwrap();
+        assert_eq!((m.id.as_str(), m.name.as_str(), m.version.as_str()), ("com.example.stepper", "Stepper", "1.0.0"));
+        assert_eq!(m.executable, Some(dir.join("bin/app")));
+        assert_eq!(m.offers, [(SEND_PERFORMANCE.to_string(), "Add to setlist".to_string())]);
+        assert_eq!(m.permissions, ["play", "library"]);
+        assert_eq!((m.reserve, m.maximum), (40, 120));
+    }
+
+    #[test]
+    fn a_hostile_manifest_is_refused_and_never_panics() {
+        let root = temp("hostile");
+        let base = setlist_app("com.example.x", "X");
+        let mut cases: Vec<Value> = vec![json!([]), json!("x"), json!({}), json!({"format": "oscairn.app", "version": 2, "id": "a", "name": "A"})];
+        for (key, value) in [
+            ("id", json!("")),
+            ("id", json!("../up")),
+            ("id", json!("x".repeat(129))),
+            ("id", json!(7)),
+            ("name", json!("   ")),
+            ("name", json!("n".repeat(65))),
+            ("builds", json!({platform(): "/bin/sh"})),
+            ("builds", json!({platform(): "../../bin/sh"})),
+            ("builds", json!({platform(): "bin/../../sh"})),
+            ("builds", json!({platform(): "~/sh"})),
+            ("offers", json!([{"action": ""}])),
+            ("offers", json!([{"action": "a b"}])),
+            ("offers", Value::Array(vec![json!({"action": "a"}); MAX_LIST + 1])),
+            ("permissions", Value::Array(vec![json!("play"); MAX_LIST + 1])),
+        ] {
+            let mut doc = base.clone();
+            doc[key] = value;
+            cases.push(doc);
+        }
+        for (i, case) in cases.iter().enumerate() {
+            let dir = app(&root, &format!("case{i}"), case.clone());
+            assert!(read(&dir).is_err(), "case {i} is refused: {case}");
+        }
+        // Not JSON at all, and too large.
+        let dir = root.join("garbage");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.json"), b"\xff\xfe{").unwrap();
+        assert!(read(&dir).is_err());
+        std::fs::write(dir.join("app.json"), vec![b' '; MAX_MANIFEST as usize + 1]).unwrap();
+        assert_eq!(read(&dir).unwrap_err(), "app.json is too large");
+        // A list of them keeps only the good ones.
+        app(&root, "good", base.clone());
+        assert_eq!(find(&root).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["com.example.x"]);
+    }
+
+    #[test]
+    fn one_app_answers_alone_two_ask_for_a_choice_and_the_choice_is_kept() {
+        let root = temp("choice");
+        let (apps, config) = (root.join("apps"), root.join("config"));
+        // Only the shell's own Setlist takes Performances: it answers, nothing is asked.
+        let r = Registry::load(Some(&apps), Some(&config));
+        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: SETLIST.into(), name: "Setlist".into(), built_in: true }));
+        assert_eq!(r.answerer("com.example.open.pattern"), Answerer::None);
+        assert!(r.contested().is_empty());
+        // A second setlist app: the musician chooses.
+        app(&apps, "gig", setlist_app("com.example.gig", "Gig Setlist"));
+        let mut r = Registry::load(Some(&apps), Some(&config));
+        let Answerer::Choose(offers) = r.answerer(SEND_PERFORMANCE) else { panic!("a choice") };
+        assert_eq!(offers.iter().map(|o| o.app.as_str()).collect::<Vec<_>>(), [SETLIST, "com.example.gig"]);
+        assert_eq!(r.contested(), [SEND_PERFORMANCE]);
+        r.choose(SEND_PERFORMANCE, Some("com.example.gig")).unwrap();
+        // Kept: read again (a restart), the second app answers without asking.
+        let r = Registry::load(Some(&apps), Some(&config));
+        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: "com.example.gig".into(), name: "Gig Setlist".into(), built_in: false }));
+        // The chosen app gone: asked again, not sent to nobody.
+        std::fs::remove_dir_all(apps.join("gig")).unwrap();
+        app(&apps, "other", setlist_app("com.example.other", "Other"));
+        let mut r = Registry::load(Some(&apps), Some(&config));
+        assert!(matches!(r.answerer(SEND_PERFORMANCE), Answerer::Choose(_)));
+        // Ask each time again.
+        r.choose(SEND_PERFORMANCE, None).unwrap();
+        assert!(Registry::load(Some(&apps), Some(&config)).defaults.is_empty());
+    }
+
+    #[test]
+    fn two_screens_choosing_keep_each_others_choices() {
+        let root = temp("two-screens");
+        let config = root.join("config");
+        // The Library and Settings each read the choices, then each makes one.
+        let (mut library, mut settings) = (Registry::load(None, Some(&config)), Registry::load(None, Some(&config)));
+        library.choose(SEND_PERFORMANCE, Some("com.example.gig")).unwrap();
+        settings.choose("com.example.open.pattern", Some("com.example.seq")).unwrap();
+        let kept = Registry::load(None, Some(&config)).defaults;
+        assert_eq!(kept.get(SEND_PERFORMANCE).map(String::as_str), Some("com.example.gig"), "{kept:?}");
+        assert_eq!(kept.get("com.example.open.pattern").map(String::as_str), Some("com.example.seq"), "{kept:?}");
+        assert_eq!(settings.defaults, kept, "the writer's copy is the file's");
+    }
+
+    #[test]
+    fn an_app_without_a_build_here_offers_nothing_and_a_damaged_choices_file_is_none() {
+        let root = temp("nobuild");
+        let mut doc = setlist_app("com.example.elsewhere", "Elsewhere");
+        doc["builds"] = json!({"no-such-platform": "bin/app"});
+        app(&root.join("apps"), "elsewhere", doc);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/apps.json"), "{\"defaults\": {\"x\": 5, \"a b\": \"c\"}").unwrap();
+        let r = Registry::load(Some(&root.join("apps")), Some(&root.join("config")));
+        assert_eq!(r.offers(SEND_PERFORMANCE).len(), 1, "only the shell's own");
+        assert!(r.defaults.is_empty());
+    }
+}
