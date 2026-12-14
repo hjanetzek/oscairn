@@ -129,6 +129,7 @@ pub fn open(id: usize, screen: Option<Screen>) -> bool {
 }
 
 /// Opens an app's window by the app's id (the macOS menu's); false for an app with no window.
+#[cfg(any(target_os = "macos", test))]
 pub fn open_app(app: &str) -> bool {
     APPS.iter().position(|a| a.0 == app).is_some_and(|i| open(i + 1, None))
 }
