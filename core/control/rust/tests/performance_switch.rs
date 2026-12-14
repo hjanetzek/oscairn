@@ -1,6 +1,7 @@
 //! What performance_switch.txt cannot tell apart from the C++ (it renders too few blocks, and a kept instance and one
 //! claimed with sounds beside sound alike): an instance kept as it is gets no sounds prepared beside, and the last
-//! Performance's nodes go once they rang out (performance.cpp's holding, parts.cpp's ringOut).
+//! Performance's nodes go once they rang out (performance.cpp's holding, parts.cpp's ringOut). And the note a kept instance
+//! holds goes on through its node here, not cut at the change, and is released there (open's takeNotes).
 use oscairn_control::session::{PartInput, Session};
 
 #[test]
@@ -43,10 +44,15 @@ fn kept_instance_and_ring_out() -> Result<(), String> {
     session.load_performance(&saved, false)?;
     assert_eq!(contexts(&session)?, before, "the instance holding the file's state is kept as it is");
     assert_eq!(session.leaving().len(), 1, "the graph.add node rings out beside it");
+    render(&mut session, 8);
+    let kept = *session.graph().nodes().map(|(id, _)| id).filter(|id| !session.leaving().contains(id)).collect::<Vec<_>>().first().ok_or("no node")?;
+    assert!(!session.graph().silent(kept, 256 * 4), "the note it holds goes on through its node here, not cut at the change");
     session.note(false, 60, 0.0, 0)?;
     // The last Performance's nodes go once silent three seconds.
     render(&mut session, 48000 * 4 / 256);
     assert!(session.leaving().is_empty(), "rung out");
+    let kept = *session.graph().nodes().map(|(id, _)| id).collect::<Vec<_>>().first().ok_or("no node")?;
+    assert!(session.graph().silent(kept, 48000 * 3), "the kept instance's held note was released through its node here");
     let _ = std::fs::remove_dir_all(&folder);
     Ok(())
 }
