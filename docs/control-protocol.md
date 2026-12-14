@@ -745,24 +745,30 @@ it. The server relays; it never interprets an action. These methods exist only o
 transport (other transports answer "Method not found"), and are not in `session.hello`'s
 capabilities.
 
-- `apps.connect {app, permissions?}` makes a connection for the app named (1 to 128 letters,
-  digits, `.`, `-` and `_`) and answers `{app, connection}` with the other end of it as a descriptor riding
+- `apps.connect {app, permissions?}` makes a connection for the app named (its ID, by the
+  package rule: 1 to 64 letters, digits, `.`, `-` and `_`, beginning with a letter or digit and
+  not ending in `.`) and answers `{app, connection}` with the other end of it as a descriptor riding
   on the reply (`SCM_RIGHTS`); `LocalClient::takeDescriptor()` gives it, close-on-exec. The
   caller becomes the app's *host* (the shell), and the connection the app's *main* one, held to
   `permissions` (below; none when left out), which the shell takes from the app's manifest. On
   an app's own connection, `app` may be left out and may only name itself, and `permissions` is
   refused: the connection made then is the app's too (for its jobs), with its permissions, but
   not its main one. Up to 16 app connections, counted apart from
-  the 8 other clients. The server holds a copy of the end it hands over until the connection
+  the 8 other clients, and 4 of them for any one app. The server holds a copy of the end it hands over until the connection
   sends its first request, or for 5 seconds: one that never speaks is seen closed only then.
 - `apps.request {app?, action, argument?}` answers `{request}`. From an app it goes to its host
   (`app` not allowed: the host decides who answers); from a host it names the app, and goes to
   that app's newest main connection ("… is not connected" otherwise). The connection it is for
   gets `apps.requested {request, app, action, argument}`, `app` being the asker (empty for the
-  host).
+  host). What an app asks costs the app, never its host's connection: it has at most 16 requests
+  waiting for an answer, and what it relays to its host waits in the host's queue only to its
+  share, half the queue split among the host's apps (or one line when it has none waiting), and
+  never past three quarters of the queue in all; past that it is refused ("the host is not
+  reading") and the request did not go.
 - `apps.answer {request, result?}`: only the connection asked may answer, once; the asker gets
   `apps.answered {request, result}`. An empty result is a cancel. A request out to a
-  connection that closes is answered with a cancel.
+  connection that closes is answered with a cancel. An app's answer to its host costs the app
+  as its requests do: past its share it is refused and the request stays open to answer again.
 - `apps.ping {ping}` goes to each app's main connection once a second; its client library
   answers `apps.pong {ping}` from the app's main thread. Its host gets `apps.status {apps:
   [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
@@ -802,9 +808,10 @@ listing those that would do (empty for a method apps may not call at all):
 A `subscribe` naming a topic outside the grant is refused whole. **No file paths from apps:** a
 method given a path on the engine's filesystem is refused (`-32008`, "takes no file path from an
 app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
-`budget.estimate`, `library.export`, `.contents` and `.install`, `plugins.addBuild`,
+`budget.estimate`, `library.export`, `.contents`, `.install` and `.removeFolder`, `record.export`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
-`graph.add`, `graph.replace` and a `path` value in `properties.set`. Nor may an app give
+`graph.add`, `graph.replace`, a `path` value in `properties.set` and a folder's path as an
+`address` in `packages.setDeviceRepositories`' `repositories`. Nor may an app give
 `packages.install` `replace: true`: replacing what is installed is the user's choice. Allowed are a Performance's
 folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that
 read one, and a repository's `https://` or `http://` address. Items are named by their store
@@ -817,8 +824,10 @@ socket (RFC 0022 step 6).
 An app's connections share one budget, by app id, on both threads that read requests (the
 control thread and the helper that answers during a long request). Trusted clients have none.
 A line costs one token per request in it (a batch, one each) from a bucket for every request,
-and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
-installs) cost one from a second, smaller bucket too. A request without room is answered at
+and expensive ones cost one from a second, smaller bucket too. Every method is expensive
+(plugin loading, Performances and takes, files read or written, graph commits, snapshots) but
+those listed as cheap (`cheapMethods` in `local_socket.cpp`: reading what is in memory, playing,
+values, meters and the apps relay), so a method added later is held until it is listed. A request without room is answered at
 once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
 than the expensive bucket holds, which can never run), and is not run; a notification
 without room is dropped. An app refused continually for 3 seconds has every connection closed,

@@ -1025,15 +1025,20 @@ fn fuzz(t: &Temp, olib: &Path, listed: usize, selection: &Selection) {
 /// An app package (RFC 0022, "Packaging"): one app's builds for two platforms, each the folder its app.json is in, each
 /// signed by key() over the app's ID, version and digest, under the package's license.
 fn app_package(t: &Path) -> PathBuf {
+    app_package_as(t, "com.example.stepper", ("com.example.stepper", "1.2.0"))
+}
+
+/// As app_package, its parts signed as the app `id`, their app.json saying `says` (ID, appVersion).
+fn app_package_as(t: &Path, id: &str, says: (&str, &str)) -> PathBuf {
     let src = t.join("src");
     let k = key();
     let mut parts = Vec::new();
     for (dir, platform) in [("mac", MAC), ("linux", LINUX)] {
-        let manifest = json!({"format": "oscairn.app", "version": 1, "id": "com.example.stepper", "appVersion": "1.2.0", "name": "Stepper", "builds": {platform: "bin/stepper"}});
+        let manifest = json!({"format": "oscairn.app", "version": 1, "id": says.0, "appVersion": says.1, "name": "Stepper", "builds": {platform: "bin/stepper"}});
         put(&src, &format!("{dir}/app.json"), manifest.to_string().as_bytes());
         put(&src, &format!("{dir}/bin/stepper"), format!("the {platform} program").as_bytes());
         let mut p = part(Kind::App);
-        (p.platform, p.id, p.version, p.name) = (platform.into(), "com.example.stepper".into(), "1.2.0".into(), "Stepper".into());
+        (p.platform, p.id, p.version, p.name) = (platform.into(), id.into(), "1.2.0".into(), "Stepper".into());
         p.signatures = vec![k.sign(&app_message(&p.id, &p.version, platform, &bundle_digest(&src.join(dir)).unwrap()))];
         parts.push(p);
     }
@@ -1051,6 +1056,32 @@ fn app_package(t: &Path) -> PathBuf {
     let out = t.join("stepper.olib");
     write(&out, &m, &[src.join("mac"), src.join("linux")], Some(&k)).unwrap();
     out
+}
+
+/// An app part is the app its app.json names: one signed as one app that says it is another (or another version) is
+/// refused, as is an app under Oscairn's own IDs signed by any key but the official one.
+#[test]
+fn an_app_is_the_one_its_part_is_signed_as() {
+    let sel = Selection { platform: Some(MAC.into()), ..Selection::default() };
+    for says in [("oscairn.setlist", "1.2.0"), ("com.other.app", "1.2.0"), ("com.nice.tuner", "9.9.9")] {
+        let t = Temp::new();
+        refused(&app_package_as(&t.0, "com.nice.tuner", says), &t.0, &sel, "does not name that ID and version");
+    }
+    // Signed, by a key not the official one, as one of Oscairn's own (the writer refuses to make it, so it is edited in).
+    let t = Temp::new();
+    let base = folder(&t.0, &app_package(&t.0));
+    // A name like theirs is not theirs: it passes, and is refused only as its app.json still names the stepper.
+    for (id, why) in [("oscairn.setlist", "is Oscairn's own"), ("Oscairn.Setlist", "is Oscairn's own"), ("oscairn", "is Oscairn's own"), ("org.oscairn.setlist", "is Oscairn's own"), ("ORG.Oscairn.Tuner", "is Oscairn's own"), ("com.oscairnfan.tuner", "does not name that ID"), ("org.oscairnfan.tuner", "does not name that ID")] {
+        let f = t.0.join(format!("case-{}", N.fetch_add(1, Ordering::Relaxed)));
+        copy_tree(&base, &f);
+        let mut m = manifest(&f);
+        for part in m["parts"].as_array_mut().unwrap() {
+            let s = key().sign(&app_message(id, "1.2.0", part["platform"].as_str().unwrap(), part["sha256"].as_str().unwrap()));
+            (part["id"], part["signatures"]) = (json!(id), json!([{"key": s.key, "signature": s.signature}]));
+        }
+        set_manifest(&f, &m);
+        refused(&f, &t.0, &Selection::default(), why);
+    }
 }
 
 /// The bytes an app's signature is over, exactly: the domain, then ID, version, platform and digest, each NUL-ended. A
