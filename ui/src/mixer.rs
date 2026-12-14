@@ -100,7 +100,7 @@ pub fn read(graph: &Value) -> (Vec<Strip>, Vec<Bus>, (f64, f64)) {
 }
 
 /// A peak (linear) along the meter's -60..+6 dB, in hundredths: the JUCE meters' scale (Icons.h).
-fn meter(peak: f64) -> f32 {
+pub(crate) fn meter(peak: f64) -> f32 {
     let db = if peak > 0. { 20. * peak.log10() } else { -100. };
     (((db + 60.) / 66.).clamp(0., 1.) * 100.).round() as f32 / 100.
 }

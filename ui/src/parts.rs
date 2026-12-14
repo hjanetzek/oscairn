@@ -100,6 +100,8 @@ pub struct Shared {
     pub node: u64,
     pub name: String,
     pub fed_by: Vec<String>,
+    /// What it is, for its row's stripe: the tile kind its color takes (a plugin's role).
+    pub role: Role,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -344,7 +346,16 @@ pub fn read(graph: &Value, inputs: &[Value]) -> (Vec<Row>, Vec<Row>, Vec<Shared>
     let shared = fed
         .into_iter()
         .filter(|(_, from)| from.len() > 1)
-        .map(|(node, from)| Shared { node, name: name(node), fed_by: from.iter().flat_map(|id| all.iter().filter(move |p| p["id"].as_u64() == Some(*id)).map(|p| p["name"].as_str().unwrap_or_default().to_string())).collect() })
+        .map(|(node, from)| Shared {
+            node,
+            name: name(node),
+            fed_by: from.iter().flat_map(|id| all.iter().filter(move |p| p["id"].as_u64() == Some(*id)).map(|p| p["name"].as_str().unwrap_or_default().to_string())).collect(),
+            role: match nodes.get(&node).map(|n| role_of(n)) {
+                Some("Instrument") => Role::Instrument,
+                Some("Effect") => Role::Effect,
+                _ => Role::Other,
+            },
+        })
         .collect();
     (parts, bus_rows, shared)
 }
@@ -658,6 +669,7 @@ impl Screen {
                     }
                     rows.push(PartRowData {
                         kind: i32::from(r.bus),
+                        stripe: if r.bus { 4 } else { 1 },
                         heading: Some(i) == first_bus,
                         number: if r.bus { SharedString::new() } else { (i + 1).to_string().into() },
                         name: r.name.as_str().into(),
@@ -681,6 +693,11 @@ impl Screen {
                 Entry::Shared(s) => rows.push(PartRowData {
                     kind: 2,
                     name: format!("Shared · {}", s.name).into(),
+                    stripe: match s.role {
+                        Role::Instrument => 1,
+                        Role::Effect => 2,
+                        Role::Other => 3,
+                    },
                     fed: format!("Fed by {} in Routing · open it", s.fed_by.join(", ")).into(),
                     cell,
                     ..Default::default()
