@@ -21,8 +21,15 @@ the engine holds that connection, and those the app asks for itself, to them
 reads the manifests, starts an app with the connection the engine makes for it, passes requests both ways, and where
 two apps or more offer an action, asks the musician once and keeps the choice (`apps.json`), changed on Settings' Apps
 page; checked by `ui-rust` (`apps_host` against the real engine with two apps that are small Python programs, and the
-Library's Add to setlist with a second setlist app). The JUCE supervisor and its step 2 supervision (bounded restarts,
-the hang rule, the memory limit) went with the JUCE desktop (#285) and are not yet in the Rust host; an app's own
+Library's Add to setlist with a second setlist app). The JUCE supervisor went with the JUCE desktop (#285); its step 2 supervision
+is built again in the Rust host (2026-12-13, #632): a crash reported with the end of the app's output and started again
+when next asked, past 3 crashes a minute not until they leave the minute; one behind silent 10 s killed; memory over
+`memory.max` for 3 s killed (footprint on macOS, resident set on Linux, read every 100 ms; on Linux also `RLIMIT_AS` at
+four times it, and the cgroup `apps/<id>` under `OSCAIRN_CGROUP`); stdout and stderr through a pipe into its log, moved
+aside at 1 MB while it runs; each app its own process group, killed by a watcher when the shell ends however it ends;
+every process the shell starts started through one path, so none inherits an app's descriptor. Each is checked by
+`ui-rust` against a stand-in engine, and on macOS by `standalone-launch`. Not yet: the app in front (5 s, Wait and
+Close, restarted at once, Open again, the banner's Details), which needs an app process shown (steps 6 and 7). An app's own
 request that no choice settles is canceled, not yet shown as a chooser over it. [What an app is](#what-an-app-is) was decided 2026-11-06: native
 programs in their own processes, contained like plugin workers; the build order below follows
 from it. Builds on the separation of apps from the sound

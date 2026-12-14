@@ -2,44 +2,85 @@
 //! The shell as the host of apps that run as programs of their own (RFC 0022; docs/control-protocol.md, "Apps"). On a
 //! connection of its own to the engine it asks for each app's connection (`apps.connect`, with the manifest's
 //! permissions), which comes back as a descriptor riding on the reply (`SCM_RIGHTS`), and starts the app's build with
-//! it as descriptor 3 (`OSCAIRN_CONTROL_FD`), its data folder (`OSCAIRN_APP_DATA`, `AppData/<id>/`) and its stdout and
-//! stderr appended to `Logs/apps/<id>.log` (begun afresh past 1 MB when it starts). The app never sees the socket.
+//! it as descriptor 3 (`OSCAIRN_CONTROL_FD`) and its data folder (`OSCAIRN_APP_DATA`, `AppData/<id>/`). The app never
+//! sees the socket.
 //!
 //! It sends an app the shell's requests (`apps.request`) and passes the answers back, and answers the requests apps
 //! make of it by the musician's choice (`Registry::answerer`): a request goes to the app chosen, which is started if it
 //! is not running, and its answer goes back to the asker.
 //!
+//! It supervises them (RFC 0022, "Containment"; #632), as the JUCE supervisor did before #285:
+//! - **Crash:** an app that ends other than by exiting 0 is reported (`report`) and started again when next asked; past
+//!   3 crashes in a minute it is not started until its crashes leave the minute.
+//! - **Hang:** an app whose pings (`apps.status`) have gone unanswered 10 s is killed and reported, and the engine
+//!   cancels what was asked of it.
+//! - **Memory:** its footprint (macOS) or resident set (Linux) is read every 100 ms; over the manifest's `memory.max`
+//!   for 3 s it is killed and reported. On Linux the kernel also holds it: `RLIMIT_AS` at four times the maximum, and,
+//!   under a delegated cgroup v2 subtree (`OSCAIRN_CGROUP`), the cgroup `apps/<id>` at `memory.min` its reservation and
+//!   `memory.max` its maximum. macOS has no kernel limit to set.
+//! - **Output:** its stdout and stderr go to a pipe this host reads: into `Logs/apps/<id>.log`, moved to `<id>.log.1`
+//!   at 1 MB while it runs (2 MB at most on disk), the last 64 KiB kept for the report.
+//! - **Orphans:** each app leads a process group of its own, and a watcher (`/bin/sh`) holds a pipe from this process:
+//!   when this process ends, however, the pipe closes and the watcher kills every app's group.
+//!
 //! Nothing here runs on the UI thread: requests are queued to a thread of the host's own, and answers come back
 //! through `post`. Quitting the shell stops its apps.
 //!
-//! shortcut: an app that exits is started again only when next asked, and the hang rule, the memory limit and the
-//! bounded restarts of RFC 0022's step 2 are not carried over from the JUCE supervisor removed in #285; an app's own
-//! request that several apps could answer with no choice made, or that only the shell's own apps answer, is canceled
-//! rather than shown as a chooser over the asker. Both come with the apps' display path (steps 6 and 7).
+//! shortcut: no app process is shown yet, so none is in front: the front app's 5 s "not responding" with Wait and
+//! Close, its restart at once, Open again and the report's Details come with the apps' display path (steps 6 and 7).
+//! An app's own request that several apps could answer with no choice made, or that only the shell's own apps answer,
+//! is canceled rather than shown as a chooser over the asker.
 
-use super::{Answerer, Manifest, Registry};
+use super::{Answerer, Manifest, Registry, SPAWNING};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// An answer to one of the shell's requests: the result (empty: canceled), or why it could not be asked.
 pub type Answer = Result<String, String>;
 
-/// A log past this is begun afresh when the app starts.
+/// What the host says of an app it supervises: what happened, for the musician, and the end of what it wrote.
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub app: String,
+    pub text: String,
+    /// The last 64 KiB of its stdout and stderr.
+    pub details: String,
+}
+
+/// A log past this is moved aside (`.log.1`) and begun afresh, while the app runs.
 const LOG_LIMIT: u64 = 1 << 20;
+/// What is kept of an app's output for its report.
+const LOG_TAIL: usize = 64 * 1024;
 /// The longest line taken from the engine on this connection.
 const MAX_LINE: usize = 2 << 20;
+/// RFC 0022's containment: crashes in a minute before an app is not started again, pings unanswered before an app
+/// behind is killed, how long memory over the maximum lasts before it counts, and how often the host looks.
+const RESTARTS_PER_MINUTE: usize = 3;
+const BEHIND_SILENCE_MS: u64 = 10_000;
+const SUSTAINED: Duration = Duration::from_secs(3);
+const TICK: Duration = Duration::from_millis(100);
 
-/// Held around this host's spawns and, where recvmsg cannot mark a received descriptor close-on-exec itself, from the
-/// recvmsg to the mark: an app started meanwhile never inherits another app's connection.
-static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The watcher: the process groups it is told (`pgid`, `-pgid` when one ended) are killed when its stdin closes, which
+/// happens when this process ends however it ends. Signals meant for the shell's terminal do not end it first.
+const WATCHER: &str = r#"trap "" INT HUP TERM QUIT
+l=
+while read -r p; do
+  case $p in
+    -*) q=${p#-}; set -- $l; l=; for x do [ "$x" = "$q" ] || l="$l $x"; done ;;
+    *) l="$l $p" ;;
+  esac
+done
+for p in $l; do kill -9 -"$p" 2>/dev/null; done
+"#;
 
 enum Msg {
     /// From the shell: `action` with `argument` for `app`, answered through `post` with `token`.
@@ -73,7 +114,13 @@ pub struct Host {
 impl Host {
     /// A host for the engine at `socket`: apps keep their data and logs in `data`, and `registry` says who answers
     /// an app's request (read again for each, so a choice made meanwhile holds).
-    pub fn start(socket: PathBuf, data: Option<PathBuf>, registry: impl Fn() -> Registry + Send + 'static, post: impl Fn(u64, Answer) + Send + 'static) -> Host {
+    pub fn start(
+        socket: PathBuf,
+        data: Option<PathBuf>,
+        registry: impl Fn() -> Registry + Send + 'static,
+        post: impl Fn(u64, Answer) + Send + 'static,
+        report: impl Fn(Report) + Send + 'static,
+    ) -> Host {
         let (tx, rx) = channel();
         let me = tx.clone();
         let thread = std::thread::Builder::new()
@@ -84,6 +131,7 @@ impl Host {
                     data,
                     registry: Box::new(registry),
                     post: Box::new(post),
+                    report: Box::new(report),
                     tx: me,
                     stream: None,
                     generation: 0,
@@ -94,6 +142,9 @@ impl Host {
                     waiting: HashMap::new(),
                     starting: HashMap::new(),
                     children: HashMap::new(),
+                    crashes: HashMap::new(),
+                    watcher: None,
+                    cgroups: std::env::var_os("OSCAIRN_CGROUP").filter(|c| !c.is_empty()).map(PathBuf::from),
                 }
                 .run(rx)
             })
@@ -121,6 +172,7 @@ struct Worker {
     data: Option<PathBuf>,
     registry: Box<dyn Fn() -> Registry + Send>,
     post: Box<dyn Fn(u64, Answer) + Send>,
+    report: Box<dyn Fn(Report) + Send>,
     tx: Sender<Msg>,
     /// The connection to the engine and its generation (a reader's lines from an older one are let go).
     stream: Option<UnixStream>,
@@ -135,12 +187,45 @@ struct Worker {
     waiting: HashMap<String, Vec<(String, String, To)>>,
     /// The apps whose connection is asked for, to start when it comes.
     starting: HashMap<String, Manifest>,
-    children: HashMap<String, Child>,
+    children: HashMap<String, Proc>,
+    /// When each app crashed, within the last minute.
+    crashes: HashMap<String, VecDeque<Instant>>,
+    /// The watcher's stdin (see WATCHER), and the watcher.
+    watcher: Option<(ChildStdin, Child)>,
+    /// OSCAIRN_CGROUP: the delegated cgroup v2 subtree apps' cgroups are made in (Linux).
+    cgroups: Option<PathBuf>,
+}
+
+/// An app's process, as supervised.
+struct Proc {
+    child: Child,
+    name: String,
+    /// Its manifest's memory.max, bytes (0: none).
+    maximum: u64,
+    /// Its memory as read over the last few seconds: when, and bytes.
+    readings: VecDeque<(Instant, u64)>,
+    /// Why the host stopped it, said as its crash.
+    why: Option<String>,
+    /// The end of its output, and the reader's end (a message when it has read all).
+    tail: Arc<Mutex<Vec<u8>>>,
+    read_all: Receiver<()>,
+    cgroup: Option<PathBuf>,
 }
 
 impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
-        for msg in rx.iter() {
+        let mut looked = Instant::now();
+        loop {
+            let msg = match rx.recv_timeout(TICK) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if looked.elapsed() >= TICK {
+                looked = Instant::now();
+                self.look();
+            }
+            let Some(msg) = msg else { continue };
             match msg {
                 Msg::Stop => break,
                 Msg::Ask { app, action, argument, token } => self.ask(*app, action, argument, To::Shell(token)),
@@ -181,12 +266,25 @@ impl Worker {
     }
 
     fn running(&mut self, app: &str) -> bool {
-        self.children.get_mut(app).is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        self.reap();
+        self.children.contains_key(app)
+    }
+
+    /// More than RESTARTS_PER_MINUTE crashes in the last minute.
+    fn gave_up(&mut self, app: &str) -> bool {
+        let Some(times) = self.crashes.get_mut(app) else { return false };
+        while times.front().is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+            times.pop_front();
+        }
+        times.len() > RESTARTS_PER_MINUTE
     }
 
     fn ask(&mut self, app: Manifest, action: String, argument: String, to: To) {
         if self.running(&app.id) {
             return self.request(&app.id, action, argument, to);
+        }
+        if self.gave_up(&app.id) && !self.waiting.contains_key(&app.id) {
+            return self.answer(to, Err(format!("{} stopped {} times in a minute and stays closed for now", app.name, RESTARTS_PER_MINUTE + 1)));
         }
         let first = !self.waiting.contains_key(&app.id);
         self.waiting.entry(app.id.clone()).or_default().push((action, argument, to));
@@ -237,6 +335,7 @@ impl Worker {
                     }
                 }
                 "apps.requested" => self.requested(p),
+                "apps.status" => self.status(p),
                 _ => {}
             }
             return;
@@ -260,8 +359,8 @@ impl Worker {
                     (Some(e), _) => self.fail_waiting(&app, &format!("the engine made no connection for {}: {e}", manifest.name)),
                     (None, None) => self.fail_waiting(&app, "the engine's connection for the app did not come"),
                     (None, Some(fd)) => match self.spawn(&manifest, fd) {
-                        Ok(child) => {
-                            self.children.insert(app.clone(), child);
+                        Ok(proc) => {
+                            self.children.insert(app.clone(), proc);
                             for (action, argument, to) in self.waiting.remove(&app).unwrap_or_default() {
                                 self.request(&app, action, argument, to);
                             }
@@ -316,26 +415,26 @@ impl Worker {
         }
     }
 
-    fn spawn(&self, app: &Manifest, fd: OwnedFd) -> Result<Child, String> {
+    fn spawn(&mut self, app: &Manifest, fd: OwnedFd) -> Result<Proc, String> {
         let exe = app.executable.clone().ok_or("no build")?;
         let data = self.data.as_ref().map(|d| d.join("AppData").join(&app.id));
         let log = self.data.as_ref().map(|d| d.join("Logs/apps").join(format!("{}.log", app.id)));
         let mut command = Command::new(&exe);
-        command.current_dir(&app.folder).stdin(Stdio::null()).env("OSCAIRN_CONTROL_FD", "3");
+        command.current_dir(&app.folder).stdin(Stdio::null()).env("OSCAIRN_CONTROL_FD", "3").process_group(0);
         if let Some(data) = &data {
             std::fs::create_dir_all(data).map_err(|e| format!("its data folder: {e}"))?;
             command.env("OSCAIRN_APP_DATA", data);
         }
-        match log.as_ref().and_then(|l| open_log(l).ok()) {
-            Some(file) => {
-                command.stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file);
-            }
-            None => {
-                command.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-        }
+        // Its stdout and stderr: one pipe, read here (made under the lock, so no other spawn inherits an end).
+        let (reader, writer) = {
+            let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            std::io::pipe().map_err(|e| e.to_string())?
+        };
+        command.stdout(writer.try_clone().map_err(|e| e.to_string())?).stderr(writer);
         let raw: RawFd = fd.as_raw_fd();
-        // SAFETY: between fork and exec only async-signal-safe calls: dup2 and fcntl on descriptors this process owns.
+        // RLIMIT_AS, Linux's backstop (as for workers): four times its maximum, room for what is mapped and not used.
+        let address_space: u64 = if cfg!(target_os = "linux") { app.maximum.saturating_mul(4 << 20) } else { 0 };
+        // SAFETY: between fork and exec only async-signal-safe calls: dup2, fcntl and setrlimit on this process.
         unsafe {
             command.pre_exec(move || {
                 if raw == 3 {
@@ -346,41 +445,246 @@ impl Worker {
                 } else if libc::dup2(raw, 3) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                if address_space != 0 {
+                    let cap = libc::rlimit { rlim_cur: address_space as _, rlim_max: address_space as _ };
+                    if libc::setrlimit(libc::RLIMIT_AS, &cap) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
-        let child = {
-            let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-            command.spawn().map_err(|e| e.to_string())
-        };
+        self.watch()?;
+        let child = super::spawn(&mut command).map_err(|e| e.to_string());
+        drop(command); // its copies of the pipe's write end go: the reader sees the end when the app's do
         drop(fd); // the app holds its end now; this process's copy goes
-        child
+        let child = child?;
+        let pid = child.id();
+        if let Some((stdin, _)) = &mut self.watcher {
+            let _ = writeln!(stdin, "{pid}");
+        }
+        let cgroup = self.cgroups.as_deref().and_then(|root| cgroup(root, &app.id, pid, app.reserve << 20, app.maximum << 20));
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let (done, read_all) = channel();
+        let shared = tail.clone();
+        std::thread::Builder::new()
+            .name("apps-host-output".into())
+            .spawn(move || {
+                keep_output(reader, log.as_deref(), &shared);
+                let _ = done.send(());
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Proc { child, name: app.name.clone(), maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup })
     }
 
-    /// The apps started are asked to stop (SIGTERM), and killed if still there after a second.
+    /// The watcher, started with the first app (see WATCHER): no app may run without it.
+    fn watch(&mut self) -> Result<(), String> {
+        if self.watcher.as_mut().is_some_and(|(_, w)| matches!(w.try_wait(), Ok(None))) {
+            return Ok(());
+        }
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(WATCHER).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut watcher = super::spawn(&mut command).map_err(|e| format!("its watcher did not start: {e}"))?;
+        let mut stdin = watcher.stdin.take().ok_or("its watcher has no pipe")?;
+        // A watcher started again (the last one ended) is told the apps still running.
+        for p in self.children.values() {
+            let _ = writeln!(stdin, "{}", p.child.id());
+        }
+        self.watcher = Some((stdin, watcher));
+        Ok(())
+    }
+
+    /// Every 100 ms: apps that ended, and each one's memory.
+    fn look(&mut self) {
+        self.reap();
+        let now = Instant::now();
+        for p in self.children.values_mut() {
+            if p.maximum == 0 || p.why.is_some() {
+                continue;
+            }
+            p.readings.push_back((now, footprint(p.child.id())));
+            while p.readings.len() > 1 && now.duration_since(p.readings[1].0) >= SUSTAINED {
+                p.readings.pop_front();
+            }
+            // What it used throughout the last SUSTAINED (the least read), once it has run that long: a shorter spike,
+            // such as a window's graphics drawn afresh, is not its use.
+            let held = now.duration_since(p.readings[0].0) >= SUSTAINED;
+            let used = if held { p.readings.iter().map(|r| r.1).min().unwrap_or(0) } else { 0 };
+            if used > p.maximum {
+                p.why = Some(format!("used more than its {} MB of memory and was stopped", p.maximum >> 20));
+                kill_group(&p.child, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// `apps.status`: an app whose pings went unanswered too long is killed (none is in front yet: see the shortcut).
+    fn status(&mut self, p: &Value) {
+        for entry in p["apps"].as_array().into_iter().flatten() {
+            let (Some(app), Some(silent)) = (entry["app"].as_str(), entry["silent"].as_u64()) else { continue };
+            if let Some(p) = self.children.get_mut(app).filter(|p| p.why.is_none() && silent >= BEHIND_SILENCE_MS) {
+                p.why = Some("was not responding and was stopped".into());
+                kill_group(&p.child, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// The apps that ended: each said, as a crash unless it exited 0 of itself.
+    fn reap(&mut self) {
+        let ended: Vec<String> = self.children.iter().filter(|(_, p)| exited(&p.child)).map(|(id, _)| id.clone()).collect();
+        for id in ended {
+            let Some(mut p) = self.children.remove(&id) else { continue };
+            kill_group(&p.child, libc::SIGKILL); // what it started ends with it
+            let status = p.child.wait().ok();
+            self.ended(&id, &mut p, status);
+        }
+    }
+
+    /// `p` has ended (status None: the shell stopped it): what it left goes, and a crash is counted and reported.
+    fn ended(&mut self, id: &str, p: &mut Proc, status: Option<std::process::ExitStatus>) {
+        if let Some((stdin, _)) = &mut self.watcher {
+            let _ = writeln!(stdin, "-{}", p.child.id());
+        }
+        if let Some(c) = p.cgroup.take() {
+            let _ = std::fs::remove_dir(c);
+        }
+        let Some(status) = status else { return };
+        let why = match (&p.why, status.code(), status.signal()) {
+            (Some(why), ..) => why.clone(),
+            (None, Some(0), _) => return, // closed by itself: no crash
+            (None, Some(code), _) => format!("stopped (exit {code})"),
+            (None, None, signal) => format!("stopped (signal {})", signal.unwrap_or(0)),
+        };
+        let _ = p.read_all.recv_timeout(Duration::from_millis(500)); // its last words, for the report
+        self.crashes.entry(id.into()).or_default().push_back(Instant::now());
+        let text = if self.gave_up(id) { format!("{} {why} again and stays closed.", p.name) } else { format!("{} {why}.", p.name) };
+        let details = String::from_utf8_lossy(&p.tail.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        eprintln!("oscairn-ui: {text}");
+        (self.report)(Report { app: id.into(), text, details });
+    }
+
+    /// The apps started are asked to stop (SIGTERM to each one's group), and killed if still there after a second.
     fn stop_apps(&mut self) {
-        for c in self.children.values() {
-            // SAFETY: a signal to a child of this process, by its ID.
-            unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) };
+        for p in self.children.values() {
+            kill_group(&p.child, libc::SIGTERM);
         }
         let until = Instant::now() + Duration::from_secs(1);
-        for c in self.children.values_mut() {
-            while matches!(c.try_wait(), Ok(None)) && Instant::now() < until {
+        let ids: Vec<String> = self.children.keys().cloned().collect();
+        for id in ids {
+            let Some(mut p) = self.children.remove(&id) else { continue };
+            while !exited(&p.child) && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let _ = c.kill();
-            let _ = c.wait();
+            kill_group(&p.child, libc::SIGKILL);
+            let _ = p.child.wait();
+            self.ended(&id, &mut p, None);
+        }
+        if let Some((stdin, mut watcher)) = self.watcher.take() {
+            drop(stdin); // it ends, with nothing left to kill
+            let _ = watcher.wait();
         }
     }
 }
 
-/// The app's log, appended to; begun afresh past LOG_LIMIT.
-fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// A signal to the process group `child` leads (its own, from process_group(0)). Only before it is reaped: until then
+/// its ID is still its group's.
+fn kill_group(child: &Child, signal: libc::c_int) {
+    // SAFETY: a signal to the group of a child of this process not yet reaped.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), signal) };
+}
+
+/// Whether `child` has ended, without reaping it (so its ID stays its group's for kill_group).
+fn exited(child: &Child) -> bool {
+    // SAFETY: plain data, filled by waitid for a child of this process; WNOWAIT leaves it to be reaped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() != 0
+    }
+}
+
+/// What the process uses of the machine's memory now, in bytes (its footprint on macOS, its resident set on Linux), 0
+/// when it cannot be read.
+fn footprint(pid: u32) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: plain data, filled by the call for a process of this user's.
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::proc_pid_rusage(pid as libc::c_int, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+        if r == 0 {
+            info.ri_phys_footprint
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+        // SAFETY: sysconf reads a constant of the system's.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64;
+        statm.split_whitespace().nth(1).and_then(|r| r.parse::<u64>().ok()).map_or(0, |r| r * page)
+    }
+}
+
+/// RFC 0025, Linux: the app's cgroup `apps/<app>` under the delegated subtree `root`, holding `memory.min` at its
+/// reservation and `memory.max` at its maximum (bytes; 0: none), no swap, with `pid` in it. None where it cannot be made.
+fn cgroup(root: &Path, app: &str, pid: u32, reserve: u64, maximum: u64) -> Option<PathBuf> {
+    let put = |file: PathBuf, text: &str| std::fs::write(file, text).is_ok();
+    let apps = root.join("apps");
+    let cgroup = apps.join(app);
+    let _ = std::fs::create_dir_all(&cgroup);
+    if !put(root.join("cgroup.subtree_control"), "+memory") || !put(apps.join("cgroup.subtree_control"), "+memory") {
+        eprintln!("oscairn-ui: OSCAIRN_CGROUP {} is not a delegated cgroup v2 subtree; apps have no cgroups", root.display());
+        return None;
+    }
+    put(cgroup.join("memory.min"), &reserve.to_string());
+    put(cgroup.join("memory.max"), &if maximum != 0 { maximum.to_string() } else { "max".into() });
+    put(cgroup.join("memory.swap.max"), "0"); // absent without swap accounting
+    if !put(cgroup.join("cgroup.procs"), &pid.to_string()) {
+        eprintln!("oscairn-ui: app {app} not in its cgroup");
+        let _ = std::fs::remove_dir(&cgroup);
+        return None;
+    }
+    Some(cgroup)
+}
+
+/// Reads an app's output until its end: into its log at `path` (moved to `.log.1` and begun afresh at LOG_LIMIT), and
+/// its last LOG_TAIL bytes into `tail`. Without a log, only the tail is kept.
+fn keep_output(mut from: std::io::PipeReader, path: Option<&Path>, tail: &Mutex<Vec<u8>>) {
+    let mut log = path.and_then(|p| open_log(p).ok());
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        let n = match from.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        {
+            let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
+            t.extend_from_slice(&chunk[..n]);
+            let over = t.len().saturating_sub(LOG_TAIL);
+            t.drain(..over);
+        }
+        if let (Some(path), Some(file)) = (path, &mut log) {
+            if file.metadata().map_or(0, |m| m.len()) + n as u64 > LOG_LIMIT {
+                let _ = std::fs::rename(path, path.with_extension("log.1"));
+                log = open_log(path).ok();
+            }
+            if let Some(file) = &mut log {
+                let _ = file.write_all(&chunk[..n]);
+            }
+        }
+    }
+}
+
+/// The app's log, appended to; moved aside first when it is past LOG_LIMIT already.
+fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let fresh = std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT);
-    std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(path)
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= LOG_LIMIT) {
+        std::fs::rename(path, path.with_extension("log.1"))?;
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
 /// Reads the engine's lines, and the descriptors that ride on them, until the connection ends.
@@ -463,4 +767,28 @@ fn receive(stream: &UnixStream, into: &mut [u8]) -> std::io::Result<(usize, Vec<
         }
     }
     Ok((n as usize, fds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_apps_cgroup_holds_its_reservation_and_maximum() {
+        // A plain folder stands in for the delegated subtree: what is written is what the kernel would be told.
+        let root = std::env::temp_dir().join(format!("oscairn-ui-apps-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let made = cgroup(&root, "com.example.gig", 4321, 40 << 20, 120 << 20).expect("made");
+        assert_eq!(made, root.join("apps/com.example.gig"));
+        let read = |f: &str| std::fs::read_to_string(made.join(f)).unwrap();
+        assert_eq!(read("memory.min"), (40u64 << 20).to_string());
+        assert_eq!(read("memory.max"), (120u64 << 20).to_string());
+        assert_eq!(read("memory.swap.max"), "0");
+        assert_eq!(read("cgroup.procs"), "4321");
+        assert_eq!(std::fs::read_to_string(root.join("apps/cgroup.subtree_control")).unwrap(), "+memory");
+        // No maximum declared: none set.
+        assert_eq!(std::fs::read_to_string(cgroup(&root, "com.example.free", 1, 0, 0).unwrap().join("memory.max")).unwrap(), "max");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
