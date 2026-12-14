@@ -23,6 +23,7 @@
 #include "sheredom/json.h"
 #include "sqlite/sqlite3.h"
 #include "miniz/miniz.h"
+#include "../src/FileHalves.h"
 #include "../src/JsonInput.h"
 #include <algorithm>
 #include <chrono>
@@ -45,6 +46,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -975,6 +977,307 @@ namespace
         return placeless(out);
     }
 
+    // ---- the file halves of packages.cpp, preinstall.cpp and versions.cpp (FileHalves.h), over a data folder a case builds
+
+    // The case's data folder, OSCAIRN_DATA_HOME while it runs, made new; the variable as it was after.
+    struct Home
+    {
+        fs::path path;
+        std::string before;
+        bool had = false;
+        Home() : path(scratch / "Data")
+        {
+            if(const char* v = std::getenv("OSCAIRN_DATA_HOME")) { had = true; before = v; }
+            fs::remove_all(path);
+            fs::create_directories(path);
+            set(path.string());
+        }
+        ~Home() { set(had ? before : std::string()); }
+        static void set(const std::string& v)
+        {
+#ifdef _WIN32
+            _putenv_s("OSCAIRN_DATA_HOME", v.c_str());
+#else
+            if(v.empty()) unsetenv("OSCAIRN_DATA_HOME"); else setenv("OSCAIRN_DATA_HOME", v.c_str(), 1);
+#endif
+        }
+    };
+    // Every folder and file under a folder, by relative path with forward slashes, a file with its bytes (a large one by its size).
+    std::string tree(const fs::path& folder)
+    {
+        std::vector<std::string> out;
+        std::error_code e;
+        if(fs::is_directory(folder, e))
+            for(const auto& f : fs::recursive_directory_iterator(folder))
+            {
+                const auto rel = fs::relative(f.path(), folder).generic_string();
+                if(f.is_directory()) out.push_back(rel + "/");
+                else if(f.file_size() > 4096) out.push_back(rel + " (" + std::to_string(f.file_size()) + " bytes)");
+                else out.push_back(rel + " = " + slurp(f.path()));
+            }
+        std::sort(out.begin(), out.end());
+        std::string o;
+        for(const auto& l : out) o += "\n" + l;
+        return o;
+    }
+    std::string repositoryDump(const Control::Repository& r)
+    {
+        return detail::quote(r.address) + detail::quote(r.name) + detail::quote(r.key) + detail::quote(r.origin) + (r.enabled ? "on" : "off");
+    }
+    std::string knownDump(const files::Known& k)
+    {
+        std::string o = "seen:";
+        for(const auto& [key, ids] : k.seen) for(const auto& [id, n] : ids) o += " " + detail::quote(key) + "/" + detail::quote(id) + "=" + std::to_string(n);
+        o += "\nunkeyed:";
+        for(const auto& [id, n] : k.unkeyed) o += " " + detail::quote(id) + "=" + std::to_string(n);
+        o += "\nadded:";
+        for(const auto& r : k.added) o += " " + repositoryDump(r);
+        o += "\nenabled:";
+        for(const auto& [a, on] : k.enabled) o += " " + detail::quote(a) + "=" + (on ? "1" : "0");
+        return o;
+    }
+    std::vector<Control::Repository> repositoriesOf(V list)
+    {
+        std::vector<Control::Repository> out;
+        for(V r : elements(list)) out.push_back({text(at(r, 0)), text(at(r, 1)), text(at(r, 2)), text(at(r, 3)), at(r, 4) == nullptr || at(r, 4)->type != json_type_false});
+        return out;
+    }
+    std::vector<std::string> stringsOf(V list)
+    {
+        std::vector<std::string> out;
+        for(V s : elements(list)) out.push_back(text(s));
+        return out;
+    }
+    // op "known": repositories.json as the case gives it, read, written again, listed and seen.
+    std::string knownRun(const std::string& in)
+    {
+        const Home home;
+        put(home.path / "repositories.json", in);
+        std::string o = attempt([&] { return knownDump(files::readKnown()); });
+        o += "\nwritten: " + attempt([&] { files::writeKnown(files::readKnown()); return slurp(home.path / "repositories.json"); });
+        put(home.path / "repositories.json", in);
+        o += "listed: " + attempt([&] {
+            std::string l;
+            for(const auto& r : files::listed({files::official, {"/Volumes/Packages", "Oscairn", files::official.key, "device", true}}, true)) l += "\n" + repositoryDump(r);
+            return l;
+        });
+        put(home.path / "Repositories" / "old.json", "{}");
+        o += "\nsee: " + attempt([&] { files::see(std::string(64, 'a'), "org.example", 7, {std::string(64, 'b')}); return std::string("ok"); });
+        o += "\nafter: " + attempt([&] { return slurp(home.path / "repositories.json"); }) + tree(home.path / "Repositories");
+        return placeless(o);
+    }
+    // op "repositories": a data folder (files) and steps over packages.cpp's file half.
+    std::string repositoriesRun(const std::string& in)
+    {
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(in.data(), in.size()), &std::free};
+        if(!doc) throw std::logic_error("a repositories case that is not JSON");
+        const Home home;
+        for(V f : elements(detail::member(doc.get(), "files"))) put(home.path / text(at(f, 0)), text(at(f, 1)) + std::string(size_t(integer(at(f, 2))), ' '));
+        std::string out;
+        for(V step : elements(detail::member(doc.get(), "steps")))
+        {
+            const std::string name = step->type == json_type_string ? text(step) : std::string(static_cast<const json_object_s*>(step->payload)->start->name->string, static_cast<const json_object_s*>(step->payload)->start->name->string_size);
+            const V arg = step->type == json_type_object ? static_cast<const json_object_s*>(step->payload)->start->value : nullptr;
+            out += name + ": " + attempt([&]() -> std::string {
+                if(name == "known") return knownDump(files::readKnown());
+                if(name == "file") { std::error_code e; return fs::exists(home.path / "repositories.json", e) ? slurp(home.path / "repositories.json") : "none"; }
+                if(name == "tree") return tree(home.path);
+                if(name == "write")
+                {
+                    files::Known k;
+                    for(V s : elements(detail::member(arg, "seen"))) k.seen[text(at(s, 0))][text(at(s, 1))] = uint64_t(integer(at(s, 2)));
+                    for(V s : elements(detail::member(arg, "unkeyed"))) k.unkeyed[text(at(s, 0))] = uint64_t(integer(at(s, 1)));
+                    k.added = repositoriesOf(detail::member(arg, "added"));
+                    for(V s : elements(detail::member(arg, "enabled"))) k.enabled[text(at(s, 0))] = at(s, 1)->type == json_type_true;
+                    files::writeKnown(k);
+                    return "written";
+                }
+                if(name == "see") { files::see(text(at(arg, 0)), text(at(arg, 1)), uint64_t(integer(at(arg, 2))), stringsOf(at(arg, 3))); return "ok"; }
+                if(name == "listed")
+                {
+                    std::string l;
+                    auto shipped = repositoriesOf(at(arg, 0));
+                    shipped.insert(shipped.begin(), files::official);
+                    for(const auto& r : files::listed(shipped, at(arg, 1)->type == json_type_true)) l += "\n" + repositoryDump(r);
+                    return l;
+                }
+                if(name == "checked") return repositoryDump(files::checked({text(at(arg, 0)), text(at(arg, 1)), text(at(arg, 2)), "x", false}, text(at(arg, 3))));
+                if(name == "address") return files::addressOf(text(arg)) + (files::web(text(arg)) ? " web" : "");
+                if(name == "knownAs")
+                {
+                    const auto known = repositoriesOf(at(arg, 0));
+                    const auto* r = files::knownAs(known, text(at(arg, 1)), text(at(arg, 2)));
+                    return r ? repositoryDump(*r) : "none";
+                }
+                if(name == "recorded") return join(files::recordedKeys(repositoriesOf(at(arg, 0)), repositoriesOf(at(arg, 1)), text(at(arg, 2)), text(at(arg, 3))));
+                if(name == "keep")
+                {
+                    repository::Index index;
+                    index.rootKey = text(at(arg, 0)); index.repository = text(at(arg, 1)); index.revocationsJson = text(at(arg, 2));
+                    files::keepRevocations(index);
+                    return "kept";
+                }
+                if(name == "kept")
+                {
+                    std::vector<std::string> dumps; // in name order: a folder lists its files in any order
+                    for(const auto& r : files::keptRevocations(text(arg))) dumps.push_back(revocationsDump(r));
+                    std::sort(dumps.begin(), dumps.end());
+                    std::string l;
+                    for(const auto& d : dumps) l += "\n" + d;
+                    return l;
+                }
+                if(name == "withdrawal")
+                {
+                    files::Lists lists;
+                    for(V r : elements(detail::member(arg, "own"))) lists.own.push_back(repository::revocations(text(r)));
+                    for(V r : elements(detail::member(arg, "official"))) lists.official.push_back(repository::revocations(text(r)));
+                    lists.ownName = text(detail::member(arg, "ownName")); lists.officialName = text(detail::member(arg, "officialName"));
+                    const auto id = text(detail::member(arg, "id")), version = text(detail::member(arg, "version"));
+                    const auto w = files::withdrawal(lists, id, version, stringsOf(detail::member(arg, "signers")), stringsOf(detail::member(arg, "builds")));
+                    return detail::quote(w.repository) + detail::quote(w.reason) + detail::quote(w.date) + (w.reason.empty() ? "" : " " + files::withdrawnSaying(id, version, w));
+                }
+                throw std::logic_error("no repositories step " + name);
+            }) + "\n";
+        }
+        return placeless(out);
+    }
+    // op "preinstalled": preinstalled.json as the case gives it, read, then a new package and a known one remembered.
+    std::string preinstalledRun(const std::string& in)
+    {
+        const Home home;
+        put(home.path / "preinstalled.json", in);
+        auto dump = [] {
+            const auto r = files::readRecord();
+            std::string o = "releases:";
+            for(const auto& x : r.releases) o += " " + detail::quote(x);
+            o += "\npackages:";
+            for(const auto& p : r.packages) o += " " + detail::quote(p.id) + detail::quote(p.version) + detail::quote(p.state);
+            return o;
+        };
+        std::string o = attempt(dump);
+        o += "\nnew: " + attempt([&] { files::rememberPreinstalled({"org.example.new", "New", "2.0", "x", "e"}, "2026.12"); return slurp(home.path / "preinstalled.json"); });
+        o += "again: " + attempt([&] { files::rememberPreinstalled({"org.example.piano", "", "9", "", ""}, "2027.01"); return slurp(home.path / "preinstalled.json"); });
+        return placeless(o);
+    }
+    std::string journalDump(const files::Journal& j)
+    {
+        std::string o = detail::quote(j.move) + detail::quote(j.date) + detail::quote(j.state) + detail::quote(j.plugin.format) + detail::quote(j.plugin.id) + detail::quote(j.plugin.version) + detail::quote(j.to) + "\nitems:";
+        for(const auto& i : j.items) o += " " + detail::quote(i.id) + detail::quote(i.kind) + detail::quote(i.revision) + detail::quote(i.path);
+        o += "\nundoing:";
+        for(const auto& u : j.undoing) o += " " + detail::quote(u);
+        return o;
+    }
+    // op "journal": Moves/m1/move.json as the case gives it, read and written again.
+    std::string journalRun(const std::string& in)
+    {
+        const Home home;
+        put(home.path / "Moves" / "m1" / "move.json", in);
+        return placeless(attempt([&] {
+            const auto j = files::readJournal("m1");
+            files::writeJournal(j);
+            return journalDump(j) + "\n" + slurp(home.path / "Moves" / "m1" / "move.json");
+        }));
+    }
+    // op "moves": a data folder (files, folders ending in '/') and steps over the moves' journals, the lock and insideData.
+    std::string movesRun(const std::string& in)
+    {
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(in.data(), in.size()), &std::free};
+        if(!doc) throw std::logic_error("a moves case that is not JSON");
+        const Home home;
+        for(V f : elements(detail::member(doc.get(), "files")))
+        {
+            if(text(at(f, 0)).ends_with("/")) fs::create_directories(home.path / text(at(f, 0)));
+            else put(home.path / text(at(f, 0)), text(at(f, 1)) + std::string(size_t(integer(at(f, 2))), ' '));
+        }
+        std::string out;
+        for(V step : elements(detail::member(doc.get(), "steps")))
+        {
+            const std::string name = step->type == json_type_string ? text(step) : std::string(static_cast<const json_object_s*>(step->payload)->start->name->string, static_cast<const json_object_s*>(step->payload)->start->name->string_size);
+            const V arg = step->type == json_type_object ? static_cast<const json_object_s*>(step->payload)->start->value : nullptr;
+            out += name + ": " + attempt([&]() -> std::string {
+                if(name == "tree") return tree(home.path);
+                if(name == "read") return journalDump(files::readJournal(text(arg)));
+                if(name == "swap" || name == "undo")
+                {
+                    auto j = files::readJournal(text(arg));
+                    const auto done = name == "swap" ? files::settleSwap(j) : files::settleUndo(j);
+                    std::string l;
+                    for(const auto& id : done) l += (l.empty() ? "" : ",") + id;
+                    return "[" + l + "] " + journalDump(j);
+                }
+                if(name == "removeDir") { files::removeMoveDir(home.path / text(arg)); return "removed"; }
+                if(name == "inside")
+                {
+                    auto p = text(arg);
+                    replaceAll(p, "<home>", home.path.string());
+                    return files::insideData(p);
+                }
+                if(name == "lock")
+                {
+                    // Held, then not while another open file holds .moves.lock, then held again.
+                    std::string l;
+                    { const files::MovesLock lock; l += lock.held() ? "held" : "free"; }
+#ifndef _WIN32
+                    const int fd = ::open((home.path / ".moves.lock").c_str(), O_RDWR | O_CREAT, 0600);
+                    if(fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) != 0) throw std::logic_error("cannot hold the lock");
+                    {
+                        const files::MovesLock lock;
+                        l += lock.held() ? " held" : " free";
+                        try { lock.require(); } catch(const std::exception& e) { l += std::string(" ") + e.what(); }
+                    }
+                    ::flock(fd, LOCK_UN);
+                    ::close(fd);
+#endif
+                    { const files::MovesLock lock; l += lock.held() ? " held" : " free"; }
+                    return l;
+                }
+                throw std::logic_error("no moves step " + name);
+            }) + "\n";
+        }
+        return placeless(out);
+    }
+    // op "claim": a plugin store with builds of two versions signed by seed keys, and `to`'s plugin.json as the case gives
+    // it; the claim read for a move from the old version, and the builds each version has here.
+    std::string claimRun(const std::string& format, const std::string& in)
+    {
+        const Home home;
+        const auto publisher = seedKey("publisher", rootSeed), other = seedKey("other", otherSeed);
+        auto build = [&](const std::string& version, const std::string& forPlatform, const std::string& bundle, const signing::Key* by, const std::string& signedVersion) {
+            const auto file = home.path / "Plugins" / "clap" / pluginFolderName("org.example.synth", version) / forPlatform / bundle;
+            put(file, "the build of " + version + " " + bundle);
+            if(by) signing::writeSignatures(file.string() + ".sig", {{by->publicKey, signing::sign(*by, signing::buildMessage("clap", "org.example.synth", signedVersion, forPlatform, bundleDigest(file)))}});
+        };
+        // The stores: both versions signed by the publisher here ("store"), the old one by another key ("other"), the
+        // old one only for another platform ("elsewhere"), the new one's signature over another version ("misigned"),
+        // no old build ("alone"), the new build not a bundle ("notBundle").
+        const auto here = platform();
+        build("1.1", here, format == "notBundle" ? "Synth.vst3" : "Synth.clap", &publisher, format == "misigned" ? "1.2" : "1.1");
+        if(format == "elsewhere") build("1.0", otherPlatform(), "Synth.clap", &publisher, "1.0");
+        else if(format != "alone") build("1.0", here, "Synth.clap", format == "other" ? &other : &publisher, "1.0");
+        // "beta": versions that are not dotted numbers, signed and claimed as the others are.
+        if(format == "beta") { build("1.1-beta", here, "Synth.clap", &publisher, "1.1-beta"); build("1.0-beta", here, "Synth.clap", &publisher, "1.0-beta"); }
+        fs::create_directories(home.path / "Plugins" / "clap" / pluginFolderName("org.example.synth", "1.1") / "not-a-platform");
+        auto claim = in;
+        replaceAll(claim, "$KEY", publisher.publicKey);
+        put(home.path / "Plugins" / "clap" / pluginFolderName("org.example.synth", "1.1") / "plugin.json", claim);
+        if(format == "beta") put(home.path / "Plugins" / "clap" / pluginFolderName("org.example.synth", "1.1-beta") / "plugin.json", claim);
+        std::string o;
+        for(const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{{"1.0", "1.1"}, {"1.0.0", "1.1"}, {"0.9", "1.1"}, {"1.0", "1.1-beta"}, {"1.0-beta", "1.1"}})
+        {
+            o += from + " to " + to + ": " + attempt([&] {
+                const auto c = files::claimFor({"clap", "org.example.synth", from}, to, {publisher.publicKey, other.publicKey});
+                return c ? detail::quote(c->opensStateFrom) + detail::quote(c->soundChanges) + (c->key == publisher.publicKey ? "publisher" : detail::quote(c->key)) : std::string("none");
+            }) + "\n";
+        }
+        o += "untrusted: " + attempt([&] { return files::claimFor({"clap", "org.example.synth", "1.0"}, "1.1", {other.publicKey}) ? std::string("claim") : std::string("none"); }) + "\n";
+        for(const auto& version : {"1.0", "1.1"})
+            for(const auto& [p, b] : files::storedBuilds("clap", "org.example.synth", version))
+                o += std::string(version) + " " + p + " " + b.filename().string() + " " + bundleDigest(b) + "\n";
+        replaceAll(o, here, "$PLATFORM");
+        replaceAll(o, otherPlatform(), "$OTHERPLATFORM");
+        return placeless(o);
+    }
+
     std::string run(const Case& c)
     {
         const std::string in = c.in + std::string(c.pad, ' ');
@@ -1079,6 +1382,12 @@ namespace
             return placeless(attempt([&] { return signing::loadKey(file).publicKey; }));
         }
         if(c.op == "library") return libraryRun(in);
+        if(c.op == "known") return knownRun(in);
+        if(c.op == "repositories") return repositoriesRun(in);
+        if(c.op == "preinstalled") return preinstalledRun(in);
+        if(c.op == "journal") return journalRun(in);
+        if(c.op == "moves") return movesRun(in);
+        if(c.op == "claim") return claimRun(c.format, in);
         if(c.op == "extracted")
             return attempt([&] {
                 const auto e = readExtracted(in, readItemType(typeManifests()[size_t(std::stoul(c.format))]));
@@ -1297,6 +1606,139 @@ namespace
                     R"({"identity":")" + sha + R"(","fields":{"length":[[]]}})", R"({"identity":")" + sha + R"(","fields":{"length":[[[]]]}})", R"({"identity":")" + sha + R"(","x":[[[[]]]]})",
                     "{\"identity\":\"" + sha + "\",\"fields\":{\"key\":\"\xff\"}}"})
                 out.emplace_back(type, answer);
+        return out;
+    }
+
+    // ---- the file halves' cases
+
+    const std::string keyA(64, 'a'), keyB(64, 'b'), keyC(64, 'c');
+    std::string knownSeed()
+    {
+        return R"({"format":"oscairn.repositories","version":2,"seen":{")" + keyA + R"(":{"org.example":5,"org.other":9},"org.legacy":3},)"
+               R"("added":[{"address":"https://repo.example/r","name":"o SCAIRN","key":")" + keyC + R"("},{"address":"/Volumes/Mine","name":"Mine","key":")" + keyB + R"("}],)"
+               R"("enabled":{"https://packages.oscairn.org":false,"/Volumes/Mine":true}})";
+    }
+    std::string preinstalledSeed()
+    {
+        return R"({"format":"oscairn.preinstalled","version":1,"releases":["2026.11"],"packages":[{"id":"org.example.piano","version":"1.2","release":"2026.11"},{"id":"org.example.organ","version":"3","release":"2026.11"}]})";
+    }
+    std::string journalSeed()
+    {
+        return R"({"plugin":{"format":"clap","id":"org.example.synth","version":"1.0"},"to":"1.1","date":"2026-12-14T10:00:00Z","state":"done",)"
+               R"("items":[{"id":"5f2b9c0d1e3a4b67","kind":"performance","revision":"abc","path":"Library/Performances/Bass.oscairn"}],"undoing":["5f2b9c0d1e3a4b67"]})";
+    }
+    std::string claimSeed() { return R"({"format":"oscairn.plugin","plugin":{"id":"org.example.synth","version":"1.1"},"opensStateFrom":"1.0","soundChanges":"Brighter filter","claimKey":"$KEY"})"; }
+    std::string revocationList(const std::string& keys, const std::string& versions, const std::string& builds)
+    {
+        return R"({"format":"oscairn.repository-revocations","version":1,"keys":[)" + keys + R"(],"versions":[)" + versions + R"(],"builds":[)" + builds + "]}";
+    }
+    std::string repo(const std::string& address, const std::string& name, const std::string& key, const std::string& origin = "user", bool on = true)
+    {
+        return "[" + q(address) + "," + q(name) + "," + q(key) + "," + q(origin) + (on ? "" : ",false") + "]";
+    }
+    std::vector<std::string> repositoriesCases()
+    {
+        std::vector<std::string> out;
+        const auto journalFile = [](const std::string& text) { return file("repositories.json", text); };
+        // Serials: taken, refused when older, per root key and repository ID; a version 1 file's given to each trusted key.
+        out.push_back(R"({"steps":[{"see":[")" + keyA + R"(","org.example",5,[]]},"file",{"see":[")" + keyA + R"(","org.example",4,[]]},{"see":[")" + keyA + R"(","org.example",5,[]]},)"
+                      R"({"see":[")" + keyB + R"(","org.example",1,[]]},{"see":[")" + keyA + R"(","org.other",0,[]]},{"see":[")" + keyA + R"(","org.example",9223372036854775807,[]]},"known","file"]})");
+        out.push_back(R"({"files":[)" + journalFile(R"({"seen":{"org.example":9,"org.x":2,")" + keyA + R"(":{"org.x":7}}})") +
+                      R"(,["Repositories/old.json","{}"],["Repositories/)" + keyA + R"(/org.example.revocations.json","{}"]],)"
+                      R"("steps":["known",{"see":[")" + keyA + R"(","org.example",8,[")" + keyA + R"(",")" + keyB + R"("]]},"file","tree",{"see":[")" + keyA + R"(","org.example",10,[")" + keyA + R"(",")" + keyB + R"("]]},"file","tree"]})");
+        // Written whole, every kind of text quoted; then read back.
+        out.push_back(R"({"steps":[{"write":{"seen":[[")" + keyA + R"(","a\"b",1],[")" + keyA + R"(","a",9223372036854775807],["z","\u0001",0]],"unkeyed":[["old",4]],)"
+                      R"("added":[)" + repo("https://x.example", "Name \"quoted\"\n", keyB) + "," + repo("/folder", "", keyC) + R"(],"enabled":[["https://x.example",false],["/folder",true]]}},"file","known"]})");
+        // repositories.json too large, damaged, too deep, a key that is not one, an address missing.
+        out.push_back(R"({"files":[)" + journalFile(knownSeed()) + R"(],"steps":["known"]})");
+        // {"seen":{"a":{"b":1}}} is 22 bytes: the file at 1 MiB, then one byte over.
+        out.push_back(R"({"files":[["repositories.json","{\"seen\":{\"a\":{\"b\":1}}}",1048554]],"steps":["known"]})");
+        out.push_back(R"({"files":[["repositories.json","{\"seen\":{\"a\":{\"b\":1}}}",1048555]],"steps":["known"]})");
+        out.push_back(R"({"files":[["repositories.json/x","{}"]],"steps":["known",{"see":[")" + keyA + R"(","r",1,[]]}]})");
+        out.push_back(R"({"files":[["repositories.json","{\"added\":[{\"address\":\"a\",\"key\":\")" + std::string(64, 'A') + R"(\"},{\"key\":\")" + keyA + R"(\"},{\"address\":\"b\",\"key\":\")" + keyA + R"(\"}]}"]],"steps":["known"]})");
+        out.push_back(R"({"files":[["repositories.json","{\"seen\":{\"k\":{\"a\":1.5,\"b\":-1,\"c\":1e3,\"d\":99999999999999999999,\"e\":\"7\",\"f\":-0}}}"]],"steps":["known"]})");
+        // Addresses, keys and names as they come in.
+        std::string checks;
+        for(const auto& [address, name, key] : std::vector<std::tuple<std::string, std::string, std::string>>{
+                {"https://repo.example/r/", "", keyA}, {"https://repo.example/r", "Repo", keyA}, {"https://", "", keyA}, {"https:///", "x", keyA}, {"http://a//", "x", keyA},
+                {"/abs/folder", "Mine", keyA}, {"relative/folder", "x", keyA}, {"", "x", keyA}, {"/" + std::string(4095, 'a'), "x", keyA}, {"/" + std::string(4096, 'a'), "x", keyA},
+                {"/a\x01", "x", keyA}, {"/a\x7f", "x", keyA}, {"/a", "x", std::string(64, 'A')}, {"/a", "x", keyA.substr(1)}, {"/a", std::string(256, 'n'), keyA}, {"/a", std::string(257, 'n'), keyA},
+                {"ftp://a", "x", keyA}})
+            checks += std::string(checks.empty() ? "" : ",") + R"({"checked":[)" + q(address) + "," + q(name) + "," + q(key) + R"(,"user"]})";
+        out.push_back(R"({"steps":[)" + checks + R"(,{"checked":["/a","",")" + keyB + R"(","device"]},{"address":"https://a///"},{"address":"/folder/"},{"address":"http://"},{"address":"HTTPS://a/"}]})");
+        // Which repository a source is, and the keys it may have.
+        const std::string known = "[" + repo("https://repo.example/r", "Web", keyA) + "," + repo("/Volumes/Copy", "Copy", keyB) + "," + repo("/Volumes/Other", "Other", keyB) + "]";
+        const std::string ships = "[" + repo("https://packages.oscairn.org", "Oscairn", keyC, "official") + "," + repo("https://device.example", "Device", keyA, "device") + "]";
+        out.push_back(R"({"steps":[{"knownAs":[)" + known + R"(,"https://repo.example/r/",""]},{"knownAs":[)" + known + R"(,"/Drive/Copy",")" + keyB + R"("]},{"knownAs":[)" + known + R"(,"https://else.example",")" + keyA + R"("]},)"
+                      R"({"knownAs":[)" + known + R"(,"/Drive/None",""]},{"knownAs":[)" + known + R"(,"/Drive/None",")" + keyC + R"("]},)"
+                      R"({"recorded":[)" + known + "," + ships + R"(,"https://repo.example/r//","/Snapshot"]},{"recorded":[)" + known + "," + ships + R"(,"/Snapshot","/Snapshot"]},)"
+                      R"({"recorded":[)" + known + "," + ships + R"(,"/Snapshot/","/Snapshot"]},{"recorded":[)" + known + "," + ships + R"(,"","" ]},{"recorded":[)" + known + "," + ships + R"(,"/Drive","/Snapshot"]}]})");
+        // Revocation lists kept and read back: plain repository IDs only, damaged and oversized files left out, keys checked.
+        const auto list1 = revocationList(R"({"key":")" + keyB + R"(","reason":"leaked","date":"2026-01-02"})", "", ""),
+                   list2 = revocationList("", R"({"id":"org.example.piano","version":"1.0","reason":"broken","date":"2026-02-03"})", R"({"sha256":")" + keyC + R"(","reason":"malware","date":"2026-03-04"})");
+        out.push_back(R"({"files":[["Repositories/)" + keyA + R"(/damaged.revocations.json","{}"],["Repositories/)" + keyA + R"(/other.json",)" + q(list1) + R"(],["Repositories/)" + keyA + R"(/dir.revocations.json/x","{}"],)"
+                      R"(["Repositories/)" + keyA + R"(/big.revocations.json",)" + q(list1) + "," + std::to_string((4u << 20) - list1.size() + 1) + R"(],["Repositories/)" + keyA + R"(/edge.revocations.json",)" + q(list2) + "," + std::to_string((4u << 20) - list2.size()) + R"(]],)"
+                      R"("steps":[{"keep":[")" + keyA + R"(","org.example",)" + q(list1) + R"(]},{"keep":[")" + keyA + R"(","org.second",)" + q(list2) + R"(]},{"keep":[")" + keyA + R"(","../escape","x"]},)"
+                      R"({"keep":[")" + keyA + R"(",".hidden","x"]},{"keep":[")" + keyA + R"(","","x"]},{"keep":[")" + keyA + R"(",")" + std::string(65, 'r') + R"(","x"]},{"keep":[")" + keyA + R"(",")" + std::string(64, 'r') + R"(","not a list"]},)"
+                      R"({"kept":")" + keyA + R"("},{"kept":")" + keyB + R"("},{"kept":"../)" + keyA.substr(3) + R"("},{"kept":")" + std::string(64, 'A') + R"("},"tree"]})");
+        // Withdrawals: the repository's own list for versions, keys and builds; the official one's for keys and builds only.
+        const std::string w = R"("own":[)" + q(list1) + "," + q(list2) + R"(],"official":[)" + q(list2) + "," + q(revocationList(R"({"key":")" + keyA + R"(","reason":"official says","date":"2026-04-05"})", "", "")) + R"(],"ownName":"Mine","officialName":"Oscairn")";
+        std::string withdrawals;
+        for(const auto& [id, version, signers, builds] : std::vector<std::tuple<std::string, std::string, std::string, std::string>>{
+                {"org.example.piano", "1.0", "", ""}, {"org.example.piano", "1.1", "", ""}, {"org.example.organ", "1.0", q(signing::keyId(keyB)), ""}, {"x", "1", q(signing::keyId(keyA)), ""},
+                {"x", "1", "", q(keyC)}, {"x", "1", q(keyB), ""}, {"x", "1", R"("")", ""}, {"", "", "", ""}})
+            withdrawals += std::string(withdrawals.empty() ? "" : ",") + R"({"withdrawal":{)" + w + R"(,"id":)" + q(id) + R"(,"version":)" + q(version) + R"(,"signers":[)" + signers + R"(],"builds":[)" + builds + "]}}";
+        withdrawals += R"(,{"withdrawal":{"own":[],"official":[)" + q(list2) + R"(],"ownName":"","officialName":"Oscairn","id":"org.example.piano","version":"1.0","signers":[],"builds":[]}})";
+        out.push_back(R"({"steps":[)" + withdrawals + "]}");
+        // The list as everything shows it: on or off, names told apart by key or address, again when the new name reads like another's.
+        out.push_back(R"({"files":[)" + journalFile(R"({"added":[{"address":"https://a.example","name":"oscairn","key":")" + keyA + R"("},{"address":"https://b.example","name":"Oscairn (key )" + signing::keyId(keyA) +
+                                                    R"x()","key":")x" + keyB + R"("},{"address":"https://c.example","name":"O s c a i r n","key":")" + keyA + R"("},{"address":"https://d.example","name":"\u000bOSCAIRN\t","key":")" + keyA +
+                                                    R"("},{"address":"/e","name":"Plain","key":")" + keyC + R"("}],"enabled":{"https://packages.oscairn.org":true,"/e":false,"https://nowhere":false}})") +
+                      R"(],"steps":[{"listed":[[],false]},{"listed":[[)" + repo("https://device.example", "Oscairn", files::official.key, "device") + "," + repo("/d", "plain", keyC, "device") + R"(],true]}]})");
+        return out;
+    }
+    std::vector<std::string> movesCases()
+    {
+        std::vector<std::string> out;
+        const std::string item = R"({"plugin":{"format":"clap","id":"org.example.synth","version":"1.0"},"to":"1.1","date":"2026-12-14T10:00:00Z","state":")";
+        auto entry = [](const std::string& id, const std::string& path) { return R"({"id":")" + id + R"(","kind":"performance","revision":"r)" + id + R"(","path":")" + path + R"("})"; };
+        auto journal = [&](const std::string& state, const std::string& items, const std::string& undoing) { return item + state + R"(","items":[)" + items + R"(],"undoing":[)" + undoing + "]}"; };
+        const std::string five = entry("A", "Library/A") + "," + entry("B", "Library/B") + "," + entry("C", "Library/C") + "," + entry("D", "Library/D") + "," + entry("E", "Library/E");
+        // A swap cut short: forward (A), not started (B), back (C), nothing (D), both there (E).
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("swapping", five, "")) + R"(,["Moves/m1/A/old","a old"],["Moves/m1/A.new/new","a new"],["Library/B/old","b"],["Moves/m1/B.new/new","b new"],)"
+                      R"(["Moves/m1/C/old","c old"],["Library/E/x","e"],["Moves/m1/E/old","e old"],["Moves/m1/E.new/new","e new"]],"steps":["tree",{"swap":"m1"},"tree",{"swap":"m1"},"tree"]})");
+        // Nothing swapped: the move goes, unless something else is in its folder.
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("preparing", entry("A", "Library/A"), "")) + R"(,["Library/A/x","a"],["Moves/m1/A.new/x","a new"],)" + file("Moves/m2/move.json", journal("preparing", entry("A", "Library/A"), "")) +
+                      R"(,["Moves/m2/A.new/x","a new"],["Moves/m2/keep.txt","mine"]],"steps":[{"swap":"m1"},{"swap":"m2"},"tree"]})");
+        // An undo cut short: put back (A), not started (B), forward (C), the moved folder back (D), not in the move, nothing (F).
+        const std::string six = five + "," + entry("F", "Library/F");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("done", six, R"("A","B","C","D","Z","F")")) + R"(,["Library/A/x","a back"],["Moves/m1/.A.undone/x","a moved"],["Library/B/x","b moved"],["Moves/m1/B/x","b kept"],)"
+                      R"(["Moves/m1/C/x","c kept"],["Moves/m1/.C.undone/x","c moved"],["Moves/m1/.D.undone/x","d moved"],["Library/E/x","e"]],"steps":[{"undo":"m1"},"tree",{"undo":"m1"}]})");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("done", entry("A", "Library/A"), R"("A")")) + R"(,["Library/A/x","a back"]],"steps":[{"undo":"m1"},"tree"]})");
+        // Journals refused: by their move's name, their state, their items' paths.
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("done", entry("A", "Library/A"), "")) + R"(,["Moves/m1/x","y"]],"steps":[{"read":""},{"read":"a/b"},{"read":".m1"},{"read":"m9"},{"read":"m1/"},{"read":"m1"}]})");
+        for(const auto& path : {"a/./b", "a/../b", "/abs", "a//b", "./a", "a/", "..", ".", "a\\..\\b", "a/.b", "a/..b", "", "a/.", "a/.."})
+            out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("done", entry("A", path), "")) + R"(],"steps":[{"read":"m1"}]})");
+        for(const auto& id : {"", "a/b", ".a", "a.", "a\\b"})
+            out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("done", entry(id, "Library/A"), "")) + R"(],"steps":[{"read":"m1"}]})");
+        for(const auto& state : {"preparing", "swapping", "done", "Done", "", "undoing"})
+            out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal(state, "", "")) + R"(],"steps":[{"read":"m1"}]})");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", R"({"state":"done","items":{}})") + R"(],"steps":[{"read":"m1"}]})");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", R"({"state":"done","items":[1,"x",null],"undoing":[1,"A"],"plugin":"clap"})") + R"(],"steps":[{"read":"m1"}]})");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", R"({"state":"done","items":[]})") + R"(,["Moves/m2/move.json/x","dir"]],"steps":[{"read":"m1"},{"read":"m2"}]})");
+        // A journal at 4 MiB and over, and nested too deep for the reader.
+        const std::string small = journal("done", "", "");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", small, (4u << 20) - small.size()) + "," + file("Moves/m2/move.json", small, (4u << 20) - small.size() + 1) + R"(],"steps":[{"read":"m1"},{"read":"m2"}]})");
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", R"({"state":"done","items":[],"x":)" + std::string(31, '[') + std::string(31, ']') + "}") + "," +
+                      file("Moves/m2/move.json", R"({"state":"done","items":[],"x":)" + std::string(32, '[') + std::string(32, ']') + "}") + R"(],"steps":[{"read":"m1"},{"read":"m2"}]})");
+        // A move's folder emptied of what a move makes.
+        out.push_back(R"({"files":[["Moves/m1/move.json","j"],["Moves/m1/.move.json.tmp","t"],["Moves/m1/A.new/x","n"],["Moves/m1/.new","four"],["Moves/m1/B.new","file"],["Moves/m2/move.json","j"],["Moves/m2/x.new","n"],["Moves/m3/","" ]],)"
+                      R"("steps":[{"removeDir":"Moves/m1"},{"removeDir":"Moves/m2"},{"removeDir":"Moves/m3"},{"removeDir":"Moves/none"},"tree"]})");
+        // Where a folder is inside the data folder.
+        out.push_back(R"({"files":[["Library/A/x","a"]],"steps":[{"inside":"<home>/Library/A"},{"inside":"<home>/Library/../Library/A"},{"inside":"<home>"},{"inside":"<home>/"},{"inside":"<home>/missing/x/../y"},)"
+                      R"({"inside":"<home>/../outside"},{"inside":"/elsewhere/x"},{"inside":"<home>/./Library/"},{"inside":"no-such-relative-thing"},{"inside":"<home>/Library/A/."},{"inside":"<home>/missing/.."},{"inside":"<home>/Library/A/../../.."}]})");
+        // The lock, held and not.
+        out.push_back(R"({"steps":["lock","tree"]})");
         return out;
     }
 
@@ -1583,6 +2025,18 @@ namespace
         }
         for(auto& [set, text] : layoutCases()) out.push_back({"layout", set, std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
+        // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
+        all("known", "", "known", knownSeed());
+        for(auto& r : repositoriesCases()) out.push_back({"repositories", "", std::move(r)});
+        all("preinstalled", "", "preinstalled", preinstalledSeed());
+        out.push_back({"preinstalled", "", preinstalledSeed(), 1024 * 1024 - preinstalledSeed().size()});
+        out.push_back({"preinstalled", "", preinstalledSeed(), 1024 * 1024 - preinstalledSeed().size() + 1});
+        all("journal", "", "journal", journalSeed());
+        for(auto& m : movesCases()) out.push_back({"moves", "", std::move(m)});
+        all("claim", "store", "claim", claimSeed());
+        for(const char* store : {"other", "elsewhere", "misigned", "alone", "notBundle", "beta"}) out.push_back({"claim", store, claimSeed()});
+        out.push_back({"claim", "store", claimSeed(), 4 * 1024 * 1024 - claimSeed().size()});
+        out.push_back({"claim", "store", claimSeed(), 4 * 1024 * 1024 - claimSeed().size() + 1});
         for(auto& [type, answer] : extractedCases()) out.push_back({"extracted", type, std::move(answer)});
         // An answer at its size limit, then over it.
         const std::string answer = "{\"identity\":\"" + std::string(64, 'a') + "\"}";
