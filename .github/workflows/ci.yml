@@ -334,6 +334,12 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build-standalone -R "^(desktop-rust-ui|plugin-clap)$" --output-on-failure  # plugin-clap: the DAW plugin's bundle opened as a host does; the others click a real window or time real audio, which a shared runner cannot do
+      - name: The apps' host against the real engine, and its supervision on macOS (ui/src/tests/apps_host.rs)
+        working-directory: ui
+        run: |
+          OSCAIRN_ENGINE="$(find "$PWD/../build-standalone" -name oscairn-engine -type f -perm -u+x | head -1)"
+          test -x "$OSCAIRN_ENGINE"
+          OSCAIRN_ENGINE="$OSCAIRN_ENGINE" cargo test --locked apps
 
   thread-sanitizer-build:
     name: thread-sanitizer build

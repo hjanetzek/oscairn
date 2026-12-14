@@ -188,8 +188,9 @@ namespace oscairn
                 peer->kept=::fcntl(fds[1],F_DUPFD_CLOEXEC,0);
                 peer->rpc.relayApps(this);
                 peer->rpc.restrict(from.app.empty()?permissions.value_or(0):from.rpc.permissions().value_or(0)); // the host's grant; none when it gives none
+                const auto connection=peer->id;
                 s.joining.push_back(std::move(peer));s.passing=fds[1];
-                return "{\"app\":"+quote(app)+'}';
+                return "{\"app\":"+quote(app)+",\"connection\":"+std::to_string(connection)+'}';
 #endif
             }
             std::string request(JsonRpc& rpc,const std::string& app,const std::string& action,const std::string& argument) override
@@ -420,7 +421,7 @@ namespace oscairn
             for(auto* list:{&peers,&joining})
                 for(const auto& p:*list)
                     if(p->main && p->stream.open())
-                        status[p->host].push_back("{\"app\":"+quote(p->app)+",\"silent\":"+std::to_string(p->silentSince && !served && now>p->silentSince?(now-p->silentSince)/1000000:0)+'}');
+                        status[p->host].push_back("{\"app\":"+quote(p->app)+",\"connection\":"+std::to_string(p->id)+",\"silent\":"+std::to_string(p->silentSince && !served && now>p->silentSince?(now-p->silentSince)/1000000:0)+'}');
             for(auto* list:{&peers,&joining})
                 for(auto& p:*list)
                     if(const auto it=status.find(p->id);it!=status.end())
