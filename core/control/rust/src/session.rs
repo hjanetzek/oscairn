@@ -1296,11 +1296,43 @@ mod tests {
         assert_eq!(fold(Event::midi(0xa3, 62, 0, 0)).1, channel(0), "every key released: the channel goes to 0 again");
         let whole = Event::pressure(0, 0, 3, -1, 90);
         assert_eq!(fold(whole), (true, whole.0), "channel pressure passes as it is");
+        // A note's end clears its key: a MIDI note off, a note on at velocity 0, or a CLAP note off or choke.
+        for end in [Event::midi(0x83, 60, 0, 0), Event::midi(0x93, 60, 0, 0), Event::note(false, 60, 0.0, 0, 3, 0)] {
+            assert!(fold(Event::midi(0xa3, 60, 100, 0)).0);
+            assert!(!fold(Event::midi(0xa3, 62, 40, 0)).0);
+            assert!(fold(end).0);
+            assert_eq!(fold(Event::midi(0xa3, 62, 41, 0)).1, channel(41), "the ended key no longer counts");
+            assert_eq!(fold(Event::midi(0xa3, 62, 0, 0)).1, channel(0));
+        }
+        // An expression's value to 0..127, rounded as lround does.
+        assert_eq!(fold(Event::pressure(0, 0, 3, 5, 0)).0, false);
+        let mut half = Event::pressure(0, 0, 3, 5, 0);
+        half.set_f64(32, 0.5);
+        assert_eq!(fold(half).1, channel(64));
         for hostile in
             [Event::pressure(0, 0, 99, 60, 10), Event::pressure(0, 0, -5, 60, 10), Event::pressure(0, 0, 3, 300, 10), Event::note(false, -1, 0.0, 0, 40, 0)]
         {
             assert!(fold(hostile).0);
         }
+    }
+
+    // process() folds the merged events in place when the Performance says channel: a dropped one leaves no gap.
+    #[test]
+    fn process_folds_key_pressure_in_channel_mode() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_poly_aftertouch(false);
+        for (key, value) in [(60, 100), (62, 50), (60, 30)] {
+            assert!(session.enqueue(&Event::midi(0xa0, key, value, 0), BUILT_IN_SOURCE));
+        }
+        block(&mut audio);
+        assert_eq!(audio.merged[0].0, Event::pressure(0, 0, 0, -1, 100).0);
+        assert_eq!(audio.merged[1].0, Event::pressure(0, 0, 0, -1, 50).0, "the second, folded to nothing to send, is gone");
+        // Poly (the default) passes key pressure as it came.
+        session.set_poly_aftertouch(true);
+        assert!(session.enqueue(&Event::midi(0xa0, 61, 20, 0), BUILT_IN_SOURCE));
+        block(&mut audio);
+        assert_eq!(audio.merged[0].0, Event::midi(0xa0, 61, 20, 0).0);
     }
 
     // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.
