@@ -950,7 +950,8 @@ fn devices_from(v: Option<&Value>) -> Result<Vec<DeviceRule>> {
             return Err(invalid("At most 16 device rules"));
         }
         fields(e, &["kind", "port", "pattern", "match"])?;
-        let mut r = DeviceRule { kind: pick(&DEVICE_RULE_KINDS, e.member("kind"), "Unknown device rule kind")?, ..DeviceRule::default() };
+        let mut r = DeviceRule::default();
+        r.kind = pick(&DEVICE_RULE_KINDS, e.member("kind"), "Unknown device rule kind")?;
         if e.member("port").is_some() {
             r.port = integer(e.member("port"), u32::MAX)?;
         }
