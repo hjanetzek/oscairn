@@ -41,7 +41,7 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
 ```json
 {
   "format": "oscairn.layout",              // required, exactly this
-  "version": 1,                             // required, exactly 1
+  "version": 2,                             // required: 1, or 2 for nested pages and `tabs`
   "screen": {
     "mode": "full",                         // required: a screen mode the RFC defines ("full" or "compact")
     "min": { "width": 960, "height": 560 }, // required: the smallest screen this file is for
@@ -49,7 +49,7 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
   },
   "logo": "ui/fm.png",                      // optional: a path to an image in the package
   "palette": { "accent": "#d2e026" },       // optional colors, within the theme's rules
-  "tabs": { "levels": [ /* at most three */ ] }, // optional: where each level of pages puts its tabs
+  "tabs": { "levels": [ /* at most three */ ] }, // optional, version 2: where each level of pages puts its tabs
   "pages": [ /* one to 16 */ ]
 }
 ```
@@ -72,7 +72,8 @@ element's `source` are paths within the plugin's package.
 `id` and `title` name the page for the host (a page is a tab: one page shows at a time); `elements`
 is the page's contents. A page has no other field: a visibility rule belongs on an element.
 
-A page may hold `pages` in place of `elements`: a second level, the page's tabs, and those may hold
+In a version 2 file (RFC 0051; a version 1 file has pages of elements only, and still reads) a
+page may hold `pages` in place of `elements`: a second level, the page's tabs, and those may hold
 `pages` too, a third (the tabs of a tab). At most three levels, and one to 16 pages in each list, so
 a page stays at most three presses away. A page has `elements` or `pages`, never both. Tables,
 details and their visibility rules are a page of elements' own, at whatever level it is.
@@ -92,7 +93,7 @@ details and their visibility rules are a page of elements' own, at whatever leve
 "tabs": { "levels": [ { "placement": "left" }, { "placement": "bottom" } ] }
 ```
 
-Nothing in `tabs` is required: a file without it, or a level without a `placement`, gets the host's
+The `tabs` block is version 2's. Nothing in it is required: a file without it, or a level without a `placement`, gets the host's
 placement, which follows the person's Tab placement setting (Settings, Appearance) and otherwise the
 screen (along the bottom in Part Edit's pane; strips on top or rails at the left, whichever leaves the
 controls more room, elsewhere). `levels` names the levels in order, the first the pages: at most
@@ -256,8 +257,8 @@ and a `patch` page only.
 For each `Layouts/*.json`, `oscairn-plugin-check` refuses the plugin with a `FAIL:` naming the file,
 the JSON path and the problem, when:
 
-- the file is not JSON, its root is not an object, `format` is not `"oscairn.layout"`, or `version` is
-  not `1`;
+- the file is not JSON, its root is not an object, `format` is not `"oscairn.layout"`, `version` is
+  not `1` or `2`, or a version 1 file has a `tabs` block or nested pages;
 - `screen` is missing, `screen.mode` is not `full` or `compact`, or `screen.min` has a `width` or
   `height` below one;
 - `pages` is empty or missing or holds more than 16 pages, a page has no `elements`, a page has both

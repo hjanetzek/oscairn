@@ -106,9 +106,11 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
 /// A layout file read against the editor's parameters, or why it cannot be drawn.
 pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     let doc: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
-    if doc["format"] != "oscairn.layout" || doc["version"] != 1 {
-        return Err("not an oscairn.layout version 1 file".into());
+    if doc["format"] != "oscairn.layout" || (doc["version"] != 1 && doc["version"] != 2) {
+        return Err("not an oscairn.layout version 1 or 2 file".into());
     }
+    // Version 2 (RFC 0051) adds nested pages and the tabs block.
+    let two = doc["version"] == 2;
     let mode = doc["screen"]["mode"].as_str().filter(|m| ["full", "compact"].contains(m)).ok_or("screen.mode is not full or compact")?;
     let min = &doc["screen"]["min"];
     let (w, h) = (min["width"].as_f64().unwrap_or(0.), min["height"].as_f64().unwrap_or(0.));
@@ -122,6 +124,9 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     let grid = (cells("columns", 12)?, cells("rows", 8)?);
     let mut pages = Vec::new();
     let mut depth = 1;
+    if !two && doc.get("tabs").is_some() {
+        return Err("the tabs block needs format version 2".into());
+    }
     for page in nested(&doc)? {
         let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![] };
         if page.get("pages").is_none() {
@@ -129,7 +134,11 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
             pages.push(out);
             continue;
         }
+        if !two {
+            return Err("nested pages need format version 2".into());
+        }
         depth = depth.max(2);
+        let mut third_level = false;
         for second in nested(page)? {
             let start = out.tabs.len();
             if second.get("pages").is_none() {
@@ -137,6 +146,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                 leaf(second, Some(start), &mut out, grid, params)?;
             } else {
                 depth = 3;
+                third_level = true;
                 for third in nested(second)? {
                     if third.get("pages").is_some() {
                         return Err("a fourth level of pages".into());
@@ -147,18 +157,35 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
             }
             out.groups.push((title(second), start..out.tabs.len()));
         }
-        if depth < 3 || out.groups.iter().all(|g| g.1.len() == 1) {
+        if !third_level {
             out.groups.clear(); // no third level under this page: the tabs are the second
         }
         pages.push(out);
     }
     let mut places = [-1; 3];
-    if let Some(levels) = doc["tabs"]["levels"].as_array() {
+    // The tabs block as strict as the check (core/control/src/layout.cpp) and the schema: no other field, no other type.
+    let only = |v: &Value, what: &str, key: &str| -> Result<(), String> {
+        let o = v.as_object().ok_or(format!("{what} is not an object"))?;
+        match o.keys().find(|k| *k != key) {
+            Some(k) => Err(format!("{what} has a field the format does not define: {k}")),
+            None => Ok(()),
+        }
+    };
+    if let Some(tabs) = doc.get("tabs") {
+        only(tabs, "tabs", "levels")?;
+    }
+    if let Some(levels) = doc.get("tabs").and_then(|t| t.get("levels")) {
+        let levels = levels.as_array().ok_or("tabs.levels is not an array")?;
         if levels.len() > depth {
             return Err(format!("tabs.levels has {} levels; the pages have {depth}", levels.len()));
         }
         for (k, l) in levels.iter().enumerate() {
-            places[k] = match l["placement"].as_str().unwrap_or("host") {
+            only(l, "a tabs level", "placement")?;
+            let placement = match l.get("placement") {
+                None => "host",
+                Some(v) => v.as_str().ok_or("a tabs placement is not a string")?,
+            };
+            places[k] = match placement {
                 "host" => -1,
                 "top" => 0,
                 "left" => 1,

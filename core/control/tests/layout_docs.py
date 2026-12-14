@@ -63,16 +63,20 @@ assert refused({**base, 'pages': [{'id': 'p', 'title': 'Part',
                                    'elements': [{'element': 'range', 'high': range_['high']}]}]}), \
     'a range without its low end is refused'
 
-# Nested pages and the tabs block (RFC 0051 step 3): three levels with their own placements validate; a placement
-# outside the five, a fourth level, a page with both elements and pages, and a fourth level of tabs do not.
+# Nested pages and the tabs block (RFC 0051 step 3, format version 2): three levels with their own placements validate;
+# a placement outside the five, a fourth level, a page with both elements and pages, a fourth level of tabs, and either
+# in a version 1 file do not.
 leaf = {'id': 'x', 'title': 'X', 'elements': [stepper]}
-nested = {**base, 'tabs': {'levels': [{'placement': 'left'}, {'placement': 'bottom'}, {}]},
+nested = {**base, 'version': 2, 'tabs': {'levels': [{'placement': 'left'}, {'placement': 'bottom'}, {}]},
           'pages': [leaf, {'id': 'b', 'title': 'B', 'pages': [leaf, {'id': 'c', 'title': 'C', 'pages': [leaf, leaf]}]}]}
 assert refused(nested) == [], refused(nested)
 assert refused({**nested, 'tabs': {'levels': [{'placement': 'middle'}]}}), 'a placement outside the five is refused'
 assert refused({**nested, 'tabs': {'levels': [{}, {}, {}, {}]}}), 'a fourth level of tabs is refused'
-assert refused({**base, 'pages': [{'id': 'a', 'pages': [{'id': 'b', 'pages': [{'id': 'c', 'pages': [leaf]}]}]}]}), \
+assert refused({**base, 'version': 2, 'pages': [{'id': 'a', 'pages': [{'id': 'b', 'pages': [{'id': 'c', 'pages': [leaf]}]}]}]}), \
     'a fourth level of pages is refused'
-assert refused({**base, 'pages': [{**leaf, 'pages': [leaf]}]}), 'a page with both elements and pages is refused'
+assert refused({**base, 'version': 2, 'pages': [{**leaf, 'pages': [leaf]}]}), 'a page with both elements and pages is refused'
+assert refused({**nested, 'version': 1, 'pages': [leaf]}), 'a version 1 file with a tabs block is refused'
+assert refused({**base, 'pages': [{'id': 'a', 'pages': [leaf]}]}), 'a version 1 file with nested pages is refused'
+assert refused({**base, 'version': 3, 'pages': [leaf]}), 'version 3 is refused'
 
 print('PASSED')

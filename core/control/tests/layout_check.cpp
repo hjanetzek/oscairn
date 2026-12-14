@@ -165,7 +165,7 @@ int main()
               std::string("refused for \"") + sub + "\" (got: " + (e.empty() ? "no error" : e) + ")");
     };
     // Schema: wrong version, an element type the format does not know.
-    expect(R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[]})", "v2.json", "is not oscairn.layout version 1");
+    expect(R"({"format":"oscairn.layout","version":3,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[]})", "v3.json", "is not oscairn.layout version 1 or 2");
     expect(layout(R"({"element":"dial","parameter":"{\"module\":\"Algorithm\",\"index\":0}"})"), "b.json", "does not know: \"dial\"");
     // Schema: a screen mode the RFC does not define, a field oscairn.ui does not have.
     expect(R"({"format":"oscairn.layout","version":1,"screen":{"mode":"wide","min":{"width":1,"height":1}},"pages":[]})", "m.json", "does not define: \"wide\"");
@@ -232,9 +232,11 @@ int main()
     // the check refuses it by name, and does not read a missing "rows" as a table of no rows.
     expect(head + R"("pages":[{"elements":[{"element":"table","id":"t","rows":2,"columns":[{"parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]},)"
         R"({"element":"detail","from":"t","elements":[{"element":"table","id":"n","columns":[{"parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]}]}]}]})", "nt.json", "needs a \"rows\"");
-    // The tabs block and nested pages (RFC 0051 step 3, #623): up to three levels of pages, 16 entries each, a placement
-    // per level of the five. A file that uses them passes; each rule broken is refused by name.
+    // The tabs block and nested pages (RFC 0051 step 3, #623; format version 2): up to three levels of pages, 16 entries
+    // each, a placement per level of the five. A file that uses them passes; each rule broken is refused by name.
     {
+        const std::string head = R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},)";
+        const std::string v1 = R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},)";
         const std::string k = knob("Master", "", "0");
         const auto leaf = [&](const char* id) { return std::string(R"({"id":")") + id + R"(","title":")" + id + R"(","elements":[)" + k + "]}"; };
         const auto file = [&](const std::string& tabs, const std::string& pages) { return head + (tabs.empty() ? "" : R"("tabs":)" + tabs + ",") + R"("pages":)" + pages + "}"; };
@@ -257,6 +259,10 @@ int main()
         expect(file("", many + "]"), "many1.json", "/pages has more than 16 pages");
         expect(file("", R"([{"id":"a","pages":[]}])"), "none.json", "/pages/0/pages needs at least one page");
         expect(file("", R"([{"id":"a","pages":[{"id":"b","elements":[{"element":"knob","label":"K","parameter":{"module":"OP9","field":"operatorLevel","index":1}}]}]}])"), "inner.json", "/pages/0/pages/0/elements/0/parameter resolves to no parameter");
+        // Version 1 has neither; its files of elements still pass.
+        expect(v1 + R"("tabs":{},"pages":[)" + leaf("a") + "]}", "v1t.json", "/tabs needs format version 2");
+        expect(v1 + R"("pages":[{"id":"a","pages":[)" + leaf("b") + "]}]}", "v1p.json", "/pages/0/pages needs format version 2");
+        check(layoutError(v1 + R"("pages":[)" + leaf("a") + "]}", "v1.json", ps).empty(), "a version 1 file of elements passes");
     }
     // Not JSON at all.
     check(layoutError("not json", "x.json", ps).find("not valid JSON") != std::string::npos, "a file that is not JSON is refused");
