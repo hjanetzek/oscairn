@@ -267,7 +267,7 @@ impl StandIn {
                     Some("apps.connect") => {
                         let n = connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let (theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
-                        send_with_fd(&s, &format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"app": n}})), theirs.as_raw_fd());
+                        send_with_fd(&s, &format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"app": doc["params"]["app"], "connection": n}})), theirs.as_raw_fd());
                         ends.push(ours);
                     }
                     Some("apps.request") => {
@@ -372,24 +372,89 @@ fn a_crashing_app_is_reported_and_started_again_at_most_three_times_a_minute() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Hang: an app the engine says has not answered its pings for 10 s is killed and reported; 9 s is not yet.
+/// An app that starts a process of its own (`sleep`, in its group) and waits: the child's ID is in `child`.
+const PARENT: &str = "#!/bin/sh\nsleep 60 &\necho $! > \"$OSCAIRN_APP_DATA/child\"\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nwait\n";
+
+/// The ID of the process the app started (PARENT), once it is written.
+fn child_pid(root: &Path) -> libc::pid_t {
+    app_pid(root); // written after the child's
+    std::fs::read_to_string(root.join("data/AppData/com.example.gig/child")).unwrap().trim().parse().unwrap()
+}
+
+/// Orphans reaped by this test where it can be their subreaper (Linux), so `gone` sees them go.
+fn reap_orphans() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a flag of this process's.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
+    }
+}
+
+/// Hang: an app the engine says has not answered its pings for 10 s is killed with what it started, and reported; 9 s
+/// is not yet, nor an earlier run's connection (another number) still open in the engine, however silent.
 #[test]
 fn an_app_that_stops_answering_is_killed_and_reported() {
-    let (root, gig) = supervised("hang", SLEEPER);
+    reap_orphans();
+    let (root, gig) = supervised("hang", PARENT);
     let (host, engine, _answers, reports) = supervising(&root);
     host.ask(gig, SEND_PERFORMANCE, "p", 1);
-    let pid = app_pid(&root);
-    engine.send(json!({"jsonrpc": "2.0", "method": "apps.status", "params": {"apps": [{"app": "com.example.gig", "silent": 9000}]}}));
+    let (pid, child) = (app_pid(&root), child_pid(&root));
+    let status = |connection: u64, silent: u64| json!({"jsonrpc": "2.0", "method": "apps.status", "params": {"apps": [{"app": "com.example.gig", "connection": connection, "silent": silent}]}});
+    engine.send(status(1, 9000));
     assert!(!gone(pid, std::time::Duration::from_millis(500)), "9 s silent: not yet");
-    engine.send(json!({"jsonrpc": "2.0", "method": "apps.status", "params": {"apps": [{"app": "com.example.gig", "silent": 10000}]}}));
+    engine.send(status(7, 60_000));
+    assert!(!gone(pid, std::time::Duration::from_millis(500)), "another connection's silence is not this run's");
+    engine.send(status(1, 10000));
     assert_eq!(report(&reports).text, "gig was not responding and was stopped.");
     assert!(gone(pid, std::time::Duration::from_secs(5)), "killed");
+    let ended = gone(child, std::time::Duration::from_secs(5));
+    // SAFETY: the process this test's app started, ended so a failure leaves nothing behind.
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    assert!(ended, "what it started was killed with it");
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Memory: an app over its maximum for a second is let be, one over it for 3 s is killed and reported; on Linux its
-/// address space is also capped at four times its maximum.
+/// An app that ends (here closing by itself, exit 0) takes what it started with it: its whole group is killed.
+#[test]
+fn what_an_app_starts_ends_with_it() {
+    reap_orphans();
+    let (root, gig) = supervised("group", "#!/bin/sh\nsleep 60 &\necho $! > \"$OSCAIRN_APP_DATA/child\"\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nexit 0\n");
+    let (host, _engine, _answers, _reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let child = child_pid(&root);
+    let ended = gone(child, std::time::Duration::from_secs(5));
+    // SAFETY: as above.
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    assert!(ended, "what it started ended with it");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Memory counts the app's whole group: an app whose child holds the memory is stopped as if it held it itself.
+#[test]
+fn an_apps_children_count_toward_its_memory() {
+    if std::process::Command::new("python3").arg("-c").arg("pass").status().map_or(true, |s| !s.success()) {
+        eprintln!("an_apps_children_count_toward_its_memory: skipped, no python3");
+        return;
+    }
+    reap_orphans();
+    let script = "#!/bin/sh\npython3 -c 'import time; b = b\"x\" * (120 << 20); time.sleep(60)' &\necho $! > \"$OSCAIRN_APP_DATA/child\"\necho $$ > \"$OSCAIRN_APP_DATA/pid\"\nwait\n";
+    let (root, mut gig) = supervised("children", script);
+    gig.maximum = 50;
+    let (host, _engine, _answers, reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let child = child_pid(&root);
+    let r = reports.recv_timeout(std::time::Duration::from_secs(15));
+    // SAFETY: as above.
+    unsafe { libc::kill(child, libc::SIGKILL) };
+    assert_eq!(r.expect("a report").text, "gig used more than its 50 MB of memory and was stopped.");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Memory: an app over its maximum for a second is let be, one over it for 3 s is killed and reported; on Linux,
+/// without a cgroup, its address space has only the generous backstop (4 TiB), never a limit near its maximum.
 #[test]
 fn an_app_over_its_memory_maximum_for_3_s_is_stopped() {
     if std::process::Command::new("python3").arg("-c").arg("pass").status().map_or(true, |s| !s.success()) {
@@ -416,8 +481,8 @@ time.sleep(60)
     assert_eq!(r.text, "gig used more than its 50 MB of memory and was stopped.");
     let data = root.join("data/AppData/com.example.gig");
     assert!(data.join("held").exists(), "the second's spike was let be");
-    if cfg!(target_os = "linux") {
-        assert_eq!(std::fs::read_to_string(data.join("rlimit")).unwrap(), (200u64 << 20).to_string(), "RLIMIT_AS at 4 × 50 MiB");
+    if cfg!(target_os = "linux") && std::env::var_os("OSCAIRN_CGROUP").is_none() {
+        assert_eq!(std::fs::read_to_string(data.join("rlimit")).unwrap(), (4u64 << 40).to_string(), "RLIMIT_AS at 4 TiB");
     }
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
@@ -447,24 +512,34 @@ fn an_apps_output_is_logged_rotated_at_1_mb_and_its_end_reported() {
 /// test binary again, running `the_shell_killed` (which does nothing unless asked through its variable).
 #[test]
 fn an_app_ends_when_the_shell_is_killed() {
-    let root = std::env::temp_dir().join(format!("oscairn-ui-apps-killed-{}", std::process::id()));
+    shell_killed("killed", false);
+}
+
+/// The same with the shell's whole process group killed (a terminal's, `kill -- -pgid`): the watcher is not in it.
+#[test]
+fn an_app_ends_when_the_shells_group_is_killed() {
+    shell_killed("group-killed", true);
+}
+
+fn shell_killed(name: &str, group: bool) {
+    use std::os::unix::process::CommandExt;
+    let root = std::env::temp_dir().join(format!("oscairn-ui-apps-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     // The orphaned app comes to this test, so it can be reaped (a container's PID 1 may never reap it).
-    #[cfg(target_os = "linux")]
-    // SAFETY: a flag of this process's.
-    unsafe {
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
-    }
+    reap_orphans();
     let mut shell = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "tests::apps_host::the_shell_killed", "--nocapture", "--test-threads", "1"])
         .env("OSCAIRN_TEST_SHELL_KILLED", &root)
         .stdout(std::process::Stdio::null())
+        .process_group(0)
         .spawn()
         .unwrap();
     let pid = app_pid(&root);
     assert!(!gone(pid, std::time::Duration::from_millis(200)), "the app runs");
-    shell.kill().unwrap();
+    let target = if group { -(shell.id() as libc::pid_t) } else { shell.id() as libc::pid_t };
+    // SAFETY: the shell this test started (or its own group), not yet reaped.
+    assert_eq!(unsafe { libc::kill(target, libc::SIGKILL) }, 0);
     shell.wait().unwrap();
     let ended = gone(pid, std::time::Duration::from_secs(5));
     if !ended {

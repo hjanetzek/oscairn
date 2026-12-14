@@ -12,16 +12,22 @@
 //! It supervises them (RFC 0022, "Containment"; #632), as the JUCE supervisor did before #285:
 //! - **Crash:** an app that ends other than by exiting 0 is reported (`report`) and started again when next asked; past
 //!   3 crashes in a minute it is not started until its crashes leave the minute.
-//! - **Hang:** an app whose pings (`apps.status`) have gone unanswered 10 s is killed and reported, and the engine
-//!   cancels what was asked of it.
-//! - **Memory:** its footprint (macOS) or resident set (Linux) is read every 100 ms; over the manifest's `memory.max`
-//!   for 3 s it is killed and reported. On Linux the kernel also holds it: `RLIMIT_AS` at four times the maximum, and,
-//!   under a delegated cgroup v2 subtree (`OSCAIRN_CGROUP`), the cgroup `apps/<id>` at `memory.min` its reservation and
-//!   `memory.max` its maximum. macOS has no kernel limit to set.
+//! - **Hang:** an app whose pings (`apps.status`, matched by the connection its process was started with, so an
+//!   older one's silence never stops it) have gone unanswered 10 s is killed and reported, and the engine cancels what
+//!   was asked of it.
+//! - **Memory:** the footprint (macOS) or resident set (Linux) of its process group (it and what it starts) is read
+//!   every 100 ms; over the manifest's `memory.max` for 3 s it is killed and reported. A process that leaves the group
+//!   (`setsid`, `setpgid`) is neither counted nor killed with it. On Linux the kernel also holds it, under a delegated
+//!   cgroup v2 subtree (`OSCAIRN_CGROUP`): the cgroup `apps/<id>` at `memory.min` its reservation and `memory.max` its
+//!   maximum, which counts every process in it. Without one, `RLIMIT_AS` at ADDRESS_SPACE is only a backstop against an
+//!   address space grown without end: address space is not memory used (Node 22 maps about 480 MB to use 40, a
+//!   WebAssembly runtime reserves gigabytes per memory, V8's sandbox a terabyte), so any limit near `memory.max` stops
+//!   apps that are well within it. macOS has no kernel limit to set.
 //! - **Output:** its stdout and stderr go to a pipe this host reads: into `Logs/apps/<id>.log`, moved to `<id>.log.1`
 //!   at 1 MB while it runs (2 MB at most on disk), the last 64 KiB kept for the report.
-//! - **Orphans:** each app leads a process group of its own, and a watcher (`/bin/sh`) holds a pipe from this process:
-//!   when this process ends, however, the pipe closes and the watcher kills every app's group.
+//! - **Orphans:** each app leads a process group of its own, and a watcher (`/bin/sh`, in a group of its own too, so a
+//!   signal to the shell's group does not end it first) holds a pipe from this process: when this process ends,
+//!   however, the pipe closes and the watcher kills every app's group.
 //!
 //! Nothing here runs on the UI thread: requests are queued to a thread of the host's own, and answers come back
 //! through `post`. Quitting the shell stops its apps.
@@ -68,6 +74,8 @@ const RESTARTS_PER_MINUTE: usize = 3;
 const BEHIND_SILENCE_MS: u64 = 10_000;
 const SUSTAINED: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(100);
+/// RLIMIT_AS where an app has no cgroup (Linux): 4 TiB, above any runtime's reservation (see the module's Memory).
+const ADDRESS_SPACE: u64 = 4 << 40;
 
 /// The watcher: the process groups it is told (`pgid`, `-pgid` when one ended) are killed when its stdin closes, which
 /// happens when this process ends however it ends. Signals meant for the shell's terminal do not end it first.
@@ -200,6 +208,8 @@ struct Worker {
 struct Proc {
     child: Child,
     name: String,
+    /// The engine's number for the connection it was started with (`apps.connect`'s `connection`).
+    connection: Option<u64>,
     /// Its manifest's memory.max, bytes (0: none).
     maximum: u64,
     /// Its memory as read over the last few seconds: when, and bytes.
@@ -243,7 +253,7 @@ impl Worker {
         if self.stream.is_some() {
             return Ok(());
         }
-        let stream = UnixStream::connect(&self.socket).map_err(|e| format!("cannot connect to the engine: {e}"))?;
+        let stream = super::connect(&self.socket).map_err(|e| format!("cannot connect to the engine: {e}"))?;
         let reader = stream.try_clone().map_err(|e| e.to_string())?;
         self.generation += 1;
         let (g, tx) = (self.generation, self.tx.clone());
@@ -359,7 +369,8 @@ impl Worker {
                     (Some(e), _) => self.fail_waiting(&app, &format!("the engine made no connection for {}: {e}", manifest.name)),
                     (None, None) => self.fail_waiting(&app, "the engine's connection for the app did not come"),
                     (None, Some(fd)) => match self.spawn(&manifest, fd) {
-                        Ok(proc) => {
+                        Ok(mut proc) => {
+                            proc.connection = doc["result"]["connection"].as_u64();
                             self.children.insert(app.clone(), proc);
                             for (action, argument, to) in self.waiting.remove(&app).unwrap_or_default() {
                                 self.request(&app, action, argument, to);
@@ -432,8 +443,9 @@ impl Worker {
         };
         command.stdout(writer.try_clone().map_err(|e| e.to_string())?).stderr(writer);
         let raw: RawFd = fd.as_raw_fd();
-        // RLIMIT_AS, Linux's backstop (as for workers): four times its maximum, room for what is mapped and not used.
-        let address_space: u64 = if cfg!(target_os = "linux") { app.maximum.saturating_mul(4 << 20) } else { 0 };
+        // Its cgroup, made before it starts: with one, the kernel holds its memory and no RLIMIT_AS is set.
+        let cgroup = self.cgroups.as_deref().and_then(|root| cgroup(root, &app.id, app.reserve << 20, app.maximum << 20));
+        let address_space: u64 = if cfg!(target_os = "linux") && cgroup.is_none() { ADDRESS_SPACE } else { 0 };
         // SAFETY: between fork and exec only async-signal-safe calls: dup2, fcntl and setrlimit on this process.
         unsafe {
             command.pre_exec(move || {
@@ -454,16 +466,18 @@ impl Worker {
                 Ok(())
             });
         }
-        self.watch()?;
-        let child = super::spawn(&mut command).map_err(|e| e.to_string());
+        let child = self.watch().and_then(|_| super::spawn(&mut command).map_err(|e| e.to_string()));
         drop(command); // its copies of the pipe's write end go: the reader sees the end when the app's do
         drop(fd); // the app holds its end now; this process's copy goes
+        if let (Err(_), Some(c)) = (&child, &cgroup) {
+            let _ = std::fs::remove_dir(c);
+        }
         let child = child?;
         let pid = child.id();
         if let Some((stdin, _)) = &mut self.watcher {
             let _ = writeln!(stdin, "{pid}");
         }
-        let cgroup = self.cgroups.as_deref().and_then(|root| cgroup(root, &app.id, pid, app.reserve << 20, app.maximum << 20));
+        let cgroup = cgroup.and_then(|c| join_cgroup(c, &app.id, pid));
         let tail = Arc::new(Mutex::new(Vec::new()));
         let (done, read_all) = channel();
         let shared = tail.clone();
@@ -474,7 +488,7 @@ impl Worker {
                 let _ = done.send(());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Proc { child, name: app.name.clone(), maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup })
+        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup })
     }
 
     /// The watcher, started with the first app (see WATCHER): no app may run without it.
@@ -483,7 +497,8 @@ impl Worker {
             return Ok(());
         }
         let mut command = Command::new("/bin/sh");
-        command.arg("-c").arg(WATCHER).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        // A group of its own: a signal to the shell's group (a terminal's, a `kill -- -pgid`) must not end it with the shell.
+        command.arg("-c").arg(WATCHER).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
         let mut watcher = super::spawn(&mut command).map_err(|e| format!("its watcher did not start: {e}"))?;
         let mut stdin = watcher.stdin.take().ok_or("its watcher has no pipe")?;
         // A watcher started again (the last one ended) is told the apps still running.
@@ -502,7 +517,7 @@ impl Worker {
             if p.maximum == 0 || p.why.is_some() {
                 continue;
             }
-            p.readings.push_back((now, footprint(p.child.id())));
+            p.readings.push_back((now, group_footprint(p.child.id())));
             while p.readings.len() > 1 && now.duration_since(p.readings[1].0) >= SUSTAINED {
                 p.readings.pop_front();
             }
@@ -518,10 +533,12 @@ impl Worker {
     }
 
     /// `apps.status`: an app whose pings went unanswered too long is killed (none is in front yet: see the shortcut).
+    /// Only its own connection's silence counts: an earlier run's, still open in the engine, is not this run's.
     fn status(&mut self, p: &Value) {
         for entry in p["apps"].as_array().into_iter().flatten() {
             let (Some(app), Some(silent)) = (entry["app"].as_str(), entry["silent"].as_u64()) else { continue };
-            if let Some(p) = self.children.get_mut(app).filter(|p| p.why.is_none() && silent >= BEHIND_SILENCE_MS) {
+            let connection = entry["connection"].as_u64();
+            if let Some(p) = self.children.get_mut(app).filter(|p| p.why.is_none() && silent >= BEHIND_SILENCE_MS && connection.is_some() && p.connection == connection) {
                 p.why = Some("was not responding and was stopped".into());
                 kill_group(&p.child, libc::SIGKILL);
             }
@@ -534,16 +551,22 @@ impl Worker {
         for id in ended {
             let Some(mut p) = self.children.remove(&id) else { continue };
             kill_group(&p.child, libc::SIGKILL); // what it started ends with it
+            self.forget(&p); // before its ID is free to be another's
             let status = p.child.wait().ok();
             self.ended(&id, &mut p, status);
         }
     }
 
-    /// `p` has ended (status None: the shell stopped it): what it left goes, and a crash is counted and reported.
-    fn ended(&mut self, id: &str, p: &mut Proc, status: Option<std::process::ExitStatus>) {
+    /// The watcher lets `p`'s group go. Told before `p` is reaped: once it is, its ID may be another process's, and the
+    /// watcher reads every line before the pipe's end, so it never kills a group of that ID.
+    fn forget(&mut self, p: &Proc) {
         if let Some((stdin, _)) = &mut self.watcher {
             let _ = writeln!(stdin, "-{}", p.child.id());
         }
+    }
+
+    /// `p` has ended (status None: the shell stopped it): what it left goes, and a crash is counted and reported.
+    fn ended(&mut self, id: &str, p: &mut Proc, status: Option<std::process::ExitStatus>) {
         if let Some(c) = p.cgroup.take() {
             let _ = std::fs::remove_dir(c);
         }
@@ -575,6 +598,7 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(10));
             }
             kill_group(&p.child, libc::SIGKILL);
+            self.forget(&p);
             let _ = p.child.wait();
             self.ended(&id, &mut p, None);
         }
@@ -624,9 +648,36 @@ fn footprint(pid: u32) -> u64 {
     }
 }
 
+/// What the process group `pgid` (an app and what it started) uses of the machine's memory now, in bytes: the sum of
+/// footprint() over its processes.
+fn group_footprint(pgid: u32) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        // shortcut: the first 256 of its processes are counted; an app that starts more is past any sensible use.
+        let mut pids = [0 as libc::pid_t; 256];
+        // SAFETY: the buffer and its length in bytes, live for the call.
+        let n = unsafe { libc::proc_listpgrppids(pgid as libc::pid_t, pids.as_mut_ptr().cast(), std::mem::size_of_val(&pids) as libc::c_int) };
+        pids[..n.clamp(0, 256) as usize].iter().map(|&p| footprint(p as u32)).sum()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return footprint(pgid) };
+        dir.filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| {
+                // stat: pid (comm) state ppid pgrp ...; comm may hold spaces and parentheses, so read after the last ')'.
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(2)?.parse::<u32>().ok()) == Some(pgid)
+            })
+            .map(footprint)
+            .sum()
+    }
+}
+
 /// RFC 0025, Linux: the app's cgroup `apps/<app>` under the delegated subtree `root`, holding `memory.min` at its
-/// reservation and `memory.max` at its maximum (bytes; 0: none), no swap, with `pid` in it. None where it cannot be made.
-fn cgroup(root: &Path, app: &str, pid: u32, reserve: u64, maximum: u64) -> Option<PathBuf> {
+/// reservation and `memory.max` at its maximum (bytes; 0: none), no swap, made before the app starts (join_cgroup puts
+/// it in). None where it cannot be made.
+fn cgroup(root: &Path, app: &str, reserve: u64, maximum: u64) -> Option<PathBuf> {
     let put = |file: PathBuf, text: &str| std::fs::write(file, text).is_ok();
     let apps = root.join("apps");
     let cgroup = apps.join(app);
@@ -638,7 +689,12 @@ fn cgroup(root: &Path, app: &str, pid: u32, reserve: u64, maximum: u64) -> Optio
     put(cgroup.join("memory.min"), &reserve.to_string());
     put(cgroup.join("memory.max"), &if maximum != 0 { maximum.to_string() } else { "max".into() });
     put(cgroup.join("memory.swap.max"), "0"); // absent without swap accounting
-    if !put(cgroup.join("cgroup.procs"), &pid.to_string()) {
+    Some(cgroup)
+}
+
+/// Puts the app `pid` into its cgroup; None (and the cgroup gone) where it cannot: it runs held by the host alone.
+fn join_cgroup(cgroup: PathBuf, app: &str, pid: u32) -> Option<PathBuf> {
+    if std::fs::write(cgroup.join("cgroup.procs"), pid.to_string()).is_err() {
         eprintln!("oscairn-ui: app {app} not in its cgroup");
         let _ = std::fs::remove_dir(&cgroup);
         return None;
@@ -779,7 +835,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oscairn-ui-apps-cgroup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let made = cgroup(&root, "com.example.gig", 4321, 40 << 20, 120 << 20).expect("made");
+        let made = join_cgroup(cgroup(&root, "com.example.gig", 40 << 20, 120 << 20).expect("made"), "com.example.gig", 4321).expect("joined");
         assert_eq!(made, root.join("apps/com.example.gig"));
         let read = |f: &str| std::fs::read_to_string(made.join(f)).unwrap();
         assert_eq!(read("memory.min"), (40u64 << 20).to_string());
@@ -788,7 +844,7 @@ mod tests {
         assert_eq!(read("cgroup.procs"), "4321");
         assert_eq!(std::fs::read_to_string(root.join("apps/cgroup.subtree_control")).unwrap(), "+memory");
         // No maximum declared: none set.
-        assert_eq!(std::fs::read_to_string(cgroup(&root, "com.example.free", 1, 0, 0).unwrap().join("memory.max")).unwrap(), "max");
+        assert_eq!(std::fs::read_to_string(cgroup(&root, "com.example.free", 0, 0).unwrap().join("memory.max")).unwrap(), "max");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
