@@ -11,6 +11,8 @@ publish = false
 oscairn-engine-core = { path = "../../engine/rust" }
 oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
+# DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
+regex = { version = "1", default-features = false, features = ["std"] }
 
 # The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
 [target.'cfg(unix)'.dependencies]

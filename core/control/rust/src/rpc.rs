@@ -5,7 +5,10 @@
 //! answers "Method not found" (-32601) in the Rust control layer only.
 
 use crate::json::{self, Value};
-use crate::session::{Change, ChangeKind, PadMap, Session, PADS, PAD_BANKS};
+use crate::session::{
+    functions_from, pedals_from, pedals_json, Change, ChangeKind, DeviceRule, InputKind, NoteZone, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
+    DEVICE_RULE_KINDS, PADS, PAD_BANKS, SPLIT_MARK,
+};
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
@@ -503,10 +506,25 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "graph.connect" | "graph.disconnect" => graph_connect(session, p, method == "graph.connect"),
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
             Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
+        }
+        "edit.undo" | "edit.redo" | "edit.history" => {
+            // An edit that needs no commit is a step when the history is answered, not at the tick.
+            let done = match method {
+                "edit.undo" => session.undo().map(drop),
+                "edit.redo" => session.redo().map(drop),
+                _ => {
+                    session.record_edits();
+                    Ok(())
+                }
+            };
+            done.map_err(|_| Failure::new(-32603, "Internal error"))?; // the C++'s uncaught exception
+            let (undo, redo) = session.history();
+            Ok(format!(r#"{{"undo":{},"redo":{}}}"#, json::quote(&undo), json::quote(&redo)))
         }
         "pads.get" => {
             fields(p, &[])?;
@@ -688,7 +706,6 @@ fn param_json(v: &crate::session::ParamInfo) -> String {
 }
 
 /// params.get and params.set: the whole list checked before anything is queued.
-// shortcut: no undo step around a set's values yet (beginStep, endStep); it comes with undo (PR 5).
 fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> {
     fields(p, &["values"])?;
     let mut changes = Vec::new();
@@ -705,6 +722,16 @@ fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> 
         }
         changes.push((n, id, value));
     }
+    if !set {
+        return set_values(session, changes, false);
+    }
+    session.begin_step(); // the values of one request are one step to undo
+    let done = set_values(session, changes, true);
+    session.end_step();
+    done
+}
+
+fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -> Result<String> {
     let mut values = Vec::new();
     for (n, id, value) in changes {
         if set && !session.set_parameter(n, id, value).map_err(|e| invalid(&e))? {
@@ -768,7 +795,7 @@ fn graph_json(session: &mut Session) -> String {
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
     let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
     format!(
-        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":[],"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":{},"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
         session.revision(),
         session.staged(),
         crate::session::GRAPH_INPUT,
@@ -776,6 +803,7 @@ fn graph_json(session: &mut Session) -> String {
         join(&outputs),
         join(&nodes),
         join(&connections),
+        join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
         join(&wires)
     )
 }
@@ -815,11 +843,14 @@ fn graph_connect(session: &mut Session, p: &Value, connect: bool) -> Result<Stri
     Ok(r#"{"accepted":true}"#.to_owned())
 }
 
-/// A user wire as graph.get writes it (json_rpc.cpp's wireJson).
+/// A wire as graph.get writes it (json_rpc.cpp's wireJson).
 fn wire_json(w: &crate::session::Wire) -> String {
-    let kind = if w.kind == crate::session::WireKind::Audio { "audio" } else { "notes" };
+    use crate::session::{WireKind, WireOwner};
+    let kind = if w.kind == WireKind::Audio { "audio" } else { "notes" };
+    let owner = if w.owner == WireOwner::Part { format!(r#""part","part":{}"#, w.part) } else { r#""user""#.to_owned() };
+    let faders: Vec<String> = if w.live { w.faders.iter().map(u32::to_string).collect() } else { Vec::new() };
     format!(
-        r#"{{"id":{},"kind":"{kind}","owner":"user","from":{},"to":{},"fromPort":{},"toPort":{},"channels":{},"level":{},"pan":{},"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":{},"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0}}"#,
+        r#"{{"id":{},"kind":"{kind}","owner":{owner},"from":{},"to":{},"fromPort":{},"toPort":{},"channels":{},"level":{},"pan":{},"mute":{},"solo":{},"zones":{},"send":{},"split":{},"lane":{},"fader":{},"connected":{},"enabled":{},"faders":{},"fixed":{},"fixedMute":{},"share":{}}}"#,
         w.id,
         w.from,
         w.to,
@@ -828,8 +859,256 @@ fn wire_json(w: &crate::session::Wire) -> String {
         join(&w.channels.iter().map(|(a, b)| format!("[{a},{b}]")).collect::<Vec<_>>()),
         encode(w.level),
         encode(w.pan),
-        w.connected
+        w.mute,
+        w.solo,
+        zones_json(&w.zones),
+        w.send,
+        w.split,
+        w.lane,
+        w.fader,
+        w.connected,
+        w.enabled,
+        join(&faders),
+        encode(w.fixed),
+        w.fixed_mute,
+        encode(w.share)
     )
+}
+
+/// zonesJson: the fields a zone list carries in the protocol (not its sources, limits or receive).
+fn zones_json(zones: &[NoteZone]) -> String {
+    let items: Vec<String> = zones
+        .iter()
+        .map(|z| {
+            format!(
+                r#"{{"keys":[{},{}],"velocities":[{},{}],"channels":{},"transpose":{},"curve":{},"fixedVelocity":{}}}"#,
+                z.low_key,
+                z.high_key,
+                encode(z.low_velocity),
+                encode(z.high_velocity),
+                z.channels,
+                z.transpose,
+                encode(z.curve),
+                encode(z.fixed_velocity)
+            )
+        })
+        .collect();
+    join(&items)
+}
+/// A zone's range: two values.
+fn range(r: &Value) -> Result<(Option<&Value>, Option<&Value>)> {
+    match r {
+        Value::Array(pair) if pair.len() == 2 => Ok((pair.first(), pair.get(1))),
+        _ => Err(invalid("A range is [low, high]")),
+    }
+}
+/// zonesFrom: at most eight zones, each starting from NoteZone's defaults, checked in the C++ order.
+fn zones_from(v: Option<&Value>) -> Result<Vec<NoteZone>> {
+    let Some(Value::Array(items)) = v else { return Err(invalid("zones is an array")) };
+    let mut zones = Vec::new();
+    for e in items {
+        if zones.len() == 8 {
+            return Err(invalid("At most eight zones"));
+        }
+        fields(e, &["keys", "velocities", "channels", "transpose", "curve", "fixedVelocity"])?;
+        let mut z = NoteZone::default();
+        if let Some(k) = e.member("keys") {
+            let (low, high) = range(k)?;
+            (z.low_key, z.high_key) = (integer(low, 127)? as u8, integer(high, 127)? as u8);
+        }
+        if let Some(k) = e.member("velocities") {
+            let (low, high) = range(k)?;
+            (z.low_velocity, z.high_velocity) = (number(low)?, number(high)?);
+        }
+        if e.member("channels").is_some() {
+            z.channels = integer(e.member("channels"), 0xFFFF)? as u16;
+        }
+        if e.member("transpose").is_some() {
+            let t = number(e.member("transpose"))?;
+            if !(-127.0..=127.0).contains(&t) || t != t.floor() {
+                return Err(invalid("transpose is -127..127"));
+            }
+            z.transpose = t as i8;
+        }
+        if e.member("curve").is_some() {
+            z.curve = number(e.member("curve"))?;
+        }
+        if e.member("fixedVelocity").is_some() {
+            z.fixed_velocity = number(e.member("fixedVelocity"))?;
+        }
+        if !z.valid() {
+            return Err(invalid("Invalid zone"));
+        }
+        zones.push(z);
+    }
+    Ok(zones)
+}
+/// devicesJson.
+fn devices_json(rules: &[DeviceRule]) -> String {
+    let name = |names: &[&'static str], i: usize| names.get(i).copied().unwrap_or_default();
+    let items: Vec<String> = rules
+        .iter()
+        .map(|r| {
+            format!(
+                r#"{{"kind":"{}","port":{},"pattern":{},"match":"{}"}}"#,
+                name(&DEVICE_RULE_KINDS, r.kind),
+                r.port,
+                json::quote(&r.pattern),
+                name(&DEVICE_MATCHES, r.matching)
+            )
+        })
+        .collect();
+    join(&items)
+}
+/// devicesFrom: at most 16 rules, each checked in the C++ order.
+fn devices_from(v: Option<&Value>) -> Result<Vec<DeviceRule>> {
+    let Some(Value::Array(items)) = v else { return Err(invalid("devices is an array")) };
+    let pick = |names: &[&str], v: Option<&Value>, error: &str| -> Result<usize> {
+        let name = string(v)?;
+        names.iter().position(|n| *n == name).ok_or_else(|| invalid(error))
+    };
+    let mut rules = Vec::new();
+    for e in items {
+        if rules.len() == 16 {
+            return Err(invalid("At most 16 device rules"));
+        }
+        fields(e, &["kind", "port", "pattern", "match"])?;
+        let mut r = DeviceRule { kind: pick(&DEVICE_RULE_KINDS, e.member("kind"), "Unknown device rule kind")?, ..DeviceRule::default() };
+        if e.member("port").is_some() {
+            r.port = integer(e.member("port"), u32::MAX)?;
+        }
+        if e.member("pattern").is_some() {
+            r.pattern = string(e.member("pattern"))?.to_owned();
+        }
+        if e.member("match").is_some() {
+            r.matching = pick(&DEVICE_MATCHES, e.member("match"), "match is equals, contains or regex")?;
+        }
+        if !r.valid() {
+            return Err(invalid("Invalid device rule"));
+        }
+        rules.push(r);
+    }
+    Ok(rules)
+}
+/// inputFrom: a part's input, checked in the C++ order; a `receive` class the Session refuses answers -32003.
+fn input_from(v: &Value) -> Result<PartInput> {
+    fields(v, &["kind", "port", "zones", "devices", "maxNotes", "reserve", "priority", "receive"])?;
+    let kind = match string(v.member("kind"))? {
+        "notes" => InputKind::Notes,
+        "audio" => InputKind::Audio,
+        "none" => InputKind::None,
+        "bus" => InputKind::Bus,
+        _ => return Err(invalid("input kind is notes, audio, none or bus")),
+    };
+    let mut input = PartInput { kind, ..PartInput::default() };
+    if v.member("port").is_some() {
+        input.port = integer(v.member("port"), u32::MAX)?;
+    }
+    if v.member("zones").is_some() {
+        input.zones = zones_from(v.member("zones"))?;
+    }
+    if v.member("devices").is_some() {
+        input.devices = devices_from(v.member("devices"))?;
+    }
+    if v.member("maxNotes").is_some() {
+        input.max_notes = integer(v.member("maxNotes"), 128)? as u16;
+    }
+    if v.member("reserve").is_some() {
+        input.reserve = integer(v.member("reserve"), 128)? as u16;
+    }
+    if v.member("priority").is_some() {
+        input.priority = integer(v.member("priority"), 10)? as u8;
+    }
+    if let Some(receive) = v.member("receive") {
+        let Value::Object(members) = receive else { return Err(invalid("a part's receive is an object")) };
+        let mut classes = Vec::with_capacity(members.len());
+        for (name, value) in members {
+            classes.push((name.clone(), string(Some(value))?.to_owned()));
+        }
+        let refused = |e: String| Failure::new(-32003, e);
+        input.pedals = pedals_from(&classes).map_err(refused)?;
+        input.functions = functions_from(&classes).map_err(refused)?;
+    }
+    Ok(input)
+}
+/// partJson: a part as graph.get writes it.
+// shortcut: no splits, buses, sends, MIDI out, key or library source yet; written as a part without them.
+fn part_json(p: &Part) -> String {
+    let chain: Vec<String> = p.chain.iter().map(|&n| if n & SPLIT_MARK != 0 { format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK) } else { n.to_string() }).collect();
+    let kind = match p.input.kind {
+        InputKind::Notes => "notes",
+        InputKind::Audio => "audio",
+        InputKind::Bus => "bus",
+        InputKind::None => "none",
+    };
+    let i = &p.input;
+    format!(
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":null,"from":null}}"#,
+        p.id,
+        json::quote(&p.name),
+        i.port,
+        zones_json(&i.zones),
+        devices_json(&i.devices),
+        i.max_notes,
+        i.reserve,
+        i.priority,
+        pedals_json(i.pedals, i.functions),
+        join(&chain),
+        p.output,
+        encode(p.level),
+        encode(p.pan),
+        p.mute,
+        p.solo
+    )
+}
+/// placeFrom: the split a chain edit applies in (0: the part's own chain).
+// shortcut: no splits yet, so the lane is checked and not read.
+fn place(p: &Value) -> Result<u32> {
+    let split = if p.member("split").is_some() { integer(p.member("split"), u32::MAX)? } else { 0 };
+    if p.member("lane").is_some() {
+        integer(p.member("lane"), u32::MAX)?;
+    }
+    Ok(split)
+}
+/// parts.add, parts.remove, parts.insert, parts.removeNode and parts.move; the Session's refusals answer -32003.
+fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> {
+    let refused = |e: String| Failure::new(-32003, e);
+    match method {
+        "parts.add" => {
+            fields(p, &["name", "input", "output"])?;
+            let input = match p.member("input") {
+                Some(v) => input_from(v)?,
+                None => PartInput::default(),
+            };
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let output = if p.member("output").is_some() { Some(integer(p.member("output"), u32::MAX)?) } else { None };
+            let id = session.add_part(name, input, output).map_err(refused)?;
+            return Ok(format!(r#"{{"part":{id}}}"#));
+        }
+        "parts.remove" => {
+            fields(p, &["part"])?;
+            session.remove_part(integer(p.member("part"), u32::MAX)?).map_err(refused)?;
+        }
+        "parts.removeNode" => {
+            fields(p, &["part", "node"])?;
+            let (part, n) = (integer(p.member("part"), u32::MAX)?, node(session, p.member("node"))?);
+            session.remove_from_part(part, n).map_err(refused)?;
+        }
+        "parts.move" => {
+            fields(p, &["part", "from", "to", "split", "lane"])?;
+            let (part, from, to) = (integer(p.member("part"), u32::MAX)?, integer(p.member("from"), u32::MAX)?, integer(p.member("to"), u32::MAX)?);
+            let split = place(p)?;
+            session.move_part_node(part, from, to, split).map_err(refused)?;
+        }
+        _ => {
+            fields(p, &["part", "index", "node", "split", "lane"])?;
+            // The C++ leaves its arguments' order to the compiler: these are read left to right.
+            let (part, index, n) = (integer(p.member("part"), u32::MAX)?, integer(p.member("index"), u32::MAX)?, node(session, p.member("node"))?);
+            let split = place(p)?;
+            session.insert_into_part(part, index, n, split).map_err(refused)?;
+        }
+    }
+    Ok(r#"{"accepted":true}"#.to_owned())
 }
 
 /// std::filesystem::remove: a file, or a folder if empty; one not there is no error. A failure in the system's words
@@ -866,8 +1145,7 @@ fn pads_json(map: &PadMap) -> String {
 fn pads_from(v: Option<&Value>) -> Result<PadMap> {
     let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
     fields(v, &["bank", "banks"])?;
-    let mut map = PadMap::default();
-    map.bank = integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8;
+    let mut map = PadMap { bank: integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8, ..PadMap::default() };
     let banks = match v.member("banks") {
         Some(Value::Array(banks)) if banks.len() == PAD_BANKS => banks,
         _ => return Err(invalid("banks is eight arrays of 16 pads")),
@@ -1269,7 +1547,7 @@ mod tests {
     fn a_pad_map_out_of_range_answers_as_the_cpp() {
         let pad = r#"{"note":36,"channel":-1,"velocity":2,"pressure":"poly"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
-        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank.as_str(); 8].join(","));
+        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, [bank.as_str(); 8].join(","));
         let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
         assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
     }
