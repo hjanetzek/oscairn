@@ -421,6 +421,7 @@ impl Session {
         self.edit_wires(|s| {
             s.parts.retain(|p| p.id != id);
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
+            s.scenes.forget_part(id);
             s.build_parts()
         })
     }
@@ -605,10 +606,12 @@ impl Session {
     }
 
     /// Session::writeLiveGains: the master's slots, then each part's fader and pan; a slot just given starts at its value.
-    fn write_live_gains(&mut self) {
-        // shortcut: no master.set yet, so the master stays at unity and centered.
-        self.graph.set_live_gain(MASTER_SLOTS[0], 1.0, true);
-        self.graph.set_live_gain(MASTER_SLOTS[1], 1.0, true);
+    pub(super) fn write_live_gains(&mut self) {
+        let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
+        let (level, pan) = (self.master_level, self.master_pan);
+        let ramp = |slot: u32| !u8::try_from(slot).is_ok_and(|s| self.fresh_slots.contains(&s));
+        self.graph.set_live_gain(MASTER_SLOTS[0], (level * if stereo { (1.0 - pan).min(1.0) } else { 1.0 }) as f32, ramp(MASTER_SLOTS[0]));
+        self.graph.set_live_gain(MASTER_SLOTS[1], (level * (1.0 + pan).min(1.0)) as f32, ramp(MASTER_SLOTS[1]));
         for p in &self.parts {
             let ramp = |slot: &u8| !self.fresh_slots.contains(slot);
             if let Some(s) = self.fader_slots.get(&p.id) {
