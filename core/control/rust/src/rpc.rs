@@ -506,11 +506,25 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "graph.connect" | "graph.disconnect" => graph_connect(session, p, method == "graph.connect"),
-        "parts.add" | "parts.remove" | "parts.insert" => parts_edit(session, method, p),
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
             Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
+        }
+        "edit.undo" | "edit.redo" | "edit.history" => {
+            // An edit that needs no commit is a step when the history is answered, not at the tick.
+            let done = match method {
+                "edit.undo" => session.undo().map(drop),
+                "edit.redo" => session.redo().map(drop),
+                _ => {
+                    session.record_edits();
+                    Ok(())
+                }
+            };
+            done.map_err(|_| Failure::new(-32603, "Internal error"))?; // the C++'s uncaught exception
+            let (undo, redo) = session.history();
+            Ok(format!(r#"{{"undo":{},"redo":{}}}"#, json::quote(&undo), json::quote(&redo)))
         }
         "pads.get" => {
             fields(p, &[])?;
@@ -692,7 +706,6 @@ fn param_json(v: &crate::session::ParamInfo) -> String {
 }
 
 /// params.get and params.set: the whole list checked before anything is queued.
-// shortcut: no undo step around a set's values yet (beginStep, endStep); it comes with undo (PR 5).
 fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> {
     fields(p, &["values"])?;
     let mut changes = Vec::new();
@@ -709,6 +722,16 @@ fn params_values(session: &mut Session, p: &Value, set: bool) -> Result<String> 
         }
         changes.push((n, id, value));
     }
+    if !set {
+        return set_values(session, changes, false);
+    }
+    session.begin_step(); // the values of one request are one step to undo
+    let done = set_values(session, changes, true);
+    session.end_step();
+    done
+}
+
+fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -> Result<String> {
     let mut values = Vec::new();
     for (n, id, value) in changes {
         if set && !session.set_parameter(n, id, value).map_err(|e| invalid(&e))? {
@@ -1039,7 +1062,16 @@ fn part_json(p: &Part) -> String {
         p.solo
     )
 }
-/// parts.add, parts.remove and parts.insert; the Session's refusals answer -32003.
+/// placeFrom: the split a chain edit applies in (0: the part's own chain).
+// shortcut: no splits yet, so the lane is checked and not read.
+fn place(p: &Value) -> Result<u32> {
+    let split = if p.member("split").is_some() { integer(p.member("split"), u32::MAX)? } else { 0 };
+    if p.member("lane").is_some() {
+        integer(p.member("lane"), u32::MAX)?;
+    }
+    Ok(split)
+}
+/// parts.add, parts.remove, parts.insert, parts.removeNode and parts.move; the Session's refusals answer -32003.
 fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> {
     let refused = |e: String| Failure::new(-32003, e);
     match method {
@@ -1058,14 +1090,22 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             fields(p, &["part"])?;
             session.remove_part(integer(p.member("part"), u32::MAX)?).map_err(refused)?;
         }
+        "parts.removeNode" => {
+            fields(p, &["part", "node"])?;
+            let (part, n) = (integer(p.member("part"), u32::MAX)?, node(session, p.member("node"))?);
+            session.remove_from_part(part, n).map_err(refused)?;
+        }
+        "parts.move" => {
+            fields(p, &["part", "from", "to", "split", "lane"])?;
+            let (part, from, to) = (integer(p.member("part"), u32::MAX)?, integer(p.member("from"), u32::MAX)?, integer(p.member("to"), u32::MAX)?);
+            let split = place(p)?;
+            session.move_part_node(part, from, to, split).map_err(refused)?;
+        }
         _ => {
             fields(p, &["part", "index", "node", "split", "lane"])?;
             // The C++ leaves its arguments' order to the compiler: these are read left to right.
             let (part, index, n) = (integer(p.member("part"), u32::MAX)?, integer(p.member("index"), u32::MAX)?, node(session, p.member("node"))?);
-            let split = if p.member("split").is_some() { integer(p.member("split"), u32::MAX)? } else { 0 };
-            if p.member("lane").is_some() {
-                integer(p.member("lane"), u32::MAX)?; // a lane of the split; shortcut: no splits yet, so none is read
-            }
+            let split = place(p)?;
             session.insert_into_part(part, index, n, split).map_err(refused)?;
         }
     }
@@ -1106,8 +1146,7 @@ fn pads_json(map: &PadMap) -> String {
 fn pads_from(v: Option<&Value>) -> Result<PadMap> {
     let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
     fields(v, &["bank", "banks"])?;
-    let mut map = PadMap::default();
-    map.bank = integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8;
+    let mut map = PadMap { bank: integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8, ..PadMap::default() };
     let banks = match v.member("banks") {
         Some(Value::Array(banks)) if banks.len() == PAD_BANKS => banks,
         _ => return Err(invalid("banks is eight arrays of 16 pads")),
@@ -1509,7 +1548,7 @@ mod tests {
     fn a_pad_map_out_of_range_answers_as_the_cpp() {
         let pad = r#"{"note":36,"channel":-1,"velocity":2,"pressure":"poly"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
-        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank.as_str(); 8].join(","));
+        let map = format!(r#"{{"bank":0,"banks":[{}]}}"#, [bank.as_str(); 8].join(","));
         let answer = call(&mut JsonRpc::new(), &format!(r#"{{"jsonrpc":"2.0","id":1,"method":"pads.set","params":{{"map":{map}}}}}"#)).unwrap_or_default();
         assert!(answer.contains(r#""message":"Invalid pad map""#), "{answer}");
     }

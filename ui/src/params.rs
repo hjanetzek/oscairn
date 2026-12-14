@@ -299,6 +299,11 @@ pub struct Screen {
     ranges: HashMap<u32, u32>,
     /// What the plugin declares of its pages and tabs, for the generated editor.
     declared: Option<tabs::Declared>,
+    /// The host's own page (the PART page, #531): its parameters, values and texts are given whole (`local`), nothing is
+    /// asked of the engine, and its pages are tabs along the bottom.
+    local: bool,
+    /// The host page's parameters that differ from their reference (the part's sound): its edited marks.
+    edited: std::collections::HashSet<u32>,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
     grid: bool,
@@ -329,6 +334,49 @@ impl Screen {
             self.grid = grid;
         }
         self.out.push((Request::List, "params.list", json!({"node": node})));
+        self.show();
+    }
+
+    /// The host's own page drawn from its layout file (the PART page, #531): nothing is asked of the engine; `local` gives
+    /// the parameters, and the values set go out as `params.set` for the shell to apply.
+    pub fn open_local(&mut self, name: &str, layout: &str) {
+        let ui = self.ui.clone();
+        #[cfg(test)]
+        let grid = self.grid;
+        *self = Screen { ui, name: name.into(), coalesce: self.coalesce, local: true, layout_texts: vec![layout.to_string()], ..Screen::new_detached() };
+        #[cfg(test)]
+        {
+            self.grid = grid;
+        }
+        self.show();
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// The host page's parameters (as `params.list` words them), values and value texts, whole: listed again only when
+    /// the parameters changed (the page and tab stay), a value being changed kept.
+    pub fn local(&mut self, list: &Value, values: &[(u32, f64)], texts: HashMap<(u32, u64), String>, edited: std::collections::HashSet<u32>, message: &str) {
+        self.message = message.to_string();
+        self.edited = edited;
+        if editor_parameters(grid::parse(list)) != self.params {
+            let entry = self.entry;
+            self.listed(list);
+            self.out.clear();
+            self.entry = entry.min(self.entries.len().saturating_sub(1));
+            self.relayout();
+        }
+        self.texts = texts;
+        let mut watched = false;
+        for &(id, v) in values {
+            if !self.gestures.contains(&id) && self.values.insert(id, v) != Some(v) {
+                watched |= self.picked.is_some_and(|k| self.params.iter().position(|p| p.id == id).is_some_and(|i| self.layouts[k].watches(i)));
+            }
+        }
+        if watched {
+            self.relayout();
+        }
         self.show();
     }
 
@@ -385,6 +433,8 @@ impl Screen {
             selected: HashMap::new(),
             ranges: HashMap::new(),
             declared: None,
+            local: false,
+            edited: Default::default(),
             #[cfg(test)]
             grid: false,
         }
@@ -569,18 +619,27 @@ impl Screen {
             return grid::list_layout(&self.params, groups, width, row, gap, &|i| self.control(i));
         }
         let mut flowed = grid::layout_with(&self.params, groups, width, self.gap, &|i| self.control(i), master);
+        let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        let labels: &[(String, plugin_layout::Place)] = self.picked.and_then(|k| self.layouts[k].pages.get(page)).filter(|_| self.search.is_empty()).map_or(&[], |p| &p.labels);
         let Some(l) = self.picked.map(|k| &self.layouts[k]).filter(|_| !placed.is_empty()) else { return flowed };
         let columns = l.grid.0 as f32;
         let column = ((width - self.gap * (columns - 1.)) / columns).max(1.);
         // Each row of cells as high as the controls on it need (a tile, a knob's tile, a drawbar two tiles, each shared
-        // over the rows it spans; a tile where none is), and what the view has left shared evenly among the rows: a page
-        // that does not fit scrolls.
-        let rows = l.grid.1 as usize;
+        // over the rows it spans; a heading's height where only a placed heading is; a tile where none is).
+        // The rows down to the last one the page uses: a page shorter than the file's grid is not padded to it.
+        let rows = placed.iter().map(|(_, at)| at.y + at.h).chain(labels.iter().map(|(_, at)| at.y + at.h)).max().unwrap_or(1).min(l.grid.1) as usize;
         let mut row_h = vec![0f32; rows];
+        let mut headed = vec![false; rows];
+        for (_, at) in labels {
+            headed[at.y as usize] = true;
+            row_h[at.y as usize] = row_h[at.y as usize].max(grid::HEADING);
+        }
         for &(param, at) in placed {
+            // A button or a read-only value says all it has on one line.
             let need = match self.control(param) {
                 Control::Knob => grid::TILE + grid::KNOB_EXTRA,
                 Control::Drawbar => 2. * grid::TILE,
+                Control::Button | Control::Value => grid::LINE,
                 _ => grid::TILE,
             } / at.h as f32;
             for r in &mut row_h[at.y as usize..(at.y + at.h) as usize] {
@@ -588,24 +647,59 @@ impl Screen {
             }
         }
         row_h.iter_mut().filter(|r| **r == 0.).for_each(|r| *r = grid::TILE);
-        let view = (if self.height > 0. { self.height } else { 405. }) - self.gap * (rows as f32 - 1.);
-        let spare = ((view - row_h.iter().sum::<f32>()) / rows as f32).max(0.);
-        let row_y: Vec<f32> = row_h.iter().scan(0., |y, h| Some(std::mem::replace(y, *y + h + spare + self.gap))).collect();
+        let view = if self.height > 0. { self.height } else { 405. };
+        // A page whose rows do not fit the view as tiles draws a row of one-row controls on one line each (`grid::LINE`):
+        // a knob, a drawbar or an upright slider keeps its tile, and the page scrolls if it still does not fit.
+        // A row of buttons and values alone is a line wherever the page is.
+        let fits = |row_h: &[f32]| row_h.iter().sum::<f32>() + self.gap * (rows as f32 - 1.) <= view + 0.5;
+        let squeeze = !fits(&row_h);
+        let mut lined = vec![false; rows];
+        for (r, h) in row_h.iter_mut().enumerate() {
+            let on: Vec<_> = placed.iter().filter(|(_, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r)).collect();
+            let tall = on.iter().any(|&&(param, at)| at.h > 1 || matches!(self.control(param), Control::Knob | Control::Drawbar | Control::VSlider));
+            let short = on.iter().all(|&&(param, _)| matches!(self.control(param), Control::Button | Control::Value));
+            if !tall && !on.is_empty() && (squeeze || short) {
+                *h = grid::LINE.max(if headed[r] { grid::HEADING } else { 0. });
+                lined[r] = true;
+            } else if squeeze && on.is_empty() && !headed[r] {
+                *h = grid::LINE;
+            }
+        }
+        // What the view has left is shared among the rows: in full by a row of drawbars or upright sliders (a longer
+        // column to pull), at most a fifth of a tile by any other, so a page that fits is not stretched to a tall
+        // window's height with its tiles mostly empty.
+        let share = ((view - self.gap * (rows as f32 - 1.) - row_h.iter().sum::<f32>()) / rows as f32).max(0.);
+        let spare: Vec<f32> = (0..rows)
+            .map(|r| {
+                let upright = placed.iter().any(|&(param, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r) && matches!(self.control(param), Control::Drawbar | Control::VSlider));
+                if upright { share } else { share.min(grid::TILE / 5.) }
+            })
+            .collect();
+        let row_y: Vec<f32> = row_h.iter().zip(&spare).scan(0., |y, (h, s)| Some(std::mem::replace(y, *y + h + s + self.gap))).collect();
         let tiles: Vec<grid::Tile> = placed
             .iter()
             .map(|&(param, at)| {
                 let (top, end) = (at.y as usize, (at.y + at.h) as usize - 1);
-                let rect = grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare - row_y[top] };
-                grid::Tile { param, rect, control: self.control(param), linked: false, compact: false, stage: None }
+                let rect = grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare[end] - row_y[top] };
+                grid::Tile { param, rect, control: self.control(param), linked: false, compact: false, line: lined[top], stage: None }
+            })
+            .collect();
+        // A heading sits at the foot of its row, over the controls under it.
+        let headings: Vec<(grid::Rect, String)> = labels
+            .iter()
+            .map(|(text, at)| {
+                let r = at.y as usize;
+                (grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[r] + row_h[r] + spare[r] - grid::HEADING, w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: grid::HEADING }, text.clone())
             })
             .collect();
         let bottom = tiles.iter().map(|t| t.rect.y + t.rect.h).fold(0., f32::max);
         if flowed.tiles.is_empty() && flowed.panels.is_empty() && flowed.headings.is_empty() {
-            return grid::Laid { tiles, height: bottom.max(1.), ..Default::default() };
+            return grid::Laid { tiles, placed_headings: headings, height: bottom.max(1.), ..Default::default() };
         }
         // What the page flows goes under the placed controls.
         let down = bottom + self.gap;
         flowed.headings.iter_mut().for_each(|h| h.0 += down);
+        flowed.placed_headings = headings;
         flowed.cards.iter_mut().for_each(|c| c.y += down);
         flowed.panels.iter_mut().for_each(|p| p.rect.y += down);
         flowed.tiles.iter_mut().for_each(|t| t.rect.y += down);
@@ -764,7 +858,8 @@ impl Screen {
             return Vec::new();
         }
         let detail = self.laid.detail.as_ref().map_or(0, |d| d.tiles);
-        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).map(|t| t.param).collect();
+        // A button is pressed, not turned: no knob plays it.
+        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).filter(|t| t.control != Control::Button).map(|t| t.param).collect();
         by_priority(&self.params, &mut shown);
         // A layout's selected table row and its detail come first, so the knobs play the row in view.
         if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
@@ -1006,7 +1101,7 @@ impl Screen {
             let key = |p: &Param| crate::play::note_name(self.value(p).round() as i64);
             format!("{}–{}", key(low), key(high))
         } else {
-            format!("{} – {}", self.value_text(low), self.value_text(high))
+            format!("{}–{}", self.value_text(low), self.value_text(high))
         }
     }
 
@@ -1058,6 +1153,12 @@ impl Screen {
                 _ => value,
             };
         }
+        // A button says its element's text (empty: its icon alone), else its value's text.
+        let item = self.picked.and_then(|k| self.layouts[k].pages.get(self.entries.get(self.entry)?.page)?.items.iter().find(|x| x.param == t.param));
+        let symbol = item.filter(|_| t.control == Control::Button).map_or(0, |x| x.icon);
+        if let Some(text) = item.filter(|_| t.control == Control::Button).and_then(|x| x.text.clone()) {
+            value = text;
+        }
         let labels: Vec<String> = if t.control == Control::Buttons { self.labels(p).0 } else { vec![] };
         let icons: Vec<i32> = grid::icons_for(p, &labels);
         let icon = if t.control == Control::List {
@@ -1096,10 +1197,13 @@ impl Screen {
             linked: t.linked,
             cell: t.control == Control::Knob && t.compact && grid::knob_is_cell(t.rect.w, t.rect.h, scale, spacing),
             compact: t.compact,
+            line: t.line,
+            symbol,
             // A master's detail follows the operator in front: its controls fill in that operator's color.
             op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
-            // A range is marked when either end differs; only a range tile shows (and resets) the high end.
-            default: differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))),
+            // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
+            // values have no plugin default to differ from: it says which differ from their reference (#531).
+            default: if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
             // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
             ghost: self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32),
         }
@@ -1238,13 +1342,15 @@ impl Screen {
         }
         let cards: Vec<GridCard> = self.laid.cards.iter().map(|c| GridCard { x: c.x, y: c.y, w: c.w, h: c.h }).collect();
         put!(get_cards, set_cards, cards);
-        let headings: Vec<GridHeading> = self.laid.headings.iter().map(|(y, t)| GridHeading { y: *y, text: t.as_str().into() }).collect();
+        let mut headings: Vec<GridHeading> = self.laid.headings.iter().map(|(y, t)| GridHeading { x: 0., y: *y, w: -1., text: t.as_str().into() }).collect();
+        headings.extend(self.laid.placed_headings.iter().map(|(r, t)| GridHeading { x: r.x, y: r.y, w: r.w, text: t.as_str().into() }));
         put!(get_headings, set_headings, headings);
         let panels: Vec<GridPanel> = (0..self.laid.panels.len()).map(|k| self.panel_data(k)).collect();
         if let Some(m) = sync_panels(g.get_panels(), panels) {
             g.set_panels(m);
         }
         g.set_list_rows(self.lists());
+        g.set_pages_bottom(self.local);
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
         let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() {
@@ -1343,7 +1449,7 @@ impl Screen {
         let p = self.params[t.param].clone();
         match t.control {
             Control::Value => {}
-            Control::Switch => {
+            Control::Switch | Control::Button => {
                 let to = if self.value(&p) > p.min { p.min } else { p.max };
                 self.set_once(&p, to);
             }
@@ -1534,6 +1640,9 @@ impl Screen {
                         // Past the last tile of the rows in view the rows go on: a row on, the cursor at its start.
                         self.page_rows(1);
                         At::Tile((fixed + (per - 1) * columns).min(self.laid.tiles.len().saturating_sub(1)))
+                    } else if forward && self.local && t + 1 >= n {
+                        // The host page's tabs are along the bottom: after the last tile.
+                        bars.first().map_or(At::Tile(t), |&stop| self.selected(stop))
                     } else if forward {
                         At::Tile((t + 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t == fixed && self.can_page(t, -1) {
@@ -1541,6 +1650,8 @@ impl Screen {
                         At::Tile((fixed + columns - 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t > 0 {
                         At::Tile(t - 1)
+                    } else if self.local {
+                        At::Tile(0)
                     } else {
                         match bars.last() {
                             Some(&stop) => self.selected(stop),
@@ -1560,11 +1671,13 @@ impl Screen {
                     } else if forward {
                         match bars.get(place + 1) {
                             Some(&next) => self.selected(next),
-                            None if n > 0 => At::Tile(0),
+                            None if n > 0 && !self.local => At::Tile(0),
                             None => at,
                         }
                     } else if place > 0 {
                         self.selected(bars[place - 1])
+                    } else if self.local && n > 0 {
+                        At::Tile(n - 1)
                     } else {
                         at
                     }
@@ -1918,7 +2031,7 @@ impl Screen {
 
     /// Whether the page has a search field: a plugin of more than 24 parameters, as the reference's.
     fn search_shown(&self) -> bool {
-        self.params.len() > TABBED_ABOVE
+        self.params.len() > TABBED_ABOVE && !self.local
     }
 
     /// The search text changed: its matches from every page are laid out from the top.
@@ -1956,7 +2069,7 @@ impl Screen {
             tools.push(crate::topbar::Tool::new(if self.search.is_empty() { "Search".to_string() } else { format!("Search: {}", self.search) }));
         }
         // The view toggle, where the plugin has a layout: on while the generated editor is shown.
-        if !self.layouts.is_empty() {
+        if !self.layouts.is_empty() && !self.local {
             tools.push(crate::topbar::Tool { on: self.generated, ..crate::topbar::Tool::new("Generated editor") });
         }
         tools
@@ -1973,6 +2086,10 @@ impl Screen {
 
     /// The cursor is on the first stop, whichever it is: moving up leaves for the top bar.
     pub fn at_top(&self) -> bool {
+        if self.local {
+            // The host page's tabs are along the bottom: its first tile is its top.
+            return self.at() == Some(At::Tile(0)) && self.edit == Edit::None;
+        }
         match self.at() {
             Some(At::Bar(Stop::Row(row), _)) => self.bars().first() == Some(&Stop::Row(row)) && self.edit == Edit::None,
             Some(At::Tile(0)) => self.bars().is_empty() && self.edit == Edit::None,

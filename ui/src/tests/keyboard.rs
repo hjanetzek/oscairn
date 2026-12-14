@@ -165,20 +165,13 @@ fn keyboard_reachable_from_home_by_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Part 1 · Keys".to_string()), "the press on a part opens the Part screen");
-    // The Part list's cursor down to the name row, pressed: the text keyboard opens. The FANTOM-07
-    // profile says textEntry is onScreen, so it shows its rows of keys.
-    let part_rows = |ui: &Shell| ui.global::<crate::PartState>().get_rows().iter().collect::<Vec<_>>();
-    for _ in 0..200 {
-        let at = part_rows(&ui).iter().position(|r| r.cursor);
-        if at.is_some_and(|a| part_rows(&ui)[a].label.as_str() == "Name") {
-            break;
-        }
-        nav(&mut f, "move", 1);
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()), "the press on a part opens its PART page");
+    // The PART page's Name, pressed, and its Rename chosen: the text keyboard opens. The FANTOM-07 profile says
+    // textEntry is onScreen, so it shows its rows of keys.
+    super::part_page::choose(&ui, "Name", "", &mut |key, by| {
+        nav(&mut f, key, by);
         settle(&mut f);
-    }
-    nav(&mut f, "confirm", 1);
-    settle(&mut f);
+    });
     let state = ui.global::<crate::KeyboardState>();
     assert!(state.get_open() && state.get_keys_shown(), "the press on the name opens the on-screen keyboard");
     assert_eq!(state.get_title().as_str(), "Name of the part");
@@ -273,16 +266,18 @@ fn keyboard_reachable_from_home_by_panel_moves() {
             _ => assert_eq!(typed(&ui), before + 1, "key {k} ({label}) types a character"),
         }
     }
-    // The last two: Cancel closes the keyboard and EXIT comes back to the Part screen; Done accepts
+    // The last two: Cancel closes the keyboard and EXIT comes back to the PART page; Done accepts
     // the text to the engine — a `parts.name` request with the name, kept for the end.
     let cancel = index_of(&ui, "Cancel");
     goto(&mut nav, &mut f, cancel, &settle);
     nav(&mut f, "confirm", 1);
     settle(&mut f);
     assert!(!state.get_open(), "Cancel closes the keyboard");
-    assert_eq!(ui.get_screen(), 4, "Cancel: EXIT comes back to the Part screen");
-    nav(&mut f, "confirm", 1); // the name row again, a new keyboard
-    settle(&mut f);
+    assert_eq!(ui.get_screen(), 7, "Cancel: EXIT comes back to the PART page");
+    super::part_page::choose(&ui, "Name", "", &mut |key, by| {
+        nav(&mut f, key, by);
+        settle(&mut f);
+    }); // the name's Rename again, a new keyboard
     assert!(state.get_open(), "the name opens the keyboard again");
     goto(&mut nav, &mut f, q, &settle);
     nav(&mut f, "confirm", 1);

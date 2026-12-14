@@ -124,6 +124,38 @@ int main()
               "a range with one parameter at both ends is refused");
         check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + highKey + R"(,"low":)" + keys + "}").find("is a field the format does not define for a range") != std::string::npos,
               "a range's field the format does not define is refused");
+        // A button (#531): a whole-number parameter as one button, with an icon the host draws.
+        check(err(R"({"element":"button","label":"","icon":"power","parameter":{"module":"Part","field":"","index":0}})").empty(),
+              "a button on a whole-number parameter, with an icon, passes");
+        check(err(R"({"element":"button","parameter":)" + ref("Master", "", "0") + "}").find("a button needs a whole-number parameter") != std::string::npos,
+              "a button on a continuous parameter is refused");
+        check(err(R"({"element":"button","icon":"star","parameter":{"module":"Part","field":"","index":0}})").find("names an icon the host does not draw: \"star\"") != std::string::npos,
+              "a button's icon the host does not draw is refused");
+        check(err(R"({"element":"switch","icon":"power","parameter":{"module":"Part","field":"","index":0}})").find("is a field the format does not define for a switch") != std::string::npos,
+              "an icon on another element is refused");
+    }
+
+    // The host's own layout file of the PART page (#531, ui/layouts/part.json) passes the same check. Its ids are
+    // checked against the parameters the UI gives that page (ui/src/part/page.rs) by the UI's own test
+    // (`the_part_layout_file_reads_against_the_page_parameters`), so no copy of them is kept here: every id the file
+    // may name is a whole-number parameter of the module "Part", and the key and velocity ranges are zone 1's fields.
+    {
+        std::vector<Control::ParamInfo> part;
+        const auto add = [&](uint32_t id, uint32_t field = 0, uint32_t index = 0) {
+            Control::ParamInfo p = param(id, "Part", field, index);
+            p.name = "P" + std::to_string(id);
+            p.stepped = true;
+            part.push_back(p);
+        };
+        for(uint32_t id = 1; id < 100; ++id)
+            if(id < 8 || id > 11) add(id);
+        add(8, F_KEY_LOW, 1); add(9, F_KEY_HIGH, 1); add(10, F_VELOCITY_LOW, 1); add(11, F_VELOCITY_HIGH, 1);
+        std::FILE* in = std::fopen(OSCAIRN_PART_LAYOUT, "rb");
+        std::string text;
+        if(in) { char buf[4096]; std::size_t n; while((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n); std::fclose(in); }
+        check(!text.empty(), std::string("the PART page's layout file reads: ") + OSCAIRN_PART_LAYOUT);
+        const std::string e = layoutError(text, "part.json", part);
+        check(e.empty(), "the PART page's layout file passes the check" + (e.empty() ? "" : ": " + e));
     }
 
     // Each kind of error is refused, naming the file, the JSON path and the problem.

@@ -451,6 +451,40 @@ impl Session {
         })
     }
 
+    /// Session::removeFromPart: a node out of the part's chains; it stays in the graph.
+    pub fn remove_from_part(&mut self, id: u32, node: u32) -> Result<(), String> {
+        let part = self.find_part(id)?;
+        if node & SPLIT_MARK != 0 || !part.chain.contains(&node) {
+            return Err("the node is not in this part".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.chain.retain(|&n| n != node);
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::movePartNode: the chain's entry at `from` moved to `to`.
+    // shortcut: no splits yet, so every lane is unknown (chainAt).
+    pub fn move_part_node(&mut self, id: u32, from: u32, to: u32, split: u32) -> Result<(), String> {
+        let size = self.find_part(id)?.chain.len();
+        if split != 0 {
+            return Err("unknown split".into());
+        }
+        let (from, to) = (from as usize, to as usize);
+        if from >= size || to >= size {
+            return Err("chain position out of range".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                let entry = p.chain.remove(from);
+                p.chain.insert(to, entry);
+            }
+            s.build_parts()
+        })
+    }
+
     /// Session::buildParts: every part's own wires built again.
     pub(super) fn build_parts(&mut self) -> Result<(), String> {
         for part in self.parts.clone() {
