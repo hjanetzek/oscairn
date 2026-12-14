@@ -758,7 +758,7 @@ namespace oscairn
         }
         in.routes.clear();
         const oscairn_graph_route* staged = nullptr;
-        const uint32_t stagedCount = rust_graph_edits.get( routes_, &staged );
+        const uint32_t stagedCount = rust_graph_edits.planned( routes_, &staged ); // with a played change's routes ending
         for( const auto& r : std::span( staged, stagedCount ) ) in.routes.push_back( { { r.from.node, r.from.port, r.from.channel }, { r.to.node, r.to.port, r.to.channel }, r.channels, r.gain, { r.live[0], r.live[1], r.live[2], r.live[3] } } );
         const auto edges = listed( rust_graph_note_edits.connections, notes_ );
         const uint32_t* drainingData = nullptr;
@@ -913,7 +913,22 @@ namespace oscairn
 
     void Graph::commit(bool rampGains)
     {
-        Plan* plan = compile(rampGains); // throws on a cycle, before anything changes
+        // A played change's routes taken out stay a ramp's length at gain 0, from wherever the audio thread is now to
+        // past the block that takes the plan up, so they fade as the gains of routes in both plans do (issue 477).
+        const uint64_t now = frames_.load( std::memory_order_relaxed ), until = now + 2 * uint64_t( maxFrames_ ) + rampFrames();
+        bool ending = rust_graph_edits.end_routes( routes_, rampGains, now, until );
+        Plan* plan = nullptr;
+        try { plan = compile(rampGains || ending); } // throws on a cycle, before anything changes
+        catch( const std::runtime_error& )
+        {
+            if( !ending ) throw;
+            rust_graph_edits.end_routes( routes_, false, UINT64_MAX, 0 ); // a route ending closed a cycle: cut instead
+            ending = false;
+            plan = compile(rampGains);
+        }
+        rust_graph_edits.committed( routes_ );
+        rampGains = rampGains || ending;
+        settleAt_ = rampGains ? until : 0;
         ++plansCompiled_;
         grouped_ = plan->grouped;
         plan->rampGains = rampGains;
@@ -978,7 +993,7 @@ namespace oscairn
                 const bool replacement=!current_?plan->replacementSerial!=0:current_->replacementSerial!=plan->replacementSerial;
                 if( current_ ) {
                     // Retired connections' releases, stranded plugins, taps gone, a played change's gains (the engine core).
-                    rust_core_run_adopt(plan->run.get(),current_->run.get(),plan->rampGains,std::max<uint32_t>(1,uint32_t(sampleRate_*.005)),
+                    rust_core_run_adopt(plan->run.get(),current_->run.get(),plan->rampGains,rampFrames(),
                                             reinterpret_cast<oscairn_midi*>(midiOut_.data()),&midiOutCount_,reinterpret_cast<uint64_t*>(&eventDrops_));
                     retired_.push( current_ );
                 }
@@ -1026,6 +1041,7 @@ namespace oscairn
         const AudioPause::Block block(pause_);
         if(!block){clear();return true;} // setSampleRate is reactivating the plugins
         if(adopt)beginBlock();
+        frames_.store(frames_.load(std::memory_order_relaxed)+frames,std::memory_order_relaxed); // this thread's alone
 
         const bool panicInput=std::exchange(panicInput_,false),panicNotes=std::exchange(panicNotes_,false);
         auto* const listener=listener_.load(std::memory_order_acquire);

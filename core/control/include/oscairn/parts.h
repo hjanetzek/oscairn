@@ -372,7 +372,7 @@ namespace oscairn
     // What an off plugin does (issue 477), stored per node and applied by the graph. Bypass with
     // trails (a series chain's default): what reaches it passes around it, it gets silence as its
     // input, and its tail rings out on top. Bypass, no trails: what reaches it passes around and its
-    // output is cut at once. Silent (a split lane's, a bus or send's, a user wire branch's default):
+    // output is cut at once, over the engine's 5 ms fade. Silent (a split lane's, a bus or send's, a user wire branch's default):
     // nothing passes and its tail rings out. An empty lane stays a dry path.
     enum class OffMode { BypassTrails, BypassNoTrails, Silent };
     inline constexpr std::array<const char*, 3> offModeNames{"bypassTrails", "bypassNoTrails", "silent"};
