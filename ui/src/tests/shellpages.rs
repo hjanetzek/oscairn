@@ -383,9 +383,17 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
     f.reply(&r, json!({"result": {"text": "0.25"}}));
     assert_eq!(ui.get_screen(), 7);
     f.screen.frame();
-    f.screen.frame();
+    // Part Edit's chain tiles draw the part's meters (issue #531): while they show, the page asks them, and
+    // silent answers let the asking sleep after the quiet window, as the Parts list's do.
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        slint::platform::update_timers_and_animations();
+        while let Some(r) = f.engine.try_request(Duration::from_millis(20)) {
+            assert_eq!(r["method"], "parts.meters", "nothing but the meters is asked at rest");
+            f.reply(&r, json!({"result": {"meters": []}}));
+        }
+    }
     assert_eq!(f.screen.frame(), None, "nothing is drawn at rest");
-    std::thread::sleep(Duration::from_millis(1200));
     assert!(f.engine.try_request(Duration::from_millis(500)).is_none(), "nothing is asked at rest");
     assert_eq!(f.screen.frame(), None, "nothing is drawn at rest after the timers ran");
     // An unchanged params.changed (the engine's echo of a value the page already shows) costs nothing.

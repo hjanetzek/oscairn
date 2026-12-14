@@ -1155,8 +1155,9 @@ impl App {
                 // Part Edit's tiles draw the meters the Parts list asks: its column takes them too.
                 if matches!(r, parts::Request::Meters) && self.part_edit_shown() {
                     if let Ok(answer) = &result {
-                        self.edit.meters(answer);
-                        self.edit_shown();
+                        if self.edit.meters(answer) {
+                            self.edit_shown();
+                        }
                     }
                 }
                 if self.on_parts(|p| p.reply(r, result)) {
