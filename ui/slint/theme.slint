@@ -184,6 +184,10 @@ export global Theme {
     out property <length> icon: 24px;
     out property <length> meter-width: 7px;
     out property <length> meter-pitch: 10px;
+    // A chain tile's and a Parts row's kind stripe (partedit.slint, parts.slint), its width the tile's stripe's, and
+    // the thickness of the level bar at a tile's foot (the mockup's thin bar, #531's part-v4.png).
+    out property <length> stripe: 4px;
+    out property <length> level-bar: 2px;
     // A wait's bar (loading.slint): its thickness, the share of its track the sweep covers, and the sweep's period.
     out property <length> loading-bar: 3px;
     out property <float> loading-segment: 0.3;
@@ -284,6 +288,11 @@ export global Theme {
     // A mark's corner (mute, solo): round, or the radius (at most 6 px and .28 of the side).
     pure public function mark-radius(side: length) -> length {
         return marks == MarkStyle.round ? side / 2 : min(min(6px, side * 0.28), radius);
+    }
+    // A chain tile's stripe and a Parts row's, by what it is (partedit.slint's EditTile.kind and a Parts row's
+    // stripe): 0 PART, 1 an instrument, 2 an effect, 3 notes and the rest, 4 a send, 5 "+ Add".
+    pure public function kind-color(kind: int) -> color {
+        return kind == 1 ? accent : kind == 2 ? positive : kind == 4 ? wire-audio : kind == 0 ? text : kind == 5 ? border : wire-notes;
     }
 }
 
