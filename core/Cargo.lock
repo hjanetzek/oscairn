@@ -354,6 +354,7 @@ dependencies = [
  "libc",
  "oscairn-clap-host",
  "oscairn-engine-core",
+ "oscairn-layout",
  "oscairn-package",
  "regex",
  "rusqlite",
@@ -372,6 +373,10 @@ dependencies = [
  "oscairn-package",
  "serde_json",
 ]
+
+[[package]]
+name = "oscairn-layout"
+version = "0.1.0"
 
 [[package]]
 name = "oscairn-package"

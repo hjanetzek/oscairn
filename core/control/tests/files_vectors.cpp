@@ -7,10 +7,14 @@
 // cases and must give the same bytes (core/control/rust/tests/files_vectors.rs), so the vectors
 // stay as the C++'s behavior once its readers are deleted.
 //
+// Layout files (op "layout") are read against the parameter sets of layout-params.json, recorded from
+// the UI's parameter lists; layouts-drawn.txt holds what the UI's old reader drew of each.
+//
 // oscairn-files-vectors-test <folder>: checks the vectors in <folder> are what the C++ gives now.
 // --record <folder>: writes them.
 #include "oscairn/assets.h"
 #include "oscairn/item_types.h"
+#include "oscairn/layout.h"
 #include "oscairn/library.h"
 #include "oscairn/setlist.h"
 #include "oscairn/signing.h"
@@ -25,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <random>
 #include <set>
@@ -201,6 +206,8 @@ namespace
     struct Case { std::string op, format, in; size_t pad = 0; bool needId = true; std::string seed = {}; size_t target = 0; int change = -1; };
 
     fs::path scratch;
+    fs::path folder; // the vectors'
+
     std::string slurp(const fs::path& f) { std::ifstream in(f, std::ios::binary); std::ostringstream s; s << in.rdbuf(); return s.str(); }
     void put(const fs::path& f, const std::string& text) { fs::create_directories(f.parent_path()); std::ofstream(f, std::ios::binary) << text; }
     // A file only this user may read, as a key must be.
@@ -260,6 +267,184 @@ namespace
         if(!v || v->type != json_type_number) return 0;
         const auto* n = static_cast<const json_number_s*>(v->payload);
         return std::stoll(std::string(n->number, n->number_size));
+    }
+    // ---- layout files: the parameter sets they are read against, and the documents
+
+    std::map<std::string, std::vector<Control::ParamInfo>> layoutParams;
+    void loadLayoutParams()
+    {
+        std::ifstream in(folder / "layout-params.json", std::ios::binary);
+        const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(body.data(), body.size()), &std::free};
+        if(!doc || doc->type != json_type_object) throw std::logic_error("layout-params.json is not a JSON object");
+        for(auto* set = static_cast<const json_object_s*>(doc->payload)->start; set; set = set->next)
+        {
+            auto& ps = layoutParams[std::string(set->name->string, set->name->string_size)];
+            for(V v : elements(set->value))
+            {
+                Control::ParamInfo p;
+                p.id = uint32_t(integer(detail::member(v, "id")));
+                p.name = text(detail::member(v, "name"));
+                p.module = text(detail::member(v, "module"));
+                const auto field = text(detail::member(v, "field"));
+                p.field = fieldNamed(field);
+                if(!field.empty() && !p.field) throw std::logic_error("layout-params.json: no field " + field);
+                p.index = uint32_t(integer(detail::member(v, "index")));
+                p.stepped = detail::member(v, "stepped")->type == json_type_true;
+                p.view = uint32_t(integer(detail::member(v, "view")));
+                ps.push_back(p);
+            }
+        }
+    }
+    // A file of the repository, its line ends as committed (a Windows checkout may give them carriage returns).
+    std::string repoFile(const std::string& rel)
+    {
+        std::string text = slurp(folder / "../../../.." / rel);
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    }
+    // layout_check.cpp's layout of every element, against its FM-like parameters (the set "check").
+    std::string checkLayout()
+    {
+        return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":960,"height":560},"grid":{"columns":12,"rows":8}},)"
+               R"("logo":"ui/fm.png","palette":{"accent":"#d2e026"},)"
+               R"("pages":[{"id":"patch","title":"Patch","elements":[)"
+               R"({"element":"view","label":"Algorithm","name":"fm"},)"
+               R"({"element":"knob","label":"Output","parameter":{"module":"Master","field":"","index":0},)"
+               R"("visible":{"parameter":{"module":"Master","field":"","index":0},"value":1}},)"
+               R"({"element":"label","label":"Output is sent to the main port","text":"Output is sent to the main port"},)"
+               R"({"element":"image","label":"logo","source":"ui/fm.png"})"
+               R"(]},{"id":"operators","title":"Operators","elements":[)"
+               R"({"element":"table","id":"ops","label":"Operators","rows":8,"place":{"x":0,"y":0,"w":6,"h":8},)"
+               R"("columns":[{"label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
+               R"({"label":"Ratio","parameter":{"module":"OP{i}","field":"ratio","index":"{i}"}}]},)"
+               R"({"element":"detail","id":"op-detail","label":"Selected operator","from":"ops","place":{"x":6,"y":0,"w":6,"h":8},)"
+               R"("visible":{"table":"ops","rows":[1,2,3,4,5,6]},"elements":[)"
+               R"({"element":"slider","label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
+               R"({"element":"drawbar","label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
+               R"({"element":"switch","label":"Attack","parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]})"
+               R"(]}]})";
+    }
+    // The elements added since (#531): headings at their cells, a stepper, ranges by field and by id, a button with its
+    // icon, rules by a value and by a table's row, a detail with a range, views, on a grid of its own (the set "widgets").
+    std::string widgetsLayout()
+    {
+        return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"compact","min":{"width":300.5,"height":150},"grid":{"columns":6,"rows":4}},"name":"W","pages":[)"
+               R"({"id":"a","title":"Widgets","elements":[)"
+               R"({"element":"label","text":"Top","place":{"x":0,"y":0,"w":6,"h":1}},)"
+               R"({"element":"label","label":"Keys"},)"
+               R"({"element":"stepper","label":"Transpose","parameter":{"module":"Part","field":"","index":0},"place":{"x":0,"y":1,"w":2,"h":1}},)"
+               R"({"element":"range","label":"Keys","parameter":{"module":"Part/Keys","field":"keyLow","index":1},"high":{"module":"Part/Keys","field":"keyHigh","index":1},"place":{"x":2,"y":1,"w":4,"h":1}},)"
+               R"({"element":"range","parameter":{"module":"Part/Keys","field":"velocityLow","index":"1"},"high":{"id":5}},)"
+               R"({"element":"button","label":"","icon":"power","parameter":{"id":6},"visible":{"parameter":{"id":7},"value":0.5}},)"
+               R"({"element":"button","parameter":{"module":"Part","index":1}},)"
+               R"({"element":"table","id":"ops","label":"Operators","rows":3,"columns":[{"label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},{"parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]},)"
+               R"({"element":"knob","parameter":{"id":8},"visible":{"table":"ops","rows":[1,3]}},)"
+               R"({"element":"detail","from":"ops","elements":[{"element":"slider","label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
+               R"({"element":"range","label":"Zone","parameter":{"module":"Z{i}","field":"keyLow","index":"{i}"},"high":{"module":"Z{i}","field":"keyHigh","index":"{i}"},"visible":{"table":"ops","rows":[2]}},)"
+               R"({"element":"label","text":"x"}]},)"
+               R"({"element":"view","name":"envelope","label":"Env"},)"
+               R"({"element":"view","name":"keymap"},)"
+               R"({"element":"view","name":"waveform"},)"
+               R"({"element":"image","source":"x.png"})"
+               R"(]},{"title":"Two","elements":[{"element":"list","parameter":{"id":9}}]}]})";
+    }
+    // Hostile layouts: what the generic hostile texts do not reach (limits, number forms, a key twice, nesting).
+    std::vector<std::pair<std::string, std::string>> layoutCases()
+    {
+        const std::string head = R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[)";
+        const std::string tail = "]}]}";
+        const auto knob = [](const std::string& ref) { return R"({"element":"knob","parameter":)" + ref + "}"; };
+        const std::string ops = R"({"element":"table","id":"t","rows":8,"columns":[{"parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]})";
+        std::vector<std::pair<std::string, std::string>> out;
+        const auto add = [&](const std::string& set, const std::string& elements) { out.push_back({set, head + elements + tail}); };
+        for(const char* index : {R"("")", R"(" 0")", R"("+0")", R"("-0")", R"("0 ")", R"("00")", R"("0x0")", "0.0", "-0", "0e0", R"("99999999999999999999")", R"("-1")", R"("\u0000")"})
+            add("check", knob(std::string(R"({"module":"Master","field":"","index":)") + index + "}"));
+        for(const char* id : {"0", "1", "1.0", "1e0", "-1", "4294967295", "4294967296", "1.5", "1e300", "-0"})
+            add("check", knob(std::string(R"({"id":)") + id + "}"));
+        add("check", knob(R"({"module":"OP{i}","field":"operatorLevel","index":"{i}"})"));
+        add("check", knob(R"({"module":"Master","field":"level9","index":0})"));
+        add("check", knob(R"({"module":"Master","field":"Attack","index":0})"));
+        add("check", knob(R"({"module":"Master","field":null,"index":0})"));
+        add("check", knob(R"({"module":"Master","index":true})"));
+        add("check", knob(R"({"field":"","index":0})"));
+        add("check", knob(R"({"module":")" + std::string(256, 'm') + R"(","field":"","index":0})"));
+        add("check", knob(R"({"module":")" + std::string(257, 'm') + R"(","field":"","index":0})"));
+        add("check", knob(R"({"module":"Master","field":"","index":0,"module":"OP1"})"));
+        add("check", R"({"element":"knob","element":"slider","parameter":{"module":"Master","field":"","index":0}})");
+        add("check", R"({"element":"knob","label":"A","label":"B","parameter":{"module":"Master","field":"","index":0}})");
+        // Tables: rows in every number form, more rows than parameters, a column without {i}, none at all, ids twice.
+        for(const char* rows : {"1", "8", "9", "0", "-1", "2.0", "1e1", "2.5", "1e300", "100000", R"("8")"})
+            add("check", std::string(R"({"element":"table","id":"t","rows":)") + rows + R"(,"columns":[{"parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]})");
+        add("check", R"({"element":"table","id":"t","rows":100000,"columns":[{"parameter":{"module":"Master","field":"","index":"{i}"}}]})");
+        add("check", R"({"element":"table","id":"t","rows":100000,"columns":[]})");
+        add("check", R"({"element":"table","rows":3,"columns":[{"label":"L","parameter":{"module":"OP{i}","field":"ratio","index":"{i}"}}]})");
+        add("check", ops + "," + ops);
+        add("check", R"({"element":"table","id":"t","columns":[]})");
+        add("check", R"({"element":"table","id":"t","rows":"8","columns":[]})");
+        add("check", R"({"element":"table","id":"t","rows":8,"columns":[1]})");
+        add("check", R"({"element":"table","id":"t","rows":8,"columns":[{"label":"L","width":1,"parameter":{"id":1}}]})");
+        // A detail before its table, after it, on a table of 64 rows and of 65, and a detail inside a detail.
+        const std::string detail = R"({"element":"detail","from":"t","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"ratio","index":"{i}"}}]})";
+        add("check", detail + "," + ops);
+        add("check", ops + "," + detail);
+        add("check", R"({"element":"detail","from":"t","elements":{}},)" + ops);
+        add("check", R"({"element":"detail","from":1,"elements":[]},)" + ops);
+        add("check", R"({"element":"detail","elements":[]},)" + ops);
+        for(const char* rows : {"64", "65"})
+            add("check", std::string(R"({"element":"table","id":"t","rows":)") + rows + R"(,"columns":[]},{"element":"detail","from":"t","elements":[{"element":"knob","parameter":{"id":1}}]})");
+        add("check", ops + R"(,{"element":"detail","from":"t","elements":[)" + detail + "]}");
+        add("check", ops + R"(,{"element":"detail","from":"t","elements":[{"element":"detail","from":"t","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"zz","index":"{i}"}}]}]})");
+        add("check", ops + R"(,{"element":"detail","from":"t","elements":[{"element":"knob","visible":{"parameter":{"module":"OP{i}","field":"ratio","index":"{i}"},"value":1},"parameter":{"id":1}}]})");
+        // Visibility rules: rows in every number form, a table on no page, both forms, neither.
+        for(const char* rows : {"[1]", "[8]", "[9]", "[0]", "[1.0]", R"(["1"])", "[]", "1", "[-0]", "[1e0]"})
+            add("check", ops + R"(,{"element":"label","visible":{"table":"t","rows":)" + rows + "}}");
+        add("check", ops + R"(,{"element":"label","visible":{"table":"t","rows":[1],"parameter":{"id":1},"value":1}})");
+        add("check", R"({"element":"label","visible":{}})");
+        add("check", R"({"element":"label","visible":{"parameter":{"id":1}}})");
+        add("check", R"({"element":"label","visible":{"parameter":{"id":1},"value":"1"}})");
+        add("check", R"({"element":"label","visible":[]})");
+        // Places: every number form, at the edges of the grid and past them.
+        for(const char* place : {R"({"x":0,"y":0,"w":12,"h":8})", R"({"x":0,"y":0,"w":13,"h":1})", R"({"x":11.0,"y":7,"w":1,"h":1})", R"({"x":-0,"y":0,"w":1,"h":1})",
+                                 R"({"x":0.5,"y":0,"w":1,"h":1})", R"({"x":0,"y":0,"w":1})", R"({"x":0,"y":0,"w":1,"h":1,"d":1})", R"([])", R"({"x":"0","y":0,"w":1,"h":1})",
+                                 R"({"x":1e300,"y":0,"w":1,"h":1})", R"({"x":-1,"y":0,"w":1,"h":1})"})
+            add("check", std::string(R"({"element":"label","text":"L","place":)") + place + "}");
+        // Elements: kinds, icons, views, images, ranges and buttons on the wrong parameters.
+        for(const char* e : {R"({"element":"stepper","parameter":{"id":1}})", R"({"element":"button","icon":"edit","parameter":{"id":1}})", R"({"element":"button","icon":5,"parameter":{"id":1}})",
+                             R"({"element":"view","name":"waveform"})", R"({"element":"view","name":5})", R"({"element":"view"})", R"({"element":"image","source":""})", R"({"element":"image","source":1})",
+                             R"({"element":"image"})", R"({"element":"range","parameter":{"id":2},"high":{"id":2}})", R"({"element":"range","parameter":{"id":2},"high":{"id":3}})",
+                             R"({"element":"range","high":{"id":3}})", R"({"element":"range","parameter":{"id":2},"high":5})", R"({"element":"Knob","parameter":{"id":1}})", R"({"element":""})",
+                             R"({})", R"(1)", R"(null)", R"({"element":"label","text":5,"label":["x"]})"})
+            add("check", e);
+        // The document around: screens, grids, sizes, pages.
+        const std::string screen = R"({"format":"oscairn.layout","version":1,"screen":)";
+        const std::string pages = R"(,"pages":[{"elements":[]}]})";
+        for(const char* sc : {R"({"mode":"full","min":{"width":1,"height":1},"grid":{"columns":64,"rows":1}})", R"({"mode":"full","min":{"width":1,"height":1},"grid":{"columns":65,"rows":1}})",
+                              R"({"mode":"full","min":{"width":1,"height":1},"grid":{"columns":0,"rows":1}})", R"({"mode":"full","min":{"width":1,"height":1},"grid":{"columns":2.0,"rows":1}})",
+                              R"({"mode":"full","min":{"width":1,"height":1},"grid":{"columns":2}})", R"({"mode":"full","min":{"width":1,"height":1},"grid":[]})", R"({"mode":"full","min":{"width":0.5,"height":1}})",
+                              R"({"mode":"full","min":{"width":1e400,"height":1}})", R"({"mode":"full","min":{"width":"1","height":1}})", R"({"mode":"full","min":{"width":1}})", R"({"mode":"full","min":[]})",
+                              R"({"mode":"full"})", R"({"mode":"wide","min":{"width":1,"height":1}})", R"({"mode":1,"min":{"width":1,"height":1}})", R"({"min":{"width":1,"height":1}})", R"([])",
+                              R"({"mode":"full","min":{"width":1,"height":1,"depth":1}})", R"({"mode":"compact","min":{"width":1.25,"height":3e2}})"})
+            out.push_back({"check", screen + sc + pages});
+        for(const char* d : {R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[]})", R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}}})",
+                             R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[1]})", R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{}]})",
+                             R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[],"x":1}]})",
+                             R"({"format":"oscairn.layout","version":1.0,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[]}]})",
+                             R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[]}]})",
+                             R"({"format":"oscairn.layouts","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[]}]})",
+                             R"({"version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[]}]})",
+                             R"({"format":"oscairn.layout","format":"x","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"elements":[]}]})",
+                             R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"title":5,"elements":[{"element":"knob","parameter":{"id":1}}]}]})"})
+            out.push_back({"check", d});
+        // Nesting at the preflight's limit of 40 and one past it.
+        for(size_t depth : {34, 35})
+        {
+            std::string deep = head;
+            for(size_t i = 0; i < depth; ++i) deep += "[";
+            for(size_t i = 0; i < depth; ++i) deep += "]";
+            out.push_back({"check", deep + tail});
+        }
+        return out;
     }
     int64_t stampOf(const fs::path& f)
     {
@@ -519,6 +704,7 @@ namespace
                 const auto add = attempt([&] { addItemType(added); removeItemType(added.id); return std::string("added"); });
                 return typeDump(t) + "\nadd: " + add + "\ndeclared by " + owner + ": " + attempt([&] { return typeDump(readDeclaredType(in, owner)); });
             });
+        if(c.op == "layout") return layoutError(in, "layout.json", layoutParams.at(c.format));
         if(c.op == "info") return attempt([&] { return infoJson(readInfo(std::string_view(in), c.format, c.needId)); });
         if(c.op == "setlist")
             return attempt([&] { const auto s = readSetlist(in); return setlistJson(s) + "\n" + join(setlistPerformances(s)); });
@@ -932,6 +1118,20 @@ namespace
                 out.push_back({"setlist", "", e});
             }
         }
+        // Layout files: every fixture in the repository whole and cut, and two seeds covering every element, changed value by value.
+        all("layout", "check", "layout-check", checkLayout());
+        all("layout", "widgets", "layout-widgets", widgetsLayout());
+        all("layout", "gain", "layout-gain", repoFile("sdk/rust/examples/gain/Layouts/gain.json"));
+        for(const auto& [set, file] : std::vector<std::pair<std::string, std::string>>{{"fm", "ui/tests/fixtures/fm-layout.json"}, {"fm", "ui/tests/fixtures/fm-layout-compact.json"},
+                                                                                       {"organ", "ui/tests/fixtures/organ-layout.json"}, {"organ", "ui/tests/fixtures/organ-layout-compact.json"},
+                                                                                       {"part10", "ui/layouts/part.json"}, {"part12", "ui/layouts/part.json"}})
+        {
+            const auto text = repoFile(file);
+            if(text.empty()) throw std::logic_error("cannot read " + file);
+            out.push_back({"layout", set, text});
+            for(auto& h : hostile(text)) out.push_back({"layout", set, std::move(h)});
+        }
+        for(auto& [set, text] : layoutCases()) out.push_back({"layout", set, std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         for(auto& [type, answer] : extractedCases()) out.push_back({"extracted", type, std::move(answer)});
         // An answer at its size limit, then over it.
@@ -967,6 +1167,9 @@ int main(int argc, char** argv)
     const bool record = argc == 3 && std::string(argv[1]) == "--record";
     if(argc != 2 && !record) { std::fprintf(stderr, "usage: %s [--record] <vectors folder>\n", argv[0]); return 2; }
     const fs::path file = fs::path(argv[argc - 1]) / "files.txt";
+    folder = fs::path(argv[argc - 1]);
+    try { loadLayoutParams(); }
+    catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     scratch = fs::temp_directory_path() / ("oscairn-files-vectors-" + std::to_string(std::random_device{}()));
     fs::create_directories(scratch);
     std::string all;
