@@ -250,7 +250,10 @@ Step 3 (2026-11-09):
   made: its saved state names `user/<hash>/made.wav`, and the Performance opens with the made
   file deleted.
   A file to copy is refused over 512 MiB, or when the copy would leave the user library's disk
-  under 256 MiB free; a plugin worker may name only a file in the temporary folder (2026-12-14).
+  under 256 MiB free; a plugin worker may name only a plain file (no link, folder or FIFO) in the
+  temporary folder, which is always copied, never referenced in place: the engine opens it once,
+  checks what it opened, and hashes and copies through that one descriptor
+  (`AssetResolver::createOpened`), refusing it when it changes while read (2026-12-14).
 - **LV2:** with a store, `state:mapPath`'s `abstract_path` turns each file the state names into an
   asset reference through `create`, stored under the abstract name
   `oscairn-assets/<first 16 hex digits>/<file name>` and listed in `assets.tsv` beside `state.ttl`;

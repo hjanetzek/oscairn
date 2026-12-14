@@ -506,6 +506,48 @@ namespace oscairn::assets
         return import(path);
     }
 
+    Ref Store::createOpened(int file, const std::string& name)
+    {
+        std::lock_guard lock(mutex_);
+        if(name.empty() || !plain(name) || name.size() > 255 || name.find('/') != std::string::npos) fail("unsupported file name: " + name);
+#ifdef _WIN32
+        const auto length = [file] { return int64_t(_filelengthi64(file)); }; // a regular file, its writers shut out: the caller's open
+#else
+        const auto length = [file] { struct stat at{}; return ::fstat(file, &at) == 0 && S_ISREG(at.st_mode) ? int64_t(at.st_size) : int64_t(-1); };
+#endif
+        const auto size = length();
+        if(size < 0) fail("not a regular file: " + name);
+        if(uint64_t(size) > maxCreatedBytes) fail("file too large for the user library (over 512 MiB): " + name);
+        auto& library = user(); std::error_code ec;
+        const auto room = fs::space(library.path, ec).available;
+        if(ec || uint64_t(size) > room || room - uint64_t(size) < (uint64_t(256) << 20)) fail("not enough room for " + name);
+        // One pass through the descriptor, hashed as it is copied, never past the size it had: a file that changes while it
+        // is read is refused.
+        fs::create_directories(root() / "store");
+        const auto partial = root() / "store" / ("." + randomId() + ".partial"); // swept if left
+        struct Gone { fs::path p; ~Gone() { std::error_code e; if(!p.empty()) fs::remove(p, e); } } gone{partial};
+        Sha256 hash; std::vector<char> buffer(1 << 20);
+        {
+            std::ofstream out(partial, std::ios::binary); if(!out) fail("cannot write " + partial.string());
+            for(uint64_t at = 0; at < uint64_t(size);)
+            {
+                const auto n = ::pread(file, buffer.data(), size_t(std::min<uint64_t>(uint64_t(size) - at, buffer.size())), int64_t(at));
+                if(n < 0 && errno == EINTR) continue;
+                if(n <= 0 || length() != size) fail("the file changed while it was read: " + name);
+                hash.add(buffer.data(), size_t(n)); out.write(buffer.data(), n); at += uint64_t(n);
+            }
+            if(::pread(file, buffer.data(), 1, size) != 0) fail("the file changed while it was read: " + name);
+            if(!out.flush()) fail("cannot write " + partial.string());
+        }
+        const auto sha = hash.hex();
+        const auto relative = sha.substr(0, 16) + "/" + name;
+        const auto target = fs::path(library.path) / relative;
+        if(!fs::exists(target)) { fs::create_directories(target.parent_path()); fs::rename(partial, target); gone.p.clear(); }
+        if(hashOf("user", library.path, relative) != sha) fail("imported copy does not match: " + name);
+        library.files = index("user").size();
+        return {"user", relative, sha};
+    }
+
     std::vector<Library> Store::libraries() const
     {
         std::lock_guard lock(mutex_); loaded_ = false; load();

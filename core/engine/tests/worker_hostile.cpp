@@ -3,7 +3,7 @@
 // A plugin worker is untrusted: what it writes into its shared block, the file under that block, its description and
 // its control replies must not crash, corrupt or hold the engine. Each case runs oscairn-protocol-hostile-worker in one
 // of its ways (OSCAIRN_TEST_WORKER_HOSTILE, hostile.rs) and checks the engine contains it.
-//   oscairn-worker-hostile-test HOSTILE-WORKER SYSEX-FIXTURE pools|truncate|channels|parameters|flood|trickle|drip|deaf|asset
+//   oscairn-worker-hostile-test HOSTILE-WORKER SYSEX-FIXTURE pools|truncate|channels|parameters|flood|trickle|drip|deaf|asset|assetgrow|assetfifo|assetlink
 #include <oscairn/plugin_host.h>
 #include <oscairn/assets.h>
 #include <chrono>
@@ -12,9 +12,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -122,6 +126,56 @@ namespace
         check(copies == 0, "asset: no copy of the huge file");
         check(p->failure().empty(), "asset: the worker kept running: " + p->failure());
     }
+
+    // A worker's file read once through the engine's own descriptor: grown after the check it is refused at once, not read
+    // to its new end; a FIFO swapped in does not hold the engine; a link swapped in is never followed, so a file outside
+    // the temporary folder is never copied.
+    void raced(const std::string& worker, const std::string& fixture, const std::string& way)
+    {
+        namespace fs = std::filesystem;
+        const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto temp = fs::temp_directory_path() / ("oscairn-hostile-" + way + "-" + stamp);
+        const auto secret = fs::current_path() / ("oscairn-hostile-secret-" + stamp); // outside the temporary folder
+        struct Gone { fs::path p, q; ~Gone() { std::error_code e; fs::remove_all(p, e); fs::remove(q, e); } } gone{temp, secret};
+        fs::create_directories(temp);
+        const auto name = temp / "made.wav", plain = temp / "plain.wav", fifo = temp / "fifo.wav";
+        std::string files;
+        if(way == "assetgrow") { std::ofstream(name).close(); fs::resize_file(name, uint64_t(128) << 20); files = name.string(); }
+        else
+        {
+            std::ofstream(plain) << "made";
+            std::ofstream(secret) << "secret " << stamp;
+#ifndef _WIN32
+            if(way == "assetfifo") check(::mkfifo(fifo.c_str(), 0600) == 0, way + ": the FIFO made");
+#endif
+            files = name.string() + "\n" + plain.string() + "\n" + (way == "assetfifo" ? fifo : secret).string();
+        }
+#ifdef _WIN32
+        _putenv_s("OSCAIRN_TEST_HOSTILE_ASSETS", files.c_str());
+#else
+        setenv("OSCAIRN_TEST_HOSTILE_ASSETS", files.c_str(), 1);
+#endif
+        oscairn::assets::Store store(temp / "store");
+        auto p = oscairn::loadPluginInWorker(worker, fixture, echo, 48000, frames, oscairn::ProcessingMode::Offline);
+        p->setAssets(&store);
+        const auto began = std::chrono::steady_clock::now();
+        std::string text;
+        try { text = p->parameterText(0, 0); } catch(const std::exception& e) { text = e.what(); }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        check(seconds < 10, way + ": the requests ended after " + std::to_string(seconds) + " s: " + text);
+        std::fprintf(stderr, "%s: %s (%.2f s)\n", way.c_str(), text.c_str(), seconds);
+        if(way == "assetgrow") check(text.find("changed") != std::string::npos || text.find("in use") != std::string::npos || text.find("still open") != std::string::npos, way + ": the grown file refused: " + text);
+        else check(text.rfind("made ", 0) == 0, way + ": the worker's count: " + text);
+        std::ifstream in(secret); const std::string secretText((std::istreambuf_iterator<char>(in)), {});
+        for(const auto& f : fs::recursive_directory_iterator(temp / "store"))
+        {
+            if(!f.is_regular_file()) continue;
+            check(f.file_size() <= (uint64_t(128) << 20), way + ": no copy past the file's size: " + f.path().string());
+            std::ifstream copy(f.path(), std::ios::binary); const std::string bytes((std::istreambuf_iterator<char>(copy)), {});
+            check(secretText.empty() || bytes != secretText, way + ": the file outside never copied: " + f.path().string());
+        }
+        check(p->failure().empty(), way + ": the worker kept running: " + p->failure());
+    }
 }
 
 int main(int argc, char** argv)
@@ -139,6 +193,7 @@ int main(int argc, char** argv)
         else if(way == "channels" || way == "parameters") refused(worker, fixture, way);
         else if(way == "flood" || way == "trickle" || way == "drip" || way == "deaf") bounded(worker, fixture, way);
         else if(way == "asset") asset(worker, fixture);
+        else if(way == "assetgrow" || way == "assetfifo" || way == "assetlink") raced(worker, fixture, way);
         else { std::fprintf(stderr, "unknown way %s\n", way.c_str()); return 2; }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }

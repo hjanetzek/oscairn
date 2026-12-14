@@ -21,7 +21,11 @@
 //!   drip: a parameter's text asked, a memory reservation asked of the engine after every 700 ms of busy work, without end;
 //!   deaf: a parameter's text asked, memory reservations sent without end and the engine's answers never read;
 //!   asset: a parameter's text asked, each file of OSCAIRN_TEST_HOSTILE_ASSETS (one a line) asked to be made an asset,
-//!   the text the answers, a line each ("made" or the engine's reason).
+//!   the text the answers, a line each ("made" or the engine's reason);
+//!   assetgrow: as asset with its one file, held open and grown to 1 TiB (sparse) 10 ms after the request is sent;
+//!   assetfifo, assetlink: for 300 ms the file of the first line asked to be made an asset over and over, while a thread
+//!   puts at that name, by turns, the regular file of the second line and the third line's FIFO (fifo) or a link to the
+//!   third line's file (link); the text "made N refused M" (POSIX only).
 use super::{Shared, MAX_CONTEXTS, MAX_VOICE_NOTES};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 
@@ -42,6 +46,11 @@ pub const TRICKLE: u8 = 6;
 pub const DRIP: u8 = 7;
 pub const DEAF: u8 = 8;
 pub const ASSET: u8 = 9;
+pub const ASSET_GROW: u8 = 10;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const ASSET_FIFO: u8 = 11;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const ASSET_LINK: u8 = 12;
 static MODE: AtomicU8 = AtomicU8::new(0);
 static POOL_AT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)]; // the true offsets, put back before each block
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -62,7 +71,7 @@ pub fn read_stall() {
 
 /// OSCAIRN_TEST_WORKER_HOSTILE, read before anything starts.
 pub fn read_mode() {
-    let ways = ["", "pools", "truncate", "channels", "parameters", "flood", "trickle", "drip", "deaf", "asset"];
+    let ways = ["", "pools", "truncate", "channels", "parameters", "flood", "trickle", "drip", "deaf", "asset", "assetgrow", "assetfifo", "assetlink"];
     let v = std::env::var("OSCAIRN_TEST_WORKER_HOSTILE").unwrap_or_default();
     MODE.store(ways.iter().position(|w| *w == v).unwrap_or(0) as u8, Relaxed);
 }
@@ -158,4 +167,39 @@ pub unsafe fn after_block<const H: u8>(s: *mut Shared) {
         s.inputChannels = u32::MAX / 2;
         s.outputChannels = u32::MAX / 2;
     }
+}
+
+/// The assets ways' meddling beside the requests, until the returned flag is set: ASSET_GROW grows `files[0]` (held open
+/// from now) after 10 ms; ASSET_FIFO and ASSET_LINK put at `files[0]` by turns a link of `files[1]` and a link of the FIFO
+/// `files[2]`, or a symbolic link to `files[2]`.
+pub fn meddle(way: u8, files: &[&str]) -> (std::sync::Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let done = stop.clone();
+    let thread = match way {
+        ASSET_GROW => {
+            let file = std::fs::OpenOptions::new().write(true).open(&files[0]).ok();
+            Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if let Some(f) = &file {
+                    let _ = f.set_len(1 << 40);
+                }
+                while !done.load(Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1)); // held open until the requests end
+                }
+            }))
+        }
+        #[cfg(unix)]
+        ASSET_FIFO | ASSET_LINK => Some(std::thread::spawn(move || {
+            let (name, staged) = (&files[0], format!("{}.next", files[0]));
+            while !done.load(Relaxed) {
+                let _ = std::fs::hard_link(&files[1], &staged);
+                let _ = std::fs::rename(&staged, name);
+                let _ = if way == ASSET_FIFO { std::fs::hard_link(&files[2], &staged) } else { std::os::unix::fs::symlink(&files[2], &staged) };
+                let _ = std::fs::rename(&staged, name);
+            }
+        })),
+        _ => None,
+    };
+    (stop, thread)
 }

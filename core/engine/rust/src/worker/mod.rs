@@ -1226,6 +1226,31 @@ impl<const H: u8> Worker<H> {
                     .collect();
                 w.str(answers.join("\n").as_bytes());
             }
+            PARAMETER_TEXT if matches!(hostile::mode::<H>(), hostile::ASSET_GROW | hostile::ASSET_FIFO | hostile::ASSET_LINK) => {
+                let way = hostile::mode::<H>();
+                let files = std::env::var("OSCAIRN_TEST_HOSTILE_ASSETS").unwrap_or_default();
+                let files: Vec<&str> = files.split('\n').collect();
+                let (stop, thread) = hostile::meddle(way, &files);
+                let ask = || self.engine.ask(CREATE_ASSET, Writer::default().str(files[0].as_bytes()));
+                let answer = if way == hostile::ASSET_GROW {
+                    ask().map_or_else(|e| e, |_| "made".to_string())
+                } else {
+                    let (until, mut made, mut refused) = (sys::steady_ns() + 300_000_000, 0, 0);
+                    while sys::steady_ns() < until && made + refused < 20_000 {
+                        if ask().is_ok() {
+                            made += 1
+                        } else {
+                            refused += 1
+                        }
+                    }
+                    format!("made {made} refused {refused}")
+                };
+                stop.store(true, Relaxed);
+                if let Some(t) = thread {
+                    let _ = t.join();
+                }
+                w.str(answer.as_bytes());
+            }
             PARAMETER_TEXT => {
                 let id = r.u32().map_err(f)?;
                 w.str(&host.parameter_text(id, r.f64().map_err(f)?));
