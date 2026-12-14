@@ -520,6 +520,8 @@ component TabShape inherits Rectangle {
     // How far the box goes past the edge the tab's own part ends at: a vertical folder's selected piece reaches over it,
     // to the page it opens, and the ring stays round the tab's own part.
     in property <length> reach;
+    // A rail at the right of the page (RFC 0051 step 3): the box reaches past its left edge instead.
+    in property <bool> mirror;
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
     property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <length> inset: Theme.tab-pad;
@@ -575,25 +577,27 @@ component TabShape inherits Rectangle {
     // A column's folder tab is the whole box, selected or not (the column's gap is between them, VTabs, Rail): the
     // selected one reaches the rule and the page past it, the others stopping short of it at the rule's side.
     if !root.segmented && root.vertical: Rectangle {
-        x: root.selected ? root.inset : root.inset + root.back;
+        x: root.mirror ? (root.selected ? 0px : root.reach + Theme.hair) : root.selected ? root.inset : root.inset + root.back;
         y: 0px;
-        width: (root.selected ? parent.width : parent.width - root.reach - Theme.hair) - self.x;
+        width: (root.mirror ? parent.width - root.inset - (root.selected ? 0px : root.back) : root.selected ? parent.width : parent.width - root.reach - Theme.hair) - self.x;
         height: parent.height;
-        border-top-left-radius: Theme.inner(root.inset);
-        border-bottom-left-radius: Theme.inner(root.inset);
+        border-top-left-radius: root.mirror ? 0px : Theme.inner(root.inset);
+        border-bottom-left-radius: root.mirror ? 0px : Theme.inner(root.inset);
+        border-top-right-radius: root.mirror ? Theme.inner(root.inset) : 0px;
+        border-bottom-right-radius: root.mirror ? Theme.inner(root.inset) : 0px;
         background: root.selected ? Theme.tab-on : Theme.tab-off;
         border-width: root.selected || root.joined ? 0px : Theme.hair;
         border-color: Theme.rule;
     }
     if root.joined && !root.segmented && root.vertical && !root.selected: Rectangle {
-        x: root.inset + root.back;
+        x: root.mirror ? root.reach + Theme.hair : root.inset + root.back;
         y: 0px;
-        width: parent.width - root.reach - Theme.hair - self.x;
+        width: (root.mirror ? parent.width - root.inset - root.back : parent.width - root.reach - Theme.hair) - self.x;
         height: Theme.hair;
         background: Theme.rule;
     }
     Cursor {
-        x: 0px;
+        x: root.mirror ? root.reach : 0px;
         y: 0px;
         width: parent.width - root.reach;
         height: parent.height;
@@ -933,8 +937,9 @@ component RailItem inherits Rectangle {
     in property <float> fit: 1.0;
     // The room for the text across, and for it on one line.
     in property <length> inner;
-    // How far a folder's selected piece reaches past the rail's edge (this box is that much wider).
+    // How far a folder's selected piece reaches past the rail's edge (this box is that much wider), at its left when `mirror`.
     in property <length> reach;
+    in property <bool> mirror;
     callback clicked();
     callback reveal();
     property <length> size: Theme.small * root.fit;
@@ -955,10 +960,11 @@ component RailItem inherits Rectangle {
         cursor: root.cursor;
         vertical: true;
         reach: root.reach;
+        mirror: root.mirror;
     }
     // One line in the middle, or two meeting in it.
     Text {
-        x: (root.width - root.reach - root.inner) / 2;
+        x: (root.mirror ? root.reach : 0px) + (root.width - root.reach - root.inner) / 2;
         y: 0px;
         width: root.inner;
         height: root.one ? parent.height : parent.height / 2;
@@ -971,7 +977,7 @@ component RailItem inherits Rectangle {
         overflow: elide;
     }
     if !root.one: Text {
-        x: (root.width - root.reach - root.inner) / 2;
+        x: (root.mirror ? root.reach : 0px) + (root.width - root.reach - root.inner) / 2;
         y: parent.height / 2;
         width: root.inner;
         height: parent.height / 2;
@@ -984,7 +990,7 @@ component RailItem inherits Rectangle {
         overflow: elide;
     }
     TouchArea {
-        x: 0px;
+        x: root.mirror ? root.reach : 0px;
         y: 0px;
         width: parent.width - root.reach;
         height: parent.height;
@@ -1002,8 +1008,10 @@ component Rail inherits Rectangle {
     in property <string> heading;
     in property <int> current;
     in property <int> cursor;
-    // A folder's selected tab reaches this far past the rail's right edge, to the page it opens.
+    // A folder's selected tab reaches this far past the rail's right edge, to the page it opens (its left edge: `mirror`, a
+    // rail at the right of the page).
     in property <length> reach;
+    in property <bool> mirror;
     callback picked(int);
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
     property <bool> joined: Theme.tab-join == TabJoin.joined;
@@ -1050,7 +1058,7 @@ component Rail inherits Rectangle {
         background: root.segmented ? Theme.tab-off : Theme.surface;
     }
     if !root.segmented: Rectangle {
-        x: parent.width - Theme.hair;
+        x: root.mirror ? 0px : parent.width - Theme.hair;
         width: Theme.hair;
         background: Theme.rule;
     }
@@ -1064,7 +1072,7 @@ component Rail inherits Rectangle {
         size: Theme.small;
     }
     flick := Flickable {
-        x: 0px;
+        x: root.mirror ? -root.over-edge : 0px;
         y: root.head;
         width: parent.width + root.over-edge;
         height: root.room;
@@ -1078,6 +1086,7 @@ component Rail inherits Rectangle {
             label: l;
             inner: root.inner;
             reach: root.over-edge;
+            mirror: root.mirror;
             fit: root.fit;
             selected: i == root.current;
             cursor: i == root.cursor;
@@ -1121,6 +1130,8 @@ export component TabBar inherits Rectangle {
     in property <length> item: Theme.touch;
     in property <string> empty-name: "General";
     in property <bool> fill;
+    // A rail at the right of the page: its selected tab reaches left, to the page.
+    in property <bool> mirror;
     callback picked(int);
     // A rail says how much of the small type its labels got (1, or down to 0.7).
     callback fitted(float);
@@ -1157,19 +1168,23 @@ export component TabBar inherits Rectangle {
         current: root.current;
         cursor: root.cursor;
         reach: root.reach;
+        mirror: root.mirror;
         picked(i) => { root.picked(i); }
         fitted(f) => { root.fitted(f); }
     }
 }
 
-// Two levels: pages, and under each the page's tabs (none for a page with fewer than two), placed by the person's
-// setting (`Theme.tab-placement-setting`), else the theme's (`Theme.tab-placement`), else the screen's `context`: `top`
-// two strips stacked, the pages over the tabs, over the content; `side` two rails at the left, from the top of this
-// component to its bottom, the pages' and then the tabs', the content after them; `bottom` two strips docked flush along
-// the bottom, the pages' lowest and the tabs' over it; `auto` whichever of top and side leaves the content the larger
-// area at this size. This component is the whole of the screen below the bar; `reserve` is a height at the bottom the
-// content leaves free (a message), not the rails.
-// The content goes where the out properties say, in this component's own pixels.
+// Up to three levels: pages, under each the page's tabs (none for a page with fewer than two), and under a tab its own
+// (a layout file's nested pages, RFC 0051 step 3). The host places them by the person's setting
+// (`Theme.tab-placement-setting`), else the theme's (`Theme.tab-placement`), else the screen's `context`: `top` strips
+// stacked over the content, the pages' outermost; `side` rails at the left, from the top of this component to its
+// bottom, the pages' first, the content after them; `bottom` strips docked flush along the bottom, the pages' lowest;
+// `auto` whichever of top and side leaves the content the larger area at this size. A layout may place a level itself
+// (`page-place`, `tab-place`, `sub-place`: -1 the host's, 0 top, 1 left, 2 bottom, 3 right), over the setting; a level
+// it leaves to the host goes where the level over it went. Levels on one side stack, the first outermost; a declared
+// level whose side would leave the content less than half the surface across it falls back to the host's choice.
+// This component is the whole of the screen below the bar; `reserve` is a height at the bottom the content leaves free
+// (a message), not the rails. The content goes where the out properties say, in this component's own pixels.
 export component TabPages inherits Rectangle {
     in property <[string]> pages;
     in property <[TabLabel]> page-labels;
@@ -1181,23 +1196,34 @@ export component TabPages inherits Rectangle {
     in property <string> tab-heading;
     in property <int> tab;
     in property <int> tab-cursor: -1;
+    in property <[string]> subs;
+    in property <[TabLabel]> sub-labels;
+    in property <string> sub-heading;
+    in property <int> sub;
+    in property <int> sub-cursor: -1;
+    in property <int> page-place: -1;
+    in property <int> tab-place: -1;
+    in property <int> sub-place: -1;
     in property <length> reserve;
     // Where the screen puts the tabs when neither the person nor the theme says (RFC 0051): `bottom` in Part Edit's pane.
     in property <TabPlacement> context: TabPlacement.auto;
     callback page-picked(int);
     callback tab-picked(int);
+    callback sub-picked(int);
     // How much of the small type each rail's labels got: 1, or down to 0.7 (a rail the labels of which do not fit across).
     out property <float> pages-fit: 1.0;
     out property <float> tabs-fit: 1.0;
+    out property <float> subs-fit: 1.0;
     property <bool> has-pages: root.pages.length > 1;
     property <bool> has-tabs: root.tabs.length > 1;
+    property <bool> has-subs: root.subs.length > 1;
     // A rail's width: the theme's, or, where it is the only rail (the Library's, the Settings'), what its longest label needs
     // on one line (a word that cannot break, at the small type in bold, and the tab's padding each side) when that is more;
-    // at most a share of the width, beyond which the labels are shrunk and then cut as before. Two rails (a plugin's pages and
-    // tabs) keep the theme's width: their labels shrink alike.
+    // at most a share of the width, beyond which the labels are shrunk and then cut as before. Two rails or more (a plugin's
+    // pages and tabs) keep the theme's width: their labels shrink alike.
     property <length> across: 2 * (Theme.tab-pad + Theme.pad-tight);
-    out property <length> rail-need: max(pages-need.preferred-width, tabs-need.preferred-width);
-    out property <length> rail: root.has-pages && root.has-tabs ? root.base-rail : max(root.base-rail, min(root.rail-need + root.across, root.width * Theme.rail-label-share));
+    out property <length> rail-need: max(pages-need.preferred-width, tabs-need.preferred-width, subs-need.preferred-width);
+    out property <length> rail: root.levels > 1 ? root.base-rail : max(root.base-rail, min(root.rail-need + root.across, root.width * Theme.rail-label-share));
     pages-need := VerticalLayout {
         width: 0px;
         height: 0px;
@@ -1214,44 +1240,106 @@ export component TabPages inherits Rectangle {
             inner: 100000px;
         }
     }
-    property <length> rails: (root.has-pages ? root.rail : 0px) + (root.has-tabs ? root.rail : 0px) + (root.has-pages && root.has-tabs ? Theme.gap : 0px);
-    property <length> rows: (root.has-pages ? Theme.touch + Theme.gap : 0px) + (root.has-tabs ? Theme.touch + Theme.gap : 0px);
-    // The content's room in each placement, and the one that has more of it. A rail's selected tab reaches a margin
-    // past its edge (Rail's `reach`), so the content leaves a margin after the rails as well: the theme's margin
-    // between side-by-side areas, as the Library's sidebar and the Part's list leave it, and the selected tab does not
-    // touch the content.
-    property <length> side-x: root.rails > 0px ? root.rails + 2 * Theme.margin : Theme.margin;
-    property <length> side-w: max(0px, root.width - root.side-x - Theme.margin);
+    subs-need := VerticalLayout {
+        width: 0px;
+        height: 0px;
+        for l in root.sub-labels: RailNeed {
+            label: l;
+            inner: 100000px;
+        }
+    }
+    property <int> levels: (root.has-pages ? 1 : 0) + (root.has-tabs ? 1 : 0) + (root.has-subs ? 1 : 0);
+    // The host's choice between top and side (`auto`): the content's room each way, with every level placed so. A rail's
+    // selected tab reaches a margin past its edge (Rail's `reach`), so the content leaves a margin after the rails as well:
+    // the theme's margin between side-by-side areas, as the Library's sidebar and the Part's list leave it, and the selected
+    // tab does not touch the content. It chooses by the rails at the theme's own width, so that a label that asks for more
+    // room does not turn them into strips.
+    property <length> base-rail: min(Theme.rail-width, root.width * Theme.side-share);
+    property <length> base-rails: root.levels * root.base-rail + max(0, root.levels - 1) * Theme.gap;
+    property <length> base-side-w: max(0px, root.width - (root.base-rails > 0px ? root.base-rails + Theme.margin : Theme.margin) - Theme.margin);
     property <length> side-h: max(0px, root.height - 2 * Theme.margin - root.reserve);
     property <length> top-w: max(0px, root.width - 2 * Theme.margin);
-    property <length> top-h: max(0px, root.height - 2 * Theme.margin - root.reserve - root.rows);
-    // `auto` chooses by the rails at the theme's own width, so that a label that asks for more room does not turn them into strips.
-    property <length> base-rail: min(Theme.rail-width, root.width * Theme.side-share);
-    property <length> base-rails: (root.has-pages ? root.base-rail : 0px) + (root.has-tabs ? root.base-rail : 0px) + (root.has-pages && root.has-tabs ? Theme.gap : 0px);
-    property <length> base-side-w: max(0px, root.width - (root.base-rails > 0px ? root.base-rails + Theme.margin : Theme.margin) - Theme.margin);
+    property <length> top-h: max(0px, root.height - 2 * Theme.margin - root.reserve - root.levels * (Theme.touch + Theme.gap));
     out property <float> side-area: root.base-side-w / 1px * (root.side-h / 1px);
     out property <float> top-area: root.top-w / 1px * (root.top-h / 1px);
     property <TabPlacement> placed: Theme.tab-placement-setting != TabPlacement.auto ? Theme.tab-placement-setting : Theme.tab-placement != TabPlacement.auto ? Theme.tab-placement : root.context;
-    // 0 two strips, 1 two rails, 2 two strips along the bottom.
+    // The host's placement: 0 strips on top, 1 rails at the left, 2 strips along the bottom (the sides' numbers).
     out property <int> mode: root.placed == TabPlacement.bottom ? 2 : root.placed == TabPlacement.top ? 0 : root.placed == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
-    property <bool> side: root.mode == 1;
-    property <bool> bottom: root.mode == 2;
     // Along the bottom, docked flush (the Pane rule): each strip shorter than a row on top and sharing the whole width.
     property <length> strip-h: Theme.touch * 0.77;
-    property <length> pages-h: root.bottom && root.has-pages ? root.strip-h : 0px;
-    out property <length> bottom-h: root.pages-h + (root.bottom && root.has-tabs ? root.strip-h : 0px);
-    out property <length> content-x: root.side ? root.side-x : Theme.margin;
-    out property <length> content-y: root.side || root.bottom ? Theme.margin : Theme.margin + root.rows;
-    out property <length> content-width: root.side ? root.side-w : root.top-w;
-    out property <length> content-height: root.side ? root.side-h : root.bottom ? max(0px, root.height - 2 * Theme.margin - root.reserve - root.bottom-h) : root.top-h;
+    pure function rail-side(side: int) -> bool {
+        return side == 1 || side == 3;
+    }
+    // A declared level's side fits when the declared levels across that way leave the content at least half of it, and a
+    // rail gets the theme's width (a pane too narrow for that shrinks the host's rails, but takes no declared ones).
+    pure function declared(place: int, present: bool, rails: bool) -> int {
+        return present && place >= 0 && root.rail-side(place) == rails ? 1 : 0;
+    }
+    property <int> declared-rails: root.declared(root.page-place, root.has-pages, true) + root.declared(root.tab-place, root.has-tabs, true) + root.declared(root.sub-place, root.has-subs, true);
+    property <length> declared-rows: (root.declared(root.page-place, root.has-pages, false) + root.declared(root.tab-place, root.has-tabs, false) + root.declared(root.sub-place, root.has-subs, false)) * (Theme.touch + Theme.gap);
+    property <bool> rails-fit: root.width * Theme.side-share >= Theme.rail-width && root.width - root.declared-rails * (root.base-rail + Theme.gap) - 2 * Theme.margin >= root.width / 2;
+    property <bool> rows-fit: root.height - root.declared-rows - 2 * Theme.margin - root.reserve >= root.height / 2;
+    pure function fits(place: int) -> bool {
+        return place >= 0 && (root.rail-side(place) ? root.rails-fit : root.rows-fit);
+    }
+    // Each level's side: 0 top, 1 left, 2 bottom, 3 right.
+    out property <int> page-side: root.fits(root.page-place) ? root.page-place : root.mode;
+    out property <int> tab-side: root.fits(root.tab-place) ? root.tab-place : root.page-side;
+    out property <int> sub-side: root.fits(root.sub-place) ? root.sub-place : root.tab-side;
+    // What a level takes from its side: a strip on top its row and the gap, one along the bottom its docked height, a rail
+    // its width and the gap.
+    pure function take(present: bool, side: int) -> length {
+        return !present ? 0px : side == 0 ? Theme.touch + Theme.gap : side == 2 ? root.strip-h : root.rail + Theme.gap;
+    }
+    pure function on(present: bool, side: int, which: int) -> length {
+        return side == which ? root.take(present, side) : 0px;
+    }
+    // What the levels before each (outer to it) take from each side: top, left, bottom, right.
+    property <length> page-take: root.take(root.has-pages, root.page-side);
+    property <length> tab-take: root.take(root.has-tabs, root.tab-side);
+    property <length> sub-take: root.take(root.has-subs, root.sub-side);
+    pure function before(level: int, which: int) -> length {
+        return (level > 0 && root.page-side == which ? root.page-take : 0px) + (level > 1 && root.tab-side == which ? root.tab-take : 0px);
+    }
+    // The content's edges: margins inside the strips on top and the rails, the docked strips flush.
+    pure function inside(taken: length) -> length {
+        return taken > 0px ? taken - Theme.gap + 2 * Theme.margin : Theme.margin;
+    }
+    property <length> all-left: root.before(2, 1) + root.on(root.has-subs, root.sub-side, 1);
+    property <length> all-right: root.before(2, 3) + root.on(root.has-subs, root.sub-side, 3);
+    property <length> all-top: root.before(2, 0) + root.on(root.has-subs, root.sub-side, 0);
+    property <length> all-bottom: root.before(2, 2) + root.on(root.has-subs, root.sub-side, 2);
+    out property <length> bottom-h: root.all-bottom;
+    out property <length> content-x: root.inside(root.all-left);
+    out property <length> content-y: Theme.margin + root.all-top;
+    out property <length> content-width: max(0px, root.width - root.content-x - root.inside(root.all-right));
+    out property <length> content-height: max(0px, root.height - root.content-y - Theme.margin - root.reserve - root.all-bottom);
+    // A level's box, from what the levels outer to it take.
+    pure function box-x(side: int, level: int) -> length {
+        return side == 1 ? root.before(level, 1) : side == 3 ? root.width - root.before(level, 3) - root.rail : side == 0 ? root.inside(root.before(level, 1)) : root.before(level, 1) > 0px ? root.before(level, 1) - Theme.gap + Theme.margin : 0px;
+    }
+    pure function box-w(side: int, level: int) -> length {
+        return root.rail-side(side) ? root.rail : side == 0 ? root.width - root.box-x(side, level) - root.inside(root.before(level, 3)) : root.width - root.box-x(side, level) - (root.before(level, 3) > 0px ? root.before(level, 3) - Theme.gap + Theme.margin : 0px);
+    }
+    pure function box-y(side: int, level: int) -> length {
+        return side == 0 ? Theme.margin + root.before(level, 0) : side == 2 ? root.height - root.before(level, 2) - root.strip-h : root.before(level, 0) > 0px ? Theme.margin + root.before(level, 0) : 0px;
+    }
+    pure function box-h(side: int, level: int) -> length {
+        return side == 0 ? Theme.touch : side == 2 ? root.strip-h : root.height - root.box-y(side, level) - (root.before(level, 2) > 0px ? root.before(level, 2) + Theme.margin : 0px);
+    }
+    // A rail's selected tab reaches the next rail on its side, or the content's margin.
+    pure function reach(side: int, level: int) -> length {
+        return (level < 1 && root.has-tabs && root.tab-side == side) || (level < 2 && root.has-subs && root.sub-side == side) ? Theme.gap : Theme.margin;
+    }
     if root.has-pages: TabBar {
-        x: root.side || root.bottom ? 0px : Theme.margin;
-        y: root.bottom ? root.height - root.pages-h : root.side ? 0px : Theme.margin;
-        width: root.side ? root.rail : root.bottom ? root.width : root.width - 2 * Theme.margin;
-        height: root.side ? root.height : root.bottom ? root.pages-h : Theme.touch;
-        fill: root.bottom;
-        rail: root.side;
-        reach: root.has-tabs ? Theme.gap : Theme.margin;
+        x: root.box-x(root.page-side, 0);
+        y: root.box-y(root.page-side, 0);
+        width: root.box-w(root.page-side, 0);
+        height: root.box-h(root.page-side, 0);
+        fill: root.page-side == 2;
+        rail: root.rail-side(root.page-side);
+        mirror: root.page-side == 3;
+        reach: root.reach(root.page-side, 0);
         names: root.pages;
         labels: root.page-labels;
         heading: root.page-heading;
@@ -1261,13 +1349,14 @@ export component TabPages inherits Rectangle {
         fitted(f) => { root.pages-fit = f; }
     }
     if root.has-tabs: TabBar {
-        x: root.side ? (root.has-pages ? root.rail + Theme.gap : 0px) : root.bottom ? 0px : Theme.margin;
-        y: root.bottom ? root.height - root.bottom-h : root.side ? 0px : Theme.margin + (root.has-pages ? Theme.touch + Theme.gap : 0px);
-        width: root.side ? root.rail : root.bottom ? root.width : root.width - 2 * Theme.margin;
-        height: root.side ? root.height : root.bottom ? root.strip-h : Theme.touch;
-        fill: root.bottom;
-        rail: root.side;
-        reach: Theme.margin;
+        x: root.box-x(root.tab-side, 1);
+        y: root.box-y(root.tab-side, 1);
+        width: root.box-w(root.tab-side, 1);
+        height: root.box-h(root.tab-side, 1);
+        fill: root.tab-side == 2;
+        rail: root.rail-side(root.tab-side);
+        mirror: root.tab-side == 3;
+        reach: root.reach(root.tab-side, 1);
         names: root.tabs;
         labels: root.tab-labels;
         heading: root.tab-heading;
@@ -1275,6 +1364,23 @@ export component TabPages inherits Rectangle {
         cursor: root.tab-cursor;
         picked(i) => { root.tab-picked(i); }
         fitted(f) => { root.tabs-fit = f; }
+    }
+    if root.has-subs: TabBar {
+        x: root.box-x(root.sub-side, 2);
+        y: root.box-y(root.sub-side, 2);
+        width: root.box-w(root.sub-side, 2);
+        height: root.box-h(root.sub-side, 2);
+        fill: root.sub-side == 2;
+        rail: root.rail-side(root.sub-side);
+        mirror: root.sub-side == 3;
+        reach: root.reach(root.sub-side, 2);
+        names: root.subs;
+        labels: root.sub-labels;
+        heading: root.sub-heading;
+        current: root.sub;
+        cursor: root.sub-cursor;
+        picked(i) => { root.sub-picked(i); }
+        fitted(f) => { root.subs-fit = f; }
     }
 }
 

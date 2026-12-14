@@ -165,6 +165,10 @@ export component Shell inherits Window {
     out property <length> grid-width: grid.width;
     // The parameter page's tabs' placement as drawn now (Grid's `layout`), read at once by the page's cursor.
     out property <int> grid-layout: grid.layout;
+    // Each level's side as drawn (Grid's): 0 top, 1 left, 2 bottom, 3 right.
+    out property <int> grid-page-side: grid.page-side;
+    out property <int> grid-tab-side: grid.tab-side;
+    out property <int> grid-sub-side: grid.sub-side;
     // Part Edit: the chosen plugin does not play (bypassed, or silent off), said at the top of its pane.
     property <length> edit-note-h: root.part-edit && EditState.off-note != "" ? Theme.body + 2 * Theme.pad-tight : 0px;
     if root.edit-note-h > 0px: Rectangle {

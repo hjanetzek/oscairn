@@ -373,6 +373,62 @@ namespace oscairn
             }
             return {};
         }
+
+        // A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above
+        // the third level, of pages. `depth` is the deepest level found.
+        Opt pagesOf(V pages, const std::string& file, const std::string& path, int level, int& depth, const std::vector<Control::ParamInfo>& ps, const Grid& grid)
+        {
+            if(!pages || pages->type != json_type_array) return problem(file, path, "is missing");
+            const auto* list = static_cast<const json_array_s*>(pages->payload);
+            if(!list->start) return problem(file, path, "needs at least one page");
+            if(list->length > 16) return problem(file, path, "has more than 16 pages");
+            depth = std::max(depth, level);
+            std::size_t n = 0;
+            for(auto* p = list->start; p; p = p->next, ++n)
+            {
+                const std::string here = path + "/" + std::to_string(n);
+                if(!p->value || p->value->type != json_type_object) return problem(file, here, "is not a page object");
+                if(auto e = onlyKeys(p->value, {"id", "title", "elements", "pages"}, file, here); e) return e;
+                const V kids = detail::member(p->value, "pages");
+                const V els = detail::member(p->value, "elements");
+                if(kids && els) return problem(file, here, "has both \"elements\" and \"pages\"");
+                if(kids)
+                {
+                    if(level == 3) return problem(file, here + "/pages", "is a fourth level of pages (three at most)");
+                    if(auto e = pagesOf(kids, file, here + "/pages", level + 1, depth, ps, grid); e) return e;
+                    continue;
+                }
+                std::vector<std::pair<std::string, long long>> tables; // this page's tables, for its details
+                if(!els || els->type != json_type_array) return problem(file, here + "/elements", "is missing");
+                if(auto e = elements(els, file, here + "/elements", {}, ps, tables, grid); e) return e;
+            }
+            return {};
+        }
+
+        // The `tabs` block: at most three levels, each with an optional placement of the five; its level count.
+        Opt tabsBlock(V tabs, const std::string& file, std::size_t& count)
+        {
+            if(tabs->type != json_type_object) return problem(file, "/tabs", "is not an object");
+            if(auto e = onlyKeys(tabs, {"levels"}, file, "/tabs"); e) return e;
+            const V levels = detail::member(tabs, "levels");
+            if(!levels) return {};
+            if(levels->type != json_type_array) return problem(file, "/tabs/levels", "is not an array");
+            count = 0;
+            for(auto* l = static_cast<const json_array_s*>(levels->payload)->start; l; l = l->next, ++count)
+            {
+                const std::string here = "/tabs/levels/" + std::to_string(count);
+                if(l->value->type != json_type_object) return problem(file, here, "is not an object");
+                if(auto e = onlyKeys(l->value, {"placement"}, file, here); e) return e;
+                if(!detail::member(l->value, "placement")) continue;
+                std::string place;
+                if(auto e = stringMember(l->value, "placement", file, here, place); e) return e;
+                static const char* const places[] = {"top", "bottom", "left", "right", "host"};
+                if(std::none_of(std::begin(places), std::end(places), [&](const char* k) { return place == k; }))
+                    return problem(file, here + "/placement", "is not top, bottom, left, right or host: \"" + place + "\"");
+            }
+            if(count > 3) return problem(file, "/tabs/levels", "has more than three levels");
+            return {};
+        }
     }
 
     std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters)
@@ -383,7 +439,7 @@ namespace oscairn
         if(!doc) return fail("", "is not valid JSON");
         const V root = doc.get();
         if(!root || root->type != json_type_object) return fail("", "is not a JSON object");
-        if(auto e = onlyKeys(root, {"format", "version", "screen", "name", "logo", "palette", "pages"}, file, ""); e) return *e;
+        if(auto e = onlyKeys(root, {"format", "version", "screen", "name", "logo", "palette", "tabs", "pages"}, file, ""); e) return *e;
         std::string f;
         if(auto e = stringMember(root, "format", file, "", f); e) return *e;
         if(f != "oscairn.layout") return fail("", "is not an oscairn.layout file (its \"format\" is not \"oscairn.layout\")");
@@ -415,21 +471,12 @@ namespace oscairn
             if(auto e = numberMember(min, "height", file, "/screen/min", h); e) return *e;
             if(w < 1 || h < 1) return fail("/screen/min", "needs a width and height of at least one");
         }
-        const V pages = detail::member(root, "pages");
-        if(!pages || pages->type != json_type_array) return fail("/pages", "is missing");
-        auto* list = static_cast<const json_array_s*>(pages->payload);
-        if(!list->start) return fail("/pages", "needs at least one page");
-        std::size_t n = 0;
-        for(auto* p = list->start; p; p = p->next, ++n)
-        {
-            const std::string path = "/pages/" + std::to_string(n);
-            if(!p->value || p->value->type != json_type_object) return fail(path, "is not a page object");
-            if(auto e = onlyKeys(p->value, {"id", "title", "elements"}, file, path); e) return *e;
-            const V elementsNode = detail::member(p->value, "elements");
-            std::vector<std::pair<std::string, long long>> tables; // this page's tables, for its details
-            if(!elementsNode || elementsNode->type != json_type_array) return fail(path + "/elements", "is missing");
-            if(const auto e = elements(elementsNode, file, path + "/elements", {}, parameters, tables, grid); e) return *e;
-        }
+        std::size_t levels = 0;
+        if(const V tabs = detail::member(root, "tabs"))
+            if(auto e = tabsBlock(tabs, file, levels); e) return *e;
+        int depth = 0;
+        if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid); e) return *e;
+        if(levels > std::size_t(depth)) return fail("/tabs/levels", "has " + std::to_string(levels) + " levels; the pages have " + std::to_string(depth));
         return {};
     }
 }
