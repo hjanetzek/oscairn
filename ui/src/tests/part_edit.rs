@@ -304,3 +304,138 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
 }
+
+// A plugin tile moves one place up or down its chain by the bar's Move up and Move down (#531), as the chain screen
+// moves it: `parts.move` then `graph.commit`, the moved tile still chosen. Confirm on a tile still opens its editor, so
+// the moves are on the bar (folded into More at the keyboard's size). The first plugin's Move up and the last one's
+// Move down are greyed, as both are on PART, a send and "+ Add". By the dial and buttons through More, then by touch.
+#[test]
+fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
+    let graph = super::part::part_graph();
+    let mut f = super::bar::play_on_the_shell("part-edit-move", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    let mut saw = Vec::new();
+    serve(&mut f, &graph, &mut saw);
+    let ui = f.screen.ui.clone_strong();
+    let moves_shown = |ui: &Shell| -> Vec<(String, bool)> { ui.global::<Bar>().get_actions().iter().filter(|a| a.label.starts_with("Move")).map(|a| (a.label.to_string(), a.enabled)).collect() };
+    let sent = |saw: &[(String, serde_json::Value)]| -> Vec<(String, serde_json::Value)> { saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect() };
+    let changed = |f: &mut Fixture, g: &serde_json::Value, saw: &mut Vec<(String, serde_json::Value)>| {
+        f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+        f.pump();
+        serve(f, g, saw);
+    };
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), false)], "PART never moves");
+    // Chorus, its chain's first: Move up greyed, Move down offered.
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert_eq!(at(&ui).2, "Chorus");
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), true)]);
+    // By the dial at the keyboard's size: the bar (Back, then More), More's Move down; sent, and Chorus kept chosen.
+    f.screen.resize(1280, 720);
+    f.screen.set_scale(1.55);
+    f.screen.frame();
+    f.screen.frame();
+    assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_more_cursor());
+    shell::act(Action::Confirm(None));
+    f.screen.frame();
+    let rows = menu_rows(&ui);
+    assert_eq!(rows[..3].iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Routing", true), ("Move up", false), ("Move down", true)]);
+    f.screen.frame();
+    png(&f.screen, "part-edit-move-fantom-more");
+    saw.clear();
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Confirm(None));
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(sent(&saw), [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))]);
+    let mut moved = graph.clone();
+    moved["parts"][0]["chain"] = json!([1, 2]);
+    changed(&mut f, &moved, &mut saw);
+    assert_eq!(tiles(&ui), ["PART", "Rhodes", "Chorus", "Send to Reverb", "+ Add"]);
+    assert_eq!(at(&ui).2, "Chorus", "the moved tile stays chosen");
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), true), ("Move down".into(), false)], "last now");
+    // By touch: a tap on Rhodes, then More and its Move down.
+    ui.global::<EditState>().invoke_tapped(1);
+    serve(&mut f, &moved, &mut saw);
+    assert_eq!(at(&ui).2, "Rhodes");
+    assert!(!ui.global::<crate::MenuState>().get_open(), "a tap chooses the tile, no menu");
+    let tap_more = |ui: &Shell, f: &mut Fixture, label: &str| {
+        ui.global::<Bar>().invoke_more_tapped();
+        f.screen.frame();
+        let row = menu_rows(ui).iter().position(|r| r.0 == label).unwrap();
+        ui.global::<crate::MenuState>().invoke_tapped(row as i32);
+    };
+    saw.clear();
+    tap_more(&ui, &mut f, "Move down");
+    serve(&mut f, &moved, &mut saw);
+    assert_eq!(sent(&saw), [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))], "Rhodes, first, moves down");
+    let mut back = moved.clone();
+    back["parts"][0]["chain"] = json!([2, 1]);
+    changed(&mut f, &back, &mut saw);
+    assert_eq!(tiles(&ui), ["PART", "Chorus", "Rhodes", "Send to Reverb", "+ Add"]);
+    assert_eq!(at(&ui).2, "Rhodes");
+    // A greyed Move sends nothing; the send never moves.
+    saw.clear();
+    tap_more(&ui, &mut f, "Move down");
+    ui.global::<EditState>().invoke_tapped(3);
+    serve(&mut f, &back, &mut saw);
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), false)], "a send never moves");
+    tap_more(&ui, &mut f, "Move up");
+    serve(&mut f, &back, &mut saw);
+    assert_eq!(sent(&saw), [], "nothing sent");
+}
+
+// A plugin that does not play (#531, owner 2026-12-05): bypassed draws a hollow ring with the signal line through
+// it, the tile dimmed and "Bypassed · passes through" at the top of its pane; silent off draws a red square, the
+// tile outlined in the danger color and "Off · silent". `graph.get`'s `offMode` says which (#477); an engine
+// without that field (main) says only `enabled`, and every off plugin is drawn bypassed.
+#[test]
+fn part_edit_off_looks_by_the_dial_and_touch() {
+    let mut graph = super::part::part_graph();
+    graph["nodes"][1]["offMode"] = json!("bypassTrails"); // Chorus, off in the series chain
+    graph["nodes"][2]["enabled"] = json!(false);
+    graph["nodes"][2]["offMode"] = json!("silent"); // Hall, off and silent
+    graph["parts"][0]["chain"] = json!([2, 1, 3]);
+    let mut f = super::bar::play_on_the_shell("part-edit-off", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    let mut saw = Vec::new();
+    serve(&mut f, &graph, &mut saw);
+    let ui = f.screen.ui.clone_strong();
+    f.screen.resize(1280, 720);
+    f.screen.set_scale(1.55);
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    serve(&mut f, &graph, &mut saw);
+    let looks = |ui: &Shell| -> Vec<i32> { ui.global::<EditState>().get_tiles().iter().map(|t| t.look).collect() };
+    let note = |ui: &Shell| -> (String, bool) { (ui.global::<EditState>().get_off_note().to_string(), ui.global::<EditState>().get_off_red()) };
+    assert_eq!(looks(&ui), [0, 1, 0, 2, 0, 0], "PART, Chorus bypassed, Rhodes, Hall silent, the send, + Add");
+    // The chosen plugin's state at the top of its pane.
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert_eq!(note(&ui), ("Bypassed · passes through".to_string(), false));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-off-fantom-bypassed");
+    // Silent off: the red square and outline on the tile, the words in the pane.
+    shell::act(Action::Move { pane: None, by: 2 });
+    assert_eq!(at(&ui).2, "Hall");
+    assert_eq!(note(&ui), ("Off · silent".to_string(), true));
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-off-fantom-silent");
+    // By touch: a tap on Hall shows it silent off.
+    ui.global::<EditState>().invoke_tapped(3);
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(at(&ui).2, "Hall");
+    assert_eq!(note(&ui), ("Off · silent".to_string(), true));
+    // Main's engine (no offMode): both off plugins are drawn bypassed, what it can tell.
+    let mut old = graph.clone();
+    old["nodes"][1].as_object_mut().unwrap().remove("offMode");
+    old["nodes"][2].as_object_mut().unwrap().remove("offMode");
+    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+    f.pump();
+    serve(&mut f, &old, &mut saw);
+    assert_eq!(looks(&ui), [0, 1, 0, 1, 0, 0], "without offMode, both are bypassed");
+    assert_eq!(note(&ui), ("Bypassed · passes through".to_string(), false));
+}

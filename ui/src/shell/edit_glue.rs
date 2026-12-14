@@ -149,8 +149,16 @@ impl App {
         }
     }
 
-    /// The bar's own action of Part Edit: Routing, with the chosen plugin chosen there.
-    pub(super) fn edit_tool(&mut self, _: usize) {
+    /// The bar's own actions of Part Edit: Routing, with the chosen plugin chosen there; Move up and Move down, the
+    /// chosen plugin one place along its chain (`parts.move`, then `graph.commit`, as the chain screen moves it).
+    pub(super) fn edit_tool(&mut self, i: usize) {
+        if i > 0 {
+            if let Some(params) = self.edit.move_params(i == 2) {
+                self.send(Request::Chain(chain::Request::Edit), "parts.move", params);
+                self.send(Request::Chain(chain::Request::Edit), "graph.commit", json!({}));
+            }
+            return;
+        }
         self.routing.opened();
         if let Some(node) = self.edit.chosen().map(|t| t.node).filter(|&n| n != 0) {
             self.routing.choose_node(node);
