@@ -1105,7 +1105,12 @@ namespace oscairn
         if(view.screen)
         {
             std::string params;
-            for(const auto& t:view.screen->params)params+=(params.empty()?"":",")+std::string("{\"kind\":\"")+assignmentKinds[size_t(t.kind)]+"\",\"node\":"+std::to_string(t.node)+",\"param\":"+std::to_string(t.param)+",\"id\":"+std::to_string(t.id)+'}';
+            for(size_t i=0;i<view.screen->params.size();++i)
+            {
+                const auto& t=view.screen->params[i];
+                const uint32_t high=i<view.screen->highs.size()?view.screen->highs[i]:0;
+                params+=(params.empty()?"":",")+std::string("{\"kind\":\"")+assignmentKinds[size_t(t.kind)]+"\",\"node\":"+std::to_string(t.node)+",\"param\":"+std::to_string(t.param)+",\"id\":"+std::to_string(t.id)+(high?",\"high\":"+std::to_string(high):std::string())+'}';
+            }
             text+=(text.empty()?"":",")+std::string("\"screen\":{\"name\":")+quote(view.screen->name)+",\"params\":["+params+"]}";
         }
         if(!view.positions.empty())
