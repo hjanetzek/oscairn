@@ -965,6 +965,10 @@ int main(int argc, char** argv)
             check(why(pack("O-free.olib", "org.example.free", "library", nullptr)).empty(), "an unsigned library installs");
             const auto claimed = why(pack("O-claim.olib", "org.example.free", "performance", &theirs));
             check(claimed.find("installed here unsigned") != std::string::npos, "a signed package does not take over an unsigned library unasked: " + claimed);
+            // A library here that nobody is known to own (copied in by hand, packages.json lost) is unsigned; a new ID is the first key's.
+            fs::create_directories(temp.path / "owners" / "Libraries" / "org.example.manual" / "Sounds");
+            const auto manual = why(pack("O-manual.olib", "org.example.manual", "library", &mine));
+            check(manual.find("installed here unsigned") != std::string::npos, "a library here with no owner known is not claimed unasked: " + manual);
         }
         // Device R (RFC 0009 step 4): no restriction on export. An export carries every asset file
         // it uses, whatever library it came from, with each library's license texts: one under an

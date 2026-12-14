@@ -38,7 +38,7 @@ namespace oscairn
         // A folder in the data folder and in archives: a plain name, never one Oscairn keeps there for itself.
         bool plainFolder(std::string_view f)
         {
-            static const char* const reserved[] = {"Plugins", "Licenses", "Libraries", "AssetLibraries", "Keys", "AppData", "library", "assets"};
+            static const char* const reserved[] = {"Plugins", "Licenses", "Libraries", "AssetLibraries", "Keys", "AppData", "library", "assets", "signer"};
             return !f.empty() && f.size() <= 64 && std::isalnum(static_cast<unsigned char>(f.front())) &&
                    std::all_of(f.begin(), f.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'; }) &&
                    std::none_of(std::begin(reserved), std::end(reserved), [&](const char* r) { return f == r; });
