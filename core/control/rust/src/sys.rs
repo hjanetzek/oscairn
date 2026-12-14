@@ -439,4 +439,41 @@ mod windows {
         }
         Ok(pid)
     }
+
+    /// signing.cpp's check of a key file (local::privateFile): owned by this user, only it and SYSTEM allowed.
+    pub fn private_file(path: &Path) -> bool {
+        private_to_user(path)
+    }
+
+    /// local_transport.cpp's writePrivateFile: a new file whose DACL allows only this user and SYSTEM, `bytes` in it and
+    /// flushed. None when it cannot be made (it may exist), else whether everything was written.
+    pub fn write_private_file(path: &Path, bytes: &[u8]) -> Option<bool> {
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+        let user = user_sddl().ok()?;
+        let sd = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")).ok()?;
+        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+        // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns; the handle is closed by Handle.
+        let file = Handle(unsafe { CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) });
+        if file.0 == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let length = u32::try_from(bytes.len()).ok()?;
+        let mut written = 0u32;
+        // SAFETY: an open handle, and `length` readable bytes.
+        let wrote = unsafe { WriteFile(file.0, bytes.as_ptr(), length, &mut written, std::ptr::null_mut()) } != 0 && written == length;
+        // SAFETY: an open handle.
+        Some(wrote && unsafe { FlushFileBuffers(file.0) } != 0)
+    }
+
+    /// Bytes from the system's random number generator, for a key's seed (signing.cpp's BCryptGenRandom).
+    pub fn random(bytes: &mut [u8]) -> io::Result<()> {
+        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        let length = u32::try_from(bytes.len()).map_err(|_| io::Error::other("too many bytes"))?;
+        // SAFETY: no algorithm handle (the system's preferred generator), and `length` writable bytes.
+        if unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
+            return Err(io::Error::other("BCryptGenRandom failed"));
+        }
+        Ok(())
+    }
 }

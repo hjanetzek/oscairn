@@ -12,6 +12,7 @@
 #include "oscairn/item_types.h"
 #include "oscairn/library.h"
 #include "oscairn/setlist.h"
+#include "oscairn/signing.h"
 #include "sheredom/json.h"
 #include "../src/JsonInput.h"
 #include <cstdio>
@@ -27,6 +28,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include "../src/local_transport.h" // writePrivateFile
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace oscairn;
 namespace fs = std::filesystem;
@@ -191,6 +198,24 @@ namespace
     fs::path scratch;
     std::string slurp(const fs::path& f) { std::ifstream in(f, std::ios::binary); std::ostringstream s; s << in.rdbuf(); return s.str(); }
     void put(const fs::path& f, const std::string& text) { fs::create_directories(f.parent_path()); std::ofstream(f, std::ios::binary) << text; }
+    // A file only this user may read, as a key must be.
+    void privateFile(const fs::path& f, const std::string& text)
+    {
+#ifdef _WIN32
+        if(local::writePrivateFile(f.wstring(), text) <= 0) throw std::logic_error("cannot write " + f.string());
+#else
+        const int fd = ::open(f.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if(fd < 0 || ::write(fd, text.data(), text.size()) != ssize_t(text.size())) throw std::logic_error("cannot write " + f.string());
+        ::close(fd);
+#endif
+    }
+    std::string hex(const std::string& s)
+    {
+        constexpr char digits[] = "0123456789abcdef";
+        std::string out;
+        for(unsigned char c : s) { out += digits[c >> 4]; out += digits[c & 15]; }
+        return out;
+    }
     // The scratch folder's path is the machine's: written as <dir>, with forward slashes.
     std::string placeless(std::string text)
     {
@@ -247,6 +272,50 @@ namespace
             std::string out = attempt([&] { return infoJson(readInfo(file, c.format)); }) + "\n" + attempt([&] { return contentHash(file); }) + "\n";
             out += attempt([&] { writeInfo(file, info); return slurp(file); });
             return placeless(out);
+        }
+        if(c.op == "sign")
+        {
+            // A key from its seed (format), its ID, the signed messages, a signature over the text and checks of it.
+            const auto keyFile = scratch / "sign.key";
+            fs::remove(keyFile);
+            privateFile(keyFile, "oscairn-key-1\n" + c.format + "\n");
+            const auto key = signing::loadKey(keyFile);
+            const auto s = signing::Signature{key.publicKey, signing::sign(key, in)};
+            auto flipped = [&](size_t at) { auto t = s; t.signature[at] = t.signature[at] == '0' ? '1' : '0'; return t; };
+            std::string out = key.publicKey + "\n" + signing::keyId(key.publicKey) + "\n" + s.signature + "\n" + hex(signing::buildMessage(in, "id", "1.0", "linux-x86_64", "digest")) + "\n" +
+                              hex(signing::archiveMessage(in)) + "\n" + hex(signing::itemMessage(in)) + "\n" + hex(signing::indexMessage(in)) + "\n";
+            for(const auto& [t, message] : std::vector<std::pair<signing::Signature, std::string>>{{s, in}, {s, in + "x"}, {flipped(0), in}, {flipped(63), in}, {flipped(64), in}, {flipped(127), in},
+                                                                                                 {{s.key, s.signature + "00"}, in}, {{s.key.substr(2), s.signature}, in}})
+                out += signing::verify(t, message) ? '1' : '0';
+            return out;
+        }
+        if(c.op == "verify")
+        {
+            // "<key> <signature> <message>": a signature made elsewhere, checked.
+            const auto a = in.find(' '), b = in.find(' ', a + 1);
+            return signing::verify({in.substr(0, a), in.substr(a + 1, b - a - 1)}, in.substr(b + 1)) ? "1" : "0";
+        }
+        if(c.op == "sigfile")
+        {
+            // A .sig file read, and the list written again.
+            const auto file = scratch / "Synth.clap.sig", again = scratch / "again.sig";
+            fs::remove(file);
+            fs::remove(again);
+            put(file, in);
+            return placeless(attempt([&] {
+                const auto list = signing::readSignatures(file);
+                signing::writeSignatures(again, list);
+                return slurp(again);
+            }));
+        }
+        if(c.op == "keyfile")
+        {
+            // A key file, made readable only by the user: its public key, or why it is refused.
+            const auto file = scratch / "Keys" / "author.key";
+            fs::remove_all(file.parent_path());
+            fs::create_directories(file.parent_path());
+            privateFile(file, in);
+            return placeless(attempt([&] { return signing::loadKey(file).publicKey; }));
         }
         throw std::logic_error("no op " + c.op);
     }
@@ -311,6 +380,36 @@ namespace
                 d.replace(at, end - at, text);
                 out.push_back({"info", "oscairn.performance", d});
             }
+        // Signing: keys from seeds over messages (RFC 8032's first test among them), signatures made elsewhere, .sig files and key files.
+        for(const char* seed : {"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "0000000000000000000000000000000000000000000000000000000000000000",
+                                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"})
+            for(const auto& message : std::vector<std::string>{std::string(), std::string("r"), std::string(1, '\0') + "x", performanceDocument(), std::string(70000, 'm')})
+                out.push_back({"sign", seed, message});
+        {
+            const std::string key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+            const std::string good = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+            const std::string highS = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901554c8c7872aa064e049dbb3013fbf29380d25bf5f0595bbe24655141438e7a101b";
+            const std::string identity = "0100000000000000000000000000000000000000000000000000000000000000";
+            for(const auto& v : std::vector<std::string>{key + " " + good + " ", key + " " + highS + " ", key + " " + good + " x", identity + " " + identity + std::string(64, '0') + " ",
+                                 identity + " " + identity + std::string(64, '0') + " anything", key + " " + std::string(128, '0') + " ", std::string(64, 'f') + " " + good + " "})
+                out.push_back({"verify", "", v});
+            const std::string one = "{\"key\":\"" + key + "\",\"signature\":\"" + good + "\"}";
+            std::string many;
+            for(int i = 0; i < 64; ++i) many += (i ? "," : "") + one;
+            for(const auto& f : std::vector<std::string>{"[" + one + "]", "[" + one + "," + one + "]\n", std::string("[]"), std::string("null"), std::string("{}"), "[" + many + "]", "[" + many + "," + one + "]",
+                                 "[" + many + ",1]", "[{\"key\":\"" + key + "\"}]", "[{\"key\":\"" + key + "\",\"signature\":\"" + std::string(128, 'z') + "\"}]",
+                                 "[{\"key\":\"" + key + "\",\"signature\":\"" + good + "0\"}]", "[{\"key\":\"" + key.substr(1) + "\",\"signature\":\"" + good + "\"}]",
+                                 "[{\"signature\":\"" + good + "\",\"key\":\"" + key + "\",\"extra\":1}]", "[{\"key\":\"x\",\"key\":\"" + key + "\",\"signature\":\"" + good + "\"}]",
+                                 "[[[[[]]]]]", "[" + one, std::string("\xff"), std::string(), std::string(" ")})
+                out.push_back({"sigfile", "", f});
+            out.push_back({"sigfile", "", "[" + one + "]", 64 * 1024 - one.size() - 2});
+            out.push_back({"sigfile", "", "[" + one + "]", 64 * 1024 - one.size() - 1});
+            const std::string seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+            for(const auto& k : std::vector<std::string>{"oscairn-key-1\n" + seed + "\n", "oscairn-key-1\n" + seed, "oscairn-key-1\n" + seed + "trailing", "oscairn-key-1\r\n" + seed + "\n", "oscairn-key-2\n" + seed + "\n",
+                                 "oscairn-key-1\n" + seed.substr(1) + "\n", "oscairn-key-1\n9D61" + seed.substr(4) + "\n", std::string(), "oscairn-key-1\n" + seed + "\n" + std::string(300, '#'),
+                                 std::string(250, ' ') + "oscairn-key-1\n" + seed + "\n"})
+                out.push_back({"keyfile", "", k});
+        }
         // At the limits: 1000 slots and 100 pages, then one more of each; names at 256 bytes, then 257.
         {
             auto pages = [](size_t n, size_t slots) {
@@ -343,13 +442,6 @@ namespace
 
     // ---- the vectors file: one case a line, as JSON; text that is not UTF-8 in hex
 
-    std::string hex(const std::string& s)
-    {
-        constexpr char digits[] = "0123456789abcdef";
-        std::string out;
-        for(unsigned char c : s) { out += digits[c >> 4]; out += digits[c & 15]; }
-        return out;
-    }
     std::string field(const char* name, const std::string& text)
     {
         // UTF-8, as the vectors' JSON must be (a control character inside quotes goes to hex too).

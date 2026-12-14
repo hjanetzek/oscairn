@@ -5,6 +5,7 @@
 pub mod info;
 pub mod item_types;
 pub mod setlist;
+pub mod signing;
 
 use std::path::{Path, PathBuf};
 
