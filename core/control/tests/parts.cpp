@@ -2330,6 +2330,35 @@ namespace
                 check(tail(s) > 1e-4, "silent: the tail rings out");
             }
         }
+        // Trails ring out without a click: switched off as its tail rings, with trails or silent, the
+        // delay plays on sample for sample as it would have left on.
+        for(const auto mode : {OffMode::BypassTrails, OffMode::Silent})
+        {
+            const auto wetOnly = [&](Session& s, NodeId fx) { s.setParameter(fx, 1, .75); s.setParameter(fx, 2, 0); s.setParameter(fx, 3, 1); };
+            Session on(48000, frames), off(48000, frames);
+            NodeId fxOff = 0;
+            for(auto* s : {&on, &off})
+            {
+                const auto synth = s->add("synth", fixture, "org.kick.test.synth"), fx = s->add("fx", delay);
+                s->setParameter(synth, 7, .25); wetOnly(*s, fx);
+                const auto part = s->addPart("A");
+                s->insertIntoPart(part, 0, synth); s->insertIntoPart(part, 1, fx); s->setNodeOffMode(fx, mode); s->commit();
+                fxOff = fx;
+            }
+            Audio a, b; double worst = 0, peak = 0;
+            for(auto* s : {&on, &off}) s->note(true, 60, 1);
+            for(int i = 0; i < 4; ++i) { a.run(on); b.run(off); }
+            for(auto* s : {&on, &off}) s->note(false, 60, 0);
+            a.run(on); b.run(off);
+            off.setNodeEnabled(fxOff, false); off.commit();
+            for(int i = 0; i < int(48000 * .6 / frames); ++i)
+            {
+                a.run(on); b.run(off);
+                for(uint32_t f = 0; f < frames; ++f) { worst = std::max(worst, double(std::abs(a.l[f] - b.l[f]))); peak = std::max(peak, double(std::abs(a.l[f]))); }
+            }
+            check(peak > 1e-3, std::string("the delay's tail sounds: ") + offModeNames[size_t(mode)]);
+            check(worst < 1e-6, std::string("off as its tail rings, it rings out as if left on, no click: ") + offModeNames[size_t(mode)] + ", " + std::to_string(worst));
+        }
         // A split lane's default is silent: one lane off leaves the other; all off leaves nothing;
         // an off plugin before an on one passes it nothing; an empty lane stays dry.
         {
