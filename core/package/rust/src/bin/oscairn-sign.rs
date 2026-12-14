@@ -1,26 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! oscairn-sign for package format 4 (RFC 0050; RFC 0049 step 2's Rust tool): packs a package
 //! from its parts and signs it, the one-kind short forms, verify with its `part` lines, and the
-//! format's own commands as the C++ has them (build, file, verify-file). Until the cutover (#541)
-//! the C++ tools/oscairn-sign stays beside it, writing version 3 for the devices that read it;
-//! `key` (making a key: the same key file) and `archive` (signing a package again) are only there.
+//! format's own commands as the C++ has them (key, build, archive, file, verify-file). Until the
+//! cutover (#541) the C++ tools/oscairn-sign stays beside it, writing version 3 for the devices that
+//! read it; `archive` here signs a package of format 4 only, and `key` makes keys on POSIX systems only.
 use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
 use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, Part, Plugin};
 use oscairn_package::read::{read, PartState, Selection};
 use oscairn_package::rules::known_platform;
 use oscairn_package::signing::{build_message, key_id, verify, Key, Signature};
-use oscairn_package::write::{bundle_digest, files, write};
+use oscairn_package::write::{bundle_digest, files, sign_again, write};
 use oscairn_package::{Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
+  oscairn-sign key <key-file>
+      make a key, readable only by you; prints its ID and public key
   oscairn-sign build <key-file> <format> <id> <version> <platform> <build>
       sign a plugin build, adding the signature to <build>.sig beside it and replacing this key's
       others there; <id> is a comma-separated list for a bundle holding several plugins, each
       signed, and each may be <id>@<version> for a plugin whose version is not <version>
+  oscairn-sign archive <key-file> <package.olib>
+      sign a package whole (library.sig), replacing any signature over it
   oscairn-sign file <key-file> <file> <signature-file>
       sign a repository's file (its root, or its index key), writing <signature-file>
   oscairn-sign verify-file <file> <signature-file>
@@ -91,6 +95,47 @@ fn load_key(file: &Path) -> Result<Key> {
     let text = fs::read_to_string(file).map_err(|e| Error::io(e, file))?;
     let seed = text.strip_prefix("oscairn-key-1\n").and_then(|rest| rest.get(..64)).and_then(oscairn_package::signing::unhex::<32>);
     seed.map(|s| Key::from_seed(&s)).ok_or_else(|| fail(format!("not an Oscairn key: {}", file.display())))
+}
+
+/// A new key in `file`, which must not exist, readable and writable only by its owner (signing.cpp's makeKey).
+#[cfg(unix)]
+fn make_key(file: &Path) -> Result<Key> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = [0u8; 32];
+    fs::File::open("/dev/urandom").and_then(|mut r| r.read_exact(&mut seed)).map_err(|_| fail("no source of randomness for a key"))?;
+    let key = Key::from_seed(&seed);
+    let mut contents = format!("oscairn-key-1\n{}\n", seed.iter().map(|b| format!("{b:02x}")).collect::<String>()).into_bytes();
+    let wipe = |bytes: &mut [u8]| {
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    };
+    wipe(&mut seed);
+    let result = (|| {
+        if let Some(folder) = file.parent().filter(|f| !f.as_os_str().is_empty()) {
+            fs::create_dir_all(folder).map_err(|e| Error::io(e, folder))?;
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)
+            .map_err(|_| fail(format!("cannot make the key {} (it may exist already)", file.display())))?;
+        if f.write_all(&contents).is_err() {
+            drop(f);
+            let _ = fs::remove_file(file);
+            return Err(fail(format!("cannot write the key {}", file.display())));
+        }
+        Ok(key)
+    })();
+    wipe(&mut contents);
+    result
+}
+
+/// Windows: a key file must be made private by its DACL, which this crate (no unsafe code) cannot set.
+#[cfg(not(unix))]
+fn make_key(_file: &Path) -> Result<Key> {
+    Err(fail("making a key here needs the C++ oscairn-sign (tools/oscairn-sign) until the cutover (#541)"))
 }
 
 /// The signatures in a `.sig` file beside a build: none when there is none.
@@ -541,6 +586,19 @@ fn run(args: &[String]) -> Result<Option<()>> {
             }
             write_signatures(&sig_file, &list)?;
             println!("{}", signed.join("\n"));
+            Ok(Some(()))
+        }
+        "key" => {
+            let [file] = args else { return Ok(None) };
+            let k = make_key(Path::new(file))?;
+            println!("key {} {}", key_id(&k.public_key()), k.public_key());
+            Ok(Some(()))
+        }
+        "archive" => {
+            let [key, archive] = args else { return Ok(None) };
+            let k = load_key(Path::new(key))?;
+            sign_again(Path::new(archive), &k)?;
+            println!("signed {archive} by {}", key_id(&k.public_key()));
             Ok(Some(()))
         }
         "file" => {
