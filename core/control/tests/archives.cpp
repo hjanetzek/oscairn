@@ -194,6 +194,10 @@ int main(int argc, char** argv)
             const auto installed = b.installArchive(archive.string(), false, {}, true);
             check(installed.code.size() == 2 && installed.code[0].status == "unsigned", "and installed with one, saying so");
             check(installed.added == 2 && installed.skipped == 0 && installed.notes.empty(), "both copied in: " + std::to_string(installed.added));
+            // An export says no path of the machine it came from: each plugin by its build's name alone.
+            const auto exported = read(fs::path(items(b, "performance").at(0).path) / "performance.json");
+            check(exported.find("\"pathHint\":\"" + fs::path(fixture).filename().string() + "\"") != std::string::npos && exported.find(fixture) == std::string::npos,
+                  "an export carries each plugin's build name, not where it was");
             const auto store = temp.path / "b" / "Plugins" / "clap";
             check(fs::is_directory(store) && std::distance(fs::directory_iterator(store), fs::directory_iterator()) == 1, "its plugin is in the store");
             const auto listed = b.installedPlugins();
