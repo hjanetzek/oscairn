@@ -205,11 +205,11 @@ another, each `{key, signature}` (the signer's public key and the signature, in 
   store, and it travels unchanged: a friend re-exporting a Performance carries the vendor's
   signature without being able to make one. The same build re-signed by its vendor later (a new
   key) gets another entry; nothing in the bundle changes.
-- **App signature: who made this app?** Apps are not packaged yet
-  ([RFC 0022](0022-apps-and-requests.md) step 2). When they are, an archive of kind `app`
-  carries them as a plugin package (kind `plugin`) carries plugin builds, and each app in the manifest
-  carries `signatures` over `oscairn-app-1\0` + its ID, version and digest, each NUL-terminated,
-  and is judged for install as a plugin build is, against keys trusted for `apps`. The install
+- **App signature: who made this app?** An app travels in a package of format 4 as one `app` part
+  per platform ([library-archive.md](../library-archive.md#version-4), RFC 0022 step 5), and each
+  carries `signatures` over `oscairn-app-1\0` + its ID, version and digest, each NUL-terminated
+  (`oscairn-sign app` makes one), to be judged for install as a plugin build is, against keys
+  trusted for `apps` (not installed yet, #156). The install
   check already takes each code component's kind, so an app is one more entry in it.
 - **Archive signature: who put this archive together?** A sound designer's library, a
   manufacturer's factory set, or your own export, if you choose. Over the manifest's exact

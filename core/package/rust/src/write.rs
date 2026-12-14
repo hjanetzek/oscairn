@@ -149,11 +149,14 @@ pub fn manifest_json(m: &Manifest) -> String {
 
 fn part_json(p: &Part) -> Json {
     let mut o = vec![("kind", s(p.kind.name())), ("role", s(if p.optional { "optional" } else { "required" }))];
-    if p.kind == Kind::Build {
+    if matches!(p.kind, Kind::Build | Kind::App) {
         o.push(("platform", s(&p.platform)));
     }
-    if matches!(p.kind, Kind::Assets | Kind::Library) {
+    if matches!(p.kind, Kind::Assets | Kind::Library | Kind::App) {
         o.extend([("id", s(&p.id)), ("version", s(&p.version)), ("name", s(&p.name))]);
+    }
+    if p.kind == Kind::App {
+        o.extend([("sha256", s(&p.sha256)), ("signatures", signatures(&p.signatures))]);
     }
     if !p.license.is_empty() {
         o.push(("license", s(&p.license)));
@@ -318,6 +321,9 @@ fn write_part(part: &mut Part, folder: &Path, blobs: &Blobs) -> Result<()> {
         for b in &mut part.builds {
             b.sha256 = parsed.bundle_digest(&b.path).ok_or_else(|| refused(format!("a build part holds more than its bundle {}", b.path)))?;
         }
+    }
+    if part.kind == Kind::App {
+        part.sha256 = crate::listing::Listing::parse(text.as_bytes())?.tree_digest();
     }
     Ok(())
 }

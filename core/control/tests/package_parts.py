@@ -215,6 +215,17 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
                 z.writestr(zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0)), b)
         refused(unknown, 'widget', 'a part of a kind this device does not know refuses the whole package')
 
+        # An app (RFC 0022): packed and signed by oscairn-sign, which verify reads back; not installed yet, so refused whole.
+        stepper = temp / 'src' / 'stepper'
+        put(stepper / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': 'com.example.stepper', 'appVersion': '1.0.0', 'name': 'Stepper', 'builds': {here: 'bin/stepper'}}))
+        put(stepper / 'bin' / 'stepper', 'not really a program')
+        run(tool, 'app', temp / 'publisher.key', stepper)
+        with_app = temp / 'with-app.olib'
+        run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{here}={stepper}', with_app)
+        lines = run(tool, 'verify', with_app).stdout.splitlines()
+        check(f'app com.example.stepper 1.0.0 {here} {keys["publisher"][0]}' in lines, 'an app part is packed, signed and read back: ' + json.dumps(lines))
+        refused(with_app, 'apps are not installed yet', 'a package carrying an app is refused until apps install')
+
         tampered = temp / 'tampered.olib'
         package(tampered)
         with zipfile.ZipFile(tampered) as z:

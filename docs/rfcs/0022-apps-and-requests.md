@@ -23,7 +23,10 @@ two apps or more offer an action, asks the musician once and keeps the choice (`
 page; checked by `ui-rust` (`apps_host` against the real engine with two apps that are small Python programs, and the
 Library's Add to setlist with a second setlist app). The JUCE supervisor and its step 2 supervision (bounded restarts,
 the hang rule, the memory limit) went with the JUCE desktop (#285) and are not yet in the Rust host; an app's own
-request that no choice settles is canceled, not yet shown as a chooser over it. [What an app is](#what-an-app-is) was decided 2026-11-06: native
+request that no choice settles is canceled, not yet shown as a chooser over it. Step 5 is begun (2026-12-13, #156):
+an app travels in a package of format 4 as an `app` part per platform, signed over `oscairn-app-1`
+([library-archive.md](../library-archive.md#version-4)), packed and signed by `oscairn-sign` and read and checked by
+the Rust reader; the installer refuses a package carrying one until install, update and removal are built. [What an app is](#what-an-app-is) was decided 2026-11-06: native
 programs in their own processes, contained like plugin workers; the build order below follows
 from it. Builds on the separation of apps from the sound
 engine ([architecture](../architecture.md#two-kinds-of-thing-plugins-and-the-ui)), the

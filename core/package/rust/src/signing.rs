@@ -72,6 +72,15 @@ pub fn build_message(format: &str, id: &str, version: &str, platform: &str, dige
     }
     m
 }
+/// An app's build (RFC 0006, "App signature"): `oscairn-app-1\0` + its ID, version and digest, each NUL-terminated.
+pub fn app_message(id: &str, version: &str, digest: &str) -> Vec<u8> {
+    let mut m = b"oscairn-app-1\0".to_vec();
+    for part in [id, version, digest] {
+        m.extend_from_slice(part.as_bytes());
+        m.push(0);
+    }
+    m
+}
 pub fn archive_message(manifest: &[u8]) -> Vec<u8> {
     [b"oscairn-archive-1\0".as_slice(), manifest].concat()
 }
