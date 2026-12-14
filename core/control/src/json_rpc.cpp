@@ -712,6 +712,9 @@ namespace oscairn
                 : reads && c.inLibrary(text);
             if( (v && !web && !inLibrary) || preset || (type && type->type == json_type_string && string(type) == "path") )
                 throw Failure{ -32008, std::string(method) + " takes no file path from an app", R"({"permissions":[]})" };
+            // Replacing what is installed (an older version, an unsigned library) is the user's own choice, never an app's.
+            if( const auto replace = method == "packages.install" ? member(p,"replace") : nullptr; replace && replace->type == json_type_true )
+                throw Failure{ -32008, "packages.install takes no replace from an app: replacing what is installed is the user's choice", R"({"permissions":[]})" };
         }
 
         std::string invoke( Control& c, JsonRpc& client, std::string_view method, Value p )

@@ -201,6 +201,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         check(any('newer than this package\'s 2.0.0' in n for n in notes) and init_files() == before,
               'an older version of an installed library is not installed over it: ' + json.dumps(notes))
         rpc('packages.uninstall', {'id': 'com.example.organ5', 'withUnused': True})
+        # The same library, file for file, under another key installs as nothing new and never changes who owns it, so
+        # a newer version from that key is still another publisher's.
+        owner = lambda: (home / 'Libraries' / 'com.example.organ.init' / 'signer').read_text().split('\n')[0]
+        copy = temp / 'copy.olib'
+        package(copy, package_id='org.other.copy', plugin_id='org.other.copy', assets_id='org.other.copy.voicings', key='other', library_id='com.example.organ.init')
+        notes = rpc('library.install', {'file': str(copy), 'asLibrary': True})['notes']
+        check(not any('com.example.organ.init' in n for n in notes) and owner() == keys['publisher'][0] and init_files() == before,
+              'an identical copy under another key leaves the library and its owner as they were: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.copy', 'withUnused': True})
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n for n in notes) and init_files() == before, 'and that key\'s newer version is still refused: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        # One installed before owners were kept (no signer beside it) is owned by the key packages.json recorded.
+        (home / 'Libraries' / 'com.example.organ.init' / 'signer').unlink()
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and init_files() == [f for f in before if not f.endswith('signer')],
+              'a library with no owner kept is owned by its recorded signer: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
         changed = temp / 'changed.olib'
         package(changed, package_id='com.example.organ2', plugin_id='com.example.organ2', voicings='{"drawbars":"000000008"}')
         error = rpc('library.install', {'file': str(changed), 'asLibrary': True}, expect_error=True)

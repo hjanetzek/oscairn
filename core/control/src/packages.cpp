@@ -768,8 +768,9 @@ Control::PackageJob Session::packageJob(uint64_t id){
             if(done.state=="failed"){std::error_code e;fs::remove_all(into,e);continue;}
             try{
                 const bool dependency=&package!=&packages.back().first; // a package the package needs, installed first
-                // Owned as format 4's are (Session::ownerConflict): an asset library or a locked library under its ID.
-                const auto kind=package.kind=="asset"?std::string("asset"):package.kind=="library"?std::string("library"):std::string();
+                // Owned as format 4's are (Session::ownerConflict): an asset library, or a locked library under its ID, which every
+                // kind but a plugin package installs here.
+                const auto kind=package.kind=="asset"?std::string("asset"):package.kind!="plugin"?std::string("library"):std::string();
                 const auto signer=package.signature.key.empty()?std::string("unsigned"):signing::keyId(package.signature.key);
                 const auto version=package.kind=="asset"?package.assetVersion:w.versions[package.id];
                 if(const auto why=kind.empty()?std::string():ownerConflict(kind,package.id,version,signer,w.replace && !dependency);!why.empty())throw std::runtime_error("refused: "+why);
