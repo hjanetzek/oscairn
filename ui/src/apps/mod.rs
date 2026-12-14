@@ -352,8 +352,8 @@ mod tests {
     /// The close-on-exec gap (#632): on macOS a descriptor is made, then marked close-on-exec, so a process started in
     /// between inherits it. Every process this program starts is started through `spawn`, and every engine connection
     /// made through `connect`, both under SPAWNING. Not read: code built only for tests (it never runs in the shell):
-    /// `tests.rs` and `tests/` (`#[cfg(test)] mod tests;` in main.rs), `theme/tests.rs` (in theme.rs), and a file's own
-    /// `#[cfg(test)] (pub) mod tests` at its end. The only lines allowed are in EXEMPT, each found exactly once.
+    /// `tests.rs` and `tests/` (`#[cfg(test)] mod tests;` in main.rs), `theme/tests.rs` (in theme.rs), and a file's
+    /// `#[cfg(test)] (pub) mod tests { ... }`. The only lines allowed are in EXEMPT, each found exactly once.
     /// shortcut: the crates the UI links start processes and make descriptors of their own that this cannot see.
     #[test]
     fn every_process_is_started_through_spawn() {
@@ -378,10 +378,15 @@ mod tests {
                     walk(src, &p, found);
                 } else if relative.ends_with(".rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
-                    let code = text.split("#[cfg(test)]\nmod tests {").next().unwrap_or_default();
-                    let code = code.split("#[cfg(test)]\npub mod tests {").next().unwrap_or_default();
-                    for line in code.lines().filter(|l| unguarded(l)) {
-                        found.push((relative.clone(), line.trim().to_string()));
+                    let mut lines = text.lines().peekable();
+                    while let Some(line) = lines.next() {
+                        // A test module, from `#[cfg(test)]` to the first `}` at the line's start: its contents are
+                        // indented, so this ends it no later (a `}` in a string there only ends it early: read, not missed).
+                        if line == "#[cfg(test)]" && lines.peek().is_some_and(|l| l.starts_with("mod tests {") || l.starts_with("pub mod tests {")) {
+                            lines.by_ref().take_while(|l| *l != "}").for_each(drop);
+                        } else if unguarded(line) {
+                            found.push((relative.clone(), line.trim().to_string()));
+                        }
                     }
                 }
             }
