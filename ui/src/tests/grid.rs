@@ -161,6 +161,7 @@ fn the_page_is_laid_out_from_the_plugins_data() {
     assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12], "the shown tiles by priority, numbered first");
     assert_eq!(view.1["screen"]["name"], "Voice");
     assert_eq!(view.1["screen"]["params"][0], json!({"kind": "parameter", "node": 2, "param": 0}));
+    assert_eq!(view.1["screen"]["params"][6], json!({"kind": "parameter", "node": 2, "param": 6, "high": 7}), "a range's high end travels with its low end");
     // Every value of a stepped parameter's text is asked for (the list's, the buttons' names).
     assert!((0..6).all(|v| out.iter().any(|o| o.0 == "params.text" && o.1["param"] == 5 && o.1["value"] == v as f64)));
     p.reply(Request::Values, Ok(json!({"values": every_kind_values().iter().map(|(id, v)| json!({"node": 2, "param": id, "value": v})).collect::<Vec<_>>()})));

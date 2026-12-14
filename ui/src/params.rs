@@ -815,7 +815,19 @@ impl Screen {
         }
         let shown = self.shown_params();
         let name = self.entries.get(self.entry).map(|e| self.model.pages[e.page].name.clone()).unwrap_or_default();
-        let params: Vec<Value> = shown.iter().take(64).map(|&i| json!({"kind": "parameter", "node": self.node, "param": self.params[i].id})).collect();
+        // A range's tile publishes its high end too, so a screen knob on it stops where a drag and the dial do.
+        let params: Vec<Value> = shown
+            .iter()
+            .take(64)
+            .map(|&i| {
+                let p = &self.params[i];
+                let mut entry = json!({"kind": "parameter", "node": self.node, "param": p.id});
+                if let Some(h) = self.high(p) {
+                    entry["high"] = json!(h.id);
+                }
+                entry
+            })
+            .collect();
         let screen = json!({"name": name, "params": params});
         if screen != self.published {
             self.published = screen.clone();
