@@ -574,14 +574,9 @@ impl Session {
                 h.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
             id == w.0 && version == w.1 && l.build == w.2 && std::fs::canonicalize(&path).is_ok_and(|p| p == w.3)
         };
-        let (mut taken, mut origins, mut beside, mut held, mut later, mut saved): (
-            Vec<u32>,
-            BTreeMap<u32, Loaded>,
-            Vec<Beside>,
-            Vec<(u32, u32)>,
-            Vec<(u32, String, usize)>,
-            Vec<Saved>,
-        ) = Default::default();
+        let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
+        let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();
+        let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
         // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
         let mut holders = BTreeSet::new();
