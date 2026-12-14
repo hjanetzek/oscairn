@@ -7,6 +7,7 @@ use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, MASTER_SLOTS};
 use oscairn_engine_core::graph::{self, Connection, Zone};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
 const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
@@ -108,17 +109,39 @@ pub enum EndpointKind {
 }
 
 /// A rule choosing MIDI inputs (parts.h's DeviceRule): `kind` and `matching` index DEVICE_RULE_KINDS and DEVICE_MATCHES.
-#[derive(Clone, Debug, PartialEq)]
+/// `pattern` is compiled once, when the rule is first checked or matched, and kept: the inputs change often and a rule
+/// meets every endpoint, so compiling on every match is the cost the cache removes.
+#[derive(Clone)]
 pub struct DeviceRule {
     pub kind: usize,
     pub matching: usize,
     pub port: u32,
     pub pattern: String,
+    /// The compiled `regex` for `pattern`, or None for an invalid one; a rule's fields are set before it is validated.
+    compiled: OnceLock<Option<regex::bytes::Regex>>,
+}
+
+// The cache is not part of a rule's identity: rules that parse to the same four fields are equal.
+impl PartialEq for DeviceRule {
+    fn eq(&self, other: &Self) -> bool {
+        (self.kind, self.matching, self.port, &self.pattern) == (other.kind, other.matching, other.port, &other.pattern)
+    }
+}
+impl std::fmt::Debug for DeviceRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRule")
+            .field("kind", &self.kind)
+            .field("matching", &self.matching)
+            .field("port", &self.port)
+            .field("pattern", &self.pattern)
+            .finish()
+    }
 }
 
 impl Default for DeviceRule {
     fn default() -> Self {
-        DeviceRule { kind: 2, matching: 1, port: 0, pattern: String::new() } // all, contains
+        // all, contains
+        DeviceRule { kind: 2, matching: 1, port: 0, pattern: String::new(), compiled: OnceLock::new() }
     }
 }
 
@@ -134,13 +157,21 @@ const EQUALS: usize = 0;
 const CONTAINS: usize = 1;
 const REGEX: usize = 2;
 
+#[cfg(test)]
+thread_local! {
+    static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The C++'s std::regex(pattern, ECMAScript | icase) on a std::string, in the regex crate: bytes, ASCII case folding.
 /// The two syntaxes agree on what device names call for (literals, `.`, `*`, `+`, `?`, `{m,n}`, `|`, groups, classes,
-/// `^`, `$`, `\d`, `\w`, `\s`, `\b`); ECMAScript's backreferences and lookarounds are refused here (an invalid rule),
-/// and the crate's own extensions (inline flags such as `(?i)`, `\A`, `\z`, named groups) are taken where the C++
-/// refuses them. A pattern past the crate's compiled size limit (nested counted repeats, `a{1000}{1000}`) is refused too,
-/// which bounds the time a hostile one takes.
+/// `^`, `$`, `\d`, `\w`, `\s`, `\b`). ECMAScript accepts these and the crate refuses them, so the rule is invalid here:
+/// backreferences, lookarounds, control escapes (`\cA`), a backspace in a class (`[\b]`), `\0`, an empty negated class
+/// (`[^]`), and a non-ASCII character in a class (`[é]`). The crate's own extensions (inline flags such as `(?i)`, `\A`,
+/// `\z`, named groups) are taken where the C++ refuses them. A pattern past the crate's compiled size limit (nested
+/// counted repeats, `a{1000}{1000}`) is refused too, which bounds the time a hostile one takes.
 fn regex(pattern: &str) -> Option<regex::bytes::Regex> {
+    #[cfg(test)]
+    COMPILES.with(|c| c.set(c.get() + 1));
     regex::bytes::RegexBuilder::new(pattern).unicode(false).case_insensitive(true).build().ok()
 }
 
@@ -151,14 +182,14 @@ impl DeviceRule {
             return false;
         }
         // The length first, unlike the C++: the same answer, without compiling a long pattern.
-        self.pattern.len() <= 256 && (self.matching != REGEX || regex(&self.pattern).is_some())
+        self.pattern.len() <= 256 && (self.matching != REGEX || self.compiled().is_some())
     }
     /// The C++'s named: the name against the pattern, ignoring ASCII case.
     fn named(&self, name: &str) -> bool {
         match self.matching {
             EQUALS => name.eq_ignore_ascii_case(&self.pattern),
             CONTAINS => name.to_ascii_lowercase().contains(&self.pattern.to_ascii_lowercase()),
-            REGEX => regex(&self.pattern).is_some_and(|r| r.is_match(name.as_bytes())),
+            REGEX => self.compiled().is_some_and(|r| r.is_match(name.as_bytes())),
             _ => false,
         }
     }
@@ -174,6 +205,10 @@ impl DeviceRule {
             NETWORK => e.kind == EndpointKind::Network && (self.pattern.is_empty() || self.named(&e.name)),
             _ => false,
         }
+    }
+    /// The pattern's regex, compiled on the first check or match and kept; None when it does not compile.
+    fn compiled(&self) -> Option<&regex::bytes::Regex> {
+        self.compiled.get_or_init(|| regex(&self.pattern)).as_ref()
     }
 }
 
@@ -724,7 +759,7 @@ mod tests {
     use super::*;
 
     fn rule(kind: usize, matching: usize, pattern: &str) -> DeviceRule {
-        DeviceRule { kind, matching, port: 0, pattern: pattern.into() }
+        DeviceRule { kind, matching, port: 0, pattern: pattern.into(), compiled: std::sync::OnceLock::new() }
     }
     fn usb(name: &str) -> MidiEndpoint {
         MidiEndpoint { kind: EndpointKind::Usb, source: 3, name: name.into(), port: 0 }
@@ -749,14 +784,36 @@ mod tests {
         for p in ["(", "[a", "a{2,1}", "*a", "a)"] {
             assert!(!rule(ALL, REGEX, p).valid(), "{p}");
         }
-        // ECMAScript's backreferences and lookarounds, which std::regex takes: refused here.
-        for p in [r"(a)\1", "a(?=b)", "a(?!b)", "a{1000}{1000}"] {
+        // ECMAScript accepts these and std::regex takes them; the crate refuses them, so the rule is invalid here.
+        for p in [r"(a)\1", "a(?=b)", "a(?!b)", r"\cA", r"[\b]", r"\0", r"[^]", "[é]", "a{1000}{1000}"] {
             assert!(!rule(ALL, REGEX, p).valid(), "{p}");
         }
         // The pattern's length, for every kind and match; usbNamed needs one.
         assert!(rule(ALL, EQUALS, &"a".repeat(256)).valid());
         assert!(!rule(ALL, EQUALS, &"a".repeat(257)).valid());
         assert!(!rule(USB_NAMED, CONTAINS, "").valid());
+    }
+
+    // A rule's regex is compiled on its first check or match and kept: a part meets every MIDI input, and the inputs
+    // change, so compiling per match was the cost. The count is the crate's builds in this test's thread.
+    #[test]
+    fn a_device_rule_compiles_its_regex_once() {
+        let compiles = || COMPILES.with(|c| c.get());
+        let r = rule(USB_NAMED, REGEX, "^key");
+        let endpoints = [usb("KeyStep"), MidiEndpoint { source: 4, ..usb("KeyStep 2") }];
+        let before = compiles();
+        assert!(r.valid());
+        // Both inputs resolve through the same compiled pattern, as a part's inputZones does.
+        assert_eq!(resolve_devices(std::slice::from_ref(&r), &endpoints), 1 << 3 | 1 << 4);
+        assert!(r.matches(&usb("KeyStep")));
+        assert!(!r.matches(&usb("Other")));
+        assert_eq!(compiles() - before, 1, "the pattern is compiled once, not on every check and match");
+        // An invalid pattern is kept as None too, not compiled again on each check.
+        let bad = rule(ALL, REGEX, "(");
+        let before = compiles();
+        assert!(!bad.valid());
+        assert!(!bad.valid());
+        assert_eq!(compiles() - before, 1, "an invalid pattern is compiled once too");
     }
 
     #[test]
