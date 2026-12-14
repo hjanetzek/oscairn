@@ -162,6 +162,34 @@
               "listing": { "$ref": "#/$defs/listing" },
               "installed": { "$ref": "#/$defs/installed" }
             }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "role", "platform", "id", "version", "name", "sha256", "listing", "installed"],
+            "description": "One platform's build of an app (RFC 0022): the folder its app.json is in. sha256 is the whole part's digest as a folder bundle's; each signature is over oscairn-app-1, the ID, version, platform and digest.",
+            "properties": {
+              "kind": { "const": "app" },
+              "role": { "const": "required" },
+              "platform": { "$ref": "#/$defs/platform" },
+              "id": { "$ref": "#/$defs/plainId" },
+              "version": { "$ref": "#/$defs/plainId" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "sha256": { "$ref": "#/$defs/sha256" },
+              "signatures": { "$ref": "#/$defs/signatures" },
+              "license": { "type": "string", "maxLength": 256, "description": "This app's own SPDX expression; absent: the manifest's." },
+              "source": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "revision"],
+                "properties": {
+                  "url": { "type": "string", "pattern": "^https://[^\\s\\u007f]+$", "maxLength": 2048 },
+                  "revision": { "type": "string", "pattern": "^[^\\s\\u007f]+$", "maxLength": 128 }
+                }
+              },
+              "listing": { "$ref": "#/$defs/listing" },
+              "installed": { "$ref": "#/$defs/installed" }
+            }
           }
         ]
       }

@@ -201,7 +201,8 @@ namespace
         auto running_ = [&](LocalClient& c, const std::string& app) { return c.call("memory.state").find("\"app\":\"" + app + "\"") != std::string::npos; };
         auto number = [](const std::string& reply, const char* field) { const auto at = reply.find(std::string("\"") + field + "\":"); return at == std::string::npos ? 0 : std::stoi(reply.substr(at + std::strlen(field) + 3)); };
         clientWhileRendering(f, [&] {
-            check(host.call("apps.connect", R"({"app":"com.example.setlist","permissions":["play"]})").find(R"("app":"com.example.setlist")") != std::string::npos, "apps.connect answers");
+            const auto connected = host.call("apps.connect", R"({"app":"com.example.setlist","permissions":["play"]})");
+            check(connected.find(R"("app":"com.example.setlist")") != std::string::npos && number(connected, "connection") > 0, "apps.connect answers, with the connection's number");
             const int given = host.takeDescriptor();
             check(given >= 0 && (fcntl(given, F_GETFD) & FD_CLOEXEC), "the connection comes as a descriptor, close-on-exec");
             app.adopt(given);
@@ -246,6 +247,7 @@ namespace
             std::string status;
             for(int i = 0; i < 4 && number(status, "silent") < 900; ++i) heard(host, "apps.status", &status);
             check(number(status, "silent") >= 900, "a ping left unanswered shows as silence: " + status);
+            check(number(status, "connection") == number(connected, "connection"), "by the connection apps.connect answered: " + status);
             check(heard(app, "apps.ping", &notice), "pinged again");
             app.call("apps.pong", "{\"ping\":" + std::to_string(number(notice, "ping")) + '}');
             for(int i = 0; i < 4; ++i) { heard(host, "apps.status", &status); if(status.find(R"("silent":0)") != std::string::npos) break; }
@@ -460,7 +462,16 @@ namespace
                 // The other app, at its own pace, during the flood: its budget is not the flooder's.
                 if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
                 const auto at = std::chrono::steady_clock::now();
-                check(has(host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})"), "\"result\""), "the trusted client's control is answered during the flood");
+                // Behind a save that runs past the takeover (a slow runner's disk), it is refused as busy (-32009, it did not run)
+                // and asked again, as the UI's client does: answered all the same, within the slowest bound below.
+                std::string controlled;
+                for(;;)
+                {
+                    controlled = host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})");
+                    if(!has(controlled, "-32009") || std::chrono::steady_clock::now() - at > std::chrono::milliseconds(200)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                check(has(controlled, "\"result\""), "the trusted client's control is answered during the flood: " + controlled);
                 slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count());
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }

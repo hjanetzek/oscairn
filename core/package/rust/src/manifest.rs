@@ -75,6 +75,8 @@ pub enum Kind {
     Assets,
     Library,
     Licenses,
+    /// An app (RFC 0022, "Packaging"): one platform's build of it, the folder its app.json is in.
+    App,
 }
 
 impl Kind {
@@ -84,6 +86,7 @@ impl Kind {
             Kind::Assets => "assets",
             Kind::Library => "library",
             Kind::Licenses => "licenses",
+            Kind::App => "app",
         }
     }
 }
@@ -97,9 +100,9 @@ pub struct Part {
     pub listing_size: u64,
     /// The bytes its files take.
     pub installed: u64,
-    /// A build part's platform; empty otherwise.
+    /// A build or app part's platform; empty otherwise.
     pub platform: String,
-    /// An assets or library part's ID, version and name; empty otherwise.
+    /// An assets, library or app part's ID, version and name; empty otherwise.
     pub id: String,
     pub version: String,
     pub name: String,
@@ -110,6 +113,9 @@ pub struct Part {
     pub source_revision: String,
     pub builds: Vec<Build>,
     pub items: Vec<Item>,
+    /// An app part's digest (the part's files, as a bundle's) and its signatures (`oscairn-app-1`); empty otherwise.
+    pub sha256: String,
+    pub signatures: Vec<Signature>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +224,8 @@ impl Manifest {
         let mut ids = BTreeSet::new();
         let mut bundles = BTreeSet::new();
         let mut builds = BTreeSet::new();
+        let mut apps = BTreeSet::new();
+        let mut app_versions = std::collections::BTreeMap::new();
         let mut installed = 0u64;
         for p in &self.parts {
             if !listings.insert(&p.listing) {
@@ -240,6 +248,14 @@ impl Manifest {
                         }
                     }
                 }
+                Kind::App => {
+                    if !apps.insert((&p.id, &p.platform)) {
+                        return Err(refused(format!("two {} parts of the app {}", p.platform, p.id)));
+                    }
+                    if *app_versions.entry(&p.id).or_insert(&p.version) != &p.version {
+                        return Err(refused(format!("the app {} at two versions: one package holds one version of an app", p.id)));
+                    }
+                }
                 _ => {}
             }
         }
@@ -255,7 +271,8 @@ impl Manifest {
         let has_licenses = self.parts.iter().any(|p| p.kind == Kind::Licenses);
         let mut licensed: Vec<(&str, &str, &str)> = Vec::new(); // license, what, source
         for p in &self.parts {
-            let license = if p.kind == Kind::Build && p.license.is_empty() { self.license.as_str() } else { p.license.as_str() };
+            let code = matches!(p.kind, Kind::Build | Kind::App);
+            let license = if code && p.license.is_empty() { self.license.as_str() } else { p.license.as_str() };
             let source = if p.source_url.is_empty() { self.source_url.as_str() } else { p.source_url.as_str() };
             match p.kind {
                 Kind::Build => {
@@ -263,6 +280,12 @@ impl Manifest {
                         return Err(refused("a package of plugin builds names no license"));
                     }
                     licensed.push((license, "its plugin builds", source));
+                }
+                Kind::App => {
+                    if license.is_empty() {
+                        return Err(refused(format!("the app {} names no license, nor does its package", p.id)));
+                    }
+                    licensed.push((license, p.id.as_str(), source));
                 }
                 Kind::Assets | Kind::Library if !license.is_empty() => licensed.push((license, p.id.as_str(), source)),
                 _ => {}
@@ -342,6 +365,7 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
         Some("assets") => Kind::Assets,
         Some("library") => Kind::Library,
         Some("licenses") => Kind::Licenses,
+        Some("app") => Kind::App,
         Some(other) => return Err(refused(format!("a part of a kind this Oscairn cannot read: {other} (a system update may read it)"))),
         None => return Err(refused("a part without its kind")),
     };
@@ -351,6 +375,7 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
         Kind::Assets => &["id", "version", "name", "license", "source"],
         Kind::Library => &["id", "version", "name", "items", "license", "source"],
         Kind::Licenses => &[],
+        Kind::App => &["platform", "id", "version", "name", "sha256", "signatures", "license", "source"],
     };
     let allowed: Vec<&str> = common.iter().chain(own).copied().collect();
     let o = Obj::new(e, "a part", &allowed)?;
@@ -375,6 +400,8 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
         source_revision: String::new(),
         builds: Vec::new(),
         items: Vec::new(),
+        sha256: String::new(),
+        signatures: Vec::new(),
     };
     if !is_sha256(&p.listing) || p.listing_size == 0 || p.listing_size > MAX_LISTING || p.installed > MAX_INSTALLED {
         return Err(refused("a part's listing is not a SHA-256 and a size of at most 64 MiB, or it takes more than 256 GiB"));
@@ -384,7 +411,7 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
             (p.source_url, p.source_revision) = source_of(v)?;
         }
     }
-    if matches!(kind, Kind::Build | Kind::Library) {
+    if matches!(kind, Kind::Build | Kind::Library | Kind::App) {
         p.license = o.opt_str("license")?.unwrap_or_default().to_owned();
         if p.license.len() > 256 {
             return Err(refused(format!("a {} part's license is too long", kind.name())));
@@ -427,6 +454,21 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
                     }
                     p.items.push(item);
                 }
+            }
+        }
+        Kind::App => {
+            (p.platform, p.id, p.version, p.name) = (o.str("platform")?.to_owned(), o.str("id")?.to_owned(), o.str("version")?.to_owned(), o.str("name")?.to_owned());
+            (p.sha256, p.signatures) = (o.str("sha256")?.to_owned(), signing::signatures(o.get("signatures"))?);
+            if !known_platform(&p.platform) {
+                return Err(refused(format!("an app part for no known platform: {}", p.platform)));
+            }
+            if !plain_id(&p.id) || !plain_id(&p.version) || p.name.trim().is_empty() || !name_ok(&p.name) || !is_sha256(&p.sha256) {
+                return Err(refused(format!("an app part's ID, version, name or digest is wrong: {}", p.id)));
+            }
+            // Each signature over the app's ID, version, platform and digest (RFC 0006, "App signature"), checked here as a build's is.
+            let message = signing::app_message(&p.id, &p.version, &p.platform, &p.sha256);
+            if p.signatures.iter().any(|s| !signing::verify(s, &message)) {
+                return Err(refused(format!("an app's signature does not verify: {} {} {}", p.platform, p.id, p.version)));
             }
         }
         Kind::Licenses => {}
