@@ -1,12 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The device's control groups (control_groups.h, RFC 0024) and what the controller input keeps of them
-//! (controller_input.cpp's control-thread side): the groups and ports controllers.set gives, and each group's position.
+//! RFC 0011's instant controls (controller_input.cpp, controller_mapping.cpp): the device's control groups
+//! (control_groups.h, RFC 0024), a controller's MIDI messages mapped to what its controls play, with pickup for absolute
+//! controls and the relative encodings, against a snapshot of the Session that service() compiles again when what it
+//! reads changes; then what they played applied to the Session's model.
 //!
-//! shortcut: only what assignments.* reads so far. The MIDI and panel input (midi, control, play, pickup, links and
-//! holding), the snapshot service() compiles, controllers.view's part, screen and positions, and controllers.get's
-//! state come with the controller input section; until then invalidate() and set_unlinked() have nothing to refresh.
+//! The C++ maps a message on the MIDI thread under a lock. Here a MIDI thread only hands the message over (MidiQueue:
+//! fixed slots, atomics, no allocation and no lock), and the control thread maps it (Session::take_controller_midi, at
+//! the start of service(), or when a host wakes it) against the same snapshot, then applies the moves as the C++'s
+//! service() does.
+//!
+//! shortcut: no panel controls yet (ControllerInput::control and played: links, holding, sprung inputs, a control's
+//! standard function, navigation), so set_unlinked() has nothing to refresh; they come with the panel input.
 
-use super::Session;
+use super::assignments::{resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
+use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
+use super::parts::MidiEndpoint;
+use super::scenes::{Launch, Scene, SceneCurve, WireMix, WireRef, ENABLED, MAPPINGS, MIX, MUTES, PARAMETERS};
+use super::{Session, WireOwner, MASTER_SLOTS};
+use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
+use oscairn_engine_core::graph::Graph;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::Arc;
 
 /// BankKind: a part's Assign banks, the role banks, and its effects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,11 +127,12 @@ pub struct GroupRow {
     pub bank: BankKind,
 }
 
-/// ControlGroup: a group of a device's controls, its kind (knobs, faders, buttons, wheels...), count and role. follows
-/// and rest come only from a host's profile, never from controllers.set.
+/// ControlGroup: a group of a device's controls, its kind (knobs, faders, buttons, wheels...), count and role. jump,
+/// follows and rest come only from a host's profile, never from controllers.set.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlGroup {
     pub role: GroupRole,
+    pub jump: bool, // a host profile's: absolute controls jump, no pickup
     pub kind: String,
     pub count: u32,
     pub rows: Vec<GroupRow>,
@@ -139,24 +155,870 @@ pub struct ControllerPort {
     pub port: u32,
 }
 
-/// ControllerInput's control-thread state: the groups and ports as set, and where each group is.
+/// ControlInput: a control's input without MIDI (a position, Absolute, 0 to 1, picked up; a change, Relative, in the same
+/// units; or a switch, 1 pressed and 0 released). The MIDI messages become these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum InputKind {
+    Absolute,
+    Relative,
+    Switch,
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ControlInput {
+    kind: InputKind,
+    value: f64,
+}
+
+/// Control::Waiting: a target an absolute control plays now that it has not picked up, and where the control sits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub control: String,
+    pub target: Assignment,
+    pub position: f64,
+}
+/// Control::ControllerState: what controllers.get answers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControllerState {
+    pub positions: Vec<u32>,
+    pub touched: String,
+    pub touches: u64,
+    pub navigation: BTreeMap<String, i64>,
+    pub waiting: Vec<Waiting>,
+}
+/// Control::ControlView: what controllers.view sets, each only when given.
 #[derive(Default)]
+pub struct ControlView {
+    pub part: Option<u32>,
+    pub screen: Option<ScreenPage>,
+    pub lists: Option<bool>,
+    pub positions: Vec<(u32, u32)>,
+}
+
+/// The MIDI threads' hand-over: each message (its input, size and first three bytes, all a controller's message has) a
+/// word in a fixed slot, Vyukov's bounded queue, so any number of threads push without a lock or an allocation and the
+/// control thread takes them in order. A message that finds it full is dropped.
+pub struct MidiQueue {
+    slots: Box<[[AtomicU64; 2]]>, // each slot's turn and its word
+    head: AtomicU64,
+    tail: AtomicU64,
+}
+pub const MIDI_QUEUE: usize = 1024;
+impl MidiQueue {
+    fn new() -> MidiQueue {
+        MidiQueue { slots: (0..MIDI_QUEUE as u64).map(|i| [AtomicU64::new(i), AtomicU64::new(0)]).collect(), head: AtomicU64::new(0), tail: AtomicU64::new(0) }
+    }
+    /// Any thread: a message from the input numbered `source`. False: the queue is full and it is dropped.
+    pub fn push(&self, source: u8, bytes: &[u8]) -> bool {
+        // Bytes past the third never matter to a controller (midiControl reads three; a longer size counts as three).
+        let mut word = u64::from(source) | (bytes.len().min(3) as u64) << 8;
+        for (i, b) in bytes.iter().take(3).enumerate() {
+            word |= u64::from(*b) << (16 + 8 * i);
+        }
+        let mut at = self.head.load(Relaxed);
+        loop {
+            let Some(slot) = self.slots.get((at % MIDI_QUEUE as u64) as usize) else { return false };
+            let turn = slot[0].load(Acquire);
+            if turn == at {
+                match self.head.compare_exchange_weak(at, at + 1, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        slot[1].store(word, Relaxed);
+                        slot[0].store(at + 1, Release);
+                        return true;
+                    }
+                    Err(now) => at = now,
+                }
+            } else if turn < at {
+                return false; // a lap behind: full
+            } else {
+                at = self.head.load(Relaxed);
+            }
+        }
+    }
+    /// The control thread only: the next message, its input, bytes and size.
+    fn pop(&self) -> Option<(u8, [u8; 3], usize)> {
+        let at = self.tail.load(Relaxed);
+        let slot = self.slots.get((at % MIDI_QUEUE as u64) as usize)?;
+        if slot[0].load(Acquire) != at + 1 {
+            return None;
+        }
+        let word = slot[1].load(Relaxed);
+        slot[0].store(at + MIDI_QUEUE as u64, Release);
+        self.tail.store(at + 1, Relaxed);
+        let [s, n, a, b, c, ..] = word.to_le_bytes();
+        Some((s, [a, b, c], usize::from(n)))
+    }
+}
+/// What a MIDI input thread holds: its way into the controller input (Session::controller_midi_input).
+#[derive(Clone)]
+pub struct ControllerMidi(Arc<MidiQueue>);
+impl ControllerMidi {
+    /// A message from the input numbered `source` (the session status's midiInputs); never on the audio thread.
+    /// Allocates nothing, takes no lock. False: dropped, the queue full.
+    pub fn push(&self, source: u8, bytes: &[u8]) -> bool {
+        self.0.push(source, bytes)
+    }
+}
+
+const TOLERANCE: f64 = 1.0 / 127.0 + 1e-9;
+
+/// relativeSteps: an encoder's message as steps, up positive.
+fn relative_steps(encoding: Encoding, value: u8, steps: [u8; 2]) -> i32 {
+    let value = value & 0x7F;
+    match encoding {
+        Encoding::Absolute => 0,
+        Encoding::TwosComplement => {
+            if value < 64 {
+                i32::from(value)
+            } else {
+                i32::from(value) - 128
+            }
+        }
+        Encoding::BinaryOffset => i32::from(value) - 64,
+        Encoding::SignMagnitude => {
+            if value & 0x40 != 0 {
+                -i32::from(value & 0x3F)
+            } else {
+                i32::from(value)
+            }
+        }
+        Encoding::Steps => {
+            if value == steps[0] {
+                1
+            } else if value == steps[1] {
+                -1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// midiControl: which group's control (and row, when its numbers name rows) a message is, from the device and port.
+fn midi_control(groups: &[ControlGroup], device: &str, port: u32, bytes: &[u8]) -> Option<(usize, u32, Option<u32>)> {
+    let (&b0, &b1) = (bytes.first()?, bytes.get(1)?);
+    if device.is_empty() {
+        return None;
+    }
+    let (kind, d1, channel) = (b0 & 0xF0, b1 & 0x7F, u32::from(b0 & 0x0F) + 1);
+    if ![0xB0, 0x90, 0x80, 0xE0, 0xD0].contains(&kind) || (bytes.len() < 3 && kind != 0xD0) {
+        return None;
+    }
+    let message = match kind {
+        0xB0 => MidiMessage::CC,
+        0xE0 => MidiMessage::PitchBend,
+        0xD0 => MidiMessage::Pressure,
+        _ => MidiMessage::Note,
+    };
+    for (g, group) in groups.iter().enumerate() {
+        let m = &group.midi;
+        if m.device != device || m.port != port || m.message != message || group.count == 0 {
+            continue;
+        }
+        // A control's channel: its own, or the group's.
+        let on = |control: u32| m.channels.get(control as usize).copied().unwrap_or(m.channel) == channel;
+        if message == MidiMessage::PitchBend || message == MidiMessage::Pressure {
+            if on(0) {
+                return Some((g, 0, None));
+            }
+            continue;
+        }
+        let Some(k) = m.numbers.iter().enumerate().position(|(k, &n)| n == d1 && on(k as u32 % group.count)) else { continue };
+        let k = k as u32;
+        let rows = !group.rows.is_empty() && m.numbers.len() > group.count as usize;
+        return Some((g, k % group.count, rows.then_some(k / group.count)));
+    }
+    None
+}
+
+/// ControllerMapping::Action: what a control played, the target and its value 0 to 1.
+#[derive(Clone, Debug)]
+pub(super) struct Action {
+    control: String,
+    target: Assignment,
+    value: f64,
+}
+
+/// What a control plays: its target, or with a function and nothing assigned, each part's Sound's (none: the
+/// controller's message reaches the parts on its own).
+fn targets_of(r: &ResolvedControl) -> Vec<Assignment> {
+    if r.target.kind != AssignmentKind::None {
+        std::iter::once(r.target).chain(r.also.iter().copied()).collect()
+    } else {
+        r.parts.iter().map(|p| p.1).collect()
+    }
+}
+fn pickup_key(control: &str, t: &Assignment) -> String {
+    format!("{control}/{}.{}.{}.{}", t.node, t.param, t.id, t.kind as i32)
+}
+
+/// ControllerMapping::Pickup: an absolute control's state on one target.
+#[derive(Clone)]
+struct Pickup {
+    target: Assignment,
+    caught: bool,
+    knob: f64,
+    sent: [f64; 32],
+    sends: usize,
+}
+impl Default for Pickup {
+    fn default() -> Self {
+        Pickup { target: Assignment::default(), caught: false, knob: -1.0, sent: [0.0; 32], sends: 0 }
+    }
+}
+impl Pickup {
+    /// Whether `now` is one of this control's recent sends (values read back may lag a little).
+    fn ours(&self, now: f64) -> bool {
+        self.sent.iter().take(self.sends.min(self.sent.len())).any(|v| (v - now).abs() <= TOLERANCE)
+    }
+}
+
+/// ControllerMapping: a controller's messages to values for what its controls play.
+#[derive(Default)]
+pub(super) struct ControllerMapping {
+    pickup: BTreeMap<String, Pickup>,
+    places: BTreeMap<String, f64>,   // each absolute control's last position, 0 to 1
+    by_value: BTreeMap<String, u32>, // the scene each control assigned to scene 0 (by value) last chose
+}
+impl ControllerMapping {
+    /// ControllerMapping::handle for a MIDI message: `positions` gains the row a message names; `value` reads a
+    /// target's value, 0 to 1.
+    #[allow(clippy::too_many_arguments)]
+    fn handle(
+        &mut self,
+        s: &AssignmentSource,
+        groups: &[ControlGroup],
+        part: u32,
+        positions: &mut Vec<u32>,
+        device: &str,
+        port: u32,
+        bytes: &[u8],
+        value: &dyn Fn(&Assignment) -> f64,
+    ) -> Vec<Action> {
+        let Some((g, index, row)) = midi_control(groups, device, port, bytes) else { return Vec::new() };
+        let byte = |i: usize| bytes.get(i).map_or(0, |b| b & 0x7F);
+        let (kind, d1, d2) = (bytes.first().map_or(0, |b| b & 0xF0), byte(1), byte(2));
+        if let Some(row) = row {
+            if positions.len() <= g {
+                positions.resize(g + 1, 0);
+            }
+            if let Some(p) = positions.get_mut(g) {
+                *p = row;
+            }
+        }
+        let Some(group) = groups.get(g) else { return Vec::new() };
+        let message = group.midi.message;
+        let resolved = resolve_controls(s, groups, part, positions);
+        let Some(r) = resolved.iter().find(|c| c.group == g && c.index == index) else { return Vec::new() };
+        // The message as a control's input: a press or release, a relative step, or a position.
+        let encoding = group.midi.encodings.get(index as usize).copied().unwrap_or(Encoding::Absolute);
+        let input = if group.kind == "buttons" || group.kind == "footswitches" || message == MidiMessage::Note {
+            let on = if message == MidiMessage::Note { kind == 0x90 && d2 > 0 } else { d2 >= 64 };
+            ControlInput { kind: InputKind::Switch, value: if on { 1.0 } else { 0.0 } }
+        } else if encoding != Encoding::Absolute {
+            let steps = group.midi.steps.get(index as usize).copied().unwrap_or_default();
+            ControlInput { kind: InputKind::Relative, value: f64::from(relative_steps(encoding, d2, steps)) / 127.0 }
+        } else {
+            let v = match message {
+                MidiMessage::PitchBend => f64::from(u32::from(d1) | u32::from(d2) << 7) / 16383.0,
+                MidiMessage::Pressure => f64::from(d1) / 127.0,
+                _ => f64::from(d2) / 127.0,
+            };
+            ControlInput { kind: InputKind::Absolute, value: v }
+        };
+        self.play(r, group.midi.latch, input, s, value, group.jump)
+    }
+
+    /// ControllerMapping::latest: each continuous target (a parameter, control or part level) once, at its last value
+    /// where that came; mutes and scenes keep every action, in order.
+    fn latest(actions: Vec<Action>) -> Vec<Action> {
+        let mut kept = Vec::new();
+        let mut seen: Vec<Assignment> = Vec::new();
+        for a in actions.into_iter().rev() {
+            if matches!(a.target.kind, AssignmentKind::Parameter | AssignmentKind::Control | AssignmentKind::PartLevel) {
+                if seen.contains(&a.target) {
+                    continue;
+                }
+                seen.push(a.target);
+            }
+            kept.push(a);
+        }
+        kept.reverse();
+        kept
+    }
+
+    /// ControllerMapping::play: a control's input to its targets' values.
+    fn play(
+        &mut self,
+        r: &ResolvedControl,
+        latch: bool,
+        input: ControlInput,
+        s: &AssignmentSource,
+        value: &dyn Fn(&Assignment) -> f64,
+        jump: bool,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        let action = |target: Assignment, value: f64| Action { control: r.control.clone(), target, value };
+        if input.kind == InputKind::Absolute {
+            self.places.insert(r.control.clone(), input.value.clamp(0.0, 1.0));
+        }
+        for t in targets_of(r) {
+            if t.kind == AssignmentKind::Scene && t.id == 0 {
+                // Scene 0: select by value. A position picks the scene at that point of the list, once per change; a
+                // switch or an encoder plays nothing.
+                if input.kind != InputKind::Absolute || s.scenes.is_empty() {
+                    continue;
+                }
+                let at = ((input.value.clamp(0.0, 1.0) * s.scenes.len() as f64) as usize).min(s.scenes.len() - 1);
+                let Some(&(pick, _)) = s.scenes.get(at) else { continue };
+                let last = self.by_value.entry(r.control.clone()).or_default();
+                if *last != pick {
+                    *last = pick;
+                    out.push(action(Assignment { kind: AssignmentKind::Scene, node: 0, param: 0, id: pick }, 1.0));
+                }
+                continue;
+            }
+            let now = value(&t).clamp(0.0, 1.0);
+            if input.kind == InputKind::Switch {
+                let on = input.value >= 0.5;
+                // A latching switch changes state on every press, so each message is a press.
+                if t.kind == AssignmentKind::Scene || t.kind == AssignmentKind::Panic {
+                    if on || latch {
+                        out.push(action(t, 1.0));
+                    }
+                    continue;
+                }
+                if latch || r.momentary {
+                    out.push(action(t, if on { 1.0 } else { 0.0 })); // the controller keeps the state, or on only while held
+                } else if on {
+                    out.push(action(t, if now >= 0.5 { 0.0 } else { 1.0 }));
+                }
+                continue;
+            }
+            if t.kind == AssignmentKind::Panic {
+                continue; // a button's only
+            }
+            if input.kind == InputKind::Relative {
+                out.push(action(t, (now + input.value).clamp(0.0, 1.0)));
+                continue;
+            }
+            // Absolute: pick up. Lost when the target changes or something else moves it (a value that is none of
+            // this control's recent ones: values read back may lag a little).
+            let x = input.value.clamp(0.0, 1.0);
+            let p = self.pickup.entry(pickup_key(&r.control, &t)).or_default();
+            let ours = p.ours(now);
+            if p.target != t || (p.caught && !ours) {
+                (p.target, p.caught, p.sends) = (t, false, 0);
+            }
+            if !p.caught && (jump || (x - now).abs() <= TOLERANCE || (p.knob >= 0.0 && (p.knob - now) * (x - now) <= 0.0)) {
+                p.caught = true;
+            }
+            p.knob = x;
+            if !p.caught {
+                continue;
+            }
+            let n = p.sent.len();
+            if let Some(slot) = p.sent.get_mut(p.sends % n) {
+                *slot = x;
+            }
+            p.sends += 1;
+            out.push(action(t, x));
+        }
+        out
+    }
+
+    /// ControllerMapping::waiting: what the controls play now that their absolute control has not picked up, with where
+    /// the control was last put (play()'s rule read without a move); one never moved is not listed.
+    fn waiting(&self, s: &AssignmentSource, groups: &[ControlGroup], part: u32, positions: &[u32], value: &dyn Fn(&Assignment) -> f64) -> Vec<Waiting> {
+        let mut out = Vec::new();
+        if self.places.is_empty() {
+            return out;
+        }
+        for r in resolve_controls(s, groups, part, positions) {
+            let Some(&x) = self.places.get(&r.control) else { continue };
+            if groups.get(r.group).is_some_and(|g| g.jump) {
+                continue;
+            }
+            for t in targets_of(&r) {
+                if matches!(t.kind, AssignmentKind::None | AssignmentKind::Scene | AssignmentKind::Panic) {
+                    continue;
+                }
+                let now = value(&t).clamp(0.0, 1.0);
+                if (x - now).abs() <= TOLERANCE {
+                    continue;
+                }
+                if self.pickup.get(&pickup_key(&r.control, &t)).is_some_and(|p| p.target == t && p.caught && p.ours(now)) {
+                    continue;
+                }
+                out.push(Waiting { control: r.control.clone(), target: t, position: x });
+                // A control (macro) waiting: its parameters too, each where the control's position puts it alone (start,
+                // end and curve: a reversed range reverses it), so a parameter page shows them.
+                if t.kind == AssignmentKind::Control {
+                    for m in s.controls.iter().filter(|m| m.id == t.id) {
+                        for mt in m.targets.iter().filter(|mt| mt.kind == TargetKind::Parameter && !mt.relative) {
+                            let target = Assignment { kind: AssignmentKind::Parameter, node: mt.node, param: mt.param, id: 0 };
+                            out.push(Waiting { control: r.control.clone(), target, position: mt.map(x).clamp(0.0, 1.0) });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// An assignment's kind, node, param and id: a value's place in the snapshot.
+type Key = (i32, u32, u32, u32);
+fn key(a: &Assignment) -> Key {
+    (a.kind as i32, a.node, a.param, a.id)
+}
+fn kind_key(kind: AssignmentKind, node: u32, param: u32, id: u32) -> Key {
+    (kind as i32, node, param, id)
+}
+
+/// A parameter's range, and whether a control may write it (a read-only one is still read, as a range's high end).
+#[derive(Clone, Copy)]
+struct Range {
+    minimum: f64,
+    maximum: f64,
+    stepped: bool,
+    writable: bool,
+}
+
+/// ControllerInput: the groups and ports as set, what the views sent, and the snapshot the controls play against.
 pub(super) struct ControllerInput {
     pub(super) groups: Vec<ControlGroup>,
     ports: Vec<ControllerPort>,
     pub(super) positions: Vec<u32>,
+    bindings: BTreeMap<u8, Vec<(String, u32)>>, // by source: each profile's device and port it is
+    source: AssignmentSource,
+    part: u32,
+    pub(super) screen: ScreenPage,
+    lists: bool,
+    mapping: ControllerMapping,
+    values: BTreeMap<Key, f64>, // each target's value, 0 to 1
+    unapplied: BTreeSet<Key>,   // targets played since service() last took the moves: newer than the model
+    macros: Vec<Macro>,         // the controls, with their values and bases
+    written: BTreeMap<Destination, f64>,
+    mapping_scene: u32,
+    scene: u32,
+    slots: BTreeMap<u32, u8>,     // each live part's gain slot
+    pans: BTreeMap<u32, [u8; 2]>, // each live pan's slots
+    master: bool,                 // whether the master is live
+    stereo: bool,                 // and its pan a balance
+    scenes: Vec<Scene>,           // for morphs and scene buttons
+    live_scenes: BTreeSet<u32>,   // those selecting changes only live gains and parameters in, at once (live_scene)
+    blending: bool,               // a control a blend drives does not morph meanwhile
+    ranges: BTreeMap<Key, Range>, // each parameter's, for its plain value
+    played: Vec<(Assignment, f64)>,
+    sent: BTreeMap<Key, f64>, // each parameter's plain value sent since service() took the moves
+    driven: BTreeSet<Key>,    // those of them a control's target set (not an assignment's)
+    gains: BTreeMap<u8, f32>, // each live gain written since then
+    moves: u64,
+    touched: String,
+    touches: u64,
+    navigation: BTreeMap<String, i64>,
+    // What the snapshot was compiled from (none: compile it at the next service()).
+    compiled: Option<(u64, u64)>,
+    inputs: Vec<MidiEndpoint>,
+    live_seen: Option<LiveValues>,
+    pub(super) midi: Arc<MidiQueue>,
 }
+impl Default for ControllerInput {
+    fn default() -> Self {
+        ControllerInput {
+            groups: Vec::new(),
+            ports: Vec::new(),
+            positions: Vec::new(),
+            bindings: BTreeMap::new(),
+            source: AssignmentSource::default(),
+            part: 0,
+            screen: ScreenPage::default(),
+            lists: false,
+            mapping: ControllerMapping::default(),
+            values: BTreeMap::new(),
+            unapplied: BTreeSet::new(),
+            macros: Vec::new(),
+            written: BTreeMap::new(),
+            mapping_scene: 0,
+            scene: 0,
+            slots: BTreeMap::new(),
+            pans: BTreeMap::new(),
+            master: false,
+            stereo: false,
+            scenes: Vec::new(),
+            live_scenes: BTreeSet::new(),
+            blending: false,
+            ranges: BTreeMap::new(),
+            played: Vec::new(),
+            sent: BTreeMap::new(),
+            driven: BTreeSet::new(),
+            gains: BTreeMap::new(),
+            moves: 0,
+            touched: String::new(),
+            touches: 0,
+            navigation: BTreeMap::new(),
+            compiled: None,
+            inputs: Vec::new(),
+            live_seen: None,
+            midi: Arc::new(MidiQueue::new()),
+        }
+    }
+}
+
+/// ControllerInput::value: a target's value as the snapshot has it.
+fn value_of(values: &BTreeMap<Key, f64>, macros: &[Macro], scene: u32, a: &Assignment) -> f64 {
+    match a.kind {
+        AssignmentKind::Control => macros.iter().find(|m| m.id == a.id).map_or(0.0, |m| m.value),
+        AssignmentKind::Scene => {
+            if scene == a.id {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        AssignmentKind::None | AssignmentKind::Panic => 0.0,
+        _ => values.get(&key(a)).copied().unwrap_or(0.0),
+    }
+}
+
+/// What playing reaches besides the snapshot: the graph's live gains and modulation, and the transport's state.
+struct Reach<'a> {
+    graph: &'a Graph,
+    playing: bool,
+}
+
 impl ControllerInput {
     /// ControllerInput::set.
     fn set(&mut self, groups: Vec<ControlGroup>, ports: Vec<ControllerPort>) {
         self.positions = vec![0; groups.len()];
         (self.groups, self.ports) = (groups, ports);
+        self.mapping = ControllerMapping::default();
+        self.compiled = None;
     }
-    /// ControllerInput::invalidate: the Session's assignments changed. shortcut: no snapshot to compile again yet.
-    pub(super) fn invalidate(&mut self) {}
-    /// ControllerInput::setUnlinked: the controllers' copy of the unlinked inputs. shortcut: the Session's is the only
-    /// one until the input runs on its own threads.
+    /// ControllerInput::invalidate: the Session's assignments changed; the snapshot is compiled again at the next
+    /// service().
+    pub(super) fn invalidate(&mut self) {
+        self.compiled = None;
+    }
+    /// ControllerInput::setUnlinked. shortcut: no panel input yet, so no links or holding to refresh.
     pub(super) fn set_unlinked(&mut self) {}
+
+    /// ControllerInput::view.
+    fn view(&mut self, view: ControlView) -> Result<(), String> {
+        if let Some(part) = view.part {
+            self.part = part;
+        }
+        if let Some(screen) = view.screen {
+            self.source.screen.clone_from(&screen);
+            self.screen = screen;
+        }
+        if let Some(lists) = view.lists {
+            self.lists = lists;
+        }
+        for (group, position) in view.positions {
+            if group as usize >= self.groups.len() {
+                return Err("no such control group".to_owned());
+            }
+            if self.positions.len() <= group as usize {
+                self.positions.resize(group as usize + 1, 0);
+            }
+            if let Some(p) = self.positions.get_mut(group as usize) {
+                *p = position;
+            }
+        }
+        Ok(())
+    }
+
+    /// ControllerInput::withinRange: a parameter's value kept within the ranges the app published with the page: a low
+    /// end at most its high end, a high end at least its low end.
+    fn within_range(&self, a: &Assignment, v: f64) -> f64 {
+        if a.kind != AssignmentKind::Parameter {
+            return v;
+        }
+        let Some(r) = self.ranges.get(&key(a)).filter(|r| r.maximum > r.minimum) else { return v };
+        let (span, plain) = (r.maximum - r.minimum, r.minimum + v * (r.maximum - r.minimum));
+        let mut kept = plain;
+        // The app's ids are not trusted: an end of another node, of no parameter or equal to its other end is no range.
+        for (low, &high) in self.screen.params.iter().zip(&self.screen.highs) {
+            if high == 0 || low.kind != AssignmentKind::Parameter || low.node != a.node || low.param == high || (low.param != a.param && high != a.param) {
+                continue;
+            }
+            let other = kind_key(AssignmentKind::Parameter, a.node, if low.param == a.param { high } else { low.param }, 0);
+            let (Some(o), Some(ov)) = (self.ranges.get(&other), self.values.get(&other)) else { continue };
+            let mut end = o.minimum + ov * (o.maximum - o.minimum);
+            if o.stepped {
+                end = end.round();
+            }
+            kept = if low.param == a.param { kept.min(end) } else { kept.max(end) };
+        }
+        if kept == plain {
+            return v;
+        }
+        // A stepped end is truncated when sent: a hair over the other end's step, so the round trip lands on it.
+        ((kept - r.minimum) / span + if r.stepped { 1e-9 } else { 0.0 }).clamp(0.0, 1.0)
+    }
+
+    /// ControllerInput::setFader: a live fader is heard at the next block; any other waits for service().
+    fn set_fader(&mut self, graph: &Graph, part: u32, level: Option<f64>, mute: Option<bool>) {
+        let (l, m) = (kind_key(AssignmentKind::PartLevel, 0, 0, part), kind_key(AssignmentKind::PartMute, 0, 0, part));
+        if let Some(level) = level {
+            self.values.insert(l, level);
+            self.unapplied.insert(l);
+        }
+        if let Some(mute) = mute {
+            self.values.insert(m, if mute { 1.0 } else { 0.0 });
+            self.unapplied.insert(m);
+        }
+        if let Some(&slot) = self.slots.get(&part) {
+            let muted = *self.values.entry(m).or_insert(0.0) >= 0.5;
+            let level = *self.values.entry(l).or_insert(0.0);
+            self.write(graph, slot, if muted { 0.0 } else { level });
+        }
+    }
+    fn write(&mut self, graph: &Graph, slot: u8, gain: f64) {
+        graph.set_live_gain(u32::from(slot), gain as f32, true);
+        self.gains.insert(slot, gain as f32);
+    }
+
+    /// ControllerInput::send: a parameter's plain value as Session::applyParameter makes it; rounded: a stepped one
+    /// switches halfway (a control's target), else truncated (an assignment's).
+    fn send(&mut self, graph: &Graph, k: Key, rounded: bool) {
+        let Some(r) = self.ranges.get(&k).filter(|r| r.writable).copied() else { return };
+        let mut v = (r.minimum + self.values.get(&k).copied().unwrap_or(0.0) * (r.maximum - r.minimum)).clamp(r.minimum, r.maximum);
+        if r.stepped {
+            v = if rounded { v.round() } else { v.trunc() };
+        }
+        self.queue(graph, k, v);
+    }
+    /// ControllerInput::queue: heard at the next block.
+    fn queue(&mut self, graph: &Graph, k: Key, plain: f64) {
+        self.sent.insert(k, plain);
+        graph.queue_parameter(k.1, k.2, plain); // full: the control thread's value follows
+    }
+    /// ControllerInput::setPlain: a scene's value, queued if it is not the value now.
+    fn set_plain(&mut self, graph: &Graph, k: Key, plain: f64) {
+        let Some(r) = self.ranges.get(&k).filter(|r| r.writable).copied() else { return };
+        let mut plain = plain.clamp(r.minimum, r.maximum);
+        if r.stepped {
+            plain = plain.trunc();
+        }
+        let v = if r.maximum > r.minimum { (plain - r.minimum) / (r.maximum - r.minimum) } else { 0.0 };
+        if self.values.get(&k).is_some_and(|now| (now - v).abs() < 1e-12) {
+            return;
+        }
+        self.values.insert(k, v);
+        self.unapplied.insert(k);
+        self.queue(graph, k, plain);
+    }
+
+    /// ControllerInput::drive: a control and its targets by the summing rule, as the Session drives them.
+    fn drive(&mut self, reach: &Reach, control: u32, value: f64) -> Result<(), String> {
+        drive(&mut SnapshotDrive { c: self, reach }, control, value)
+    }
+
+    /// ControllerInput::morph: as Session::morphScenes, of what blend() sets.
+    fn morph(&mut self, reach: &Reach, from: u32, to: u32, t: f64) -> Result<(), String> {
+        if self.blending {
+            return Ok(());
+        }
+        let (Some(f), Some(g)) = (self.scenes.iter().find(|s| s.id == from).cloned(), self.scenes.iter().find(|s| s.id == to).cloned()) else { return Ok(()) };
+        if g.scope & MAPPINGS != 0 {
+            self.mapping_scene = if t >= 0.5 { g.id } else { f.id };
+        }
+        self.blend(reach, &f, &g, t, g.scope)
+    }
+
+    /// ControllerInput::blend: what Session::blendScenes sets at t between two scenes that plays without a plan: the
+    /// controls the scenes hold, live faders, pans and the master, and parameter values (a stepped one switching
+    /// halfway); at an end, that scene as it is.
+    fn blend(&mut self, reach: &Reach, from: &Scene, to: &Scene, t: f64, scope: u32) -> Result<(), String> {
+        self.blending = true;
+        let blended = self.blended(reach, from, to, t, scope);
+        self.blending = false;
+        blended
+    }
+    fn blended(&mut self, reach: &Reach, from: &Scene, to: &Scene, t: f64, scope: u32) -> Result<(), String> {
+        let end = if t >= 1.0 {
+            Some(to)
+        } else if t <= 0.0 {
+            Some(from)
+        } else {
+            None
+        };
+        let mid = end.unwrap_or(to);
+        let eased = if to.curve == SceneCurve::Ease { t * t * (3.0 - 2.0 * t) } else { t };
+        let mix = |a: f64, b: f64| a + (b - a) * eased;
+        let gain = |a: f64, b: f64| if to.curve == SceneCurve::EqualPower { ((1.0 - t) * a * a + t * b * b).sqrt() } else { mix(a, b) };
+        if scope & PARAMETERS != 0 {
+            for &(id, value) in &mid.macros {
+                let Some(m) = self.macros.iter().find(|x| x.id == id) else { continue };
+                if m.targets.iter().any(|x| x.kind == TargetKind::Morph) {
+                    continue;
+                }
+                let mut v = value;
+                if end.is_none() {
+                    for &(other, was) in &from.macros {
+                        if other == id {
+                            v = mix(was, value);
+                        }
+                    }
+                }
+                if v != m.value {
+                    self.drive(reach, id, v)?;
+                    self.unapplied.insert(kind_key(AssignmentKind::Control, 0, 0, id));
+                }
+            }
+        }
+        for p in &mid.parts {
+            if !self.values.contains_key(&kind_key(AssignmentKind::PartLevel, 0, 0, p.part)) {
+                continue;
+            }
+            let f = if end.is_none() { from.parts.iter().rev().find(|x| x.part == p.part) } else { None };
+            let level = (scope & MIX != 0).then(|| match f {
+                Some(f) => gain(if f.mute { 0.0 } else { f.level }, if p.mute { 0.0 } else { p.level }),
+                None => p.level,
+            });
+            let mute = (scope & MUTES != 0).then(|| f.map_or(p.mute, |f| f.mute && p.mute));
+            if level.is_some() || mute.is_some() {
+                self.set_fader(reach.graph, p.part, level, mute);
+            }
+            if scope & MIX == 0 {
+                continue;
+            }
+            if let Some(&[l, r]) = self.pans.get(&p.part) {
+                let pan = f.map_or(p.pan, |f| mix(f.pan, p.pan));
+                self.write(reach.graph, l, (1.0 - pan).min(1.0));
+                self.write(reach.graph, r, (1.0 + pan).min(1.0));
+            }
+        }
+        if scope & MIX != 0 && self.master {
+            let (level, pan) = match end {
+                Some(e) => (e.master_level, e.master_pan),
+                None => (gain(from.master_level, to.master_level), mix(from.master_pan, to.master_pan)),
+            };
+            let [ml, mr] = MASTER_SLOTS;
+            let left = level * if self.stereo { (1.0 - pan).min(1.0) } else { 1.0 };
+            reach.graph.set_live_gain(ml, left as f32, true);
+            self.gains.insert(ml as u8, left as f32);
+            let right = level * (1.0 + pan).min(1.0);
+            reach.graph.set_live_gain(mr, right as f32, true);
+            self.gains.insert(mr as u8, right as f32);
+        }
+        if scope & PARAMETERS != 0 {
+            for (i, &(at, value)) in mid.values.iter().enumerate() {
+                let k = kind_key(AssignmentKind::Parameter, at.0, at.1, 0);
+                let Some(r) = self.ranges.get(&k).copied() else { continue };
+                let mut value = value;
+                if end.is_none() {
+                    // Scenes list their values in one order: the same place first.
+                    let was = from.values.get(i).filter(|x| x.0 == at).or_else(|| from.values.iter().find(|x| x.0 == at));
+                    if let Some(&(_, was)) = was {
+                        value = if r.stepped {
+                            if t >= 0.5 {
+                                value
+                            } else {
+                                was
+                            }
+                        } else {
+                            mix(was, value)
+                        };
+                    }
+                }
+                self.set_plain(reach.graph, k, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// ControllerInput::play: one action, into the snapshot and, where it plays live, the graph.
+    fn play(&mut self, reach: &Reach, panic: &dyn Fn(), action: Action) -> Result<(), String> {
+        if !action.control.is_empty() {
+            self.touched = action.control;
+            self.touches += 1;
+        }
+        self.moves += 1;
+        let target = action.target;
+        // A range's ends do not cross (#609): a knob on either end stops at the other, as a drag and the dial do.
+        let v = self.within_range(&target, action.value);
+        match target.kind {
+            AssignmentKind::PartLevel => self.set_fader(reach.graph, target.id, Some(v), None),
+            AssignmentKind::PartMute => self.set_fader(reach.graph, target.id, None, Some(v >= 0.5)),
+            AssignmentKind::Parameter => {
+                self.values.insert(key(&target), v);
+                self.unapplied.insert(key(&target));
+                self.send(reach.graph, key(&target), false);
+            }
+            AssignmentKind::Control => {
+                self.drive(reach, target.id, v)?;
+                self.unapplied.insert(key(&target));
+            }
+            AssignmentKind::Panic => panic(),
+            AssignmentKind::Scene => {
+                // Selected at once (no beat to wait for) with nothing to switch or glide.
+                if let Some(scene) = self.scenes.iter().find(|s| s.id == target.id).cloned() {
+                    if self.live_scenes.contains(&scene.id) && (scene.launch == Launch::Now || !reach.playing) {
+                        if scene.scope & MAPPINGS != 0 {
+                            self.mapping_scene = scene.id;
+                        }
+                        self.scene = scene.id;
+                        self.blend(reach, &scene, &scene, 1.0, scene.scope)?;
+                    }
+                }
+            }
+            AssignmentKind::None => {}
+        }
+        self.played.push((target, v));
+        Ok(())
+    }
+}
+
+/// The controller input's copy of the controls driven (ControllerInput::drive's closures): the snapshot's values, its
+/// live gains, and the graph's modulation queue.
+struct SnapshotDrive<'a, 'b> {
+    c: &'a mut ControllerInput,
+    reach: &'a Reach<'b>,
+}
+impl Drive for SnapshotDrive<'_, '_> {
+    fn controls(&mut self) -> (&mut Vec<Macro>, &mut BTreeMap<Destination, f64>, u32) {
+        (&mut self.c.macros, &mut self.c.written, self.c.mapping_scene)
+    }
+    fn current(&self, m: &MacroTarget) -> Option<f64> {
+        let values = &self.c.values;
+        match m.kind {
+            TargetKind::Parameter => values.get(&kind_key(AssignmentKind::Parameter, m.node, m.param, 0)).copied(),
+            TargetKind::PartLevel => Some(values.get(&kind_key(AssignmentKind::PartLevel, 0, 0, m.part)).map_or(1.0, |v| v.clamp(0.0, 1.0))),
+            TargetKind::PartMute => Some(values.get(&kind_key(AssignmentKind::PartMute, 0, 0, m.part)).copied().unwrap_or(0.0)),
+            TargetKind::SendLevel => None, // shortcut: no sends yet
+            TargetKind::Macro => Some(self.c.macros.iter().find(|x| x.id == m.macro_id).map_or(0.0, |x| x.value)),
+            TargetKind::Morph => Some(0.0),
+        }
+    }
+    fn apply(&mut self, m: &MacroTarget, x: f64) -> Result<(), String> {
+        let c = &mut *self.c;
+        match m.kind {
+            TargetKind::Parameter => {
+                let k = kind_key(AssignmentKind::Parameter, m.node, m.param, 0);
+                if let Some(v) = c.values.get_mut(&k) {
+                    *v = x;
+                    c.unapplied.insert(k);
+                    c.send(self.reach.graph, k, true);
+                    c.driven.insert(k);
+                }
+            }
+            TargetKind::PartLevel => c.set_fader(self.reach.graph, m.part, Some(x), None),
+            TargetKind::PartMute => c.set_fader(self.reach.graph, m.part, None, Some(x >= 0.5)),
+            TargetKind::SendLevel => {} // shortcut: no sends yet
+            TargetKind::Morph => c.morph(self.reach, m.scene_from, m.scene_to, x)?,
+            TargetKind::Macro => {}
+        }
+        Ok(())
+    }
+    /// A relative target's CLAP modulation, heard at the next block; the Session sends the same when it plays the move.
+    fn modulate(&mut self, m: &MacroTarget, x: f64) {
+        if let Some(r) = self.c.ranges.get(&kind_key(AssignmentKind::Parameter, m.node, m.param, 0)).filter(|r| r.writable) {
+            self.reach.graph.queue_modulation(m.node, m.param, x * (r.maximum - r.minimum));
+        }
+    }
 }
 
 impl Session {
@@ -175,5 +1037,392 @@ impl Session {
             self.sync_wires()?;
         }
         Ok(())
+    }
+
+    /// Session::setHostStatus for its MIDI inputs: a changed list re-resolves the parts' device selectors, applied at
+    /// once unless edits are staged (then with them). shortcut: no MIDI outputs or ignored inputs yet.
+    pub fn set_midi_inputs(&mut self, inputs: Vec<MidiEndpoint>) {
+        if inputs == self.midi_inputs {
+            return;
+        }
+        self.midi_inputs = inputs;
+        if !self.parts.iter().any(|p| !p.input.devices.is_empty()) {
+            return;
+        }
+        let staged = self.staged;
+        // Devices coming and going are not edits. shortcut: the C++ only logs a failure here; so does nothing here.
+        let _ = self.quietly(|s| {
+            s.edit_wires(Session::build_parts)?;
+            if !staged {
+                s.commit()?;
+            }
+            Ok::<(), String>(())
+        });
+    }
+
+    /// Session::setControlView: what controllers.view sets.
+    pub fn set_control_view(&mut self, view: ControlView) -> Result<(), String> {
+        self.controller.view(view)
+    }
+
+    /// Session::controllerState (ControllerInput::state): the positions, the control moved last and how many moves, the
+    /// navigation totals, and with input.controls on what the absolute controls wait to pick up.
+    pub fn controller_state(&self) -> ControllerState {
+        let c = &self.controller;
+        let waiting = if self.input_controls() {
+            c.mapping.waiting(&c.source, &c.groups, c.part, &c.positions, &|a| value_of(&c.values, &c.macros, c.scene, a))
+        } else {
+            Vec::new()
+        };
+        ControllerState { positions: c.positions.clone(), touched: c.touched.clone(), touches: c.touches, navigation: c.navigation.clone(), waiting }
+    }
+
+    /// What a MIDI input thread holds to hand its messages to the controller input.
+    pub fn controller_midi_input(&self) -> ControllerMidi {
+        ControllerMidi(self.controller.midi.clone())
+    }
+
+    /// The messages the MIDI threads handed over, mapped and played into the snapshot in order (what
+    /// ControllerInput::midi does on the MIDI thread in the C++); service() applies them to the model.
+    pub fn take_controller_midi(&mut self) {
+        while let Some((source, bytes, size)) = self.controller.midi.pop() {
+            self.controller_message(source, bytes.get(..size).unwrap_or_default());
+        }
+    }
+
+    /// ControllerInput::midi: a message from the input numbered `source`.
+    fn controller_message(&mut self, source: u8, bytes: &[u8]) {
+        // input.controls off: the controller plays nothing; the parts keep notes, pedals and wheels.
+        if !self.input_controls() {
+            return;
+        }
+        let Some(bound) = self.controller.bindings.get(&source).cloned() else { return };
+        let reach = Reach { graph: &self.graph, playing: self.shared.status_playing.load(SeqCst) };
+        let shared = &self.shared;
+        let panic = || shared.panic.store(true, Release); // shortcut: the queue overflow's release; no allOff or ring-out yet
+        let c = &mut self.controller;
+        for (device, port) in &bound {
+            let actions = {
+                let ControllerInput { mapping, source, groups, part, positions, values, macros, scene, .. } = &mut *c;
+                let value = |a: &Assignment| value_of(values, macros, *scene, a);
+                mapping.handle(source, groups, *part, positions, device, *port, bytes, &value)
+            };
+            for action in actions {
+                // An error stops the message, as the C++'s exception does; what it played so far stays.
+                if c.play(&reach, &panic, action).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// ControllerInput::service: what the controls played applied to the model, then the snapshot compiled again
+    /// where what it reads has changed.
+    pub(super) fn service_controllers(&mut self) {
+        let c = &mut self.controller;
+        let played = std::mem::take(&mut c.played);
+        let moves = c.moves;
+        c.unapplied.clear();
+        let sent = std::mem::take(&mut c.sent);
+        let driven = std::mem::take(&mut c.driven);
+        c.gains.clear();
+        // A parameter a control's target set here plays at that value once a block has run: the controls set it, not
+        // something else, so the Session's drive does not rebase on it.
+        for k in &driven {
+            let (_, node, param, _) = *k;
+            let at: Destination = (TargetKind::Parameter, node, param, 0, 0);
+            let (Some(&plain), true) = (sent.get(k), self.controls.written.contains_key(&at) && self.has_parameter(node, param)) else { continue };
+            let (Ok(info), Ok(now)) = (self.find_parameter(node, param), self.parameter(node, param)) else { continue };
+            if info.maximum <= info.minimum {
+                continue;
+            }
+            let span = info.maximum - info.minimum;
+            let now = (now - info.minimum) / span;
+            if (now - (plain - info.minimum) / span).abs() < 1e-9 {
+                self.controls.written.insert(at, now);
+            }
+        }
+        let moved = !played.is_empty();
+        if moved {
+            // The latest value per continuous target, mutes and scenes each in order.
+            let actions = played.into_iter().map(|(target, value)| Action { control: String::new(), target, value }).collect();
+            for a in ControllerMapping::latest(actions) {
+                let _ = self.apply_played(&a.target, a.value); // shortcut: the C++ logs a failure to stderr and goes on; nothing logs here
+            }
+            // The model has every move now. With no newer move on its way, the live gains take the model's values;
+            // otherwise those the newer moves wrote win over the older a scene's edit has just written.
+            if self.controller.moves == moves {
+                self.write_live_gains();
+            } else {
+                for (&slot, &gain) in &self.controller.gains {
+                    self.graph.set_live_gain(u32::from(slot), gain, true);
+                }
+            }
+        }
+        self.refresh_controllers(moved);
+    }
+
+    /// ControllerInput::resend: after the Session sent its waiting parameter values to the plugins, a parameter a control
+    /// moved since service() took the moves goes to the graph again, so the older value just sent is not the last the
+    /// plugin hears.
+    pub(super) fn resend_controllers(&mut self) {
+        let c = &mut self.controller;
+        for k in &c.unapplied {
+            // A value still waiting in the Session is replaced by this one at the next service().
+            if let Some(&plain) = c.sent.get(k) {
+                if !self.pending.contains_key(&(k.1, k.2)) {
+                    self.graph.queue_parameter(k.1, k.2, plain);
+                }
+            }
+        }
+    }
+
+    /// ControllerInput::apply: one move applied to the model.
+    fn apply_played(&mut self, t: &Assignment, value: f64) -> Result<(), String> {
+        let part = |s: &Session, id: u32| s.parts.iter().find(|x| x.id == id).map(|p| (p.level, p.mute));
+        match t.kind {
+            AssignmentKind::Parameter => {
+                if self.has_parameter(t.node, t.param) {
+                    let info = self.find_parameter(t.node, t.param)?;
+                    self.set_parameter(t.node, t.param, info.minimum + value * (info.maximum - info.minimum))?;
+                }
+            }
+            AssignmentKind::Control => self.play_macro(t.id, value, false)?,
+            AssignmentKind::PartLevel => {
+                if let Some((_, mute)) = part(self, t.id) {
+                    self.play_part_level(t.id, value, mute)?;
+                }
+            }
+            AssignmentKind::PartMute => {
+                if let Some((level, _)) = part(self, t.id) {
+                    self.play_part_level(t.id, level, value >= 0.5)?;
+                }
+            }
+            AssignmentKind::Scene => self.select_scene(t.id)?,
+            AssignmentKind::None | AssignmentKind::Panic => {} // a panic was played at once
+        }
+        Ok(())
+    }
+
+    /// Session::playPartLevel: a part's fader played, not edited.
+    fn play_part_level(&mut self, id: u32, level: f64, mute: bool) -> Result<(), String> {
+        self.find_part(id)?;
+        if !level.is_finite() || level < 0.0 {
+            return Err("invalid part level".to_owned());
+        }
+        let change = |s: &mut Session| {
+            for p in s.parts.iter_mut().filter(|p| p.id == id) {
+                (p.level, p.mute) = (level, mute);
+            }
+        };
+        // shortcut: no static faders yet, so a part with a fader slot is live (liveFader).
+        if self.fader_slots.contains_key(&id) {
+            // Session::editFaders, its live gains left to the caller.
+            let (parts, wires) = (self.parts.clone(), self.wires.clone());
+            change(self);
+            if let Err(e) = self.build_parts() {
+                (self.parts, self.wires) = (parts, wires);
+                return Err(e);
+            }
+            self.live_edit = true;
+            self.live_mute = self.live_mute || parts.iter().zip(&self.parts).any(|(a, b)| a.mute != b.mute);
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })?;
+        }
+        self.commit()
+    }
+
+    /// ControllerInput::liveScene: whether selecting the scene now changes only what blend() plays, and at once.
+    // shortcut: no disabled plugins, static faders or pans, sends or splits yet: those checks have nothing to find.
+    fn live_scene(&self, s: &Scene) -> bool {
+        if s.glide != 0 || self.staged {
+            return false;
+        }
+        let has = |kind: u32| s.scope & kind != 0;
+        if has(ENABLED) {
+            if self.nodes.keys().any(|n| s.off.contains(n)) {
+                return false;
+            }
+            if self.wires.iter().any(|w| w.enabled == s.off_wires.contains(&WireRef::of(w))) {
+                return false;
+            }
+        }
+        if has(MIX) && (s.master_level != self.master_level || s.master_pan != self.master_pan) && self.static_master {
+            return false;
+        }
+        let live_fader = |part: u32| self.fader_slots.contains_key(&part);
+        for state in &s.parts {
+            for p in self.parts.iter().filter(|p| p.id == state.part) {
+                if has(MUTES) && (state.solo != p.solo || (state.mute != p.mute && !live_fader(p.id))) {
+                    return false;
+                }
+                if !has(MIX) {
+                    continue;
+                }
+                if (state.level != p.level && !live_fader(p.id)) || (state.pan != p.pan && !self.pan_slots.contains_key(&p.id)) {
+                    return false;
+                }
+            }
+        }
+        if has(MIX) {
+            for w in self.wires.iter().filter(|w| w.owner == WireOwner::User) {
+                let now = |m: &WireMix| WireMix { wire: m.wire, level: w.level, pan: w.pan, mute: w.mute, solo: w.solo };
+                if s.wires.iter().any(|m| m.wire == WireRef::of(w) && now(m) != *m) {
+                    return false;
+                }
+            }
+        }
+        // A control the scene moves drives its targets: each must play live too.
+        fn live(s: &Session, id: u32, depth: u32) -> bool {
+            s.controls.list.iter().find(|m| m.id == id).is_none_or(|m| {
+                m.targets.iter().all(|t| match t.kind {
+                    TargetKind::Parameter | TargetKind::Morph => true,
+                    TargetKind::Macro => depth < 64 && live(s, t.macro_id, depth + 1),
+                    TargetKind::SendLevel => false, // shortcut: no sends yet (liveSend)
+                    _ => s.fader_slots.contains_key(&t.part),
+                })
+            })
+        }
+        if has(PARAMETERS) {
+            for &(id, value) in &s.macros {
+                for m in self.controls.list.iter().filter(|m| m.id == id) {
+                    if m.value != value && !m.targets.iter().any(|t| t.kind == TargetKind::Morph) && !live(self, id, 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// ControllerInput::refresh: the snapshot, compiled again when the Session, the inputs or the groups changed.
+    // shortcut: compiled whole on every change of the Session (a parameter turned on screen too), as the C++ does.
+    fn refresh_controllers(&mut self, moved: bool) {
+        let live = self.live_values();
+        let c = &self.controller;
+        if !moved && c.compiled == Some((self.sequence, self.revision)) && c.inputs == self.midi_inputs && c.live_seen.as_ref() == Some(&live) {
+            return;
+        }
+        let mut source = self.assignment_source(self.physical.assignments.clone());
+        let mut values: BTreeMap<Key, f64> = BTreeMap::new();
+        for p in &self.parts {
+            values.insert(kind_key(AssignmentKind::PartLevel, 0, 0, p.id), p.level);
+            values.insert(kind_key(AssignmentKind::PartMute, 0, 0, p.id), if p.mute { 1.0 } else { 0.0 });
+        }
+        let mut ranges = BTreeMap::new();
+        for (&id, node) in &source.nodes {
+            for param in &node.params {
+                let k = kind_key(AssignmentKind::Parameter, id, param.id, 0);
+                let (Ok(info), Ok(now)) = (self.find_parameter(id, param.id), self.parameter(id, param.id)) else { continue };
+                values.insert(k, if info.maximum > info.minimum { (now - info.minimum) / (info.maximum - info.minimum) } else { 0.0 });
+                let range = Range {
+                    minimum: info.minimum,
+                    maximum: info.maximum,
+                    stepped: info.flags & CLAP_PARAM_IS_STEPPED != 0,
+                    writable: info.flags & CLAP_PARAM_IS_READONLY == 0,
+                };
+                ranges.insert(k, range);
+            }
+        }
+        // shortcut: no static faders or pans yet, so every slot given is live.
+        let slots = self.fader_slots.clone();
+        let pans = self.pan_slots.clone();
+        let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
+        let scenes = self.scenes.list.clone();
+        let live_scenes: BTreeSet<u32> = scenes.iter().filter(|s| self.live_scene(s)).map(|s| s.id).collect();
+        let mut bindings: BTreeMap<u8, Vec<(String, u32)>> = BTreeMap::new();
+        for input in &self.midi_inputs {
+            for port in self.controller.ports.iter().filter(|p| p.input == input.name) {
+                bindings.entry(input.source).or_default().push((port.device.clone(), port.port));
+            }
+        }
+        let c = &mut self.controller;
+        source.screen.clone_from(&c.screen);
+        source.momentary.clone_from(&self.physical.momentary);
+        c.source = source;
+        // A value played since the moves were taken is newer than the model's.
+        for k in &c.unapplied {
+            if let Some(&v) = c.values.get(k) {
+                values.insert(*k, v);
+            }
+        }
+        c.values = values;
+        let mut macros = self.controls.list.clone();
+        for m in &mut macros {
+            if c.unapplied.contains(&kind_key(AssignmentKind::Control, 0, 0, m.id)) {
+                if let Some(old) = c.macros.iter().find(|x| x.id == m.id) {
+                    m.value = old.value;
+                }
+            }
+        }
+        c.macros = macros;
+        c.written.clone_from(&self.controls.written);
+        (c.mapping_scene, c.scene) = (self.scenes.mapping, self.scenes.selected);
+        (c.slots, c.pans) = (slots, pans);
+        (c.master, c.stereo) = (!self.static_master, stereo);
+        (c.scenes, c.live_scenes) = (scenes, live_scenes);
+        c.ranges = ranges;
+        c.bindings = bindings;
+        c.positions.resize(c.groups.len(), 0);
+        c.compiled = Some((self.sequence, self.revision));
+        c.inputs.clone_from(&self.midi_inputs);
+        c.live_seen = Some(live);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_midi_queue_hands_over_in_order_and_drops_when_full() {
+        let q = MidiQueue::new();
+        assert!(q.pop().is_none());
+        for lap in 0..3u8 {
+            for i in 0..MIDI_QUEUE {
+                assert!(q.push(lap, &[0xB0, (i % 128) as u8, 7, 9]), "slot {i} of lap {lap}");
+            }
+            assert!(!q.push(lap, &[0xB0, 1, 2]), "full");
+            for i in 0..MIDI_QUEUE {
+                assert_eq!(q.pop(), Some((lap, [0xB0, (i % 128) as u8, 7], 3)));
+            }
+            assert!(q.pop().is_none());
+        }
+        assert!(q.push(5, &[0xD0, 64]));
+        assert_eq!(q.pop(), Some((5, [0xD0, 64, 0], 2)));
+    }
+
+    #[test]
+    fn midi_threads_push_together() {
+        let q = Arc::new(MidiQueue::new());
+        let threads: Vec<_> = (0..4u8)
+            .map(|t| {
+                let q = q.clone();
+                std::thread::spawn(move || (0..120u8).filter(|&i| q.push(t, &[0xB0, i, i])).count())
+            })
+            .collect();
+        let pushed: usize = threads.into_iter().map(|t| t.join().unwrap_or(0)).sum();
+        let mut last = [None::<u8>; 4];
+        let mut taken = 0;
+        while let Some((s, b, _)) = q.pop() {
+            let Some(l) = last.get_mut(s as usize) else { continue };
+            assert!(l.is_none_or(|l| b[1] == l + 1), "each thread's messages in its order");
+            *l = Some(b[1]);
+            taken += 1;
+        }
+        assert_eq!((pushed, taken), (480, 480));
+    }
+
+    #[test]
+    fn relative_encodings() {
+        assert_eq!(relative_steps(Encoding::TwosComplement, 1, [0, 0]), 1);
+        assert_eq!(relative_steps(Encoding::TwosComplement, 127, [0, 0]), -1);
+        assert_eq!(relative_steps(Encoding::BinaryOffset, 63, [0, 0]), -1);
+        assert_eq!(relative_steps(Encoding::SignMagnitude, 0x41, [0, 0]), -1);
+        assert_eq!(relative_steps(Encoding::Steps, 9, [8, 9]), -1);
+        assert_eq!(relative_steps(Encoding::Absolute, 9, [8, 9]), 0);
     }
 }

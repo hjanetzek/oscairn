@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! controllers.view, controllers.get, and the external controllers' ports (controllers.inputs, choose and ignore), as
+//! json_rpc.cpp has them.
+
+use super::{array, boolean, encode, fields, integer, invalid, join, node, string, Failure, Result};
+use crate::json::{quote, Value};
+use crate::session::{Assignment, AssignmentKind, ControlView, ScreenPage, Session};
+
+/// controllers.view: the part and editor page the controls play, list mode, and the groups' positions.
+pub(super) fn view(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["part", "screen", "lists", "positions"])?;
+    let mut view = ControlView::default();
+    if p.member("lists").is_some() {
+        view.lists = Some(boolean(p.member("lists"))?);
+    }
+    if p.member("part").is_some() {
+        view.part = Some(integer(p.member("part"), u32::MAX)?);
+    }
+    if let Some(s) = p.member("screen") {
+        fields(s, &["name", "params"])?;
+        let mut page = ScreenPage { name: string(s.member("name"))?.to_owned(), ..ScreenPage::default() };
+        for a in array(s.member("params"), 64, 0)? {
+            fields(a, &["kind", "node", "param", "id", "high"])?;
+            let kind = AssignmentKind::named(string(a.member("kind"))?).ok_or_else(|| invalid("kind is parameter, control, partLevel, partMute or scene"))?;
+            let mut t = Assignment { kind, ..Assignment::default() };
+            let mut high = 0;
+            if kind == AssignmentKind::Parameter {
+                t.node = node(session, a.member("node"))?;
+                t.param = integer(a.member("param"), u32::MAX)?;
+                if a.member("high").is_some() {
+                    high = integer(a.member("high"), u32::MAX)?;
+                }
+            } else if kind != AssignmentKind::None {
+                t.id = integer(a.member("id"), u32::MAX)?;
+            }
+            page.params.push(t);
+            page.highs.push(high);
+        }
+        view.screen = Some(page);
+    }
+    if p.member("positions").is_some() {
+        for x in array(p.member("positions"), 64, 0)? {
+            fields(x, &["group", "position"])?;
+            view.positions.push((integer(x.member("group"), u32::MAX)?, integer(x.member("position"), u32::MAX)?));
+        }
+    }
+    session.set_control_view(view).map_err(|e| Failure::new(-32003, &e))?;
+    Ok(r#"{"accepted":true}"#.to_owned())
+}
+
+/// controllers.get, and the controllers topic: json_rpc.cpp's controllers().
+pub(super) fn state(session: &Session) -> String {
+    let s = session.controller_state();
+    let positions: Vec<String> = s.positions.iter().map(u32::to_string).collect();
+    let navigation: Vec<String> = s.navigation.iter().map(|(key, total)| format!("{}:{total}", quote(key))).collect();
+    let waiting: Vec<String> = s
+        .waiting
+        .iter()
+        .map(|w| {
+            let t = &w.target;
+            format!(
+                r#"{{"control":{},"kind":"{}","node":{},"param":{},"id":{},"position":{}}}"#,
+                quote(&w.control),
+                t.kind.name(),
+                t.node,
+                t.param,
+                t.id,
+                encode(w.position)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"positions":{},"touched":{},"touches":{},"navigation":{{{}}},"waiting":{}}}"#,
+        join(&positions),
+        quote(&s.touched),
+        s.touches,
+        navigation.join(","),
+        join(&waiting)
+    )
+}
+
+/// controllers.inputs, controllers.choose and controllers.ignore: their fields checked in the C++ order, then -32005.
+// shortcut: no host hands the Rust Session its controller ports yet (Session::setControllerHost in the C++), so each
+// answers as an engine without one does.
+pub(super) fn ports(method: &str, p: &Value) -> Result<String> {
+    if method == "controllers.choose" {
+        fields(p, &["input", "profiles", "automatic"])?;
+        string(p.member("input"))?;
+        let (list, automatic) = (p.member("profiles"), p.member("automatic"));
+        let automatic = automatic.is_some() && boolean(automatic)?;
+        if list.is_none() != automatic {
+            return Err(invalid("Give the profiles, or automatic: true"));
+        }
+        if list.is_some() {
+            for id in array(list, 16, 0)? {
+                string(Some(id))?;
+            }
+        }
+    } else if method == "controllers.ignore" {
+        fields(p, &["input", "ignored"])?;
+        string(p.member("input"))?;
+        boolean(p.member("ignored"))?;
+    } else {
+        fields(p, &[])?;
+    }
+    Err(Failure::new(-32005, "This engine has no MIDI controllers to choose"))
+}

@@ -15,6 +15,7 @@ use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
 mod assignments;
+mod controllers;
 mod controls;
 mod scenes;
 
@@ -427,11 +428,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status, record and controllers come with their sections; not found until then.
-            if topics
-                .iter()
-                .any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed"].contains(&s.as_str())))
-            {
+            // shortcut: status and record come with their sections; not found until then.
+            if topics.iter().any(
+                |t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers"].contains(&s.as_str())),
+            ) {
                 return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
@@ -529,6 +529,12 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         | "assignments.takeUp"
         | "assignments.controls" => assignments::assignments(session, method, p),
         "controllers.set" => assignments::controllers_set(session, p),
+        "controllers.view" => controllers::view(session, p),
+        "controllers.get" => {
+            fields(p, &[])?;
+            Ok(controllers::state(session))
+        }
+        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(method, p),
         "input.get" => {
             fields(p, &[])?;
             let aftertouch = if session.poly_aftertouch() { "poly" } else { "channel" };
@@ -1383,6 +1389,9 @@ pub struct JsonRpc {
     values: bool,
     last_values: Option<u64>,
     values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
+    controllers: bool,
+    last_controllers: Option<u64>,
+    last_controllers_value: String,
 }
 
 impl JsonRpc {
@@ -1459,6 +1468,13 @@ impl JsonRpc {
                     self.values_sent = None;
                 }
                 self.values = enabled;
+            }
+            "controllers" => {
+                if enabled && !self.controllers {
+                    self.last_controllers = None;
+                    self.last_controllers_value.clear();
+                }
+                self.controllers = enabled;
             }
             _ => {} // refused before (invoke)
         }
@@ -1553,6 +1569,15 @@ impl JsonRpc {
             }
             self.values_sent = Some(v);
         }
+        // Controllers (RFC 0011's instant controls): positions and the control moved last, for learn.
+        if self.controllers && due(self.last_controllers) {
+            let state = controllers::state(session);
+            if state != self.last_controllers_value {
+                send("controllers", &state);
+                self.last_controllers_value = state;
+                self.last_controllers = Some(now);
+            }
+        }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);
             if changes.lost || changes.events.iter().any(|c| c.kind == ChangeKind::Graph) {
@@ -1644,7 +1669,7 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["record"]}}"#)
             .unwrap()
             .contains("record needs the library permission"));
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"controllers.get"}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"sounds.get"}"#).unwrap().contains("-32601"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x"}}"#).unwrap().contains("-32601"));

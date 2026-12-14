@@ -105,39 +105,41 @@ fn layer_name(l: Layer) -> &'static str {
 
 /// A parameter as resolution sees it: its role (empty: none declared) and oscairn.ui priority (1 first; 0 none, after
 /// the numbered ones).
-struct AssignableParam {
-    id: u32,
+pub(super) struct AssignableParam {
+    pub(super) id: u32,
     name: String,
     role: String,
     priority: u32,
     stepped: bool,
 }
 /// effect: audio in and out; instrument: audio out only.
-struct AssignableNode {
+pub(super) struct AssignableNode {
     node: u32,
     name: String,
     effect: bool,
     instrument: bool,
-    params: Vec<AssignableParam>,
+    pub(super) params: Vec<AssignableParam>,
 }
 
-/// ScreenPage: a generated editor's page on screen, its parameters by priority.
+/// ScreenPage: a generated editor's page on screen, its parameters by priority, and for a range's low end the high
+/// end's parameter id (0: none), by the same place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScreenPage {
     pub name: String,
     pub params: Vec<Assignment>,
+    pub highs: Vec<u32>,
 }
 
 /// AssignmentSource: what resolution reads.
 #[derive(Default)]
 pub struct AssignmentSource {
     parts: Vec<Part>,
-    controls: Vec<Macro>,
-    scenes: Vec<(u32, String)>,
-    nodes: BTreeMap<u32, AssignableNode>,
+    pub(super) controls: Vec<Macro>,
+    pub(super) scenes: Vec<(u32, String)>,
+    pub(super) nodes: BTreeMap<u32, AssignableNode>,
     overrides: Vec<AssignmentOverride>,
-    momentary: Vec<String>,
-    screen: ScreenPage,
+    pub(super) momentary: Vec<String>,
+    pub(super) screen: ScreenPage,
 }
 
 /// The role banks, the same on every instrument (roleBanks).
@@ -169,10 +171,12 @@ impl Bank {
     }
 }
 
-/// ResolvedControl: a control of the device with what it plays now.
+/// ResolvedControl: a control of the device with what it plays now, and which group's control it is.
 #[derive(Clone, Debug)]
 pub struct ResolvedControl {
     pub control: String,
+    pub group: usize,
+    pub index: u32,
     pub target: Assignment,
     pub layer: Layer,
     pub label: String,
@@ -570,6 +574,8 @@ pub fn resolve_controls(s: &AssignmentSource, groups: &[ControlGroup], part: u32
             let at = i as usize;
             let mut r = ResolvedControl {
                 control: format!("{name}:{number}"),
+                group: g,
+                index: i,
                 target: b.slots.get(at).map_or(Assignment::default(), |s| s.0),
                 layer: Layer::None,
                 label: b.slots.get(at).map_or(String::new(), |s| s.1.clone()),
@@ -637,7 +643,7 @@ const NOT_A_CONTROL: &str =
 
 impl Session {
     /// assignmentSource, from the graph state as it is now (Session::graphState) and the overrides given.
-    fn assignment_source(&self, overrides: Vec<AssignmentOverride>) -> AssignmentSource {
+    pub(super) fn assignment_source(&self, overrides: Vec<AssignmentOverride>) -> AssignmentSource {
         let mut s = AssignmentSource {
             parts: self.parts.clone(),
             controls: self.controls.list.clone(),
@@ -691,6 +697,9 @@ impl Session {
             overrides.retain(|o| o.part != 0);
         }
         let mut source = self.assignment_source(overrides);
+        if !defaults {
+            source.screen.clone_from(&self.controller.screen);
+        }
         source.momentary.clone_from(&self.physical.momentary);
         resolve_controls(&source, &self.controller.groups, part, &self.controller.positions)
     }
