@@ -76,6 +76,7 @@ namespace oscairn
     // share that has room, plays a new sound of that instance instead of loading one.
     NodeId Session::add( const std::string& name, const std::string& path, const std::string& pluginId )
     {
+        addedBuild(path);
         if( const auto source = sharingSource(path, pluginId) ) return shareInstrument(name, *source);
         return addInstance(name, path, pluginId);
     }
@@ -688,6 +689,7 @@ namespace oscairn
         if(staged_)throw std::invalid_argument("Finish pending graph edits before replacing a plugin");
         if(!graph_.contains(node))throw std::invalid_argument("Unknown node");
         if(path.empty() || pluginId.empty())throw std::invalid_argument("Plugin replacement requires an installation path and stable plugin ID");
+        addedBuild(path);
         // Wires move to the new plugin's ports in the same roles; any that no longer fit stay,
         // unconnected (RFC 0011), so the replacement is never refused for its wiring.
         const auto& old=graph_.host(node);

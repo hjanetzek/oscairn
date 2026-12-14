@@ -221,6 +221,13 @@ fs::path bundledPlugin(const fs::path& folder,const std::string& format,const st
         for(const auto& d:inspectPlugin(b).plugins)if(d.id==id)return b;
     return {};
 }
+// The builds add() and replace() were given in this process (Session::addedBuild), by canonical path.
+std::mutex addedMutex;std::set<fs::path> addedBuilds;
+bool within(const fs::path& at,const fs::path& root){
+    if(root.empty())return false;
+    std::error_code e;const auto r=fs::weakly_canonical(root,e);if(e)return false;
+    const auto rel=at.lexically_relative(r);return !rel.empty() && *rel.begin()!="..";
+}
 // A store entry's plugin.json: the plugin's format, ID, version and name, as the folder's name
 // cannot say them exactly, its plugin package's license, and its publisher's claim (RFC 0043:
 // opensStateFrom, soundChanges and the key that signed them, claimKey), kept from a verified
@@ -381,15 +388,17 @@ std::map<std::string,PlacementGroup> documentPlacement(const std::vector<V>& nod
 // A saved node's plugin: the build at its saved path, else the store's, else the one bundled with
 // the app (in folder bundled), of the saved version; else its stand-in. load adds a build, version
 // reads it, unload removes a mismatched one.
+// saved is the node's pathHint as Session::savedBuild allows it: empty where it names no installed build.
 template<class Load,class Unload,class Version,class Adopt>
-NodeId resolvePlugin(V node,const fs::path& snapshot,const std::set<uint32_t>& refs,const fs::path& bundled,Load load,Unload unload,Version version,Adopt adopt){
+NodeId resolvePlugin(V node,const fs::path& saved,const fs::path& snapshot,const std::set<uint32_t>& refs,const fs::path& bundled,Load load,Unload unload,Version version,Adopt adopt){
     const V plugin=field(node,"plugin");
-    const auto format=text(field(plugin,"format")),id=text(field(plugin,"id")),saved=text(field(plugin,"version"));
+    const auto format=text(field(plugin,"format")),id=text(field(plugin,"id")),savedVersion=text(field(plugin,"version"));
     std::string reason="not installed";
+    if(std::error_code e;saved.empty() && fs::exists(text(field(plugin,"pathHint")),e))reason="its saved path is not an installed plugin build, and plugins load only from installed builds";
     for(int i=0;i<3;++i){
-        const auto candidate=i==0?fs::path(text(field(plugin,"pathHint"))):i==1?storedPlugin(format,id,saved):bundledPlugin(bundled,format,id); // the folder read only when needed
+        const auto candidate=i==0?saved:i==1?storedPlugin(format,id,savedVersion):bundledPlugin(bundled,format,id); // the folder read only when needed
         std::error_code e;if(candidate.empty() || !fs::exists(candidate,e))continue;
-        try{const auto n=load(candidate.string(),id);const auto have=version(n);if(have==saved)return n;unload(n);reason="version "+have+" installed";}
+        try{const auto n=load(candidate.string(),id);const auto have=version(n);if(have==savedVersion)return n;unload(n);reason="version "+have+" installed";}
         catch(const std::runtime_error& x){if(memoryRefusal(x))throw std::invalid_argument(x.what());reason=x.what();} // a load that failed; a refusal (the budget's) is not one
     }
     return adopt(standIn(node,snapshot,refs,reason));
@@ -639,7 +648,7 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                 std::string locked;
                 for(const auto& l:readLock(doc.get()))if(l.format==format && l.id==id && l.version==version && l.platform==platform())locked=l.sha256;
                 auto here=storedBuilds(format,id,version);
-                std::error_code e;fs::path build=text(field(plugin,"pathHint"));
+                std::error_code e;const fs::path build=savedBuild(text(field(plugin,"pathHint")));
                 if(!locked.empty() && fs::exists(build,e) && bundleDigest(build)==locked)here[platform()]=build;
                 std::string pluginName=storedName(format,id,version);
                 for(const auto& n:nodes_)if(const auto& d=graph_.host(n.first).descriptor();d.id==id && d.version==version && !d.name.empty())pluginName=d.name;
@@ -1487,7 +1496,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     auto want=[&](V plugin)->std::optional<Want>{
         const auto format=text(field(plugin,"format")),id=text(field(plugin,"id")),saved=text(field(plugin,"version"));
         fs::path wanted;std::error_code e;
-        for(const auto& candidate:{fs::path(text(field(plugin,"pathHint"))),storedPlugin(format,id,saved)})if(!candidate.empty() && fs::exists(candidate,e)){wanted=candidate;break;}
+        for(const auto& candidate:{savedBuild(text(field(plugin,"pathHint"))),storedPlugin(format,id,saved)})if(!candidate.empty() && fs::exists(candidate,e)){wanted=candidate;break;}
         if(wanted.empty())wanted=bundledPlugin(bundledPlugins_,format,id);
         if(wanted.empty())return std::nullopt;
         const auto build=buildDigest(wanted.string());if(build.empty())return std::nullopt;
@@ -1708,7 +1717,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                 const auto& source=next->host(ids.at(engine)).descriptor();if(source.id!=id || text(field(field(definitions.at(engine),"plugin"),"pathHint"))!=path)bad("incompatible shared engine identity"); // as saved: the root may have loaded from elsewhere
                 try{
                     if(shared && splitting.count(engine)){
-                        runtime=resolvePlugin(node,root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
+                        runtime=resolvePlugin(node,savedBuild(path),root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
                                               [&](NodeId n){return next->host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return next->add(std::move(h));});
                         if(SoundContext::busParameter(next->host(runtime))!=CLAP_INVALID_ID){ // else a stand-in, restored as saved
                             try{Clock c{stats.restore};alone(*splitting.at(engine),shared->first,next->host(runtime),room);}catch(...){next->remove(runtime);throw;}
@@ -1721,7 +1730,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             // Not where nodes of its kind form groups on their own: opened fresh, they could join it.
             else if(shared && sharing.share && !kinds.count(kind(plugin)) && claimEngine(plugin,key,room)){runtime=next->add(claimedSound(node,key));restored=true;++reused;}
             else if(shared){
-                runtime=resolvePlugin(node,root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
+                runtime=resolvePlugin(node,savedBuild(path),root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
                                       [&](NodeId n){return next->host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return next->add(std::move(h));});
                 const auto host=next->node(runtime).host;
                 if(!sharing.share && SoundContext::busParameter(*host)!=CLAP_INVALID_ID){ // split: the engine's state here until its other nodes have theirs
@@ -1745,7 +1754,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                 runtime=next->add(free[*f].host);origins[runtime]={free[*f].loaded.build,source(key)};++reused;restored=true;
                 if(free[*f].node){taken.push_back(free[*f].node);later.push_back({runtime,key,*f});first=false;}else{warm.push_back(free[*f].host.get());restoreOrStandIn(runtime,node,room,[&]{restoreTaken(runtime,node,room,*f);});}
                 free[*f].host.reset();}
-            else{runtime=resolvePlugin(node,root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
+            else{runtime=resolvePlugin(node,savedBuild(path),root/"nodes"/key,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){Clock c{stats.load};LoadWindow window;return next->add(p,i,room);},[&](NodeId n){next->remove(n);},
                                        [&](NodeId n){return next->host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return next->add(std::move(h));});fresh=true;
                 // What another Performance may take over later: a plugin of its own, loaded (not a stand-in).
                 if(group[key]==1 && next->host(runtime).failure().empty())origins[runtime]={buildDigest(next->host(runtime).descriptor().path),source(key)};}
@@ -2151,6 +2160,22 @@ void Session::lockPlugin(std::vector<LockEntry>& lock,const std::string& format,
     if(!digest.empty())lock.push_back({format,id,version,here,digest});
 }
 
+void Session::addedBuild(const std::string& path){
+    std::error_code e;const auto at=fs::weakly_canonical(path,e);if(e)return;
+    std::lock_guard lock(addedMutex);addedBuilds.insert(at);
+}
+// Native code is never loaded from a path a document names (RFC 0006): a content-only library or a drive could carry it.
+fs::path Session::savedBuild(const std::string& hint) const {
+    if(hint.empty())return {};
+    std::error_code e;const auto at=fs::weakly_canonical(hint,e);if(e || !fs::exists(at,e))return {};
+    {std::lock_guard lock(addedMutex);if(addedBuilds.count(at))return at;} // the caller's own choice
+    const auto data=dataHome();
+    if(within(at,data/"Plugins"))return at; // the store: what an install accepted
+    if(within(at,data))return {}; // libraries, items and recordings are never code
+    if(within(at,bundledPlugins_))return at;
+    for(const auto& root:pluginSearchPaths())if(within(at,root))return at;
+    return {};
+}
 std::string Session::buildDigest(const std::string& path,bool fresh) const {
     auto& known=digests_[path];
     const auto now=std::chrono::steady_clock::now();
@@ -2230,7 +2255,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
                 try{runtime=shared?adopt(unique(name),savedSound(node,snapshot,nullptr,&graph_.host(ids.at(engine)))):addEffectContext(unique(name),ids.at(engine));}
                 catch(const std::exception& e){if(memoryRefusal(e))throw;runtime=adopt(unique(name),standIn(node,snapshot,refs[key],std::string("its shared engine is not here: ")+e.what()));}}
             else if(joined)runtime=adopt(unique(name),joined);
-            else runtime=resolvePlugin(node,snapshot,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){return addInstance(unique(name),p,i);},[&](NodeId n){dropNode(n);},
+            else runtime=resolvePlugin(node,savedBuild(text(field(plugin,"pathHint"))),snapshot,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){return addInstance(unique(name),p,i);},[&](NodeId n){dropNode(n);},
                                        [&](NodeId n){return graph_.host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return adopt(unique(name),std::move(h));});
             added.push_back(runtime);
             if(graph_.host(runtime).descriptor().id!=id)bad("saved plugin does not match the loaded plugin: "+name);
