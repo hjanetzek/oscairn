@@ -1093,6 +1093,13 @@ fn the_bridge_matches_the_cpp_for_paths_and_assets() {
          resolver-resolve fail-unknown\n\
          op absolute {abstract_name_hex}\n\
          restore 0 map\n\
+         report\n\
+         reset\n\
+         assets both\n\
+         asset-table {abstract_name_hex} 6c6962 7375622f6469722f66696c652e747874 {long_sha_hex} 0\n\
+         resolver-resolve fail 6e6f0066696c65\n\
+         op absolute {abstract_name_hex}\n\
+         restore 0 map\n\
          report\n",
         abstract_name_hex = hex_bytes(abstract_name),
         exists_hex = hex_bytes(exists.to_str().expect("UTF-8 path").as_bytes()),
@@ -1106,7 +1113,8 @@ fn the_bridge_matches_the_cpp_for_paths_and_assets() {
         output.contains("op absolute path=40:6f73636169726e2d6173736574732f303132333435363738396162636465662f66696c652e747874 ->"),
         "directory prefix stripped:\n{output}"
     );
-    assert!(output.contains("-> fail msg=7:6e6f2066696c65"), "resolver error:\n{output}");
+    assert!(output.contains("-> fail msg=7:6e6f0066696c65"), "resolver error with an embedded NUL:\n{output}");
+    assert!(output.contains("assetError=2:6e6f"), "resolver error stops at the embedded NUL:\n{output}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1373,12 +1381,13 @@ fn null_callbacks_do_not_panic() {
         std::ptr::null()
     }
     let bridge_ptr = &mut bridge as *mut StateBridge as *mut c_void;
+    let result = unsafe { oscairn_lv2_urids::state_bridge::abstract_path(bridge_ptr, std::ptr::null()) };
+    assert!(result.is_null());
+    assert_eq!(bridge.status, LV2_STATE_ERR_UNKNOWN, "a null original map sets the status");
     let save_status = unsafe { oscairn_lv2_urids::state_bridge::save(bridge_ptr, store, std::ptr::null_mut(), 0, features.as_ptr()) };
     let restore_status = unsafe { oscairn_lv2_urids::state_bridge::restore(bridge_ptr, retrieve, std::ptr::null_mut(), 0, features.as_ptr()) };
     assert_eq!(save_status, LV2_STATE_ERR_UNKNOWN);
     assert_eq!(restore_status, LV2_STATE_ERR_UNKNOWN);
-    let result = unsafe { oscairn_lv2_urids::state_bridge::abstract_path(bridge_ptr, std::ptr::null()) };
-    assert!(result.is_null());
     let result = unsafe { oscairn_lv2_urids::state_bridge::asset_path(bridge_ptr, std::ptr::null()) };
     assert!(!result.is_null());
     unsafe { free(result as *mut c_void) };
