@@ -21,7 +21,9 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Order
 use std::sync::Arc;
 
 mod parts;
+mod performance;
 mod undo;
+pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
@@ -289,6 +291,12 @@ pub struct Session {
     grouping: u32,
     grouped: Vec<undo::ParameterChange>,
     group_label: String,
+    // The save state (Session::serial_, floor_, saved_): each step's serial, the state with no step left to undo, and
+    // the state last saved (u64::MAX: none, since its info changed).
+    serial: u64,
+    floor: u64,
+    saved: u64,
+    performance: performance::State,
 }
 
 /// The audio thread's Session.
@@ -440,6 +448,10 @@ impl Session {
             grouping: 0,
             grouped: Vec::new(),
             group_label: String::new(),
+            serial: 0,
+            floor: 0,
+            saved: 0,
+            performance: performance::State::default(),
         };
         session.baseline = Some(Arc::new(session.model()));
         Ok(session)

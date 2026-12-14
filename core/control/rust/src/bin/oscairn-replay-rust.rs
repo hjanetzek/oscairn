@@ -233,6 +233,42 @@ impl Replay {
                 mark(text);
                 self.render(blocks, length)?;
             }
+            "files" => {
+                // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let folder = PathBuf::from(line.get(6..).unwrap_or_default());
+                let mut files = Vec::new();
+                let mut folders = vec![folder.clone()];
+                while let Some(f) = folders.pop() {
+                    for e in std::fs::read_dir(&f).map_err(|e| e.to_string())? {
+                        let path = e.map_err(|e| e.to_string())?.path();
+                        if path.is_dir() {
+                            folders.push(path);
+                        } else if path.is_file() {
+                            files.push(path.strip_prefix(&folder).map_err(|e| e.to_string())?.to_path_buf());
+                        }
+                    }
+                }
+                files.sort();
+                let mut list = Vec::new();
+                for f in files {
+                    let mut text = std::fs::read(folder.join(&f)).map_err(|e| e.to_string())?;
+                    let json = f.extension().is_some_and(|e| e == "json");
+                    let mut hashed = text.clone();
+                    if let Some((from, to)) = oscairn_control::session::info_span(&text).filter(|_| json) {
+                        hashed.drain(from..to);
+                    }
+                    while json && text.last() == Some(&b'\n') {
+                        text.pop();
+                    }
+                    let inner = if json { format!(r#","json":{}"#, String::from_utf8_lossy(&text)) } else { String::new() };
+                    list.push(format!(r#"{{"path":"{}","sha256":"{}"{inner}}}"#, escaped(&generic(&f)), oscairn_package::sha256(&hashed)));
+                }
+                mark(format!("! {line}").as_bytes());
+                let reply = format!(r#"{{"files":[{}]}}"#, list.join(","));
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
+            }
             "env" | "unenv" => {
                 // A variable the control layer reads, set or removed (replay.cpp's env).
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
