@@ -1071,7 +1071,7 @@ fn an_app_is_the_one_its_part_is_signed_as() {
     let t = Temp::new();
     let base = folder(&t.0, &app_package(&t.0));
     // A name like theirs is not theirs: it passes, and is refused only as its app.json still names the stepper.
-    for (id, why) in [("oscairn.setlist", "is Oscairn's own"), ("Oscairn.Setlist", "is Oscairn's own"), ("oscairn", "is Oscairn's own"), ("com.oscairnfan.tuner", "does not name that ID")] {
+    for (id, why) in [("oscairn.setlist", "is Oscairn's own"), ("Oscairn.Setlist", "is Oscairn's own"), ("oscairn", "is Oscairn's own"), ("org.oscairn.setlist", "is Oscairn's own"), ("ORG.Oscairn.Tuner", "is Oscairn's own"), ("com.oscairnfan.tuner", "does not name that ID"), ("org.oscairnfan.tuner", "does not name that ID")] {
         let f = t.0.join(format!("case-{}", N.fetch_add(1, Ordering::Relaxed)));
         copy_tree(&base, &f);
         let mut m = manifest(&f);
