@@ -216,9 +216,22 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         # One installed before owners were kept (no signer beside it) is owned by the key packages.json recorded.
         (home / 'Libraries' / 'com.example.organ.init' / 'signer').unlink()
         notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
-        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and init_files() == [f for f in before if not f.endswith('signer')],
-              'a library with no owner kept is owned by its recorded signer: ' + json.dumps(notes))
+        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and init_files() == before and owner() == keys['publisher'][0],
+              'a library with no owner kept is owned by its recorded signer, kept beside it from then on: ' + json.dumps(notes))
         rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        # Its owner is kept beside it once read, so an identical copy reusing the package's ID under another key, whose record
+        # replaces the original's, never moves it: that key's newer version is still refused.
+        (home / 'Libraries' / 'com.example.organ.init' / 'signer').unlink(missing_ok=True)
+        reused = temp / 'reused.olib'
+        package(reused, plugin_id='org.other.copy', assets_id='org.other.copy.voicings', key='other')
+        rpc('library.install', {'file': str(reused), 'asLibrary': True})
+        check(owner() == keys['publisher'][0], 'an identical copy under another key keeps the recorded owner beside the library: ' + owner())
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and not any('/Other' in f for f in init_files()),
+              'and that key\'s newer version is still refused: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        rpc('packages.uninstall', {'id': 'com.example.organ', 'withUnused': True})
+        rpc('library.install', {'file': str(organ), 'asLibrary': True})
         changed = temp / 'changed.olib'
         package(changed, package_id='com.example.organ2', plugin_id='com.example.organ2', voicings='{"drawbars":"000000008"}')
         error = rpc('library.install', {'file': str(changed), 'asLibrary': True}, expect_error=True)

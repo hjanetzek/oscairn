@@ -3367,9 +3367,8 @@ void Session::recordPackage(const Package& p,bool asLibrary,const std::string& v
 // Format 4 packages (RFC 0050): installed part by part, recorded with their parts.
 namespace {
 [[noreturn]] void refuse(const std::string& why){throw std::runtime_error("refused: "+why);}
-// The key that installed a shared asset library first (RFC 0050, decision 5): its ID, or "unsigned"; empty for one installed before it was kept.
+// Where the key that installed a shared asset library first (RFC 0050, decision 5) is kept: its ID, or "unsigned".
 fs::path signerFile(const assets::Store& assets,const std::string& id){return assets.root().parent_path()/"AssetLibraries"/id/".signer";}
-std::string assetSigner(const assets::Store& assets,const std::string& id){std::ifstream in(signerFile(assets,id));std::string key;std::getline(in,key);return key;}
 // Who installed a library of this kind ("library" or "asset") and ID, and its version, as packages.json recorded it: for one
 // installed before owners were kept. Its first signer, "unsigned" for none; nothing where no record says (a build kept from before signs nothing).
 std::pair<std::string,std::string> recordedOwner(const std::vector<Recorded>& all,const std::string& kind,const std::string& id){
@@ -3392,9 +3391,22 @@ std::string recordedListing(const std::vector<Recorded>& all,const std::string& 
 // RFC 0050 decision 5 for every library installed under its own ID: the key that installed it first owns the ID here.
 // One installed before owners were kept: the signer packages.json recorded for it. An asset library's version is the store's;
 // a locked library's kept here. A library installed unsigned (an export's init library) goes to a key only by the user's choice.
+// The owner kept beside a library here and its version; none for one not here. One installed before owners were kept gets
+// the signer packages.json recorded, kept beside it from then on, so a later record (a copy under another key) never moves
+// it; one here that nobody is known to own (copied in by hand, packages.json lost) is unsigned.
+std::pair<std::string,std::string> Session::libraryOwner(const std::string& kind,const std::string& id){
+    const auto file=kind=="asset"?signerFile(assets_,id):library().libraries()/id/"signer";
+    std::string owner,here;
+    {std::ifstream in(file);std::getline(in,owner);std::getline(in,here);}
+    if(!owner.empty())return {owner,here};
+    if(kind=="asset"?assets_.libraryVersion(id).empty():!fs::is_directory(file.parent_path()))return {};
+    {std::lock_guard lock(recordedMutex);std::tie(owner,here)=recordedOwner(readRecorded(),kind,id);}
+    if(owner.empty())owner="unsigned";
+    writeAtomically(file,kind=="asset"?owner+'\n':owner+'\n'+here+'\n');
+    return {owner,here};
+}
 std::string Session::ownerConflict(const std::string& kind,const std::string& id,const std::string& version,const std::string& signer,bool chosen){
-    std::ifstream in(kind=="asset"?signerFile(assets_,id):library().libraries()/id/"signer");std::string owner,here;std::getline(in,owner);std::getline(in,here);
-    if(owner.empty()){std::lock_guard lock(recordedMutex);std::tie(owner,here)=recordedOwner(readRecorded(),kind,id);}
+    auto [owner,here]=libraryOwner(kind,id);
     if(kind=="asset")here=assets_.libraryVersion(id);
     const auto what=std::string(kind=="asset"?"the asset library ":"the library ")+id;
     if(owner=="unsigned" && signer!=owner && !chosen)return what+" is installed here unsigned; a signed package replaces it only when you choose to replace it";
@@ -3422,9 +3434,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
         const auto& part=p.parts[u.part];
         const auto here=assets_.libraryVersion(part.id);
         if(here.empty()){assetsToInstall.push_back(&u);continue;}
-        auto owner=assetSigner(assets_,part.id);
-        if(owner.empty())owner=recordedOwner(records,"asset",part.id).first; // installed before owners were kept
-        if(!owner.empty() && owner!=signer && !(owner=="unsigned" && replace)) // an unsigned one replaced only by the user's choice
+        const auto owner=libraryOwner("asset",part.id).first;
+        if(owner!=signer && !(owner=="unsigned" && replace)) // an unsigned one replaced only by the user's choice
             refuse("the asset library "+part.id+" is installed here from the key "+owner+"; this package is signed by "+signer+", another publisher");
         if(here==part.version){
             if(const auto listing=recordedListing(records,"assets",part.id,part.version);!listing.empty() && listing!=part.listing)
@@ -3439,11 +3450,13 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     for(auto& u:staged.libraries){
         const auto& part=p.parts[u.part];
         if(part.optional && !std::count(optional.begin(),optional.end(),part.id))continue;
+        const bool locked=asLibraryOwn || u.package.id!=p.id;
+        if(locked)libraryOwner("library",part.id); // kept now, before this package's record can replace the one it came from
         const auto listing=recordedListing(records,"library",part.id,part.version);
         if(!listing.empty() && listing!=part.listing)
             refuse("the library "+part.id+" "+part.version+" here is not the one this package carries: one version has one set of files");
         // Locked, under its own ID and not the one here already: the package's own library is refused; one it carries (an init library) is left as it is here.
-        if(const auto why=(asLibraryOwn || u.package.id!=p.id) && listing.empty()?ownerConflict("library",part.id,part.version,signer,replace):std::string();!why.empty()){
+        if(const auto why=locked && listing.empty()?ownerConflict("library",part.id,part.version,signer,replace):std::string();!why.empty()){
             if(u.package.id==p.id)refuse(why);
             out.notes.push_back(p.name+" carries the library "+part.id+" "+part.version+", not installed: "+why);continue;}
         std::vector<std::string> items;
