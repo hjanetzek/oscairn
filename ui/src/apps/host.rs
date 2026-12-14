@@ -76,6 +76,10 @@ const SUSTAINED: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(100);
 /// RLIMIT_AS where an app has no cgroup (Linux): 4 TiB, above any runtime's reservation (see the module's Memory).
 const ADDRESS_SPACE: u64 = 4 << 40;
+/// Apps' requests passed on to one app at a time, unanswered: past this one is canceled. What an app answers is relayed
+/// on this host's connection, so one app asked many times at once cannot crowd it (the engine refuses past each app's
+/// share of it too).
+const FORWARDED_PER_APP: usize = 4;
 
 /// The watcher: the process groups it is told (`pgid`, `-pgid` when one ended) are killed when its stdin closes, which
 /// happens when this process ends however it ends. Signals meant for the shell's terminal do not end it first.
@@ -146,6 +150,7 @@ impl Host {
                     next: 0,
                     pending: HashMap::new(),
                     out: HashMap::new(),
+                    forwarded: HashMap::new(),
                     fds: VecDeque::new(),
                     waiting: HashMap::new(),
                     starting: HashMap::new(),
@@ -189,6 +194,8 @@ struct Worker {
     pending: HashMap<u64, Pending>,
     /// The engine's request numbers out to apps, and where each answer goes.
     out: HashMap<u64, To>,
+    /// Apps' requests passed on (the engine's number for the asker's request), by the app each went to.
+    forwarded: HashMap<u64, String>,
     /// Descriptors received, for the apps.connect replies they rode on (one connection asked for at a time).
     fds: VecDeque<OwnedFd>,
     /// Requests waiting for their app to start.
@@ -323,6 +330,7 @@ impl Worker {
             To::Shell(token) => (self.post)(token, answer),
             // A request that cannot be passed on is a cancel to the app that asked.
             To::App(request) => {
+                self.forwarded.remove(&request);
                 let _ = self.send("apps.answer", json!({"request": request, "result": answer.unwrap_or_default()}), Pending::Fire);
             }
         }
@@ -393,8 +401,11 @@ impl Worker {
             _ => None,
         };
         match target {
-            Some(app) => self.ask(app, action.into(), argument.into(), To::App(request)),
-            None => self.answer(To::App(request), Ok(String::new())),
+            Some(app) if self.forwarded.values().filter(|a| **a == app.id).count() < FORWARDED_PER_APP => {
+                self.forwarded.insert(request, app.id.clone());
+                self.ask(app, action.into(), argument.into(), To::App(request))
+            }
+            _ => self.answer(To::App(request), Ok(String::new())),
         }
     }
 
@@ -406,6 +417,7 @@ impl Worker {
         self.stop_apps();
         self.stream = None;
         self.fds.clear();
+        self.forwarded.clear();
         let pending: Vec<Pending> = self.pending.drain().map(|(_, p)| p).collect();
         let out: Vec<To> = self.out.drain().map(|(_, t)| t).collect();
         for p in pending {
