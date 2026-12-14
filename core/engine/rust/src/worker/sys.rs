@@ -140,6 +140,14 @@ pub fn write_all(socket: Socket, mut data: &[u8]) -> Result<(), String> {
 }
 pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
     while !data.is_empty() {
+        let n = read_some(socket, data)?;
+        data = &mut data[n..];
+    }
+    Ok(())
+}
+/// One receive: at least a byte, at most data's length; errors as read_all's.
+pub fn read_some(socket: Socket, data: &mut [u8]) -> Result<usize, String> {
+    loop {
         // SAFETY: the bytes are ours to write.
         let n = unsafe { recv(socket, data.as_mut_ptr().cast(), data.len(), 0) };
         if n < 0 && errno() == EINTR {
@@ -151,9 +159,8 @@ pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
         if n <= 0 {
             return Err(if n == 0 { "Plugin worker connection closed" } else { "Plugin worker connection lost" }.into());
         }
-        data = &mut data[n as usize..];
+        return Ok(n as usize);
     }
-    Ok(())
 }
 /// A descriptor passed over the socket (SCM_RIGHTS), with one byte (the replay's, as the engine passes one).
 pub fn send_descriptor(socket: Socket, fd: c_int) -> Result<(), String> {
