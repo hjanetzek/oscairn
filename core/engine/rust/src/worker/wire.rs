@@ -130,6 +130,32 @@ pub fn send(socket: Socket, message: &[u8]) -> Wire<()> {
     sys::write_all(socket, &(message.len() as u32).to_ne_bytes())?;
     sys::write_all(socket, message)
 }
+/// As receive, the whole message by `deadline` (sys::steady_ns), however slowly its bytes come: the engine's, whose
+/// per-receive timeout alone a worker sending a byte at a time never meets.
+pub fn receive_by(socket: Socket, deadline: i64) -> Wire<Vec<u8>> {
+    let read = |mut data: &mut [u8]| -> Wire<()> {
+        while !data.is_empty() {
+            let left = (deadline - sys::steady_ns() + 999_999) / 1_000_000;
+            match if left > 0 { sys::poll_in(socket, left.min(i64::from(i32::MAX)) as _) } else { Ok(0) } {
+                Ok(0) => return Err("Plugin worker did not answer in time".into()),
+                Err(true) => continue, // EINTR
+                _ => {}                // readable, or an error the receive names
+            }
+            let n = sys::read_some(socket, data)?;
+            data = &mut data[n..];
+        }
+        Ok(())
+    };
+    let mut n = [0u8; 4];
+    read(&mut n)?;
+    let n = u32::from_ne_bytes(n) as usize;
+    if n > 64 << 20 {
+        return Err("Plugin worker message too large".into());
+    }
+    let mut data = vec![0u8; n];
+    read(&mut data)?;
+    Ok(data)
+}
 /// One message, at most 64 MiB.
 pub fn receive(socket: Socket) -> Wire<Vec<u8>> {
     let mut n = [0u8; 4];

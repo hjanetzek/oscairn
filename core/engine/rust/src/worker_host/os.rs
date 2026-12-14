@@ -12,10 +12,9 @@ pub type Pid = c_int;
 pub const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
 
-#[cfg(target_os = "linux")]
-const O_FLAGS: (c_int, c_int) = (0o100, 0o200); // O_CREAT, O_EXCL
 #[cfg(target_os = "macos")]
-const O_FLAGS: (c_int, c_int) = (0x200, 0x800);
+const O_FLAGS: (c_int, c_int) = (0x200, 0x800); // O_CREAT, O_EXCL
+#[cfg(not(target_os = "linux"))]
 const O_RDWR: c_int = 2;
 #[cfg(target_os = "linux")]
 const SOCKET_OPTIONS: (c_int, c_int) = (1, 20); // SOL_SOCKET, SO_RCVTIMEO
@@ -23,7 +22,9 @@ const SOCKET_OPTIONS: (c_int, c_int) = (1, 20); // SOL_SOCKET, SO_RCVTIMEO
 const SOCKET_OPTIONS: (c_int, c_int) = (0xffff, 0x1006);
 
 extern "C" {
+    #[cfg(not(target_os = "linux"))]
     fn shm_open(name: *const c_char, flags: c_int, ...) -> c_int;
+    #[cfg(not(target_os = "linux"))]
     fn shm_unlink(name: *const c_char) -> c_int;
     fn ftruncate(fd: c_int, length: i64) -> c_int;
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
@@ -157,6 +158,19 @@ pub fn receive_timeout(socket: Socket, seconds: i64) {
 /// descriptor and the memory.
 fn shared(name: &str, bytes: usize, what: &str, reserve: bool) -> Result<(c_int, *mut u8), String> {
     let name = CString::new(name).map_err(|_| format!("Cannot create {what}"))?;
+    #[cfg(target_os = "linux")]
+    let fd = {
+        extern "C" {
+            fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+        }
+        // SAFETY: our name; MFD_CLOEXEC | MFD_ALLOW_SEALING. Atomically close-on-exec, so no lock against spawns.
+        let fd = unsafe { memfd_create(name.as_ptr(), 1 | 2) };
+        if fd < 0 {
+            return Err(format!("Cannot create {what}"));
+        }
+        fd
+    };
+    #[cfg(not(target_os = "linux"))]
     let fd = {
         let _held = descriptors();
         // SAFETY: our name; O_CREAT | O_EXCL | O_RDWR, mode 0600; then F_SETFD FD_CLOEXEC.
@@ -166,10 +180,10 @@ fn shared(name: &str, bytes: usize, what: &str, reserve: bool) -> Result<(c_int,
         }
         // SAFETY: ours.
         unsafe { fcntl(fd, 2, 1 as c_int) };
+        // SAFETY: our name.
+        unsafe { shm_unlink(name.as_ptr()) };
         fd
     };
-    // SAFETY: our name.
-    unsafe { shm_unlink(name.as_ptr()) };
     let failed = |text: String| {
         // SAFETY: ours.
         unsafe { close(fd) };
@@ -187,6 +201,13 @@ fn shared(name: &str, bytes: usize, what: &str, reserve: bool) -> Result<(c_int,
         if e != 0 {
             return failed(format!("Cannot reserve {what}: {}", error_text(e)));
         }
+    }
+    // The worker holds this descriptor too: sealed at its size, it cannot shrink the file under the engine's mapping, which
+    // would end the engine with SIGBUS at its next touch. (macOS refuses ftruncate on a sized shared memory object.)
+    #[cfg(target_os = "linux")]
+    // SAFETY: our descriptor; F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW.
+    if unsafe { fcntl(fd, 1033, (1 | 2 | 4) as c_int) } != 0 {
+        return failed(format!("Cannot seal {what}"));
     }
     // SAFETY: a shared read-write mapping of our descriptor's whole length.
     let memory = unsafe { mmap(std::ptr::null_mut(), bytes, 3, 1, fd, 0) };

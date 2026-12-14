@@ -105,6 +105,9 @@ pub(crate) struct Node {
     // never reads these back from it. Set with the block, kept for the worker's whole life.
     pub(super) in_channels: u32,
     pub(super) out_channels: u32,
+    // The SysEx pools' offsets in the block (0: none), the engine's own as the channel counts are.
+    pub(super) input_pool: u32,
+    pub(super) output_pool: u32,
     c: UnsafeCell<NodeCtl>,
     main: UnsafeCell<Main>,
     pub(super) a: UnsafeCell<Audio>,
@@ -190,8 +193,13 @@ fn read_parameters(r: &mut Reader) -> R<(Vec<Param>, Vec<u8>)> {
     }
     Ok((params, r.data[from..r.at].to_vec()))
 }
-fn sum_channels(ports: &[u32]) -> u32 {
-    ports.iter().sum()
+/// A side's channels, at most the worker's CLAP host's own cap: the worker may claim anything, and the block is sized by it.
+fn sum_channels(ports: &[u32]) -> R<u32> {
+    ports
+        .iter()
+        .try_fold(0u32, |n, &c| n.checked_add(c))
+        .filter(|&n| n <= oscairn_clap_host::MAX_AUDIO_CHANNELS)
+        .ok_or_else(|| "Worker described too many audio channels".into())
 }
 
 impl Node {
@@ -240,10 +248,15 @@ impl Node {
         let frames = worker.frames;
         let capacity = frames * 1u32.max(8192u32.div_ceil(frames));
         let ring = if ring_out { 4 } else { 0 }; // the ring-out buffer, after the ports' channels
-        let in_channels = sum_channels(&inputs);
-        let out_channels = sum_channels(&outputs) + ring;
+        if params.len() > crate::bindings::OSCAIRN_WORKER_MAX_PARAMETERS as usize {
+            return Err("Worker described too many parameters".into());
+        }
+        let in_channels = sum_channels(&inputs)?;
+        let out_channels = sum_channels(&outputs)? + ring;
         let pools_at = crate::worker::audio_end(in_channels, out_channels, capacity);
         let bytes = pools_at + (usize::from(sysex_in) + usize::from(sysex_out)) * size_of::<SysexPool>();
+        let input_pool = if sysex_in { pools_at as u32 } else { 0 };
+        let output_pool = if sysex_out { (pools_at + usize::from(sysex_in) * size_of::<SysexPool>()) as u32 } else { 0 };
         let name_of = format!("/osc-{}-{}", os::pid(), super::COUNTER.fetch_add(1, SeqCst));
         let (shm, memory, done_event) = os::block(&name_of, bytes)?;
         crate::worker::dirty_pages(memory, bytes); // no first write faults on the audio thread (Worker.h)
@@ -254,15 +267,13 @@ impl Node {
             let s = &mut *shared;
             s.sampleRate = 48000.0;
             // SysEx pools only where the plugin can take (send) SysEx: 256 KiB each, locked on both sides.
-            let mut pools = pools_at;
             if sysex_in {
-                s.inputPool = pools as u32;
-                memory.add(pools).cast::<u32>().write(0);
-                pools += size_of::<SysexPool>();
+                s.inputPool = input_pool;
+                memory.add(input_pool as usize).cast::<u32>().write(0);
             }
             if sysex_out {
-                s.outputPool = pools as u32;
-                memory.add(pools).cast::<u32>().write(0);
+                s.outputPool = output_pool;
+                memory.add(output_pool as usize).cast::<u32>().write(0);
             }
             s.inputChannels = in_channels;
             s.outputChannels = out_channels;
@@ -300,6 +311,8 @@ impl Node {
             capacity,
             in_channels,
             out_channels,
+            input_pool,
+            output_pool,
             c: UnsafeCell::new(NodeCtl {
                 declared: None,
                 grown: 0,
@@ -468,7 +481,7 @@ impl Node {
         wire::send(socket, &[1])?;
         record!(shared(socket, self.shared(), self.bytes));
         os::send_mapping(socket, self.shm, self.done_event)?;
-        expect(wire::receive(socket)?)?;
+        expect(self.process().receive(socket)?)?;
         Ok(())
     }
     fn release(&self) {

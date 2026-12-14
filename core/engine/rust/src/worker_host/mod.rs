@@ -121,6 +121,7 @@ fn f64_of(a: &AtomicU64) -> f64 {
 /// No socket: -1 on POSIX, INVALID_SOCKET on Windows.
 pub(crate) const NO_SOCKET: Socket = !0;
 const TIMEOUT: &str = "Plugin worker did not answer in time"; // worker/sys.rs's read_all, on SO_RCVTIMEO
+const MAX_ASKED: u32 = 1 << 20; // a worker's requests (memory, assets) while it serves one of the engine's
 
 pub(crate) static REQUESTS: AtomicU64 = AtomicU64::new(0); // the requests made to any worker (workerRequests)
 pub(crate) static FAILURES: AtomicU64 = AtomicU64::new(0); // worker processes failed (workerFailures)
@@ -255,6 +256,7 @@ pub(crate) struct Process {
     spin_us: AtomicI64,          // OSCAIRN_WORKER_SPIN_US as read with the rate
     pub spin_ns: AtomicI64,      // the window it gives the engine's wait for a block; real time only
     reply_seconds: i64,          // how long a control request may take (a big preset load)
+    timeout_seconds: AtomicI64,  // the socket's receive timeout as last set: the whole reply's deadline too
     pub miss_limit: AtomicU32,   // the supervisor reads it too
     pub memory_limit: AtomicU64, // the policy's, or its plugins' declarations plus a margin (RFC 0025, fit_limit)
     pub memory: AtomicU64,       // the supervisor's latest reading of the worker
@@ -327,6 +329,7 @@ impl Process {
             spin_us: AtomicI64::new(0),
             spin_ns: AtomicI64::new(0),
             reply_seconds,
+            timeout_seconds: AtomicI64::new(reply_seconds),
             miss_limit: AtomicU32::new(u32::MAX),
             memory_limit: AtomicU64::new(memory_limit),
             memory: AtomicU64::new(0),
@@ -431,7 +434,7 @@ impl Process {
         self.pid.store(pid, SeqCst);
         self.reaped.store(false, SeqCst);
         self.join_cgroup(); // before it loads anything, so the plugin is charged to its own cgroup
-        os::receive_timeout(socket, self.reply_seconds);
+        self.receive_timeout(socket, self.reply_seconds);
         self.broken.store(false, SeqCst);
         let bell = self.doorbell();
         bell.sleeping.store(0, SeqCst);
@@ -444,7 +447,7 @@ impl Process {
         Ok(())
     }
     pub fn started(&self) -> R<()> {
-        match wire::receive(self.socket()) {
+        match self.receive(self.socket()) {
             Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
             r => {
                 expect(r?)?;
@@ -458,10 +461,19 @@ impl Process {
     /// gets the full 30 s, whatever the requests' timeout. Under control.
     pub fn load(&self, path: &[u8], id: &[u8], memory_room: u64) -> R<Reader> {
         let socket = self.socket();
-        os::receive_timeout(socket, 30i64.max(self.reply_seconds));
+        self.receive_timeout(socket, 30i64.max(self.reply_seconds));
         let r = self.exchange(&Writer(Vec::new()).u8(wire::LOAD).str(path).str(id).u64(memory_room).0, false);
-        os::receive_timeout(socket, self.reply_seconds);
+        self.receive_timeout(socket, self.reply_seconds);
         r
+    }
+    /// The socket's receive timeout, which also bounds a whole reply (receive).
+    fn receive_timeout(&self, socket: Socket, seconds: i64) {
+        os::receive_timeout(socket, seconds);
+        self.timeout_seconds.store(seconds, SeqCst);
+    }
+    /// One reply, whole within the receive timeout however slowly its bytes come.
+    pub(super) fn receive(&self, socket: Socket) -> wire::Wire<Vec<u8>> {
+        wire::receive_by(socket, sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000)
     }
     /// The worker's index of the node a failure is put down to (u32::MAX: none known), from its doorbell: the thread that
     /// crashed (faulted), the audio thread that hung (rendering), the request not answered (serving); for blocks too slow,
@@ -553,17 +565,29 @@ impl Process {
         let socket = self.socket();
         record!(message(socket, message, false));
         wire::send(socket, message).map_err(broke)?;
+        // The worker's time for the whole exchange, its requests in between included, is the receive timeout; the engine's
+        // answers do not count against it, but their number is capped: a worker asking forever is lost as a silent one.
+        let mut left = self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        let mut asked = 0u32;
         loop {
             let stall = REPLY_STALL.with(Cell::get);
             if bounded && stall != 0 {
                 self.await_reply(stall)?;
             }
-            let reply = match wire::receive(socket) {
+            let began = sys::steady_ns();
+            let reply = match wire::receive_by(socket, began + left) {
                 Ok(r) => r,
                 Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
                 Err(e) => return Err(broke(e)),
             };
+            left -= sys::steady_ns() - began;
             let kind = reply.first().copied();
+            if kind != Some(wire::DONE) {
+                asked += 1;
+                if asked > MAX_ASKED {
+                    return Err(self.lost("too many requests of its own during one of the engine's"));
+                }
+            }
             if kind == Some(wire::RESERVE) {
                 let mut r = Reader { data: reply, at: 1 };
                 let mut answer = vec![wire::DONE];
@@ -999,7 +1023,7 @@ impl Process {
                     let socket = self.socket();
                     record!(message(socket, &[0u8], true));
                     wire::send(socket, &[0])?;
-                    expect(wire::receive(socket)?)?;
+                    expect(self.receive(socket)?)?;
                     from
                 };
                 for n in list {
@@ -1091,7 +1115,7 @@ impl Drop for Process {
         let socket = self.socket();
         let asked = socket != NO_SOCKET && !self.failed.load(SeqCst);
         if asked {
-            os::receive_timeout(socket, 1);
+            self.receive_timeout(socket, 1);
             let _control = lock(&self.control);
             let _ = self.exchange(&[wire::SHUTDOWN], true);
         }
