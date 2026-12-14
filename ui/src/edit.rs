@@ -319,8 +319,8 @@ impl Column {
 
     /// `parts.meters`: the part's channels' recent peaks, the first two (as Play's strips, the loudest of the
     /// rest in the second), for the tiles' level bars.
-    pub fn meters(&mut self, result: &Value) {
-        self.peaks = result["meters"]
+    pub fn meters(&mut self, result: &Value) -> bool {
+        let peaks: Vec<f32> = result["meters"]
             .as_array()
             .into_iter()
             .flatten()
@@ -328,6 +328,12 @@ impl Column {
             .and_then(|m| m["channels"].as_array())
             .map(|channels| channels.iter().filter_map(Value::as_f64).take(2).map(crate::mixer::meter).collect())
             .unwrap_or_default();
+        // The same peaks are not a change: nothing at rest costs a frame.
+        if peaks == self.peaks {
+            return false;
+        }
+        self.peaks = peaks;
+        true
     }
 
     /// The level bars of `t`: the part's peaks, one per channel, on a tile that carries audio; none on a tile
