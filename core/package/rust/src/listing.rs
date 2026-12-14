@@ -160,10 +160,19 @@ impl Listing {
         for f in &self.files {
             inside.push((f.path.strip_prefix(&prefix)?, &f.sha256));
         }
-        inside.sort_by(|a, b| by_components(a.0, b.0));
-        let lines: String = inside.iter().map(|(p, h)| format!("{p}\n{h}\n")).collect();
-        Some(crate::sha256(lines.as_bytes()))
+        Some(folder_digest(inside))
     }
+
+    /// The digest of the whole part as one folder (an app's), as bundle_digest computes a folder's.
+    pub fn tree_digest(&self) -> String {
+        folder_digest(self.files.iter().map(|f| (f.path.as_str(), f.sha256.as_str())).collect())
+    }
+}
+
+fn folder_digest(mut inside: Vec<(&str, &str)>) -> String {
+    inside.sort_by(|a, b| by_components(a.0, b.0));
+    let lines: String = inside.iter().map(|(p, h)| format!("{p}\n{h}\n")).collect();
+    crate::sha256(lines.as_bytes())
 }
 
 fn by_components(a: &str, b: &str) -> Ordering {
