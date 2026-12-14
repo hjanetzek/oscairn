@@ -85,6 +85,7 @@ pub fn tiles(graph: &Value, part: u32) -> Vec<Tile> {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // a recursive walk: where it is (split, lane, depth) travels with it
 fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, split: u64, lane: usize, depth: usize, out: &mut Vec<Tile>) {
     let entries = chain.as_array().map(Vec::as_slice).unwrap_or_default();
     for (index, e) in entries.iter().enumerate() {
