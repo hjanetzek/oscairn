@@ -541,6 +541,48 @@ namespace
         });
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
     }
+    // What an app asks of its host costs the app, never the host's connection: no more than maxRequestsPerApp wait for an
+    // answer, and none is queued past half the host's queue, so an app flooding apps.request while its host reads nothing
+    // is refused and the host stays connected. And one app holds at most maxConnectionsPerApp of the app connections.
+    void appRequestsCostTheApp(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient app, other;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        auto number = [](const std::string& reply) { const auto at = reply.find("\"request\":"); return at == std::string::npos ? -1 : std::stoi(reply.substr(at + 10)); };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.flood"})");
+            app.adopt(host.takeDescriptor());
+            // 16 KiB of line breaks, each sent as 2 bytes and relayed as 6: about 96 KiB a notice.
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            size_t taken = 0, full = 0; std::vector<int> asked;
+            for(int i = 0; i < 16; ++i)
+            {
+                const auto reply = app.call("apps.request", "{\"action\":\"x.flood\",\"argument\":\"" + breaks + "\"}");
+                if(has(reply, "not reading")) ++full; else if(number(reply) > 0) { ++taken; asked.push_back(number(reply)); }
+            }
+            check(taken > 0 && full > 0 && taken + full == 16, "past half the host's queue, its requests are refused: " + std::to_string(taken) + " taken, " + std::to_string(full) + " refused");
+            check(has(host.call("session.status"), "\"result\""), "the host, reading nothing meanwhile, stays connected");
+            // Read now, the host's queue has room again; the app may still have only so many waiting.
+            for(int i = 0; i < 20; ++i)
+            {
+                const auto reply = app.call("apps.request", R"({"action":"x.small"})");
+                if(number(reply) > 0) asked.push_back(number(reply));
+                else { check(has(reply, "16 requests waiting"), "past 16 waiting: " + reply); break; }
+            }
+            check(asked.size() == LocalServer::maxRequestsPerApp, "16 wait at most: " + std::to_string(asked.size()));
+            host.call("apps.answer", "{\"request\":" + std::to_string(asked.front()) + "}");
+            check(number(app.call("apps.request", R"({"action":"x.small"})")) > 0, "one answered, the app may ask again");
+            // Connections: the app's own beside its main one, up to 4; the host may still connect another app.
+            std::array<LocalClient, 3> jobs;
+            for(auto& job : jobs) { check(has(app.call("apps.connect", "{}"), "connection"), "an app's own connection"); job.adopt(app.takeDescriptor()); }
+            check(has(app.call("apps.connect", "{}"), "Too many connections for this app"), "a fifth is refused");
+            check(has(host.call("apps.connect", R"({"app":"com.example.other"})"), "connection"), "another app still connects");
+            other.adopt(host.takeDescriptor());
+        });
+    }
 #endif
     // A managed engine's lifetime: it may stop once every UI that keeps it has quit normally;
     // one that leaves without releasing (a crash) keeps it until a UI attaches again, and a
@@ -1405,7 +1447,7 @@ int main(int argc,char** argv)
 #ifdef _WIN32 // no descriptors handed over: no apps or permissions blocks, and the controller crash is --named's, by path
         framing(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);
 #else
-        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
+        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);appRequestsCostTheApp(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
 #endif
         std::cout<<"ok: real Unix streams, framing, backpressure, notifications, reconnect, continuing audio and client failures\n";
     }

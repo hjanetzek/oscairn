@@ -188,9 +188,10 @@ namespace oscairn
                 if(!from.app.empty() && app!=from.app)throw std::invalid_argument("An app asks for connections for itself only");
                 if(!from.app.empty() && permissions)throw std::invalid_argument("An app's connections keep its own permissions");
                 if(s.passing!=local::none)throw std::invalid_argument("One connection per request");
-                size_t apps=0;
-                for(auto* list:{&s.peers,&s.joining})for(auto& p:*list)apps+=!p->app.empty();
+                size_t apps=0,its=0;
+                for(auto* list:{&s.peers,&s.joining})for(auto& p:*list){apps+=!p->app.empty();its+=p->app==app && p->stream.open() && !p->stream.eof;}
                 if(apps>=maxAppClients)throw std::invalid_argument("Too many app connections");
+                if(its>=maxConnectionsPerApp)throw std::invalid_argument("Too many connections for this app"); // one app never takes every app's
                 int fds[2];
                 if(::socketpair(AF_UNIX,SOCK_STREAM,0,fds)<0)throw std::invalid_argument(std::string("Cannot make a connection: ")+std::strerror(errno));
                 if(const int flags=::fcntl(fds[1],F_GETFD);flags>=0)::fcntl(fds[1],F_SETFD,flags|FD_CLOEXEC);
@@ -226,9 +227,24 @@ namespace oscairn
                     to=find([&](const Peer& p){return p.main && p.app==app && p.host==from.id;});
                     if(!to)throw std::invalid_argument(app+" is not connected");
                 }
+                // What an app asks costs the app, never its host's connection: so many waiting for an answer, and only while
+                // the host's queue has room for them beside its own replies (a full queue closes a connection).
+                if(!from.app.empty())
+                {
+                    size_t waiting=0;
+                    for(const auto& [n,r]:s.requests)if(const auto* asker=find([&](const Peer& p){return p.id==r.asker;}))waiting+=asker->app==from.app;
+                    if(waiting>=maxRequestsPerApp)throw std::invalid_argument("This app has "+std::to_string(maxRequestsPerApp)+" requests waiting for an answer");
+                }
                 const auto n=s.nextRequest++;
+                const auto params="{\"request\":"+std::to_string(n)+",\"app\":"+quote(from.app)+",\"action\":"+quote(action)+",\"argument\":"+quote(argument)+'}';
+                if(!from.app.empty())
+                {
+                    size_t queued=to->stream.output.size()-to->stream.sent+params.size()+64; // with its envelope
+                    for(const auto& q:to->notices)queued+=q.size()+1;
+                    if(queued>maxQueuedBytes/2)throw std::invalid_argument("The app's host is not reading; this did not run");
+                }
                 s.requests[n]={from.id,to->id};
-                to->notice("apps.requested","{\"request\":"+std::to_string(n)+",\"app\":"+quote(from.app)+",\"action\":"+quote(action)+",\"argument\":"+quote(argument)+'}');
+                to->notice("apps.requested",params);
                 return "{\"request\":"+std::to_string(n)+'}';
             }
             std::string answer(JsonRpc& rpc,uint64_t request,const std::string& result) override

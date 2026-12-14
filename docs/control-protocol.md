@@ -753,13 +753,15 @@ capabilities.
   an app's own connection, `app` may be left out and may only name itself, and `permissions` is
   refused: the connection made then is the app's too (for its jobs), with its permissions, but
   not its main one. Up to 16 app connections, counted apart from
-  the 8 other clients. The server holds a copy of the end it hands over until the connection
+  the 8 other clients, and 4 of them for any one app. The server holds a copy of the end it hands over until the connection
   sends its first request, or for 5 seconds: one that never speaks is seen closed only then.
 - `apps.request {app?, action, argument?}` answers `{request}`. From an app it goes to its host
   (`app` not allowed: the host decides who answers); from a host it names the app, and goes to
   that app's newest main connection ("… is not connected" otherwise). The connection it is for
   gets `apps.requested {request, app, action, argument}`, `app` being the asker (empty for the
-  host).
+  host). What an app asks costs the app, never its host's connection: it has at most 16 requests
+  waiting for an answer, and one is refused while its host's queue is half full (the host is not
+  reading).
 - `apps.answer {request, result?}`: only the connection asked may answer, once; the asker gets
   `apps.answered {request, result}`. An empty result is a cancel. A request out to a
   connection that closes is answered with a cancel.
