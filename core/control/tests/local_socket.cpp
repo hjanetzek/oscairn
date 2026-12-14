@@ -583,6 +583,58 @@ namespace
             other.adopt(host.takeDescriptor());
         });
     }
+    // An app's answers to its host cost the app as its requests do: an app answering 16 of the host's requests at once,
+    // each with 16 KiB of line breaks (about 96 KiB relayed), is refused past its share of the host's queue, and the host
+    // stays connected (a closed host stops every app). A refused answer may be given again once the host reads.
+    void appAnswersCostTheApp(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient app;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        auto number = [](const std::string& reply) { const auto at = reply.find("\"request\":"); return at == std::string::npos ? -1 : std::stoi(reply.substr(at + 10)); };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.answers"})");
+            app.adopt(host.takeDescriptor());
+            std::vector<int> asked;
+            for(int i = 0; i < 16; ++i) asked.push_back(number(host.call("apps.request", R"({"app":"com.example.answers","action":"x.ask"})")));
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            std::vector<int> refused; size_t taken = 0;
+            for(const auto n : asked)
+            {
+                const auto reply = app.call("apps.answer", "{\"request\":" + std::to_string(n) + ",\"result\":\"" + breaks + "\"}");
+                if(has(reply, "not reading")) refused.push_back(n); else if(has(reply, "\"answered\":true")) ++taken;
+            }
+            check(taken > 0 && !refused.empty() && taken + refused.size() == 16, "past its share of the host's queue, an app's answers are refused: " + std::to_string(taken) + " taken, " + std::to_string(refused.size()) + " refused");
+            check(has(host.call("session.status"), "\"result\""), "the host, reading nothing meanwhile, stays connected");
+            check(has(app.call("apps.answer", "{\"request\":" + std::to_string(refused.front()) + ",\"result\":\"done\"}"), "\"answered\":true"), "a refused answer stays open, and is taken once the host reads");
+        });
+    }
+    // Each app has its own share of its host's queue: one app sending large requests while the host reads nothing is
+    // refused past its share, and another app's request of the same size still goes.
+    void appSharesOfTheHost(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient flood, other;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.flood"})");
+            flood.adopt(host.takeDescriptor());
+            host.call("apps.connect", R"({"app":"com.example.other"})");
+            other.adopt(host.takeDescriptor());
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            const auto big = "{\"action\":\"x.big\",\"argument\":\"" + breaks + "\"}";
+            size_t taken = 0, full = 0;
+            for(int i = 0; i < 16; ++i) { const auto reply = flood.call("apps.request", big); if(has(reply, "not reading")) ++full; else if(has(reply, "\"request\":")) ++taken; }
+            check(taken > 0 && full > 0, "one app is refused past its share: " + std::to_string(taken) + " taken, " + std::to_string(full) + " refused");
+            const auto reply = other.call("apps.request", big);
+            check(has(reply, "\"request\":") && !has(reply, "not reading"), "another app's request still goes: " + reply.substr(0, 200));
+            check(has(host.call("session.status"), "\"result\""), "the host stays connected");
+        });
+    }
 #endif
     // A managed engine's lifetime: it may stop once every UI that keeps it has quit normally;
     // one that leaves without releasing (a crash) keeps it until a UI attaches again, and a
@@ -1447,7 +1499,7 @@ int main(int argc,char** argv)
 #ifdef _WIN32 // no descriptors handed over: no apps or permissions blocks, and the controller crash is --named's, by path
         framing(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);
 #else
-        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);appRequestsCostTheApp(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
+        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);appRequestsCostTheApp(argv[1]);appAnswersCostTheApp(argv[1]);appSharesOfTheHost(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
 #endif
         std::cout<<"ok: real Unix streams, framing, backpressure, notifications, reconnect, continuing audio and client failures\n";
     }

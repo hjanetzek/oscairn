@@ -760,11 +760,14 @@ capabilities.
   that app's newest main connection ("… is not connected" otherwise). The connection it is for
   gets `apps.requested {request, app, action, argument}`, `app` being the asker (empty for the
   host). What an app asks costs the app, never its host's connection: it has at most 16 requests
-  waiting for an answer, and one is refused while its host's queue is half full (the host is not
-  reading).
+  waiting for an answer, and what it relays to its host waits in the host's queue only to its
+  share, half the queue split among the host's apps (or one line when it has none waiting), and
+  never past three quarters of the queue in all; past that it is refused ("the host is not
+  reading") and the request did not go.
 - `apps.answer {request, result?}`: only the connection asked may answer, once; the asker gets
   `apps.answered {request, result}`. An empty result is a cancel. A request out to a
-  connection that closes is answered with a cancel.
+  connection that closes is answered with a cancel. An app's answer to its host costs the app
+  as its requests do: past its share it is refused and the request stays open to answer again.
 - `apps.ping {ping}` goes to each app's main connection once a second; its client library
   answers `apps.pong {ping}` from the app's main thread. Its host gets `apps.status {apps:
   [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
