@@ -14,7 +14,10 @@ use oscairn_control::files::signing::{
     archive_message, build_message, index_message, item_message, key_id, load_key, read_signatures, verify, write_private_file, write_signatures, Signature,
 };
 use oscairn_control::json::{self, quote, Value};
+use oscairn_control::files::repository::{self, Index, Revocations, Revoked};
 use oscairn_layout::Param;
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -145,6 +148,350 @@ fn setlist_out(s: &Setlist) -> String {
     format!("{}\n{}", setlist_json(s), setlist_performances(s).join(","))
 }
 
+
+// ---- repositories: files_vectors.cpp's scenarios, built the same way and read by files::repository
+
+const ROOT_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+const INDEX_SEED: &str = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7";
+const OTHER_SEED: &str = "f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5";
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn seed_key(scratch: &Path, name: &str, seed: &str) -> oscairn_control::files::signing::Key {
+    let file = scratch.join(format!("{name}.key"));
+    let _ = std::fs::remove_file(&file);
+    write_private_file(&file, format!("oscairn-key-1\n{seed}\n").as_bytes()).unwrap();
+    load_key(&file).unwrap()
+}
+
+fn replace_all(text: &mut Vec<u8>, from: &[u8], to: &[u8]) {
+    let mut at = 0;
+    while let Some(found) = text[at..].windows(from.len()).position(|w| w == from) {
+        let start = at + found;
+        text.splice(start..start + from.len(), to.iter().copied());
+        at = start + to.len();
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn stored_gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let mut at = 0;
+    loop {
+        let n = (data.len() - at).min(65535);
+        let last = at + n == data.len();
+        out.push(u8::from(last));
+        out.extend_from_slice(&(n as u16).to_le_bytes());
+        out.extend_from_slice(&(!(n as u16)).to_le_bytes());
+        out.extend_from_slice(&data[at..at + n]);
+        at += n;
+        if at >= data.len() {
+            break;
+        }
+    }
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+#[derive(Default)]
+struct Built {
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    kept: Vec<u8>,
+    kept_revocations: Vec<u8>,
+    blob_sha: String,
+    vars: Vec<(String, String)>,
+    trusted: Vec<String>,
+    revoked: Vec<String>,
+    expected: Vec<String>,
+    cache: bool,
+}
+
+fn fill(vars: &[(String, String)], text: &[u8]) -> Vec<u8> {
+    let mut t = text.to_vec();
+    for (k, v) in vars {
+        if k.contains("_SIZE") {
+            replace_all(&mut t, format!("\"{k}\"").as_bytes(), v.as_bytes());
+        }
+        replace_all(&mut t, k.as_bytes(), v.as_bytes());
+    }
+    t
+}
+
+fn other_platform() -> String {
+    (if oscairn_package::rules::platform() == "linux-arm64" { "linux-x86_64" } else { "linux-arm64" }).to_owned()
+}
+
+fn build_repository(scenario: &Value, scratch: &Path) -> Built {
+    let root = seed_key(scratch, "root", ROOT_SEED);
+    let index = seed_key(scratch, "index", INDEX_SEED);
+    let other = seed_key(scratch, "other", OTHER_SEED);
+    let mut b = Built::default();
+    let mut vars: Vec<(String, String)> = vec![
+        ("$ROOTKEY".into(), root.public_key()),
+        ("$INDEXKEY".into(), index.public_key()),
+        ("$OTHERKEY".into(), other.public_key()),
+        ("$DELEGATION".into(), root.sign(&index_message(format!("{}\n", index.public_key()).as_bytes())).signature),
+        ("$PLATFORM".into(), oscairn_package::rules::platform()),
+        ("$OTHERPLATFORM".into(), other_platform()),
+    ];
+    let named = |vars: &mut Vec<(String, String)>, prefix: &str, bytes: &[u8]| {
+        vars.push((format!("${prefix}_SHA"), sha(bytes)));
+        vars.push((format!("${prefix}_SIZE"), bytes.len().to_string()));
+    };
+    if let Some(Value::String(t)) = scenario.member("blob") {
+        named(&mut vars, "BLOB", t.as_bytes());
+        b.blob_sha = sha(t.as_bytes());
+        vars.insert(0, ("$BLOB_SHA_2".into(), b.blob_sha[..2].to_owned()));
+        b.files.insert(repository::blob_path(&b.blob_sha), t.as_bytes().to_vec());
+    }
+    // The value written minified, as the C++ test holds it: a C string, to its first NUL.
+    let file = |vars: &[(String, String)], key: &str| {
+        scenario.member(key).map(|v| {
+            let mut text = repository::write_minified(v);
+            text.truncate(text.iter().position(|&b| b == 0).unwrap_or(text.len()));
+            fill(vars, &text)
+        })
+    };
+    if let Some(t) = file(&vars, "index") {
+        let gz = stored_gzip(&t);
+        named(&mut vars, "INDEX", &gz);
+        b.files.insert(format!("index/{}.json.gz", sha(&gz)), gz);
+    }
+    if let Some(t) = file(&vars, "delta") {
+        let gz = stored_gzip(&t);
+        named(&mut vars, "DELTA", &gz);
+        b.files.insert(format!("index/{}.delta.gz", sha(&gz)), gz);
+    }
+    if let Some(t) = file(&vars, "revocations") {
+        named(&mut vars, "REV", &t);
+        b.files.insert(format!("revocations/{}.json", sha(&t)), t);
+    }
+    if let Some(t) = file(&vars, "root") {
+        let by_index = index.sign(&index_message(&t)).signature;
+        vars.push(("$ROOTSIG".into(), by_index.clone()));
+        vars.push(("$ROOTBYROOT".into(), root.sign(&index_message(&t)).signature));
+        b.files.insert("repository.sig".into(), format!(r#"[{{"key":"{}","signature":"{by_index}"}}]"#, index.public_key()).into_bytes());
+        b.files.insert("repository.json".into(), t);
+    }
+    if let Some(t) = file(&vars, "sig") {
+        b.files.insert("repository.sig".into(), t);
+    }
+    b.kept = file(&vars, "kept").unwrap_or_default();
+    b.kept_revocations = file(&vars, "keptRevocations").unwrap_or_default();
+    for (list, into) in [("trusted", &mut b.trusted), ("revoked", &mut b.revoked), ("expected", &mut b.expected)] {
+        if let Some(Value::Array(items)) = scenario.member(list) {
+            for k in items {
+                let text = match k {
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                into.push(String::from_utf8(fill(&vars, text.as_bytes())).unwrap());
+            }
+        }
+    }
+    b.cache = scenario.member("cache") == Some(&Value::Bool(true));
+    b.vars = vars;
+    b
+}
+
+fn revoked_list(v: &[Revoked]) -> String {
+    v.iter().map(|r| format!(" {}{}{}{}{}{}", quote(&r.key), quote(&r.id), quote(&r.version), quote(&r.sha256), quote(&r.reason), quote(&r.date))).collect()
+}
+
+fn repository_index_dump(x: &Index) -> String {
+    let list = |v: &[String]| format!("[{}]", v.iter().map(|e| quote(e)).collect::<Vec<_>>().join(","));
+    let mut o = format!(
+        "{} {} {} {} {} {} {}\nmirrors {}\nkeys{}\nversions{}\nbuilds{}\nrevocations {}",
+        quote(&x.repository),
+        quote(&x.name),
+        x.root_key,
+        x.index_key,
+        quote(&x.blob_base),
+        x.serial,
+        x.format,
+        list(&x.mirrors),
+        revoked_list(&x.revoked.keys),
+        revoked_list(&x.revoked.versions),
+        revoked_list(&x.revoked.builds),
+        sha(&x.revocations_json)
+    );
+    for p in &x.packages {
+        o += &format!(
+            "\npackage {}{}{}{}{}{}{}{}",
+            quote(&p.id),
+            quote(&p.name),
+            quote(&p.summary),
+            quote(&p.license),
+            quote(&p.publisher_id),
+            quote(&p.publisher_name),
+            quote(&p.publisher_key),
+            list(&p.tags)
+        );
+        for v in &p.versions {
+            let types: String = v.types.iter().map(|(t, n)| format!("{}={n},", quote(t))).collect();
+            let deps: String = v.dependencies.iter().map(|(i, n)| format!("{}@{},", quote(i), quote(n))).collect();
+            o += &format!(
+                "\n version {}{}{}{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                quote(&v.version),
+                quote(&v.channel),
+                quote(&v.yanked),
+                quote(&v.needs),
+                v.manifest_sha256,
+                v.pieces_sha256,
+                v.pieces_size,
+                if v.code { "code" } else { "data" },
+                list(&v.platforms),
+                v.size,
+                v.installed,
+                types,
+                deps,
+                list(&v.exports),
+                v.manifest_size,
+                v.signature_size,
+                v.signature_sha256
+            );
+            for t in &v.parts {
+                o += &format!("\n  part {}{}{}{} {} {} {}", quote(&t.kind), quote(&t.role), quote(&t.id), quote(&t.version), t.items, t.size, t.installed);
+            }
+        }
+    }
+    o.replace(&oscairn_package::rules::platform(), "$PLATFORM").replace(&other_platform(), "$OTHERPLATFORM")
+}
+
+fn listing(folder: &Path) -> String {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        let Ok(read) = std::fs::read_dir(dir) else { return };
+        for e in read.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(base).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                out.push(format!("{rel} {}", sha(&std::fs::read(&p).unwrap())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(folder, folder, &mut out);
+    out.sort();
+    out.iter().map(|l| format!("\n{l}")).collect()
+}
+
+type Answers = std::collections::HashMap<String, (Vec<(i32, Vec<u8>)>, usize)>;
+
+fn repository_run(input: &[u8], on_web: bool, scratch: &Path) -> String {
+    let Some(scenario @ Value::Object(_)) = json::preflight(input, 64).is_none().then(|| json::parse(input)).flatten() else { return "not a scenario".into() };
+    let (folder, cache) = (scratch.join("Repo"), scratch.join("Cache"));
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&folder).unwrap();
+    let b = build_repository(&scenario, scratch);
+    for (path, bytes) in &b.files {
+        put(&folder.join(path), bytes);
+    }
+    let root_key = seed_key(scratch, "root", ROOT_SEED).public_key();
+    if !b.kept.is_empty() {
+        put(&cache.join(&root_key).join("org.example.repo.index.json"), &b.kept);
+    }
+    if !b.kept_revocations.is_empty() {
+        put(&cache.join(&root_key).join("org.example.repo.revocations.json"), &b.kept_revocations);
+    }
+    let text_of = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let log = Arc::new(Mutex::new(String::new()));
+    if on_web {
+        let mut answers: Answers = Answers::new();
+        if let Some(Value::Object(web)) = scenario.member("web") {
+            for (url, list) in web {
+                let Value::Array(list) = list else { continue };
+                for a in list {
+                    let Value::Array(pair) = a else { continue };
+                    let status = match pair.first() {
+                        Some(Value::Number(n)) => n.parse().unwrap(),
+                        _ => 0,
+                    };
+                    let mut body = fill(&b.vars, text_of(pair.get(1)).as_bytes());
+                    if body.first() == Some(&b'@') {
+                        body = b.files.get(std::str::from_utf8(&body[1..]).unwrap()).cloned().unwrap_or_default();
+                    }
+                    answers.entry(String::from_utf8(fill(&b.vars, url.as_bytes())).unwrap()).or_default().0.push((status, body));
+                }
+            }
+        }
+        let answers = Arc::new(Mutex::new(answers));
+        let log = log.clone();
+        repository::set_transport(Some(Arc::new(move |url: &str, from: u64, sink: &mut dyn FnMut(i32, &[u8]) -> bool| {
+            log.lock().unwrap().push_str(&format!("\nGET {url}{}", if from > 0 { format!(" from {from}") } else { String::new() }));
+            let mut answers = answers.lock().unwrap();
+            let Some((list, asked)) = answers.get_mut(url).filter(|(l, _)| !l.is_empty()) else { return Err(format!("cannot reach {url}")) };
+            let (status, body) = list[(*asked).min(list.len() - 1)].clone();
+            *asked += 1;
+            let start = if status == 206 { (from as usize).min(body.len()) } else { 0 };
+            let mut at = start;
+            while at < body.len() {
+                if !sink(status, &body[at..(at + 7).min(body.len())]) {
+                    break;
+                }
+                at += 7;
+            }
+            Ok(status)
+        })));
+    }
+    let time = text_of(scenario.member("time"));
+    std::env::set_var("OSCAIRN_TIME", if time.is_empty() { "known" } else { &time });
+    let mut seen = repository::Seen::default();
+    let out = attempt(|| {
+        let mut source = if on_web { repository::web(&text_of(scenario.member("base")), None)? } else { repository::folder(&folder)? };
+        let index = repository::open(source.as_mut(), &b.trusted, &b.revoked, &mut seen, b.cache.then_some(cache.as_path()), &b.expected)?;
+        let mut o = repository_index_dump(&index);
+        if let Some(Value::Array(f)) = scenario.member("fetch") {
+            let to = scratch.join("fetched");
+            match scenario.member("have") {
+                Some(Value::String(have)) => put(&to, have.as_bytes()),
+                _ => {
+                    let _ = std::fs::remove_file(&to);
+                }
+            }
+            let want = text_of(f.first());
+            let size = match f.get(1) {
+                Some(Value::Number(n)) => n.parse().unwrap(),
+                _ => 0,
+            };
+            let got = attempt(|| source.fetch(if want == "$BLOB_SHA" { &b.blob_sha } else { &want }, size, &to).map(|()| "ok".to_owned()));
+            o += &format!("\nfetch: {got} {}", std::fs::read(&to).map_or_else(|_| "none".to_owned(), |bytes| sha(&bytes)));
+        }
+        Ok(o)
+    });
+    if on_web {
+        repository::set_transport(None);
+    }
+    std::env::remove_var("OSCAIRN_TIME");
+    let log = log.lock().unwrap().clone();
+    placeless(scratch, format!("rootKey {}\nname {}\n{out}\ncache:{}{log}", seen.root_key, quote(&seen.name), listing(&cache)))
+}
+
+fn revocations_dump(r: &Revocations) -> String {
+    [&r.keys, &r.versions, &r.builds]
+        .iter()
+        .map(|list| format!("[{}]", list.iter().map(|e| format!("{}{}{}{}{}{};", quote(&e.key), quote(&e.id), quote(&e.version), quote(&e.sha256), quote(&e.reason), quote(&e.date))).collect::<String>()))
+        .collect()
+}
+
 fn run(op: &str, format: &str, need_id: bool, input: &[u8], scratch: &Path) -> String {
     let types = built_in();
     let text = || String::from_utf8_lossy(input).into_owned();
@@ -163,6 +510,20 @@ fn run(op: &str, format: &str, need_id: bool, input: &[u8], scratch: &Path) -> S
         }),
         "info" => attempt(|| read_info(input, format, need_id, &types).map(|i| info_json(&i))),
         "setlist" => attempt(|| read_setlist(input, &types).map(|s| setlist_out(&s))),
+        "repository" => repository_run(input, false, scratch),
+        "web" => repository_run(input, true, scratch),
+        "revocations" => attempt(|| repository::revocations(input).map(|r| revocations_dump(&r))),
+        "pieces" => attempt(|| {
+            repository::pieces(input).map(|list| {
+                list.iter().map(|p| format!("{}{}{}{} {} {}\n", quote(&p.sha256), quote(&p.kind), quote(&p.path), quote(&p.platform), p.size, p.installed)).collect()
+            })
+        }),
+        "gunzip" => attempt(|| repository::gunzip(input, format.parse().unwrap()).map(|b| String::from_utf8_lossy(&b).into_owned())),
+        "older" => {
+            let text = text();
+            let (a, b) = text.split_once(' ').unwrap_or((&text, ""));
+            format!("{}{}", u8::from(repository::older(a, b)), u8::from(repository::older(b, a)))
+        }
         "setlist1" => attempt(|| setlist_from_version_1(input).map(|s| setlist_out(&s))),
         "setlistWrite" => {
             let folder = scratch.join("Write.osetlist");

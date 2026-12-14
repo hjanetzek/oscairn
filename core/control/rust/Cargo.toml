@@ -19,6 +19,8 @@ oscairn-layout = { path = "../../layout/rust" }
 oscairn-package = { path = "../../package/rust" }
 # SHA-256 of a document and its nodes for an item's content hash (src/files/info.rs), as the package reader has it.
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
+# Raw inflate for a repository's gzip index (src/files/repository.rs), at the version the package reader has.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # The library's index, index.sqlite (src/files/library.rs): SQLite built inside the crate (RFC 0049, "Replacements").
 rusqlite = { version = "0.38", features = ["bundled"] }
 
