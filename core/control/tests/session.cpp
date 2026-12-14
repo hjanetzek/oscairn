@@ -443,6 +443,22 @@ namespace
             session.loadPerformance( missing.string() );
             check( nodes( session ).size() == 1, "while opening it by hand still gives its stand-in (RFC 0006)" );
         }
+        // A build the document's pathHint names, the very plugin copied beside the item in a library or anywhere else
+        // outside the installed builds, is never loaded: native code loads only from installed builds.
+        const auto outside = fs::temp_directory_path() / ( "oscairn-session-outside-" + std::to_string( getpid() ) );
+        for( const auto& item : { home / "Libraries" / "lib" / "Performances" / "Carried", outside / "Carried" } )
+        {
+            fs::create_directories( item.parent_path() );
+            fs::copy( saved, item, fs::copy_options::recursive );
+            const auto build = item / "nodes" / fs::path( synth ).filename();
+            fs::copy( synth, build, fs::copy_options::recursive );
+            edit( item / "performance.json", document.substr( hint, document.find( '"', hint ) - hint ), build.string() );
+            write( last, "{\"performance\":\"" + item.string() + "\"}\n" );
+            oscairn::Session session( rate, block );
+            const auto notice = session.reopenPerformance();
+            check( notice.find( "not an installed plugin build" ) != std::string::npos && nodes( session ).empty(), ( "a build a document names outside the installed ones is not loaded, saying why: " + notice ).c_str() );
+        }
+        fs::remove_all( outside );
         {
             oscairn::Session session( rate, block );
             session.reopenPerformance();
