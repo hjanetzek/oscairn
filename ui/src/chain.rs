@@ -44,8 +44,8 @@ use crate::{InfoLine, SettingData, Shell};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-const SPLIT_PLUGIN: &str = "org.oscairn.split";
-const JOIN_PLUGIN: &str = "org.oscairn.join";
+pub(crate) const SPLIT_PLUGIN: &str = "org.oscairn.split";
+pub(crate) const JOIN_PLUGIN: &str = "org.oscairn.join";
 
 /// The frequency range of a crossover (the reference's slider) and the frequency in the middle of its throw.
 const CROSSOVER: (f64, f64, f64) = (20., 20000., 1000.);
@@ -375,6 +375,33 @@ impl Screen {
         self.show();
     }
 
+    /// The plugins the scanner found (Split and Join among them), and whether it is still looking.
+    pub fn found(&self) -> (&[Plugin], bool) {
+        (&self.plugins, self.scanning)
+    }
+
+    /// Part Edit's "+ Add" (#531): `plugin` inserted into part `id` right after `node` (before it when `after` is
+    /// false), in the lane `node` is in; with no such node, at the end of the part's own chain. Then as an insert row's
+    /// choice: `graph.add`, `parts.insert`, `graph.commit`.
+    pub fn insert(&mut self, id: u32, node: u64, after: bool, plugin: &Plugin) {
+        self.id = id as u64;
+        let (place, index) = self.place_of(node).map_or((Place::Part, self.entries().len()), |(p, i)| (p, i + usize::from(after)));
+        let name = self.unique_name(&plugin.name);
+        self.say("");
+        self.placing = place;
+        self.out.push((Request::Add(index), "graph.add", json!({"name": name, "path": plugin.path, "pluginId": plugin.id})));
+    }
+
+    /// The chain a node is in (the part's own, or a lane) and its place there.
+    fn place_of(&self, node: u64) -> Option<(Place, usize)> {
+        let at = |entries: Vec<Entry>| entries.iter().position(|e| *e == Entry::Node(node));
+        if let Some(i) = at(self.entries()) {
+            return Some((Place::Part, i));
+        }
+        let splits = self.part()?["splits"].as_array()?;
+        splits.iter().filter_map(|s| s["id"].as_u64()).find_map(|s| (0..self.lane_count(s)).find_map(|k| at(self.lane_entries(s, k)).map(|i| (Place::Lane(s, k), i))))
+    }
+
     /// What the line under the list says: an edit that was refused, else a plugin that failed.
     fn say(&mut self, text: &str) {
         self.error = text.to_string();
@@ -401,11 +428,6 @@ impl Screen {
 
     fn failed(&self, node: u64) -> bool {
         node != 0 && self.failures.iter().any(|f| f.0 == node)
-    }
-
-    /// The part's name, for the bar's title.
-    pub fn part_name(&self) -> String {
-        self.part().and_then(|p| p["name"].as_str()).unwrap_or_default().to_string()
     }
 
     /// Back from anywhere on the screen: up a level in the chain, else out of the screen.

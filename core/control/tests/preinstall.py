@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """The packages that come with a release (RFC 0031, "Preinstalled packages"), through RPC.
 
-usage: preinstall.py OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py SERVER [PLUGIN]
+usage: preinstall.py OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py SERVER [PLUGIN]
 
 Builds a signed repository with throwaway keys, as repository.py does, and a snapshot of it
 holding only some of its archives, one of them tampered with. SERVER is started on a fresh data
@@ -79,7 +79,13 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index'):
-        _, key_id, public = run(tool, 'key', temp / f'{name}.key').split()
+        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
+        key = temp / f'{name}.key'
+        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
+        key.chmod(0o600)
+        (temp / 'probe').write_bytes(b'probe')
+        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
+        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
         keys[name] = (key_id, public)
     repo = temp / 'submissions'
     shutil.copytree(builder.parents[1], repo)
@@ -94,6 +100,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
             build = temp / 'builds' / plugin_id / version / here / 'Synth.clap'
             build.parent.mkdir(parents=True)
             shutil.copyfile(fixture, build)
+            # Each build a blob of its own (blobs are shared by hash, RFC 0050), so tampering with one leaves the others; none is loaded here.
+            build.write_bytes(build.read_bytes() + f'{plugin_id} {version}'.encode() + b'\0' * 16)
             run(tool, 'build', temp / 'publisher.key', 'clap', plugin_id, version, here, build)
             depends = ['--asset-dependency', *needs] if needs else []
             run(tool, 'plugin-package', '--license', 'MIT', *depends, '--key', temp / 'publisher.key', olib, 'clap', plugin_id, version, 'Test Synth', f'{here}={build}')
@@ -101,8 +109,6 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
         record = {'format': 'oscairn.repository-release', 'version': 1, 'id': plugin_id, 'release': version, 'publisher': 'org.kick',
                   'summary': 'A test package', 'license': 'MIT', 'tags': [], 'platforms': [] if asset_library else [here],
                   'archive': {'path': olib.name, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}
-        if needs:
-            record['dependencies'] = {'assets': [{'id': needs[0], 'version': needs[1]}]}
         (folder / f'{version}.json').write_text(json.dumps(record))
 
     package('org.kick.synth', '1.0.0')
@@ -113,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
     (factory / 'patches' / 'Lead.fxp').write_bytes(b'a patch')
     package('org.kick.factory', '1.0.0', asset_library=factory)
     package('org.kick.analog', '1.0.0', needs=('org.kick.factory', '1.0.0'))
-    (temp / 'index-key.pub').write_text(keys['index'][1] + '\n')
+    (temp / 'index-key.pub').write_bytes((keys['index'][1] + '\n').encode())
     run(tool, 'file', temp / 'root.key', temp / 'index-key.pub', temp / 'index-key.sig')
     config = json.loads((repo / 'repository-config.json').read_text())
     config.update(repository='org.example.test', name='Test repository', rootKey=keys['root'][1], mirrors=[base + 'mirror/'], blobBase=base.replace('http:', 'https:') + 'blobs-',
@@ -137,24 +143,25 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
     later = published('later', 6)  # the same repository published again since the snapshot was taken
 
     # The snapshot, made by tools/preinstall-fetch.py from the published site: the signed root,
-    # index key and index as published, and the pieces (RFC 0031) of the synth 1.0.0, the analog
-    # synth and the asset library it needs, and the other synth: each one's pieces list, what every
-    # platform shares and this platform's builds. The other synth's build piece is then tampered with.
+    # index key and index as published, and the blobs (RFC 0050) of the synth 1.0.0, the analog
+    # synth and the asset library it needs, and the other synth: each one's manifest, signature and
+    # the listings and blobs of its parts, but other platforms' builds. The other synth's build pack is then tampered with.
     snapshot = temp / 'Preinstalled'
     (temp / 'preinstalled.txt').write_text('org.kick.synth 1.0.0\norg.kick.analog 1.0.0\norg.kick.factory 1.0.0\norg.kick.other 1.0.0\n')
     fetched = subprocess.run([sys.executable, '-I', builder.parents[3] / 'preinstall-fetch.py', '--oscairn-sign', tool, '--out', snapshot, '--platform', here,
                               '--list', temp / 'preinstalled.txt', '--repository', site.as_uri(), '--root-key', keys['root'][1], '--licenses', temp / 'licenses'],
                              capture_output=True, text=True, timeout=300)
-    check(fetched.returncode == 0 and (temp / 'licenses' / 'org.kick.synth' / 'PACKAGE.txt').is_file(), 'tools/preinstall-fetch.py makes the snapshot from the pieces: ' + fetched.stderr[-2000:])
+    check(fetched.returncode == 0 and (temp / 'licenses' / 'org.kick.synth' / 'PACKAGE.txt').is_file(), 'tools/preinstall-fetch.py makes the snapshot from the blobs: ' + fetched.stderr[-2000:])
     requests.clear()  # it tried the root's blob base first, which nothing serves here
     root = json.loads((site / 'repository.json').read_text())
     index = json.loads(gzip.decompress((site / root['index']['path']).read_bytes()))
-    build_pieces = {}
+    build_pieces = {}  # each one's pack holding this platform's build
     for package_id, version in (('org.kick.synth', '1.0.0'), ('org.kick.other', '1.0.0'), ('org.kick.synth', '2.0.0')):
         v = next(v for p in index['packages'] if p['id'] == package_id for v in p['versions'] if v['version'] == version)
-        listed = v['pieces']['sha256']
-        pieces = json.loads((site / 'blobs' / listed[:2] / listed).read_bytes())['pieces']
-        build_pieces[(package_id, version)] = next(p['sha256'] for p in pieces if p.get('platform') == here)
+        listed = v['manifest']['sha256']
+        manifest = json.loads((site / 'blobs' / listed[:2] / listed).read_bytes())
+        listed = next(q['listing']['sha256'] for q in manifest['parts'] if q['kind'] == 'build' and q['platform'] == here)
+        build_pieces[(package_id, version)] = json.loads((site / 'blobs' / listed[:2] / listed).read_bytes())['packs'][0]['sha256']
     check(not (snapshot / 'blobs' / build_pieces[('org.kick.synth', '2.0.0')][:2] / build_pieces[('org.kick.synth', '2.0.0')]).exists() and
           (snapshot / 'blobs' / build_pieces[('org.kick.synth', '1.0.0')][:2] / build_pieces[('org.kick.synth', '1.0.0')]).is_file(),
           'the snapshot holds the listed versions\' pieces and not the others\'')
@@ -219,7 +226,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-preinstall-') as temporary:
         check(result['state'] == 'done' and states(result) == {'org.kick.synth': 'installed', 'org.kick.analog': 'installed', 'org.kick.factory': 'installed', 'org.kick.other': 'failed'},
               'the first start installs each package the snapshot holds: ' + json.dumps(result))
         other = next(p for p in result['packages'] if p['id'] == 'org.kick.other')
-        check('refused' in other['error'] and other['error'] in result['error'] and 'Catalog' in result['error'],
+        check('not what its listing says' in other['error'] and other['error'] in result['error'] and 'Catalog' in result['error'],
               'a tampered archive is refused and reported, and the rest still install: ' + other['error'])
         check(jobs and set(jobs) <= {'running', 'done', 'failed'}, 'its progress is visible through packages.job: ' + json.dumps(jobs))
         installed = {(p['id'], p['version']): p for p in s.rpc('packages.installed')['packages']}

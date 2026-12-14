@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Part Edit's chain column (#531): the part's tiles in signal order, PART first and "+ Add" last.
+// The chosen tile's editor is the pane beside it (the Part list or a plugin's page, placed by shell.slint).
+
+import { Theme, Cursor } from "theme.slint";
+
+export struct EditTile {
+    name: string,
+    // 0 PART, 1 an instrument, 2 an effect, 3 notes and the rest, 4 a send, 5 "+ Add"
+    kind: int,
+    // What it does while off (`graph.get`'s `offMode`, #477): 0 it plays, 1 bypassed (what reaches it passes
+    // through), 2 silent off (nothing passes).
+    look: int,
+    failed: bool,
+    // The lane a tile of a split is in ("" in the part's own chain): drawn after a branch glyph.
+    branch: string,
+}
+
+export global EditState {
+    in property <[EditTile]> tiles;
+    in property <int> chosen;
+    // The dial and buttons move the column's cursor (else the pane's).
+    in property <bool> column-focus;
+    // The chosen plugin does not play: said at the top of its pane ("Bypassed · passes through", "Off ·
+    // silent"), in the muted ink or, silent off, the danger color.
+    in property <string> off-note;
+    in property <bool> off-red;
+    callback tapped(int);
+}
+
+// One tile: a stripe in its kind's color (the Parts list's chip colors), the name, and the dot:
+// filled while it plays; bypassed, a hollow ring with the signal line through it and the tile dimmed;
+// silent off, a red square and the tile outlined in the danger color.
+component Tile inherits Rectangle {
+    in property <EditTile> data;
+    in property <bool> chosen;
+    in property <bool> cursor;
+    callback tapped();
+    property <color> stripe: data.look == 2 ? Theme.danger : data.failed ? Theme.danger : data.kind == 1 ? Theme.accent : data.kind == 2 ? Theme.positive
+        : data.kind == 4 ? Theme.wire-audio : data.kind == 0 ? Theme.text : data.kind == 5 ? Theme.border : Theme.wire-notes;
+    // Bypassed: the tile is dimmed; silent off: outlined in the danger color, its contents as they are.
+    property <float> ink: data.look == 1 ? Theme.dim : 1;
+    property <length> indent: data.branch != "" ? Theme.pad : 0px;
+    border-radius: Theme.corner;
+    background: Theme.surface;
+    // The chosen tile while the pane has the dial, and a silent-off one always: outlined (the danger color for silent
+    // off; the cursor draws over the chosen tile otherwise).
+    border-width: data.look == 2 || root.chosen ? Theme.cursor-width : 0px;
+    border-color: data.look == 2 ? Theme.danger : Theme.border;
+    // Bypassed: its stripe, name and dot faint (not the tile, which keeps the column's surface).
+    Rectangle {
+        opacity: root.ink;
+        x: root.indent;
+        width: 4px;
+        height: parent.height;
+        background: root.stripe;
+    }
+    Text {
+        opacity: root.ink;
+        x: root.indent + 4px + Theme.pad-tight;
+        width: parent.width - self.x - (data.kind == 5 ? Theme.pad-tight : Theme.touch / 2);
+        text: (data.branch != "" ? "⑂ " + data.branch + " · " : "") + data.name;
+        color: data.kind == 5 ? Theme.muted : Theme.text;
+        font-size: data.kind == 0 ? Theme.small : Theme.body;
+        font-weight: data.kind == 0 ? 700 : 400;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    if data.kind != 5: Rectangle {
+        opacity: root.ink;
+        x: parent.width - Theme.touch / 4 - 5px;
+        y: (parent.height - 10px) / 2;
+        width: 10px;
+        height: 10px;
+        border-radius: data.look == 2 ? 0px : self.width / 2;
+        background: data.look == 2 ? Theme.danger : data.look == 1 ? transparent : root.stripe;
+        border-width: data.look == 1 ? 1.5px : 0px;
+        border-color: root.stripe;
+        if data.look == 1: Rectangle {
+            x: -2px;
+            y: (parent.height - 1.5px) / 2;
+            width: parent.width + 4px;
+            height: 1.5px;
+            background: root.stripe;
+        }
+    }
+    TouchArea {
+        clicked => { root.tapped(); }
+    }
+    Cursor {
+        shown: root.cursor;
+        corner: Theme.corner;
+    }
+}
+
+export component EditColumn inherits Rectangle {
+    background: Theme.background;
+    out property <length> tile-h: Theme.touch;
+    // shortcut: no touch scrolling; the dial keeps the chosen tile in view. A Flickable when chains outgrow a screen.
+    Rectangle {
+        x: Theme.margin;
+        y: Theme.margin;
+        width: parent.width - 2 * Theme.margin;
+        height: parent.height - 2 * Theme.margin;
+        clip: true;
+        property <length> pitch: root.tile-h + Theme.pad-tight;
+        property <length> offset: min(0px, max(self.height - EditState.tiles.length * self.pitch, self.height / 2 - (EditState.chosen + 0.5) * self.pitch));
+        for t[i] in EditState.tiles: Tile {
+            y: parent.offset + i * parent.pitch;
+            width: parent.width;
+            height: root.tile-h;
+            data: t;
+            chosen: i == EditState.chosen;
+            cursor: i == EditState.chosen && EditState.column-focus;
+            tapped => { EditState.tapped(i); }
+        }
+    }
+    // The splitter: the pane begins on the next pixel.
+    Rectangle {
+        x: parent.width - Theme.hair;
+        width: Theme.hair;
+        background: Theme.border;
+    }
+}

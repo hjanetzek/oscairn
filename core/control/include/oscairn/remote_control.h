@@ -75,6 +75,8 @@ namespace oscairn
         void loadPerformance(const std::string& directory, bool fresh = false) override;
         void reloadPerformance() override;
         bool preparePerformance(const std::string& directory) override;
+        std::vector<bool> preparePerformances(const std::vector<std::string>& directories) override;
+        std::vector<bool> performanceWarmth(const std::vector<std::string>& directories) const override;
         PerformanceInfo performanceInfo() const override;
         void setPerformanceInfo(const PerformanceInfo& info) override;
         LibraryResult libraryQuery(const LibraryQuery& query) override;
@@ -85,7 +87,7 @@ namespace oscairn
         void loadPerformanceFromLibrary(const std::string& id, bool fresh = false) override;
         std::string reopenPerformance() override;
         Archive archiveContents(const std::string& file) override;
-        Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false) override;
+        Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
         std::vector<InstalledLibrary> libraries() override;
         void uninstallLibrary(const std::string& library) override;
         void deleteLibraryItem(const std::string& item) override;
@@ -105,7 +107,9 @@ namespace oscairn
         void setTrustedKey(const TrustedKey& key) override;
         void removeTrustedKey(const std::string& id) override;
         uint64_t listRepository(const std::string& source) override;
-        uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false) override;
+        uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
+        uint64_t addPackagePart(const std::string& id, const std::string& part) override;
+        void removePackagePart(const std::string& id, const std::string& part) override;
         PackageJob packageJob(uint64_t id) override;
         Preinstall preinstalled() override;
         std::vector<InstalledPackage> installedPackages() override;
@@ -214,6 +218,7 @@ namespace oscairn
         void setSceneUntouched(const std::vector<SceneParameter>& parameters) override;
         void setSceneScope(uint32_t scene, uint32_t scope) override;
         void setSceneTransition(uint32_t scene, uint32_t glide, Scene::Curve curve, Scene::Launch launch) override;
+        void setSceneTempo(uint32_t scene, std::optional<double> tempo, double length, Transport::TempoCurve curve) override;
         uint32_t addMacro(const std::string& name, uint32_t part = 0) override;
         void removeMacro(uint32_t macro) override;
         void setMacroName(uint32_t macro,const std::string& name) override;
@@ -237,6 +242,7 @@ namespace oscairn
         bool parameterGesture(NodeId node,uint32_t param,bool begin) override;
         void setPlaying(bool playing) override;
         void setTempo(double bpm) override;
+        void rampTempo(double bpm, double length, Transport::TempoCurve curve) override;
         void setClockSource(Transport::ClockSource source) override;
         Transport::ClockSource clockSource() const override;
         TransportState transportState() const override;
@@ -281,6 +287,8 @@ namespace oscairn
         void recordDelete(uint32_t take) override;
         void recordRename(uint32_t take,const std::string& name) override;
         void recordPlay(uint32_t take) override;
+        void setKeepTempo(bool keep) override;
+        bool keepTempo() const override;
     private:
         struct Impl;
         std::unique_ptr<Impl> impl_;

@@ -39,6 +39,9 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+mod page;
+pub use page::LAYOUT as PAGE_LAYOUT;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// session.status: the MIDI inputs the devices list offers.
@@ -56,6 +59,8 @@ pub enum Outcome {
     Stay,
     /// Cancel with nothing to drop: back to Play.
     Back,
+    /// The part was removed: out of Part Edit, to where it was opened from.
+    Removed,
     /// The insert chain, and the sound chooser.
     Chain,
     Sound,
@@ -178,6 +183,12 @@ pub struct Screen {
     info: Rc<VecModel<InfoLine>>,
     /// The profile offers the on-screen playing keyboard (a "Keyboard" row).
     pub keys: bool,
+    /// What was said last (a refusal), for the PART page too.
+    said: String,
+    /// The octave the PART page's steppers last showed when one was pressed: a transpose reads as it and the semitones
+    /// left while they stay within an octave of it (part/page.rs `octave_split`), so Octave + at −1 shows +1 and −1,
+    /// not 0 and +11, and Transpose + at −12 shows −1 and +1, not 0 and −11.
+    octave: Option<i64>,
     /// Requests for the shell to send.
     pub out: Vec<Out>,
 }
@@ -189,7 +200,7 @@ impl Screen {
         let state = window.global::<PartState>();
         state.set_rows(ModelRc::from(rows.clone()));
         state.set_info(ModelRc::from(info.clone()));
-        Screen { ui: window.as_weak(), graph: Value::Null, id: 0, part: Value::Null, inputs: vec![], outputs: vec![], perf_key: Value::Null, scales: vec![], removing: false, asking: false, active: false, cursor: Cursor::new(0, 1), editing: false, menu: None, info_cursor: Cursor::new(0, 1), rows, info, keys: true, out: vec![] }
+        Screen { ui: window.as_weak(), graph: Value::Null, id: 0, part: Value::Null, inputs: vec![], outputs: vec![], perf_key: Value::Null, scales: vec![], removing: false, asking: false, active: false, cursor: Cursor::new(0, 1), editing: false, menu: None, info_cursor: Cursor::new(0, 1), rows, info, keys: true, said: String::new(), octave: None, out: vec![] }
     }
 
     /// The input that plays this part, for its keyboard: the first device rule that names a connected
@@ -208,11 +219,6 @@ impl Screen {
     /// The cursor is on the first row, at rest: moving up leaves for the top bar's actions.
     pub fn at_top(&self) -> bool {
         self.cursor.at == Some(0) && !self.editing && self.menu.is_none()
-    }
-
-    /// The part's name, for the bar's title.
-    pub fn name(&self) -> String {
-        self.part["name"].as_str().unwrap_or_default().to_string()
     }
 
     /// The list the part's settings give way to (devices, outputs), named for the bar's title.
@@ -241,6 +247,7 @@ impl Screen {
         self.menu = None;
         self.removing = false;
         self.asking = false;
+        self.octave = None;
         self.info_cursor = Cursor::new(0, 1);
         self.say(String::new());
         self.load();
@@ -306,7 +313,8 @@ impl Screen {
         false
     }
 
-    fn say(&self, text: String) {
+    fn say(&mut self, text: String) {
+        self.said = text.clone();
         if let Some(ui) = self.ui.upgrade() {
             ui.global::<PartState>().set_message(text.into());
         }
@@ -818,21 +826,25 @@ impl Screen {
                 let was = self.send_level_of(bus);
                 let level = stepped_level(was, by);
                 if level != was {
-                    let mut sends = self.part["sends"].as_array().cloned().unwrap_or_default();
-                    sends.retain(|s| s["bus"].as_u64() != Some(bus));
-                    // Without a level the send is removed, as the JUCE page's setSendLevel does at 0.
-                    let params = if level > 0. {
-                        sends.push(json!({"bus": bus, "level": level}));
-                        json!({"part": self.id, "bus": bus, "level": level})
-                    } else {
-                        json!({"part": self.id, "bus": bus})
-                    };
-                    self.part["sends"] = Value::Array(sends);
-                    self.edit("parts.send", params);
+                    self.set_send(bus, level);
                 }
             }
             Item::Mute | Item::Solo | Item::InputOn | Item::PluginOn | Item::Devices | Item::MidiOut | Item::Name | Item::Remove | Item::Sound | Item::Effects | Item::Keyboard => {}
         }
+    }
+
+    /// A send's level; without a level the send is removed, as the JUCE page's setSendLevel does at 0.
+    fn set_send(&mut self, bus: u64, level: f64) {
+        let mut sends = self.part["sends"].as_array().cloned().unwrap_or_default();
+        sends.retain(|s| s["bus"].as_u64() != Some(bus));
+        let params = if level > 0. {
+            sends.push(json!({"bus": bus, "level": level}));
+            json!({"part": self.id, "bus": bus, "level": level})
+        } else {
+            json!({"part": self.id, "bus": bus})
+        };
+        self.part["sends"] = Value::Array(sends);
+        self.edit("parts.send", params);
     }
 
     /// A choice stepped along its values.
@@ -934,6 +946,11 @@ impl Screen {
             return Outcome::Stay;
         }
         let Some(item) = self.cursor.at.and_then(|at| self.items().get(at).copied()) else { return Outcome::Stay };
+        self.press(item)
+    }
+
+    /// A press on an item: what it switches, opens or asks.
+    fn press(&mut self, item: Item) -> Outcome {
         if item != Item::Remove {
             self.removing = false;
         }
@@ -981,7 +998,7 @@ impl Screen {
                 self.removing = false;
                 let params = json!({"part": self.id});
                 self.edit("parts.remove", params);
-                return Outcome::Back;
+                return Outcome::Removed;
             }
             _ => self.editing = !self.editing,
         }
@@ -1027,6 +1044,7 @@ impl Screen {
                 self.show();
                 return outcome;
             }
+            Action::Reset => {}
             Action::Cancel(_) => {
                 if self.menu.take().is_some() {
                     // the list closes

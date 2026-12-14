@@ -249,8 +249,9 @@ Decided 2026-11-08, from what the milestone test found:
      default interface since 2026-11-25, on the FANTOM bundle (a screen without `"ui"` is rust) and
      in the desktop app (it starts `oscairn-ui` against its engine); the Recorder is the Rust UI's
      app too (Home's Recordings tile opens it, no JUCE handover)
-     - [ ] the other images (kick, ignite, imx8mm-evk, qemu-aarch64, modx-m): their
-       `oscairn-session` starts the JUCE app under X and reads no `OSCAIRN_UI`
+     - [x] the other images (kick, ignite, imx8mm-evk, qemu-aarch64, modx-m): imx8mm-evk's and
+       qemu-aarch64's `oscairn-session` (board/common/session) starts the Rust UI on KMS, as the
+       FANTOM bundle's does; kick, ignite and modx-m have no image yet
      - [ ] the desktop's window structure and the rest of [Desktop: still to do](rust-ui.md#desktop-still-to-do):
        separate windows where the JUCE app opens them, resizable and responsive; plugin editor
        windows; one app, not two processes; native scaling checked on Retina and non-Retina
@@ -283,7 +284,7 @@ Decided 2026-11-08, from what the milestone test found:
      from a modulator to a target, for FM and the like, which parameter events cannot carry (a
      target holds each point until the next, or reads them once per block)
 2. **Native sample patches** ([sample players and formats](sample-players-and-formats.md),
-   [ESP observations](yamaha-esp-samples-research.md)). The Legacy Sampler lives in its own
+   [ESP notes](yamaha-esp-samples-research.md)). The Legacy Sampler lives in its own
    repository, [oscairn/legacy-sampler](https://github.com/oscairn/legacy-sampler), since October 31, 2026
    (like the FM and analog engines' forks), fetched at a pinned commit for the tests only. Since
    November 6, 2026 it is deprecated and no longer bundled with the desktop app or the OS image;

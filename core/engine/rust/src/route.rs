@@ -81,7 +81,7 @@ pub struct Slot {
 }
 
 /// NoteZone (note_zone.h).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 #[repr(C)]
 pub struct Zone {
     low_key: u8,
@@ -102,6 +102,31 @@ pub struct Zone {
 }
 
 impl Zone {
+    /// A zone as note_zone.h's NoteZone defaults it, with these keys, velocities, MIDI channels (a bit each), transpose,
+    /// curve and fixed velocity: every source, no note limit, every pedal and controller.
+    pub fn new(keys: [u8; 2], velocities: [f64; 2], channels: u16, transpose: i8, curve: f64, fixed_velocity: f64) -> Zone {
+        let ([low_key, high_key], [low_velocity, high_velocity]) = (keys, velocities);
+        Zone { low_key, high_key, low_velocity, high_velocity, channels, transpose, curve, fixed_velocity, sources: !0, ..Zone::default() }
+    }
+    /// The sources it hears (a bit each) and whose pedals and controllers it takes (two bits a class, as NoteZone's).
+    pub fn hearing(self, sources: u64, pedals: u8, functions: u16) -> Zone {
+        Zone { sources, pedals, functions, ..self }
+    }
+    /// NoteZone::valid.
+    pub(crate) fn valid(&self) -> bool {
+        self.low_key <= self.high_key
+            && self.high_key <= 127
+            && self.low_velocity >= 0.0
+            && self.low_velocity <= self.high_velocity
+            && self.high_velocity <= 1.0
+            && self.channels != 0
+            && self.transpose >= -127
+            && self.curve.is_finite()
+            && self.curve > 0.0
+            && self.curve <= 16.0
+            && self.fixed_velocity >= 0.0
+            && self.fixed_velocity <= 1.0
+    }
     fn hears(&self, source: u8) -> bool {
         source >= MAX_SOURCES || self.sources >> source & 1 != 0
     }
@@ -128,6 +153,22 @@ impl Zone {
 pub struct Zones {
     zones: [Zone; 8],
     count: usize,
+}
+
+impl Zones {
+    /// One zone that takes every note of `part` (the core-bench's; the C++ bench filled the fields itself).
+    pub(crate) fn every_note(part: u32) -> Zones {
+        Zones { zones: [Zone { low_key: 0, high_key: 127, low_velocity: 0.0, high_velocity: 1.0, channels: 0xffff, curve: 1.0, sources: !0, max_notes: 128, part, priority: 5, ..Zone::default() }; 8], count: 1 }
+    }
+    /// A connection's zones, as Graph::compile copies them into a NoteZones (at most eight).
+    pub(crate) fn of(list: &[Zone]) -> Zones {
+        let mut zones = Zones::default();
+        for (to, from) in zones.zones.iter_mut().zip(list) {
+            *to = *from;
+        }
+        zones.count = list.len().min(8);
+        zones
+    }
 }
 
 impl Zones {
@@ -304,6 +345,10 @@ impl NoteRoute {
         self.frames.saturating_sub(self.slot(i).born)
     }
     /// The notes it holds until their plugin ends them, released and fading ones included.
+    /// What it was made with (new's arguments).
+    pub fn shape(&self) -> (u32, u16, u32) {
+        (self.ports, self.clap.iter().enumerate().fold(0, |bits, (p, &c)| bits | u16::from(c) << p), self.fade_frames)
+    }
     pub fn live(&self) -> u32 {
         self.used.count()
     }

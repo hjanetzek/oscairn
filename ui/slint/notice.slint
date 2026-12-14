@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A question over the screen (src/notice.rs): what the JUCE app asks in an alert window ("Delete X?", "Save
 // changes before opening Y?", code from an unknown source): a title, a message that wraps, and the choices as
-// buttons down the panel, one under the border cursor. Cancel or a tap outside closes it.
+// buttons down the panel, one under the border cursor. Cancel or a tap outside closes it. The message scrolls with the
+// choices (its rows lead them), so a long one never pushes the choices out of reach.
 
 import { Theme, Section, Button, Cursor } from "theme.slint";
 import { ScrollBar } from "part.slint";
@@ -19,6 +20,8 @@ export global NoticeState {
     in property <int> shift;
     in-out property <int> per-view: 1;
     in-out property <int> rows-view: 1000;
+    // The message's height in rows of the choices' pitch: the rows above the first choice in the scrolled view.
+    in-out property <int> lead: 0;
     callback scrolled(int); // a drag or a tap on the scroll bar asks for the view's offset, in thousandths of a choice
     callback resized(); // the window's size changed: the view reshown
     callback tapped(int);
@@ -28,14 +31,20 @@ export global NoticeState {
 export component Notice inherits Rectangle {
     property <length> gap: Theme.gap-between(Theme.gap);
     property <length> panel-width: min(Theme.overlay-width, self.width - 2 * Theme.margin);
-    // How many choices fit under the head (the measured title and message): the scroll bar's per-view.
-    property <int> per: max(1, floor((root.height - 2 * Theme.margin - head-measure.preferred-height - 2 * Theme.gap) / (Theme.touch + root.gap)));
     property <length> pitch: Theme.touch + root.gap;
-    property <length> room: root.height - 2 * Theme.margin - head-measure.preferred-height - 2 * Theme.gap;
-    // The view of the choices: all of them while they fit, else all the room, scrolled continuously through it.
-    property <length> view-h: max(Theme.touch, min(root.room, NoticeState.total * root.pitch - root.gap));
+    // The room under the title (measured): the scrolled view of the message and the choices.
+    property <length> room: root.height - 2 * Theme.margin - head-measure.preferred-height - root.gap;
+    // How many rows fit in the room: the scroll bar's per-view.
+    property <int> per: max(1, floor(root.room / root.pitch));
+    // The message's rows, measured at the width it is drawn (the lane kept for a bar, so the measure needs no bar).
+    property <length> text-w: root.panel-width - 2 * Theme.pad - Theme.scroll-lane - Theme.scroll-gap;
+    property <int> lead: NoticeState.message == "" ? 0 : ceil((message-measure.preferred-height + root.gap) / root.pitch);
+    property <int> rows: root.lead + NoticeState.total;
+    // The view: the message and every choice while they fit, else all the room, scrolled continuously through it.
+    property <length> view-h: max(Theme.touch, min(root.room, root.rows * root.pitch - root.gap));
     property <int> view: round((root.view-h + root.gap) / root.pitch * 1000);
-    property <bool> long: NoticeState.total * 1000 > root.view;
+    property <bool> long: root.rows * 1000 > root.view;
+    property <length> off: (NoticeState.first * 1000 + NoticeState.shift) * root.pitch / 1000;
     property <length> lane: root.long ? Theme.scroll-lane + Theme.scroll-gap : 0px;
     // The bar's width as shown (the theme's lane, nothing around it), read by a test.
     out property <length> bar-w: root.long ? Theme.scroll-lane : 0px;
@@ -45,13 +54,14 @@ export component Notice inherits Rectangle {
     property <length> dz-y0: 0px;
     function dz-move(dy: length) {
         if (!root.dz-on) { root.dz-on = true; root.dz-off0 = NoticeState.first * 1000 + NoticeState.shift; root.dz-y0 = dy; }
-        let target = max(0, min(NoticeState.total * 1000 - root.view, root.dz-off0 + round((root.dz-y0 - dy) / root.pitch * 1000)));
+        let target = max(0, min(root.rows * 1000 - root.view, root.dz-off0 + round((root.dz-y0 - dy) / root.pitch * 1000)));
         if (target != NoticeState.first * 1000 + NoticeState.shift) { NoticeState.scrolled(target); }
     }
     function dz-end() { root.dz-on = false; }
     changed per => { NoticeState.per-view = per; NoticeState.resized(); }
+    changed lead => { NoticeState.lead = lead; NoticeState.resized(); }
     changed view => { NoticeState.rows-view = view; NoticeState.resized(); }
-    init => { NoticeState.per-view = per; NoticeState.rows-view = view; NoticeState.resized(); }
+    init => { NoticeState.per-view = per; NoticeState.rows-view = view; NoticeState.lead = lead; NoticeState.resized(); }
     background: Theme.scrim;
     // A tap outside the panel closes it; one inside is the panel's own.
     TouchArea {
@@ -68,10 +78,10 @@ export component Notice inherits Rectangle {
         bar := ScrollBar {
             visible: root.long;
             x: parent.width - Theme.scroll-lane - Theme.pad;
-            y: head-measure.preferred-height + Theme.gap;
+            y: scroller.y;
             width: Theme.scroll-lane;
             height: root.view-h;
-            total: NoticeState.total;
+            total: root.rows;
             offset: NoticeState.first * 1000 + NoticeState.shift;
             view: root.view;
             scrolled(to) => { NoticeState.scrolled(to); }
@@ -86,18 +96,36 @@ export component Notice inherits Rectangle {
                 font-weight: 700;
                 wrap: word-wrap;
             }
-            if NoticeState.message != "": Text {
-                text: NoticeState.message;
-                color: Theme.muted;
-                font-size: Theme.small;
-                wrap: word-wrap;
-            }
-            Rectangle {
+            scroller := Rectangle {
                 height: root.view-h;
                 clip: true;
+                if NoticeState.message != "": Text {
+                    x: 0;
+                    y: -root.off;
+                    width: root.text-w;
+                    height: root.lead * root.pitch - root.gap;
+                    vertical-alignment: top;
+                    text: NoticeState.message;
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                    // A finger drag on the message scrolls the notice too.
+                    TouchArea {
+                        property <length> press-y: 0px;
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) {
+                                self.press-y = self.absolute-position.y + self.mouse-y;
+                            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                                root.dz-end();
+                            }
+                        }
+                        moved => { root.dz-move(self.absolute-position.y + self.mouse-y - self.press-y); }
+                    }
+                }
                 for choice[i] in NoticeState.choices: Rectangle {
-                    // Placed by the pixel offset, cut at the view's edges.
-                    y: (i - NoticeState.first) * root.pitch - NoticeState.shift * root.pitch / 1000;
+                    // Placed by the pixel offset under the message's rows, cut at the view's edges.
+                    x: 0;
+                    y: (root.lead + i) * root.pitch - root.off;
                     height: Theme.touch;
                     width: parent.width - root.lane;
                     property <length> press-y: 0px;
@@ -143,11 +171,12 @@ export component Notice inherits Rectangle {
             }
         }
     }
-    // The head's own height, measured (the choices' room is what is left of the window): hidden, it only lays out.
+    // The title's own height and the message's, measured at the panel's width (the view is what is left of the window):
+    // hidden, they only lay out.
     head-measure := VerticalLayout {
         visible: false;
+        width: root.panel-width;
         padding: Theme.pad;
-        spacing: root.gap;
         Text {
             text: NoticeState.title;
             color: Theme.text;
@@ -155,11 +184,12 @@ export component Notice inherits Rectangle {
             font-weight: 700;
             wrap: word-wrap;
         }
-        if NoticeState.message != "": Text {
-            text: NoticeState.message;
-            color: Theme.muted;
-            font-size: Theme.small;
-            wrap: word-wrap;
-        }
+    }
+    message-measure := Text {
+        visible: false;
+        width: root.text-w;
+        text: NoticeState.message;
+        font-size: Theme.small;
+        wrap: word-wrap;
     }
 }

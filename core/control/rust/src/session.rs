@@ -1,0 +1,1132 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Session (RFC 0049 step 4), grown section by section and proven on the transcripts against the C++ `Session`
+//! (core/control/src/session.cpp). So far its skeleton: the graph (oscairn_engine_core::graph), its nodes, the user
+//! wires an engine starts with, the musical transport, the note queue and `process()`.
+//!
+//! Split by thread as the C++ is by convention: `Session` is the control thread's (one owner: Send, not Sync),
+//! `SessionAudio` the audio thread's; they share `Shared`, atomics only, so the audio thread never waits.
+
+use crate::transport::{ClockSource, TempoCurve, Transport};
+use clap_sys::events::{
+    clap_event_param_gesture, clap_event_param_value, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END,
+    CLAP_EVENT_PARAM_VALUE,
+};
+use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
+use oscairn_clap_host::Parameter;
+use oscairn_engine_core::graph::{self, Connection, Graph, GraphAudio};
+pub use oscairn_engine_core::graph::{GRAPH_INPUT, GRAPH_OUTPUT};
+use oscairn_engine_core::Event;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::Arc;
+
+mod parts;
+mod undo;
+pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
+
+pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
+const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
+const MASTER_SLOTS: [u32; 2] = [1, 2]; // Session::masterSlots
+pub const COMMAND_CAPACITY: usize = 4096; // Session::commandCapacity
+const HISTORY_CAPACITY: usize = 4096; // Session::historyCapacity
+const MAX_EVENTS: usize = 2048; // kick::clap::Host::maxEvents
+const UNREPORTED_VALUES: u64 = u64::MAX; // PluginHost::unreportedValues
+
+/// What changed (control.h's ChangeKind).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeKind {
+    Value,
+    GestureBegin,
+    GestureEnd,
+    Resync,
+    Graph,
+}
+/// One change in the sequence clients follow (control.h's Change).
+#[derive(Clone, Copy, Debug)]
+pub struct Change {
+    pub sequence: u64,
+    pub kind: ChangeKind,
+    pub node: u32,
+    pub param: u32,
+    pub value: f64,
+    pub plugin: bool,
+}
+/// The changes after a client's cursor: the latest sequence, whether some were lost, and those kept.
+pub struct Changes {
+    pub latest: u64,
+    pub lost: bool,
+    pub events: Vec<Change>,
+}
+/// A parameter as params.list describes it (control.h's ParamInfo).
+pub type ParamInfo = Parameter;
+
+/// An f64 in an atomic, as the C++ std::atomic<double>.
+struct AtomicF64(AtomicU64);
+impl AtomicF64 {
+    fn new(v: f64) -> Self {
+        AtomicF64(AtomicU64::new(v.to_bits()))
+    }
+    fn load(&self, o: std::sync::atomic::Ordering) -> f64 {
+        f64::from_bits(self.0.load(o))
+    }
+    fn store(&self, v: f64, o: std::sync::atomic::Ordering) {
+        self.0.store(v.to_bits(), o);
+    }
+}
+
+/// What the control and audio threads share.
+struct Shared {
+    playing: AtomicBool,
+    stopped: AtomicBool, // set_playing(false) since the last service
+    tempo: AtomicF64,    // written by the control thread only (issue #471)
+    // A ramp request (target, length: seconds, or beats when negative, curve) under the seqlock ramp_seq.
+    ramp_seq: AtomicU32,
+    ramp_target: AtomicF64,
+    ramp_length: AtomicF64,
+    ramp_curve: AtomicU8,
+    clock_source: AtomicU8,
+    status_playing: AtomicBool,
+    status_tempo: AtomicF64,
+    status_beat: AtomicF64,
+    // The note queue: one producer (the control thread), one consumer (the audio thread); each event as its words.
+    notes: Box<[[AtomicU64; 8]]>,
+    note_sources: Box<[AtomicU8]>,
+    note_head: AtomicU64,
+    note_tail: AtomicU64,
+    panic: AtomicBool,
+    dropped_notes: AtomicU64,
+    frames_processed: AtomicU64,
+}
+
+fn curve_number(c: TempoCurve) -> u8 {
+    match c {
+        TempoCurve::Linear => 0,
+        TempoCurve::Exponential => 1,
+        TempoCurve::SCurve => 2,
+    }
+}
+fn curve_of(n: u8) -> TempoCurve {
+    match n {
+        1 => TempoCurve::Exponential,
+        2 => TempoCurve::SCurve,
+        _ => TempoCurve::Linear,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum WireKind {
+    Audio,
+    Notes,
+}
+
+/// One channel's route by its ends (node, port, channel each) and its live gain slots, as compileWires keys them.
+type RouteKey = ((u32, u32, u32, u32, u32, u32), [u8; 4]);
+
+/// Who made a wire: a part's chain, or the user in Routing (parts.h's WireOwner).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WireOwner {
+    Part,
+    User,
+}
+
+/// One audio or note edge (parts.h's Wire).
+// shortcut: no wire through an empty bus yet, so no `via`; it comes with buses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wire {
+    pub id: u32,
+    pub kind: WireKind,
+    pub owner: WireOwner,
+    /// The part that made it, for part wires.
+    pub part: u32,
+    pub from: u32,
+    pub to: u32,
+    pub from_port: u32,
+    pub to_port: u32,
+    /// Explicit channel pairs (from, to); none follows the channel rules.
+    pub channels: Vec<(u32, u32)>,
+    pub level: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+    /// Note wires: the zones notes must pass; none passes all.
+    pub zones: Vec<NoteZone>,
+    /// Part wires: the bus it sends to, the split lane it joins from, whether it is where the part plays.
+    pub send: u32,
+    pub split: u32,
+    pub lane: u32,
+    pub fader: bool,
+    /// Fader wires: the pan its lane and buses add to the part's, before the clamp.
+    pub share: f64,
+    pub connected: bool,
+    pub enabled: bool,
+    /// Live gains: the parts whose faders scale it, its level and mute with those at unity, and whether they hold.
+    pub faders: Vec<u32>,
+    pub fixed: f64,
+    pub unsent: f64,
+    pub fixed_mute: bool,
+    pub live: bool,
+}
+
+impl Default for Wire {
+    fn default() -> Self {
+        Wire {
+            id: 0,
+            kind: WireKind::Audio,
+            owner: WireOwner::User,
+            part: 0,
+            from: 0,
+            to: 0,
+            from_port: 0,
+            to_port: 0,
+            channels: Vec::new(),
+            level: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            zones: Vec::new(),
+            send: 0,
+            split: 0,
+            lane: 0,
+            fader: false,
+            share: 0.0,
+            connected: true,
+            enabled: true,
+            faders: Vec::new(),
+            fixed: 1.0,
+            unsent: 1.0,
+            fixed_mute: false,
+            live: false,
+        }
+    }
+}
+
+/// One pad's assignment (pads.h's PadAssignment).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Pad {
+    pub note: u8,
+    pub channel: i8,   // 0..15, or -1: the player's channel
+    pub velocity: f64, // 0: as played; up to 1: every press at this velocity
+    pub pressure: u8,  // 0 none, 1 poly aftertouch, 2 channel pressure
+}
+
+/// Which note each pad plays: eight banks of 16 (pads.h's PadMap).
+#[derive(Clone, Copy, PartialEq)]
+pub struct PadMap {
+    pub bank: u8,
+    pub banks: [[Pad; PADS]; PAD_BANKS],
+}
+pub const PADS: usize = 16;
+pub const PAD_BANKS: usize = 8;
+
+impl Default for PadMap {
+    /// Chromatic from C2 (36), each bank the next 16 notes, wrapping past 127; any channel, as played, poly pressure.
+    fn default() -> Self {
+        let mut banks = [[Pad { note: 0, channel: -1, velocity: 0.0, pressure: 1 }; PADS]; PAD_BANKS];
+        for (b, bank) in banks.iter_mut().enumerate() {
+            for (i, pad) in bank.iter_mut().enumerate() {
+                pad.note = ((36 + PADS * b + i) % 128) as u8;
+            }
+        }
+        PadMap { bank: 0, banks }
+    }
+}
+
+impl PadMap {
+    /// PadMap::valid.
+    pub fn valid(&self) -> bool {
+        usize::from(self.bank) < PAD_BANKS
+            && self.banks.iter().flatten().all(|a| a.note <= 127 && (-1..=15).contains(&a.channel) && (0.0..=1.0).contains(&a.velocity) && a.pressure <= 2)
+    }
+}
+
+/// Where the transport stands, as transport.get reads it.
+pub struct TransportState {
+    pub playing: bool,
+    pub tempo: f64,
+    pub beat: f64,
+}
+
+/// The control thread's Session.
+pub struct Session {
+    pub rate: f64,
+    pub frames: u32,
+    graph: Graph,
+    audio: Option<SessionAudio>,
+    shared: Arc<Shared>,
+    nodes: BTreeMap<u32, String>,
+    // Edits since the last commit (Session::staged_).
+    staged: bool,
+    wires: Vec<Wire>,
+    next_wire: u32,
+    parts: Vec<Part>,
+    next_part: u32,
+    // Live gain slots: each part's fader, its pan's left and right, and those given since they were last written.
+    fader_slots: BTreeMap<u32, u8>,
+    pan_slots: BTreeMap<u32, [u8; 2]>,
+    fresh_slots: BTreeSet<u8>,
+    active_outputs: BTreeMap<u32, u64>,
+    revision: u64,
+    sequence: u64,
+    history: VecDeque<Change>,
+    // Parameter values and gestures waiting for their plugins, by address, and how many in all.
+    pending: BTreeMap<(u32, u32), VecDeque<(ChangeKind, f64)>>,
+    command_count: usize,
+    observed: BTreeMap<(u32, u32), f64>,
+    output_drops: BTreeMap<u32, u64>,
+    parameter_revisions: BTreeMap<u32, u64>,
+    value_revisions: BTreeMap<u32, u64>,
+    // graph.get's parameterRevision: a node's, kept while its plugin's description stays (Session::graphState).
+    info_revisions: BTreeMap<u32, (u64, u64)>,
+    info_revision: u64,
+    info_reserved: u64,
+    pads: PadMap,
+    // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
+    undo: Vec<undo::Step>,
+    redo: Vec<undo::Step>,
+    baseline: Option<Arc<undo::Model>>,
+    quiet: u32,
+    mergeable: bool,
+    grouping: u32,
+    grouped: Vec<undo::ParameterChange>,
+    group_label: String,
+}
+
+/// The audio thread's Session.
+pub struct SessionAudio {
+    graph: GraphAudio,
+    shared: Arc<Shared>,
+    transport: Transport,
+    max_frames: u32,
+    following: ClockSource,
+    following_tempo: f64,
+    ramp_taken: u32,
+    merged: Box<[Event]>,
+    merged_sources: Box<[u8]>,
+}
+
+/// The ports' channels, by ID, of a node or the graph's own ends.
+fn channels_of(graph: &Graph, node: u32, port: u32, input: bool) -> Option<u32> {
+    if node == GRAPH_INPUT || node == GRAPH_OUTPUT {
+        // The graph's outputs are the input of its output end; it has no inputs yet.
+        return if node == GRAPH_OUTPUT && input { graph.output_ports().iter().find(|p| p.id == port).map(|p| p.channels) } else { None };
+    }
+    graph.node(node)?.host.ports(input, |p| p.iter().find(|p| p.id == port).map(|p| p.channels))
+}
+fn sends_audio(graph: &Graph, node: u32) -> bool {
+    node != GRAPH_INPUT && node != GRAPH_OUTPUT && graph.node(node).is_some_and(|n| n.host.ports(false, |p| !p.is_empty()))
+}
+fn takes_audio(graph: &Graph, node: u32) -> bool {
+    if node == GRAPH_OUTPUT {
+        return !graph.output_ports().is_empty();
+    }
+    node != GRAPH_INPUT && graph.node(node).is_some_and(|n| n.host.ports(true, |p| !p.is_empty()))
+}
+fn sends_notes(graph: &Graph, node: u32) -> bool {
+    node == GRAPH_INPUT || graph.node(node).is_some_and(|n| n.host.note_output_ports() > 0)
+}
+fn takes_notes(graph: &Graph, node: u32) -> bool {
+    node != GRAPH_INPUT && node != GRAPH_OUTPUT && graph.node(node).is_some_and(|n| n.host.note_input_ports() > 0)
+}
+fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
+    if node == GRAPH_INPUT || node == GRAPH_OUTPUT {
+        let first = if node == GRAPH_OUTPUT && input { graph.output_ports().first() } else { None };
+        return first.map(|p| p.id).ok_or_else(|| "the graph has no such audio port".to_owned());
+    }
+    graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
+}
+/// An audio wire's channel pairs and gains (parts.cpp's pairs), or none when the ports do not fit.
+fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
+    let (n, m) = (channels_of(graph, w.from, w.from_port, false)?, channels_of(graph, w.to, w.to_port, true)?);
+    let mut result = if !w.channels.is_empty() {
+        let mut list = Vec::with_capacity(w.channels.len());
+        for &(a, b) in &w.channels {
+            if a >= n || b >= m {
+                return None;
+            }
+            list.push((a, b, 1.0));
+        }
+        list
+    } else if n == m {
+        (0..n).map(|c| (c, c, 1.0)).collect()
+    } else if n == 1 && m == 2 {
+        vec![(0, 0, 1.0), (0, 1, 1.0)]
+    } else if n == 2 && m == 1 {
+        vec![(0, 0, std::f64::consts::FRAC_1_SQRT_2), (1, 0, std::f64::consts::FRAC_1_SQRT_2)]
+    } else {
+        return None;
+    };
+    if m == 2 {
+        for p in &mut result {
+            p.2 *= if p.1 != 0 { (1.0 + w.pan).min(1.0) } else { (1.0 - w.pan).min(1.0) };
+        }
+    }
+    Some(result)
+}
+
+impl Session {
+    pub fn new(rate: f64, frames: u32) -> Result<Session, String> {
+        if !rate.is_finite() || rate <= 0.0 || frames == 0 {
+            return Err("session needs a positive sample rate and block size".into());
+        }
+        let (graph, graph_audio) = Graph::new(rate, frames).map_err(|r| r.0.to_owned())?;
+        let shared = Arc::new(Shared {
+            playing: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            tempo: AtomicF64::new(120.0),
+            ramp_seq: AtomicU32::new(0),
+            ramp_target: AtomicF64::new(0.0),
+            ramp_length: AtomicF64::new(0.0),
+            ramp_curve: AtomicU8::new(0),
+            clock_source: AtomicU8::new(0),
+            status_playing: AtomicBool::new(false),
+            status_tempo: AtomicF64::new(120.0),
+            status_beat: AtomicF64::new(0.0),
+            notes: (0..NOTE_QUEUE).map(|_| Default::default()).collect(),
+            note_sources: (0..NOTE_QUEUE).map(|_| AtomicU8::new(0)).collect(),
+            note_head: AtomicU64::new(0),
+            note_tail: AtomicU64::new(0),
+            panic: AtomicBool::new(false),
+            dropped_notes: AtomicU64::new(0),
+            frames_processed: AtomicU64::new(0),
+        });
+        let mut transport = Transport::new(rate, 120.0);
+        transport.set_playing(false);
+        let capacity = NOTE_QUEUE + 256 + 1; // the queue, maxInputEvents and one
+        let audio = SessionAudio {
+            graph: graph_audio,
+            shared: shared.clone(),
+            transport,
+            max_frames: frames,
+            following: ClockSource::Internal,
+            following_tempo: 120.0,
+            ramp_taken: 0,
+            merged: vec![Event::default(); capacity].into_boxed_slice(),
+            merged_sources: vec![0; capacity].into_boxed_slice(),
+        };
+        let mut session = Session {
+            rate,
+            frames,
+            graph,
+            audio: Some(audio),
+            shared,
+            nodes: BTreeMap::new(),
+            staged: false,
+            wires: Vec::new(),
+            next_wire: 1,
+            parts: Vec::new(),
+            next_part: 1,
+            fader_slots: BTreeMap::new(),
+            pan_slots: BTreeMap::new(),
+            fresh_slots: BTreeSet::new(),
+            active_outputs: BTreeMap::new(),
+            revision: 0,
+            sequence: 0,
+            history: VecDeque::new(),
+            pending: BTreeMap::new(),
+            command_count: 0,
+            observed: BTreeMap::new(),
+            output_drops: BTreeMap::new(),
+            parameter_revisions: BTreeMap::new(),
+            value_revisions: BTreeMap::new(),
+            info_revisions: BTreeMap::new(),
+            info_revision: 0,
+            info_reserved: 0,
+            pads: PadMap::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            baseline: None,
+            quiet: 0,
+            mergeable: false,
+            grouping: 0,
+            grouped: Vec::new(),
+            group_label: String::new(),
+        };
+        session.baseline = Some(Arc::new(session.model()));
+        Ok(session)
+    }
+
+    /// The audio thread's half, once.
+    pub fn take_audio(&mut self) -> Option<SessionAudio> {
+        self.audio.take()
+    }
+
+    /// Whether a path is in the library's own storage (`Session::inLibrary`).
+    // shortcut: no library yet, so every path is outside it; the library section (step 4.6) answers it.
+    pub fn in_library(&self, _path: &str) -> bool {
+        false
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+    pub fn wires(&self) -> &[Wire] {
+        &self.wires
+    }
+    pub fn node_name(&self, node: u32) -> Option<&str> {
+        self.nodes.get(&node).map(String::as_str)
+    }
+    /// A node by its name (Session::nodeId).
+    pub fn node_id(&self, name: &str) -> Option<u32> {
+        self.nodes.iter().find(|(_, n)| n.as_str() == name).map(|(id, _)| *id)
+    }
+
+    /// Session::add (addInstance): a plugin as a node of its own.
+    // shortcut: no instance sharing (OSCAIRN_SHARING=memory) and no memory budget yet; they come with their sections.
+    pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
+        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
+            return Err(format!("duplicate node name: {name}"));
+        }
+        let id = self.graph.add(path, plugin_id)?;
+        self.nodes.insert(id, name.to_owned());
+        if let Some(node) = self.graph.node(id) {
+            let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
+            self.observed.extend(values);
+        }
+        self.staged = true;
+        Ok(id)
+    }
+
+    /// Session::dropNode: the node out of the graph and everything kept of it.
+    fn drop_node(&mut self, node: u32) {
+        self.graph.remove(node);
+        self.nodes.remove(&node);
+        self.output_drops.remove(&node);
+        self.parameter_revisions.remove(&node);
+        self.value_revisions.remove(&node);
+        let gone: usize = self.pending.iter().filter(|((n, _), _)| *n == node).map(|(_, q)| q.len()).sum();
+        self.command_count -= gone;
+        self.pending.retain(|(n, _), _| *n != node);
+        self.observed.retain(|(n, _), _| *n != node);
+    }
+
+    /// Session::editWires: an edit of the parts and wires compiled into the graph; one that fails leaves them as they were.
+    fn edit_wires<T>(&mut self, edit: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
+        let (parts, wires) = (self.parts.clone(), self.wires.clone());
+        match edit(self).and_then(|t| self.sync_wires().map(|()| t)) {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                (self.parts, self.wires) = (parts, wires);
+                let _ = self.sync_wires();
+                Err(e)
+            }
+        }
+    }
+
+    /// Session::connectPorts for a user wire; the wires compiled into the graph, staged.
+    fn connect_wire(&mut self, mut wire: Wire) -> Result<u32, String> {
+        wire.id = self.next_wire;
+        match wire.kind {
+            WireKind::Notes if !sends_notes(&self.graph, wire.from) => return Err("the source has no note outputs".into()),
+            WireKind::Notes if !takes_notes(&self.graph, wire.to) => return Err("the destination has no note inputs".into()),
+            WireKind::Notes => {}
+            WireKind::Audio => {
+                if pairs(&self.graph, &wire).is_none() {
+                    let known =
+                        channels_of(&self.graph, wire.from, wire.from_port, false).is_some() && channels_of(&self.graph, wire.to, wire.to_port, true).is_some();
+                    return Err(if known { "these ports' channels need an explicit channel choice" } else { "no such audio port" }.into());
+                }
+            }
+        }
+        self.edit_wires(|s| {
+            s.wires.push(wire);
+            Ok(())
+        })?;
+        self.next_wire += 1;
+        Ok(self.next_wire - 1)
+    }
+
+    /// Session::connectNotes: a user note wire, once.
+    pub fn connect_notes(&mut self, from: u32, to: u32) -> Result<(), String> {
+        if self.wires.iter().any(|w| w.kind == WireKind::Notes && w.from == from && w.to == to) {
+            return Ok(());
+        }
+        self.connect_wire(Wire { kind: WireKind::Notes, from, to, ..Wire::default() }).map(|_| ())
+    }
+
+    /// Session::connectAudio(from, to): a user audio wire from the source's main output to the destination's main input.
+    pub fn connect_audio(&mut self, from: u32, to: u32) -> Result<(), String> {
+        let exists = |n: u32, end: u32| n == end || self.graph.contains(n);
+        if !sends_audio(&self.graph, from) {
+            return Err(if exists(from, GRAPH_INPUT) { "the source has no audio outputs" } else { "no such source node" }.into());
+        }
+        if !takes_audio(&self.graph, to) {
+            return Err(if exists(to, GRAPH_OUTPUT) { "the destination has no audio inputs" } else { "no such destination node" }.into());
+        }
+        let (from_port, to_port) = (main_port(&self.graph, from, false)?, main_port(&self.graph, to, true)?);
+        self.connect_wire(Wire { from, to, from_port, to_port, ..Wire::default() }).map(|_| ())
+    }
+
+    /// Session::removePairs: the channel pairs of `c` taken out of every wire carrying them; a wire on the channel rules
+    /// becomes explicit first, and one left with none goes.
+    fn remove_pairs(&mut self, c: &Connection) {
+        let gone = |p: &(u32, u32)| p.0.wrapping_sub(c.from.2) < c.channels && p.1.wrapping_sub(c.to.2) == p.0.wrapping_sub(c.from.2);
+        for i in 0..self.wires.len() {
+            let Some(w) = self.wires.get(i) else { break };
+            if w.kind != WireKind::Audio || (w.from, w.from_port) != (c.from.0, c.from.1) || (w.to, w.to_port) != (c.to.0, c.to.1) {
+                continue;
+            }
+            let explicit = if w.channels.is_empty() { pairs(&self.graph, w).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
+            if let Some(w) = self.wires.get_mut(i) {
+                if let Some(list) = explicit {
+                    w.channels = list;
+                }
+                w.channels.retain(|p| !gone(p));
+                if w.channels.is_empty() {
+                    w.id = 0; // emptied
+                }
+            }
+        }
+        self.wires.retain(|w| w.kind != WireKind::Audio || w.id != 0);
+    }
+
+    /// Session::connectAudio(AudioConnection): a user wire on explicit channel pairs; reconnecting pairs replaces their gain.
+    pub fn connect_route(&mut self, c: &Connection) -> Result<(), String> {
+        if c.channels == 0 || c.channels > graph::MAX_AUDIO_CHANNELS || !c.gain.is_finite() {
+            return Err("invalid audio connection".into());
+        }
+        let channels = (0..c.channels).map(|i| (c.from.2.wrapping_add(i), c.to.2.wrapping_add(i))).collect();
+        let mut w = Wire { from: c.from.0, to: c.to.0, from_port: c.from.1, to_port: c.to.1, channels, level: c.gain, ..Wire::default() };
+        if pairs(&self.graph, &w).is_none() {
+            return Err("no such audio port or channel range".into());
+        }
+        self.edit_wires(|s| {
+            s.remove_pairs(c);
+            w.id = s.next_wire;
+            s.next_wire += 1;
+            s.wires.push(w);
+            Ok(())
+        })
+    }
+    /// Session::disconnectAudio(AudioConnection).
+    pub fn disconnect_route(&mut self, c: &Connection) -> Result<(), String> {
+        self.edit_wires(|s| {
+            s.remove_pairs(c);
+            Ok(())
+        })
+    }
+    /// Session::disconnectAudio(from, to) and disconnectNotes: every wire of the kind between the two.
+    pub fn disconnect(&mut self, kind: WireKind, from: u32, to: u32) -> Result<(), String> {
+        self.edit_wires(|s| {
+            s.wires.retain(|w| !(w.kind == kind && w.from == from && w.to == to));
+            Ok(())
+        })
+    }
+
+    /// Session::remove: a node and its wires, and out of every part's chain; with `reconnect`, each user wire into it
+    /// joined to each user wire of the same kind out.
+    // shortcut: no splits, macros or scenes yet to take the node out of; they come with their sections.
+    pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        self.edit_wires(|s| {
+            if reconnect {
+                let mut joined = Vec::new();
+                let user = |w: &&Wire| w.owner == WireOwner::User;
+                for i in s.wires.iter().filter(user).filter(|w| w.to == node) {
+                    for o in s.wires.iter().filter(user).filter(|w| w.from == node && w.kind == i.kind) {
+                        joined.push(Wire { id: 0, to: o.to, to_port: o.to_port, channels: Vec::new(), ..i.clone() });
+                    }
+                }
+                for mut w in joined {
+                    w.id = s.next_wire;
+                    s.next_wire += 1;
+                    s.wires.push(w);
+                }
+            }
+            s.wires.retain(|w| w.from != node && w.to != node);
+            s.drop_node(node);
+            for p in &mut s.parts {
+                p.chain.retain(|&n| n != node);
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::syncWires: the wires compiled into the graph, staged.
+    // shortcut: no MIDI taps or harmonies yet (midiTaps, harmonies); they come with MIDI out and keys.
+    fn sync_wires(&mut self) -> Result<(), String> {
+        self.compile_wires()?;
+        self.staged = true;
+        Ok(())
+    }
+
+    /// Session::tellActiveOutputs: each plugin with several outputs told which it plays (its main ports and any other a
+    /// route leaves), once, then at each change.
+    fn tell_active_outputs(&mut self) {
+        let routes = self.graph.audio_routes();
+        let mut told = BTreeMap::new();
+        for (id, node) in self.graph.nodes() {
+            let main = graph::main_ports(&node.host, false);
+            let mask = node.host.ports(false, |ports| {
+                if ports.len() < 2 {
+                    return None;
+                }
+                Some(ports.iter().take(64).enumerate().fold(0u64, |m, (i, p)| {
+                    if main == Some(p.id) || routes.iter().any(|r| r.from.0 == id && r.from.1 == p.id) {
+                        m | 1 << i
+                    } else {
+                        m
+                    }
+                }))
+            });
+            let Some(mask) = mask else { continue };
+            if self.active_outputs.get(&id) != Some(&mask) {
+                node.host.set_active_outputs(mask);
+            }
+            told.insert(id, mask);
+        }
+        self.active_outputs = told;
+    }
+
+    /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
+    // shortcut: no controls, live-only edits or modulation yet; they come with their sections.
+    pub fn commit(&mut self) -> Result<(), String> {
+        self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        self.staged = false;
+        self.revision += 1;
+        self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        self.record(); // the edits up to a commit are one step
+        Ok(())
+    }
+    /// Whether there are edits since the last commit.
+    pub fn staged(&self) -> bool {
+        self.staged
+    }
+    /// The graph's revision, which each commit moves on.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Session::service, the control tick: plans let go freed, each plugin's main-thread work, what the plugins said of
+    /// their parameters published, and the values waiting sent.
+    // shortcut: no controllers, recorder, residents, scenes, fades, retiring sounds, meters, measurements or worker
+    // failures yet; each comes with its section.
+    pub fn service(&mut self) {
+        self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
+        self.graph.service();
+        if !self.staged {
+            self.record(); // changes that need no commit (pads) are steps too
+        }
+        let nodes: Vec<u32> = self.nodes.keys().copied().collect();
+        for node in nodes {
+            let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            let drops = host.output_event_drops();
+            let lost = self.output_drops.get(&node).copied().unwrap_or(0) != drops; // values whose events were dropped
+            if lost {
+                self.output_drops.insert(node, drops);
+                self.publish(ChangeKind::Resync, node, 0, 0.0, true);
+            }
+            // New parameter info (a mode showing other controls): clients read the graph again.
+            let revision = host.revision();
+            if self.parameter_revisions.insert(node, revision).is_some_and(|seen| seen != revision) {
+                self.revision += 1;
+                self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+            }
+            // Bounded even if a plugin emits on and on.
+            for _ in 0..MAX_EVENTS {
+                let Some(event) = host.pop_output() else { break };
+                let h = *event.header();
+                if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
+                    continue;
+                }
+                if h.type_ == CLAP_EVENT_PARAM_VALUE {
+                    let p: clap_event_param_value = event.get();
+                    if p.note_id == -1 && p.port_index == -1 && p.channel == -1 && p.key == -1 && self.has_parameter(node, p.param_id) {
+                        self.publish(ChangeKind::Value, node, p.param_id, p.value, true);
+                        self.observed.insert((node, p.param_id), p.value);
+                    }
+                } else if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN || h.type_ == CLAP_EVENT_PARAM_GESTURE_END {
+                    let p: clap_event_param_gesture = event.get();
+                    let kind = if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { ChangeKind::GestureBegin } else { ChangeKind::GestureEnd };
+                    self.publish(kind, node, p.param_id, 0.0, true);
+                }
+            }
+            // Values that changed with no event and not by a set of this Session's, compared when the host says they
+            // may have, at a node's first tick and after lost events.
+            let values = host.value_rescans();
+            let known = self.value_revisions.insert(node, values);
+            if known.is_some() && !lost && values != UNREPORTED_VALUES && known == Some(values) {
+                continue;
+            }
+            let current: Vec<(u32, f64)> = host.parameters(|ps| ps.iter().map(|p| (p.id, host.parameter_value(p.id))).collect());
+            for (param, value) in current {
+                if self.observed.insert((node, param), value) != Some(value) {
+                    self.publish(ChangeKind::Value, node, param, value, true);
+                }
+            }
+        }
+        self.send_parameters();
+    }
+
+    /// The parameter values and gestures waiting, to their plugins: what each takes now (Session::sendParameters).
+    fn send_parameters(&mut self) {
+        let addresses: Vec<(u32, u32)> = self.pending.keys().copied().collect();
+        for (node, param) in addresses {
+            let writable = self.find_parameter(node, param).is_ok_and(|p| p.flags & CLAP_PARAM_IS_READONLY == 0);
+            if !writable {
+                if let Some(commands) = self.pending.remove(&(node, param)) {
+                    self.command_count -= commands.len();
+                }
+                self.publish(ChangeKind::Resync, node, param, 0.0, false);
+                continue;
+            }
+            let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            let mut sent_value = false;
+            while let Some(&(kind, value)) = self.pending.get(&(node, param)).and_then(VecDeque::front) {
+                if kind == ChangeKind::Value {
+                    if sent_value || !host.set_parameter(param, value) {
+                        break; // shortcut: no shared instances yet, so a refusal is a full queue (keepsBus)
+                    }
+                    sent_value = true;
+                    // The value the plugin took (clamped, stepped) where it differs from the one asked.
+                    let taken = host.parameter_value(param);
+                    if taken != value {
+                        self.publish(ChangeKind::Value, node, param, taken, true);
+                    }
+                    self.observed.insert((node, param), taken);
+                } else if !host.parameter_gesture(param, kind == ChangeKind::GestureBegin) {
+                    break;
+                }
+                if let Some(commands) = self.pending.get_mut(&(node, param)) {
+                    commands.pop_front();
+                }
+                self.command_count -= 1;
+            }
+            if self.pending.get(&(node, param)).is_some_and(VecDeque::is_empty) {
+                self.pending.remove(&(node, param));
+            }
+        }
+    }
+
+    /// Session::publish: a change in the sequence, the oldest let go past the history's room.
+    fn publish(&mut self, kind: ChangeKind, node: u32, param: u32, value: f64, plugin: bool) {
+        if self.history.len() == HISTORY_CAPACITY {
+            self.history.pop_front();
+        }
+        self.sequence += 1;
+        self.history.push_back(Change { sequence: self.sequence, kind, node, param, value, plugin });
+    }
+    /// The latest change's sequence number.
+    pub fn change_sequence(&self) -> u64 {
+        self.sequence
+    }
+    /// Session::changesAfter: the changes after `sequence`, and whether some were let go (or the cursor is ahead).
+    pub fn changes_after(&self, sequence: u64) -> Changes {
+        let lost = sequence > self.sequence || self.history.front().is_some_and(|c| sequence < c.sequence - 1);
+        Changes { latest: self.sequence, lost, events: self.history.iter().filter(|c| c.sequence > sequence).copied().collect() }
+    }
+
+    /// Session::hasParameter.
+    pub fn has_parameter(&self, node: u32, param: u32) -> bool {
+        self.graph.node(node).is_some_and(|n| n.host.parameters(|ps| ps.iter().any(|p| p.id == param)))
+    }
+    /// Session::findParameter: the parameter's description.
+    pub fn find_parameter(&self, node: u32, param: u32) -> Result<ParamInfo, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        n.host.parameters(|ps| ps.iter().find(|p| p.id == param).cloned()).ok_or_else(|| format!("no parameter {param} on node {node}"))
+    }
+    /// Session::parameters: a node's parameters, in its plugin's order.
+    pub fn parameters(&self, node: u32) -> Result<Vec<ParamInfo>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.parameters(<[Parameter]>::to_vec))
+    }
+    /// Session::parameter: the value last asked for, or the plugin's.
+    pub fn parameter(&self, node: u32, param: u32) -> Result<f64, String> {
+        self.find_parameter(node, param)?;
+        if let Some(value) = self.pending.get(&(node, param)).and_then(|c| c.iter().rev().find(|c| c.0 == ChangeKind::Value)) {
+            return Ok(value.1);
+        }
+        Ok(self.graph.node(node).map_or(0.0, |n| n.host.parameter_value(param)))
+    }
+    /// Session::parameterText: a value as the plugin writes it.
+    pub fn parameter_text(&self, node: u32, param: u32, value: f64) -> Result<String, String> {
+        self.find_parameter(node, param)?;
+        if !value.is_finite() {
+            return Err("parameter value must be finite".into());
+        }
+        Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
+    }
+    /// Session::applyParameter: clamped to its range and stepped, then queued; not an edit. False: the queue is full.
+    /// Also the value applied.
+    fn apply_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<(bool, f64), String> {
+        let p = self.find_parameter(node, param)?;
+        if !value.is_finite() || p.flags & CLAP_PARAM_IS_READONLY != 0 {
+            return Err("parameter value must be finite and parameter writable".into());
+        }
+        let mut value = value.clamp(p.minimum, p.maximum);
+        if p.flags & CLAP_PARAM_IS_STEPPED != 0 {
+            value = value.trunc();
+        }
+        Ok((self.queue(node, param, ChangeKind::Value, value, true), value))
+    }
+    /// Session::parameterGesture: a gesture's start or end, queued with the values.
+    pub fn parameter_gesture(&mut self, node: u32, param: u32, begin: bool) -> Result<bool, String> {
+        if self.find_parameter(node, param)?.flags & CLAP_PARAM_IS_READONLY != 0 {
+            return Err("parameter is read-only".into());
+        }
+        Ok(self.queue(node, param, if begin { ChangeKind::GestureBegin } else { ChangeKind::GestureEnd }, 0.0, false))
+    }
+    /// Session::queue: a value replaces the one waiting last for its address; anything else waits after it.
+    fn queue(&mut self, node: u32, param: u32, kind: ChangeKind, value: f64, bounded: bool) -> bool {
+        let commands = self.pending.entry((node, param)).or_default();
+        match commands.back_mut() {
+            Some(last) if kind == ChangeKind::Value && last.0 == kind => last.1 = value,
+            _ => {
+                if bounded && self.command_count >= COMMAND_CAPACITY {
+                    if commands.is_empty() {
+                        self.pending.remove(&(node, param));
+                    }
+                    return false;
+                }
+                commands.push_back((kind, value));
+                self.command_count += 1;
+            }
+        }
+        self.publish(kind, node, param, value, false);
+        true
+    }
+
+    /// graph.get's parameterRevision for each node (Session::graphState): new whenever its plugin's description is.
+    pub fn parameter_revisions(&mut self) -> BTreeMap<u32, u64> {
+        let mut revisions = BTreeMap::new();
+        let nodes: Vec<(u32, u64)> = self.graph.nodes().map(|(id, n)| (id, n.host.revision())).collect();
+        for (id, seen) in nodes {
+            let revision = match self.info_revisions.get(&id) {
+                Some(&(known, revision)) if known == seen => revision,
+                _ => {
+                    let revision = self.next_info_revision();
+                    self.info_revisions.insert(id, (seen, revision));
+                    revision
+                }
+            };
+            revisions.insert(id, revision);
+        }
+        self.info_revisions.retain(|id, _| revisions.contains_key(id));
+        revisions
+    }
+    /// Session::nextInfoRevision: from the clock, past any this data folder gave out before, reserved in blocks there.
+    fn next_info_revision(&mut self) -> u64 {
+        if self.info_revision >= self.info_reserved {
+            let file = crate::files::data_home().map(|home| home.join("parameter-revision"));
+            let saved = file.as_ref().ok().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+            let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+            self.info_revision = self.info_revision.max(saved).max(clock);
+            self.info_reserved = self.info_revision + (1 << 24);
+            let written = file.and_then(|f| crate::files::write_atomically(&f, &format!("{}\n", self.info_reserved)));
+            if let Err(e) = written {
+                eprintln!("oscairn: parameter revisions counted from the clock alone: {e}");
+            }
+        }
+        self.info_revision += 1;
+        self.info_revision
+    }
+
+    /// Session::setTempo: at once, no ramp waiting for it.
+    pub fn set_tempo(&mut self, bpm: f64) -> Result<(), String> {
+        if !bpm.is_finite() || !(1.0..=1000.0).contains(&bpm) {
+            return Err("tempo must be between 1 and 1000 BPM".into());
+        }
+        self.publish_ramp(0.0, 0.0, TempoCurve::Linear);
+        self.shared.tempo.store(bpm, SeqCst);
+        Ok(())
+    }
+    /// Session::rampTempo: a glide over `length` seconds, or beats when negative.
+    pub fn ramp_tempo(&mut self, bpm: f64, length: f64, curve: TempoCurve) -> Result<(), String> {
+        if !bpm.is_finite() || !(1.0..=1000.0).contains(&bpm) {
+            return Err("tempo must be between 1 and 1000 BPM".into());
+        }
+        if !length.is_finite() || length == 0.0 {
+            return Err("a tempo ramp needs a length of seconds or beats".into());
+        }
+        self.publish_ramp(bpm, length, curve); // whole before the tempo it is for
+        self.shared.tempo.store(bpm, SeqCst);
+        Ok(())
+    }
+    /// A seqlock with one writer: odd while the fields change.
+    fn publish_ramp(&self, target: f64, length: f64, curve: TempoCurve) {
+        let s = &self.shared;
+        let seq = s.ramp_seq.load(Relaxed);
+        s.ramp_seq.store(seq.wrapping_add(1), Relaxed);
+        fence(Release);
+        s.ramp_target.store(target, Relaxed);
+        s.ramp_length.store(length, Relaxed);
+        s.ramp_curve.store(curve_number(curve), Relaxed);
+        s.ramp_seq.store(seq.wrapping_add(2), Release);
+    }
+    pub fn set_playing(&mut self, playing: bool) {
+        self.shared.playing.store(playing, SeqCst);
+        if !playing {
+            self.shared.stopped.store(true, Release);
+        }
+    }
+    pub fn set_clock_source(&mut self, source: ClockSource) {
+        self.shared.clock_source.store(u8::from(source == ClockSource::MidiClock), SeqCst);
+    }
+    pub fn clock_source(&self) -> ClockSource {
+        if self.shared.clock_source.load(SeqCst) == 1 {
+            ClockSource::MidiClock
+        } else {
+            ClockSource::Internal
+        }
+    }
+    pub fn pad_map(&self) -> &PadMap {
+        &self.pads
+    }
+    /// Session::setPadMap: held pads keep the notes they started.
+    // shortcut: no pads.play or pads.pressure yet, so nothing reads the map but pads.get; they come with the pads section.
+    pub fn set_pad_map(&mut self, map: PadMap) -> Result<(), String> {
+        if !map.valid() {
+            return Err("invalid pad map".into());
+        }
+        self.pads = map;
+        Ok(())
+    }
+    /// Session::transportState: as the audio thread last saw it.
+    pub fn transport_state(&self) -> TransportState {
+        let s = &self.shared;
+        TransportState { playing: s.status_playing.load(SeqCst), tempo: s.status_tempo.load(SeqCst), beat: s.status_beat.load(SeqCst) }
+    }
+
+    /// Session::note: a note from the built-in keys into the queue. False: the queue was full, and an emergency release
+    /// is on its way.
+    // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
+    pub fn note(&mut self, on: bool, key: i32, velocity: f64, channel: i32) -> Result<bool, String> {
+        if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
+            return Err("invalid note key, channel or velocity".into());
+        }
+        let on = on && velocity > 0.0;
+        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), BUILT_IN_SOURCE))
+    }
+    fn enqueue(&mut self, event: &Event, source: u8) -> bool {
+        let s = &self.shared;
+        let head = s.note_head.load(Relaxed);
+        if head - s.note_tail.load(Acquire) == NOTE_QUEUE as u64 {
+            s.dropped_notes.fetch_add(1, Relaxed);
+            s.panic.store(true, Release);
+            return false;
+        }
+        let at = (head % NOTE_QUEUE as u64) as usize;
+        if let (Some(slot), Some(src)) = (s.notes.get(at), s.note_sources.get(at)) {
+            for (word, bytes) in slot.iter().zip(event.0.chunks_exact(8)) {
+                word.store(u64::from_ne_bytes(bytes.try_into().unwrap_or_default()), Relaxed);
+            }
+            src.store(source, Relaxed);
+        }
+        s.note_head.store(head + 1, Release);
+        true
+    }
+}
+
+impl SessionAudio {
+    /// Session::process for the graph's outputs alone: the control tick's requests taken (a new plan, the tempo, the
+    /// queued notes), then the block. False: invalid arguments, outputs silenced. Allocates nothing, takes no lock.
+    // shortcut: no audio inputs, external events, MIDI clock in or out, MIDI outputs, recorder or held-key ledger yet.
+    pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
+        if frames == 0 || frames > self.max_frames || (outputs.len() as u32) < 2 || outputs.len() > 256 || outputs.iter().take(2).any(|o| o.is_null()) {
+            let _ = self.graph.process(outputs, frames, None, &[], None); // refuses these too, silencing what it can
+            return false;
+        }
+        // A new Performance: the transport starts again.
+        if self.graph.begin_block() {
+            self.transport.rewind();
+        }
+        let s = &*self.shared;
+        let source = if s.clock_source.load(Relaxed) == 1 { ClockSource::MidiClock } else { ClockSource::Internal };
+        if source != self.following {
+            self.transport.set_clock_source(source);
+            self.following = source;
+        }
+        if source == ClockSource::MidiClock {
+            // The ramp is off under MIDI clock: its tempo applies at once on the way back.
+            let seq = s.ramp_seq.load(Acquire);
+            if seq & 1 == 0 {
+                self.ramp_taken = seq;
+            }
+        } else {
+            // A new tempo (issue #471): a ramp when the request published with it is for it and not yet taken, else at once.
+            let tempo = s.tempo.load(Acquire);
+            if tempo != self.following_tempo {
+                let seq = s.ramp_seq.load(Acquire);
+                let (target, length, curve) = (s.ramp_target.load(Relaxed), s.ramp_length.load(Relaxed), curve_of(s.ramp_curve.load(Relaxed)));
+                fence(Acquire);
+                if seq & 1 == 0 && seq == s.ramp_seq.load(Relaxed) {
+                    if seq != self.ramp_taken && target == tempo {
+                        if length < 0.0 {
+                            self.transport.ramp_tempo_beats(target, -length, curve);
+                        } else {
+                            self.transport.ramp_tempo(target, length, curve);
+                        }
+                    } else {
+                        self.transport.set_tempo(tempo);
+                    }
+                    self.ramp_taken = seq;
+                    self.following_tempo = tempo;
+                }
+            }
+            self.transport.set_playing(s.playing.load(Relaxed));
+        }
+        // The queued notes; after a lost one, the burst is dropped.
+        // shortcut: no emergency release to the graph input yet (Graph::panicInput); the queue is only emptied.
+        let mut count = 0;
+        let mut tail = s.note_tail.load(Relaxed);
+        let panic = s.panic.swap(false, Acquire);
+        let head = s.note_head.load(Acquire);
+        if panic {
+            tail = head;
+        } else {
+            while tail != head {
+                let at = (tail % NOTE_QUEUE as u64) as usize;
+                if let (Some(slot), Some(src), Some(to), Some(to_src)) =
+                    (s.notes.get(at), s.note_sources.get(at), self.merged.get_mut(count), self.merged_sources.get_mut(count))
+                {
+                    for (bytes, word) in to.0.chunks_exact_mut(8).zip(slot) {
+                        bytes.copy_from_slice(&word.load(Relaxed).to_ne_bytes());
+                    }
+                    *to_src = src.load(Relaxed);
+                    count += 1;
+                }
+                tail += 1;
+            }
+        }
+        s.note_tail.store(tail, Release);
+        let t = self.transport.current();
+        s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
+        s.status_tempo.store(t.tempo, Relaxed);
+        s.status_beat.store(t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
+        let (events, tags) = (self.merged.get(..count).unwrap_or_default(), self.merged_sources.get(..count));
+        let ok = self.graph.process(outputs, frames, Some(&t), events, tags);
+        self.transport.advance(frames);
+        s.frames_processed.fetch_add(u64::from(frames), Relaxed);
+        ok
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn block(audio: &mut SessionAudio) {
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.
+    #[test]
+    fn process_takes_tempo_changes() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_tempo(90.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 90.0);
+        session.ramp_tempo(180.0, 1.0, TempoCurve::Linear).unwrap();
+        block(&mut audio);
+        block(&mut audio);
+        let gliding = session.transport_state().tempo;
+        assert!(gliding > 90.0 && gliding < 180.0, "{gliding}");
+        session.set_tempo(60.0).unwrap();
+        block(&mut audio);
+        assert_eq!(session.transport_state().tempo, 60.0);
+    }
+}

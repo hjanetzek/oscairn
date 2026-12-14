@@ -182,6 +182,8 @@ enum MenuFor {
     Tag(String),
     /// A menu of libraries.rs.
     Library(libraries::Menus),
+    /// Which app a Performance is added to a setlist with, where several take Performances (setlist.rs).
+    Answerer(String, Vec<crate::apps::Offer>),
 }
 
 /// What a question the screen asked for is about.
@@ -281,6 +283,14 @@ pub struct Screen {
     tabs_shown: Option<(u8, usize, Option<usize>, String, bool, bool)>,
     /// The Setlist app's state file, which says which setlist is open (setlist.rs).
     state_file: Option<std::path::PathBuf>,
+    /// The apps and the musician's choice of which answers an action (RFC 0022 step 3), read when the screen opens.
+    pub(crate) apps: crate::apps::Registry,
+    /// Requests for apps' processes, for the shell to send: the app, the action, its argument, and the token its answer
+    /// comes back with (`app_answered`).
+    pub to_apps: Vec<(crate::apps::Manifest, &'static str, String, u64)>,
+    /// The requests out to apps, by token: the app's name.
+    asked_apps: std::collections::HashMap<u64, String>,
+    next_ask: u64,
     /// The modes this one was entered from (libraries.rs `enter`, `leave`).
     stack: Vec<Mode>,
     /// The folder the file chooser last chose in.
@@ -348,6 +358,10 @@ impl Screen {
             active: false,
             tabs_shown: None,
             state_file: None,
+            apps: Default::default(),
+            to_apps: vec![],
+            asked_apps: Default::default(),
+            next_ask: 0,
             stack: vec![],
             files_dir: None,
             install_file: None,

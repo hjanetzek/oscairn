@@ -30,6 +30,12 @@ build folder itself when the build is a directory, or in the folder that holds a
 `oscairn-plugin-check` finds and checks every `*.json` there. A package carries them inside the
 plugin's build, and installs them with it.
 
+The host uses the same format for a page of its own: the PART page of Part Edit (#531) is
+`ui/layouts/part.json`, read against the part's settings as parameters (module `Part`, referred to
+by id, the key and velocity ranges by their fields of zone 1; `ui/src/part/page.rs`) and checked
+by the same validation (`control-layout-check`). Its pages are tabs along the bottom of the pane, a bar docked
+flush to the pane's edges: joined cells sharing its width, the selected one filled.
+
 ## The format
 
 ```json
@@ -65,6 +71,14 @@ element's `source` are paths within the plugin's package.
 `id` and `title` name the page for the host (a page is a tab: one page shows at a time); `elements`
 is the page's contents. A page has no other field: a visibility rule belongs on an element.
 
+**How placed controls are drawn.** The rows of cells run down to the last one a page uses, each as high
+as the controls on it need, and share the height left: a row of drawbars or upright sliders all of its
+share, any other at most a fifth of a tile, so a tall window does not stretch them. A row of buttons and read-only values is one line high. When a
+page's rows do not fit the screen, every row of one-row controls (no knob, drawbar or upright slider)
+is drawn as a line: each control's name at its left and the control beside it, a slider's or range's
+value at the right. A page that still does not fit scrolls. A `label` with a `place` is a heading at
+its cells; without one it heads the flowed controls after it.
+
 ### Elements
 
 Each element names its kind in `element`. Any element may also carry `id`, `label`, `place` and
@@ -95,6 +109,10 @@ plugin declares.
 | `element` | fields | draws |
 | --- | --- | --- |
 | `knob`, `slider`, `switch`, `list` | `parameter` (+ optional `label`) | a control of the parameter |
+| `drawbar` | `parameter` (+ optional `label`) | a vertical drawbar, as on an organ: a column pulled **down** for more, its minimum at the top and its maximum at the bottom, the fill running down from the top to the handle; `label` names it (an organ's footage, `16'`). Give it a `place` taller than it is wide; a row of them side by side is a drawbar set |
+| `stepper` | `parameter` (+ optional `label`) | a whole-number parameter's value between a minus and a plus button; a tap on either steps it by one, a long press repeats, and the dial or screen knobs step it too |
+| `button` | `parameter` (+ optional `label`, `icon`) | a two-valued whole-number parameter as one button, lit while on; a press (a tap, or the dial's press) switches it, so a plugin's toggle or an action it takes when the value is set. Its text is `label`, or the parameter's value text when there is none; `icon` (`power` or `edit`) is drawn before the text, alone when `label` is `""`, and a lit `power` button takes the theme's positive color. No screen knob plays a button |
+| `range` | `parameter` (the low end), `high` (the high end) (+ optional `label`) | one thin lane with two draggable ends for a parameter pair (a key range, a velocity range); the dial moves the end a press chose, and neither a drag nor the dial takes one end past the other (a screen knob turns the low end alone, stopped at the high end); its text at the right reads the pair, keys as notes (`C-1–G9`) and other pairs as plain numbers |
 | `label` | (optional `text`) | static text |
 | `image` | `source` | an image from the package |
 | `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
@@ -137,8 +155,18 @@ shown only while the selected row of table `ops` is one of `rows` (each from 1 t
 - `waveform` — a waveform (`OSCAIRN_ICON_*`).
 
 A host draws a view where the parameter's tile is, beside the tiles; the elements (`knob`, `slider`,
-`switch`, `list`) are how the host shows a parameter, the rich views how it shows a whole family of
-them.
+`drawbar`, `switch`, `list`, `stepper`, `button`, `range`) are how the host shows a parameter, the rich
+views how it shows a whole family of them.
+
+## A physical control waiting to take over
+
+When a parameter on the page is played by a physical control (a slider, knob or wheel) that has not
+picked it up, because the control sits away from the parameter's value, the host draws a **hollow
+handle** at the control's position beside the solid handle at the value, on every kind of control:
+a drawbar, a slider, a knob (a hollow dot on the arc) and a row of the generated editor's list.
+Moving the control to the value takes it over; the hollow handle then goes. A layout file says
+nothing about it: the engine reports what waits (`controllers.get`'s `waiting`,
+[control protocol](control-protocol.md#requests-and-responses)) and the theme draws the handle.
 
 ## Example: an FM-like plugin
 
@@ -193,12 +221,15 @@ the JSON path and the problem, when:
 - `screen` is missing, `screen.mode` is not `full` or `compact`, or `screen.min` has a `width` or
   `height` below one;
 - `pages` is empty or missing, or a page has no `elements`;
-- an element's `element` is not one of `knob`, `slider`, `switch`, `list`, `label`, `image`, `table`,
-  `detail`, `view`;
+- an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `button`, `range`,
+  `label`, `image`, `table`, `detail`, `view`;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
   index, or (with `{i}`) one of the table's rows misses it; more than one parameter has that
   module, field and index; or an `{ "id" }` reference has other members or an id the plugin lacks;
+- a `stepper` or a `button` names a parameter that is not a whole-number one, a `button`'s `icon` is not one the
+  host draws, or a `range` misses its `high` end, has the same parameter at both ends, or pairs ends of different
+  kinds (a key field with a velocity field);
 - a `view` names a rich view other than `fm`, `envelope`, `keymap` or `waveform`;
 - a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, or a `detail` points to
   a `from` that is no table on the page;

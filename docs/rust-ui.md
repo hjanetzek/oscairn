@@ -319,7 +319,7 @@ sidebar and no footer.
   size, bold; the note (why a slot does not open) the small size, under the name. The bar's dropdowns
   and buttons are the title size.
 - **Without touch**, one cursor: pane 0 (E1 on a FANTOM-07) moves it along the setlist bar's four
-  stops, pane 1 (E6) over the slots, and each drops the other's. The VALUE dial and Up and Down walk
+  stops (five in editor mode, Edit before Previous, which opens the banks screen), pane 1 (E6) over the slots, and each drops the other's. The VALUE dial and Up and Down walk
   through both: up out of the first bank's first slot is the bar's last stop, down past it the slots
   again, and up out of the bar's first stop is the top bar. A stop that is off can hold the cursor;
   a press on it does nothing. **DEC and INC** turn the bank, as Previous and Next do (nothing opens,
@@ -343,8 +343,9 @@ sidebar and no footer.
   menu of three submenus: **Setlist** (New setlist..., Rename..., Tags..., Color, Duplicate, Delete...), **Bank** (New bank,
   Rename..., Move earlier, Move later, Delete...) and **Slots** (Add a Performance..., Add an empty slot, Move up, Move down,
   Remove). Names and tags are asked on the keyboard, a delete of a setlist or of a bank that holds slots is asked first. Slot
-  entries act on the slot under the cursor, else the last one the cursor or a tap was on; Add puts the Performance (chosen by name
-  from the library's) last in the bank shown. An edit changes the document `setlists.get` gave (so nothing the screen does not
+  entries act on the slot under the cursor, else the last one the cursor or a tap was on in the bank shown (a bank turn leaves
+  it behind, and no slot of another bank is acted on); Add puts the Performance (chosen by name from the library's) last in the
+  bank shown. An edit changes the document `setlists.get` gave (so nothing the screen does not
   show is lost), saves it whole with `setlists.save`, then asks for the setlists and the setlist again and shows it with the cursor
   where the edit left it; a new setlist is a save of a document with no id and one empty bank, a duplicate is `library.copy`, a
   delete `library.delete`; an engine refusal is said in the top bar. Adding a Performance to a setlist from the Library
@@ -606,6 +607,27 @@ list. Back returns to the one it was opened from; Play's Cancel goes to where Pl
   checklist is ui/PERFORMANCE-APP.md): splits and lanes, scenes editing, the knob row and Learn,
   Controls, Mixer and Routing (the Parts list has their buttons, disabled, saying so).
 
+### Part Edit (#531)
+
+A part opens (from Play, the Parts list, Routing) as Part Edit: a chain column at the left (`src/edit.rs`,
+`slint/partedit.slint`) and the chosen tile's editor in the pane beside it (`src/shell/edit_glue.rs`). The column
+lists PART, the chain's plugins in signal order (a split's lanes one after another, each tile named with its
+"Zone N" or "Lane N"; side-by-side branches and zone headers are still to come), the sends and "+ Add". A tile's
+stripe has the Parts list's chip colors; its dot is filled while it plays. A plugin that does not play is drawn from
+`graph.get`'s `offMode` (issue #477): bypassed (`bypassTrails` or `bypassNoTrails`) is a hollow ring with the signal
+line through it, the tile dimmed and "Bypassed · passes through" at the top of its pane; silent off (`silent`) is a
+red square, the tile outlined in the danger color and "Off · silent" there. An engine that sends no `offMode` (main)
+says only `enabled`, and every off plugin is drawn bypassed, which is what it does in a chain. PART and a send show
+the Part screen in the pane, a plugin its parameter page; "+ Add" opens the Add menu. The part opens with PART chosen
+and the dial in its settings; Back goes from the pane to the column (the dial then walks the tiles, the pane
+following, and Confirm goes back in), and from the column to where the part was opened from. The bar's Move up and
+Move down (in More where the bar folds) move the chosen plugin one place along its chain: `parts.move` (with the split
+and lane inside one) then `graph.commit`, the moved tile kept chosen; the first plugin's Move up and the last one's
+Move down are greyed, as both are on PART, the sends and "+ Add". A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
+to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
+(no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
+keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
+
 ### Insert chain, parameter pages and the sound chooser
 
 Three screens opened from the Part screen's "Insert effects", "Sound" rows and a plugin's
@@ -693,6 +715,27 @@ as proportions of the width, not fixed pixels.
 - **Missing from the engine:** nothing found that the JUCE page uses in process and has no
   request: every setting above has one. (The sound picker and plugin insertion go through the
   JUCE app's own scanner and library views, not tried here.)
+
+## The bar of what the screen's knobs do
+
+`ui/slint/knobbar.slint`, `ScreenKnobs` in `ui/src/shell.rs`: a bar along one edge of the screen
+that names what each of the device's screen knobs (the knobs or encoders beside the display) does on
+the screen shown, so the player never has to guess. The profile's top-level `screenKnobs` says how
+many there are and which edge the bar sits on (the FANTOM-07's six under the screen, `bottom`; the
+Kick's four at the right, `right`); a profile without it shows no bar, as a computer does. It is a
+display, not a touch target: the knobs are the device's own, and the dial scrolls the lists with a
+border cursor. The screens end where it begins (the shell's `content-bottom` and `content-right`), so
+it hides no footer: along the foot it is one compact line of its type (`Theme.footer(true)`), down the
+right edge a touch target wide.
+
+Each screen fills it: the Library, the Settings lists, the Setlist and the Controls show the up and
+down arrows above the knobs that scroll their lists and nothing above the unused ones; a parameter
+page (the generated editor) names the parameter each knob would change and the value it has now,
+live; a screen with nothing for the knobs to do leaves every knob blank (never a dash). The bar is
+drawn from the theme (its surface, rule, muted ink and small type), one style everywhere.
+
+Tests: `src/tests/knobbar.rs` (the profile's count and edge, the bar's rectangle at both placements,
+the labels per screen at both placements, and a parameter page's name and live value).
 
 ## Library
 
@@ -851,12 +894,18 @@ the fourth end (status 1), a second launch finding the engine and starting none,
 The window structure first (the owner, 2026-11-25: "make sure the things that are missing are on
 the todo list, including window structure"); none of this is built:
 
-1. **Separate windows**, each resizable and responsive, in place of one Rust window. Done so far: Settings (#25), on a
-   computer in a window of its own, one at a time, from Home's tile and the macOS app menu's Settings... (Command-comma);
-   the window is a second `Shell` with an app and an engine connection of its own (`settings_window.rs`; `shell.rs` keeps an
-   app per window), and a device keeps Settings as a screen in its one shell. The JUCE app's were Plugins and
-   appearance and Recordings, which are gone (#285); the Rust Settings has theme choice and install, but not the plugin folders
-   to scan (`plugin-folders.txt`) or the demo graph's slot editor.
+1. **Separate windows**, each resizable and responsive, in place of one Rust window (#25). A computer starts in multi-window
+   mode (the owner, 2026-12-13): Home is a window of its own and each app opens in another, one per app (Performance with all
+   its screens, Library, Setlist, Settings, Recordings), from Home's tiles and the macOS Window menu (Settings from the app
+   menu's Settings..., Command-comma); a second request brings the open window forward on the screen it is on, the close box or
+   Back from the app's first screen hides it, and the top bar's Home brings Home's window forward. Another app's screen asked
+   for in a window (the Setlist's Play) shows in that app's window. Each window is a `Shell` with an app and an engine
+   connection of its own (`windows.rs`; `shell.rs` keeps an app per window), so menus, pickers and questions are over the
+   window that asked; the quit question is over Home's, brought forward. An app window brought forward (or, on macOS, clicked)
+   tells the engine its app is in front again (`apps.front`); a hidden one stops following `status` until shown. `--single-window` keeps every app a screen in one
+   shell, as a device does. Not yet: the playing keyboard and a detached Performance tab in windows of their own. The JUCE
+   app's Plugins and appearance and Recordings windows are gone (#285); the Rust Settings has theme choice and install, but
+   not the plugin folders to scan (`plugin-folders.txt`) or the demo graph's slot editor.
 2. **Plugin editor windows**: a plugin's own GUI. The Rust UI opens it through `window.show` (#408); the
    JUCE Parts view that opened it (`showPluginWindow`) is deleted (#285).
 3. **The app with a window, tried**: not yet checked with a window: that the Rust window takes keyboard focus and shows
@@ -865,7 +914,9 @@ the todo list, including window structure"); none of this is built:
 4. **Native scaling verified** on a Retina and a non-Retina display, and a window moved between
    them (main.rs sets `SLINT_SCALE_FACTOR` only from a profile's screen); not yet checked.
 5. **Resizable and responsive**: every Rust screen at small and large window sizes, and its least
-   size (the JUCE main window's limits are 900 by 620 to 1800 by 1200).
+   size. Each computer window is titled with its app and has a least size of 900 by 620 (the JUCE main window's least;
+   `windows::dress`); every app's first screen and the Performance app's Parts, Mixer and Routing are drawn at it in the
+   tests (`least-*.png`). A device's window sets neither. Larger sizes not yet looked at screen by screen.
 6. **Menus**: the JUCE menu bar (removed, #285) had: Performance (Save, Save As New,
    Export, Color, Save to Folder, Open Folder), Edit (Undo, Redo), View
    (layouts, input mode), Plugins, Appearance (themes, Manage themes), Apps (Recordings). The Part menu (Update from
@@ -874,7 +925,7 @@ the todo list, including window structure"); none of this is built:
    Folder, Export) are removed (#285).
 8. **Drag and drop**: neither UI takes dropped files yet (no `FileDragAndDropTarget` in the JUCE
    app); decide what a drop does (a Performance, a Sound, a library, a sample).
-9. **Keyboard shortcuts**: the JUCE window's Cmd-Z and Shift-Cmd-Z and the menus' keys are removed (#285); the Rust UI has Escape for Back and the playing keyboard's keys.
+9. **Keyboard shortcuts**: Cmd-Z and Shift-Cmd-Z (Control off a Mac) are Undo and Redo again, where the screen's top bar offers them (`shell.rs` `shortcut`); the menus' keys are not (#285). The Rust UI also has Escape for Back and the playing keyboard's keys.
 10. **The Mac's audio and MIDI device choice**: the Rust Settings app's Audio and MIDI controllers
     pages (settings_audio.rs, settings_controllers.rs; AudioPage.cpp the reference) are not yet
     tried on a computer with the Rust UI as the interface.

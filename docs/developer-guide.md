@@ -132,7 +132,7 @@ CI: what a slow machine cannot fake, the direction that shows the fault.
 | `control-shared-costs` | a voice costs no less shared than alone (off CI) | a voice costs no more shared than alone (the fault is three times): both sessions are played block by block together |
 | `control-performance-switch-stress-hosts` | | its first Performance's workers are all given up before the next one opens, so none is a dead instance the supervisor has not seen yet |
 | `plugin-groups-*` (chain kill) | another part's silent block counts against the kill when no plugin on its path (the shared instrument, its chain) missed its deadline from the block before to the one after; part 3 as loud as before when none on its path missed one around the blocks compared | the other parts never silent off CI; part 3 goes silent and comes back; every insert of its chain restarted with its own gain |
-| `voice-importance-scenario` | the lead gives up nothing and keeps both keys, the piano loses nothing for the lead's own lane, no flapping over 2,000 blocks: the guard counted no lost block on the part the claim is about; the piano's claim counts only what the rules that take across lanes (the device's, the losses', the deadline's) gave up, not what its own lane gave up for its own time (a slow machine's voices cost more than the fixture's figure), and only when no lane was held off its core and neither part lost a block | no part silent; every plugin kept to its caps (`importanceMismatch` 0); the piano's voices give way where they free what is short; the lead gives up its own for its own lane |
+| `voice-importance-scenario` | the lead gives up nothing and keeps both keys (not checked in a sanitizer build: the machine's own time per call raises the lead's lane past its limit, #605), the piano loses nothing for the lead's own lane, no flapping over 2,000 blocks: the guard counted no lost block on the part the claim is about; the piano's claim counts only what the rules that take across lanes (the device's, the losses', the deadline's) gave up, not what its own lane gave up for its own time (a slow machine's voices cost more than the fixture's figure), and only when no lane was held off its core and neither part lost a block | no part silent; every plugin kept to its caps (`importanceMismatch` 0); the piano's voices give way where they free what is short; the lead gives up its own for its own lane |
 | `control-performance-switch-steps` (`-workers`, `-hosts`) | each claim about the samples the audio thread rendered (a held note's level, a fade's width and largest step): no block in the stretch it reads was lost (`process()` false: a worker kept past its allowance), and every block is rendered, as `render` says, unless the session counted a missed deadline | the fade is never a cut of the audio that was rendered: the engine waits for two rendered blocks after the fade's gain reaches 0 before it takes the instances over; the notices, counts and what stays loaded |
 | `worker-service` | services shown at the interval at first and after a parameter is set, and ticks past it held back once quiet: the ticks came in time to show them | each tick serviced the worker only once due, and always once due, by the clock it ran at (the last service's tick bounds its ask) |
 
@@ -181,6 +181,27 @@ The rule: a change to the core that changes what these tests see is a change to 
 vectors recorded from the Rust core itself (`oscairn-core-diff-test record FILE COMMIT`, likewise the other two,
 after which the header names `rust_core_` and that commit), with the reason in the commit and a review of that
 reason. A change meant to keep the behavior keeps the vectors: if they fail, the change is wrong, not the vectors.
+
+#### The graph's planner (RFC 0049 step 1)
+
+`Graph::compile` gathers what it plans over (the staged topology and what the plugins say of themselves) into plain
+data (`core/engine/src/graph_plan.h`) and the Rust planner (`core/engine/rust/src/plan.rs`) turns it into the plan.
+The C++ planner it replaced was deleted; `engine-graph-diff` replays its answers against the Rust, byte for byte: on
+200,000 random graphs (their plans' digests in `core/engine/tests/graph-vectors/engine-graph-diff.digests`) and on the
+plans the test suite compiled, in `core/engine/tests/graph-vectors/suite.plans.tar.xz` (unpacked into the build folder
+when CMake configures). To record those again (after a change to the suite, or to `graph_plan.h`'s bytes), run the
+suite with `OSCAIRN_GRAPH_RECORD` naming an empty folder, then
+`oscairn-graph-diff-test merge suite.plans <folder>/*.plans`, which keeps each distinct input once with a 64-bit digest
+of its output, and `cmake -E tar cJf core/engine/tests/graph-vectors/suite.plans.tar.xz suite.plans`.
+
+The graph's staged audio routes and the checks of its edits (connections and their removal, ring-out, carried-over
+routes, fades, the checks of note connections, taps and harmonies, and which taps and harmonies keep their held
+notes) are behind the table in `core/engine/src/graph_edit.h`, in Rust (`core/engine/rust/src/edit.rs`), with the note
+side (`edit_notes.rs`) and the node table (`edit_nodes.rs`). The C++ they replaced was deleted after its answers were
+recorded: `engine-graph-edit-diff`, `engine-graph-notes-diff` and `engine-graph-nodes-diff` run the same seeded random
+edit sequences on the Rust and compare a digest of every answer and the whole state after every edit, per stretch of
+steps, with `core/engine/tests/graph-vectors/engine-graph-*-diff.digests`. A test's `record FILE` mode writes them;
+recording again needs the C++ back (`git show` before the deletion), since only it is the reference.
 
 #### Per-block cost budgets
 
@@ -259,6 +280,7 @@ FANTOM-0's panel device and print its messages
 | `OSCAIRN_WORKER_GROUPS` | `0`: nodes sharing a worker process each cross to it on their own. Otherwise (the default) nodes of one process whose audio flows between them render there in one round trip ([RFC 0045's plugin groups](rfcs/0045-audio-scheduling-on-small-devices.md#plugin-groups-2026-11-15)); with a worker per plugin instance nothing is grouped. Read as each plan is made |
 | `OSCAIRN_WORKER_EXTRA_BLOCK` | Experimental, off by default: plugin IDs, comma-separated (`org.oscairn.va,org.oscairn.sampler`). Each instance of a listed plugin in a worker, in real time, renders each block while the engine plays the one before: it is heard exactly one block late, and has its allowance plus a block's period for each block ([RFC 0045](rfcs/0045-audio-scheduling-on-small-devices.md#one-block-late-for-one-part)). Read as each instance loads, fixed for its life; nothing switches it automatically |
 | `OSCAIRN_WORKER_REPLY_SECONDS` | Tests: how long a control call waits for a worker |
+| `OSCAIRN_TRANSCRIPT` | A file every JSON-RPC client of the C++ control layer in the process writes its requests, responses, notifications and restrictions to, in order ([RFC 0049](rfcs/0049-control-layer-in-rust.md) step 3; the format and the replay are in `core/control/tests/replay.py`). Read once, at the first message. Unset, nothing is written |
 | `OSCAIRN_REQUIRE_SOCKET_BIND` | Tests: fail, rather than skip, when local sockets cannot be bound |
 
 ## Make a first CLAP plugin

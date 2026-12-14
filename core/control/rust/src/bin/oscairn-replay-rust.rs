@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! oscairn-replay-rust (RFC 0049 step 4): the Rust control layer driven in process from a
+//! transcript's requests and host lines, as core/control/tests/replay.cpp drives the C++ one; what
+//! it answers is recorded through OSCAIRN_TRANSCRIPT, which replay.py sets and then compares.
+//!   oscairn-replay-rust [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-
+//! With "-" the lines come from stdin and each answer also goes to stdout, one line per line that
+//! has one. Host lines the Rust Session cannot do yet (repeat) stop the replay with an error.
+//! With --socket each client is a connection of its own to a LocalServer in this process, as
+//! replay.cpp's --socket (which says what a socket cannot carry and how replay.py compares it).
+
+
+use oscairn_control::local_transport::{self, Stream};
+use oscairn_control::rpc::MAX_MESSAGE_BYTES;
+use oscairn_control::session::SessionAudio;
+use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+/// A path inside a JSON string.
+fn escaped(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// A path as `std::filesystem::path::generic_string` writes it.
+fn generic(path: &Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
+/// A client in --socket mode: its connection (none once the server closed it), or an app's, restricted, in process.
+enum Connection {
+    Socket(Option<Stream>),
+    Local(JsonRpc),
+}
+
+/// --socket: the server, its private folder and endpoint, and the clients' connections.
+struct Sockets {
+    server: LocalServer,
+    path: PathBuf,
+    clients: BTreeMap<u32, Connection>,
+}
+
+impl Sockets {
+    /// Sends one line on `stream` and polls the server until it was answered, or, with no answer, until nothing more
+    /// comes: one client at a time, so the server records the clients' lines in the transcript's order.
+    fn exchange(server: &mut LocalServer, session: &mut Session, stream: &mut Stream, line: &[u8]) -> Result<Vec<String>, String> {
+        stream.queue(line).map_err(|e| e.to_string())?;
+        let (mut replies, mut idle) = (Vec::new(), 0);
+        while idle < 3 && !stream.eof {
+            let mut got = false;
+            let mut step = || -> std::io::Result<()> {
+                stream.flush()?;
+                server.poll(session, 0);
+                while stream.read(MAX_MESSAGE_BYTES * 64)? {
+                    got = true;
+                }
+                Ok(())
+            };
+            if step().is_err() {
+                stream.eof = true; // the server closed it under the line
+            }
+            while let Some(reply) = stream.line() {
+                replies.push(String::from_utf8_lossy(&reply).into_owned());
+            }
+            idle = if got || !stream.output.is_empty() { 0 } else { idle + 1 };
+        }
+        Ok(replies)
+    }
+}
+
+#[derive(Default)]
+struct Replay {
+    fixtures: BTreeMap<String, String>, // KEY: its path, written "<KEY>" in the transcript
+    session: Option<Session>,
+    audio: Option<SessionAudio>,
+    clients: BTreeMap<u32, JsonRpc>,
+    sockets: Option<Sockets>,
+    live: bool,
+}
+
+impl Replay {
+    fn answer(&self, line: &str) {
+        if self.live {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }
+    fn expand(&self, line: &[u8], json: bool) -> Vec<u8> {
+        let mut line = line.to_vec();
+        for (key, path) in &self.fixtures {
+            let (from, to) = (format!("<{key}>").into_bytes(), if json { escaped(path) } else { path.clone() }.into_bytes());
+            while let Some(at) = line.windows(from.len()).position(|w| w == from.as_slice()) {
+                line.splice(at..at + from.len(), to.iter().copied());
+            }
+        }
+        line
+    }
+    /// The session and client `n`, made at its first line.
+    fn client(&mut self, n: u32) -> Result<(&mut Session, &mut JsonRpc), String> {
+        let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+        Ok((session, self.clients.entry(n).or_default()))
+    }
+    /// `blocks` blocks of `length` frames, each between two control ticks: whether all were silent, and an FNV-1a hash
+    /// of their samples' bits, left then right, block by block.
+    fn render(&mut self, blocks: u32, length: u32) -> Result<(), String> {
+        let (Some(session), Some(audio)) = (self.session.as_mut(), self.audio.as_mut()) else { return Err("no '! session' line before this one".into()) };
+        if length == 0 || length > session.frames {
+            return Err("render: frames beyond the session's block".into());
+        }
+        let (mut left, mut right) = (vec![0f32; length as usize], vec![0f32; length as usize]);
+        let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
+        let mut silent = true;
+        for _ in 0..blocks {
+            session.service();
+            if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
+                return Err("render failed".into());
+            }
+            session.service();
+            for x in left.iter().chain(&right) {
+                silent = silent && x.abs() <= 1e-6;
+                for b in x.to_bits().to_le_bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        let reply = format!(r#"{{"silent":{silent},"hash":"{hash:016x}"}}"#);
+        mark(format!("< {reply}").as_bytes());
+        self.answer(&reply);
+        Ok(())
+    }
+    fn line(&mut self, text: &[u8]) -> Result<(), String> {
+        if text.is_empty() || text.first() == Some(&b'#') {
+            mark(text);
+            return Ok(());
+        }
+        let at = text.iter().take_while(|c| c.is_ascii_digit()).count();
+        let n = if at > 0 { std::str::from_utf8(text.get(..at).unwrap_or_default()).ok().and_then(|d| d.parse().ok()).ok_or("bad client number")? } else { 1 };
+        let tag = *text.get(at).ok_or("no tag")?;
+        let rest = text.get(at + 2..).unwrap_or_default();
+        match tag {
+            b'<' => return Ok(()), // what was answered then; replay.py compares
+            b'>' if self.sockets.is_some() => {
+                let message = self.expand(rest, true);
+                for reply in self.over_socket(n, &message)? {
+                    self.answer(&reply);
+                }
+                return Ok(());
+            }
+            b'>' => {
+                let message = self.expand(rest, true);
+                let (session, client) = self.client(n)?;
+                let reply = client.dispatch(session, &message).unwrap_or_default();
+                self.answer(&reply);
+                return Ok(());
+            }
+            b'!' => {}
+            _ => return Err("unknown tag".into()),
+        }
+        let rest = String::from_utf8_lossy(rest).into_owned();
+        let mut words = rest.split_whitespace();
+        match words.next().unwrap_or_default() {
+            "poll" if self.socket_client(n) => {} // the server polls each connection at its own ticks; replay.py leaves these out
+            "restrict" if self.sockets.is_some() => {
+                let bits = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let sockets = self.sockets.as_mut().ok_or("no sockets")?;
+                if sockets.clients.contains_key(&n) {
+                    return Err("over a socket, restrict is a client's first line".into());
+                }
+                let mut rpc = JsonRpc::new();
+                rpc.restrict(bits);
+                sockets.clients.insert(n, Connection::Local(rpc));
+            }
+            "poll" if self.sockets.is_some() => {
+                let now = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let Some(Connection::Local(client)) = self.sockets.as_mut().and_then(|s| s.clients.get_mut(&n)) else { return Err("no such client".into()) };
+                let list = client.notifications(session, now);
+                self.answer(&format!("[{}]", list.join(",")));
+            }
+            "poll" => {
+                let now = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let (session, client) = self.client(n)?;
+                let list = client.notifications(session, now);
+                self.answer(&format!("[{}]", list.join(",")));
+            }
+            "restrict" => {
+                let bits = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                self.client(n)?.1.restrict(bits);
+            }
+            "fixture" => {
+                let key = words.next().unwrap_or_default();
+                if key == "data" {
+                    return Ok(()); // this run's own, marked at the start
+                }
+                let path = self.fixtures.get(key).ok_or_else(|| format!("no --fixture {key}=PATH given"))?;
+                mark(format!("! fixture {key} {path}").as_bytes());
+            }
+            "session" => {
+                let rate: f64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0.0);
+                let frames: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                if self.session.is_some() || rate <= 0.0 || frames == 0 {
+                    return Err("one session, with a rate and a block size".into());
+                }
+                let mut session = Session::new(rate, frames)?;
+                self.audio = session.take_audio();
+                self.session = Some(session);
+                mark(text);
+                if let Some(sockets) = &mut self.sockets {
+                    sockets.server.listen(&sockets.path).map_err(|e| e.to_string())?;
+                }
+            }
+            "startup" => {
+                // As an engine starts: a node played from the notes in, into the output, committed, the undo history cleared.
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let (name, path) = line.get(8..).and_then(|rest| rest.split_once(' ')).ok_or("startup NAME PATH")?;
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let node = session.add(name, path, "")?;
+                session.connect_notes(oscairn_control::session::GRAPH_INPUT, node)?;
+                session.connect_audio(node, oscairn_control::session::GRAPH_OUTPUT)?;
+                session.commit()?;
+                session.clear_history();
+                mark(format!("! {line}").as_bytes());
+            }
+            "render" => {
+                let blocks: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let length: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                mark(text);
+                self.render(blocks, length)?;
+            }
+            "env" | "unenv" => {
+                // A variable the control layer reads, set or removed (replay.cpp's env).
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let set = line.starts_with("env ");
+                let rest = line.split_once(' ').map_or("", |(_, r)| r);
+                let (name, value) = rest.split_once(' ').map_or((rest, None), |(n, v)| (n, Some(v)));
+                if name.is_empty() || set != value.is_some() || name.contains('=') || line.contains('\0') {
+                    return Err("env NAME VALUE, unenv NAME".into());
+                }
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+                mark(format!("! {line}").as_bytes());
+            }
+            _ => return Err("unknown host line".into()),
+        }
+        Ok(())
+    }
+}
+
+impl Replay {
+    /// Whether client `n` is (or will be, at its first line) a connection of its own.
+    fn socket_client(&self, n: u32) -> bool {
+        self.sockets.as_ref().is_some_and(|s| !matches!(s.clients.get(&n), Some(Connection::Local(_))))
+    }
+
+    /// A message to client `n` over its connection, made at its first line; what the server answered. A message past
+    /// the transport's line limit closes the connection unanswered, as the transport does with any such line.
+    fn over_socket(&mut self, n: u32, message: &[u8]) -> Result<Vec<String>, String> {
+        let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+        let sockets = self.sockets.as_mut().ok_or("no sockets")?;
+        let path = sockets.path.clone();
+        let connection = match sockets.clients.entry(n) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let socket = local_transport::connect(&path).map_err(|e| format!("connect: {e}"))?;
+                e.insert(Connection::Socket(Some(Stream::new(socket).map_err(|e| e.to_string())?)))
+            }
+        };
+        match connection {
+            Connection::Local(rpc) => Ok(rpc.dispatch(session, message).into_iter().collect()),
+            Connection::Socket(None) => Err(format!("client {n}'s connection was closed by the server")),
+            Connection::Socket(Some(stream)) => {
+                let replies = Sockets::exchange(&mut sockets.server, session, stream, message)?;
+                let closed = stream.eof;
+                if closed {
+                    *connection = Connection::Socket(None);
+                }
+                match (message.len() > MAX_MESSAGE_BYTES, closed) {
+                    (true, false) => Err(format!("the server took a line of {} bytes, past its limit", message.len())),
+                    (false, true) => Err(format!("the server closed client {n}'s connection")),
+                    _ => Ok(if replies.is_empty() { vec![String::new()] } else { replies }),
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    std::process::exit(run());
+}
+
+fn run() -> i32 {
+    let mut r = Replay::default();
+    let mut from = None;
+    let mut socket = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--socket" {
+            socket = true;
+        } else if a == "--fixture" {
+            let Some(f) = args.next() else { return 2 };
+            let Some((key, path)) = f.split_once('=') else { return 2 };
+            r.fixtures.insert(key.to_owned(), generic(Path::new(path)));
+        } else if from.is_none() {
+            from = Some(a);
+        } else {
+            return 2;
+        }
+    }
+    let Some(from) = from else {
+        eprintln!("usage: oscairn-replay-rust [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-");
+        return 2;
+    };
+    // A data folder of the run's own, so a transcript never sees the user's: <data>.
+    let data = std::env::temp_dir().join(format!("oscairn-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    if std::fs::create_dir_all(&data).is_err() {
+        eprintln!("cannot make {}", data.display());
+        return 2;
+    }
+    std::env::set_var("OSCAIRN_DATA_HOME", &data);
+    let data_path = generic(&data);
+    mark(format!("! fixture data {data_path}").as_bytes());
+    r.fixtures.insert("data".into(), data_path);
+    r.live = from == "-";
+    // The endpoint's folder, private as the transport requires; short, for sun_path.
+    let folder = std::env::temp_dir().join(format!("oscairn-rs-{}", std::process::id()));
+    if socket {
+        if let Err(e) = local_transport::make_private_directory(&folder) {
+            eprintln!("cannot make {}: {e}", folder.display());
+            return 2;
+        }
+        r.sockets = Some(Sockets { server: LocalServer::new(), path: folder.join("c.sock"), clients: BTreeMap::new() });
+    }
+    let input: Box<dyn BufRead> = if r.live {
+        Box::new(std::io::stdin().lock())
+    } else {
+        match std::fs::File::open(&from) {
+            Ok(f) => Box::new(std::io::BufReader::new(f)),
+            Err(_) => {
+                eprintln!("cannot read {from}");
+                return 2;
+            }
+        }
+    };
+    let mut status = 0;
+    for (number, text) in input.split(b'\n').enumerate() {
+        let Ok(text) = text else { break };
+        if let Err(e) = r.line(&text) {
+            eprintln!("{from}:{}: {e}", number + 1);
+            status = 1;
+            break;
+        }
+    }
+    r.clients.clear();
+    r.sockets = None;
+    r.audio = None;
+    r.session = None;
+    let _ = std::fs::remove_dir_all(&data);
+    if socket {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    status
+}

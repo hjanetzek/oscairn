@@ -82,13 +82,17 @@ snapshot defaults but does not silently downgrade explicit routing requests.
 
 ## Requests and responses
 
-Requests use named `params` objects. Unknown or duplicate method-parameter fields are
+Requests use named `params` objects. Unknown method-parameter fields are
 rejected. `params` can be omitted for `session.hello`, `session.status`, `audio.devices`, `controllers.inputs`, `transport.get`, `graph.get` and `graph.commit`; `{}` also works.
-Positional arrays receive invalid-params errors. Extra envelope fields are ignored, but
-duplicate envelope fields make the request invalid.
+Positional arrays receive invalid-params errors. Extra envelope fields are ignored. A key
+that appears twice in any object of a request, at any depth and `params` included, makes
+the request invalid (`-32600`, null ID); in a batch, that element's answer is the error.
+Neither the first nor the last of the two is taken.
 
-IDs can be strings, numbers or null. Numeric ID tokens are echoed without converting them
-to floating point. Omit `id` for a notification: valid notification envelopes receive no
+An ID is a string or an integer that fits in signed 64 bits (`-9223372036854775808` to
+`9223372036854775807`). A fraction, an exponent, a value out of that range, `-0`, `null` or any
+other type makes the request invalid (`-32600`, null ID). The ID is echoed exactly as
+written, never converted or rewritten. Omit `id` for a notification: valid notification envelopes receive no
 response, including when their method or parameters fail. Invalid envelopes receive an
 error with a null ID. Notifications therefore cannot confirm queue acceptance; use
 requests for commands whose outcome matters.
@@ -123,7 +127,7 @@ request members.
 | `params.text` | `{"node":"synth","param":3,"value":0.5}` | `{"text":"50%"}` |
 | `transport.get` | omitted or `{}` | `playing`, `tempo`, `beat`, `clockSource`, `clockOutputs` |
 | `hardware.capabilities` | omitted or `{}` | Read-only: the accelerators and device clocks this engine offers plugins through `oscairn.hardware`, as the device profile's `hardware` records them ([RFC 0004](rfcs/0004-hardware-services.md#step-1-status)). `accelerators`: each record (`id`, `kind`, `abi`, `device`, `firmware`, `operations`, `banks`, `regions`, `voices`, `parts`, `memory` in bytes, `clock`, `pipelineFrames`, `offline`, `evidence`; a capacity the record leaves out is null, unknown), `available` and the `reason` when not (no service for it in this build, its firmware missing, `failed`), and what is `reserved` (`voices`, `parts`, `memory`, `regions`); `clocks` (`id`, `rate`, `driftPpm`, `leadMicros`, `queue`, `cancel`, `evidence`); `cpuFallback`: the CPU time per block leases may reserve for their CPU fallbacks (`micros`) and what is (`reserved`); `failures`: each accelerator failure (`accelerator`, `time` on the plugin's timeline, `cpuFallback`: whether the plugin had a prepared CPU fallback, or was interrupted). An engine without accelerators, every one so far, answers `{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}` |
-| `transport.set` | one or more of `playing` (boolean; `false`, whether or not it was playing, also sends every note effect of the Performance, a plugin whose notes feed another such as an arpeggiator, MIDI CC 123 on each channel: it stops and lets its notes ring out, its settings kept; [plugin porting](plugin-porting.md)), `tempo` (1..1000), `clockSource` (`"internal"` or `"midi"`), `clockOutputs` (up to 16 device rules choosing MIDI outputs, as for a part's `devices`, replacing the last; empty, the default, sends no clock) | `{"accepted":true}` |
+| `transport.set` | one or more of `playing` (boolean; `false`, whether or not it was playing, also sends every note effect of the Performance, a plugin whose notes feed another such as an arpeggiator, MIDI CC 123 on each channel: it stops and lets its notes ring out, its settings kept; [plugin porting](plugin-porting.md)), `tempo` (1..1000), `clockSource` (`"internal"` or `"midi"`), `clockOutputs` (up to 16 device rules choosing MIDI outputs, as for a part's `devices`, replacing the last; empty, the default, sends no clock), `ramp` (a gradual tempo change, with `tempo`: `seconds` or `beats` (one of them, not both) and optional `curve` (`"linear"`, `"exponential"` or `"s-curve"`; default `"linear"`); the tempo glides sample by sample and plugins see it through the CLAP transport's `tempo_inc`, and it is off with `"midi"` as the clock source) | `{"accepted":true}` |
 | `params.gesture` | `node`, `param`, `begin` (boolean) | `{"accepted":true}` |
 | `subscribe`, `unsubscribe` | `topics` (1..7 of `params.changed`, `transport`, `graph.changed`, `status`, `record`, `controllers`, `controls.changed`), optional `allChanges` boolean | `{"accepted":true}` |
 | `graph.get` | omitted or `{}` | staged topology, names/plugin metadata/ports (the plugin's `lanes`: its param-target lanes, each `{lane, name}`, [RFC 0002](rfcs/0002-param-target.md)), each node's `enabled`, `offMode` (what it does when off: `bypassTrails`, `bypassNoTrails` or `silent`; `graph.offMode`), `ringing` (switched off and still sounding out), `shared` (a node playing one sound of an instance other nodes share: `{engine, channel, bus}`, [below](#parts-sharing-one-instance); `null` otherwise) and `parameterRevision` (another whenever its plugin or that plugin's `params.list` info changes; counted on past the last an earlier engine reserved in the data folder, or from the clock if that is later, so never one an earlier engine gave, even after the clock goes back), connections, mappings, parts, wires (each with `enabled`), `revision`, `staged`, numeric `input`/`output` endpoints |
@@ -172,6 +176,7 @@ request members.
 | `scenes.remove`, `scenes.name` | `scene` (and `name`); removing one takes it from every mapping's `offIn` | `{"accepted":true}` |
 | `scenes.scope` | `scene`, `scope`: the kinds selecting it applies, of `enabled`, `mutes`, `mix`, `parameters`, `mappings`, `zones`; the rest stay as they are | `{"accepted":true}` |
 | `scenes.transition` | `scene`, optional `glide` (milliseconds, at most 60000; 0 or absent: at once), `curve` (`linear`, `ease` or `equal-power`) and `launch` (`now`, `beat` or `bar`): how selecting it moves there (below) | `{"accepted":true}` |
+| `scenes.tempo` | `scene`, optional `tempo` (1..1000), `seconds` or `beats` (one of them) and optional `curve` (`linear`, `exponential` or `s-curve`): the tempo the scene sets when recalled, instant with neither `seconds` nor `beats`, else a ramp over that time or that many beats; without `tempo`, clears the scene's tempo (it leaves the tempo alone) | `{"accepted":true}` |
 | `scenes.untouched` | `parameters`: the `{node, param}` scenes never touch (they touch every other automatable, writable parameter); one taken back gets its current value in every scene | `{"accepted":true}` |
 | `controls.add` | optional `name` and `part`, the part that owns it (RFC 0021; 0 or absent: the Performance). A part's control targets only its part's plugins and its other controls, and goes with it into a Sound and when it is removed | numeric `control` |
 | `controls.remove`, `controls.name` | `control` (and `name`) | `{"accepted":true}` |
@@ -189,6 +194,7 @@ request members.
 | `assignments.reset` | `control` | `{"accepted":true}`: the control back to its defaults in one step: its Performance assignments (all stacked ones) and every Sound's own removed, an assignable switch latching again, an extra input linked again; another control is refused (`-32003`). An edit, undone with `edit.undo` |
 | `assignments.controls` | optional `part` (the part the knobs follow; 0, the default, the Performance's controls) | `{"controls":[...]}`, every control of the device in the profile's order (groups at the page, row or mode `controllers.view` set), for a Controls screen: `control`, `function` (the standard controller it passes to every part, `modulation`...; empty: none), `follows`, `default` (`target` as for `assignments.get`, `label` and `layer` of what it plays with no Performance assignment: the built-in defaults and the Sounds' own mappings), `target`, `label`, `layer` (what it plays now), `status` (`default`: no Performance assignment; `custom`: one where the default plays nothing; `replaced`: one over what the default plays), `also` (stacked targets), `parts` (`{part, target}`: for a control with a function, each part's Sound's own assignment, the plugin's own panel mapping that applies in that part), `passes`, `unlinked` (an extra input the Performance unlinked), `momentary`. Layers: `override` (the Performance's), `sound`, `role` (a plugin's declared roles), `convention`, `effects`, `editor`; empty: nothing |
 | `assignments.takeUp` | `part` | `{"added":N}`: the panel mapping the controls have by default for that part's plugins' parameters (the plugin's roles and the Sound's own mapping, as `assignments.controls`' `default` shows for the part: from the groups' current pages, rows and modes) added as the Performance's assignments, stacked on what the controls already play, so they keep working with the editor closed and drive the matching parameters of several instances; screen knobs (never assigned) and controls with a function are left, and an assignment already there is not added again. An edit, undone with `edit.undo` |
+| `settings.keepTempo` | `{}` answers `{"keep":false}` (the default) or `{"keep":true}`; with `keep` (boolean) it saves the choice, and the answer repeats it | `{"keep":true}` or `{"accepted":true,"keep":true}` |
 | `input.get` | omitted or `{}` | `{"aftertouch":"poly"}` (the default) or `"channel"`, and `"controls"`: the Performance's `input` ([format](performance-format.md)); `controls` is `true` (the default) while assignable controls reach the parts, `false` when they are switched off |
 | `input.set` | optional `aftertouch`: `"poly"` (the default: key pressure passed on per note) or `"channel"` (folded into channel pressure, the highest of the channel's keys'); optional `controls`: `true` (the default) or `false` | `{"accepted":true}`. An edit, undone with `edit.undo`, saved with the Performance. `controls` `false` switches every assignable control's input (the panel's knobs, faders, strips and buttons, and the external controllers mapped to them) off at once — an assigned knob or fader plays nothing — while notes, pedals and wheels still play |
 | `notes.send` | `on` (boolean), `key` (0..127), optional `velocity` (0..1), optional `channel` (0..15), optional `input` (a MIDI input's name in `session.status`'s `midiInputs`) | `{"accepted":true}`. With `input` the note enters as that input's, as if it sent it: parts' device selectors and zones apply as for its own notes (an on-screen keyboard playing as a device); without it, the built-in source's (`builtIn` in a part's devices). A note on naming an input not there is `-32602`; a note off for one, an input unplugged while the note was held, reaches every zone, so it is never lost |
@@ -199,8 +205,8 @@ request members.
 | `controllers.choose` | `input` (a MIDI input's name, connected or not), and `profiles` (up to 16 ids; empty for none; several for identical controllers told apart by MIDI channel) or `automatic: true` | As `controllers.inputs`, after it. Each id must be one of the engine's profiles, else `-32602`. Kept per port name in the data folder (`controllers.json`) and played at once: which input is which profile's port, and the joined profiles' groups after those `controllers.set` gives. A change reaches `status` subscribers as `midiPortList` |
 | `controllers.ignore` | `input` (a MIDI input's name, connected or not), `ignored` | As `controllers.inputs`, after it: every message from the input is left out, or no longer. Kept as `controllers.choose` is |
 | `controllers.set` | `groups`: up to 64 control groups (below), the device's; `ports`: up to 64 `{input, device, port}`, each MIDI input (by name, as `session.status` lists it) that is bound to a group of them (`device` its profile's id, `port` from 1) | `{"accepted":true}`: replaces the last set. The engine joins the connected controllers' groups after these itself (`controllers.choose`) and binds their ports beside these. It maps every message from a bound input through RFC 0011's [controller-mapping service](rfcs/0011-performance-ui-and-editors.md#instant-controls) on its MIDI input thread; a name not connected now applies when it appears. Not saved: the app sends it again when the engine restarts |
-| `controllers.view` | optional `part` (the part the knobs follow; 0 the Performance's controls), `lists` (true: the screen shows lists, so a control the device's [panel map](panel-map.schema.json) makes a list's navigation (`navigate`) navigates and plays nothing; false: it plays what it is assigned, and navigates only if that is nothing), `screen` (the editor page shown: `name` and `params`, assignment targets as `assignments.get` writes them; empty `params`: Play's knob row) and `positions` (up to 64 `{group, position}`: a group's page, row or mode, by its place in `groups`) | `{"accepted":true}`: what the screen shows, which the controls follow; groups not listed keep their positions |
-| `controllers.get` | omitted or `{}` | `positions` (each group's page, row or mode, in `groups` order), `touched` (the control moved last, `knob:3`; empty: none yet) `touches` (how many moves so far, so each shows, for learn) and `navigation`: what the panel did to lists, whatever the device, as totals since the engine started by key (`move` and `move:N`: the steps summed, negative towards the start; `step` and `step:N` the same for a screen's own previous and next, the FANTOM's DEC and INC (the Setlist's banks; a client without its own takes them as `move`); `confirm`, `confirm:N`, `cancel` and `cancel:N`: presses; `N` is a list pane counted from the left, none: the pane last touched), so a client takes the difference from the last it read and misses nothing between reads |
+| `controllers.view` | optional `part` (the part the knobs follow; 0 the Performance's controls), `lists` (true: the screen shows lists, so a control the device's [panel map](panel-map.schema.json) makes a list's navigation (`navigate`) navigates and plays nothing; false: it plays what it is assigned, and navigates only if that is nothing), `screen` (the editor page shown: `name` and `params`, assignment targets as `assignments.get` writes them, a range's low end carrying its high end's parameter id as `high`, so a screen knob on either end stops at the other (an id that is no parameter of the node, or the low end's own, makes no range); empty `params`: Play's knob row) and `positions` (up to 64 `{group, position}`: a group's page, row or mode, by its place in `groups`) | `{"accepted":true}`: what the screen shows, which the controls follow; groups not listed keep their positions |
+| `controllers.get` | omitted or `{}` | `positions` (each group's page, row or mode, in `groups` order), `touched` (the control moved last, `knob:3`; empty: none yet) `touches` (how many moves so far, so each shows, for learn) and `navigation`: what the panel did to lists, whatever the device, as totals since the engine started by key (`move` and `move:N`: the steps summed, negative towards the start; `step` and `step:N` the same for a screen's own previous and next, the FANTOM's DEC and INC (the Setlist's banks; a client without its own takes them as `move`); `confirm`, `confirm:N`, `cancel` and `cancel:N`: presses; `N` is a list pane counted from the left, none: the pane last touched), so a client takes the difference from the last it read and misses nothing between reads; and `waiting` (#545): each target an absolute control (a slider, knob or wheel) plays now that the control has not picked up, `{control, kind, node, param, id, position}` (`kind`, `node`, `param` and `id` as `assignments.get` writes a target; `position` where the control was last put, 0 to 1 across the target's range), for a screen to show a hollow handle there beside the value until they meet. A control never moved since the engine started, one in a group that jumps, one that would catch at its next move (within 1/127 of the value) and one that caught the value nothing else has moved since are not listed; with `input.controls` off, nothing is |
 
 A control group in `controllers.set` (RFC 0024's [control groups](rfcs/0024-device-profiles.md#control-groups), as
 the app resolves them from profiles): `role` (`notes`, `screen`, `assign`, `fixed`), `kind`, `count`,
@@ -439,7 +445,7 @@ IDs. Which control mappings are off in a scene is on each target (`offIn`, scene
 mappings off in the scene last selected that applies mappings are skipped. Kinds: `enabled`
 (plugins and wires on or off), `mutes` (parts' mute and solo), `mix` (the rest of the parts' and
 lanes' faders, sends and user wires' Mix rows), `parameters` (plugin parameters and controls'
-values), `mappings`, `zones` (the parts' input zones: key and velocity range, channels, transpose; recalling sets them as `parts.input` would, so notes already held go on sounding and release normally, and a part with no `zones` in the scene is left alone). Selecting a scene switches plugins off seamlessly (held notes and tails
+values), `mappings`, `zones` (the parts' input zones: key and velocity range, channels, transpose; recalling sets them as `parts.input` would, so notes already held go on sounding and release normally, and a part with no `zones` in the scene is left alone). A scene may also carry a `tempo` (with `tempoLength` and `tempoCurve`): recalling it sets the tempo, instant or as a ramp, as `scenes.tempo` says (a morph between two scenes switches it halfway). Selecting a scene switches plugins off seamlessly (held notes and tails
 ring out), changes route gains and sends only the parameter values that differ, so held notes
 and tails go on.
 
@@ -540,7 +546,19 @@ controls, not an atomic transaction with the audio thread. `transport.get` retur
 last rendered block's playing/tempo/beat plus the requested clock source. Its fields are
 individual telemetry readings, not a coherent snapshot. Commands become visible in
 rendered telemetry after processing; internal play/tempo commands are retained while
-following MIDI clock and take effect when switching back to internal clock.
+following MIDI clock and take effect when switching back to internal clock. A `ramp` glides
+the tempo from what it is now to `tempo` over `seconds` or `beats` along `curve` (linear in
+BPM, exponential in BPM, or an S-curve); the transport moves it sample by sample and a plugin
+reads the change per sample in the CLAP transport's `tempo_inc`, so arpeggiators, delays and
+sequencers follow the ramp. A ramp only runs on the internal clock; with `"midi"` as the
+source the incoming clock wins and a ramp is off: its `tempo` is retained like any and applies at
+once when switching back. An instant `tempo` ends any ramp, and one cut short (a Performance
+switch, a clock source or sample rate change) lands on its target.
+
+`settings.keepTempo` (`{}`) answers `{"keep":false}` or `{"keep":true}`; with `keep` (boolean)
+it saves the choice in the engine's config. With it on, switching Performances keeps the
+current tempo instead of taking the incoming Performance's `transport.tempo`; a Performance's
+own tempo is the default when it is off.
 
 **Clock out** ([RFC 0012](rfcs/0012-sync-external-midi-and-multi-device.md#step-2-status)):
 `clockOutputs` chooses MIDI outputs by device rules, matched against `session.status`'s
@@ -578,11 +596,12 @@ Example:
 | -32007 | Recording refused; `data.reason` says why ([Recording](#recording)) |
 | -32008 | Not open to this app's connection; `data.permissions` lists what would do ([Permissions](#permissions)) |
 | -32009 | The engine is busy with another client's long request; this one did not run. `data.busy` names that request, `data.ms` how long it has run ([Long requests](#long-requests)) |
+| -32010 | This app is sending too much; this did not run. `data.retryMs` says when its budget has room ([Permissions](#permissions)) |
 
 Input is limited to 65,536 bytes, 32 nested arrays/objects and 64 requests per batch.
 The adapter checks byte/depth limits before parsing and batch size before dispatching any
 member. These limit errors have a null ID and no requests are executed. Duplicate JSON
-members are rejected at the envelope or method-parameter level. Numeric range, unique
+members make the request invalid, at whatever depth. Numeric range, unique
 addresses, duplicate members, byte limits and nesting limits require checks beyond JSON
 Schema validation. The socket transport enforces the byte limit while receiving, before
 accumulating a whole line.
@@ -597,9 +616,11 @@ package or network download, and JSON types do not appear in the public `Control
 
 `control-json-audio` compares JSON-driven and typed-control audio sample for sample under
 uneven block sizes, parameter changes and note releases, with a render allocation guard.
-`control-json-protocol` uses Python's independent JSON decoder to check requests, replies,
-IDs, errors, notifications, batches, limits and queue refusal/recovery. Python is optional
-for the build; CI environments include it. `control-flow` additionally checks retained final
+`control-replay` replays the transcripts in `core/control/tests/transcripts/`
+([RFC 0049](rfcs/0049-control-layer-in-rust.md) step 3) and compares the replies as parsed
+JSON, error codes but not messages: requests, replies, IDs, errors, notifications, batches,
+limits, queue refusal/recovery, app permissions, pads, assignments and budgets. Python is
+optional for the build; CI environments include it. `control-flow` additionally checks retained final
 values, ordered gestures, independent subscribers, explicit history gaps and staged graph edits without interrupting held notes.
 These tests are included in the existing ThreadSanitizer job.
 
@@ -789,7 +810,19 @@ identities (`library.load {id}`).
 
 The local socket's path stays open to any process of the user's, which then connects as a trusted
 client: grants hold an app to what the shell gave it only once its sandbox keeps it from the
-socket (RFC 0022 step 6). Rate limits per app are not built.
+socket (RFC 0022 step 6).
+
+An app's connections share one budget, by app id, on both threads that read requests (the
+control thread and the helper that answers during a long request). Trusted clients have none.
+A line costs one token per request in it (a batch, one each) from a bucket for every request,
+and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
+installs) cost one from a second, smaller bucket too. A request without room is answered at
+once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
+than the expensive bucket holds, which can never run), and is not run; a notification
+without room is dropped. An app refused continually for 3 seconds has every connection closed,
+which its shell treats as a crash. The figures are proposals, to be tuned on a device: 500
+requests a second with a burst of 500, and 4 expensive ones a second with a burst of 16
+(`appRate`, `appBurst`, `costlyRate`, `costlyBurst`, `appFlood` in `local_socket.cpp`).
 
 `LocalClient::call` waits for its matching response while retaining interleaved
 notifications. The default deadline is 1 second. Timeout, malformed response, mismatched
@@ -1143,6 +1176,23 @@ another, loading a different one, or an empty `directory` lets it go; preparing 
 prepared, unchanged since, keeps it and returns as it did. A folder saved over
 since it was prepared is read again at the load. Preparing takes as long as a load and holds
 the control thread meanwhile (other clients are answered, refused as busy: [Long requests](#long-requests)); only the load gets faster.
+It also takes a `directories` list (issue 475, 1 to 64 folders), nearest first, and returns
+`{"prepared":<first held>,"held":[...]}`: the first is the committed next entry as above, the rest
+are held as opportunistic data while the memory budget leaves room beside what is committed and
+the entries held so far (with a budget, only with memory classes: `device` set). The list is the
+neighbor set: an entry it does not name is no longer a neighbor and is let go, and an open takes the
+entry that matches it, so a switch back is no slower than the next slot; every open lets the other
+entries go, so the UI sends the new neighbors after each switch. A folder named twice is held once.
+An entry that would not fit is not prepared, nor any after it; a further one that cannot be read is not
+prepared and loads (saying why) at the cue. When memory is needed, instances kept warm go first,
+then the farthest entry (the last), then the next entry.
+An app's list names only folders in the library, as `directory` does. This lets a Setlist prepare
+both the next and the previous slot when the UI asks.
+`performance.warmth` takes `{"directories":[...]}` and returns `{"warm":[...]}`: for each, whether
+the engine holds it prepared (in the committed next entry or the further entries above), or it is
+the open Performance, whose instances are resident while it plays. It is read live, so it follows
+the engine's prepares and give-ups, and only what an open would really reuse: an entry whose
+folder was saved over since it was read is not warm, and an open of it reads it again.
 `performance.reopen` takes `{}` and returns `{"notice":""}`: at the app's start, once it has set
 the budget, the engine opens the Performance last opened or saved on this device (a library item,
 or a folder saved with `performance.save`), as `performance.load` would. The engine remembers it
@@ -1478,6 +1528,21 @@ fader or name in the Performance, nor wires to or from the rest of the graph.
   for an item that does not play `id` at `from`, a version not newer or not installed, or without
   the claim; `audition.switch` with no compare running. A refused compare leaves nothing
   auditioned. A compared Performance's info, tempo and scene are side `b`'s on both sides.
+- **Exports are packages with parts** ([RFC 0050](rfcs/0050-packages-with-multiple-part-types.md#exports)):
+  `performance.export`, `library.export` and `library.exportLibrary` write format 4. The export's own
+  library part holds its items, their types, handler-kept samples and waveforms and the loose asset
+  files they use under `Assets/`. Each plugin they use goes as build parts, every platform's the store has
+  (a build the same file for file as another platform's goes once, said in the notes). The required
+  libraries of the packages those plugins came from (their init libraries) go as published: every file
+  their kept listing names, found here by its hash, so a device with the package leaves them as they
+  are; one that cannot be made so stays out, said in the notes. A licenses part holds each asset
+  library's and plugin's license texts under its ID. Never an optional part, never a whole asset
+  library. Its `dependencies.packages` name those packages at the release installed here, with their
+  repository when it is `https://`. Its release is its time (`YYYY.MM.DD.HHMMSSmmm`). Its license is
+  its plugins' licenses joined with `AND` (`NOASSERTION` for one not known), and its source is theirs
+  when they all name one; plugins under the GPL, LGPL or AGPL from different sources cannot be named
+  in one manifest, and such an export is refused. Installed, the export's own library part goes where
+  `asLibrary` says; a library part it carries from another package goes in locked.
 - `library.export` takes `{id,file}` and optional `editedSounds` and `sign`, and returns the same: a
   library item as it is saved, without opening it. A Performance comes with its parts' Sounds
   by the same rule (from what its file records), a Sound alone, a setlist with every Performance
@@ -1524,6 +1589,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   is its SPDX expression (empty when it names none) and `source` `{url,revision}`, where its
   source is and the exact commit or tag, or `null`
   ([license and source](library-archive.md#license-and-source)).
+  A plugin's `id` or `version` that is empty or holds whitespace or a control character is refused
+  ([the index builder's rule](rfcs/0031-package-repository-and-distribution.md), #505).
 - `library.install` takes `{file}` and optional `asLibrary`, `items` (IDs; absent or empty
   for all) and `acceptUnsignedCode`, and returns `{added,skipped,notes,code}`. When a plugin
   build the items use, not already in the store, is unsigned or by an unknown key, the install is
@@ -1814,6 +1881,43 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   library is beside the engine's plugin package. (An archive copied into the user's own storage installs
   no package. The plugin builds a library archive carried go into the plugin store and stay there when
   the library is removed: `plugins.list`, `plugins.remove`.)
+- **Packages with parts** (package format 4, [RFC 0050](rfcs/0050-packages-with-multiple-part-types.md)).
+  The Rust reader (`core/package/rust`) reads them; version 3 archives still install as above until the
+  cutover (#541). `library.contents` of one returns `kind` `package`, `format` 4, `release` (the
+  package's own version) and `parts`, each `{kind,role,id,version,name,platform,items,size,installed,here}`:
+  `kind` `build`, `assets`, `library` or `licenses`, `role` `required` or `optional` (only a library part
+  may be optional: an example library), `items` a library part's item count, `installed` the bytes it
+  installs and `here` whether the archive holds it (an archive made for one device leaves out other
+  platforms' builds). Its `items` and `code` are those of the parts it holds. `library.install` and
+  `packages.install` take an optional `optional`, the IDs of the optional parts to install: absent, from a
+  file every one the archive holds, from a repository the ones its last install chose (a part new since
+  then is left out) or, for a first install, every one. Required parts always install, in order: asset
+  libraries, this device's builds (from a file, every platform's build the archive holds), the required
+  libraries, then the optional ones chosen. A part already here as it is (the same listing, the same
+  build) is left. An install or update is all or nothing: a failure at any step removes what it added
+  and puts back every asset library, plugin version, locked library and `packages.json` it changed, so
+  the device is on the old version whole. An asset library is shared:
+  it is installed only under the key that signed the package that installed it first, so another
+  publisher's of the same ID refuses the package, naming both keys; the same ID and version with another
+  listing is refused ("one version has one set of files"); one newer here is kept, and said, never
+  downgraded. A part of a kind this device does not know refuses the whole package ("a system update may
+  read it"). A required library holding a Performance that needs an item only an optional part holds is
+  refused. From a repository (index version 2) the job fetches the manifest and its signature first, then
+  the listings of the parts this device needs, then, once there is room for what is left and what it
+  installs, only the blobs it lacks into `.download/` in the data folder, each checked as it arrives and
+  resumed by the next attempt; parts this device has are not fetched, and the cache is cleared once the
+  install succeeds. Each part's listing is kept in `Parts/<sha256>.json`. A plugin's asset libraries
+  that the package does not carry come from the newest stable release of a package in the same
+  repository carrying them. `packages.list`'s versions gain `parts` (the assets and library parts, with
+  `size`, without names or platforms; absent for a version 3 release). `packages.installed` lists such a
+  package as `kind` `package` at its release, with the `parts` it holds (only such a package has `parts`); its parts are not rows of their own. `packages.json` is
+  then version 2. `packages.addPart` (`{id,part}`) adds an optional part to an installed package from the
+  repository it came from, at its installed release, fetching only that part, and returns `{job}`
+  (refused for a package installed from a file: install the file again with the part chosen).
+  `packages.removePart` (`{id,part}`) removes an optional part alone: its library goes, the user's copies
+  and edits stay, and the choice is remembered for updates. Removing the package (`packages.uninstall`)
+  removes its libraries and builds, and each asset library it carries unless another package carries it
+  or something uses it.
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
   `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when

@@ -84,7 +84,9 @@ namespace oscairn
     Control::ControllerState ControllerInput::state() const
     {
         std::lock_guard lock(lock_);
-        return {positions_, touched_, touches_, navigation_};
+        Control::ControllerState s{positions_, touched_, touches_, navigation_, {}};
+        if(session_.controls()) s.waiting = mapping_.waiting(source_, groups_, part_, positions_, [this](const Assignment& a) { return value(a); });
+        return s;
     }
 
     Control::SurfaceView ControllerInput::surface() const
@@ -244,6 +246,33 @@ namespace oscairn
         }
     }
 
+    double ControllerInput::withinRange(const Assignment& a, double v) const
+    {
+        if(a.kind != Assignment::Kind::Parameter) return v;
+        const auto own = ranges_.find(key(a));
+        if(own == ranges_.end() || !(own->second.maximum > own->second.minimum)) return v;
+        const auto& r = own->second;
+        const double span = r.maximum - r.minimum, plain = r.minimum + v * span;
+        double kept = plain;
+        // The app's ids are not trusted: an end of another node, of no parameter or equal to its other end is no range.
+        for(size_t i = 0; i < screen_.params.size() && i < screen_.highs.size(); ++i)
+        {
+            const auto& low = screen_.params[i];
+            const uint32_t high = screen_.highs[i];
+            if(!high || low.kind != Assignment::Kind::Parameter || low.node != a.node || low.param == high || (low.param != a.param && high != a.param)) continue;
+            const Key other{int(Assignment::Kind::Parameter), a.node, low.param == a.param ? high : low.param, 0};
+            const auto o = ranges_.find(other);
+            const auto ov = values_.find(other);
+            if(o == ranges_.end() || ov == values_.end()) continue;
+            double end = o->second.minimum + ov->second * (o->second.maximum - o->second.minimum);
+            if(o->second.stepped) end = std::round(end);
+            kept = low.param == a.param ? std::min(kept, end) : std::max(kept, end);
+        }
+        if(kept == plain) return v;
+        // A stepped end is truncated when sent: a hair over the other end's step, so the round trip lands on it.
+        return std::clamp((kept - r.minimum) / span + (r.stepped ? 1e-9 : 0), 0.0, 1.0);
+    }
+
     void ControllerInput::setFader(uint32_t part, std::optional<double> level, std::optional<bool> mute)
     {
         const Key l{int(Assignment::Kind::PartLevel), 0, 0, part}, m{int(Assignment::Kind::PartMute), 0, 0, part};
@@ -263,7 +292,7 @@ namespace oscairn
     void ControllerInput::send(const Key& k, bool rounded)
     {
         const auto range = ranges_.find(k);
-        if(range == ranges_.end()) return;
+        if(range == ranges_.end() || !range->second.writable) return;
         const auto& r = range->second;
         double v = std::clamp(r.minimum + values_[k] * (r.maximum - r.minimum), r.minimum, r.maximum);
         if(r.stepped) v = rounded ? std::round(v) : std::trunc(v);
@@ -279,7 +308,7 @@ namespace oscairn
     void ControllerInput::setPlain(const Key& k, double plain)
     {
         const auto range = ranges_.find(k);
-        if(range == ranges_.end()) return;
+        if(range == ranges_.end() || !range->second.writable) return;
         const auto& r = range->second;
         plain = std::clamp(plain, r.minimum, r.maximum);
         if(r.stepped) plain = std::trunc(plain);
@@ -325,7 +354,7 @@ namespace oscairn
         };
         // A relative target's CLAP modulation, heard at the next block; the Session sends the same when it plays the move.
         auto modulate = [&](const MacroTarget& m, double x) {
-            if(const auto r = ranges_.find({int(Assignment::Kind::Parameter), m.node, m.param, 0}); r != ranges_.end())
+            if(const auto r = ranges_.find({int(Assignment::Kind::Parameter), m.node, m.param, 0}); r != ranges_.end() && r->second.writable)
                 session_.graph_.queueModulation(m.node, m.param, x * (r->second.maximum - r->second.minimum));
         };
         Session::drive(macros_, written_, mappingScene_, control, value, current, apply, modulate);
@@ -417,7 +446,8 @@ namespace oscairn
         if(!action.control.empty()) { touched_ = action.control; ++touches_; }
         ++moves_;
         const auto& target = action.target;
-        const double v = action.value;
+        // A range's ends do not cross (#609): a knob on either end stops at the other, as a drag and the dial do.
+        const double v = withinRange(target, action.value);
         switch(target.kind)
         {
         case Assignment::Kind::PartLevel: setFader(target.id, v, {}); break;
@@ -580,7 +610,7 @@ namespace oscairn
             {
                 const auto info = session_.parameterInfo(id, param.id);
                 values[{int(Assignment::Kind::Parameter), id, param.id, 0}] = info.maximum > info.minimum ? (session_.parameter(id, param.id) - info.minimum) / (info.maximum - info.minimum) : 0;
-                if(!(info.flags & CLAP_PARAM_IS_READONLY)) ranges[{int(Assignment::Kind::Parameter), id, param.id, 0}] = {info.minimum, info.maximum, info.stepped};
+                ranges[{int(Assignment::Kind::Parameter), id, param.id, 0}] = {info.minimum, info.maximum, info.stepped, !(info.flags & CLAP_PARAM_IS_READONLY)};
             }
         std::map<uint32_t, uint8_t> slots;
         for(const auto& [part, slot] : session_.faderSlots_) if(session_.liveFader(part)) slots[part] = slot;

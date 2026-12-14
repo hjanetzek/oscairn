@@ -30,6 +30,8 @@ struct json_value_s; // sheredom/json.h: the document readers' parsed values
 namespace oscairn
 {
     struct Package; // package.h
+    struct Package4;
+    struct StagedParts;
     class ControllerInput; // controller_input.h
     /// Device-independent graph session. Construct/configure/service/destroy on the
     /// control thread. One audio thread calls process(); stop it before destruction.
@@ -92,6 +94,8 @@ namespace oscairn
         void loadPerformance(const std::string& directory, bool fresh = false) override;
         void reloadPerformance() override;
         bool preparePerformance(const std::string& directory) override;
+        std::vector<bool> preparePerformances(const std::vector<std::string>& directories) override;
+        std::vector<bool> performanceWarmth(const std::vector<std::string>& directories) const override;
         PerformanceInfo performanceInfo() const override {auto i=info_;i.unsaved=unsaved();return i;}
         void setPerformanceInfo(const PerformanceInfo& info) override;
         LibraryResult libraryQuery(const LibraryQuery& query) override;
@@ -103,7 +107,7 @@ namespace oscairn
         std::string reopenPerformance() override;
         bool inLibrary(const std::string& path) override;
         Archive archiveContents(const std::string& file) override;
-        Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false) override;
+        Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
         std::vector<InstalledLibrary> libraries() override;
         void uninstallLibrary(const std::string& library) override;
         void deleteLibraryItem(const std::string& item) override;
@@ -120,7 +124,9 @@ namespace oscairn
         void removePlugin(const std::string& format, const std::string& id, const std::string& version, const std::string& platform = {}) override;
         void addPluginBuild(const std::string& format, const std::string& id, const std::string& version, const std::string& platform, const std::string& path) override;
         uint64_t listRepository(const std::string& source) override;
-        uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false) override;
+        uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
+        uint64_t addPackagePart(const std::string& id, const std::string& part) override;
+        void removePackagePart(const std::string& id, const std::string& part) override;
         PackageJob packageJob(uint64_t id) override;
         std::vector<InstalledPackage> installedPackages() override;
         PackageRemoval packageRemoval(const std::string& id, const std::string& version = {}) override;
@@ -246,6 +252,7 @@ namespace oscairn
         void setSceneUntouched(const std::vector<SceneParameter>& parameters) override;
         void setSceneScope(uint32_t scene, uint32_t scope) override;
         void setSceneTransition(uint32_t scene, uint32_t glide, Scene::Curve curve, Scene::Launch launch) override;
+        void setSceneTempo(uint32_t scene, std::optional<double> tempo, double length, Transport::TempoCurve curve) override;
         uint32_t addMacro(const std::string& name, uint32_t part = 0) override;
         void removeMacro(uint32_t macro) override;
         void setMacroName(uint32_t macro, const std::string& name) override;
@@ -292,6 +299,7 @@ namespace oscairn
         enum class StopNoteEffects { Release, Cut };
         void setStopNoteEffects( StopNoteEffects policy ) noexcept { stopPolicy_ = policy; }
         void setTempo( double bpm ) override;
+        void rampTempo( double bpm, double length, Transport::TempoCurve curve ) override;
         void setClockSource( Transport::ClockSource source ) override { clockSource_.store( source ); }
         Transport::ClockSource clockSource() const override { return clockSource_.load(); }
         void setClockOutputs( const std::vector<DeviceRule>& devices ) override;
@@ -311,6 +319,8 @@ namespace oscairn
         void recordDelete( uint32_t take ) override;
         void recordRename( uint32_t take, const std::string& name ) override;
         void recordPlay( uint32_t take ) override;
+        void setKeepTempo( bool keep ) override;
+        bool keepTempo() const override;
         Recorder& recorder() noexcept { return recorder_; } // its ring length, disk reserve and test hooks
         bool note( bool on, int key, double velocity, int channel = 0, const std::string& input = {} ) override;
         bool controller( int controller, int value, int channel = 0, const std::string& input = {} ) override;
@@ -409,7 +419,7 @@ namespace oscairn
         /// Control thread: the audio device's new sample rate. The audio thread is kept out (its
         /// blocks meanwhile are silent) while every plugin is activated again at it, in the engine
         /// and in workers, keeping its state (Graph::setSampleRate); the transport keeps its place;
-        /// a take recording ends; instances kept warm and a Performance prepared ahead are let go.
+        /// a take recording ends; instances kept warm and Performances prepared ahead are let go.
         /// The block size stays maxFrames. Throws as Graph::setSampleRate does, after the rest.
         void setSampleRate( double sampleRate );
         size_t leaving() const noexcept { return leaving_.size(); } // the last Performance's plugins still ringing out
@@ -420,8 +430,9 @@ namespace oscairn
         uint64_t parametersCompared() const noexcept { return parametersCompared_; } // the parameter values service() compared so far
         size_t ringOutRoutes() const;                                     // hidden routes ringing their outgoing sounds out through the outgoing chain (RFC 0021), for tests
         // RFC 0025: memory runs short (Linux PSI, polled at each service with memory classes):
-        // one more item let go in the eviction order, a next entry prepared to cut, then, since
-        // the estimates were wrong, a committed one. False when nothing was left to let go.
+        // one more item let go in the eviction order, a further entry prepared ahead (issue 475,
+        // the farthest first), a next entry prepared to cut, then, since the estimates were wrong,
+        // a committed one. False when nothing was left to let go.
         bool memoryPressure();
         size_t heldRemoved() const noexcept { return graph_.heldRemoved(); } // removed plugins not freed yet
         uint64_t plansCompiled() const noexcept { return graph_.plansCompiled(); } // for tests: a fader moved live compiles none
@@ -782,6 +793,9 @@ namespace oscairn
         // length (0: Off), the device default and maximum, and the discrete choices (Off or up to
         // the maximum; the buffer's memory at the current sample rate per choice in the answer).
         double captureBuffer_ = 30, captureBufferDefault_ = 30, captureBufferMax_ = 120;
+        // A Settings-level option (issue #471), saved in the engine's config: keep the current
+        // tempo when switching Performances.
+        bool keepTempo_ = false;
         AudioPause pause_; // see setSampleRate
         assets::Store assets_; // outlives the graph whose plugins resolve through it
         Graph graph_;
@@ -997,6 +1011,14 @@ namespace oscairn
         std::set<NodeId> fadingNodes_, endNow_; // carried over fading; faded, for ringOut() to remove at once
         void fade();
         std::unique_ptr<Prepared> prepared_; // the next one, prepared ahead; after graph_, so it goes first
+        // Further Performances prepared ahead (issue 475), the list the UI gave, nearest first after
+        // prepared_: held as opportunistic data, the farthest (the back) given up first. After graph_,
+        // so they go first.
+        std::vector<std::unique_ptr<Prepared>> preparedMore_;
+        uint64_t preparedMemory(const Prepared& p) const;               // one prepared entry's plugins
+        uint64_t preparedMoreMemory() const;                            // the further prepared entries' plugins
+        std::unique_ptr<Prepared> prepareMore(const std::string& directory, uint64_t held); // read one, if the budget leaves room beside what is committed and held
+        bool prepareNext(const std::string& directory);                   // preparePerformance's work, the list kept
         std::set<NodeId> nodesOf(const Part& part) const;
         void dropSendTargets(); // the control targets on sends that no longer exist
         bool hasOutput(NodeId node, uint32_t port) const; // an audio output port by its ID
@@ -1012,6 +1034,22 @@ namespace oscairn
         // Records in packages.json in the data folder the package an install put in place (RFC 0031): a plugin or asset package, or one installed as a locked library; not an archive copied into the user's own storage.
         // sha256: the archive's; otherBuild: the install kept a different build of its plugins (Installed::otherBuild).
         void recordPackage(const Package& package, bool asLibrary, const std::string& version, const std::string& repository, const std::string& sha256, bool otherBuild);
+        // A format 4 package (RFC 0050) staged by stageParts, installed part by part in its order: asset libraries
+        // (shared: the signer's, never downgraded, one listing per version), builds, required libraries, the optional
+        // ones in `optional`. Each part already here as it is (the same listing, the same build) is left. A failure
+        // puts the device back on what it had: parts first installed removed, folders it changed (asset libraries, plugin
+        // versions, locked libraries) and packages.json restored. checkOnly: every refusal it would give, nothing installed.
+        // recordAs: records it (recordParts) from that repository address, inside the rollback; none: not recorded.
+        Installed installParts(const Package4& package, StagedParts& staged, bool asLibrary, const std::vector<std::string>& items, const std::vector<std::string>& optional,
+                               bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt);
+        // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
+        void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild);
+        // The listings of the parts recorded as installed that are still here as recorded (a library part's library, an asset
+        // part's library at its version, a build part's plugins in the store), which a repository install neither fetches nor installs again.
+        std::vector<std::string> heldListings();
+        // The installed packages, of parts or plugins, holding this plugin version, each with its parts' listings: an export's
+        // source packages (RFC 0050). An installed export is none.
+        std::vector<std::pair<InstalledPackage, std::vector<std::string>>> packagesHolding(const std::string& format, const std::string& id, const std::string& version);
         // The removals, also of what something still uses (packages.uninstall's evenIfUsed): its users are not asked about.
         void uninstallLibrary(const std::string& library, bool evenIfUsed);
         void uninstallAssetLibrary(const std::string& library, bool evenIfUsed);
@@ -1034,6 +1072,7 @@ namespace oscairn
         std::vector<Repository> shipped() const;     // the official repository and the device's: their root keys trusted for repositories without trust.json
         void markWithdrawn(std::vector<InstalledPackage>& packages); // each one's withdrawal, by the revocation lists last read (packages.cpp)
         std::string revokedFile(const Package& package); // an archive from a file against those lists of the repositories on: the refusal, or empty (packages.cpp)
+        std::string revokedFile(const Package4& package);
         // Publisher keys trusted without being in trust.json, as the shipped root keys are
         // (trust.cpp): the official publisher's, unless the profile hides the official repository.
         // withBuiltIn: these after trust.json's `keys`, but for a key trust.json has an entry for.
@@ -1090,6 +1129,15 @@ namespace oscairn
         StopNoteEffects stopPolicy_ = StopNoteEffects::Release;
         void stopNoteEffects();
         std::atomic<double> tempo_{ 120.0 };
+        // The tempo ramp the control thread asked for with the last tempo (issue #471): the
+        // target (0: an instant change), its length in seconds, or negative for beats, and the
+        // curve, under the seqlock rampSeq_ (publishRamp). The audio thread takes it with tempo_.
+        std::atomic<uint32_t> rampSeq_{ 0 };
+        std::atomic<double> rampTarget_{ 0.0 }, rampLength_{ 0.0 };
+        std::atomic<int> rampCurve_{ 0 };
+        void publishRamp( double target, double length, Transport::TempoCurve curve ) noexcept;
+        uint32_t rampTaken_ = 0; // audio thread: the request last taken
+        double followingTempo_ = 120.0; // audio thread: the tempo last handed to the transport
         std::atomic<Transport::ClockSource> clockSource_{ Transport::ClockSource::Internal };
         // engine.timing's callback histograms (blockTimes, audio thread) and the last callback's start.
         BlockTiming callbackTiming_, latenessTiming_;

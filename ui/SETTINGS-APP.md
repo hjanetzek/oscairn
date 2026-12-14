@@ -51,6 +51,7 @@ hardware target (only a given instrument has it). A page shows only where the de
 | MIDI controllers | U | every profile |
 | Package repositories | U | every profile |
 | Signing keys | U | every profile |
+| Apps | U | every profile: which app answers an action two or more offer (RFC 0022 step 3) |
 | Start | U | every profile |
 | About | U | every profile |
 | Audio | D, and H where a device chooses | every profile: it holds the capture length (`capture.buffer`, issue #19), which every profile has; where `audio.device` is fixed (the keyboard's profile, the engine says `fixed: true`) the device shows read-only and the rate, size and capture length stay |
@@ -108,6 +109,13 @@ screen and the other way round.
 | T2 | 1 | U | RAM, the same choices, "How much of the device's memory is in use." | `TopBarPage.cpp:32-34` | `top-bar.json` `ram` | the same | [x] the same |
 | T3 | 1 | U | A change is stored at once (the file made, its folder created, replaced whole); when it cannot be written the page says "Not saved: PATH cannot be written." in the danger color | `TopBarPage.cpp:36-44` | `top-bar.json` | - | [x] tests/settings.rs `the_top_bar_says_why_it_was_not_saved` |
 | T4 | 1 | U | The bar changes at once (the reference: the next time the Rust Home opens) | `docs/rust-ui.md` "What shows" | `shell::show_settings` | - | [x] `Ctx::meters`; tests/settings.rs `the_top_bar_choices_are_stored_and_shown`, tests/settings_shell.rs `a_choice_is_a_menu_over_the_screen` |
+
+## P. Apps (kind U)
+
+| # | Cut | Kind | Item | Ref | Request or file | No touch | Status |
+|---|---|---|---|---|---|---|---|
+| P1 | 1 | U | A row per action two or more apps offer (the shell's own Setlist among them), its value the app chosen or "Ask each time"; one faint row "Choices: None to make" when there is none; the panel lists the apps that offer the row's action | RFC 0022 "Third-party apps" | file `<config>/apps.json` (`defaults`), the apps' `app.json` | rows of a list | [x] src/settings_apps.rs; `the_page_lists_the_actions_several_apps_offer_and_keeps_the_choice` |
+| P2 | 1 | U | A press lists "Ask each time" and each app that offers it, the one chosen ticked; a choice is kept at once (the file read again and only that action changed, so this page and the Library's chooser never write over each other's choices); one that cannot be written says "Not saved" and why in the danger color | RFC 0022 "Outcome" | `apps.json` | press, then the choices | [x] the same test, `two_screens_choosing_keep_each_others_choices`; `Registry::choose` (src/apps/mod.rs) |
 
 ## D. Audio (kind D; H where the device chooses; on every profile, a fixed device read-only)
 
@@ -191,6 +199,7 @@ whole app). A refusal or a lost connection is the app's usual failed row.
 | # | Cut | Kind | Item | Ref | Request or file | No touch | Status |
 |---|---|---|---|---|---|---|---|
 | St1 | 2 | U | What Oscairn opens to at start, the row "Opens to": Home (the default), Setlist, Performance or Library; the choice is stored at once, start.txt replaced whole by `write_atomic`, and the shell reads it after the splash (`shell.rs start`, on a boot that does not hand the display over) and `go`s to the screen — Home sends nothing | `N6` (the boot choice was the start script's); the pages the choice opens are this shell's (Setlist, the Performance app's Play, the Library) | file `<config>/start.txt` (`home`, `setlist`, `performance`, `library`; anything unknown reads as Home) | a press on the row, then the choices, as T1 | [x] `Start` (src/settings_look.rs), `settings::start_page`; tests/settings.rs `choosing_a_start_page_keeps_it` (reached by the dial) and `the_shell_opens_to_the_start_page_setting` (src/tests.rs) |
+| St2 | 2 | U | The control popup (issue #513), the row "Control popup": a card above every screen with a physical control's name and value while it moves, hidden 1.5 s after the last move; on by default, a press turns it over and stores it at once, control-popup.txt replaced whole by `write_atomic`; the shell keeps `controls.changed` subscribed while it is on | none (the JUCE app has no popup) | file `<config>/control-popup.txt` (`on`, `off`; anything but `off` reads as on) | a press on the row | [x] `Start` (src/settings_look.rs), `settings::control_popup`, `ControlPopup` (slint/popup.slint); tests/settings.rs `the_control_popup_switch_is_kept`, src/tests/popup.rs |
 
 ## N. Not in the Settings app
 
@@ -215,9 +224,9 @@ What the JUCE Settings app does that is not an engine request, and what the Rust
 the control socket and its own files; the engine is not changed):
 
 - **The chosen theme** (`appearance.txt`), **the installed themes** (`themes/`), **the top bar's choice**
-  (`top-bar.json`) and **the start page's choice** (`start.txt`, St1): files in the configuration folder
+  (`top-bar.json`), **the start page's choice** (`start.txt`, St1) and **the control popup's switch** (`control-popup.txt`, St2): files in the configuration folder
   (`OSCAIRN_CONFIG_HOME`, else `~/Library/Application Support/Oscairn` or `~/.config/Oscairn`), shared with the JUCE
-  app where it reads them; the shell reads and writes them with `std::fs` (A1-A7, T1-T4, St1). `Theme::apply` writes
+  app where it reads them; the shell reads and writes them with `std::fs` (A1-A7, T1-T4, St1, St2). `Theme::apply` writes
   through a temporary file (`Theme.cpp:50-54`); so does the shell, and `write_atomic` for the choice files.
 - **The theme install's file chooser** (A6): JUCE's `FileChooser`; the shell's own, over `std::fs`
   (`library/files.rs`).

@@ -22,6 +22,8 @@ namespace
 
     // oscairn.ui's fields (core/clap-ext/include/oscairn-clap/ui.h), as the layout's "field" names.
     constexpr uint32_t F_ATTACK = 2, F_OPERATOR_LEVEL = 98, F_RATIO = 99, F_ALGORITHM = 96;
+    // The key and velocity map fields (ui.h): a range pairs two of one kind.
+    constexpr uint32_t F_KEY_LOW = 64, F_KEY_HIGH = 65, F_VELOCITY_LOW = 66, F_VELOCITY_HIGH = 67;
 
     Control::ParamInfo param(uint32_t id, const char* module, uint32_t field, uint32_t index)
     {
@@ -83,10 +85,78 @@ int main()
         R"({"element":"detail","id":"op-detail","label":"Selected operator","from":"ops","place":{"x":6,"y":0,"w":6,"h":8},)"
         R"("visible":{"table":"ops","rows":[1,2,3,4,5,6]},"elements":[)"
         R"({"element":"slider","label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
+        R"({"element":"drawbar","label":"Level","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}},)"
         R"({"element":"switch","label":"Attack","parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]})"
         R"(]}]})";
     const std::string good = layoutError(valid, "panel.json", ps);
     check(good.empty(), "a valid layout passes" + (good.empty() ? "" : ": " + good));
+
+    // A stepper and a range (#531): a whole-number value between minus and plus, and one lane for a
+    // parameter pair. The check knows the plugin's parameters, so it refuses a stepper on a value that
+    // is not whole, a range with one end, the same parameter twice, and ends of different kinds.
+    {
+        auto part = ps;
+        Control::ParamInfo transpose = param(200, "Part", 0, 0);
+        transpose.name = "Transpose"; transpose.minimum = -48; transpose.maximum = 48; transpose.stepped = true;
+        part.push_back(transpose);
+        part.push_back(param(201, "Part", F_KEY_LOW, 1));
+        part.push_back(param(202, "Part", F_KEY_HIGH, 1));
+        part.push_back(param(203, "Part", F_VELOCITY_LOW, 1));
+        part.push_back(param(204, "Part", F_VELOCITY_HIGH, 1));
+        const auto err = [&](const std::string& element) { return layoutError(layout(element), "widgets.json", part); };
+        const std::string keys = ref("Part", "keyLow", "1"), velocities = ref("Part", "velocityLow", "1");
+        const std::string highKey = ref("Part", "keyHigh", "1"), highVelocity = ref("Part", "velocityHigh", "1");
+        check(err(R"({"element":"stepper","label":"Transpose","parameter":{"module":"Part","field":"","index":0}})").empty(),
+              "a stepper on a whole-number parameter passes");
+        check(err(R"({"element":"range","label":"Keys","parameter":)" + keys + R"(,"high":)" + highKey + "}").empty(),
+              "a key range passes");
+        check(err(R"({"element":"range","label":"Velocity","parameter":)" + velocities + R"(,"high":)" + highVelocity + "}").empty(),
+              "a velocity range passes");
+        check(err(R"({"element":"stepper","label":"T"})").find("parameter reference is not an object") != std::string::npos,
+              "a stepper without a parameter is refused");
+        check(err(R"({"element":"stepper","label":"T","parameter":)" + ref("Master", "", "0") + "}").find("a stepper needs a whole-number parameter") != std::string::npos,
+              "a stepper on a continuous parameter is refused");
+        check(err(R"({"element":"range","label":"Keys","parameter":)" + keys + "}").find("needs a \"high\"") != std::string::npos,
+              "a range without its high end is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + velocities + "}").find("a range's low and high ends are of different kinds") != std::string::npos,
+              "a range of a key and a velocity is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + keys + "}").find("a range's ends are the same parameter") != std::string::npos,
+              "a range with one parameter at both ends is refused");
+        check(err(R"({"element":"range","parameter":)" + keys + R"(,"high":)" + highKey + R"(,"low":)" + keys + "}").find("is a field the format does not define for a range") != std::string::npos,
+              "a range's field the format does not define is refused");
+        // A button (#531): a whole-number parameter as one button, with an icon the host draws.
+        check(err(R"({"element":"button","label":"","icon":"power","parameter":{"module":"Part","field":"","index":0}})").empty(),
+              "a button on a whole-number parameter, with an icon, passes");
+        check(err(R"({"element":"button","parameter":)" + ref("Master", "", "0") + "}").find("a button needs a whole-number parameter") != std::string::npos,
+              "a button on a continuous parameter is refused");
+        check(err(R"({"element":"button","icon":"star","parameter":{"module":"Part","field":"","index":0}})").find("names an icon the host does not draw: \"star\"") != std::string::npos,
+              "a button's icon the host does not draw is refused");
+        check(err(R"({"element":"switch","icon":"power","parameter":{"module":"Part","field":"","index":0}})").find("is a field the format does not define for a switch") != std::string::npos,
+              "an icon on another element is refused");
+    }
+
+    // The host's own layout file of the PART page (#531, ui/layouts/part.json) passes the same check. Its ids are
+    // checked against the parameters the UI gives that page (ui/src/part/page.rs) by the UI's own test
+    // (`the_part_layout_file_reads_against_the_page_parameters`), so no copy of them is kept here: every id the file
+    // may name is a whole-number parameter of the module "Part", and the key and velocity ranges are zone 1's fields.
+    {
+        std::vector<Control::ParamInfo> part;
+        const auto add = [&](uint32_t id, uint32_t field = 0, uint32_t index = 0) {
+            Control::ParamInfo p = param(id, "Part", field, index);
+            p.name = "P" + std::to_string(id);
+            p.stepped = true;
+            part.push_back(p);
+        };
+        for(uint32_t id = 1; id < 100; ++id)
+            if(id < 8 || id > 11) add(id);
+        add(8, F_KEY_LOW, 1); add(9, F_KEY_HIGH, 1); add(10, F_VELOCITY_LOW, 1); add(11, F_VELOCITY_HIGH, 1);
+        std::FILE* in = std::fopen(OSCAIRN_PART_LAYOUT, "rb");
+        std::string text;
+        if(in) { char buf[4096]; std::size_t n; while((n = std::fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n); std::fclose(in); }
+        check(!text.empty(), std::string("the PART page's layout file reads: ") + OSCAIRN_PART_LAYOUT);
+        const std::string e = layoutError(text, "part.json", part);
+        check(e.empty(), "the PART page's layout file passes the check" + (e.empty() ? "" : ": " + e));
+    }
 
     // Each kind of error is refused, naming the file, the JSON path and the problem.
     const auto expect = [&](const std::string& text, const char* file, const char* sub) {
@@ -137,6 +207,7 @@ int main()
     expect(layout(R"({"element":"detail","from":"none","elements":[{"element":"label","label":"x"}]})"), "d.json", "points to no table on the page");
     // A knob without the parameter a control element needs.
     expect(layout(R"({"element":"knob","label":"X"})"), "k.json", "parameter reference is not an object");
+    expect(layout(R"({"element":"drawbar","label":"16'"})"), "db.json", "parameter reference is not an object");
     // A table with no columns.
     expect(R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},)"
         R"("pages":[{"id":"ops","title":"Ops","elements":[{"element":"table","id":"t","rows":8}]}]})", "c.json", "needs a \"columns\"");

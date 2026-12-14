@@ -17,6 +17,10 @@ use slint::{ComponentHandle, Model, PhysicalSize, Rgb8Pixel};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
 
 pub const W: usize = 1280;
 pub const H: usize = 720;
@@ -98,6 +102,13 @@ impl Screen {
         Screen { ui, window, pixels: vec![Rgb8Pixel::default(); w * h], w, h, scale: 1.0, painted: 0 }
     }
 
+    /// The picture of a window the shell made itself (an app's window, windows.rs), the last one made, at `w` x `h`.
+    pub fn adopt(ui: Shell, w: usize, h: usize) -> Screen {
+        let window = WINDOW.with(|w| w.borrow_mut().take()).expect("a window made since the last was adopted");
+        window.set_size(PhysicalSize::new(w as u32, h as u32));
+        Screen { ui, window, pixels: vec![Rgb8Pixel::default(); w * h], w, h, scale: 1.0, painted: 0 }
+    }
+
     /// Renders what changed since the last frame: the bounding box of what was repainted, None for nothing.
     pub fn frame(&mut self) -> Option<Rect> {
         slint::platform::update_timers_and_animations();
@@ -166,6 +177,10 @@ pub fn at_fantom_scale(s: &mut Screen, name: &str, refresh: impl FnOnce()) {
 impl Screen {
     /// The window `w` x `h` physical pixels (a device's screen, a desktop window).
     pub fn resize(&mut self, w: usize, h: usize) {
+        // The same size keeps its picture: the renderer repaints only what changed, so a blank buffer would stay black.
+        if (w, h) == (self.w, self.h) {
+            return;
+        }
         self.w = w;
         self.h = h;
         self.pixels = vec![Rgb8Pixel::default(); w * h];
@@ -184,7 +199,8 @@ pub fn within(inner: Rect, outer: Rect) -> bool {
     inner.0 >= outer.0 && inner.1 >= outer.1 && inner.0 + inner.2 <= outer.0 + outer.2 && inner.1 + inner.3 <= outer.1 + outer.3
 }
 
-/// The one config file the tests share and one of them rewrites (routing-view.txt): whoever reads or writes it holds this.
+/// The config files the tests share and one of them rewrites (routing-view.txt, control-popup.txt): whoever reads or writes
+/// one holds this.
 static ROUTING_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The pixels outside `r` that differ between two frames.
@@ -318,7 +334,7 @@ struct Fixture {
     screen: Screen,
     engine: FakeEngine,
     events: mpsc::Receiver<Event<Request>>,
-    _listener: std::os::unix::net::UnixListener,
+    _listener: UnixListener,
 }
 
 impl Fixture {
@@ -328,13 +344,19 @@ impl Fixture {
 
     /// The shell on a profile (a built-in's id; none: a computer's).
     fn on(name: &str, profile: Option<&str>) -> Fixture {
+        // The shell reads routing-view.txt and control-popup.txt as it starts; a test that rewrites one (and puts it back)
+        // holds this meanwhile.
+        let _shared_file = ROUTING_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        Fixture::on_held(name, profile)
+    }
+
+    /// As `on`, for a test that already holds `ROUTING_FILE` while it rewrites a file the shell reads as it starts.
+    fn on_held(name: &str, profile: Option<&str>) -> Fixture {
         let screen = Screen::new();
         let path = std::env::temp_dir().join(format!("oscairn-ui-shell-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
         let (tx, events) = mpsc::channel();
-        // The shell reads routing-view.txt as it starts; the test that toggles it (and puts it back) holds this meanwhile.
-        let _routing_file = ROUTING_FILE.lock().unwrap_or_else(|e| e.into_inner());
         shell::start(0, &screen.ui, path, &crate::profile::Profile::load(profile).unwrap(), move |e| {
             let _ = tx.send(e);
         })
@@ -392,7 +414,8 @@ fn the_top_bar_follows_the_engine() {
     let mut f = Fixture::new("topbar");
     f.engine.answer(); // session.hello
     f.pump();
-    assert_eq!(f.engine.request()["params"]["topics"], json!(["status", "graph.changed", "controllers", "record", "transport"]));
+    // controls.changed too: the control popup (issue #513) is on by default.
+    assert_eq!(f.engine.request()["params"]["topics"], json!(["status", "graph.changed", "controllers", "record", "transport", "controls.changed"]));
     assert_eq!(f.engine.request()["params"], json!({"lists": true}));
     let shell = f.engine.request();
     assert!(shell["method"] == "memory.shell" && shell["params"]["bytes"].as_u64().unwrap() > 1 << 20, "its own memory: {shell}");
@@ -763,6 +786,12 @@ pub fn joined_theme() -> theme::Loaded {
 }
 
 /// The built-in themes and the two odd ones: what every screen is drawn in.
+/// The app's own default theme, as main.rs applies it. A screen is made with the toolkit's defaults, whose eight operator
+/// colors are all the accent: a picture of an operator view wants this (the layout pictures, fm_layout_check).
+pub fn app_theme(s: &Screen) {
+    theme::apply(&s.ui, &theme::chosen(&theme::Places::default(), crate::profile::THEMES[0].0, ""));
+}
+
 pub fn all_themes() -> Vec<theme::Loaded> {
     let mut loaded: Vec<theme::Loaded> = crate::profile::THEMES.iter().map(|(id, _)| theme::chosen(&theme::Places::default(), id, "")).collect();
     loaded.push(odd_theme());
@@ -839,7 +868,9 @@ fn light_theme_renders_the_stage_screens() {
         let corner: [u8; 3] = [s.pixels[0].r, s.pixels[0].g, s.pixels[0].b];
         assert_eq!(corner, [bg.red(), bg.green(), bg.blue()], "{name}: the background where nothing is drawn");
         let dark_ink = near([0xF6, 0xF8, 0xFA], 2);
-        assert!(dark_ink < 0.000_28, "{name}: {:.2}% of the screen in a dark theme's text color", dark_ink * 100.0);
+        // A dark-only literal ink fills whole glyphs (thousands of pixels); the few hundred scattered here are the
+        // antialiased edges of white thumbs and on-accent text over the light background (the PART page has many, #531).
+        assert!(dark_ink < 0.000_5, "{name}: {:.2}% of the screen in a dark theme's text color", dark_ink * 100.0);
         let dark = s.pixels.iter().filter(|p| 0.2126 * f64::from(p.r) + 0.7152 * f64::from(p.g) + 0.0722 * f64::from(p.b) < 80.0).count();
         assert!(dark * 50 < s.pixels.len(), "{name}: the screen is mostly dark");
         shot(s, name);
@@ -872,7 +903,7 @@ fn light_theme_renders_the_stage_screens() {
     quiet(&mut f, &part::part_graph());
     theme::apply(&f.screen.ui, &light);
     f.screen.frame();
-    assert_eq!(f.screen.ui.get_screen(), 4, "Part");
+    assert_eq!(f.screen.ui.get_screen(), 7, "the PART page");
     check(&f.screen, "light-part");
     // Parts: the bar's Edit opens the Parts list.
     let mut f = Fixture::new("light-parts");
@@ -1302,10 +1333,17 @@ impl RealEngine {
         let engine = std::env::var_os("OSCAIRN_ENGINE").filter(|e| !e.is_empty())?;
         let home = std::env::temp_dir().join(format!("oscairn-ui-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(home.join("run")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap(); // the engine's rule for its socket's folder
-        let socket = home.join("run/engine.sock");
+        std::fs::create_dir_all(&home).unwrap();
+        // The engine's rule for its socket's folder: private to the user.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(home.join("run")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(home.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(windows)]
+        crate::desktop::windows::make_private_dir(&home.join("run")).unwrap();
+        let socket = home.join("run").join("engine.sock");
         let log = std::fs::File::create(home.join("engine.log")).unwrap();
         let process = std::process::Command::new(engine)
             .args(["--socket", socket.to_str().unwrap(), "--audio", "null", "--buffer-frames", "128"])
@@ -1332,7 +1370,7 @@ impl RealEngine {
         use std::io::{BufRead, Write};
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let stream = loop {
-            match std::os::unix::net::UnixStream::connect(&self.socket) {
+            match UnixStream::connect(&self.socket) {
                 Ok(s) => break s,
                 Err(e) if std::time::Instant::now() > deadline => panic!("{method}: {e}; the engine's log:\n{}", self.log()),
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
@@ -1341,7 +1379,8 @@ impl RealEngine {
         stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
         writeln!(&stream, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap();
         for line in std::io::BufReader::new(&stream).lines() {
-            let doc: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let line = line.unwrap_or_else(|e| panic!("{method}: {e}; the engine's log:\n{}", self.log()));
+            let doc: serde_json::Value = serde_json::from_str(&line).unwrap();
             if doc["id"] == 1 {
                 assert!(doc.get("error").is_none(), "{method}: {doc}");
                 return doc["result"].clone();
@@ -1577,9 +1616,10 @@ fn play_by_panes_touch_and_meters() {
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(0); // Performance: Play
     assert_eq!(f.screen.ui.get_screen(), 3);
-    // The shell's eleven on connecting, then Play's controls.changed subscription.
+    // The shell's eleven on connecting, then Play's controls.changed subscription, made afresh (unsubscribe, subscribe):
+    // the control popup (issue #513) had it subscribed on Home.
     let mut methods = vec![];
-    for _ in 0..13 {
+    for _ in 0..14 {
         let request = f.engine.request();
         let method = request["method"].as_str().unwrap().to_string();
         let result = match method.as_str() {
@@ -1706,12 +1746,10 @@ fn play_by_panes_touch_and_meters() {
     assert!(repainted.2 < 200, "a meter repaints its strip, not the screen: {repainted:?}");
     f.screen.save("play-meters");
     png(&f.screen, "play-meters");
-    // Cancel is Back in one step, the cursors where they are: Home, the subscription ended, no more meters.
+    // Cancel is Back in one step, the cursors where they are: Home, no more meters. controls.changed stays subscribed, as
+    // the control popup (issue #513) is on by default; with it off the subscription ends (tests/popup.rs).
     nav(&mut f, "cancel", 1);
     assert_eq!(f.screen.ui.get_screen(), 0);
-    let r = next_edit(&mut f);
-    assert_eq!((r["method"].as_str(), r["params"]["topics"][0].as_str()), (Some("unsubscribe"), Some("controls.changed")));
-    f.reply(&r, json!({"result": {}}));
     // Open Play again, and Edit (the top bar's last action): the Parts list, in this UI.
     f.screen.ui.global::<HomeState>().invoke_tapped(0);
     assert_eq!(f.screen.ui.get_screen(), 3);
@@ -1763,11 +1801,15 @@ fn play_draws_in_every_theme() {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
+mod apps_host;
 mod bar;
 mod play;
 mod row;
 mod scene;
 mod part;
+mod part_edit;
+mod part_page;
 mod keyboard;
 mod pages;
 mod chain;
@@ -1815,6 +1857,9 @@ mod search;
 mod shots;
 mod loading;
 mod overlays;
+// shortcut: POSIX only (its proxy, guard and engine helpers use Unix sockets, modes and process groups); port with the
+// Windows real-engine runs (RFC 0041). The RealEngine tests above run on Windows.
+#[cfg(unix)]
 mod real_engine;
 mod views;
 mod parts;
@@ -1825,6 +1870,10 @@ mod controls;
 mod panel;
 mod layout;
 mod plugin_layout;
+mod drawbars;
+mod widgets;
+mod param_list;
+mod fm_layout;
 mod light_theme;
 mod chrome;
 mod owner;
@@ -1837,6 +1886,9 @@ mod library_rows;
 mod library_tabs;
 mod panel_steps;
 mod theme_pictures;
+mod knobbar;
+mod windows;
+mod popup;
 
 // `apply` puts every property of a theme in the window's `Theme` global: the nine colors and the
 // optional two, the metrics, the eight style choices, the wires, the splash's colors, and what is
@@ -1858,7 +1910,7 @@ fn applying_a_theme_sets_every_property() {
         assert_eq!(g.get_scroll_gap(), g.get_pad_tight(), "{}: a list's gap to its scroll bar is the tight padding", t.id);
         let st = d.style;
         assert_eq!((g.get_buttons(), g.get_edges(), g.get_depth(), g.get_sliders()), (st.buttons, st.edges, st.depth, st.sliders), "{}", t.id);
-        assert_eq!((g.get_tabs(), g.get_marks(), g.get_sections(), g.get_rows()), (st.tabs, st.marks, st.sections, st.rows), "{}", t.id);
+        assert_eq!((g.get_tabs(), g.get_tab_join(), g.get_marks(), g.get_sections(), g.get_rows()), (st.tabs, st.tab_join, st.marks, st.sections, st.rows), "{}", t.id);
         let w = d.wires;
         assert_eq!([g.get_wire_audio(), g.get_wire_notes(), g.get_wire_disabled(), g.get_wire_draining(), g.get_wire_unconnected(), g.get_wire_control()], [w.audio, w.notes, w.disabled, w.draining, w.unconnected, w.control], "{}", t.id);
         assert_eq!((g.get_splash_background(), g.get_splash_ink()), (d.splash.background.unwrap_or(d.colors[0]), d.splash.ink.unwrap_or(d.colors[4])), "{}", t.id);

@@ -47,6 +47,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod apps_glue;
+mod edit_glue;
 mod library_glue;
 mod recorder_glue;
 mod settings_glue;
@@ -144,6 +146,8 @@ struct Shown {
     sounds: Option<u64>,
     /// The plugin packages installed, which Home's Library line counts.
     plugins: usize,
+    /// The open Performance has unsaved edits (`performance.info` `unsaved`): the edited mark on Play's title (#531).
+    edited: bool,
 }
 
 /// The screen shown under the top bar.
@@ -159,7 +163,7 @@ pub enum Screen {
     Chain = 5,
     /// The sound chooser (sounds.rs), opened from the Part screen.
     Sounds = 6,
-    /// A plugin's parameter pages (params.rs), opened from the chain.
+    /// A plugin's parameter pages (params.rs), opened from the chain or Part Edit.
     Params = 7,
     /// The playing scene's setup (scene.rs), opened from Play's bar.
     Scene = 8,
@@ -182,14 +186,20 @@ pub enum Screen {
 }
 
 pub struct App {
-    /// The window this app is: 0 the main one, 1 the Settings window (settings_window.rs).
+    /// The window this app is: 0 the main one (Home's in multi-window mode), then each app's (windows.rs).
     id: usize,
-    /// A device's own shell: Settings is a screen in it, not a window.
-    on_device: bool,
     ui: slint::Weak<Shell>,
     client: Arc<Client<Request>>,
+    /// The engine's socket, and the way to the UI thread, for the apps' host (apps_glue.rs).
+    socket: PathBuf,
+    post: apps_glue::Post,
+    /// The host of apps that run as programs of their own, made when one is first asked for; dropped, it stops them.
+    #[cfg(unix)]
+    apps_host: Option<crate::apps::host::Host>,
     device_memory: u64,
     shown: Shown,
+    /// What the bar of the screen's knobs says now (issue #473), as last set: only a change is written.
+    knobs: Rc<slint::VecModel<SharedString>>,
     last_meters: Option<Instant>,
     /// The app last told to the engine as in front (apps.front).
     front: Option<&'static str>,
@@ -227,6 +237,8 @@ pub struct App {
     setlist: setlist::Screen,
     play: play::Screen,
     part: part::Screen,
+    /// Part Edit's chain column (#531), beside the Part screen and a plugin's page.
+    edit: crate::edit::Column,
     parts: parts::Screen,
     mixer: mixer::Screen,
     controls: controls::Screen,
@@ -257,6 +269,14 @@ pub struct App {
     piano_tap: slint::Timer,
     /// The graph as last read, for the playing keyboard's bands.
     last_graph: Value,
+    /// The control popup (issue #513): whether it is on (the Settings' "Control popup", on by default), the
+    /// first `controls.changed` after subscribing (it carries every control and must not pop up), and the timer
+    /// that hides the popup 1.5 s after the last move (the issue's number).
+    popup_on: bool,
+    popup_first: bool,
+    popup: slint::Timer,
+    /// Whether `controls.changed` is subscribed now.
+    subscribed_controls: bool,
     /// The profile's textEntry is onScreen: the keyboard shows its keys.
     text_on_screen: bool,
     /// Repeats Del, Left and Right while one is held.
@@ -265,6 +285,8 @@ pub struct App {
     play_from: Screen,
     /// Where the Part screen was opened from (Play or the Parts list), which Back returns to.
     part_from: Screen,
+    /// Where a plugin's page was opened from (the chain, or Part Edit), which Back returns to.
+    params_from: Screen,
     /// Asks for the meters while Play is shown, and only then.
     meters: slint::Timer,
     /// The open Performance's library ID (performance.info), which the setlist's slot playing is compared with.
@@ -282,6 +304,12 @@ pub struct App {
     bar_more: bool,
     /// The menu open is the bar's "More": a choice is an action of `bar_list`.
     bar_menu: bool,
+    /// The "+ Add" menu of Part Edit is open: what each of its choices adds.
+    edit_adds: Vec<crate::edit::Add>,
+    /// A plugin "+ Add" chose is being inserted: its node is chosen when the graph has it.
+    edit_adding: bool,
+    /// The plugins "+ Add" added, the latest first (shortcut: this session only, not kept across restarts).
+    recent_plugins: Vec<String>,
     bar_rows: Rc<VecModel<BarAction>>,
     /// Clears what the last action said.
     notice: slint::Timer,
@@ -301,21 +329,23 @@ enum Quit {
     Done,
 }
 
-/// The windows' apps: 0 is the main window's, 1 the Settings window's (settings_window.rs); each a client of the engine of its own.
-const WINDOWS: usize = 2;
+/// The windows' apps: 0 is the main window's, then each app window's (windows.rs); each a client of the engine of its own.
+const WINDOWS: usize = crate::windows::COUNT;
 
 thread_local! {
-    static APPS: [RefCell<Option<App>>; WINDOWS] = const { [RefCell::new(None), RefCell::new(None)] };
+    static APPS: [RefCell<Option<App>>; WINDOWS] = const { [const { RefCell::new(None) }; WINDOWS] };
     /// The app now running (what `with_app` set), for what it starts to run later: a timer, a thread's answer.
     static CURRENT: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Runs `f` on window `id`'s app, if it is made.
+/// Runs `f` on window `id`'s app, if it is made, and then shows the bar of what the screen's knobs do
+/// (issue #473) as the screen now stands.
 pub(crate) fn with_app(id: usize, f: impl FnOnce(&mut App)) {
     APPS.with(|a| {
         if let Some(app) = a[id].borrow_mut().as_mut() {
             let before = CURRENT.replace(id);
             f(app);
+            app.show_knobs();
             CURRENT.set(before);
         }
     })
@@ -332,6 +362,18 @@ pub(crate) fn later(f: impl Fn(&mut App) + 'static) -> impl FnMut() {
     move || with_app(id, &f)
 }
 
+/// The labels of a screen whose list scrolls: the up and down arrows above the first two knobs, and
+/// nothing above the rest, when the list is longer than its view; nothing at all when it fits.
+fn scroll_knobs(long: bool, count: usize) -> Vec<String> {
+    let mut labels = vec![String::new(); count];
+    if long {
+        for (i, arrow) in ["↑", "↓"].into_iter().enumerate().take(count) {
+            labels[i] = arrow.into();
+        }
+    }
+    labels
+}
+
 /// The Performance app's screens, which carry the top bar's actions (undo, redo, save).
 fn has_actions(screen: Screen) -> bool {
     matches!(screen, Screen::Play | Screen::Part | Screen::Parts | Screen::Mixer | Screen::Controls | Screen::Routing | Screen::Chain | Screen::Sounds | Screen::Params | Screen::Scene | Screen::Panel)
@@ -340,6 +382,11 @@ fn has_actions(screen: Screen) -> bool {
 /// The screens that follow levels and mutes moved live (controls.changed).
 fn live(screen: Screen) -> bool {
     matches!(screen, Screen::Play | Screen::Part | Screen::Parts | Screen::Mixer | Screen::Controls)
+}
+
+/// Whether `controls.changed` is subscribed: while a live screen shows, or while the control popup is on (issue #513).
+fn follows(screen: Screen, popup: bool) -> bool {
+    live(screen) || popup
 }
 
 /// Whether a request is the meters of a screen (its answer says whether a signal is there).
@@ -372,14 +419,21 @@ pub fn show_settings(ui: &Shell, settings: MeterSettings) {
 /// Starts the shell of window `id` on `ui`, a client of the engine's socket at `socket`. `post` takes each of the
 /// client's events, on its reader thread, to the UI thread, which hands it to `dispatch`.
 pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: impl Fn(Event<Request>) + Send + 'static) -> std::io::Result<()> {
-    let client = Client::start(socket, post)?;
+    let post: apps_glue::Post = Arc::new(std::sync::Mutex::new(Box::new(post)));
+    let to_ui = post.clone();
+    let client = Client::start(socket.clone(), move |e| apps_glue::post(&to_ui, e))?;
     ui.set_engine("connecting".into());
     let home = Home::new(&profile.apps, ui.get_home_columns().max(1) as usize);
     let tiles = Rc::new(VecModel::<TileData>::default());
     ui.global::<HomeState>().set_tiles(tiles.clone().into());
     ui.global::<HomeState>().on_tapped(move |i| with_app(id, |a| a.tap(i)));
     ui.global::<HomeState>().on_scrolled(move |first| with_app(id, |a| a.scroll_home(first)));
-    ui.global::<Bar>().on_home(move || with_app(id, |a| a.go(Screen::Home)));
+    // In an app's window Home is the window beside it, brought forward; the app window stays.
+    ui.global::<Bar>().on_home(move || {
+        if id == 0 || !crate::windows::front_home() {
+            with_app(id, |a| a.go(Screen::Home))
+        }
+    });
     let bar_rows = Rc::new(VecModel::<BarAction>::default());
     ui.global::<Bar>().set_actions(bar_rows.clone().into());
     ui.global::<Bar>().on_action(move |i| with_app(id, |a| a.bar_tap(i.max(0) as usize)));
@@ -388,6 +442,11 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<Bar>().on_pill_tapped(move || with_app(id, |a| a.bar_pill()));
     ui.global::<Bar>().on_back_tapped(move || with_app(id, |a| a.bar_back()));
     ui.on_key(move |text| key_in(id, &text));
+    ui.on_shortcut(move |text, shift| {
+        let mut taken = false;
+        with_app(id, |a| taken = a.shortcut(&text, shift));
+        taken
+    });
     ui.on_key_released(move |text| {
         with_app(id, |a| {
             let _ = a.on_piano(|p| p.typed(&text, false));
@@ -409,6 +468,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     lists.on_tapped_slot(move |i| with_app(id, |a| a.on_setlist(|s| s.tap_slot(i.max(0) as usize))));
     lists.on_tapped_stop(move |i| with_app(id, |a| a.on_setlist(|s| s.tap_stop(i.max(0) as usize))));
     lists.on_tapped_editor(move |i| with_app(id, |a| a.on_setlist(|s| s.tap_editor(i.max(0) as usize))));
+    lists.on_tapped_bank(move |i| with_app(id, |a| a.on_setlist(|s| s.tap_bank(i.max(0) as usize))));
     lists.on_resized(move || with_app(id, |a| a.on_setlist(setlist::Screen::shown)));
     lists.on_scrolled(move |offset| with_app(id, |a| a.on_setlist(|s| s.scroll_slots(offset.max(0) as usize))));
     let play = ui.global::<PlayState>();
@@ -438,6 +498,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             }
         })
     });
+    ui.global::<crate::EditState>().on_tapped(move |i| with_app(id, |a| a.edit_tap(i as usize)));
     let part = ui.global::<PartState>();
     part.on_tapped(move |i| with_app(id, |a| a.list_tap(i)));
     part.on_scrolled(move |first| with_app(id, |a| a.list_scroll_to(first)));
@@ -502,11 +563,19 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     notice.on_close(move || with_app(id, |a| a.notice_act(Action::Cancel(None))));
     notice.on_scrolled(move |first| with_app(id, |a| a.notice_scroll_to(first)));
     notice.on_resized(move || with_app(id, |a| a.notice_reshown()));
+    // A tap outside the control popup's card hides it at once (issue #513); the 1.5 s timer still runs.
+    ui.global::<crate::ControlPopupState>().on_dismiss(move || with_app(id, |a| a.hide_popup()));
     let grid = ui.global::<GridState>();
     grid.on_grab(move |t, part| with_app(id, |a| a.on_params(|p| p.grab(t, part))));
     grid.on_drag(move |t, part, n| with_app(id, |a| a.on_params(|p| p.drag(t, part, n))));
     grid.on_release(move |t| with_app(id, |a| a.on_params(|p| p.release(t))));
-    grid.on_tap(move |t, stop| with_app(id, |a| a.on_params(|p| p.tap(t, stop))));
+    grid.on_tap(move |t, stop| {
+        with_app(id, |a| {
+            a.edit_focus_pane(true); // a tile touched in Part Edit's pane: the dial goes there too (#531)
+            a.on_params(|p| p.tap(t, stop))
+        })
+    });
+    grid.on_wheel(move |t, by| with_app(id, |a| a.on_params(|p| p.wheel(t, by))));
     grid.on_choose(move |k| with_app(id, |a| a.on_params(|p| p.choose(k))));
     grid.on_show_page(move |k| with_app(id, |a| a.on_params(|p| p.show_page(k))));
     grid.on_show_tab(move |k| with_app(id, |a| a.on_params(|p| p.show_tab(k))));
@@ -536,9 +605,12 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     APPS.with(|a| {
         let mut app = App {
             id,
-            on_device: profile.on_device,
             ui: ui.as_weak(),
             client,
+            socket,
+            post,
+            #[cfg(unix)]
+            apps_host: None,
             device_memory: profile.memory,
             shown: Shown::default(),
             last_meters: None,
@@ -558,6 +630,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             watchdog: slint::Timer::default(),
             wait: wait_glue::Wait::default(),
             screen: Screen::Home,
+            knobs: Rc::new(slint::VecModel::default()),
             home,
             tiles,
             totals: nav::Totals::default(),
@@ -586,10 +659,16 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             piano: None,
             piano_tap: slint::Timer::default(),
             last_graph: Value::Null,
+            popup_on: crate::settings::control_popup(),
+            popup_first: false,
+            popup: slint::Timer::default(),
+            subscribed_controls: false,
             text_on_screen: profile.text_on_screen,
             repeat: slint::Timer::default(),
             play_from: Screen::Home,
             part_from: Screen::Play,
+            params_from: Screen::Chain,
+            edit: crate::edit::Column::default(),
             meters: slint::Timer::default(),
             performance_id: String::new(),
             performance_name: String::new(),
@@ -599,6 +678,9 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
             bar_at: None,
             bar_more: false,
             bar_menu: false,
+            edit_adds: Vec::new(),
+            edit_adding: false,
+            recent_plugins: Vec::new(),
             bar_rows,
             notice: slint::Timer::default(),
             saving: None,
@@ -611,6 +693,12 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
         app.routing.set_collapsed(crate::settings::routing_collapsed());
         app.play.offer_keyboard(profile.on_screen_keyboard, crate::settings::keyboard_hint_dismissed());
         app.play.knobs(profile.controls.clone());
+        // The bar of what the screen's knobs do (issue #473): the profile's count and edge, and the
+        // labels the first screen gives them.
+        let knobs = ui.global::<crate::ScreenKnobs>();
+        knobs.set_count(profile.screen_knobs.map_or(0, |k| k.count as i32));
+        knobs.set_edge(if profile.screen_knobs.is_some_and(|k| k.edge == crate::profile::Edge::Right) { crate::KnobEdge::Right } else { crate::KnobEdge::Bottom });
+        knobs.set_labels(app.knobs.clone().into());
         app.show_home();
         // What Oscairn opens to at start (the Settings' Start page): the splash over, Home as always
         // unless the choice says another screen. `go` sends nothing for Home, and what the others
@@ -629,6 +717,8 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
 /// One of the client's events, on the UI thread.
 /// The window was closed, or the desktop app asked this UI to end: ask about unsaved changes first.
 pub fn quit_requested() {
+    // The question is over Home's window, brought forward from behind the app windows.
+    crate::windows::front_home();
     with_app(0, |a| a.quit_requested())
 }
 
@@ -640,7 +730,9 @@ pub fn started() -> bool {
 
 /// The desktop app's engine has been given up (desktop.rs): the banner says so.
 pub fn engine_changed() {
-    with_app(0, |a| a.refresh_wait())
+    for id in 0..WINDOWS {
+        with_app(id, |a| a.refresh_wait())
+    }
 }
 
 /// Tests: the UI has been told to end.
@@ -659,9 +751,23 @@ pub fn dispatch_in(id: usize, event: Event<Request>) {
     with_app(id, |a| a.event(event))
 }
 
+/// App window `id` came to the front (brought forward, clicked): the engine is told its app is the one used last again, as
+/// the order it lets apps go in would otherwise be the order they were opened in.
+pub fn fronted(id: usize) {
+    with_app(id, |a| {
+        a.front = None;
+        a.front(crate::windows::app_of(a.screen));
+    })
+}
+
 /// Shows `screen` in window `id`.
 pub fn go_in(id: usize, screen: Screen) {
     with_app(id, |a| a.go(screen))
+}
+
+/// The screen window `id` shows, if its app is made.
+pub fn screen_in(id: usize) -> Option<Screen> {
+    APPS.with(|a| a.get(id).and_then(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.screen))))
 }
 
 /// A key typed on the computer's keyboard: text for the on-screen keyboard's field when it is open
@@ -674,6 +780,12 @@ pub fn key(text: &str) -> bool {
 /// A key typed in window `id`.
 pub fn key_in(id: usize, text: &str) -> bool {
     APPS.with(|a| a[id].borrow_mut().as_mut().is_some_and(|app| app.key(text)))
+}
+
+/// Tests: the bar of what the screen's knobs do shown again as the screen now stands.
+#[cfg(test)]
+pub fn knobs_again() {
+    with_app(0, |_| {})
 }
 
 /// Shows `screen` at once, with whatever state it has: for the tests of what every screen has in common.
@@ -738,7 +850,17 @@ pub fn resident_bytes() -> Option<u64> {
         // SAFETY: filled in whole when it returns its size; zeroed (a valid proc_taskinfo) otherwise.
         (n == size).then(|| unsafe { info.assume_init() }.pti_resident_size).filter(|&b| b > 0)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: fills in at most `cb` bytes of the counters, which are that size, for this process's pseudo-handle.
+        let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let read = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (read != 0).then_some(counters.WorkingSetSize as u64).filter(|&b| b > 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -785,8 +907,24 @@ impl App {
                 self.last_other = None;
                 self.pending_status = None;
                 self.totals.forget();
-                self.send(Request::Subscribe, "subscribe", json!({"topics": ["status", "graph.changed", "controllers", "record", "transport"]}));
+                // A new connection has no subscription; controls.changed joins the first one when it is followed
+                // (a live screen, or the control popup on, issue #513), and its first message is not shown.
+                self.subscribed_controls = follows(self.screen, self.popup_on);
+                self.popup_first = self.subscribed_controls;
+                let mut topics = vec!["graph.changed", "controllers", "record", "transport"];
+                // A hidden app window (on Home) does not follow the status; it does again when shown (`go`).
+                if self.id == 0 || self.screen != Screen::Home {
+                    topics.insert(0, "status");
+                }
+                if self.subscribed_controls {
+                    topics.push("controls.changed");
+                }
+                self.send(Request::Subscribe, "subscribe", json!({"topics": topics}));
                 self.send_view();
+                // A new connection (a window just made, an engine started again) is told the app in front afresh: an
+                // apps.front sent before it was dropped, and a new engine knows none.
+                self.front = None;
+                self.front(crate::windows::app_of(self.screen));
                 // The session's setup is the engine's, from the profile (docs/rust-ui.md, "Session
                 // setup"); only this UI's own memory is the UI's to send.
                 if let Some(bytes) = self.memory_override.or_else(resident_bytes) {
@@ -801,9 +939,6 @@ impl App {
                 self.send(Request::Library(true), "library.query", json!({"kind": "sound", "limit": 1}));
                 self.send(Request::LibraryApp(library::Request::Plugins), "packages.installed", json!({}));
                 self.on_setlist(setlist::Screen::connected);
-                if live(self.screen) {
-                    self.send(Request::Subscribe, "subscribe", json!({"topics": ["controls.changed"]}));
-                }
                 if has_actions(self.screen) {
                     self.ask(Request::History, "edit.history");
                 }
@@ -818,6 +953,7 @@ impl App {
             Event::Busy { method } => self.busy_with(method),
             Event::Notification { method, params } => match method.as_str() {
                 "status" => self.status(&params),
+                apps_glue::ANSWERED => self.app_answered(&params),
                 "engine.busy" => self.busy_over(),
                 "record" => {
                     self.on_recorder(recorder::Screen::changed);
@@ -870,11 +1006,14 @@ impl App {
                     self.on_parts(|p| p.controls(&params));
                     self.on_mixer(|m| m.controls(&params));
                     self.on_controls(|c| c.changed(&params));
+                    self.popup_changed(&params);
                 }
                 // Read always, so the totals stay current; acted on only by the screen shown.
                 "controllers" => {
                     self.wake_meters();
                     self.on_play(|p| p.controllers(&params)); // the control moved last, for Learn
+                    let shown = self.screen == Screen::Params;
+                    self.on_params(|p| p.controllers(&params, shown)); // the hollow handles of controls waiting to pick up (#545)
                     let actions = self.totals.read(&params["navigation"]);
                     // DEC and INC: on the Setlist (nothing over it) the bank before or after; elsewhere the move they always were.
                     match self.totals.take_steps() {
@@ -1063,6 +1202,10 @@ impl App {
                 return;
             }
             Request::Chain(r) => {
+                if let (chain::Request::Insert(node), Ok(_), true) = (&r, &result, self.edit_adding) {
+                    self.edit_adding = false;
+                    self.edit.want = Some((*node, String::new()));
+                }
                 if self.on_chain(|c| c.reply(r, result)) {
                     self.ask_performance();
                 }
@@ -1190,7 +1333,10 @@ impl App {
                 let name = self.performance_name.clone();
                 self.on_parts(|p| p.performance(&name));
                 self.follow();
-                self.show(|s| s.performance = topbar::performance(&r))
+                self.show(|s| {
+                    s.performance = topbar::performance(&r);
+                    s.edited = r["unsaved"] == true;
+                })
             }
             Request::Keys => {
                 if self.on_piano(|p| !p.status(&r)) == Some(true) {
@@ -1204,6 +1350,7 @@ impl App {
                 self.on_piano(|p| p.graph(&r));
                 self.on_play(|p| p.graph(&r));
                 self.on_part(|p| p.graph(&r));
+                self.edit_graph();
                 self.on_parts(|p| p.graph(&r));
                 self.on_mixer(|m| m.graph(&r));
                 self.on_controls(|c| c.graph(&r));
@@ -1243,6 +1390,54 @@ impl App {
         }
     }
 
+    /// The bar of what the screen's knobs do (issue #473): what the screen shown gives each of the
+    /// device's screen knobs, written only when it changed. A screen with no list and no parameters
+    /// leaves every knob blank; a knob with nothing to do is blank, never a dash.
+    fn show_knobs(&mut self) {
+        let Some(ui) = self.ui() else { return };
+        let count = ui.global::<crate::ScreenKnobs>().get_count().max(0) as usize;
+        let want: Vec<String> = match self.screen {
+            // The lists: the up and down arrows above the knobs that scroll them, nothing above the rest.
+            Screen::Library | Screen::Settings => {
+                let list = ui.global::<crate::PartState>();
+                scroll_knobs(list.get_total() * 1000 > list.get_rows_view(), count)
+            }
+            Screen::Setlist => {
+                // SetlistState.count is slots, rows-view thousandths of a row: compare rows, a grid row
+                // holding `columns` slots (setlist.slint's own `long`).
+                let list = ui.global::<crate::SetlistState>();
+                let across = if list.get_grid() { list.get_columns().max(1) } else { 1 };
+                let rows = (list.get_count().max(0) as usize).div_ceil(across as usize);
+                scroll_knobs(rows as i32 * 1000 > list.get_rows_view(), count)
+            }
+            Screen::Controls => {
+                // ControlsState.total is the content's height in pixels, as area-height is: the list is
+                // longer than the view when the content is taller than the area (controls.slint's own `long`).
+                let list = ui.global::<crate::ControlsState>();
+                scroll_knobs(list.get_total() as f32 > list.get_area_height(), count)
+            }
+            Screen::Params => self.params.knob_labels(count),
+            _ => vec![String::new(); count],
+        };
+        if self.knobs.row_count() == want.len() && (0..want.len()).all(|i| self.knobs.row_data(i).as_ref() == Some(&want[i].as_str().into())) {
+            return;
+        }
+        while self.knobs.row_count() > want.len() {
+            self.knobs.remove(self.knobs.row_count() - 1);
+        }
+        for (i, label) in want.into_iter().enumerate() {
+            let label: SharedString = label.into();
+            if self.knobs.row_data(i).as_ref() == Some(&label) {
+                continue;
+            }
+            if i < self.knobs.row_count() {
+                self.knobs.set_row_data(i, label);
+            } else {
+                self.knobs.push(label);
+            }
+        }
+    }
+
     /// Changes what the top bar shows and sets only what changed in the window.
     fn show(&mut self, change: impl FnOnce(&mut Shown)) {
         let mut next = self.shown.clone();
@@ -1252,6 +1447,9 @@ impl App {
         let was = &self.shown;
         if next.performance != was.performance {
             bar.set_performance(next.performance.as_str().into());
+        }
+        if next.edited != was.edited {
+            bar.set_edited(next.edited);
         }
         if next.scene != was.scene {
             bar.set_scene(next.scene.as_str().into());
@@ -1347,6 +1545,19 @@ impl App {
         nav::from_key(text).map(|a| self.act(a)).is_some()
     }
 
+    /// A key with Command held (Control off a Mac): Command-Z and Shift-Command-Z are the top bar's Undo and Redo, where the
+    /// screen shown offers them and they are enabled, as the JUCE window had them. True when taken.
+    fn shortcut(&mut self, text: &str, shift: bool) -> bool {
+        if !text.eq_ignore_ascii_case("z") {
+            return false;
+        }
+        let what = if shift { topbar::Do::Redo } else { topbar::Do::Undo };
+        if self.bar_list.iter().any(|a| a.what == what && a.enabled) {
+            self.bar_run(what);
+        }
+        true
+    }
+
     fn act(&mut self, action: Action) {
         if self.keyboard.is_some() {
             return self.keyboard_act(action);
@@ -1369,6 +1580,9 @@ impl App {
         }
         if self.bar_enter(action) {
             return;
+        }
+        if matches!(self.screen, Screen::Part | Screen::Params) && self.edit.has_focus() {
+            return self.edit_act(action);
         }
         match (self.screen, action) {
             (Screen::Home, _) => {
@@ -1435,6 +1649,70 @@ impl App {
         }));
     }
 
+    /// `controls.changed` for the control popup (issue #513): the first message after subscribing carries every
+    /// control and is not shown; after it, the last control that moved is shown with its name as the Controls
+    /// screen names it (graph.get's `controls`, else its id) and its value as that screen shows it (a whole
+    /// percent, src/row.rs `percent`), and the popup is hidden 1.5 s after the last move (the issue's number).
+    fn popup_changed(&mut self, params: &Value) {
+        if self.popup_first {
+            self.popup_first = false;
+            return;
+        }
+        if !self.popup_on {
+            return;
+        }
+        let Some(moved) = params["controls"].as_array().into_iter().flatten().last() else { return };
+        let Some(id) = moved["control"].as_u64() else { return };
+        let value = moved["value"].as_f64().unwrap_or(0.);
+        let name = self
+            .last_graph["controls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["id"].as_u64() == Some(id))
+            .and_then(|c| c["name"].as_str())
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| id.to_string(), String::from);
+        if let Some(ui) = self.ui() {
+            let state = ui.global::<crate::ControlPopupState>();
+            state.set_name(name.into());
+            state.set_value(value as f32);
+            state.set_text(crate::row::percent(value).into());
+            state.set_open(true);
+        }
+        // Hidden 1.5 s after the last move (the issue's number), never before.
+        self.popup.start(slint::TimerMode::SingleShot, Duration::from_millis(1500), later(|a| a.hide_popup()));
+    }
+
+    /// The control popup is hidden (its 1.5 s are up, or the Settings' switch turned it off).
+    fn hide_popup(&mut self) {
+        self.popup.stop();
+        if let Some(ui) = self.ui() {
+            ui.global::<crate::ControlPopupState>().set_open(false);
+        }
+    }
+
+    /// Whether `controls.changed` is subscribed now, asked again when the screen or the Settings' switch changed.
+    fn subscribe_controls(&mut self) {
+        self.set_controls_subscription(follows(self.screen, self.popup_on), false);
+    }
+
+    /// Subscribes to `controls.changed` (or ends it) when that is not what the engine has, or `fresh`: ends a
+    /// subscription and subscribes again, as the engine sends everything only on the first message after
+    /// subscribing. That first message is never shown by the popup.
+    fn set_controls_subscription(&mut self, want: bool, fresh: bool) {
+        if want == self.subscribed_controls && !(want && fresh) {
+            return;
+        }
+        if want && self.subscribed_controls {
+            self.send(Request::Subscribe, "unsubscribe", json!({"topics": ["controls.changed"]}));
+        }
+        self.subscribed_controls = want;
+        self.popup_first = want;
+        let method = if want { "subscribe" } else { "unsubscribe" };
+        self.send(Request::Subscribe, method, json!({"topics": ["controls.changed"]}));
+    }
+
     /// Whether the title is the Performance's name in a field (Play's): a stop of the bar's cursor, Save As New.
     fn pill_shown(&self) -> bool {
         self.screen == Screen::Play && !self.shown.performance.is_empty()
@@ -1483,7 +1761,7 @@ impl App {
                 parts.push(if s.scene.is_empty() { s.performance.clone() } else { format!("{}  ·  {}", s.performance, s.scene) });
             }
             Screen::Part => {
-                part(&mut parts, &self.part.name());
+                parts.push(self.edit.title(&self.last_graph));
                 parts.extend(self.part.menu_name().map(String::from));
             }
             Screen::Chain | Screen::Sounds => {
@@ -1508,9 +1786,10 @@ impl App {
                 }
             }
             Screen::Params => {
-                parts.push(self.chain.part_name());
-                parts.push("Insert effects".into());
-                parts.push(self.params.name().to_string());
+                parts.push(self.edit.title(&self.last_graph));
+                if !self.params.is_local() {
+                    parts.push(self.params.name().to_string());
+                }
             }
             Screen::Parts => parts.push("Parts".into()),
             Screen::Mixer => parts.extend(["Parts", "Mixer"].map(String::from)),
@@ -1531,7 +1810,8 @@ impl App {
             Screen::Routing => self.routing.bar_tools(),
             Screen::Mixer => self.mixer.bar_tools(),
             Screen::Panel => self.panel.bar_tools(),
-            Screen::Params => self.params.bar_tools(),
+            Screen::Part => self.edit.bar_tools(),
+            Screen::Params => self.params.bar_tools().into_iter().chain(self.edit.bar_tools()).collect(),
             Screen::Library => self.library.bar_tools(),
             Screen::Settings => self.settings.bar_tools(),
             Screen::Recorder => self.recorder.bar_tools(),
@@ -1631,7 +1911,7 @@ impl App {
         // stop after the buttons when some actions are menu-only (a menu of those).
         if self.bar_more || (self.bar_extra() && stop == lead + self.bar_visible()) {
             let all = self.bar_more;
-            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, ..menu::Item::choice(a.label.as_str(), i) }).collect();
+            let items = self.bar_list.iter().enumerate().filter(|(_, a)| all || a.menu_only).map(|(i, a)| menu::Item { enabled: a.enabled, ..menu::Item::choice(a.label.clone(), i) }).collect();
             self.bar_menu = true;
             return self.open_menu(self.screen, "More", items);
         }
@@ -1692,7 +1972,11 @@ impl App {
             Screen::Routing => self.on_routing(|r| r.tap_tool(i as i32)),
             Screen::Mixer => self.on_mixer(|m| m.bar_tool(i)),
             Screen::Panel => self.on_panel(|p| p.bar_tool(i)),
-            Screen::Params => self.params_act(|p| p.search_tap()),
+            Screen::Part => self.edit_tool(i),
+            Screen::Params => match i.checked_sub(self.params.bar_tools().len()) {
+                Some(i) => self.edit_tool(i),
+                None => self.params_act(|p| p.tool(i)),
+            },
             Screen::Library => self.library_act(|l| l.tool(i)),
             Screen::Settings => self.settings_act(|s| s.tool(i)),
             Screen::Recorder => self.recorder_act(|s| s.tool(i)),
@@ -1782,6 +2066,7 @@ impl App {
                     self.bar_do(at);
                 }
             }
+            Action::Reset => {}
             // Back in one step, as everywhere on a screen: the bar's Back and the device's back button do the same.
             Action::Cancel(_) => {
                 self.bar_back();
@@ -1872,7 +2157,7 @@ impl App {
     /// Whether `screen` shows lists, so a device's navigate controls navigate: Home's tiles and the Setlist's
     /// are; not where the knobs play what is shown (Play's knob row, a parameter page: its tiles by priority).
     fn shows_lists(&self, screen: Screen) -> bool {
-        screen != Screen::Params && !(screen == Screen::Play && self.play.plays_row())
+        (screen != Screen::Params || self.params.lists() || self.params.is_local()) && !(screen == Screen::Play && self.play.plays_row())
     }
 
     /// The panel's button lamps `screen` wants lit or off, by the panel map's control names ("dec", "inc"), while it
@@ -1945,13 +2230,24 @@ impl App {
         if self.screen == Screen::Part {
             self.show_bar();
         }
+        self.part_page();
         r
+    }
+
+    /// The PART page shown (#531): the part's settings given to it again, as they now are.
+    fn part_page(&mut self) {
+        if self.screen == Screen::Params && self.params.is_local() {
+            let (list, values, texts, edited) = self.part.page();
+            self.params.local(&list, &values, texts, edited, self.part.said());
+            self.show_bar();
+        }
     }
 
     /// A navigation action or tap for the Part screen, and where it takes the shell.
     fn part_act(&mut self, f: impl FnOnce(&mut part::Screen) -> part::Outcome) {
         match self.on_part(f) {
-            part::Outcome::Back => self.go(self.part_from),
+            part::Outcome::Back => self.edit_back(),
+            part::Outcome::Removed => self.go(self.part_from),
             part::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Part, &title, &text),
             part::Outcome::Chain => {
                 self.chain.open(self.part.id());
@@ -2110,6 +2406,9 @@ impl App {
                     self.show_bar();
                     return;
                 }
+                if !self.edit_adds.is_empty() {
+                    return self.edit_add(id);
+                }
                 if screen == Some(Screen::Setlist) {
                     self.on_setlist(|s| s.chosen(id));
                 }
@@ -2138,6 +2437,7 @@ impl App {
             Some(menu::Outcome::Close) => {
                 self.menu = None;
                 self.bar_menu = false;
+                self.edit_adds.clear();
             }
             _ => {}
         }
@@ -2250,27 +2550,52 @@ impl App {
     }
 
     pub(crate) fn on_params<R>(&mut self, f: impl FnOnce(&mut params::Screen) -> R) -> R {
+        let lists = self.params.lists();
         let r = f(&mut self.params);
+        if self.params.is_local() {
+            // The PART page asks the engine nothing: the values it set are the part's edits (part/page.rs).
+            let sets: Vec<(u32, f64)> = std::mem::take(&mut self.params.out)
+                .into_iter()
+                .filter(|o| o.0 == params::Request::Set)
+                .flat_map(|o| o.2["values"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| Some((v["param"].as_u64()? as u32, v["value"].as_f64()?)))
+                .collect();
+            if !sets.is_empty() {
+                self.part_act(|p| p.page_set(&sets));
+            }
+            if self.screen == Screen::Params {
+                self.show_bar();
+            }
+            return r;
+        }
         for (request, method, params) in std::mem::take(&mut self.params.out) {
             self.send(Request::Params(request), method, params);
         }
         if self.screen == Screen::Params {
+            // A layout file picked or left (read, the window resized, the view toggled): the knobs play or navigate.
+            if lists != self.params.lists() {
+                self.send_view();
+            }
             self.show_bar();
         }
         r
     }
 
+    /// A plugin's page, from the chain or Part Edit, which Back returns to.
+    fn open_params(&mut self, node: u64, name: &str, from: Screen) {
+        self.params_from = from;
+        self.params.open(node, name);
+        let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
+        self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
+        // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
+        self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
+        self.go(Screen::Params);
+    }
+
     fn chain_act(&mut self, f: impl FnOnce(&mut chain::Screen) -> chain::Outcome) {
         match self.on_chain(f) {
-            chain::Outcome::Back => self.go(Screen::Part),
-            chain::Outcome::Params(node, name) => {
-                self.params.open(node, &name);
-                let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
-                self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
-                // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
-                self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
-                self.go(Screen::Params);
-            }
+            chain::Outcome::Back => self.edit_chain_back(),
+            chain::Outcome::Params(node, name) => self.edit_open_node(node, &name, Screen::Chain),
             chain::Outcome::Routing(node) => {
                 self.routing.opened();
                 self.routing.choose_node(node);
@@ -2283,7 +2608,7 @@ impl App {
 
     fn sounds_act(&mut self, f: impl FnOnce(&mut sounds::Screen) -> sounds::Outcome) {
         match self.on_sounds(f) {
-            sounds::Outcome::Back => self.go(Screen::Part),
+            sounds::Outcome::Back => self.edit_show_chosen(),
             sounds::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Sounds, &title, &text),
             sounds::Outcome::Stay => {}
         }
@@ -2328,7 +2653,8 @@ impl App {
 
     fn params_act(&mut self, f: impl FnOnce(&mut params::Screen) -> params::Outcome) {
         match self.on_params(f) {
-            params::Outcome::Back => self.go(Screen::Chain),
+            params::Outcome::Back if self.params_from == Screen::Chain => self.go(Screen::Chain),
+            params::Outcome::Back => self.edit_back(),
             params::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Params, &title, &text),
             params::Outcome::Stay => {}
         }
@@ -2360,9 +2686,11 @@ impl App {
     fn go_back(&mut self) {
         match self.screen {
             Screen::Home => {}
+            Screen::Setlist if self.setlist.banks_open() => self.on_setlist(setlist::Screen::leave_banks),
             Screen::Setlist if self.setlist.editing() => self.on_setlist(setlist::Screen::back_editor),
             Screen::Setlist => self.go(Screen::Home),
             Screen::Play => self.go(self.play_from),
+            Screen::Part | Screen::Params if self.edit.has_focus() => self.go(self.part_from),
             Screen::Part => self.part_act(|p| p.back()),
             Screen::Parts => self.go(Screen::Play),
             Screen::Mixer | Screen::Controls | Screen::Routing | Screen::Panel => self.go(Screen::Parts),
@@ -2377,6 +2705,9 @@ impl App {
     }
 
     fn list_tap(&mut self, i: i32) {
+        if self.screen == Screen::Part {
+            self.edit_focus_pane(true);
+        }
         match self.screen {
             Screen::Part => self.part_act(|p| p.tap(i)),
             Screen::Chain => self.chain_act(|c| c.tap(i)),
@@ -2529,8 +2860,7 @@ impl App {
     /// A part selected in Play: its settings.
     fn open_part(&mut self, id: u32) {
         self.part_from = if matches!(self.screen, Screen::Parts | Screen::Routing) { self.screen } else { Screen::Play };
-        self.part.open(id);
-        self.go(Screen::Part);
+        self.edit_open(id);
     }
 
     /// Previous and Next show on Play while the Performance open is the setlist's slot playing.
@@ -2599,6 +2929,10 @@ impl App {
     }
 
     fn go(&mut self, screen: Screen) {
+        // Multi-window mode: another app's screen shows in that app's window.
+        if crate::windows::elsewhere(self.id, screen) {
+            return;
+        }
         self.close_piano();
         self.close_menu();
         self.close_notice();
@@ -2665,8 +2999,8 @@ impl App {
                 self.on_params(params::Screen::hidden);
                 self.send(Request::Subscribe, "unsubscribe", json!({"topics": ["params.changed"]}));
             }
-            if live(self.screen) && !live(screen) {
-                self.send(Request::Subscribe, "unsubscribe", json!({"topics": ["controls.changed"]}));
+            if !follows(screen, self.popup_on) {
+                self.set_controls_subscription(false, false);
             }
             if screen == Screen::Play && matches!(self.screen, Screen::Home | Screen::Setlist) {
                 self.play_from = self.screen;
@@ -2674,14 +3008,7 @@ impl App {
         }
         let was = self.screen;
         self.screen = screen;
-        self.front(match screen {
-            Screen::Setlist => Some("oscairn.setlist"),
-            Screen::Library => Some("oscairn.library"),
-            Screen::Settings => Some("oscairn.settings"),
-            Screen::Recorder => Some("oscairn.recordings"),
-            Screen::Home => None,
-            _ => Some("oscairn.performance"),
-        });
+        self.front(crate::windows::app_of(screen));
         if was != screen {
             self.light(screen, &[]); // the lamps the screen left lit go off
         }
@@ -2695,10 +3022,9 @@ impl App {
         if screen == Screen::Setlist {
             self.on_setlist(setlist::Screen::shown);
         }
-        if !live(was) && live(screen) {
-            // The first controls.changed after subscribing carries every level and mute.
-            self.send(Request::Subscribe, "subscribe", json!({"topics": ["controls.changed"]}));
-        }
+        // A live screen shown is subscribed afresh: the first controls.changed after subscribing carries every level
+        // and mute, which it shows from.
+        self.set_controls_subscription(follows(screen, self.popup_on), !live(was) && live(screen));
         if screen == Screen::Scene {
             self.on_scene(scene::Screen::shown);
         }
@@ -2733,6 +3059,8 @@ impl App {
         if screen == Screen::Library && was != Screen::Library {
             // The Setlist app's own state file, which says which setlist Add to setlist adds to.
             self.library.set_state_file(crate::settings::data_dir().map(|d| d.join("AppData/oscairn.setlist/state.json")));
+            // The apps and the choices made of them, read again each time: an app installed or a choice changed meanwhile.
+            self.library.apps = crate::apps::Registry::found();
             self.on_library(library::Screen::open);
             self.on_library(library::Screen::shown);
         }
@@ -2768,7 +3096,12 @@ impl App {
         if has_actions(screen) {
             self.ask(Request::History, "edit.history");
         }
-        // The Settings window's Back, its close box: the window goes away, the program stays.
+        // An app window hidden stops following the status (up to four a second), and follows it again when shown.
+        if self.id != 0 && (was == Screen::Home) != (screen == Screen::Home) {
+            let method = if screen == Screen::Home { "unsubscribe" } else { "subscribe" };
+            self.send(Request::Subscribe, method, json!({"topics": ["status"]}));
+        }
+        // An app window's Back from its first screen, its close box: the window goes away, the program stays.
         if self.id != 0 && screen == Screen::Home {
             if let Some(ui) = self.ui() {
                 let _ = ui.hide();
@@ -2778,8 +3111,8 @@ impl App {
 
     /// The app shown changed: the engine is told, once, so it lets go the one used longest ago first (RFC 0025).
     fn front(&mut self, app: Option<&'static str>) {
-        // The Settings window is beside the main window's app, not in front of it.
-        if let Some(id) = app.filter(|_| self.id == 0) {
+        // The Settings window is beside the app in front, not in front of it.
+        if let Some(id) = app.filter(|app| self.id == 0 || *app != "oscairn.settings") {
             if self.front != Some(id) {
                 self.front = Some(id);
                 self.send(Request::Front, "apps.front", json!({ "app": id }));
@@ -2793,8 +3126,6 @@ impl App {
             "oscairn.setlist" => self.go(Screen::Setlist),
             "oscairn.performance" => self.go(Screen::Play),
             "oscairn.library" => self.go(Screen::Library),
-            // On a computer Settings has a window of its own (settings_window.rs); a device has the screen.
-            "oscairn.settings" if self.id == 0 && !self.on_device && crate::settings_window::open() => {}
             "oscairn.settings" => self.go(Screen::Settings),
             "oscairn.recordings" => self.go(Screen::Recorder),
             _ => {}
