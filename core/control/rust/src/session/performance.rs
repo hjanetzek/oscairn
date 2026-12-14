@@ -785,6 +785,35 @@ mod tests {
     }
 
     #[test]
+    fn a_build_digest_leaves_hidden_files_out() {
+        let build = std::env::temp_dir().join(format!("oscairn-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&build);
+        let written = std::fs::create_dir_all(build.join("Contents"))
+            .and_then(|()| std::fs::write(build.join("Contents/plugin"), b"code"))
+            .and_then(|()| std::fs::write(build.join("b"), b"data"));
+        assert!(written.is_ok());
+        let before = bundle_digest(&build);
+        let hidden = std::fs::create_dir_all(build.join(".git")).and_then(|()| std::fs::write(build.join(".git/x"), b"y"));
+        let with_hidden = std::fs::write(build.join(".DS_Store"), b"z").and_then(|()| hidden).map(|()| bundle_digest(&build));
+        let changed = std::fs::write(build.join("b"), b"other").map(|()| bundle_digest(&build));
+        let _ = std::fs::remove_dir_all(&build);
+        // sha256("Contents/plugin\n" + sha256("code") + "\nb\n" + sha256("data") + "\n"), in std::filesystem::path's order
+        assert!(before.as_ref().is_ok_and(|d| d.len() == 64));
+        assert_eq!(with_hidden.ok(), Some(before.clone()));
+        assert!(changed.is_ok_and(|c| c != before));
+    }
+
+    #[test]
+    fn info_the_library_can_hold() {
+        let tags = |n: usize| PerformanceInfo { tags: (0..n).map(|i| i.to_string()).collect(), ..Default::default() };
+        assert!(check_info(&tags(32)).is_ok());
+        assert!(check_info(&tags(33)).is_err());
+        assert!(check_info(&PerformanceInfo { name: "x".repeat(256), color: "#a0B1c2".into(), ..Default::default() }).is_ok());
+        assert!(check_info(&PerformanceInfo { name: "x".repeat(257), ..Default::default() }).is_err());
+        assert!(check_info(&PerformanceInfo { color: "#a0b1cg".into(), ..Default::default() }).is_err());
+    }
+
+    #[test]
     fn roots_escape_and_back() {
         let folder = "a%b\tc\nd\re";
         assert_eq!(escape(folder), "a%25b%09c%0Ad%0De");
