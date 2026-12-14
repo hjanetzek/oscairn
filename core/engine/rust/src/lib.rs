@@ -13,7 +13,7 @@ mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
-mod math;
+pub mod math;
 pub mod graph;
 mod notes;
 #[cfg(feature = "package")]
@@ -223,6 +223,17 @@ pub unsafe extern "C" fn rust_core_route_live(route: *const NoteRoute) -> u32 {
 #[no_mangle]
 pub extern "C" fn rust_core_curve_shape(kind: u8, low: f64, high: f64, exponent: f64, value: f64) -> f64 {
     graph::ControlCurve { kind, low, high, exponent, ..Default::default() }.shape(value)
+}
+
+/// math.rs's pow and log for the C++ (note_zone.h's velocity curve, parts.cpp's zone intersection, transport.cpp's tempo ramp).
+#[no_mangle]
+pub extern "C" fn rust_core_pow(x: f64, y: f64) -> f64 {
+    math::pow(x, y)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_core_log(x: f64) -> f64 {
+    math::log(x)
 }
 
 /// # Safety

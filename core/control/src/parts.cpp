@@ -191,8 +191,8 @@ namespace oscairn
                 if(a.fixedVelocity > 0) { if(a.fixedVelocity < b.lowVelocity || a.fixedVelocity > b.highVelocity) continue; }
                 else
                 {
-                    z.lowVelocity = std::max(a.lowVelocity, std::pow(b.lowVelocity, 1 / a.curve));
-                    z.highVelocity = std::min(a.highVelocity, std::pow(b.highVelocity, 1 / a.curve));
+                    z.lowVelocity = std::max(a.lowVelocity, rust_core_pow(b.lowVelocity, 1 / a.curve));
+                    z.highVelocity = std::min(a.highVelocity, rust_core_pow(b.highVelocity, 1 / a.curve));
                 }
                 z.channels = a.channels & b.channels;
                 z.sources = a.sources & b.sources;
@@ -200,7 +200,7 @@ namespace oscairn
                 if(transpose < -127 || transpose > 127) continue;
                 z.transpose = int8_t(transpose);
                 if(b.fixedVelocity > 0) z.fixedVelocity = b.fixedVelocity;
-                else if(a.fixedVelocity > 0) z.fixedVelocity = std::pow(a.fixedVelocity, b.curve);
+                else if(a.fixedVelocity > 0) z.fixedVelocity = rust_core_pow(a.fixedVelocity, b.curve);
                 else z.curve = std::min(16.0, a.curve * b.curve); // the steepest one zone holds
                 if(a.highKey < b.lowKey - a.transpose || a.lowKey > b.highKey - a.transpose || z.lowKey > z.highKey || z.lowVelocity > z.highVelocity || !z.channels) continue;
                 if(z.valid()) out.push_back(z);
