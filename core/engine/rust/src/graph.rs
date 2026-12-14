@@ -117,6 +117,7 @@ struct Plan {
     notes: *mut Notes,
     steps: Vec<Step>,
     held: *mut Hold,
+    replacement: u64, // Graph::Plan::replacementSerial: a plan from publish_replacement differs from the one before
 }
 struct Step {
     host: Arc<Instance>,
@@ -190,6 +191,7 @@ pub struct Graph {
     hosts: BTreeMap<u32, Hosted>,
     removed: Vec<Arc<Instance>>, // plugins taken out that a plan may still play: serviced until let go
     next_id: u32,
+    replacement: u64, // Graph::replacementSerial_
     exchange: Arc<Exchange>,
 }
 
@@ -282,7 +284,7 @@ impl Graph {
             worker_budget_us,
             audio_cores: audio_cores as f32,
         };
-        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), removed: Vec::new(), next_id: 1, exchange }, audio))
+        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), removed: Vec::new(), next_id: 1, replacement: 0, exchange }, audio))
     }
 
     pub fn rate(&self) -> f64 {
@@ -496,6 +498,132 @@ impl Graph {
         }
     }
 
+    /// Graph::prepareReplacement: an empty graph like this one, its node IDs going on from here, built beside it and
+    /// published whole (publish_replacement). Its own plans go nowhere: it has no audio thread.
+    pub fn prepare_replacement(&self) -> Result<Graph, Refused> {
+        let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
+        next.next_id = self.next_id;
+        Ok(next)
+    }
+
+    /// The live gains' targets (Graph::liveGain for each slot), as the route edits freeze them.
+    fn live_gains(&self) -> [f32; LIVE_GAINS] {
+        std::array::from_fn(|i| f32::from_bits(self.exchange.live_target.get(i).map_or(1f32.to_bits(), |t| t.load(Relaxed))))
+    }
+
+    /// Graph::carryOver: each of `ids` taken from `current` as it is (its plugin, counters and meters), retiring, with
+    /// its routes (live gains frozen) and its note connections draining.
+    pub fn carry_over(&mut self, current: &Graph, ids: &std::collections::BTreeSet<u32>) -> Result<(), Refused> {
+        for id in ids {
+            if self.hosts.contains_key(id) {
+                return Err(Refused("a carried-over node ID is taken"));
+            }
+            if !current.hosts.contains_key(id) {
+                return Err(Refused("no such graph node"));
+            }
+        }
+        for id in ids {
+            let Some(mut node) = current.hosts.get(id).cloned() else { continue };
+            // Graph::setRetiring: counting starts afresh, not idle until it has been counted.
+            if !node.retiring {
+                node.retiring = true;
+                let activity = Activity::default();
+                activity.sounding.store(u32::MAX, Relaxed);
+                node.activity = Arc::new(activity);
+            }
+            self.hosts.insert(*id, node);
+        }
+        self.next_id = self.next_id.max(current.next_id); // a replacement prepared ahead: the current graph may have added since
+        let (list, live): (Vec<u32>, _) = (ids.iter().copied().collect(), current.live_gains());
+        // SAFETY: both graphs' tables, the lists read during the calls.
+        unsafe {
+            edit::carry_over(self.routes, current.routes, live.as_ptr(), list.as_ptr(), list.len() as u32);
+            edit_notes::carry_over(self.notes, current.notes, list.as_ptr(), list.len() as u32);
+        }
+        Ok(())
+    }
+
+    /// Graph::takeNotes: `node` here takes over `from`'s notes in `current`. The input's connection takes the old ledger
+    /// (with none, the held notes are released); a retiring source's connection comes along draining.
+    pub fn take_notes(&mut self, current: &Graph, from: u32, node: u32) {
+        let facts = self.facts();
+        // SAFETY: both graphs' tables and this graph's facts.
+        unsafe { edit_notes::take_notes(self.notes, &facts, current.notes, from, node) };
+    }
+
+    /// Graph::ringOut: `from`'s routes in `current` played through `node`'s ring-out port here; how many it could not.
+    pub fn ring_out(&mut self, current: &Graph, from: u32, node: u32) -> Result<usize, Refused> {
+        let (facts, live, mut lost) = (self.facts(), current.live_gains(), 0u64);
+        // SAFETY: both graphs' tables and this graph's facts.
+        refused(unsafe { edit::ring_out(self.routes, &facts, current.routes, live.as_ptr(), from, node, &mut lost) })?;
+        Ok(lost as usize)
+    }
+
+    /// Graph::fadeRoutes: the output routes from `nodes` (and from `ringing`'s ring-out ports) through live gain `slot`.
+    pub fn fade_routes(&mut self, nodes: &std::collections::BTreeSet<u32>, ringing: &std::collections::BTreeSet<u32>, slot: u8) {
+        let (a, b): (Vec<u32>, Vec<u32>) = (nodes.iter().copied().collect(), ringing.iter().copied().collect());
+        // SAFETY: this graph's table, the lists read during the call.
+        unsafe { edit::fade_routes(self.routes, a.as_ptr(), a.len() as u32, b.as_ptr(), b.len() as u32, slot) };
+    }
+    /// Graph::fadeFrom: what `nodes` feed the output through, faded by live gain `slot`.
+    pub fn fade_from(&mut self, nodes: &std::collections::BTreeSet<u32>, slot: u8) {
+        let (a, live): (Vec<u32>, _) = (nodes.iter().copied().collect(), self.live_gains());
+        // SAFETY: this graph's table, the list and gains read during the call.
+        unsafe { edit::fade_from(self.routes, a.as_ptr(), a.len() as u32, slot, live.as_ptr()) };
+    }
+    /// Graph::unfade: no route through live gain `slot` any more.
+    pub fn unfade(&mut self, slot: u8) {
+        // SAFETY: this graph's table.
+        unsafe { edit::unfade(self.routes, slot) };
+    }
+    /// Graph::dropRingOut: `node`'s ring-out routes gone (`older`: only the older pair's).
+    pub fn drop_ring_out(&mut self, node: u32, older: bool) {
+        // SAFETY: this graph's table.
+        unsafe { edit::drop_ring_out(self.routes, node, older) };
+    }
+    /// Graph::ringOutRoutes: how many routes leave `node`'s ring-out port.
+    pub fn ring_out_routes(&self, node: u32) -> usize {
+        // SAFETY: this graph's table.
+        unsafe { edit::ring_out_routes(self.routes, node) as usize }
+    }
+
+    /// Graph::publishReplacement: `next` compiled and published in one step, the audio thread taking it as a new
+    /// Performance (begin_block's true). `on_publish` runs between the compile and the swap, which cannot fail. The
+    /// plugins here that `next` does not hold go to the removed list; one carried over or taken over under another ID
+    /// stays in use, and listing it too would keep it alive for ever (collect frees at one owner). `next` is left with
+    /// this graph's old nodes and tables.
+    pub fn publish_replacement(&mut self, next: &mut Graph, on_publish: impl FnOnce()) -> Result<(), Refused> {
+        if next.rate != self.rate || next.max_frames != self.max_frames || next.output_channels != self.output_channels {
+            return Err(Refused("Replacement device layout mismatch"));
+        }
+        next.replacement = self.replacement + 1;
+        let plan = next.compile(false)?;
+        let staying: Vec<*const Instance> = next.hosts.values().map(|n| Arc::as_ptr(&n.host)).collect();
+        on_publish();
+        let gone = self.hosts.values().filter(|n| !staying.contains(&Arc::as_ptr(&n.host))).map(|n| n.host.clone());
+        self.removed.extend(gone.collect::<Vec<_>>());
+        std::mem::swap(&mut self.hosts, &mut next.hosts);
+        std::mem::swap(&mut self.routes, &mut next.routes);
+        std::mem::swap(&mut self.notes, &mut next.notes);
+        self.next_id = next.next_id;
+        self.replacement = next.replacement;
+        let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
+        if !old.is_null() {
+            // SAFETY: a plan the audio thread never took.
+            drop(unsafe { Box::from_raw(old) });
+        }
+        Ok(())
+    }
+
+    /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
+    /// C++ throws; its callers ask only of nodes there).
+    pub fn silent(&self, node: u32, quiet_frames: u64) -> bool {
+        self.hosts.get(&node).is_none_or(|n| {
+            let a = &n.activity;
+            a.sounding.load(Relaxed) == 0 && (a.asleep.load(Relaxed) || a.quiet.load(Relaxed) >= quiet_frames)
+        })
+    }
+
     /// Graph::compile, for what this graph holds so far.
     fn compile(&self, ramped: bool) -> Result<Box<Plan>, Refused> {
         let mut input = plan::Input {
@@ -576,7 +704,7 @@ impl Graph {
         // The ledgers first, so the plan frees them after what names them.
         // SAFETY: this graph's table.
         let held = unsafe { edit_notes::hold(self.notes) };
-        let mut plan = Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held });
+        let mut plan = Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement });
         let mut audio_steps = Vec::new();
         for s in &out.steps {
             let n = hosted(s.node)?;
@@ -937,8 +1065,8 @@ fn plugins(context: *mut c_void) -> oscairn_plugins {
 }
 
 impl GraphAudio {
-    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. Always false for now:
-    /// true would mean a replacement plan (a new Performance, the transport starts again), and none are made yet.
+    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True: it is a
+    /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
         let x = &*self.exchange;
         let (head, tail) = (x.head.load(Relaxed), x.tail.load(Acquire));
@@ -949,6 +1077,8 @@ impl GraphAudio {
         if plan.is_null() {
             return false;
         }
+        // SAFETY: plans this thread holds (Exchange's contract).
+        let replacement = unsafe { if self.current.is_null() { (*plan).replacement != 0 } else { (*self.current).replacement != (*plan).replacement } };
         if !self.current.is_null() {
             // SAFETY: two live plans, this thread's (Exchange's contract).
             unsafe {
@@ -968,7 +1098,7 @@ impl GraphAudio {
             x.head.store(head + 1, Release);
         }
         self.current = plan;
-        false
+        replacement
     }
 
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
