@@ -379,15 +379,22 @@ namespace
         if(auto t = file("index")) { const auto gz = storedGzip(*t); named("INDEX", gz); b.files["index/" + assets::sha256(gz) + ".json.gz"] = gz; }
         if(auto t = file("delta")) { const auto gz = storedGzip(*t); named("DELTA", gz); b.files["index/" + assets::sha256(gz) + ".delta.gz"] = gz; }
         if(auto t = file("revocations")) { named("REV", *t); b.files["revocations/" + assets::sha256(*t) + ".json"] = *t; }
+        // "rootSize", "sigSize", "keptSize": that file padded to so many bytes, spaces before its closing bracket (the limits' edges).
+        auto padded = [&](std::string t, const char* key) {
+            if(V n = detail::member(scenario, key); n && !t.empty() && t.size() < size_t(integer(n))) t.insert(t.size() - 1, size_t(integer(n)) - t.size(), ' ');
+            return t;
+        };
         if(auto t = file("root"))
         {
+            *t = padded(*t, "rootSize");
             b.files["repository.json"] = *t;
             vars.push_back({"$ROOTSIG", signing::sign(index, signing::indexMessage(*t))});
             vars.push_back({"$ROOTBYROOT", signing::sign(root, signing::indexMessage(*t))});
             b.files["repository.sig"] = "[{\"key\":\"" + index.publicKey + "\",\"signature\":\"" + signing::sign(index, signing::indexMessage(*t)) + "\"}]";
         }
         if(auto t = file("sig")) b.files["repository.sig"] = *t;
-        if(auto t = file("kept")) b.kept = *t;
+        if(b.files.count("repository.sig")) b.files["repository.sig"] = padded(b.files["repository.sig"], "sigSize");
+        if(auto t = file("kept")) b.kept = padded(*t, "keptSize");
         if(auto t = file("keptRevocations")) b.keptRevocations = *t;
         for(const char* list : {"trusted", "revoked", "expected"})
             for(V k : elements(detail::member(scenario, list)))
@@ -1347,6 +1354,11 @@ namespace
             for(const auto& v : std::vector<std::string>{key + " " + good + " ", key + " " + highS + " ", key + " " + good + " x", identity + " " + identity + std::string(64, '0') + " ",
                                  identity + " " + identity + std::string(64, '0') + " anything", key + " " + std::string(128, '0') + " ", std::string(64, 'f') + " " + good + " "})
                 out.push_back({"verify", "", v});
+            // Small-order R and non-canonical encodings: the identity as y = p + 1 and with its x sign bit set, as the key and as R.
+            const std::string identityHigh = "ee" + std::string(60, 'f') + "7f", identitySign = "01" + std::string(60, '0') + "80";
+            for(const auto& v : std::vector<std::string>{key + " " + identity + std::string(64, '0') + " ", identityHigh + " " + identity + std::string(64, '0') + " ", identity + " " + identityHigh + std::string(64, '0') + " ",
+                                 identitySign + " " + identity + std::string(64, '0') + " ", identity + " " + identitySign + std::string(64, '0') + " "})
+                out.push_back({"verify", "", v});
             const std::string one = "{\"key\":\"" + key + "\",\"signature\":\"" + good + "\"}";
             std::string many;
             for(int i = 0; i < 64; ++i) many += (i ? "," : "") + one;
@@ -1466,12 +1478,23 @@ namespace
                 {R"("common":{"size":20,"installed":40})", R"("common":null)"},
                 {R"("common":{"size":20,"installed":40})", R"("common":{"size":18446744073709551615,"installed":40})"},
                 {R"("clap":1)", R"("clap":0,"lv2":2)"},
+                // Each limit at its edge and one over: the revocation list's size (4 MiB).
+                {R"("size":"$REV_SIZE")", R"("size":4194304)"},
+                {R"("size":"$REV_SIZE")", R"("size":4194305)"},
             };
             for(const auto& [from, to] : changes)
             {
                 auto sc = repositorySeed();
                 if(sc.find(from) == std::string::npos) throw std::logic_error("no " + from + " in the repository seed");
                 replaceAll(sc, from, to);
+                out.push_back({"repository", "", sc});
+            }
+            // A version's pieces list at its limit (64 MiB) and one over, read from the whole index (no kept index).
+            for(const char* size : {"67108864", "67108865"})
+            {
+                auto sc = repositorySeed();
+                replaceAll(sc, R"("size":300})", std::string(R"("size":)") + size + "}");
+                replaceAll(sc, R"("cache":true})", R"("cache":false})");
                 out.push_back({"repository", "", sc});
             }
             // The kept revocation list: the same one (the folder's may then be gone), and another.
@@ -1482,6 +1505,14 @@ namespace
                 out.push_back({"repository", "", seed.substr(0, seed.size() - 1) + R"(,"keptRevocations":)" + listText + "}"});
                 out.push_back({"repository", "", seed.substr(0, seed.size() - 1) + R"(,"keptRevocations":{"x":1}})"});
             }
+            // The root (1 MiB), its signatures (64 KiB) and the kept index (256 MiB) at their limits and one byte over.
+            for(const auto& [key, most] : std::vector<std::pair<std::string, uint64_t>>{{"rootSize", 1u << 20}, {"sigSize", 64u << 10}, {"keptSize", 256ull << 20}})
+                for(const uint64_t n : {most, most + 1})
+                {
+                    auto sc = repositorySeed();
+                    replaceAll(sc, R"("cache":true})", R"("cache":true,")" + key + "\":" + std::to_string(n) + "}");
+                    out.push_back({"repository", "", sc});
+                }
             // The web: the root and index from the base, the index from a mirror when the base lacks it, a server error
             // asked again, a file too large, the base unreachable, the clock not known; blobs resumed, from mirrors in turn.
             const auto web = [&](const std::string& answers, const std::string& extra = "") {
