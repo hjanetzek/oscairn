@@ -735,7 +735,12 @@ namespace
     void setTime(const fs::path& f, int64_t seconds)
     {
         const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        fs::last_write_time(f, std::chrono::file_clock::from_sys(std::chrono::sys_seconds{std::chrono::seconds{seconds < 0 ? now + seconds : seconds}}));
+        const std::chrono::sys_seconds at{std::chrono::seconds{seconds < 0 ? now + seconds : seconds}};
+#ifdef _MSC_VER
+        fs::last_write_time(f, std::chrono::clock_cast<std::chrono::file_clock>(at)); // MSVC's file_clock has no from_sys
+#else
+        fs::last_write_time(f, std::chrono::file_clock::from_sys(at));
+#endif
     }
     long ownPid()
     {
