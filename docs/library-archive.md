@@ -47,7 +47,8 @@ plugins list goes in once, by its hash, whatever [asset library](#asset-packages
 library's files are kept out; every sample and waveform of the sample pack types they list goes
 in by its id, a waveform with the samples it names ([below](#samples-and-waveforms)). The license texts of each asset
 library whose files go in go with them, under `Licenses/<library ID>/`. Each plugin they use goes in with every build there is:
-this device's from its `pathHint` while that build still has the document's locked digest, else
+this device's from its `pathHint` while that build still has the document's locked digest (the exported
+documents give each `pathHint` as the build's name alone), else
 from the plugin store, and the store's builds for other platforms (installed from archives, or
 added with `plugins.addBuild`). Only CLAP plugins go in: LV2 plugins are installed on each device (many need libraries
 outside their bundles), so an LV2 plugin, like one not on this device, is left out, and
