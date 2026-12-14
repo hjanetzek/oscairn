@@ -816,8 +816,10 @@ socket (RFC 0022 step 6).
 An app's connections share one budget, by app id, on both threads that read requests (the
 control thread and the helper that answers during a long request). Trusted clients have none.
 A line costs one token per request in it (a batch, one each) from a bucket for every request,
-and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
-installs) cost one from a second, smaller bucket too. A request without room is answered at
+and expensive ones cost one from a second, smaller bucket too. Every method is expensive
+(plugin loading, Performances and takes, files read or written, graph commits, snapshots) but
+those listed as cheap (`cheapMethods` in `local_socket.cpp`: reading what is in memory, playing,
+values, meters and the apps relay), so a method added later is held until it is listed. A request without room is answered at
 once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
 than the expensive bucket holds, which can never run), and is not run; a notification
 without room is dropped. An app refused continually for 3 seconds has every connection closed,

@@ -93,11 +93,27 @@ namespace oscairn
         constexpr double appRate=500,appBurst=500;           // requests a second, and what it may spend at once
         constexpr double costlyRate=4,costlyBurst=16;        // expensive requests (below)
         constexpr uint64_t appFlood=3000000000,appFloodGap=1000000000; // ns: refused this long, a refusal each within a gap of the last
-        const std::set<std::string> costly{"graph.commit","graph.add","graph.replace","sounds.prepare","parts.loadSound","parts.fromSound","state.save",
-            "library.install","library.uninstall","library.save","library.load","library.delete","library.copy","library.edit","library.rescan","library.export","library.exportLibrary",
-            "library.addFolder","library.removeFolder","setlists.save","performance.save","performance.load","performance.reload","performance.prepare","performance.import","performance.export",
-            "assets.import","assets.register","assets.uninstall","plugins.addBuild","record.export","versions.move","packages.install","packages.uninstall",
-            "parts.saveSound","parts.useVersion"};
+        // What an app may ask at the full rate: reading what is in memory, playing, values, meters and the apps relay (bounded
+        // apart, below). Every other method is expensive (plugins loaded or opened, files read or written, the graph built
+        // again, a snapshot taken), so a method added later is held until it is listed here.
+        const std::set<std::string,std::less<>> cheapMethods{
+            "session.hello","session.status","subscribe","unsubscribe","hardware.capabilities",
+            "apps.connect","apps.request","apps.answer","apps.pong","apps.front","memory.reserve","memory.unreserve",
+            "notes.send","notes.controller","notes.panic","transport.set","transport.get","scenes.select","controls.set","pads.play","pads.pressure",
+            "graph.get","params.list","params.get","params.text","params.set","params.gesture","pads.get","pads.set","input.get","input.set",
+            "assignments.get","assignments.controls","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp",
+            "harmony.get","harmony.set","parts.meters","wires.meters","sounds.get","sounds.discard","effects.resources","state.info","window.info",
+            "properties.list","properties.get","properties.request","edit.history","settings.keepTempo",
+            "graph.remove","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.enable","graph.role","master.set", // staged until graph.commit, or a value
+            "parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","parts.midiOut","parts.lane",
+            "wires.enable","wires.mix","wires.zones",
+            "scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched",
+            "controls.add","controls.remove","controls.name","controls.targets","controls.source",
+            "library.query","library.types","library.folders","library.libraries","setlists.get","performance.info",
+            "audition.get","record.get","record.takes","record.storage","record.exportJob","record.exportCancel","assets.libraries","versions.job","versions.moves",
+            "controllers.get","controllers.view","controllers.inputs","panel.lamps",
+            "trust.list","keys.list","plugins.list","packages.job","packages.installed","packages.preinstalled","packages.repositories",
+            "memory.state","memory.lock","memory.unlock","engine.timing"};
         const std::set<std::string> duringLoad{"session.status","parts.meters","wires.meters","notes.send","notes.panic","subscribe","unsubscribe"};
     }
 
@@ -328,7 +344,7 @@ namespace oscairn
             double cheap=1,dear=0;std::vector<const json_value_s*> asked;
             Document doc(nullptr,&std::free);
             if(detail::jsonPreflight(line,JsonRpc::maxDepth).empty())doc.reset(json_parse(line.data(),line.size()));
-            auto count=[&](const json_value_s* r){asked.push_back(r);dear+=r->type==json_type_object && costly.count(methodOf(r));};
+            auto count=[&](const json_value_s* r){asked.push_back(r);dear+=r->type==json_type_object && !cheapMethods.contains(methodOf(r));};
             if(doc && doc->type==json_type_object)count(doc.get());
             else if(doc && doc->type==json_type_array)
             {
