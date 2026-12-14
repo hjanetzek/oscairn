@@ -766,9 +766,11 @@ mod tests {
     fn a_device_rule_compiles_its_regex_once() {
         let compiles = || COMPILES.with(|c| c.get());
         let r = rule(USB_NAMED, REGEX, "^key");
+        let endpoints = [usb("KeyStep"), MidiEndpoint { source: 4, ..usb("KeyStep 2") }];
         let before = compiles();
         assert!(r.valid());
-        assert!(r.matches(&usb("KeyStep")));
+        // Both inputs resolve through the same compiled pattern, as a part's inputZones does.
+        assert_eq!(resolve_devices(std::slice::from_ref(&r), &endpoints), 1 << 3 | 1 << 4);
         assert!(r.matches(&usb("KeyStep")));
         assert!(!r.matches(&usb("Other")));
         assert_eq!(compiles() - before, 1, "the pattern is compiled once, not on every check and match");
