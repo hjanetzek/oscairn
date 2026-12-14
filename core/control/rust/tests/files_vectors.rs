@@ -397,7 +397,9 @@ fn listing(folder: &Path) -> String {
                 walk(base, &p, out);
             } else if p.is_file() {
                 let rel = p.strip_prefix(base).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-                out.push(format!("{rel} {}", sha(&std::fs::read(&p).unwrap())));
+                // The cached index names this build's platform: hash it with the placeholders, so every runner records the same.
+                let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).replace(&oscairn_package::rules::platform(), "$PLATFORM").replace(&other_platform(), "$OTHERPLATFORM");
+                out.push(format!("{rel} {}", sha(text.as_bytes())));
             }
         }
     }
@@ -498,7 +500,13 @@ fn repository_run(input: &[u8], on_web: bool, scratch: &Path) -> String {
         repository::set_transport(None);
     }
     std::env::remove_var("OSCAIRN_TIME");
-    let log = log.lock().unwrap().clone();
+    // The index file is named by the hash of its bytes, which hold this build's platform: log it as "$INDEX_SHA", so every runner records the same.
+    let mut log = log.lock().unwrap().clone();
+    for (k, v) in &b.vars {
+        if k == "$INDEX_SHA" {
+            log = log.replace(v, k);
+        }
+    }
     placeless(scratch, format!("rootKey {}\nname {}\n{out}\ncache:{}{log}", seen.root_key, quote(&seen.name), listing(&cache)))
 }
 
