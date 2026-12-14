@@ -381,7 +381,7 @@ impl Session {
         &self.parts
     }
 
-    fn find_part(&self, id: u32) -> Result<&Part, String> {
+    pub(super) fn find_part(&self, id: u32) -> Result<&Part, String> {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
@@ -415,12 +415,13 @@ impl Session {
     }
 
     /// Session::removePart: the part and its own wires; its plugins stay in the graph.
-    // shortcut: no controls, scenes, buses or sends yet to take the part out of; they come with their sections.
+    // shortcut: no buses or sends yet to take the part out of; they come with their sections.
     pub fn remove_part(&mut self, id: u32) -> Result<(), String> {
         self.find_part(id)?;
         self.edit_wires(|s| {
             s.parts.retain(|p| p.id != id);
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
+            s.forget_part_controls(id); // its controls go with it, and every target on them
             s.scenes.forget_part(id);
             s.build_parts()
         })
@@ -750,6 +751,7 @@ impl Session {
                 self.graph.connect_notes(from, to, &zones).map_err(|r| r.0.to_owned())?;
             }
         }
+        self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once
         self.tell_active_outputs();
         Ok(())
