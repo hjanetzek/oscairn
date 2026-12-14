@@ -105,7 +105,8 @@ fn run_helper(helper: &Path, binary: &Path, timeout: Duration) -> Result<Vec<u8>
     // with the scanner's port (RFC 0041 step 9).
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command.arg("--worker").arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("Cannot launch the scanner helper: {e}"))?;
+    command.arg("--worker").arg(binary).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = crate::apps::spawn(&mut command).map_err(|e| format!("Cannot launch the scanner helper: {e}"))?;
     // The write end of its stdin stays here: the helper ends itself if this process dies.
     let _life = child.stdin.take();
     let mut out = child.stdout.take().ok_or("no pipe")?;

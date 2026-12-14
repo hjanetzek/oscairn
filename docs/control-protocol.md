@@ -745,7 +745,7 @@ transport (other transports answer "Method not found"), and are not in `session.
 capabilities.
 
 - `apps.connect {app, permissions?}` makes a connection for the app named (1 to 128 letters,
-  digits, `.`, `-` and `_`) and answers `{app}` with the other end of it as a descriptor riding
+  digits, `.`, `-` and `_`) and answers `{app, connection}` with the other end of it as a descriptor riding
   on the reply (`SCM_RIGHTS`); `LocalClient::takeDescriptor()` gives it, close-on-exec. The
   caller becomes the app's *host* (the shell), and the connection the app's *main* one, held to
   `permissions` (below; none when left out), which the shell takes from the app's manifest. On
@@ -764,7 +764,8 @@ capabilities.
   connection that closes is answered with a cancel.
 - `apps.ping {ping}` goes to each app's main connection once a second; its client library
   answers `apps.pong {ping}` from the app's main thread. Its host gets `apps.status {apps:
-  [{app, silent}]}` once a second, `silent` being the milliseconds since the oldest ping it
+  [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
+  answered for the app's main connection (an app started again has a new one), `silent` the milliseconds since the oldest ping it
   has not answered (0 when none).
 
 Arguments and results are strings of at most 16 KiB. Notifications addressed to a connection
