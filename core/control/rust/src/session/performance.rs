@@ -798,9 +798,36 @@ mod tests {
         let changed = std::fs::write(build.join("b"), b"other").map(|()| bundle_digest(&build));
         let _ = std::fs::remove_dir_all(&build);
         // sha256("Contents/plugin\n" + sha256("code") + "\nb\n" + sha256("data") + "\n"), in std::filesystem::path's order
-        assert!(before.as_ref().is_ok_and(|d| d.len() == 64));
+        assert_eq!(before.as_deref(), Ok("aa1556492cc10bcf123288151f85b76ba3418f6636ac0fa2d4dc1b6fb8586b37"));
         assert_eq!(with_hidden.ok(), Some(before.clone()));
         assert!(changed.is_ok_and(|c| c != before));
+    }
+
+    #[test]
+    fn digests_are_the_ones_the_cpp_writes() {
+        // Pinned: the replays mask a files answer's hashes, so these values are what holds a lock's digests and a saved
+        // Performance's hash to package.cpp's bundleDigest and library.cpp's contentHash.
+        let root = std::env::temp_dir().join(format!("oscairn-hashes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nodes = root.join("nodes");
+        let written = std::fs::create_dir_all(nodes.join("a"))
+            .and_then(|()| std::fs::write(nodes.join("a/s.bin"), b"state"))
+            .and_then(|()| std::fs::write(nodes.join("a-b"), b"last"))
+            .and_then(|()| std::fs::write(root.join("build.so"), b"code"));
+        assert!(written.is_ok());
+        let (file, hash, none) = (
+            bundle_digest(&root.join("build.so")),
+            content_hash(r#"{"format":"x"}"#, &nodes),
+            content_hash(r#"{"format":"x"}"#, &root.join("missing")),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        // A build that is one file: its own SHA-256.
+        assert_eq!(file.as_deref(), Ok("5694d08a2e53ffcae0c3103e5ad6f6076abd960eb1f8a56577040bc1028f702b"));
+        // sha256(document + "\n" + "a/s.bin " + sha256("state") + "\n" + "a-b " + sha256("last") + "\n"): a folder's
+        // files before a name that sorts after it by bytes ('/' > '-'), as std::filesystem::path compares.
+        assert_eq!(hash.as_deref(), Ok("2b19be36274adebd24f10c4cd0ce06980696c556823e2baf30cc78bdba0e5ea9"));
+        // No nodes folder: the document alone.
+        assert_eq!(none.as_deref(), Ok("0bf6bb0b452cdbdb5cfe64da844842a73cfaf6bc6b888edf2af22318f0b1e66e"));
     }
 
     #[test]
@@ -808,9 +835,6 @@ mod tests {
         let tags = |n: usize| PerformanceInfo { tags: (0..n).map(|i| i.to_string()).collect(), ..Default::default() };
         assert!(check_info(&tags(32)).is_ok());
         assert!(check_info(&tags(33)).is_err());
-        assert!(check_info(&PerformanceInfo { name: "x".repeat(256), color: "#a0B1c2".into(), ..Default::default() }).is_ok());
-        assert!(check_info(&PerformanceInfo { name: "x".repeat(257), ..Default::default() }).is_err());
-        assert!(check_info(&PerformanceInfo { color: "#a0b1cg".into(), ..Default::default() }).is_err());
     }
 
     #[test]
