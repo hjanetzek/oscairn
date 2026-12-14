@@ -53,3 +53,7 @@
 3< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"record.export takes no file path from an app","data":{"permissions":[]}}}
 3> {"jsonrpc":"2.0","id":2,"method":"library.removeFolder","params":{"folder":"/tmp"}}
 3< {"jsonrpc":"2.0","id":2,"error":{"code":-32008,"message":"library.removeFolder takes no file path from an app","data":{"permissions":[]}}}
+# An app with the system permission sets the device's repositories by web address only, never a folder's path.
+4! restrict 8
+4> {"jsonrpc":"2.0","id":1,"method":"packages.setDeviceRepositories","params":{"repositories":[{"address":"https://example.org/r","key":"x"},{"address":"/tmp/r","key":"x"}]}}
+4< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"packages.setDeviceRepositories takes no file path from an app","data":{"permissions":[]}}}

@@ -392,8 +392,15 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     let web = method.starts_with("packages.") && (text.starts_with("https://") || text.starts_with("http://"));
     let preset = method == "sounds.prepare" && p.member("preset").is_some(); // a preset's URI may name a file
     let path_type = method == "properties.set" && matches!(p.member("value").and_then(|v| v.member("type")), Some(Value::String(t)) if t == "path");
+    // packages.setDeviceRepositories names its repositories in a list: each address a web one, never a folder's path.
+    let folder_repository = method == "packages.setDeviceRepositories"
+        && matches!(p.member("repositories"), Some(Value::Array(list)) if list.iter().any(|r| match r.member("address") {
+            Some(Value::String(a)) => !(a.starts_with("https://") || a.starts_with("http://")),
+            Some(_) => true,
+            None => false,
+        }));
     let in_library = if let Some(Value::Array(_)) = v { listed.iter().all(|m| session.in_library(m)) } else { reads && session.in_library(text) };
-    if (v.is_some() && !web && !in_library) || preset || path_type {
+    if (v.is_some() && !web && !in_library) || preset || folder_repository || path_type {
         return Err(Failure::with_data(-32008, format!("{method} takes no file path from an app"), r#"{"permissions":[]}"#));
     }
     Ok(())
