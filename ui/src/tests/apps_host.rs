@@ -462,13 +462,13 @@ fn an_app_over_its_memory_maximum_for_3_s_is_stopped() {
         return;
     }
     let script = r#"#!/usr/bin/env python3
-import os, resource, time
+import os, resource, subprocess, sys, time
 data = os.environ["OSCAIRN_APP_DATA"]
 open(os.path.join(data, "rlimit"), "w").write(str(resource.getrlimit(resource.RLIMIT_AS)[0]))
-b = b"x" * (120 << 20)  # a spike of a second
-time.sleep(1)
-del b
-time.sleep(1.5)
+# A spike of a second, in a process of its group that then ends: memory freed in this one may stay counted (macOS
+# keeps a freed large block) or come back uncounted (a block marked reusable), so neither spike nor hold would be true.
+subprocess.run([sys.executable, "-c", "import time; b = b'x' * (120 << 20); time.sleep(1)"], check=True)
+time.sleep(0.5)
 open(os.path.join(data, "held"), "w").write("")
 b = b"x" * (120 << 20)  # for good
 time.sleep(60)
