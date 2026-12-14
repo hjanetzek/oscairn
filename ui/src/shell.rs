@@ -1196,6 +1196,14 @@ impl App {
                 return;
             }
             Request::Parts(r) => {
+                // Part Edit's tiles draw the meters the Parts list asks: its column takes them too.
+                if matches!(r, parts::Request::Meters) && self.part_edit_shown() {
+                    if let Ok(answer) = &result {
+                        if self.edit.meters(answer) {
+                            self.edit_shown();
+                        }
+                    }
+                }
                 if self.on_parts(|p| p.reply(r, result)) {
                     self.ask_performance();
                 }
@@ -2877,11 +2885,18 @@ impl App {
         self.meters.start(slint::TimerMode::Repeated, every, later(|a| a.poll_meters()));
     }
 
+    /// Part Edit's chain column is drawn: the Part screen or a plugin's page with the part's tiles (shell.slint's
+    /// `part-edit`).
+    fn part_edit_shown(&self) -> bool {
+        matches!(self.screen, Screen::Part | Screen::Params) && !self.edit.tiles.is_empty()
+    }
+
     /// Whether the screen shown draws meters.
     fn meters_shown(&self) -> bool {
         match self.screen {
             Screen::Play | Screen::Parts | Screen::Mixer => true,
             Screen::Routing => self.routing.metering(),
+            Screen::Part | Screen::Params => self.part_edit_shown(),
             _ => false,
         }
     }
@@ -2920,6 +2935,10 @@ impl App {
                 self.send(Request::Mixer(mixer::Request::Meters), "parts.meters", json!({}));
             }
         } else if self.screen == Screen::Parts {
+            if self.client.waiting(|r| matches!(r, Request::Parts(parts::Request::Meters))).is_none() {
+                self.send(Request::Parts(parts::Request::Meters), "parts.meters", json!({}));
+            }
+        } else if self.part_edit_shown() {
             if self.client.waiting(|r| matches!(r, Request::Parts(parts::Request::Meters))).is_none() {
                 self.send(Request::Parts(parts::Request::Meters), "parts.meters", json!({}));
             }
@@ -2964,7 +2983,7 @@ impl App {
             if self.screen == Screen::Play {
                 self.play.hidden();
             }
-            if matches!(self.screen, Screen::Play | Screen::Parts | Screen::Mixer) {
+            if matches!(self.screen, Screen::Play | Screen::Parts | Screen::Mixer | Screen::Part | Screen::Params) {
                 self.meters.stop();
             }
             if self.screen == Screen::Parts {
@@ -3085,6 +3104,10 @@ impl App {
             self.send(Request::Part(part::Request::Status), "session.status", json!({}));
             self.send(Request::Part(part::Request::Harmony), "harmony.get", json!({}));
             self.on_part(part::Screen::shown);
+        }
+        // Part Edit's tiles' level bars: the same meters the Parts list asks, at the Mixer's rate.
+        if self.part_edit_shown() && !self.meters.running() {
+            self.start_meters(crate::edit::METER_INTERVAL);
         }
         if was != Screen::Play && screen == Screen::Play {
             self.ask_performance();
