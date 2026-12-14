@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Oscairn's UI in Rust (docs/rust-ui.md):
-//!   oscairn-ui [--profile ID|FILE] [--socket PATH] [--plugins DIR] [--play] [the engine's audio options]
+//!   oscairn-ui [--profile ID|FILE] [--socket PATH] [--plugins DIR] [--play] [--single-window] [the engine's audio options]
 //!   oscairn-ui --version
 //! The profile: a built-in's id or a file (else OSCAIRN_PROFILE; else this computer's). The
 //! engine's control socket: PATH, else /run/oscairn/engine.sock (a device's engine-only start).
 //! On a computer (a profile that is not a device's, no --socket) this is the desktop app: it starts the
 //! engine beside it, keeps it running and stops it on quit (desktop.rs); --plugins, --play and the audio
-//! options (`oscairn-engine --help`) are the engine's.
+//! options (`oscairn-engine --help`) are the engine's. A computer opens Home in a window of its own and each app in another
+//! (windows.rs); `--single-window` keeps everything as screens in one window, as a device does.
 //! `--no-window` (tests): the same with no window; it ends with SIGTERM, SIGINT or SIGUSR1 (Windows: its stop event,
 //! desktop::windows) (status 0), or 1 when the engine is given up.
 //! It never ends because the engine is slow or gone: it says so and waits.
@@ -58,11 +59,11 @@ mod settings_controllers;
 mod settings_keys;
 mod settings_available;
 mod settings_installed;
-mod settings_window;
 mod settings_look;
 mod settings_repos;
 mod shell;
 mod theme;
+mod windows;
 mod topbar;
 mod views;
 mod wires;
@@ -100,6 +101,9 @@ fn main() -> Result<(), slint::PlatformError> {
         std::env::set_var("SLINT_SCALE_FACTOR", profile.scale.to_string());
     }
     let ui = Shell::new()?;
+    if !profile.on_device {
+        windows::dress(&ui, "Oscairn");
+    }
     let places = theme::Places::found();
     theme::attach(&ui);
     ui.global::<crate::Theme>().set_touch_primary(profile.touch_primary);
@@ -165,7 +169,9 @@ fn main() -> Result<(), slint::PlatformError> {
             socket
         }
     };
-    settings_window::set_up(socket.clone(), &profile);
+    if !args.iter().any(|a| a == "--single-window") {
+        windows::set_up(socket.clone(), &profile, &ui);
+    }
     shell::start(0, &ui, socket, &profile, post).map_err(|e| slint::PlatformError::Other(e.to_string()))?;
     let result = ui.run();
     #[cfg(unix)]

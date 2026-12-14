@@ -185,10 +185,8 @@ pub enum Screen {
 }
 
 pub struct App {
-    /// The window this app is: 0 the main one, 1 the Settings window (settings_window.rs).
+    /// The window this app is: 0 the main one (Home's in multi-window mode), then each app's (windows.rs).
     id: usize,
-    /// A device's own shell: Settings is a screen in it, not a window.
-    on_device: bool,
     ui: slint::Weak<Shell>,
     client: Arc<Client<Request>>,
     device_memory: u64,
@@ -324,11 +322,11 @@ enum Quit {
     Done,
 }
 
-/// The windows' apps: 0 is the main window's, 1 the Settings window's (settings_window.rs); each a client of the engine of its own.
-const WINDOWS: usize = 2;
+/// The windows' apps: 0 is the main window's, then each app window's (windows.rs); each a client of the engine of its own.
+const WINDOWS: usize = crate::windows::COUNT;
 
 thread_local! {
-    static APPS: [RefCell<Option<App>>; WINDOWS] = const { [RefCell::new(None), RefCell::new(None)] };
+    static APPS: [RefCell<Option<App>>; WINDOWS] = const { [const { RefCell::new(None) }; WINDOWS] };
     /// The app now running (what `with_app` set), for what it starts to run later: a timer, a thread's answer.
     static CURRENT: Cell<usize> = const { Cell::new(0) };
 }
@@ -421,7 +419,12 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     ui.global::<HomeState>().set_tiles(tiles.clone().into());
     ui.global::<HomeState>().on_tapped(move |i| with_app(id, |a| a.tap(i)));
     ui.global::<HomeState>().on_scrolled(move |first| with_app(id, |a| a.scroll_home(first)));
-    ui.global::<Bar>().on_home(move || with_app(id, |a| a.go(Screen::Home)));
+    // In an app's window Home is the window beside it, brought forward; the app window stays.
+    ui.global::<Bar>().on_home(move || {
+        if id == 0 || !crate::windows::front_home() {
+            with_app(id, |a| a.go(Screen::Home))
+        }
+    });
     let bar_rows = Rc::new(VecModel::<BarAction>::default());
     ui.global::<Bar>().set_actions(bar_rows.clone().into());
     ui.global::<Bar>().on_action(move |i| with_app(id, |a| a.bar_tap(i.max(0) as usize)));
@@ -593,7 +596,6 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     APPS.with(|a| {
         let mut app = App {
             id,
-            on_device: profile.on_device,
             ui: ui.as_weak(),
             client,
             device_memory: profile.memory,
@@ -702,6 +704,8 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
 /// One of the client's events, on the UI thread.
 /// The window was closed, or the desktop app asked this UI to end: ask about unsaved changes first.
 pub fn quit_requested() {
+    // The question is over Home's window, brought forward from behind the app windows.
+    crate::windows::front_home();
     with_app(0, |a| a.quit_requested())
 }
 
@@ -713,7 +717,9 @@ pub fn started() -> bool {
 
 /// The desktop app's engine has been given up (desktop.rs): the banner says so.
 pub fn engine_changed() {
-    with_app(0, |a| a.refresh_wait())
+    for id in 0..WINDOWS {
+        with_app(id, |a| a.refresh_wait())
+    }
 }
 
 /// Tests: the UI has been told to end.
@@ -732,9 +738,23 @@ pub fn dispatch_in(id: usize, event: Event<Request>) {
     with_app(id, |a| a.event(event))
 }
 
+/// App window `id` came to the front (brought forward, clicked): the engine is told its app is the one used last again, as
+/// the order it lets apps go in would otherwise be the order they were opened in.
+pub fn fronted(id: usize) {
+    with_app(id, |a| {
+        a.front = None;
+        a.front(crate::windows::app_of(a.screen));
+    })
+}
+
 /// Shows `screen` in window `id`.
 pub fn go_in(id: usize, screen: Screen) {
     with_app(id, |a| a.go(screen))
+}
+
+/// The screen window `id` shows, if its app is made.
+pub fn screen_in(id: usize) -> Option<Screen> {
+    APPS.with(|a| a.get(id).and_then(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.screen))))
 }
 
 /// A key typed on the computer's keyboard: text for the on-screen keyboard's field when it is open
@@ -878,12 +898,20 @@ impl App {
                 // (a live screen, or the control popup on, issue #513), and its first message is not shown.
                 self.subscribed_controls = follows(self.screen, self.popup_on);
                 self.popup_first = self.subscribed_controls;
-                let mut topics = vec!["status", "graph.changed", "controllers", "record", "transport"];
+                let mut topics = vec!["graph.changed", "controllers", "record", "transport"];
+                // A hidden app window (on Home) does not follow the status; it does again when shown (`go`).
+                if self.id == 0 || self.screen != Screen::Home {
+                    topics.insert(0, "status");
+                }
                 if self.subscribed_controls {
                     topics.push("controls.changed");
                 }
                 self.send(Request::Subscribe, "subscribe", json!({"topics": topics}));
                 self.send_view();
+                // A new connection (a window just made, an engine started again) is told the app in front afresh: an
+                // apps.front sent before it was dropped, and a new engine knows none.
+                self.front = None;
+                self.front(crate::windows::app_of(self.screen));
                 // The session's setup is the engine's, from the profile (docs/rust-ui.md, "Session
                 // setup"); only this UI's own memory is the UI's to send.
                 if let Some(bytes) = self.memory_override.or_else(resident_bytes) {
@@ -2887,6 +2915,10 @@ impl App {
     }
 
     fn go(&mut self, screen: Screen) {
+        // Multi-window mode: another app's screen shows in that app's window.
+        if crate::windows::elsewhere(self.id, screen) {
+            return;
+        }
         self.close_piano();
         self.close_menu();
         self.close_notice();
@@ -2962,14 +2994,7 @@ impl App {
         }
         let was = self.screen;
         self.screen = screen;
-        self.front(match screen {
-            Screen::Setlist => Some("oscairn.setlist"),
-            Screen::Library => Some("oscairn.library"),
-            Screen::Settings => Some("oscairn.settings"),
-            Screen::Recorder => Some("oscairn.recordings"),
-            Screen::Home => None,
-            _ => Some("oscairn.performance"),
-        });
+        self.front(crate::windows::app_of(screen));
         if was != screen {
             self.light(screen, &[]); // the lamps the screen left lit go off
         }
@@ -3055,7 +3080,12 @@ impl App {
         if has_actions(screen) {
             self.ask(Request::History, "edit.history");
         }
-        // The Settings window's Back, its close box: the window goes away, the program stays.
+        // An app window hidden stops following the status (up to four a second), and follows it again when shown.
+        if self.id != 0 && (was == Screen::Home) != (screen == Screen::Home) {
+            let method = if screen == Screen::Home { "unsubscribe" } else { "subscribe" };
+            self.send(Request::Subscribe, method, json!({"topics": ["status"]}));
+        }
+        // An app window's Back from its first screen, its close box: the window goes away, the program stays.
         if self.id != 0 && screen == Screen::Home {
             if let Some(ui) = self.ui() {
                 let _ = ui.hide();
@@ -3065,8 +3095,8 @@ impl App {
 
     /// The app shown changed: the engine is told, once, so it lets go the one used longest ago first (RFC 0025).
     fn front(&mut self, app: Option<&'static str>) {
-        // The Settings window is beside the main window's app, not in front of it.
-        if let Some(id) = app.filter(|_| self.id == 0) {
+        // The Settings window is beside the app in front, not in front of it.
+        if let Some(id) = app.filter(|app| self.id == 0 || *app != "oscairn.settings") {
             if self.front != Some(id) {
                 self.front = Some(id);
                 self.send(Request::Front, "apps.front", json!({ "app": id }));
@@ -3080,8 +3110,6 @@ impl App {
             "oscairn.setlist" => self.go(Screen::Setlist),
             "oscairn.performance" => self.go(Screen::Play),
             "oscairn.library" => self.go(Screen::Library),
-            // On a computer Settings has a window of its own (settings_window.rs); a device has the screen.
-            "oscairn.settings" if self.id == 0 && !self.on_device && crate::settings_window::open() => {}
             "oscairn.settings" => self.go(Screen::Settings),
             "oscairn.recordings" => self.go(Screen::Recorder),
             _ => {}
