@@ -912,7 +912,7 @@ fn params_reachable_from_home_by_panel_moves() {
     let mut visited_pages: Vec<String> = Vec::new();
     let mut visited_entry_count = 0;
     // The dial up from a strip to the last tile, then back to the first, where the walk starts.
-    let mut to_first_tile = |f: &mut Fixture, total: &mut std::collections::BTreeMap<String, i64>, published: &mut Vec<(String, Vec<u64>)>| {
+    let to_first_tile = |f: &mut Fixture, total: &mut std::collections::BTreeMap<String, i64>, published: &mut Vec<(String, Vec<u64>)>| {
         for _ in 0..80 {
             if tile_cursor(&ui) == Some(0) {
                 return;
