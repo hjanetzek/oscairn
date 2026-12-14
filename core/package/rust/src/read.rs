@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_CHUNKS: u64 = 262_144;
 
-/// Which parts must be there: the build parts of one platform and the optional parts chosen.
+/// Which parts must be there: the build and app parts of one platform and the optional parts chosen.
 /// Every other part may be absent (an archive made for one device, a drive prepared for one, an
 /// export without examples); when its listing is there, it is read and checked whole all the same.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
-    /// The platform whose build parts must be there; None for none.
+    /// The platform whose build and app parts must be there; None for none.
     pub platform: Option<String>,
     /// The IDs of the optional library parts that must be there.
     pub optional: Vec<String>,
@@ -85,7 +85,7 @@ fn needed(part: &Part, s: &Selection) -> bool {
         return false;
     }
     match part.kind {
-        Kind::Build => s.platform.as_deref() == Some(part.platform.as_str()),
+        Kind::Build | Kind::App => s.platform.as_deref() == Some(part.platform.as_str()),
         Kind::Library if part.optional => s.optional.contains(&part.id),
         _ => true,
     }
@@ -111,6 +111,10 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
                     "it has no {} build part ({}) though its manifest lists one: it may be the archive made for another device",
                     part.platform,
                     part.builds.first().map(|b| b.path.as_str()).unwrap_or_default()
+                )),
+                Kind::App => refused(format!(
+                    "it has no {} part of the app {} though its manifest lists one: it may be the archive made for another device",
+                    part.platform, part.id
                 )),
                 _ => refused(format!("it does not have the {} part {}", part.kind.name(), describe(part))),
             });
@@ -205,6 +209,15 @@ fn check_part(part: &Part, listing: &Listing) -> Result<()> {
                 if !listing.files.iter().any(|f| f.path.starts_with(&prefix)) {
                     return Err(refused(format!("an item is not in its part: {}", item.path)));
                 }
+            }
+        }
+        Kind::App => {
+            // The app's folder, its manifest at the root, whose digest is what the app's signatures are over.
+            if !listing.files.iter().any(|f| f.path == "app.json") {
+                return Err(refused(format!("a {} part of the app {} has no app.json at its root", part.platform, part.id)));
+            }
+            if listing.tree_digest() != part.sha256 {
+                return Err(refused(format!("a {} part of the app {} that is not what the manifest says", part.platform, part.id)));
             }
         }
         Kind::Assets | Kind::Licenses => {}

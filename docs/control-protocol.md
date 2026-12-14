@@ -745,7 +745,7 @@ transport (other transports answer "Method not found"), and are not in `session.
 capabilities.
 
 - `apps.connect {app, permissions?}` makes a connection for the app named (1 to 128 letters,
-  digits, `.`, `-` and `_`) and answers `{app}` with the other end of it as a descriptor riding
+  digits, `.`, `-` and `_`) and answers `{app, connection}` with the other end of it as a descriptor riding
   on the reply (`SCM_RIGHTS`); `LocalClient::takeDescriptor()` gives it, close-on-exec. The
   caller becomes the app's *host* (the shell), and the connection the app's *main* one, held to
   `permissions` (below; none when left out), which the shell takes from the app's manifest. On
@@ -764,7 +764,8 @@ capabilities.
   connection that closes is answered with a cancel.
 - `apps.ping {ping}` goes to each app's main connection once a second; its client library
   answers `apps.pong {ping}` from the app's main thread. Its host gets `apps.status {apps:
-  [{app, silent}]}` once a second, `silent` being the milliseconds since the oldest ping it
+  [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
+  answered for the app's main connection (an app started again has a new one), `silent` the milliseconds since the oldest ping it
   has not answered (0 when none).
 
 Arguments and results are strings of at most 16 KiB. Notifications addressed to a connection
@@ -802,7 +803,8 @@ method given a path on the engine's filesystem is refused (`-32008`, "takes no f
 app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
 `budget.estimate`, `library.export`, `.contents` and `.install`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
-`graph.add`, `graph.replace` and a `path` value in `properties.set`. Allowed are a Performance's
+`graph.add`, `graph.replace` and a `path` value in `properties.set`. Nor may an app give
+`packages.install` `replace: true`: replacing what is installed is the user's choice. Allowed are a Performance's
 folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that
 read one, and a repository's `https://` or `http://` address. Items are named by their store
 identities (`library.load {id}`).
@@ -1899,7 +1901,15 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   it is installed only under the key that signed the package that installed it first, so another
   publisher's of the same ID refuses the package, naming both keys; the same ID and version with another
   listing is refused ("one version has one set of files"); one newer here is kept, and said, never
-  downgraded. A part of a kind this device does not know refuses the whole package ("a system update may
+  downgraded. A locked library is owned the same way, its key and version kept in `Libraries/<id>/signer`:
+  another key's library of that ID, or an older version unless `replace` (the user chose it), refuses the
+  package when the library is the package's own, and is left out with a note when the package only carries
+  it (an init library). One installed unsigned, as an export's init library, goes to a signed package of
+  its ID only with `replace`. A copy the same as what is here (one version, one listing) is left as it is and
+  never changes the owner. A library installed before owners were kept is owned by the signer
+  `packages.json` recorded for it. A version 3 archive's asset library is held to the same rules, and so is
+  every other version 3 archive installed as a locked library, whatever kind it names. A part
+  of a kind this device does not know refuses the whole package ("a system update may
   read it"). A required library holding a Performance that needs an item only an optional part holds is
   refused. From a repository (index version 2) the job fetches the manifest and its signature first, then
   the listings of the parts this device needs, then, once there is room for what is left and what it
