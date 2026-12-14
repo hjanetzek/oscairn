@@ -835,6 +835,17 @@ mod tests {
         let tags = |n: usize| PerformanceInfo { tags: (0..n).map(|i| i.to_string()).collect(), ..Default::default() };
         assert!(check_info(&tags(32)).is_ok());
         assert!(check_info(&tags(33)).is_err());
+        // A tag holds 64 bytes (UTF-8, as std::string::size counts), none empty and no NUL.
+        let tag = |t: &str| PerformanceInfo { tags: vec![t.to_owned()], ..Default::default() };
+        assert!(check_info(&tag(&"t".repeat(64))).is_ok());
+        assert!(check_info(&tag(&"t".repeat(65))).is_err());
+        assert!(check_info(&tag(&"\u{e9}".repeat(32))).is_ok());
+        assert!(check_info(&tag(&format!("{}t", "\u{e9}".repeat(32)))).is_err());
+        assert!(check_info(&tag("")).is_err());
+        assert!(check_info(&tag("a\0b")).is_err());
+        assert!(check_info(&PerformanceInfo { name: "x".repeat(256), color: "#a0B1c2".into(), ..Default::default() }).is_ok());
+        assert!(check_info(&PerformanceInfo { name: "x".repeat(257), ..Default::default() }).is_err());
+        assert!(check_info(&PerformanceInfo { color: "#a0b1cg".into(), ..Default::default() }).is_err());
     }
 
     #[test]
