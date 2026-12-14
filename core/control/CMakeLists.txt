@@ -5,6 +5,9 @@ add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
+# A scene glide's blend (parts.cpp blendScenes) is not fused into multiply-adds, so it is the same on every platform and the
+# Rust Session, which never fuses unless it says mul_add, matches it bit for bit (RFC 0049 step 4).
+set_source_files_properties(src/parts.cpp PROPERTIES COMPILE_OPTIONS $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
 target_include_directories(oscairn_control SYSTEM PRIVATE third_party)
 target_include_directories(oscairn_control PUBLIC include)
 target_compile_definitions(oscairn_control PRIVATE OSCAIRN_VERSION="${PROJECT_VERSION}") # what a package's requires.oscairn is checked against (RFC 0031)
@@ -162,6 +165,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)

@@ -5,12 +5,12 @@
 //! held by the steps, so it comes back with its state. Parameter values set through the control interface are steps of
 //! their own.
 //!
-//! shortcut: the model has only the sections the Rust Session has so far (parts, wires, pads, nodes). Scenes, the
-//! untouched list, controls (macros), assignments, unlinked and momentary controls, parameter mappings, off plugins,
-//! the key, the master, node roles, poly aftertouch and `input.controls` join it with their sections, as do Quiet and
-//! Together (scenes, controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
+//! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
+//! pads, the master, nodes). Controls (macros), assignments, unlinked and momentary controls, parameter mappings, off
+//! plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
+//! (controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
 
-use super::{Part, PadMap, Session, Wire, WireKind, WireOwner};
+use super::{Part, PadMap, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::Hosted;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -27,7 +27,10 @@ const MERGE_WINDOW: Duration = Duration::from_millis(1500);
 pub(super) struct Model {
     parts: Vec<Part>,
     wires: Vec<Wire>,
+    scenes: Vec<Scene>,
+    untouched: Vec<(u32, u32)>,
     pads: PadMap,
+    master: (f64, f64),
     nodes: BTreeMap<u32, (String, Hosted)>,
 }
 
@@ -111,7 +114,15 @@ impl Session {
     /// Session::model: what an edit can change now.
     pub(super) fn model(&self) -> Model {
         let nodes = self.nodes.iter().filter_map(|(&id, name)| Some((id, (name.clone(), self.graph.node(id)?.clone())))).collect();
-        Model { parts: self.parts.clone(), wires: self.wires.clone(), pads: self.pads, nodes }
+        Model {
+            parts: self.parts.clone(),
+            wires: self.wires.clone(),
+            scenes: self.scenes.list.clone(),
+            untouched: self.scenes.untouched.clone(),
+            pads: self.pads,
+            master: (self.master_level, self.master_pan),
+            nodes,
+        }
     }
 
     /// Session::record: a step for what changed since the baseline.
@@ -124,7 +135,10 @@ impl Session {
         let same = b.parts == now.parts
             && user_wires(&b.wires) == user_wires(&now.wires)
             && part_wires(&b.wires) == part_wires(&now.wires)
+            && b.scenes == now.scenes
+            && b.untouched == now.untouched
             && b.pads == now.pads
+            && b.master == now.master
             && same_nodes(&b.nodes, &now.nodes);
         if !same {
             let (label, key) = summarize(&b, &now);
@@ -375,8 +389,16 @@ impl Session {
         self.wires = rebuilt;
         self.next_wire = self.wires.iter().map(|w| w.id + 1).fold(self.next_wire, u32::max);
 
+        patch(&mut self.scenes.list, &from.scenes, &to.scenes, |s| s.id, |a, b| a == b, |n, _, t| n.clone_from(t));
+        self.scenes.forget_gone(); // a scene the step took away is not the selected one, as when it is removed
+        if from.untouched != to.untouched {
+            self.scenes.untouched.clone_from(&to.untouched);
+        }
         if from.pads != to.pads {
             self.pads = to.pads; // shortcut: no pads.play yet, so no held pads to forget (heldPads_)
+        }
+        if from.master != to.master {
+            (self.master_level, self.master_pan) = to.master;
         }
         self.next_part = self.parts.iter().map(|p| p.id + 1).fold(self.next_part, u32::max);
 
@@ -468,8 +490,25 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
         }
         return plain("Mix".to_owned());
     }
+    if a.scenes != b.scenes {
+        if a.scenes.len() < b.scenes.len() {
+            return plain(format!("Add scene {}", b.scenes.last().map_or("", |s| s.name.as_str())));
+        }
+        if a.scenes.len() > b.scenes.len() {
+            return plain("Remove a scene".to_owned());
+        }
+        if let Some((_, s)) = a.scenes.iter().zip(&b.scenes).find(|(x, y)| x != y) {
+            return plain(format!("Scene {}", s.name));
+        }
+    }
+    if a.untouched != b.untouched {
+        return plain("What scenes leave alone".to_owned());
+    }
     if a.pads != b.pads {
         return ("Pads".to_owned(), "pads".to_owned());
+    }
+    if a.master != b.master {
+        return ("Master".to_owned(), "master".to_owned());
     }
     plain("Parameter mapping".to_owned())
 }

@@ -21,8 +21,10 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Order
 use std::sync::Arc;
 
 mod parts;
+mod scenes;
 mod undo;
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
+pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
@@ -289,6 +291,12 @@ pub struct Session {
     grouping: u32,
     grouped: Vec<undo::ParameterChange>,
     group_label: String,
+    // Scenes (scenes.rs), the master's level and pan, and edits since the last commit that live gains already play.
+    scenes: scenes::Scenes,
+    master_level: f64,
+    master_pan: f64,
+    live_edit: bool,
+    live_mute: bool,
 }
 
 /// The audio thread's Session.
@@ -440,6 +448,11 @@ impl Session {
             grouping: 0,
             grouped: Vec::new(),
             group_label: String::new(),
+            scenes: scenes::Scenes::default(),
+            master_level: 1.0,
+            master_pan: 0.0,
+            live_edit: false,
+            live_mute: false,
         };
         session.baseline = Some(Arc::new(session.model()));
         Ok(session)
@@ -497,6 +510,7 @@ impl Session {
         self.command_count -= gone;
         self.pending.retain(|(n, _), _| *n != node);
         self.observed.retain(|(n, _), _| *n != node);
+        self.scenes.untouched.retain(|at| at.0 != node);
     }
 
     /// Session::editWires: an edit of the parts and wires compiled into the graph; one that fails leaves them as they were.
@@ -614,7 +628,7 @@ impl Session {
 
     /// Session::remove: a node and its wires, and out of every part's chain; with `reconnect`, each user wire into it
     /// joined to each user wire of the same kind out.
-    // shortcut: no splits, macros or scenes yet to take the node out of; they come with their sections.
+    // shortcut: no splits or macros yet to take the node out of; they come with their sections.
     pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
         if !self.graph.contains(node) {
             return Err("unknown node".into());
@@ -639,7 +653,9 @@ impl Session {
             for p in &mut s.parts {
                 p.chain.retain(|&n| n != node);
             }
-            s.build_parts()
+            s.build_parts()?;
+            s.scenes.forget_node(node);
+            Ok(())
         })
     }
 
@@ -680,12 +696,20 @@ impl Session {
     }
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
-    // shortcut: no controls, live-only edits or modulation yet; they come with their sections.
+    /// Only levels and mutes changed since the last commit: their live gains have them already.
+    // shortcut: no controls or modulation yet; they come with their sections.
     pub fn commit(&mut self) -> Result<(), String> {
-        self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        let live = std::mem::take(&mut self.live_edit) && !self.staged;
+        let mute = std::mem::take(&mut self.live_mute);
+        if !live {
+            self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        }
         self.staged = false;
-        self.revision += 1;
-        self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        // Levels moved live reach clients as values, with no graph to read again; a mute changes what the views show.
+        if !live || mute {
+            self.revision += 1;
+            self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        }
         self.record(); // the edits up to a commit are one step
         Ok(())
     }
@@ -706,8 +730,9 @@ impl Session {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
         if !self.staged {
-            self.record(); // changes that need no commit (pads) are steps too
+            self.record(); // changes that need no commit (scenes, pads) are steps too
         }
+        let _ = self.advance_scenes(); // shortcut: a scene that fails to apply is dropped silently; the C++ throws out of service()
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
@@ -850,6 +875,10 @@ impl Session {
     /// Session::applyParameter: clamped to its range and stepped, then queued; not an edit. False: the queue is full.
     /// Also the value applied.
     fn apply_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<(bool, f64), String> {
+        self.apply_value(node, param, value, true)
+    }
+    /// applyParameter with `bounded`: false takes a value past the pending commands' limit.
+    fn apply_value(&mut self, node: u32, param: u32, value: f64, bounded: bool) -> Result<(bool, f64), String> {
         let p = self.find_parameter(node, param)?;
         if !value.is_finite() || p.flags & CLAP_PARAM_IS_READONLY != 0 {
             return Err("parameter value must be finite and parameter writable".into());
@@ -858,7 +887,7 @@ impl Session {
         if p.flags & CLAP_PARAM_IS_STEPPED != 0 {
             value = value.trunc();
         }
-        Ok((self.queue(node, param, ChangeKind::Value, value, true), value))
+        Ok((self.queue(node, param, ChangeKind::Value, value, bounded), value))
     }
     /// Session::parameterGesture: a gesture's start or end, queued with the values.
     pub fn parameter_gesture(&mut self, node: u32, param: u32, begin: bool) -> Result<bool, String> {
