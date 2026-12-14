@@ -12,12 +12,14 @@
 // restricts it stays in process; a poll, which the server makes of every connection at its own
 // ticks, so a connection's poll lines are the server's (replay.py run --socket leaves polls out);
 // and a line past the message limit, which closes the connection unanswered, as the driver checks.
+#include "oscairn/assets.h"
 #include "oscairn/json_rpc.h"
 #include "oscairn/local_socket.h"
 #include "oscairn/session.h"
 #include "AllocationGuard.h"
 #include "local_transport.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -212,6 +215,39 @@ namespace
                 words >> blocks >> length;
                 mark(text);
                 render(blocks,length);
+            }
+            else if( word == "files" ) // FOLDER's files: each one's SHA-256, a JSON file's without its info block, and parsed
+            {
+                const auto line = expand(rest,false);
+                const fs::path folder = line.substr(6);
+                std::vector<fs::path> files;
+                for( const auto& e : fs::recursive_directory_iterator(folder) ) if( e.is_regular_file() ) files.push_back(fs::relative(e.path(),folder));
+                std::sort(files.begin(),files.end());
+                std::string list;
+                for( const auto& f : files )
+                {
+                    std::ifstream in(folder / f,std::ios::binary);
+                    std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    const bool json = f.extension() == ".json";
+                    std::string hashed = text;
+                    if( const auto at = text.find(",\"info\":{"); json && at != std::string::npos ) // to its matching brace, outside strings
+                    {
+                        size_t end = at + 8, depth = 0;
+                        for( bool quoted = false, escape = false; end < text.size(); ++end )
+                        {
+                            const char c = text[end];
+                            if( quoted ) { if( escape ) escape = false; else if( c == '\\' ) escape = true; else if( c == '"' ) quoted = false; continue; }
+                            if( c == '"' ) quoted = true; else if( c == '{' ) ++depth; else if( c == '}' && --depth == 0 ) break;
+                        }
+                        hashed = text.substr(0,at + 8) + text.substr(std::min(end + 1,text.size()));
+                    }
+                    while( json && !text.empty() && text.back() == '\n' ) text.pop_back();
+                    list += ( list.empty() ? "" : "," ) + std::string("{\"path\":\"") + escaped(f.generic_string()) + "\",\"sha256\":\"" + oscairn::assets::sha256(hashed) + '"' + ( json ? ",\"json\":" + text : "" ) + '}';
+                }
+                mark("! " + line);
+                const std::string reply = "{\"files\":[" + list + "]}";
+                mark("< " + reply);
+                answer(reply);
             }
             else if( word == "repeat" ) // its lines, answers included, written once
             {
