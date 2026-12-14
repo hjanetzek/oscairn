@@ -414,6 +414,23 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "transport.set" => transport_set(session, p),
         "notes.send" => notes_send(session, p),
+        "notes.controller" => {
+            fields(p, &["controller", "value", "channel", "input"])?;
+            let controller = integer(p.member("controller"), 119)?;
+            let value = integer(p.member("value"), 127)?;
+            let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
+            if p.member("input").is_some() {
+                if string(p.member("input"))?.is_empty() {
+                    return Err(invalid("Empty input name"));
+                }
+                // shortcut: named MIDI inputs come with controller input; until then not found in the Rust (as notes.send).
+                return Err(Failure::new(-32601, "Method not found"));
+            }
+            if !session.controller(controller as i32, value as i32, channel as i32).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "subscribe" | "unsubscribe" => {
             fields(p, &["topics", "allChanges"])?;
             let topics = array(p.member("topics"), 7, 1)?;
@@ -563,6 +580,18 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             let directory = string(p.member("directory"))?;
             session.save_performance(directory).map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"saved":true}"#.to_owned())
+        }
+        "performance.load" => {
+            fields(p, &["directory", "fresh"])?;
+            let directory = string(p.member("directory"))?;
+            let fresh = p.member("fresh").is_some() && boolean(p.member("fresh"))?;
+            session.load_performance(directory, fresh).map_err(|e| Failure::new(-32005, e))?;
+            Ok(r#"{"loaded":true}"#.to_owned())
+        }
+        "performance.reload" => {
+            fields(p, &[])?;
+            session.reload_performance().map_err(|e| Failure::new(-32005, e))?;
+            Ok(r#"{"reloaded":true}"#.to_owned())
         }
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
@@ -793,8 +822,10 @@ fn graph_json(session: &mut Session) -> String {
         join(&items)
     };
     let graph = session.graph();
+    // The last Performance's plugins ringing out are not part of this one (RFC 0021), nor are ring-out ports' routes.
+    let gone = |n: u32| session.leaving().contains(&n);
     let mut nodes = Vec::new();
-    for (id, n) in graph.nodes() {
+    for (id, n) in graph.nodes().filter(|(id, _)| !gone(*id)) {
         let h = &n.host;
         let (plugin_id, path, name, lanes) = h.descriptor(|d| {
             let lanes: Vec<String> =
@@ -814,9 +845,13 @@ fn graph_json(session: &mut Session) -> String {
             revisions.get(&id).copied().unwrap_or(0),
         ));
     }
-    let mut connections: Vec<String> =
-        graph.note_connections().iter().map(|(from, to)| format!(r#"{{"kind":"notes","from":{from},"to":{to},"draining":false}}"#)).collect();
-    for r in graph.audio_routes() {
+    let mut connections: Vec<String> = graph
+        .note_connections()
+        .iter()
+        .filter(|(from, to)| !gone(*from) && !gone(*to))
+        .map(|(from, to)| format!(r#"{{"kind":"notes","from":{from},"to":{to},"draining":false}}"#))
+        .collect();
+    for r in graph.audio_routes().iter().filter(|r| r.from.1 != 0xFFFF_FFFE && !gone(r.from.0) && !gone(r.to.0)) {
         connections.push(format!(
             r#"{{"kind":"audio","from":{},"to":{},"fromPort":{},"fromChannel":{},"toPort":{},"toChannel":{},"channels":{},"gain":{}}}"#,
             r.from.0,
@@ -940,7 +975,7 @@ fn range(r: &Value) -> Result<(Option<&Value>, Option<&Value>)> {
     }
 }
 /// zonesFrom: at most eight zones, each starting from NoteZone's defaults, checked in the C++ order.
-fn zones_from(v: Option<&Value>) -> Result<Vec<NoteZone>> {
+pub(crate) fn zones_from(v: Option<&Value>) -> Result<Vec<NoteZone>> {
     let Some(Value::Array(items)) = v else { return Err(invalid("zones is an array")) };
     let mut zones = Vec::new();
     for e in items {
@@ -1029,7 +1064,7 @@ fn devices_from(v: Option<&Value>) -> Result<Vec<DeviceRule>> {
     Ok(rules)
 }
 /// inputFrom: a part's input, checked in the C++ order; a `receive` class the Session refuses answers -32003.
-fn input_from(v: &Value) -> Result<PartInput> {
+pub(crate) fn input_from(v: &Value) -> Result<PartInput> {
     fields(v, &["kind", "port", "zones", "devices", "maxNotes", "reserve", "priority", "receive"])?;
     let kind = match string(v.member("kind"))? {
         "notes" => InputKind::Notes,
@@ -1180,7 +1215,7 @@ fn pads_json(map: &PadMap) -> String {
 }
 
 /// pads.set's map (json_rpc.cpp's padsFrom), checked in the C++ order.
-fn pads_from(v: Option<&Value>) -> Result<PadMap> {
+pub(crate) fn pads_from(v: Option<&Value>) -> Result<PadMap> {
     let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
     fields(v, &["bank", "banks"])?;
     let mut map = PadMap { bank: integer(v.member("bank"), PAD_BANKS as u32 - 1)? as u8, ..PadMap::default() };

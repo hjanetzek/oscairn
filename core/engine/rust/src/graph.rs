@@ -321,6 +321,52 @@ impl Graph {
         Ok(id)
     }
 
+    /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
+    /// counted afresh.
+    pub fn add_host(&mut self, host: Arc<Instance>) -> Result<u32, String> {
+        if self.next_id >= GRAPH_INPUT {
+            return Err("Graph node IDs exhausted".into());
+        }
+        let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.hosts.insert(id, Hosted { host, activity: Arc::default(), peaks: Arc::new(Default::default()), retiring: false, audio_inputs, audio_outputs });
+        Ok(id)
+    }
+
+    /// Graph::reload: node `id`'s plugin loaded afresh in its place, the node's counters kept.
+    pub fn reload(&mut self, id: u32, path: &str, plugin_id: &str) -> Result<(), String> {
+        let Some(mut node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
+        let host = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        (node.audio_inputs, node.audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
+        node.host = Arc::new(host);
+        if let Some(old) = self.hosts.insert(id, node) {
+            self.removed.push(old.host);
+        }
+        Ok(())
+    }
+
+    /// Graph::release: the node taken out as remove does, its plugin handed to the caller instead of the removed list
+    /// (the plan playing it holds its own reference until it is let go).
+    pub fn release(&mut self, node: u32) -> Option<Arc<Instance>> {
+        let host = self.hosts.get(&node)?.host.clone();
+        self.remove(node);
+        if let Some(at) = self.removed.iter().rposition(|h| Arc::ptr_eq(h, &host)) {
+            self.removed.remove(at);
+        }
+        Some(host)
+    }
+
+    /// Graph::idle: `node` rang out: held `held_frames` since it retired, or sounding nothing and asleep, quiet
+    /// `quiet_frames`, or retired `limit_frames`.
+    pub fn idle(&self, node: u32, quiet_frames: u64, limit_frames: u64, held_frames: u64) -> bool {
+        self.hosts.get(&node).is_none_or(|n| {
+            let a = &n.activity;
+            let age = a.age.load(Relaxed);
+            age >= held_frames || (a.sounding.load(Relaxed) == 0 && (a.asleep.load(Relaxed) || a.quiet.load(Relaxed) >= quiet_frames || age >= limit_frames))
+        })
+    }
+
     fn facts(&self) -> Facts {
         Facts {
             context: std::ptr::from_ref(self).cast_mut().cast(),
@@ -524,13 +570,12 @@ impl Graph {
         }
         for id in ids {
             let Some(mut node) = current.hosts.get(id).cloned() else { continue };
-            // Graph::setRetiring: counting starts afresh, not idle until it has been counted.
-            if !node.retiring {
-                node.retiring = true;
-                let activity = Activity::default();
-                activity.sounding.store(u32::MAX, Relaxed);
-                node.activity = Arc::new(activity);
-            }
+            // Graph::setRetiring: counting starts afresh, not idle until it has been counted. At every change, one already
+            // retiring too: the node table's carry_over clears the flag, so setRetiring always gives new counters.
+            node.retiring = true;
+            let activity = Activity::default();
+            activity.sounding.store(u32::MAX, Relaxed);
+            node.activity = Arc::new(activity);
             self.hosts.insert(*id, node);
         }
         self.next_id = self.next_id.max(current.next_id); // a replacement prepared ahead: the current graph may have added since
@@ -673,8 +718,8 @@ impl Graph {
             let mut data = std::ptr::null();
             // SAFETY: this graph's table, its pairs alive until its next edit.
             unsafe {
-                let n = edit_notes::draining(self.notes, &mut data);
-                edit::slice(data, n).chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
+                let n = edit_notes::draining(self.notes, &mut data); // pairs, two IDs each
+                edit::slice(data, n * 2).chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
             }
         };
         let mut route_ids: Vec<*mut crate::route::NoteRoute> = Vec::new();

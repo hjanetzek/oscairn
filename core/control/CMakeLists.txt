@@ -163,7 +163,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
 set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
