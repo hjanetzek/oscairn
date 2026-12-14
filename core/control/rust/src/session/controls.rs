@@ -447,7 +447,7 @@ impl Session {
         self.controls.list.iter_mut().find(|m| m.id == id).ok_or_else(|| "unknown control".to_owned())
     }
     /// Session::nodesOf: a part's plugins.
-    fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
+    pub(super) fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
         let mut out: BTreeSet<u32> = self.find_part(part)?.chain.iter().copied().collect();
         out.remove(&0);
         Ok(out)

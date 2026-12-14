@@ -6,7 +6,7 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, Change, ChangeKind, DeviceRule, InputKind, NoteZone, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
+    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, NoteZone, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
     DEVICE_RULE_KINDS, PADS, PAD_BANKS, SPLIT_MARK,
 };
 use crate::transcript;
@@ -14,6 +14,7 @@ use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod assignments;
 mod controls;
 mod scenes;
 
@@ -520,6 +521,14 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             controls::controls(session, method, p)
         }
         "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
+        "assignments.get"
+        | "assignments.set"
+        | "assignments.link"
+        | "assignments.latch"
+        | "assignments.reset"
+        | "assignments.takeUp"
+        | "assignments.controls" => assignments::assignments(session, method, p),
+        "controllers.set" => assignments::controllers_set(session, p),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
@@ -605,50 +614,9 @@ fn parameter(session: &Session, node: u32, v: Option<&Value>) -> Result<u32> {
     Ok(id)
 }
 
-/// oscairn.ui's widgets, roles and view fields by name (control.h's widgetName, roleName, fieldName).
+/// oscairn.ui's widgets and view fields by name (control.h's widgetName, fieldName); roles are the Session's (role_name).
 fn widget_name(widget: u32) -> &'static str {
     ["auto", "slider", "knob", "buttons", "switch", "list", "range"].get(widget as usize).copied().unwrap_or("auto")
-}
-fn role_name(role: u32) -> &'static str {
-    const NAMES: [&str; 36] = [
-        "",
-        "cutoff",
-        "resonance",
-        "filterEnvelope",
-        "keyTracking",
-        "filterAttack",
-        "filterDecay",
-        "filterSustain",
-        "filterRelease",
-        "attack",
-        "decay",
-        "sustain",
-        "release",
-        "hold",
-        "velocity",
-        "ampKeyTracking",
-        "level",
-        "lowGain",
-        "midGain",
-        "highGain",
-        "midFrequency",
-        "lowFrequency",
-        "highFrequency",
-        "midQ",
-        "eqOutput",
-        "level1",
-        "level2",
-        "level3",
-        "level4",
-        "level5",
-        "level6",
-        "level7",
-        "level8",
-        "mix",
-        "pan",
-        "outputBus",
-    ];
-    NAMES.get(role as usize).copied().unwrap_or("")
 }
 fn field_name(field: u32) -> String {
     const STAGES: [&str; 6] = ["delay", "attack", "hold", "decay", "sustain", "release"];
