@@ -861,7 +861,9 @@ fn light_theme_renders_the_stage_screens() {
         let corner: [u8; 3] = [s.pixels[0].r, s.pixels[0].g, s.pixels[0].b];
         assert_eq!(corner, [bg.red(), bg.green(), bg.blue()], "{name}: the background where nothing is drawn");
         let dark_ink = near([0xF6, 0xF8, 0xFA], 2);
-        assert!(dark_ink < 0.000_28, "{name}: {:.2}% of the screen in a dark theme's text color", dark_ink * 100.0);
+        // A dark-only literal ink fills whole glyphs (thousands of pixels); the few hundred scattered here are the
+        // antialiased edges of white thumbs and on-accent text over the light background (the PART page has many, #531).
+        assert!(dark_ink < 0.000_5, "{name}: {:.2}% of the screen in a dark theme's text color", dark_ink * 100.0);
         let dark = s.pixels.iter().filter(|p| 0.2126 * f64::from(p.r) + 0.7152 * f64::from(p.g) + 0.0722 * f64::from(p.b) < 80.0).count();
         assert!(dark * 50 < s.pixels.len(), "{name}: the screen is mostly dark");
         shot(s, name);
@@ -894,7 +896,7 @@ fn light_theme_renders_the_stage_screens() {
     quiet(&mut f, &part::part_graph());
     theme::apply(&f.screen.ui, &light);
     f.screen.frame();
-    assert_eq!(f.screen.ui.get_screen(), 4, "Part");
+    assert_eq!(f.screen.ui.get_screen(), 7, "the PART page");
     check(&f.screen, "light-part");
     // Parts: the bar's Edit opens the Parts list.
     let mut f = Fixture::new("light-parts");
@@ -1800,6 +1802,7 @@ mod row;
 mod scene;
 mod part;
 mod part_edit;
+mod part_page;
 mod keyboard;
 mod pages;
 mod chain;

@@ -258,7 +258,7 @@ fn a_stepper_steps_by_touch_by_the_dial_and_repeats_when_held() {
     p.borrow_mut().shown();
     s.frame();
     assert_eq!(tile(ui, "Keys").value.as_str(), "C-1–G9", "the key range names its ends as notes");
-    assert_eq!(tile(ui, "Velocity").value.as_str(), "1 – 127", "the velocity range reads plain numbers");
+    assert_eq!(tile(ui, "Velocity").value.as_str(), "1–127", "the velocity range reads plain numbers");
     png(&s, "widgets-fantom");
     s.set_scale(1.0);
     s.frame();

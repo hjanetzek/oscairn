@@ -8,7 +8,8 @@
 //! Drawn: pages; `label` (a heading over the controls after it); `knob`, `slider`, `drawbar`, `switch`, `list` (the
 //! tile's control); `table` (a heading per row, its columns' parameters under it); a `visible` rule on a parameter's value.
 //! `place` puts a control at its cells of the screen grid (a table is flowed: its `place` is not used); an element's
-//! own `label` names its tile.
+//! own `label` names its tile. A `label` with a `place` is a heading at its cells. `button` (a two-valued parameter as
+//! one button: its `label` or its value's text, an `icon`, lit while on).
 //! `detail` (a heading of the selected row of its table, its controls bound to that row: the shown row follows the
 //! table's selected row, which the cursor sets), a `visible` rule by a table's selected row, and `view` (the
 //! parameters of a rich view the generated editor draws: `fm`, `envelope`, `keymap`).
@@ -33,6 +34,8 @@ pub struct Layout {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutPage {
     pub title: String,
+    /// The headings placed at their cells (`label` elements with a `place`).
+    pub labels: Vec<(String, Place)>,
     /// In order: the heading it sits under, the parameter (an index into the editor's), the control the element
     /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
     /// must have).
@@ -57,7 +60,14 @@ pub struct Item {
     pub label: Option<String>,
     /// Its `place`, whole cells from the top left.
     pub place: Option<Place>,
+    /// A `button`'s text, its `label` as given (empty: the icon alone); None, its value's text.
+    pub text: Option<String>,
+    /// A `button`'s icon (`ICONS`' place from 1; 0 none).
+    pub icon: i32,
 }
+
+/// The icons a `button` may name (docs/layout-file.md), in the order the widgets draw them from 1.
+pub const ICONS: [&str; 2] = ["power", "edit"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
@@ -103,19 +113,23 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     let grid = (cells("columns", 12)?, cells("rows", 8)?);
     let mut pages = Vec::new();
     for page in doc["pages"].as_array().filter(|p| !p.is_empty()).ok_or("no pages")? {
-        let mut out = LayoutPage { title: page["title"].as_str().unwrap_or_default().to_string(), items: vec![] };
+        let mut out = LayoutPage { title: page["title"].as_str().unwrap_or_default().to_string(), labels: vec![], items: vec![] };
         let mut heading = String::new();
         let mut tables: Vec<(String, u64, String)> = vec![]; // the page's tables so far: id, rows, name
         for e in page["elements"].as_array().filter(|e| !e.is_empty()).ok_or("a page has no elements")? {
             let (visible, rows) = rules(e, &tables, params)?;
             match e["element"].as_str().unwrap_or_default() {
-                kind @ ("knob" | "slider" | "drawbar" | "switch" | "list" | "stepper") => {
+                kind @ ("knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" | "button") => {
                     let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
                     let param = resolve(&e["parameter"], None, params)?;
                     if kind == "stepper" && !params[param].stepped {
                         return Err("a stepper needs a whole-number parameter".into());
                     }
-                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)? });
+                    if kind == "button" && !params[param].stepped {
+                        return Err("a button needs a whole-number parameter".into());
+                    }
+                    let (text, icon) = if kind == "button" { (e["label"].as_str().map(String::from), icon(&e["icon"])?) } else { (None, 0) };
+                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text, icon });
                 }
                 "range" => {
                     let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
@@ -127,9 +141,15 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                     if kind_of(&params[low]) != kind_of(&params[high]) {
                         return Err("a range's low and high ends are of different kinds".into());
                     }
-                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)? });
+                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text: None, icon: 0 });
                 }
-                "label" => heading = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string(),
+                "label" => {
+                    let text = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string();
+                    match place(&e["place"], grid)? {
+                        Some(at) => out.labels.push((text, at)),
+                        None => heading = text,
+                    }
+                }
                 "table" => {
                     let rows_n = e["rows"].as_u64().filter(|&r| r >= 1).ok_or("a table has no rows")?;
                     let id = e["id"].as_str().unwrap_or_default().to_string();
@@ -137,7 +157,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                     for row in 1..=rows_n {
                         for c in e["columns"].as_array().ok_or("a table has no columns")? {
                             let param = resolve(&c["parameter"], Some(row), params)?;
-                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None });
+                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None, text: None, icon: 0 });
                         }
                     }
                     tables.push((id, rows_n, name));
@@ -161,7 +181,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                                 if kind_of(&params[low]) != kind_of(&params[high]) {
                                     return Err("a range's low and high ends are of different kinds".into());
                                 }
-                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None });
+                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None, text: None, icon: 0 });
                                 continue;
                             }
                             if !["knob", "slider", "drawbar", "switch", "list", "stepper"].contains(&kind) {
@@ -182,6 +202,8 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                                 detail: Some((from.to_string(), row)),
                                 label,
                                 place: None,
+                                text: None,
+                                icon: 0,
                             });
                         }
                     }
@@ -199,7 +221,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                         return Err(format!("the plugin has no parameters for the {name} view"));
                     }
                     let title = e["label"].as_str().unwrap_or_default().to_string();
-                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None }));
+                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None, text: None, icon: 0 }));
                 }
                 "image" => {} // not drawn yet: see the module's shortcut
                 other => return Err(format!("unknown element \"{other}\"")),
@@ -243,6 +265,14 @@ fn rules(e: &Value, tables: &[(String, u64, String)], params: &[Param]) -> Resul
     Ok((visible, rows))
 }
 
+/// A `button`'s `icon`: none, or one the host draws (`ICONS`).
+fn icon(v: &Value) -> Result<i32, String> {
+    match v {
+        Value::Null => Ok(0),
+        v => v.as_str().and_then(|n| ICONS.iter().position(|i| *i == n)).map(|k| k as i32 + 1).ok_or_else(|| format!("unknown icon {v}")),
+    }
+}
+
 /// A parameter's kind for a range's pair: the keys of a key range and the velocities of a velocity range are not mixed
 /// (a key's 0 to 127 and a velocity's 1 to 127 look alike, but name different things).
 fn kind_of(p: &Param) -> u8 {
@@ -261,6 +291,7 @@ fn widget(kind: &str) -> &'static str {
         "switch" => "switch",
         "stepper" => "stepper",
         "range" => "range",
+        "button" => "button",
         _ => "list",
     }
 }
