@@ -954,6 +954,7 @@ impl App {
             Event::Notification { method, params } => match method.as_str() {
                 "status" => self.status(&params),
                 apps_glue::ANSWERED => self.app_answered(&params),
+                apps_glue::STOPPED => self.say(params["text"].as_str().unwrap_or_default()),
                 "engine.busy" => self.busy_over(),
                 "record" => {
                     self.on_recorder(recorder::Screen::changed);

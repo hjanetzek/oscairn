@@ -301,8 +301,9 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let engine = ChildEngine::start(&root, &script, None, None);
         let worker: libc::pid_t = std::fs::read_to_string(root.data_home().join("worker.pid")).unwrap().trim().parse().unwrap();
-        // SAFETY: signal 0 only asks whether the process exists.
-        let alive = |p: libc::pid_t| unsafe { libc::kill(p, 0) == 0 };
+        // The apps tests make this process a subreaper on Linux (apps_host.rs, reap_orphans), so the killed worker can be a
+        // zombie of ours: reap it first. SAFETY: waitpid on one process ID, and signal 0 only asks whether it exists.
+        let alive = |p: libc::pid_t| unsafe { libc::waitpid(p, std::ptr::null_mut(), libc::WNOHANG) != p && libc::kill(p, 0) == 0 };
         assert!(alive(worker));
         drop(engine);
         std::thread::sleep(Duration::from_millis(300));

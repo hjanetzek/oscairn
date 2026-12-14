@@ -1299,10 +1299,11 @@ namespace
         const auto node = [&](const fs::path& folder) { return read(folder / "nodes" / "node-1" / "snapshot"); };
         check(node(root / "gone-again") == node(root / "gone") && read(root / "gone-again" / "performance.json").find("org.kick.test.synth") != std::string::npos,
               "saved again with its identity and its state as they were");
-        // Installed again (its path back): it plays, with the saved state.
+        // Installed again (its path back): it plays, with the saved state. A path outside the installed builds is
+        // saved as the build's name alone.
         auto back = read(root / "gone-again" / "performance.json");
-        const auto hint = back.find("/nowhere/missing.clap"); check(hint != std::string::npos, "the missing path saved");
-        back.replace(hint, std::string("/nowhere/missing.clap").size(), fixture);
+        const auto hint = back.find("\"pathHint\":\"missing.clap\""); check(hint != std::string::npos && back.find("/nowhere/") == std::string::npos, "the missing build's name saved, not its path");
+        back.replace(hint + 12, std::string("missing.clap").size(), fixture);
         std::ofstream(root / "gone-again" / "performance.json", std::ios::binary | std::ios::trunc) << back;
         Session t(48000, frames);
         t.loadPerformance((root / "gone-again").string());
