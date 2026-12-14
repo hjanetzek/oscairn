@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "oscairn/json_rpc.h"
 #include "oscairn/local_socket.h"
 #include "oscairn/session.h"
 #include "oscairn/remote_control.h"
@@ -438,7 +439,8 @@ namespace
             {
                 try
                 {
-                    for(int i = 0; i < 10; ++i, ++sent)
+                    // 45 cheap requests a round: even at 30 rounds a second, a slow runner's, they overrun 500 a second well inside appFlood
+                    for(int i = 0; i < 50; ++i, ++sent)
                     {
                         if(i < 5) { saving.insert(flood.send("library.save", "{\"name\":\"flood " + std::to_string(sent) + "\",\"new\":true}")); ++saves; }
                         else flood.send("session.status");
@@ -474,7 +476,7 @@ namespace
             const auto listed = host.call("library.query");
             const auto held = count(listed, "\"path\":\"");
             check(refusedCheap > 0 && refusedSaves > 0, "both budgets refuse: " + std::to_string(refusedCheap) + " cheap, " + std::to_string(refusedSaves) + " expensive");
-            check(held > 0 && held < saves, "refused saves did not run: " + std::to_string(held) + " saved of " + std::to_string(sent / 5));
+            check(held > 0 && held < saves, "refused saves did not run: " + std::to_string(held) + " saved of " + std::to_string(saves));
             check(held <= 16 + size_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * 4 + 1), "saves stayed within the expensive budget: " + std::to_string(held));
             // A well-behaved app, at its own pace, is never refused (the flooder's budget is not its).
             for(int i = 0; i < 60; ++i)
@@ -1056,12 +1058,21 @@ namespace
                 if(!connected)connected=shell.call("apps.connect",R"({"app":"com.example.setlist"})",1000).find("not on Windows yet")!=std::string::npos;
 #else
                 if(!connected){shell.call("apps.connect",R"({"app":"com.example.setlist"})",1000);const int fd=shell.takeDescriptor();connected=fd>=0;
-                    if(fd>=0) // the helper, answering during the load, charges an app's budget too: 600 at once overrun a burst of 500
-                    {
-                        LocalClient app;app.adopt(fd);
-                        auto take=[&]{app.poll();for(const auto& n:app.takeNotifications())helperRefused+=n.find("-32010")!=std::string::npos;};
-                        for(int i=0;i<600;++i){app.send("session.status");if(i%10==0)take();}
-                        for(int i=0;i<50 && !helperRefused;++i){take();std::this_thread::sleep_for(std::chrono::milliseconds(2));}
+                    if(fd>=0) // the helper, answering during the load, charges an app's budget too: a batch is charged its 64 requests at once
+                    {         // as it is read, so 16 sent together overrun a burst of 500 unless reading them takes most of a second (600 single ones took over 0.2 s on CI)
+                        std::string batch="[";
+                        for(size_t i=0;i<oscairn::JsonRpc::maxBatch;++i)batch+=std::string(i?",":"")+"{\"jsonrpc\":\"2.0\",\"id\":"+std::to_string(i+1)+",\"method\":\"transport.get\"}";
+                        std::string out,got;std::array<char,8192> buffer;size_t at=0;
+                        for(int i=0;i<16;++i)out+=batch+"]\n";
+                        for(const auto until=Clock::now()+std::chrono::seconds(5);got.find("-32010")==std::string::npos && Clock::now()<until;)
+                        {
+                            pollfd ready{fd,short(POLLIN|(at<out.size()?POLLOUT:0)),0};
+                            if(::poll(&ready,1,100)<1)continue;
+                            if(ready.revents&POLLOUT){const auto n=send(fd,std::string_view(out).substr(at));if(n>0)at+=size_t(n);}
+                            if(ready.revents&POLLIN){const auto n=recv(fd,buffer.data(),buffer.size(),0);if(n<=0)break;got.append(buffer.data(),size_t(n));}
+                        }
+                        helperRefused=got.find("-32010")!=std::string::npos;
+                        closeFd(fd);
                     }}
 #endif
                 if(prepare.empty())prepare=watcher.call("performance.prepare","{\"directory\":\""+saved+"\"}",1000);
