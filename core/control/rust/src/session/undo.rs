@@ -6,9 +6,11 @@
 //! their own.
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
-//! controls, pads, the master, parameter mappings, nodes). Assignments, unlinked and momentary controls, off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
+//! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, parameter mappings,
+//! nodes). Off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
 //! (controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
 
+use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
 use super::{PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
@@ -33,6 +35,9 @@ pub(super) struct Model {
     pads: PadMap,
     mappings: Vec<Mapping>,
     master: (f64, f64),
+    assignments: Vec<AssignmentOverride>,
+    unlinked: Vec<String>,
+    momentary: Vec<String>,
     nodes: BTreeMap<u32, (String, Hosted)>,
 }
 
@@ -125,6 +130,9 @@ impl Session {
             pads: self.pads,
             mappings: self.graph.mappings(),
             master: (self.master_level, self.master_pan),
+            assignments: self.physical.assignments.clone(),
+            unlinked: self.physical.unlinked.clone(),
+            momentary: self.physical.momentary.clone(),
             nodes,
         }
     }
@@ -145,6 +153,7 @@ impl Session {
             && b.pads == now.pads
             && b.mappings == now.mappings
             && b.master == now.master
+            && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
             && same_nodes(&b.nodes, &now.nodes);
         if !same {
             let (label, key) = summarize(&b, &now);
@@ -414,6 +423,17 @@ impl Session {
         if from.master != to.master {
             (self.master_level, self.master_pan) = to.master;
         }
+        if from.assignments != to.assignments {
+            self.physical.assignments.clone_from(&to.assignments);
+        }
+        if from.unlinked != to.unlinked {
+            self.physical.unlinked.clone_from(&to.unlinked);
+            self.controller.set_unlinked();
+        }
+        if from.momentary != to.momentary {
+            self.physical.momentary.clone_from(&to.momentary);
+            self.controller.invalidate();
+        }
         if from.mappings != to.mappings {
             for m in self.graph.mappings() {
                 self.graph.unmap_param_target(m.source, m.lane);
@@ -545,6 +565,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.master != b.master {
         return ("Master".to_owned(), "master".to_owned());
+    }
+    if (&a.assignments, &a.unlinked, &a.momentary) != (&b.assignments, &b.unlinked, &b.momentary) {
+        return plain("Physical controls".to_owned());
     }
     plain("Parameter mapping".to_owned())
 }

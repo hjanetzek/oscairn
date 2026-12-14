@@ -526,13 +526,13 @@ impl Session {
             }
             s.wires.push(w);
         };
-        // inputFor and inputZones' endpoints. shortcut: no assignments or MIDI inputs yet; they come with controller input.
+        // inputZones' endpoints. shortcut: no MIDI inputs yet; they come with the host status.
         let input = End {
             node: GRAPH_INPUT,
             audio: part.input.kind == InputKind::Audio,
             notes: part.input.kind == InputKind::Notes,
             port: part.input.port,
-            zones: input_zones(&part.input, &[], part.id),
+            zones: input_zones(&self.input_for(part, &self.physical.assignments), &[], part.id),
             zoned: true,
         };
         let mut ends = vec![input];

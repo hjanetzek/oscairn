@@ -20,10 +20,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
+mod assignments;
+mod controller_input;
 mod controls;
 mod parts;
 mod scenes;
 mod undo;
+pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState};
+pub use controller_input::{bank_kind, ControlGroup, ControllerPort, GroupMidi, GroupRow, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES};
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
 pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
@@ -304,6 +308,9 @@ pub struct Session {
     // Controls (controls.rs), and whether the next commit is played (a control moved): its gains ramp.
     controls: controls::Controls,
     ramp_gains: bool,
+    // Physical controls (assignments.rs) and the device's control groups (controller_input.rs).
+    physical: assignments::Physical,
+    controller: controller_input::ControllerInput,
 }
 
 /// The audio thread's Session.
@@ -458,6 +465,8 @@ impl Session {
             static_master: true,
             controls: controls::Controls::default(),
             ramp_gains: false,
+            physical: assignments::Physical::default(),
+            controller: controller_input::ControllerInput::default(),
             scenes: scenes::Scenes::default(),
             master_level: 1.0,
             master_pan: 0.0,
