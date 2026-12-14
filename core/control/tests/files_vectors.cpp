@@ -434,7 +434,15 @@ namespace
         std::error_code e;
         if(fs::exists(folder, e))
             for(const auto& f : fs::recursive_directory_iterator(folder))
-                if(f.is_regular_file()) out.push_back(fs::relative(f.path(), folder).generic_string() + " " + assets::sha256File(f.path()));
+                if(f.is_regular_file())
+                {
+                    // The cached index names this build's platform: hash it with the placeholders, so every runner records the same.
+                    std::ifstream in(f.path(), std::ios::binary);
+                    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    replaceAll(bytes, platform(), "$PLATFORM");
+                    replaceAll(bytes, otherPlatform(), "$OTHERPLATFORM");
+                    out.push_back(fs::relative(f.path(), folder).generic_string() + " " + assets::sha256(bytes));
+                }
         std::sort(out.begin(), out.end());
         std::string o;
         for(const auto& l : out) o += "\n" + l;
@@ -453,6 +461,12 @@ namespace
 #else
         if(state.empty()) unsetenv("OSCAIRN_TIME"); else setenv("OSCAIRN_TIME", state.c_str(), 1);
 #endif
+    }
+    // The index file is named by the hash of its bytes, which hold this build's platform: log it as "$INDEX_SHA", so every runner records the same.
+    std::string indexNamed(std::string log, const Built& b)
+    {
+        for(const auto& [k, v] : b.vars) if(k == "$INDEX_SHA") replaceAll(log, v, k);
+        return log;
     }
     void serve(V scenario, const Built& b)
     {
@@ -516,7 +530,7 @@ namespace
         });
         if(onWeb) repository::setTransport(nullptr);
         setTime("");
-        return placeless("rootKey " + key + "\nname " + detail::quote(name) + "\n" + out + "\ncache:" + listing(cache) + webLog);
+        return placeless("rootKey " + key + "\nname " + detail::quote(name) + "\n" + out + "\ncache:" + listing(cache) + indexNamed(webLog, b));
     }
     std::string revocationsDump(const repository::Revocations& r)
     {
