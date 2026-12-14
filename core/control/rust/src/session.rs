@@ -1305,7 +1305,7 @@ mod tests {
             assert_eq!(fold(Event::midi(0xa3, 62, 0, 0)).1, channel(0));
         }
         // An expression's value to 0..127, rounded as lround does.
-        assert_eq!(fold(Event::pressure(0, 0, 3, 5, 0)).0, false);
+        assert!(!fold(Event::pressure(0, 0, 3, 5, 0)).0);
         let mut half = Event::pressure(0, 0, 3, 5, 0);
         half.set_f64(32, 0.5);
         assert_eq!(fold(half).1, channel(64));
@@ -1326,13 +1326,14 @@ mod tests {
             assert!(session.enqueue(&Event::midi(0xa0, key, value, 0), BUILT_IN_SOURCE));
         }
         block(&mut audio);
-        assert_eq!(audio.merged[0].0, Event::pressure(0, 0, 0, -1, 100).0);
-        assert_eq!(audio.merged[1].0, Event::pressure(0, 0, 0, -1, 50).0, "the second, folded to nothing to send, is gone");
+        let at = |audio: &SessionAudio, i: usize| audio.merged.get(i).map(|e| e.0);
+        assert_eq!(at(&audio, 0), Some(Event::pressure(0, 0, 0, -1, 100).0));
+        assert_eq!(at(&audio, 1), Some(Event::pressure(0, 0, 0, -1, 50).0), "the second, folded to nothing to send, is gone");
         // Poly (the default) passes key pressure as it came.
         session.set_poly_aftertouch(true);
         assert!(session.enqueue(&Event::midi(0xa0, 61, 20, 0), BUILT_IN_SOURCE));
         block(&mut audio);
-        assert_eq!(audio.merged[0].0, Event::midi(0xa0, 61, 20, 0).0);
+        assert_eq!(at(&audio, 0), Some(Event::midi(0xa0, 61, 20, 0).0));
     }
 
     // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.
