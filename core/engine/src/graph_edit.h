@@ -74,6 +74,13 @@ typedef struct
     /* Which old tap or harmony each new one keeps the held notes of (its index), or -1 for fresh ones, into `kept`. */
     void (*keep_taps)(const oscairn_graph_tap* old, uint32_t old_count, const oscairn_graph_tap* next, uint32_t next_count, int32_t* kept);
     void (*keep_harmonies)(const oscairn_graph_harmony* old, uint32_t old_count, const oscairn_graph_harmony* next, uint32_t next_count, int32_t* kept);
+    /* A played change's routes taken out fade (issue 477): before a commit at frame `now`, end_routes drops the ending
+     * channels past their frame or carried again and, `ramped`, ends at `until` each channel the last committed plan
+     * carried and the routes no longer do; whether any is ending. planned: the routes, then those ending at gain 0 (valid
+     * until the next change), what a plan is compiled from. committed: a plan was compiled from the routes. */
+    bool (*end_routes)(oscairn_graph_routes* routes, bool ramped, uint64_t now, uint64_t until);
+    uint32_t (*planned)(oscairn_graph_routes* routes, const oscairn_graph_route** data);
+    void (*committed)(oscairn_graph_routes* routes);
 } oscairn_graph_edits;
 
 extern const oscairn_graph_edits rust_graph_edits; /* edit.rs */

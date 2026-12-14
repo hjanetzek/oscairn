@@ -212,7 +212,8 @@ namespace oscairn
     // wire connected or not. Off wires and wires into an off plugin carry no new notes (their
     // connection drains when no other wire on it is on) and no sound; sound from an off plugin goes
     // on until it has rung out, and its notes out drain too. An off plugin with OffMode::BypassNoTrails
-    // is cut at once: its output is structural, as a rung-out one's, whatever its tail.
+    // is cut at once: its output is structural, as a rung-out one's, whatever its tail (a played
+    // change: the plan fades it out over the engine's ramp, so the cut does not click).
     void Session::compileWires(Graph& g, std::vector<Wire>& wires, const std::set<NodeId>& off, const std::set<NodeId>& rungOut, const std::set<NodeId>& leaving, double masterLevel, double masterPan, const std::map<NodeId, OffMode>& offModes, Live* liveGains)
     {
         const auto layout = g.describe().audioLayout;
@@ -222,6 +223,8 @@ namespace oscairn
             const auto mode = offModes.find(n);
             return off.count(n) && mode != offModes.end() && mode->second == OffMode::BypassNoTrails;
         };
+        // The Performance's level and pan, on whatever plays into its main output: baked, or with
+        // live gains its slot (left, or right on a stereo output).
         const auto mainOut = [&](const Wire& w) { return w.to == graphOutput && !layout.outputs.empty() && w.toPort == layout.outputs.front().id; };
         const auto master = [&](const Wire& w, const Pair& p) {
             if(!mainOut(w)) return p.gain;
@@ -533,6 +536,7 @@ namespace oscairn
         enable(node, enabled);
         try { editWires([&] { buildParts(); }); }
         catch(...) { enable(node, !enabled); throw; }
+        rampGains_ = true; // played: what goes or comes fades over the engine's ramp, no click (issue 477)
     }
 
     // The mode a node is off with: its own, or the default where it is placed (issue 477). A node in
@@ -564,6 +568,7 @@ namespace oscairn
         if(!graph_.contains(node)) throw std::invalid_argument("unknown node");
         if(offModes_.count(node) && offMode(node) == mode) return;
         editWires([&] { offModes_[node] = mode; buildParts(); });
+        rampGains_ = true; // as setNodeEnabled
     }
 
     void Session::setWireEnabled(uint32_t id, bool enabled)
@@ -606,6 +611,8 @@ namespace oscairn
             }
             else ++it;
         endNow_.clear();
+        // A played change's ramp over: its plan again, without the routes it faded out and with plugin groups.
+        if(!done && !graph_.settled()) { graph_.commit(); return; }
         if(limited) tailNotice("the last Performance's sound still going at ring-out's limit was let go: 30 seconds after the change with no note held, or 2 minutes with one");
         if(!done) return;
         evictOpportunistic();
