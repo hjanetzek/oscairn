@@ -238,7 +238,7 @@ component PartRow inherits Section {
         background: Theme.kind-color(data.stripe);
     }
     Text {
-        x: Theme.stripe + Theme.pad-tight;
+        x: max(Theme.pad-narrow, Theme.stripe + Theme.pad-tight);
         width: cells.number-w;
         height: parent.height;
         text: data.number;
