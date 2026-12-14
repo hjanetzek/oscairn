@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! exp, log1p and pow in IEEE arithmetic alone, for a control curve's shape: libms differ in the last bit (glibc's
+//! exp, log, log1p and pow in IEEE arithmetic alone, for a control curve's shape, a zone's velocity curve and a tempo
+//! ramp: libms differ in the last bit (glibc's
 //! log1p and macOS's do), so a value a curve gives would differ between platforms, and with it the transcripts and
 //! Performances that hold it. Bit for bit vectors_math.c's (engine-run.vec, recorded through those, holds them to
 //! it); a few ulps from the best answer, the same everywhere.
@@ -53,8 +54,16 @@ pub fn exp(x: f64) -> f64 {
     p * two_to(k)
 }
 
-/// x > 0, finite.
-fn log(x: f64) -> f64 {
+pub fn log(x: f64) -> f64 {
+    if x.is_nan() || x == f64::INFINITY {
+        return x;
+    }
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
     let mut v = x;
     let mut e = 0;
     if v.to_bits() >> 52 == 0 {
@@ -136,5 +145,14 @@ mod tests {
             }
         }
         assert_eq!((super::exp(0.0), super::log1p(0.0), super::pow(0.3, 2.0)), (1.0, 0.0, 0.3 * 0.3));
+    }
+
+    /// Where macOS's libm and glibc's (x86_64 and arm64) round apart: these bits on every platform.
+    #[test]
+    fn where_libms_differ() {
+        // A tempo ramp from 61 to 126 BPM (transport.rs, transport.cpp): macOS's log ends ...61.
+        assert_eq!(super::log(126.0 / 61.0).to_bits(), 0x3fe7_368a_ed7f_9a62);
+        // A zone's velocity curve 1.5 at MIDI velocity 37 (route.rs, note_zone.h): macOS's pow ends ...3f.
+        assert_eq!(super::pow(37.0 / 127.0, 1.5).to_bits(), 0x3fc4_20d7_e5a4_af40);
     }
 }
