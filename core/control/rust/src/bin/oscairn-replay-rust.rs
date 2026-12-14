@@ -284,6 +284,33 @@ impl Replay {
                 }
                 mark(format!("! {line}").as_bytes());
             }
+            "replace" | "remove" => {
+                // A saved file damaged, or gone (replay.cpp's replace and remove).
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let words: Vec<&str> = line.split_ascii_whitespace().collect();
+                match words[..] {
+                    ["remove", file] => std::fs::remove_file(file).map_err(|e| format!("no {file} to remove: {e}"))?,
+                    ["replace", file, from, to] => {
+                        let was = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                        let (from, to) = (from.as_bytes(), to.as_bytes());
+                        let (mut now, mut rest, mut found) = (Vec::new(), &was[..], false);
+                        while let Some(i) = rest.windows(from.len()).position(|w| w == from) {
+                            let (before, after) = rest.split_at(i);
+                            now.extend_from_slice(before);
+                            now.extend_from_slice(to);
+                            rest = after.get(from.len()..).unwrap_or_default();
+                            found = true;
+                        }
+                        now.extend_from_slice(rest);
+                        if !found {
+                            return Err(format!("no {} in {file}", String::from_utf8_lossy(from)));
+                        }
+                        std::fs::write(file, now).map_err(|e| format!("{file}: {e}"))?;
+                    }
+                    _ => return Err("replace FILE FROM TO, remove FILE".into()),
+                }
+                mark(format!("! {line}").as_bytes());
+            }
             _ => return Err("unknown host line".into()),
         }
         Ok(())

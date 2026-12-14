@@ -6,8 +6,8 @@
 //! What the Rust Session holds so far is read: nodes with an instance of their own, wires, parts with plain chains, pads
 //! and the transport. shortcut: there is no budget yet (budget.cpp), so every change is seamless and nothing is let go
 //! or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
-//! prepared Performances, no auditions and no stand-ins (a plugin that is not here, or refuses its saved state, refuses
-//! the load instead of standing in silent). A document using what the Rust Session cannot hold yet (shared engines,
+//! prepared Performances and no auditions. A plugin that is not here, or refuses its saved state, stands in its place
+//! silent (RFC 0006, #331). A document using what the Rust Session cannot hold yet (shared engines,
 //! sound assets, splits, buses, sends, scenes, controls, assignments, mappings, roles, plugins off, a key or master
 //! other than the defaults) is refused, never opened with it lost. Each comes with its section.
 
@@ -17,9 +17,10 @@ use crate::json::{self, Value};
 use crate::rpc;
 use crate::transport::ClockSource;
 use oscairn_clap_host::state::{self, fs_error};
-use oscairn_clap_host::Instance;
+use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
 use oscairn_engine_core::graph::Graph;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Weak};
@@ -268,6 +269,70 @@ fn same_tree(a: &Path, b: &Path) -> bool {
 /// stateRefusal and stateFileMissing: what a stand-in would take the place of (#331).
 fn state_refusal(e: &str) -> bool {
     e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
+}
+/// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
+/// saved identity, ports and the parameters its saved snapshot names (shortcut: the document's own references to
+/// parameters, in scenes, controls and mappings, are not read by the Rust yet, so none are added for them).
+fn stand_in(node: &Value, snapshot: &Path, reason: &str, refused: bool) -> Result<Instance, String> {
+    let plugin = field(node, "plugin")?;
+    let c = |s: &str| CString::new(s).unwrap_or_default();
+    let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
+    let descriptor =
+        Descriptor { path: c(text(plugin.member("pathHint"))?), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
+    let ports = |list: &Value| -> Result<Vec<Port>, String> {
+        array(list, MAX_AUDIO_CHANNELS)?
+            .iter()
+            .map(|e| {
+                Ok(Port {
+                    id: integer(field(e, "id")?, u32::MAX)?,
+                    name: CString::default(),
+                    channels: integer(field(e, "channels")?, u32::MAX)?,
+                    flags: integer(field(e, "flags")?, u32::MAX)?,
+                })
+            })
+            .collect()
+    };
+    let (inputs, outputs) = (ports(field(node, "inputs")?)?, ports(field(node, "outputs")?)?);
+    let (note_inputs, note_outputs) = (integer(field(node, "noteInputs")?, 16)?, integer(field(node, "noteOutputs")?, 16)?);
+    let mut ids = BTreeSet::new();
+    if let Ok(bytes) = state::read(&snapshot.join("snapshot"), 2 * 1024 * 1024) {
+        let text = String::from_utf8_lossy(&bytes);
+        let mut words = text.split_ascii_whitespace();
+        if words.next() == Some("parameters") && words.next().is_some_and(|v| v.parse::<u32>().is_ok()) {
+            // As an istream reads them: pairs until one does not read.
+            while let (Some(Ok(id)), Some(Ok(value))) = (words.next().map(str::parse::<u32>), words.next().map(str::parse::<f64>)) {
+                if !value.is_finite() {
+                    break;
+                }
+                ids.insert(id);
+            }
+        }
+    }
+    let parameters = ids
+        .into_iter()
+        .map(|id| Parameter {
+            id,
+            name: c(&format!("Parameter {id}")),
+            module: CString::default(),
+            minimum: -1e9,
+            maximum: 1e9,
+            default_value: 0.0,
+            flags: 0,
+            widget: 0,
+            priority: 0,
+            range_high: u32::MAX,
+            group: 0,
+            role: 0,
+            view: 0,
+            field: 0,
+            index: 0,
+            algorithms: Vec::new(),
+            seconds: Vec::new(),
+        })
+        .collect();
+    let how = if refused { " refused its saved state (" } else { " is not here (" };
+    let reason = format!("{id} {version}{how}{reason}); its place and saved state are kept");
+    Ok(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason }))
 }
 /// within: `at` is inside `root` (both canonical).
 fn within(at: &Path, root: &Path) -> bool {
@@ -577,7 +642,7 @@ impl Session {
         let (mut taken, mut origins): (Vec<u32>, BTreeMap<u32, Loaded>) = Default::default();
         let (mut beside, mut held, mut saved): (Vec<Beside>, Vec<(u32, u32)>, Vec<Saved>) = Default::default();
         let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
-        // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
+                                                               // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
         let mut holders = BTreeSet::new();
         for node in nodes {
@@ -681,14 +746,20 @@ impl Session {
                                 .or_else(|| free.iter().position(fits));
                             if let Some(f) = at {
                                 let host = free.get_mut(f).and_then(|x| x.host.take()).ok_or("no free instance")?;
-                                let runtime = next.add_host(host)?;
+                                let mut runtime = next.add_host(host)?;
                                 let entry = free.get(f).ok_or("no free instance")?;
                                 origins.insert(runtime, Loaded { build: entry.loaded.build.clone(), source: source(&key) });
                                 if entry.node != 0 {
                                     taken.push(entry.node);
                                     later.push((runtime, key.clone(), f)); // playing instances: their state last
                                 } else {
-                                    self.restore_taken(&mut next, runtime, node, root, free, f, &source(&key), &mut origins, &mut taken, &mut saved)?;
+                                    let from = source(&key);
+                                    let restoring = |s: &mut Session, next: &mut Graph, n| {
+                                        s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved)
+                                    };
+                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, false, restoring)? {
+                                        origins.remove(&runtime);
+                                    }
                                 }
                                 return Ok(runtime);
                             }
@@ -709,7 +780,10 @@ impl Session {
                                 if have == version {
                                     let build = self.build_digest(&at, false);
                                     origins.insert(n, Loaded { build, source: source(&key) });
-                                    self.restore(&mut next, n, node, root)?;
+                                    let mut n = n;
+                                    if self.restore_or_stand_in(&mut next, &mut n, node, root, false, |s, next, n| s.restore(next, n, node, root))? {
+                                        origins.remove(&n);
+                                    }
                                     return Ok(n);
                                 }
                                 next.remove(n);
@@ -718,20 +792,30 @@ impl Session {
                             Err(e) => reason = e,
                         }
                     }
-                    // shortcut: no stand-ins yet (RFC 0006): a plugin that is not here refuses the load.
-                    Err(format!("{id} {version} is not here ({reason}); the Rust control layer has no stand-ins yet"))
+                    // Not here: it stands in its place (RFC 0006), silent, its saved state kept.
+                    let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, &reason, false)?))?;
+                    self.restore_or_stand_in(&mut next, &mut n, node, root, false, |s, next, n| s.restore(next, n, node, root))?;
+                    Ok(n)
                 })();
                 let runtime = one.map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
                 ids.insert(key, runtime);
                 names.insert(runtime, name);
             }
-            // Last: the playing instances taken over get their state.
+            // Last: the playing instances taken over get their state. One that refuses it, or whose state file is gone,
+            // stands in its place silent, in place: the node keeps its ID (#331).
             for (runtime, key, f) in later.clone() {
                 let node = definitions.get(&key).copied().ok_or("map::at:  key not found")?;
                 let plugin = field(node, "plugin")?;
-                self.restore_taken(&mut next, runtime, node, root, free, f, &source(&key), &mut origins, &mut taken, &mut saved).map_err(|e| {
+                let from = source(&key);
+                let restoring =
+                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved);
+                let mut n = runtime;
+                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, true, restoring).map_err(|e| {
                     bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
                 })?;
+                if stood {
+                    origins.remove(&n);
+                }
             }
             Ok(())
         })();
@@ -887,18 +971,42 @@ impl Session {
     fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        h.load_snapshot(&root.join("nodes").join(key).to_string_lossy()).map_err(|f| {
-            if state_refusal(&f.message) {
-                format!("{} (the Rust control layer has no stand-ins yet)", f.message)
-            } else {
-                f.message
-            }
-        })?;
+        h.load_snapshot(&root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
         }
         Ok(())
+    }
+
+    /// read's restoreOrStandIn: a plugin that refuses its saved state, or whose state file is gone, does not refuse the
+    /// Performance: it stands in its place silent, its state kept as saved (#331). Not for a damaged document (ports that
+    /// differ). In place (`inplace`), the node keeps its ID; else the stand-in is a new node. True where it stood in, so
+    /// the caller forgets where its instance came from.
+    // shortcut: no budget (a memory refusal) or workers (one dying meanwhile) yet; and the notice is not kept, as the Rust
+    // Session has no session.status yet.
+    fn restore_or_stand_in(
+        &mut self,
+        next: &mut Graph,
+        runtime: &mut u32,
+        node: &Value,
+        root: &Path,
+        inplace: bool,
+        restoring: impl FnOnce(&mut Session, &mut Graph, u32) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Err(e) = restoring(self, next, *runtime) else { return Ok(false) };
+        if !state_refusal(&e) {
+            return Err(e);
+        }
+        let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), &e, true)?);
+        if inplace {
+            next.set_host(*runtime, host)?;
+        } else {
+            next.remove(*runtime);
+            *runtime = next.add_host(host)?;
+        }
+        self.restore(next, *runtime, node, root)?;
+        Ok(true)
     }
 
     /// read's restoreTaken: a taken-over instance given the node's state; one whose state does not load, or whose own
