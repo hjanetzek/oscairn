@@ -218,10 +218,10 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         # An app (RFC 0022): packed and signed by oscairn-sign, which verify reads back; not installed yet, so refused whole.
         stepper = temp / 'src' / 'stepper'
         # One folder that is two platforms' builds, signed for each: both signatures stay beside it, each over its platform.
-        other = 'windows-x86_64' if here != 'windows-x86_64' else 'linux-x86_64'
-        put(stepper / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': 'com.example.stepper', 'appVersion': '1.0.0', 'name': 'Stepper', 'builds': {here: 'bin/stepper', other: 'bin/stepper'}}))
+        second = 'windows-x86_64' if here != 'windows-x86_64' else 'linux-x86_64'
+        put(stepper / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': 'com.example.stepper', 'appVersion': '1.0.0', 'name': 'Stepper', 'builds': {here: 'bin/stepper', second: 'bin/stepper'}}))
         put(stepper / 'bin' / 'stepper', 'not really a program')
-        run(tool, 'app', temp / 'publisher.key', other, stepper)
+        run(tool, 'app', temp / 'publisher.key', second, stepper)
         run(tool, 'app', temp / 'publisher.key', here, stepper)
         with_app = temp / 'with-app.olib'
         run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{here}={stepper}', with_app)
