@@ -286,9 +286,18 @@ impl Replay {
             }
             "asset-library" => {
                 // A library in the sound asset store's registry, as assets.register leaves one (replay.cpp's).
+                // As replay.cpp reads it: two words (`>>`, any run of C-locale white space between), then the rest.
                 let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
-                let mut words = line.splitn(4, ' ').skip(1);
-                let (id, fingerprint, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""), words.next().unwrap_or("").trim_start());
+                let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+                let word = |s: &str| -> (String, String) {
+                    let s = s.trim_start_matches(space);
+                    let end = s.find(space).unwrap_or(s.len());
+                    (s.get(..end).unwrap_or_default().to_owned(), s.get(end..).unwrap_or_default().to_owned())
+                };
+                let (_, rest) = word(&line);
+                let (id, rest) = word(&rest);
+                let (fingerprint, rest) = word(&rest);
+                let name = rest.trim_start_matches(space);
                 if id.is_empty() || fingerprint.is_empty() || name.is_empty() {
                     return Err("asset-library ID FINGERPRINT NAME".into());
                 }
