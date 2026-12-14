@@ -794,7 +794,7 @@ mod tests {
         assert!(written.is_ok());
         let before = bundle_digest(&build);
         let hidden = std::fs::create_dir_all(build.join(".git")).and_then(|()| std::fs::write(build.join(".git/x"), b"y"));
-        let with_hidden = std::fs::write(build.join(".DS_Store"), b"z").and_then(|()| hidden).map(|()| bundle_digest(&build));
+        let with_hidden = std::fs::write(build.join(".DS_Store"), b"z").and(hidden).map(|()| bundle_digest(&build));
         let changed = std::fs::write(build.join("b"), b"other").map(|()| bundle_digest(&build));
         let _ = std::fs::remove_dir_all(&build);
         // sha256("Contents/plugin\n" + sha256("code") + "\nb\n" + sha256("data") + "\n"), in std::filesystem::path's order
