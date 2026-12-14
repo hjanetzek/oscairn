@@ -10,7 +10,7 @@
 //! the key, the master, node roles, poly aftertouch and `input.controls` join it with their sections, as do Quiet and
 //! Together (scenes, controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
 
-use super::{Part, PadMap, Session, Wire, WireKind, WireOwner};
+use super::{OffMode, Part, PadMap, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::Hosted;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ pub(super) struct Model {
     wires: Vec<Wire>,
     pads: PadMap,
     nodes: BTreeMap<u32, (String, Hosted)>,
+    off_modes: BTreeMap<u32, OffMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +112,7 @@ impl Session {
     /// Session::model: what an edit can change now.
     pub(super) fn model(&self) -> Model {
         let nodes = self.nodes.iter().filter_map(|(&id, name)| Some((id, (name.clone(), self.graph.node(id)?.clone())))).collect();
-        Model { parts: self.parts.clone(), wires: self.wires.clone(), pads: self.pads, nodes }
+        Model { parts: self.parts.clone(), wires: self.wires.clone(), pads: self.pads, nodes, off_modes: self.off_modes.clone() }
     }
 
     /// Session::record: a step for what changed since the baseline.
@@ -125,7 +126,8 @@ impl Session {
             && user_wires(&b.wires) == user_wires(&now.wires)
             && part_wires(&b.wires) == part_wires(&now.wires)
             && b.pads == now.pads
-            && same_nodes(&b.nodes, &now.nodes);
+            && same_nodes(&b.nodes, &now.nodes)
+            && b.off_modes == now.off_modes;
         if !same {
             let (label, key) = summarize(&b, &now);
             let mut step = Step::new(label, key);
@@ -336,6 +338,9 @@ impl Session {
             self.nodes.insert(id, t.0.clone());
         }
         // shortcut: no off plugins yet (disabled_, enable); they come with graph.enable.
+        if from.off_modes != to.off_modes {
+            self.off_modes = to.off_modes.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, &m)| (n, m)).collect();
+        }
 
         // A part changes only in what the step changed: undoing a rename keeps a level a scene set since.
         patch(&mut self.parts, &from.parts, &to.parts, |p| p.id, |a, b| a == b, |n, f, t| {
@@ -470,6 +475,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.pads != b.pads {
         return ("Pads".to_owned(), "pads".to_owned());
+    }
+    if a.off_modes != b.off_modes {
+        return plain("Node off mode".to_owned());
     }
     plain("Parameter mapping".to_owned())
 }
