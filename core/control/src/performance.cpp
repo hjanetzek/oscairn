@@ -225,6 +225,18 @@ fs::path bundledPlugin(const fs::path& folder,const std::string& format,const st
 }
 // The builds add() and replace() were given in this process (Session::addedBuild), by canonical path.
 std::mutex addedMutex;std::set<fs::path> addedBuilds;
+// How a path is written, to place it: lexically normal, and on Windows without the extended-length prefix the Rust host's
+// canonical paths carry (\\?\D:\..., \\?\UNC\server\...), which no root is written with.
+fs::path written(const std::string& path){
+#ifdef _WIN32
+    auto w=fs::path(path).native();
+    if(w.rfind(LR"(\\?\UNC\)",0)==0)w=LR"(\\)"+w.substr(8);
+    else if(w.rfind(LR"(\\?\)",0)==0)w=w.substr(4);
+    return fs::path(w).lexically_normal();
+#else
+    return fs::path(path).lexically_normal();
+#endif
+}
 // Strictly inside root (never root itself), as root is written or where it really is.
 bool within(const fs::path& at,const fs::path& root){
     if(root.empty())return false;
@@ -310,7 +322,7 @@ std::shared_ptr<PluginHost> standIn(V node,const fs::path& bundled,const fs::pat
     const V plugin=field(node,"plugin");
     UnavailablePlugin p;
     // Where the document said, if that is where an installed build may be; elsewhere only the build's name.
-    const auto hint=text(field(plugin,"pathHint"));const auto plain=fs::path(hint).lexically_normal();
+    const auto hint=text(field(plugin,"pathHint"));const auto plain=written(hint);
     const bool added=[&]{std::lock_guard lock(addedMutex);return addedBuilds.count(plain)>0;}();
     p.descriptor.path=plain.is_absolute() && (added || buildPlace(plain,bundled))?hint:bundleName(hint);p.descriptor.id=text(field(plugin,"id"));p.descriptor.version=text(field(plugin,"version"));
     p.descriptor.name=text(field(node,"name"));
@@ -410,7 +422,7 @@ NodeId resolvePlugin(V node,const fs::path& saved,const fs::path& snapshot,const
     const V plugin=field(node,"plugin");
     const auto format=text(field(plugin,"format")),id=text(field(plugin,"id")),savedVersion=text(field(plugin,"version"));
     std::string reason="not installed";
-    if(const auto hint=fs::path(text(field(plugin,"pathHint"))).lexically_normal();saved.empty() && hint.is_absolute() && !buildPlace(hint,bundled))reason="not installed; its saved path is not an installed plugin build, and plugins load only from installed builds";
+    if(const auto hint=written(text(field(plugin,"pathHint")));saved.empty() && hint.is_absolute() && !buildPlace(hint,bundled))reason="not installed; its saved path is not an installed plugin build, and plugins load only from installed builds";
     for(int i=0;i<3;++i){
         const auto candidate=i==0?saved:i==1?storedPlugin(format,id,savedVersion):bundledPlugin(bundled,format,id); // the folder read only when needed
         std::error_code e;if(candidate.empty() || !fs::exists(candidate,e))continue;
@@ -2192,12 +2204,12 @@ void Session::lockPlugin(std::vector<LockEntry>& lock,const std::string& format,
 
 void Session::addedBuild(const std::string& path){
     std::error_code e;const auto at=fs::weakly_canonical(path,e);if(e)return;
-    std::lock_guard lock(addedMutex);addedBuilds.insert(at);addedBuilds.insert(fs::path(path).lexically_normal());
+    std::lock_guard lock(addedMutex);addedBuilds.insert(at);addedBuilds.insert(written(path));
 }
 // Native code is never loaded from a path a document names (RFC 0006): a content-only library or a drive could carry it.
 // Placed by its written form first: a path anywhere else (a network share, a stale mount) is never touched, nor asked whether it exists.
 fs::path Session::savedBuild(const std::string& hint) const {
-    const auto plain=fs::path(hint).lexically_normal();
+    const auto plain=written(hint);
     if(!plain.is_absolute())return {};
     auto added=[](const fs::path& at){std::lock_guard lock(addedMutex);return addedBuilds.count(at)>0;}; // the caller's own choice
     if(!added(plain) && !buildPlace(plain,bundledPlugins_))return {};
