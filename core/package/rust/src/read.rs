@@ -135,6 +135,9 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         let root = into.join(&part.listing);
         fs::create_dir(&root).map_err(|e| Error::io(e, &root))?;
         stage(c, &listing, &root, into)?;
+        if part.kind == Kind::App {
+            check_app_manifest(part, &root)?;
+        }
         parts.push(PartState::Read { listing, root });
     }
     let manifest_sha256 = crate::sha256(c.manifest());
@@ -221,6 +224,19 @@ fn check_part(part: &Part, listing: &Listing) -> Result<()> {
             }
         }
         Kind::Assets | Kind::Licenses => {}
+    }
+    Ok(())
+}
+
+/// An app part's `app.json` names the ID and version the part is signed under: the shell runs an app under its
+/// app.json's ID (its data folder, the musician's choices), so a part signed as one app that says it is another is refused.
+fn check_app_manifest(part: &Part, root: &Path) -> Result<()> {
+    let file = root.join("app.json");
+    let small = fs::metadata(&file).map_err(|e| Error::io(e, &file))?.len() <= 256 * 1024;
+    let doc = if small { crate::json::parse(&fs::read(&file).map_err(|e| Error::io(e, &file))?, 64).ok() } else { None };
+    let field = |key: &str| doc.as_ref().and_then(|d| d.get(key)).and_then(crate::json::Value::as_str);
+    if field("id") != Some(part.id.as_str()) || field("appVersion") != Some(part.version.as_str()) {
+        return Err(refused(format!("the app {} {}'s app.json does not name that ID and version", part.id, part.version)));
     }
     Ok(())
 }

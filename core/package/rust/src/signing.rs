@@ -13,6 +13,10 @@ pub struct Signature {
     pub signature: String,
 }
 
+/// The official repository's key (core/control/src/packages.cpp's `official`): the only key that signs Oscairn's own
+/// apps, whose IDs begin `oscairn.`.
+pub const OFFICIAL_KEY: &str = "6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841";
+
 /// Exactly N bytes from 2N lowercase hex digits.
 pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let digits = text.as_bytes();
