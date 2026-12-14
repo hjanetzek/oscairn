@@ -1172,6 +1172,7 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the library cases' scratch paths differ on Windows (#681): run again when #681 is fixed")]
 fn the_rust_readers_give_what_the_cpp_recorded() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/files.txt");
     let all = std::fs::read(&file).unwrap();
