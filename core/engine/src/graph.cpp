@@ -706,7 +706,7 @@ namespace oscairn
         }
     }
 
-    Graph::Plan* Graph::compile(bool ramped) const
+    Graph::Plan* Graph::compile() const
     {
         // What the planner plans over (graph_plan.h): the staged topology and what the plugins say of themselves, with
         // hosts, effect groups, lanes and note routes numbered by first appearance. Kept per thread across compiles, so
@@ -720,7 +720,7 @@ namespace oscairn
             ids.push_back( p );
             return uint32_t( ids.size() - 1 ); };
         auto hostAt = []( uint32_t n ) { return static_cast<const PluginHost*>( hostIds[n] ); };
-        in.ramped = ramped; in.maxFrames = maxFrames_; in.workerGroups = worker::workerGroups(); in.workerRest = uint8_t( worker::workerRest() );
+        in.ramped = false; in.maxFrames = maxFrames_; in.workerGroups = worker::workerGroups(); in.workerRest = uint8_t( worker::workerRest() );
         in.inputChannels = inputChannels_; in.outputChannels = outputChannels_;
         auto ports = []( std::vector<graph_plan::Port>& to, const std::vector<kick::clap::Port>& from ) { to.clear(); for( const auto& p : from ) to.push_back( { p.id, p.channels } ); };
         ports( in.layoutInputs, audioLayout_.inputs ); ports( in.layoutOutputs, audioLayout_.outputs );
@@ -748,7 +748,8 @@ namespace oscairn
                 for( const auto& p : engine->outputPorts() ) n->engineBuses.push_back( p.channels );
                 renders = engine.get();
             }
-            n->lane = id( laneIds, renders->lane() ); n->groupable = renders->groupable(); n->late = renders->oneBlockLate();
+            // A played change's ramp keeps only the nodes it reaches out of plugin groups (graph_edit.h's ramping).
+            n->lane = id( laneIds, renders->lane() ); n->groupable = renders->groupable() && !rust_graph_edits.ramping( routes_, nodeId ); n->late = renders->oneBlockLate();
             n->params.clear();
             if( const auto t = std::lower_bound( targets.begin(), targets.end(), std::pair<NodeId, clap_id>{ nodeId, 0 } ); t != targets.end() && t->first == nodeId )
                 for( const auto& p : node.host->parameters() )
@@ -916,15 +917,16 @@ namespace oscairn
         // A played change's routes taken out stay a ramp's length at gain 0, from wherever the audio thread is now to
         // past the block that takes the plan up, so they fade as the gains of routes in both plans do (issue 477).
         const uint64_t now = frames_.load( std::memory_order_relaxed ), until = now + 2 * uint64_t( maxFrames_ ) + rampFrames();
+        rampGains = rampGains || ( settleAt_ && now < settleAt_ ); // a commit during a played change's ramp carries it on
         bool ending = rust_graph_edits.end_routes( routes_, rampGains, now, until );
         Plan* plan = nullptr;
-        try { plan = compile(rampGains || ending); } // throws on a cycle, before anything changes
+        try { plan = compile(); } // throws on a cycle, before anything changes
         catch( const std::runtime_error& )
         {
             if( !ending ) throw;
             rust_graph_edits.end_routes( routes_, false, UINT64_MAX, 0 ); // a route ending closed a cycle: cut instead
             ending = false;
-            plan = compile(rampGains);
+            plan = compile();
         }
         rust_graph_edits.committed( routes_ );
         rampGains = rampGains || ending;

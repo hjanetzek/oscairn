@@ -133,8 +133,9 @@ pub struct Routes {
     routes: Vec<Route>,
     // A played change's routes taken out (end_routes): each channel at gain 0 until its frame, so the plan ramps it out.
     ending: Vec<(Route, u64)>,
-    last: Vec<Route>,    // the routes the last plan was compiled from (committed)
-    planned: Vec<Route>, // planned's list: the routes and those ending
+    ramping: Vec<(u32, u64)>, // each node a played change's ramp reaches, until its frame: it forms no plugin group
+    last: Vec<Route>,         // the routes the last plan was compiled from (committed)
+    planned: Vec<Route>,      // planned's list: the routes and those ending
     inputs: Vec<Port>,
     outputs: Vec<Port>,
     input_channels: u32,
@@ -407,6 +408,7 @@ pub(crate) unsafe extern "C" fn erase_node(routes: *mut Routes, node: u32) {
         let other = |e: &Route| e.from.node != node && e.to.node != node;
         t.routes.retain(other);
         t.ending.retain(|(e, _)| other(e));
+        t.ramping.retain(|(n, _)| *n != node);
         t.last.retain(other);
     }
 }
@@ -422,13 +424,21 @@ fn carries(r: &Route, e: &Route) -> bool {
         && e.to.channel - r.to.channel == e.from.channel - r.from.channel
 }
 /// Before a commit at frame `now`: the ending routes past their frame or carried again go; for a played change
-/// (`ramped`), each channel the last plan carried and the routes no longer do ends at `until`. Whether any is ending.
+/// (`ramped`), each channel the last plan carried and the routes no longer do ends at `until`, and the nodes a route
+/// new, changed or ending goes into ramp until then (`ramping`). Whether any is ending.
 unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
     // SAFETY: graph_edit.h's contract.
     let t = unsafe { &mut *routes };
     let staged = &t.routes;
     t.ending.retain(|(e, at)| *at > now && !staged.iter().any(|r| carries(r, e)));
+    t.ramping.retain(|(_, at)| *at > now);
     if ramped {
+        for r in staged {
+            let same = |l: &Route| l.from == r.from && l.to == r.to && l.channels == r.channels && l.gain == r.gain && l.live == r.live;
+            if !t.last.iter().any(same) {
+                t.ramping.push((r.to.node, until));
+            }
+        }
         for r in &t.last {
             for i in 0..r.channels {
                 let mut e = *r;
@@ -438,6 +448,7 @@ unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, unt
                 e.gain = 0.0;
                 if !staged.iter().any(|s| carries(s, &e)) && !t.ending.iter().any(|(x, _)| carries(x, &e) && x.live == e.live) {
                     t.ending.push((e, until));
+                    t.ramping.push((e.to.node, until));
                 }
             }
         }
@@ -455,6 +466,11 @@ unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u3
         *data = t.planned.as_ptr();
         t.planned.len() as u32
     }
+}
+/// Whether a played change's ramp reaches `node` (end_routes): the engine mixes into it, not a plugin group.
+unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
+    // SAFETY: graph_edit.h's contract.
+    unsafe { (*routes).ramping.iter().any(|(n, _)| *n == node) }
 }
 /// A plan compiled from the routes: the next played change ends what they carry and its routes do not.
 unsafe extern "C" fn committed(routes: *mut Routes) {
@@ -618,6 +634,7 @@ pub struct Edits {
     end_routes: unsafe extern "C" fn(*mut Routes, bool, u64, u64) -> bool,
     planned: unsafe extern "C" fn(*mut Routes, *mut *const Route) -> u32,
     committed: unsafe extern "C" fn(*mut Routes),
+    ramping: unsafe extern "C" fn(*const Routes, u32) -> bool,
 }
 
 #[no_mangle]
@@ -647,4 +664,5 @@ pub static rust_graph_edits: Edits = Edits {
     end_routes,
     planned,
     committed,
+    ramping,
 };

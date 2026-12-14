@@ -411,8 +411,9 @@ namespace oscairn
         /// one ramps in from 0 and one taken out ramps to 0, for changes that are played (a control
         /// swept, a plugin switched off) rather than edited.
         void commit(bool rampGains = false);
-        /// A played change's routes taken out go at a later commit, and until then its plan has no plugin
-        /// groups. settled: false once that ramp is over, until a commit settles it.
+        /// A played change's routes taken out go at a later commit, and until then the nodes its ramps
+        /// reach form no plugin group (the rest keep theirs). settled: false once that ramp is over,
+        /// until a commit settles it.
         bool settled() const noexcept { return !settleAt_ || frames_.load( std::memory_order_relaxed ) < settleAt_; }
 
         /// Plans compiled so far (commit() and publishReplacement()), for tests.
@@ -599,7 +600,7 @@ namespace oscairn
             std::atomic<size_t>   head_{ 0 }, tail_{ 0 };
         };
 
-        Plan* compile(bool ramped = false) const; // ramped: for commit(true), whose gains ramp (no plugin groups)
+        Plan* compile() const; // a node a played change's ramp reaches forms no plugin group (graph_edit.h's ramping)
         // The staged audio routes and the edits' checks (graph_edit.h, RFC 0049). Facts answers them for this graph.
         oscairn_graph_routes* routes_ = nullptr;
         // The staged note side likewise (graph_edit.h's note edits): connections with their ledgers and zones, draining

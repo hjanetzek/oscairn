@@ -428,6 +428,8 @@ namespace oscairn
                     if(s.splitter && graph_.contains(s.splitter)) { applyParameter(s.splitter, 1, mode); applyParameter(s.splitter, 2, double(std::clamp<size_t>(s.lanes.size(), 2, 4))); }
                     if(s.joiner && graph_.contains(s.joiner)) applyParameter(s.joiner, 1, mode);
                 }
+            // A plugin switched on or off or its off mode changed is played, undone or redone too: it fades (issue 477).
+            if(from.disabled != to.disabled || from.offModes != to.offModes) rampGains_ = true;
             commit();
         }
         catch(...)

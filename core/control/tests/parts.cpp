@@ -2162,7 +2162,7 @@ namespace
         s.note(false, 62, 0);
         for(int i = 0; i < int(48000 * 3.2 / frames) && s.graphState().ringing.count(a); ++i) x.run(s);
         check(!s.graphState().ringing.count(a), "it has rung out after three seconds of silence");
-        s.undo(); s.commit(); s.note(true, 64, 1); x.run(s); x.run(s);
+        s.undo(); s.commit(); s.note(true, 64, 1); faded(x, s);
         check(!s.graphState().disabled.count(a) && near(x.l[0], .75), "undone: on again and playing: " + std::to_string(x.l[0]));
         s.note(false, 64, 0); x.run(s);
 
@@ -2361,7 +2361,7 @@ namespace
             check(peak > 1e-3, std::string("the delay's tail sounds: ") + offModeNames[size_t(mode)]);
             check(worst < 1e-6, std::string("off as its tail rings, it rings out as if left on, no click: ") + offModeNames[size_t(mode)] + ", " + std::to_string(worst));
         }
-        // A cut or a change of mode fades over the engine's ramp (5 ms), no click: a held note through
+        // A cut or a change of mode, done, undone or redone, fades over the engine's ramp (5 ms), no click: a held note through
         // the delay, steady on both sides, so the only steps are the change's. Each change's largest
         // step between two samples is at most twice a linear fade's over the level it changes by.
         {
@@ -2397,6 +2397,8 @@ namespace
             };
             change("a ringing delay switched off, no trails", [&] { s.setNodeEnabled(fx, false); });
             change("switched on again", [&] { s.setNodeEnabled(fx, true); });
+            change("switching it on undone", [&] { check(s.undo(), "undo"); });
+            change("and redone", [&] { check(s.redo(), "redo"); });
             s.setNodeOffMode(fx, OffMode::BypassTrails); s.commit(); blocks(int(48000 * .6 / frames));
             change("off with trails: its input crosses to the path around it", [&] { s.setNodeEnabled(fx, false); }, false);
             change("its ringing tail cut, bypass with trails to no trails", [&] { s.setNodeOffMode(fx, OffMode::BypassNoTrails); });
@@ -2404,6 +2406,8 @@ namespace
             blocks(int(48000 * .4 / frames)); // the tail has rung out: only the dry path sounds
             change("the dry path out, bypass with trails to silent", [&] { s.setNodeOffMode(fx, OffMode::Silent); });
             change("the dry path back, silent to bypass with trails", [&] { s.setNodeOffMode(fx, OffMode::BypassTrails); });
+            change("the mode change undone: silent again", [&] { check(s.undo(), "undo"); });
+            change("and redone", [&] { check(s.redo(), "redo"); });
             s.note(false, 60, 0); x.run(s);
         }
         // A split lane's default is silent: one lane off leaves the other; all off leaves nothing;
