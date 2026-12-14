@@ -11,7 +11,7 @@
 
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
-use oscairn_control::session::SessionAudio;
+use oscairn_control::session::{EndpointKind, MidiEndpoint, SessionAudio};
 use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -81,6 +81,7 @@ struct Replay {
     clients: BTreeMap<u32, JsonRpc>,
     sockets: Option<Sockets>,
     live: bool,
+    inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
 }
 
 impl Replay {
@@ -232,6 +233,33 @@ impl Replay {
                 let length: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
                 mark(text);
                 self.render(blocks, length)?;
+            }
+            "input" => {
+                // A MIDI input the host has (a USB one), its name to the end of the line (replay.cpp's input).
+                let source: u8 = words.next().and_then(|w| w.parse().ok()).filter(|s| (1..=63).contains(s)).ok_or("input SOURCE NAME, SOURCE 1 to 63")?;
+                let name = rest.split_once(' ').and_then(|(_, r)| r.trim_start().split_once(' ')).map_or("", |(_, n)| n.trim_start());
+                if name.is_empty() {
+                    return Err("input SOURCE NAME, SOURCE 1 to 63".into());
+                }
+                self.inputs.retain(|e| e.source != source);
+                self.inputs.push(MidiEndpoint { kind: EndpointKind::Usb, source, name: name.to_owned(), port: 0 });
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.set_midi_inputs(self.inputs.clone());
+                mark(text);
+            }
+            "midi" => {
+                // A message from that input to the controller input, as its MIDI thread hands it over; then taken, as the
+                // control thread does when the MIDI thread wakes it (replay.cpp's midi).
+                let source: Option<u8> = words.next().and_then(|w| w.parse().ok());
+                let hex = words.next().unwrap_or_default();
+                let bytes: Option<Vec<u8>> =
+                    (hex.len().is_multiple_of(2) && (2..=6).contains(&hex.len()) && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+                        .then(|| (0..hex.len() / 2).filter_map(|i| hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect());
+                let (Some(source), Some(bytes)) = (source, bytes) else { return Err("midi SOURCE HEX, 1 to 3 bytes in lowercase hex".into()) };
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.controller_midi_input().push(source, &bytes);
+                session.take_controller_midi();
+                mark(text);
             }
             "env" | "unenv" => {
                 // A variable the control layer reads, set or removed (replay.cpp's env).

@@ -55,6 +55,7 @@ namespace
         std::string endpoint; // --socket's
         std::unique_ptr<oscairn::LocalServer> server;
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
+        std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
 
         bool overSocket( uint32_t n ) const { return server && !clients.contains(n); }
         // A message to client n over its connection, made at its first line; what the server answered.
@@ -212,6 +213,32 @@ namespace
                 words >> blocks >> length;
                 mark(text);
                 render(blocks,length);
+            }
+            else if( word == "input" ) // "input SOURCE NAME": a MIDI input the host has (a USB one), its name to the end of the line
+            {
+                unsigned source = 0;
+                std::string name;
+                words >> source;
+                std::getline(words >> std::ws,name);
+                if( !source || source > 63 || name.empty() ) throw std::runtime_error("input SOURCE NAME, SOURCE 1 to 63");
+                std::erase_if(inputs,[&]( const oscairn::MidiEndpoint& e ) { return e.source == source; });
+                inputs.push_back({oscairn::MidiEndpoint::Kind::Usb,uint8_t(source),name,0});
+                oscairn::Control::SessionStatus status;
+                status.midiInputs = inputs;
+                control().setHostStatus(status);
+                mark(text);
+            }
+            else if( word == "midi" ) // "midi SOURCE HEX": a message from that input to the controller input, as its MIDI thread hands it over
+            {
+                unsigned source = 0;
+                std::string hex;
+                words >> source >> hex;
+                if( source > 255 || hex.empty() || hex.size() % 2 || hex.size() > 6 || hex.find_first_not_of("0123456789abcdef") != std::string::npos )
+                    throw std::runtime_error("midi SOURCE HEX, 1 to 3 bytes in lowercase hex");
+                uint8_t bytes[3]{};
+                for( size_t i = 0; i < hex.size() / 2; ++i ) bytes[i] = uint8_t(std::stoul(hex.substr(i * 2,2),nullptr,16));
+                control().controllerMidi(uint8_t(source),bytes,hex.size() / 2);
+                mark(text);
             }
             else if( word == "repeat" ) // its lines, answers included, written once
             {

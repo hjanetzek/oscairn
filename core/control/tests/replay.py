@@ -15,6 +15,8 @@ a request may hold any byte but LF (the transports' framing).
   ! render BLOCKS FRAMES  each block a control tick, FRAMES of audio and a tick, then
   < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
+  ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
+  ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their
                         answers must be the same each time (a recording has them written out)
   # TEXT                a comment
