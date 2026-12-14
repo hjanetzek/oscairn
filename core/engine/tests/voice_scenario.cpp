@@ -24,6 +24,9 @@
 // own lane gave up for its own time (a slow machine's piano voice costs more than the fixture's 15 us: under ThreadSanitizer
 // some 30, and its lane gives up some 10), and is checked only when no lane was held off its core and neither part lost a
 // block (then the device's time was short: the machine's, which those rules answer from any lane).
+// The lead's claim that it keeps both keys and gives up nothing is not checked in a sanitizer build: the machine's own
+// time per call raises the lead's measured lane past its limit, and the rule for a lane over its time takes a lead
+// voice (#605, ThreadSanitizer).
 // Usage: voice-fixture (OSCAIRN_PLUGIN_WORKER set, OSCAIRN_WORKER_BUDGET_US the allowance).
 //   oscairn-voice-scenario-test
 #include "oscairn/graph.h"
@@ -36,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "../../test-support/relaxed.h"
 using namespace oscairn;
 using kick::clap::Event;
 
@@ -164,9 +168,14 @@ int main(int argc,char** argv){try{
     // Timing tests).
     auto premised=[&](bool premise,bool ok,const std::string& what){
         if(premise)check(ok,what);else std::printf("%s: the machine lost blocks on that part, or slowed it past its lane: not checked\n",what.c_str());};
+    // The lead's claim is not checked in a sanitizer build: the machine's own time per call raises the lead's measured
+    // lane past its limit, and the rule for a lane over its time takes one of its voices (#605, ThreadSanitizer).
+    // Off a sanitizer it is exact, and checked only when the guard counted no lost block on either part.
     auto leadKept=[&](Mode m,const Seen& s,const char* what){
         check(s.pianoGave>=1,std::string(name(m))+", "+what+": the piano's voices give way");
-        premised(s.calm(),s.leadGave==0 && s.leadLeft==2,std::string(name(m))+", "+what+": the lead keeps both keys, gives up nothing");};
+        if(oscairn::test::sanitized())
+            std::printf("%s, %s: the lead keeps both keys, gives up nothing: a sanitizer build: not checked\n",name(m),what);
+        else premised(s.calm(),s.leadGave==0 && s.leadLeft==2,std::string(name(m))+", "+what+": the lead keeps both keys, gives up nothing");};
     for(const Mode m:{Mode::PoolTogether,Mode::InProcess})
         leadKept(m,measure(m,Case::SameThread,"same thread over"),"same thread over");
     for(const Mode m:{Mode::Plugin,Mode::Chain,Mode::PoolApart}){
