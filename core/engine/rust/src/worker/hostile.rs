@@ -29,6 +29,7 @@ pub const PROTOCOL: u8 = 4;
 
 // PROTOCOL's ways.
 pub const POOLS: u8 = 1;
+#[cfg_attr(not(unix), allow(dead_code))] // the block's file is cut on POSIX only
 pub const TRUNCATE: u8 = 2;
 pub const CHANNELS: u8 = 3;
 pub const PARAMETERS: u8 = 4;
@@ -36,6 +37,7 @@ pub const FLOOD: u8 = 5;
 pub const TRICKLE: u8 = 6;
 static MODE: AtomicU8 = AtomicU8::new(0);
 static POOL_AT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)]; // the true offsets, put back before each block
+#[cfg_attr(not(unix), allow(dead_code))]
 static BLOCK_FD: AtomicI64 = AtomicI64::new(-1);
 
 static STALL_AT: AtomicU64 = AtomicU64::new(0); // the block, from 1; 0 none
