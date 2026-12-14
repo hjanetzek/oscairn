@@ -7,7 +7,7 @@
 use crate::container::Container;
 use crate::manifest::{AssetNeed, Build, Item, Kind, Manifest, Part, Plugin};
 use crate::read::{read, read_manifest, PartState, Selection};
-use crate::signing::{build_message, Key};
+use crate::signing::{app_message, build_message, Key};
 use crate::write::{bundle_digest, signature_json, write};
 use crate::zip::{Writer, Zip};
 use serde_json::{json, Value};
@@ -61,6 +61,8 @@ fn part(kind: Kind) -> Part {
         source_revision: String::new(),
         builds: Vec::new(),
         items: Vec::new(),
+        sha256: String::new(),
+        signatures: Vec::new(),
     }
 }
 
@@ -455,7 +457,7 @@ fn every_manifest_rule_refuses() {
         ("more than 1,024 plugins", change(|m| m["plugins"] = json!(vec![Value::Null; 1025]))),
         ("it has no parts", change(|m| m["parts"] = json!([]))),
         ("more than 4,096 parts", change(|m| m["parts"] = json!(vec![Value::Null; 4097]))),
-        ("a kind this Oscairn cannot read: app", change(|m| m["parts"][5]["kind"] = json!("app"))),
+        ("a kind this Oscairn cannot read: widget", change(|m| m["parts"][5]["kind"] = json!("widget"))),
         ("a part without its kind", change(|m| m["parts"][5].as_object_mut().unwrap().remove("kind").map(drop).unwrap_or(()))),
         ("role is not required", change(|m| m["parts"][2]["role"] = json!("optional"))),
         ("role is not required", change(|m| m["parts"][0]["role"] = json!("maybe"))),
@@ -1005,4 +1007,115 @@ fn changed_bytes_never_panic_and_never_change_what_is_accepted() {
         let _ = try_read(&f, &t.0, &everything());
         fs::remove_dir_all(&f).unwrap();
     }
+}
+
+/// An app package (RFC 0022, "Packaging"): one app's builds for two platforms, each the folder its app.json is in, each
+/// signed by key() over the app's ID, version and digest, under the package's license.
+fn app_package(t: &Path) -> PathBuf {
+    let src = t.join("src");
+    let k = key();
+    let mut parts = Vec::new();
+    for (dir, platform) in [("mac", MAC), ("linux", LINUX)] {
+        let manifest = json!({"format": "oscairn.app", "version": 1, "id": "com.example.stepper", "appVersion": "1.2.0", "name": "Stepper", "builds": {platform: "bin/stepper"}});
+        put(&src, &format!("{dir}/app.json"), manifest.to_string().as_bytes());
+        put(&src, &format!("{dir}/bin/stepper"), format!("the {platform} program").as_bytes());
+        let mut p = part(Kind::App);
+        (p.platform, p.id, p.version, p.name) = (platform.into(), "com.example.stepper".into(), "1.2.0".into(), "Stepper".into());
+        p.signatures = vec![k.sign(&app_message(&p.id, &p.version, &bundle_digest(&src.join(dir)).unwrap()))];
+        parts.push(p);
+    }
+    let m = Manifest {
+        id: "com.example.stepper".into(),
+        name: "Stepper".into(),
+        release: "1.2.0".into(),
+        license: "MIT".into(),
+        source_url: String::new(),
+        source_revision: String::new(),
+        dependencies: Vec::new(),
+        plugins: Vec::new(),
+        parts,
+    };
+    let out = t.join("stepper.olib");
+    write(&out, &m, &[src.join("mac"), src.join("linux")], Some(&k)).unwrap();
+    out
+}
+
+#[test]
+fn an_app_part_reads_with_its_digest_and_signature() {
+    let t = Temp::new();
+    let olib = app_package(&t.0);
+    let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), ..Selection::default() }).unwrap();
+    let app = &p.manifest.parts[0];
+    assert_eq!((app.kind, app.platform.as_str(), app.id.as_str(), app.version.as_str(), app.name.as_str()), (Kind::App, MAC, "com.example.stepper", "1.2.0", "Stepper"));
+    assert_eq!(app.sha256, bundle_digest(&t.0.join("src/mac")).unwrap(), "the digest is the folder's, as a bundle's");
+    assert!(crate::signing::verify(&app.signatures[0], &app_message("com.example.stepper", "1.2.0", &app.sha256)));
+    let PartState::Read { root, .. } = &p.parts[0] else { panic!("read") };
+    assert_eq!(fs::read(root.join("bin/stepper")).unwrap(), format!("the {MAC} program").into_bytes());
+    assert!(root.join("app.json").is_file());
+    // Made for one device: another platform's app part left out is not needed.
+    let f = folder(&t.0, &olib);
+    fs::remove_file(blob_path(&f, manifest(&f)["parts"][1]["listing"]["sha256"].as_str().unwrap())).unwrap();
+    let p = try_read(&f, &t.0, &Selection { platform: Some(MAC.into()), ..Selection::default() }).unwrap();
+    assert!(matches!(p.parts[1], PartState::Absent));
+}
+
+#[test]
+fn every_app_part_rule_refuses() {
+    let t = Temp::new();
+    let olib = app_package(&t.0);
+    let base = folder(&t.0, &olib);
+    let original = manifest(&base);
+    let cases: Vec<(&str, Change)> = vec![
+        ("an app part for no known platform: beos-m68k", change(|m| m["parts"][0]["platform"] = json!("beos-m68k"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["id"] = json!("../up"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["version"] = json!("1 2"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!(" "))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["sha256"] = json!("abc"))),
+        ("`sha256` is missing", change(|m| m["parts"][0].as_object_mut().unwrap().remove("sha256").map(drop).unwrap_or(()))),
+        ("field the format does not have: builds", change(|m| m["parts"][0]["builds"] = json!([]))),
+        ("role is not required", change(|m| m["parts"][0]["role"] = json!("optional"))),
+        // Signed over another version, or another key's signature moved onto another digest.
+        ("an app's signature does not verify", change(|m| m["parts"][0]["version"] = json!("1.2.1"))),
+        (
+            "an app's signature does not verify",
+            change(move |m| {
+                let s = Key::from_seed(&[9; 32]).sign(&app_message("com.example.stepper", "1.2.0", &"0".repeat(64)));
+                m["parts"][0]["signatures"] = json!([{"key": s.key, "signature": s.signature}]);
+            }),
+        ),
+        ("two macos-arm64 parts of the app com.example.stepper", change(|m| m["parts"][1]["platform"] = json!(MAC))),
+        ("at two versions", change(|m| {
+            m["parts"][1]["version"] = json!("1.3.0");
+            m["parts"][1]["signatures"] = json!([]);
+        })),
+        ("names no license, nor does its package", change(|m| m.as_object_mut().unwrap().remove("license").map(drop).unwrap_or(()))),
+        ("come without their source", change(|m| m["license"] = json!("GPL-3.0-or-later"))),
+    ];
+    for (why, edit) in cases {
+        let f = t.0.join(format!("case-{}", N.fetch_add(1, Ordering::Relaxed)));
+        copy_tree(&base, &f);
+        let mut m = original.clone();
+        edit(&mut m);
+        set_manifest(&f, &m);
+        refused(&f, &t.0, &Selection::default(), why);
+        fs::remove_dir_all(&f).unwrap();
+    }
+    // The listing against the part: the files changed (the digest no longer the signed one), or no app.json at its root.
+    let sel = Selection { platform: Some(MAC.into()), ..Selection::default() };
+    for (why, edit) in [
+        ("that is not what the manifest says", Box::new(|l: &mut Value| l["files"][1]["sha256"] = json!("0".repeat(64))) as Box<dyn Fn(&mut Value)>),
+        ("has no app.json at its root", Box::new(|l: &mut Value| l["files"][0]["path"] = json!("App.json"))),
+    ] {
+        let f = t.0.join(format!("case-{}", N.fetch_add(1, Ordering::Relaxed)));
+        copy_tree(&base, &f);
+        let mut l = listing(&f, &original, 0);
+        edit(&mut l);
+        set_listing(&f, 0, &l);
+        refused(&f, &t.0, &sel, why);
+    }
+    // A device's own platform's app part must be there.
+    let f = t.0.join("no-mac");
+    copy_tree(&base, &f);
+    fs::remove_file(blob_path(&f, original["parts"][0]["listing"]["sha256"].as_str().unwrap())).unwrap();
+    refused(&f, &t.0, &sel, "it has no macos-arm64 part of the app com.example.stepper");
 }
