@@ -910,6 +910,29 @@ int main(int argc, char** argv)
             for(const auto& p : l.presets(node)) listed += p.name + ";";
             check(listed == "Quiet;Bright;Warm;", "a node's presets come from the installed library too: " + listed);
         }
+        // Device M: a version 3 asset archive is owned as a format 4 asset library is: another key's of the same ID is
+        // refused, and so is an older version; the owner's newer one installs.
+        {
+            device(temp.path / "m");
+            const auto files = temp.path / "m-files";
+            fs::create_directories(files / "Assets");
+            std::ofstream(files / "Assets" / "a.wt", std::ios::binary) << "owned table bytes";
+            const auto mine = signing::makeKey(temp.path / "m-mine.key"), theirs = signing::makeKey(temp.path / "m-theirs.key");
+            auto pack = [&](const std::string& name, const std::string& version, const signing::Key& key) {
+                Package a; a.kind = "asset"; a.id = "org.example.owned"; a.name = "Owned"; a.license = "MIT"; a.assetVersion = version;
+                a.assets = {{"a.wt", assets::sha256("owned table bytes"), 17}};
+                writePackage(temp.path / name, a, files, &key);
+                return (temp.path / name).string();
+            };
+            Session m(48000, 64);
+            m.installArchive(pack("Owned-1.0.olib", "1.0", mine), false);
+            auto why = [&](const std::string& file) { try { m.installArchive(file, false); } catch(const std::exception& e) { return std::string(e.what()); } return std::string(); };
+            const auto other = why(pack("Taken-1.1.olib", "1.1", theirs));
+            check(other.find("another publisher") != std::string::npos && m.assets().libraryVersion("org.example.owned") == "1.0", "another key's version 3 asset library of an installed ID is refused: " + other);
+            const auto older = why(pack("Owned-0.9.olib", "0.9", mine));
+            check(older.find("is newer than this package's 0.9") != std::string::npos && m.assets().libraryVersion("org.example.owned") == "1.0", "an older version is refused: " + older);
+            check(why(pack("Owned-1.1.olib", "1.1", mine)).empty() && m.assets().libraryVersion("org.example.owned") == "1.1", "the owner's newer version installs");
+        }
         // Device R (RFC 0009 step 4): no restriction on export. An export carries every asset file
         // it uses, whatever library it came from, with each library's license texts: one under an
         // SPDX license and one under the publisher's own terms (LicenseRef-, whose text it must
