@@ -198,7 +198,7 @@ fn set_listing(folder: &Path, part: usize, l: &Value) {
 }
 
 fn everything() -> Selection {
-    Selection { platform: Some(LINUX.into()), optional: vec!["org.example.test.examples".into()], skip: vec![] }
+    Selection { platform: Some(LINUX.into()), optional: vec!["org.example.test.examples".into()], ..Selection::default() }
 }
 
 fn try_read(source: &Path, t: &Path, sel: &Selection) -> crate::Result<crate::Package> {
@@ -299,9 +299,9 @@ fn an_archive_made_for_one_device_and_parts_left_out() {
     // Optional parts may be left out unless chosen; required ones never.
     let ex = m["parts"][4]["listing"]["sha256"].as_str().unwrap();
     fs::remove_file(blob_path(&f, ex)).unwrap();
-    assert!(try_read(&f, &t.0, &Selection { platform: Some(LINUX.into()), optional: vec![], skip: vec![] }).is_ok());
+    assert!(try_read(&f, &t.0, &Selection { platform: Some(LINUX.into()), ..Selection::default() }).is_ok());
     refused(&f, &t.0, &everything(), "does not have the library part org.example.test.examples");
-    refused(&f, &t.0, &Selection { platform: None, optional: vec!["nope".into()], skip: vec![] }, "no optional part nope");
+    refused(&f, &t.0, &Selection { optional: vec!["nope".into()], ..Selection::default() }, "no optional part nope");
     fs::remove_file(blob_path(&f, m["parts"][2]["listing"]["sha256"].as_str().unwrap())).unwrap();
     refused(&f, &t.0, &Selection::default(), "does not have the assets part org.example.test.voicings");
     // A part whose listing is there must be whole, needed or not.
@@ -803,6 +803,40 @@ fn every_blob_rule_refuses() {
     let bomb = vec![b'{'; 100_000];
     deflated_pack(&f, &m, &t.0, &bomb, a.len() as u64);
     refused(&f, &t.0, &Selection::default(), "not the size it says");
+}
+
+/// The room a package needs where it is staged, as `read`'s check has it: its bytes, each pack's scratch copy,
+/// a block for every file and the 64 MiB margin (the installers' free space check, #645).
+fn need_room(f: &Path) -> u64 {
+    let m = manifest(f);
+    let (mut installed, mut largest, mut files) = (0u64, 0u64, 0u64);
+    for i in 0..m["parts"].as_array().unwrap().len() {
+        let l = listing(f, &m, i);
+        installed += l["files"].as_array().unwrap().iter().filter_map(|x| x["size"].as_u64()).sum::<u64>();
+        largest = largest.max(l["packs"].as_array().unwrap().iter().filter_map(|p| p["size"].as_u64()).max().unwrap_or(0));
+        files += l["files"].as_array().unwrap().len() as u64;
+    }
+    installed + largest + files * 4096 + (64 << 20)
+}
+
+#[test]
+fn a_package_is_refused_before_staging_when_there_is_not_room() {
+    let t = Temp::new();
+    let olib = valid(&t.0, false, true);
+    let need = need_room(&folder(&t.0, &olib));
+    // One byte short of what it takes, each file's block and the margin included, is refused; exactly that much is enough.
+    refused(&olib, &t.0, &Selection { room: Some(need - 1), ..everything() }, "there is not room for it");
+    assert!(try_read(&olib, &t.0, &Selection { room: Some(need), ..everything() }).is_ok());
+    refused(&olib, &t.0, &Selection { room: Some(0), ..everything() }, "there is not room for it");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_free_room_is_read_from_the_file_system() {
+    let t = Temp::new();
+    let free = crate::space::available(&t.0).expect("the temp folder's drive is readable");
+    assert!(free > 0, "the temp folder's drive reports {free} bytes free");
+    assert_eq!(crate::space::available(&t.0.join("no-such-folder")), None, "a folder that is not there cannot be read");
 }
 
 /// The assets part's pack rewritten with Voicings/a.json deflated, declared `declared` bytes long.

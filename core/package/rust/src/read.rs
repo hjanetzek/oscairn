@@ -16,6 +16,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MAX_CHUNKS: u64 = 262_144;
+/// The free room a package's files need beyond their bytes, as #645's install check has it: a block for each, and
+/// 64 MiB the system keeps to work in. `Selection::room` is compared against the bytes plus both.
+const ROOM_PER_FILE: u64 = 4096;
+const ROOM_MARGIN: u64 = 64 << 20;
 
 /// Which parts must be there: the build and app parts of one platform and the optional parts chosen.
 /// Every other part may be absent (an archive made for one device, a drive prepared for one, an
@@ -28,6 +32,9 @@ pub struct Selection {
     pub optional: Vec<String>,
     /// Parts not needed, by listing SHA-256: those the device has already (RFC 0050, "Download behavior").
     pub skip: Vec<String>,
+    /// The bytes free where they are staged; None when not known. Refused before anything is staged when the
+    /// parts take more than this, their files' blocks and the margin included (the installers' free space check).
+    pub room: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -97,6 +104,7 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         return Err(refused(format!("no optional part {id}")));
     }
     let mut chunks = 0u64;
+    let (mut files, mut installed, mut largest) = (0usize, 0u64, 0u64);
     let mut parts = Vec::new();
     // Every listing first, small, so that a malformed or oversized part is refused before any blob is fetched.
     let mut listings = Vec::new();
@@ -125,7 +133,17 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         if chunks > MAX_CHUNKS {
             return Err(refused("it has more than 262,144 chunks"));
         }
+        files += listing.files.len();
+        installed = installed.saturating_add(listing.installed());
+        largest = listing.packs.iter().map(|p| p.size).fold(largest, u64::max);
         listings.push(Some(listing));
+    }
+    // Before anything is staged: what it takes, each pack's scratch copy included, against the room free. Room for
+    // its bytes alone is not enough: each file rounds up to a block, and the system keeps some room to work in.
+    let need = installed.saturating_add(largest);
+    let need_room = need.saturating_add((files as u64).saturating_mul(ROOM_PER_FILE)).saturating_add(ROOM_MARGIN);
+    if let Some(room) = selection.room.filter(|r| need_room > *r) {
+        return Err(refused(format!("there is not room for it on this device: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
     }
     for (part, listing) in manifest.parts.iter().zip(listings) {
         let Some(listing) = listing else {
