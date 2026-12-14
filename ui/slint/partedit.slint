@@ -14,6 +14,9 @@ export struct EditTile {
     failed: bool,
     // The lane a tile of a split is in ("" in the part's own chain): drawn after a branch glyph.
     branch: string,
+    // The level bars: the part's recent peaks, one per channel of its sound, on the Mixer's -60..+6 dB
+    // scale (empty on a tile that carries no audio, a MIDI effect's).
+    peaks: [float],
 }
 
 export global EditState {
@@ -28,19 +31,18 @@ export global EditState {
     callback tapped(int);
 }
 
-// One tile: a stripe in its kind's color (the Parts list's chip colors), the name, and the dot:
-// filled while it plays; bypassed, a hollow ring with the signal line through it and the tile dimmed;
-// silent off, a red square and the tile outlined in the danger color.
+// One tile: a stripe in its kind's color (the Parts list's chip colors), the name, a level bar per channel of the
+// part's sound at its foot, and the dot: filled while it plays; bypassed, a hollow ring with the signal line
+// through it and the tile dimmed; silent off, a red square and the tile outlined in the danger color.
 component Tile inherits Rectangle {
     in property <EditTile> data;
     in property <bool> chosen;
     in property <bool> cursor;
     callback tapped();
-    property <color> stripe: data.look == 2 ? Theme.danger : data.failed ? Theme.danger : data.kind == 1 ? Theme.accent : data.kind == 2 ? Theme.positive
-        : data.kind == 4 ? Theme.wire-audio : data.kind == 0 ? Theme.text : data.kind == 5 ? Theme.border : Theme.wire-notes;
     // Bypassed: the tile is dimmed; silent off: outlined in the danger color, its contents as they are.
     property <float> ink: data.look == 1 ? Theme.dim : 1;
     property <length> indent: data.branch != "" ? Theme.pad : 0px;
+    property <color> stripe: data.look == 2 ? Theme.danger : data.failed ? Theme.danger : Theme.kind-color(data.kind);
     border-radius: Theme.corner;
     background: Theme.surface;
     // The chosen tile while the pane has the dial, and a silent-off one always: outlined (the danger color for silent
@@ -51,13 +53,13 @@ component Tile inherits Rectangle {
     Rectangle {
         opacity: root.ink;
         x: root.indent;
-        width: 4px;
+        width: Theme.stripe;
         height: parent.height;
         background: root.stripe;
     }
     Text {
         opacity: root.ink;
-        x: root.indent + 4px + Theme.pad-tight;
+        x: root.indent + Theme.stripe + Theme.pad-tight;
         width: parent.width - self.x - (data.kind == 5 ? Theme.pad-tight : Theme.touch / 2);
         text: (data.branch != "" ? "⑂ " + data.branch + " · " : "") + data.name;
         color: data.kind == 5 ? Theme.muted : Theme.text;
@@ -65,6 +67,24 @@ component Tile inherits Rectangle {
         font-weight: data.kind == 0 ? 700 : 400;
         overflow: elide;
         vertical-alignment: center;
+    }
+    // The level bars: one per channel of the part's sound (the meter's), each filled left to right over its track;
+    // a tile that carries no audio (a MIDI effect) has none.
+    property <length> bars-h: data.peaks.length * Theme.level-bar + max(0, data.peaks.length - 1) * Theme.hair;
+    for peak[i] in data.peaks: Rectangle {
+        opacity: root.ink;
+        x: root.indent + Theme.stripe + Theme.pad-tight;
+        width: parent.width - self.x - Theme.pad-tight;
+        height: Theme.level-bar;
+        y: parent.height - Theme.pad-tight - root.bars-h + i * (Theme.level-bar + Theme.hair);
+        border-radius: self.height / 2;
+        background: Theme.track;
+        Rectangle {
+            width: parent.width * min(1, max(0, peak));
+            height: parent.height;
+            border-radius: parent.height / 2;
+            background: Theme.positive;
+        }
     }
     if data.kind != 5: Rectangle {
         opacity: root.ink;
