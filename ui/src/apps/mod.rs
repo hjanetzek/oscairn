@@ -8,6 +8,17 @@
 #[cfg(unix)]
 pub mod host;
 
+/// Held around every process this program starts (`spawn`) and, where recvmsg cannot mark a received descriptor
+/// close-on-exec itself (macOS), from an app's descriptor received to its mark (host.rs): no process started meanwhile
+/// inherits a descriptor not meant for it (#632).
+pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts `command`: every process this program starts goes through here (a test holds the source to it).
+pub fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -280,6 +291,31 @@ mod tests {
         json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
             "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE, "name": "Add to setlist"}],
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
+    }
+
+    /// The close-on-exec gap (#632): a descriptor received for an app is marked close-on-exec under SPAWNING on macOS,
+    /// so every process this program starts must be started through `spawn`, which holds it.
+    #[test]
+    fn every_process_is_started_through_spawn() {
+        fn walk(dir: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if p.is_dir() && name != "tests" {
+                    walk(&p, out);
+                } else if name.ends_with(".rs") && name != "tests.rs" && !p.ends_with("apps/mod.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for (i, line) in text.lines().enumerate() {
+                        if [".spawn()", ".output()", ".status()"].iter().any(|c| line.contains(c)) {
+                            out.push(format!("{}:{}: {}", p.display(), i + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert!(found.is_empty(), "started other than through apps::spawn:\n{}", found.join("\n"));
     }
 
     #[test]

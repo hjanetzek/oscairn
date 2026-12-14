@@ -262,7 +262,7 @@ fn spawn(engine: &Path, socket: &Path, log: &Path, args: &[String]) -> Result<Ch
     // Its own process group (no console Ctrl-C reaches it), and no console window of its own.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, windows::DETACHED);
-    command.spawn().map_err(|e| format!("the engine did not start: {e}"))
+    crate::apps::spawn(&mut command).map_err(|e| format!("the engine did not start: {e}"))
 }
 
 /// Starts the engine (or finds the one running) and, when this instance started it, the thread that keeps it running.
