@@ -105,7 +105,7 @@ fn only_one_cursor_shows_the_bars_or_the_screens() {
     assert!(focus_pixels(&f.screen, 0, 48) == 0, "the bar's cursor went with it");
 }
 
-// Play, the Part screen, the chain, the sound chooser and the Parts list count the rows their room holds again
+// Play, the chain, the sound chooser and the Parts list count the rows their room holds again
 // when the theme changes under them (spacing and type), with no help from the test: the window's own
 // change of size reaches them.
 #[test]
@@ -137,31 +137,23 @@ fn list_screens_lay_out_again_when_the_theme_changes() {
         seen.push((name.to_string(), before, tight, roomy));
     };
     check(&mut f, "play", &|ui| strips(ui));
-    // The Part screen, from a strip.
+    // The chain, from the PART page's Insert effects.
     ui.global::<PlayState>().invoke_part_tapped(0);
-    assert_eq!(ui.get_screen(), 4);
-    check(&mut f, "part", &|ui| list(ui));
-    // The chain: Insert effects is four rows up from the end of the Part screen's list.
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    shell::act(Action::Confirm(None));
+    assert_eq!(ui.get_screen(), 7);
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 5);
     check(&mut f, "chain", &|ui| list(ui));
     shell::act(Action::Cancel(None));
-    assert_eq!(ui.get_screen(), 4);
-    // The sound chooser, once the library has answered.
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -4 });
-    shell::act(Action::Confirm(None));
+    assert_eq!(ui.get_screen(), 7);
+    // The sound chooser (the PART page's Load sound), once the library has answered.
+    super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 6);
     let r = loop {
         let r = request_in(&mut f, "library.query", &none, &graph);
         if r["method"] == "library.query" {
             break r;
         }
-        f.reply(&r, json!({"result": {"midiInputs": [], "failures": []}})); // session.status, asked by the Part screen
+        f.reply(&r, json!({"result": {"midiInputs": [], "failures": []}})); // session.status, asked by the PART page
     };
     let sounds: Vec<_> = (0..40).map(|i| json!({"id": format!("s{i}"), "name": format!("Sound {i}")})).collect();
     f.reply(&r, json!({"result": {"items": sounds, "total": 40}}));
@@ -182,27 +174,4 @@ fn list_screens_lay_out_again_when_the_theme_changes() {
     let roomy = parts(&ui);
     assert!(tight.0 > before.0 && before.0 > roomy.0, "the list holds more rows in a tight theme and fewer in a roomy one: {tight:?} {before:?} {roomy:?}");
     assert!(seen.iter().all(|s| s.2 != s.3), "{seen:?}");
-}
-
-// The Part screen's scroll bar and a finger drag reach its list through the shell (issue #269): the bar's request moves
-// the view to the row asked, the cursor dropped, and the size and first row are the bar's to read.
-#[test]
-fn the_part_lists_scroll_request_turns_its_view() {
-    let mut f = play_on_the_shell("part-scroll", json!({"id": "p1", "name": "Grand", "unsaved": false}), big_graph());
-    let ui = f.screen.ui.clone_strong();
-    f.screen.frame();
-    ui.global::<PlayState>().invoke_part_tapped(0);
-    assert_eq!(ui.get_screen(), 4);
-    f.screen.frame();
-    let p = ui.global::<PartState>();
-    let (total, per_view) = (p.get_total(), p.get_rows_per_view());
-    assert!(total > per_view, "the settings are longer than a view, so the bar shows: {total} rows, {per_view} in view");
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    assert!(p.get_first() > 0, "the cursor at the end scrolled the view: first {}", p.get_first());
-    p.invoke_scrolled(0);
-    f.screen.frame();
-    assert_eq!(p.get_first(), 0, "the bar's request turned the view to the top");
-    let cursor = ui.global::<PartState>().get_rows().iter().any(|r| r.cursor);
-    assert!(!cursor, "a scroll selects nothing: the cursor dropped");
 }

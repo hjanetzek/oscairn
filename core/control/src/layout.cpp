@@ -257,6 +257,7 @@ namespace oscairn
                 {
                     std::vector<const char*> allowed{"element", "label", "id", "place", "visible"};
                     if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list" || kind == "stepper") allowed.push_back("parameter");
+                    else if(kind == "button") allowed.insert(allowed.end(), {"parameter", "icon"});
                     else if(kind == "range") allowed.insert(allowed.end(), {"parameter", "high"});
                     else if(kind == "label") allowed.push_back("text");
                     else if(kind == "image") allowed.push_back("source");
@@ -309,16 +310,28 @@ namespace oscairn
                 }
                 else
                 {
-                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list" || kind == "stepper")
+                    if(kind == "knob" || kind == "slider" || kind == "drawbar" || kind == "switch" || kind == "list" || kind == "stepper" || kind == "button")
                     {
                         Ref r;
                         const std::string prPath = here + "/parameter";
                         if(auto e = ref(detail::member(el, "parameter"), file, prPath, r); e) return e;
                         if(auto e = resolve(r, rows, file, prPath, ps); e) return e;
-                        if(kind == "stepper")
+                        if(kind == "stepper" || kind == "button")
                         {
                             const auto* p = resolved(r, rows, ps);
-                            if(p && !p->stepped) return problem(file, here, "a stepper needs a whole-number parameter");
+                            if(p && !p->stepped) return problem(file, here, "a " + kind + " needs a whole-number parameter");
+                        }
+                        if(kind == "button")
+                        {
+                            // The icons the host draws for a button (ui/src/plugin_layout.rs ICONS).
+                            static const char* const icons[] = {"power", "edit"};
+                            if(const V icon = detail::member(el, "icon"))
+                            {
+                                std::string name;
+                                if(auto e = stringMember(el, "icon", file, here + "/icon", name); e) return e;
+                                if(std::none_of(std::begin(icons), std::end(icons), [&](const char* k) { return name == k; }))
+                                    return problem(file, here, "names an icon the host does not draw: \"" + name + "\"");
+                            }
                         }
                     }
                     else if(kind == "range")
