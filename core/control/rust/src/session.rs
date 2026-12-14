@@ -471,6 +471,10 @@ impl Session {
     pub fn graph(&self) -> &Graph {
         &self.graph
     }
+    /// The last Performance's nodes still ringing out in the graph, which are not this one's (RFC 0021).
+    pub fn leaving(&self) -> &BTreeSet<u32> {
+        &self.performance.leaving
+    }
     pub fn wires(&self) -> &[Wire] {
         &self.wires
     }
@@ -489,6 +493,7 @@ impl Session {
             return Err(format!("duplicate node name: {name}"));
         }
         let id = self.graph.add(path, plugin_id)?;
+        self.added_build(path);
         self.nodes.insert(id, name.to_owned());
         if let Some(node) = self.graph.node(id) {
             let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
@@ -717,6 +722,7 @@ impl Session {
     pub fn service(&mut self) {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
+        self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         if !self.staged {
             self.record(); // changes that need no commit (pads) are steps too
         }
@@ -751,6 +757,9 @@ impl Session {
                 } else if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN || h.type_ == CLAP_EVENT_PARAM_GESTURE_END {
                     let p: clap_event_param_gesture = event.get();
                     let kind = if h.type_ == CLAP_EVENT_PARAM_GESTURE_BEGIN { ChangeKind::GestureBegin } else { ChangeKind::GestureEnd };
+                    if kind == ChangeKind::GestureBegin {
+                        self.performance.edited.insert(node); // edited in its own editor: not the state it opened with
+                    }
                     self.publish(kind, node, p.param_id, 0.0, true);
                 }
             }
@@ -902,7 +911,8 @@ impl Session {
     /// graph.get's parameterRevision for each node (Session::graphState): new whenever its plugin's description is.
     pub fn parameter_revisions(&mut self) -> BTreeMap<u32, u64> {
         let mut revisions = BTreeMap::new();
-        let nodes: Vec<(u32, u64)> = self.graph.nodes().map(|(id, n)| (id, n.host.revision())).collect();
+        let leaving = &self.performance.leaving;
+        let nodes: Vec<(u32, u64)> = self.graph.nodes().filter(|(id, _)| !leaving.contains(id)).map(|(id, n)| (id, n.host.revision())).collect();
         for (id, seen) in nodes {
             let revision = match self.info_revisions.get(&id) {
                 Some(&(known, revision)) if known == seen => revision,
@@ -1003,6 +1013,14 @@ impl Session {
     /// Session::note: a note from the built-in keys into the queue. False: the queue was full, and an emergency release
     /// is on its way.
     // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
+    /// Session::controller: a MIDI control change from the built-in source, queued for the audio thread.
+    // shortcut: no named MIDI inputs yet (`input`); they come with controller input.
+    pub fn controller(&mut self, controller: i32, value: i32, channel: i32) -> Result<bool, String> {
+        if !(0..=119).contains(&controller) || !(0..=127).contains(&value) || !(0..=15).contains(&channel) {
+            return Err("invalid controller, value or channel".into());
+        }
+        Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), BUILT_IN_SOURCE))
+    }
     pub fn note(&mut self, on: bool, key: i32, velocity: f64, channel: i32) -> Result<bool, String> {
         if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("invalid note key, channel or velocity".into());
