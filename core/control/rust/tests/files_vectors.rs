@@ -14,6 +14,7 @@ use oscairn_control::files::signing::{
     archive_message, build_message, index_message, item_message, key_id, load_key, read_signatures, verify, write_private_file, write_signatures, Signature,
 };
 use oscairn_control::json::{self, quote, Value};
+use oscairn_layout::Param;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -697,6 +698,93 @@ fn number(line: &Value, name: &str) -> Option<i64> {
     }
 }
 
+/// The parameter sets the layout cases are read against (layout-params.json, recorded from the UI's lists).
+fn layout_params(folder: &Path) -> HashMap<String, Vec<Param>> {
+    let doc = json::parse(&std::fs::read(folder.join("layout-params.json")).unwrap()).unwrap();
+    let Value::Object(sets) = doc else { panic!("layout-params.json is not an object") };
+    let text = |p: &Value, k: &str| match p.member(k) {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let whole = |p: &Value, k: &str| match p.member(k) {
+        Some(Value::Number(n)) => n.parse::<u64>().unwrap(),
+        _ => 0,
+    };
+    sets.into_iter()
+        .map(|(name, list)| {
+            let Value::Array(list) = list else { panic!("{name} is not a list") };
+            let ps = list
+                .iter()
+                .map(|p| Param {
+                    id: whole(p, "id") as u32,
+                    name: text(p, "name"),
+                    module: text(p, "module"),
+                    field: text(p, "field"),
+                    index: whole(p, "index"),
+                    stepped: p.member("stepped") == Some(&Value::Bool(true)),
+                    view: whole(p, "view"),
+                })
+                .collect();
+            (name, ps)
+        })
+        .collect()
+}
+
+/// Whether some object in `v` has a key twice.
+fn key_twice(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(key_twice),
+        Value::Object(members) => members.iter().enumerate().any(|(i, (k, _))| members[..i].iter().any(|(j, _)| j == k)) || members.iter().any(|(_, v)| key_twice(v)),
+        _ => false,
+    }
+}
+
+/// What the UI draws of each layout case (oscairn_layout::read), against what the UI's own reader drew before the
+/// shared one (layouts-drawn.txt, recorded from the UI's own reader, ui/src/plugin_layout.rs at 26056f21). Equal wherever both draw. The
+/// listed differences, counted: a key given twice (the first counts now, as the check reads it; serde_json took the
+/// last); files the check refuses that the old reader drew; and files the check passes that the old reader refused.
+fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<String, Vec<Param>>) -> (usize, usize, usize, Vec<String>) {
+    let recorded: Vec<Value> = std::fs::read(folder.join("layouts-drawn.txt")).unwrap().split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| json::parse(l).unwrap()).collect();
+    assert_eq!(recorded.len(), cases.len(), "layouts-drawn.txt has a line per layout case");
+    let drawn = |n: usize| -> String {
+        match (recorded[n].member("drawn"), recorded[n].member("same")) {
+            (Some(Value::String(d)), _) => d.clone(),
+            (_, Some(Value::Number(k))) => match recorded[k.parse::<usize>().unwrap()].member("drawn") {
+                Some(Value::String(d)) => d.clone(),
+                _ => panic!("case {n}: no drawing to be the same as"),
+            },
+            _ => panic!("case {n}: nothing recorded"),
+        }
+    };
+    let (mut twice, mut refused_now, mut drawn_now, mut failures) = (0, 0, 0, Vec::new());
+    for (n, (set, input)) in cases.iter().enumerate() {
+        let old = drawn(n);
+        let new = oscairn_layout::read(input, "layout.json", &sets[set]);
+        if old == "unread" {
+            // Not UTF-8: the UI reads files as text, so neither reader ever sees it; the check refuses it.
+            assert!(new.is_err(), "case {n}: text that is not UTF-8 was read");
+            continue;
+        }
+        match (old == "refused", new) {
+            (true, Err(_)) => {}
+            (true, Ok(_)) => drawn_now += 1,
+            (false, Err(_)) => refused_now += 1,
+            (false, Ok(l)) => {
+                let new = format!("{l:?}");
+                if new == old {
+                    continue;
+                }
+                if json::parse(input).is_some_and(|v| key_twice(&v)) {
+                    twice += 1;
+                    continue;
+                }
+                failures.push(format!("case {n} ({set}): {}\n  old: {old}\n  new: {new}", String::from_utf8_lossy(&input[..input.len().min(300)])));
+            }
+        }
+    }
+    (twice, refused_now, drawn_now, failures)
+}
+
 #[test]
 fn the_rust_readers_give_what_the_cpp_recorded() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/files.txt");
@@ -704,6 +792,8 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     let scratch = std::env::temp_dir().join(format!("oscairn-files-vectors-rust-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut seeds: HashMap<String, Value> = HashMap::new();
+    let sets = layout_params(file.parent().unwrap());
+    let mut layouts: Vec<(String, Vec<u8>)> = Vec::new();
     let (mut cases, mut split, mut small_order, mut not_utf8_rows, mut failures) = (0, 0, 0, 0, Vec::new());
     for (n, line) in all.split(|&b| b == b'\n').enumerate().filter(|(_, l)| !l.is_empty()) {
         assert!(json::preflight(line, 8).is_none(), "line {} is not JSON", n + 1);
@@ -730,6 +820,10 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
         let got = match op.as_str() {
             "library" => library_run(&input, &scratch),
             "extracted" => extracted_run(&seeds, format, &input).into_bytes(),
+            "layout" => {
+                layouts.push((format.to_owned(), input.clone()));
+                oscairn_layout::check(&input, "layout.json", &sets[format]).err().unwrap_or_default().into_bytes()
+            }
             _ => run(op, format, need_id, &input, &scratch).into_bytes(),
         };
         cases += 1;
@@ -771,6 +865,13 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
+    let (twice, refused_now, drawn_now, drawn_failures) = layouts_drawn(file.parent().unwrap(), &layouts, &sets);
+    assert!(drawn_failures.is_empty(), "{} layouts draw otherwise than before:\n{}", drawn_failures.len(), drawn_failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+    // The listed differences of what the UI draws (each kind in the pull request, #23): the check refuses what the old
+    // reader drew (a field the format does not define, a value of the wrong type, a row a table lacks); the check passes
+    // what it refused (an empty page, a detail before its table, 1.0, 1e0, -0, "", " 0" read as whole numbers, a key
+    // twice whose last value named nothing); a key twice where both draw, the first value counting now.
+    assert_eq!((twice, refused_now, drawn_now), (24, 742, 21), "the layouts drawn otherwise, by kind");
     assert_eq!(split, 4, "the names the C++ splits");
     assert_eq!(small_order, 2, "the signatures by a small-order key the C++ takes");
     assert_eq!(not_utf8_rows, 1, "the index rows not UTF-8 the C++ takes");
