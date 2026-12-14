@@ -9,6 +9,7 @@
 #include "oscairn/realtime.h"
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <string_view>
 
 namespace oscairn
@@ -37,6 +38,22 @@ namespace oscairn
             BlockTiming* all[] = {&timing.roundTrip, &timing.collect, &timing.wake, &timing.run, &timing.cpu};
             return *all[which < 5 ? which : 0];
         }
+        // A file a worker asks to make an asset of, by its real path: only one in the temporary folder, where a plugin
+        // writes what it makes. Anything else the engine would copy into the user library and so hand back to a worker
+        // that could not read it itself (once workers are sandboxed, #648); a library's files it reaches by reference.
+        std::string madeByWorker(const std::string& file)
+        {
+            namespace fs = std::filesystem;
+            std::error_code e;
+            const auto at = fs::canonical(file, e);
+            if(!e)
+                for(const auto& folder : {fs::temp_directory_path(e), fs::path("/tmp")})
+                {
+                    const auto base = fs::canonical(folder, e);
+                    if(!e && at != base && std::mismatch(base.begin(), base.end(), at.begin(), at.end()).first == base.end()) return at.string();
+                }
+            throw std::runtime_error("a plugin worker may make assets only of files in the temporary folder: " + file);
+        }
         void answer(void* assets, const char* request, size_t size, oscairn_worker_keep give, void* to)
         {
             auto* resolver = static_cast<kick::clap::AssetResolver*>(assets);
@@ -57,7 +74,7 @@ namespace oscairn
                 }
                 else if(kind == CreateAsset)
                 {
-                    const auto ref = resolver->create(r.str());
+                    const auto ref = resolver->create(madeByWorker(r.str()));
                     answer = std::string(1, Done) + Writer().str(ref.library).str(ref.path).str(ref.sha256).data;
                 }
                 else

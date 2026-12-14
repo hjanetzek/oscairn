@@ -67,7 +67,12 @@ const SCM_RIGHTS: c_int = 1;
 const MSG_NOSIGNAL: c_int = 0x4000;
 #[cfg(target_os = "macos")]
 const MSG_NOSIGNAL: c_int = 0; // SO_NOSIGPIPE is set on the socket, and SIGPIPE ignored
+#[cfg(target_os = "linux")]
+const MSG_DONTWAIT: c_int = 0x40;
+#[cfg(target_os = "macos")]
+const MSG_DONTWAIT: c_int = 0x80;
 const EINTR: i32 = 4;
+const POLLOUT: i16 = 4;
 #[cfg(target_os = "linux")]
 const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
@@ -129,6 +134,30 @@ pub fn write_all(socket: Socket, mut data: &[u8]) -> Result<(), String> {
         // SAFETY: the bytes are ours to read.
         let n = unsafe { send(socket, data.as_ptr().cast(), data.len(), MSG_NOSIGNAL) };
         if n < 0 && errno() == EINTR {
+            continue;
+        }
+        if n <= 0 {
+            return Err("Plugin worker connection lost".into());
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+/// As write_all, never blocking past `deadline` (steady_ns): a peer that stops reading is "did not answer in time".
+pub fn write_by(socket: Socket, mut data: &[u8], deadline: i64) -> Result<(), String> {
+    while !data.is_empty() {
+        // SAFETY: the bytes are ours to read.
+        let n = unsafe { send(socket, data.as_ptr().cast(), data.len(), MSG_NOSIGNAL | MSG_DONTWAIT) };
+        if n < 0 && errno() == EINTR {
+            continue;
+        }
+        if n < 0 && errno() == EAGAIN {
+            let left = (deadline - steady_ns() + 999_999) / 1_000_000;
+            let mut p = PollFd { fd: socket, events: POLLOUT, revents: 0 };
+            // SAFETY: one pollfd, ours.
+            if left <= 0 || unsafe { poll(&mut p, 1, left.min(i64::from(i32::MAX)) as c_int) } == 0 {
+                return Err("Plugin worker did not answer in time".into());
+            }
             continue;
         }
         if n <= 0 {

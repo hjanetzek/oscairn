@@ -130,6 +130,11 @@ pub fn send(socket: Socket, message: &[u8]) -> Wire<()> {
     sys::write_all(socket, &(message.len() as u32).to_ne_bytes())?;
     sys::write_all(socket, message)
 }
+/// As send, the whole message by `deadline` (sys::steady_ns): the engine's, to a worker that may stop reading.
+pub fn send_by(socket: Socket, message: &[u8], deadline: i64) -> Wire<()> {
+    sys::write_by(socket, &(message.len() as u32).to_ne_bytes(), deadline)?;
+    sys::write_by(socket, message, deadline)
+}
 /// As receive, the whole message by `deadline` (sys::steady_ns), however slowly its bytes come: the engine's, whose
 /// per-receive timeout alone a worker sending a byte at a time never meets.
 pub fn receive_by(socket: Socket, deadline: i64) -> Wire<Vec<u8>> {

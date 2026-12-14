@@ -80,7 +80,9 @@ namespace oscairn::assets
         Ref import(const std::filesystem::path& file);
         // A file a plugin made or chose (oscairn.assets draft 3, LV2 state paths): referenced where
         // it is when a registered or installed library holds it, else imported.
+        // Over maxCreatedBytes it is refused.
         Ref create(const std::string& file) override;
+        static constexpr uint64_t maxCreatedBytes = uint64_t(512) << 20;
         std::vector<Library> libraries() const;
         // A registered library containing this absolute directory, and the directory's path in it.
         bool locate(const std::filesystem::path& directory, std::string& library, std::string& relative) const;
