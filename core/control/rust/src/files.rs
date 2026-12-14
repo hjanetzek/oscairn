@@ -3,11 +3,14 @@
 //! readers of the files the control layer keeps (RFC 0049 step 2).
 
 pub mod info;
-pub mod library;
-pub mod repository;
 pub mod item_types;
+pub mod library;
+pub mod packages;
+pub mod preinstall;
+pub mod repository;
 pub mod setlist;
 pub mod signing;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 
