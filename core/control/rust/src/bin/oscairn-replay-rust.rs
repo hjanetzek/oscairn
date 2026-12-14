@@ -117,11 +117,11 @@ impl Replay {
         let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
         let mut silent = true;
         for _ in 0..blocks {
-            session.service();
+            session.service()?;
             if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
                 return Err("render failed".into());
             }
-            session.service();
+            session.service()?;
             for x in left.iter().chain(&right) {
                 silent = silent && x.abs() <= 1e-6;
                 for b in x.to_bits().to_le_bytes() {

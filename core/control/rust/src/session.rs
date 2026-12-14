@@ -20,9 +20,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
+mod controls;
 mod parts;
 mod scenes;
 mod undo;
+pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
 pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
@@ -297,6 +299,11 @@ pub struct Session {
     master_pan: f64,
     live_edit: bool,
     live_mute: bool,
+    // Until the wires first compile, the master is baked into routes (staticMaster_): moving it compiles them.
+    static_master: bool,
+    // Controls (controls.rs), and whether the next commit is played (a control moved): its gains ramp.
+    controls: controls::Controls,
+    ramp_gains: bool,
 }
 
 /// The audio thread's Session.
@@ -448,6 +455,9 @@ impl Session {
             grouping: 0,
             grouped: Vec::new(),
             group_label: String::new(),
+            static_master: true,
+            controls: controls::Controls::default(),
+            ramp_gains: false,
             scenes: scenes::Scenes::default(),
             master_level: 1.0,
             master_pan: 0.0,
@@ -628,7 +638,7 @@ impl Session {
 
     /// Session::remove: a node and its wires, and out of every part's chain; with `reconnect`, each user wire into it
     /// joined to each user wire of the same kind out.
-    // shortcut: no splits or macros yet to take the node out of; they come with their sections.
+    // shortcut: no splits yet to take the node out of; they come with their section.
     pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
         if !self.graph.contains(node) {
             return Err("unknown node".into());
@@ -654,6 +664,7 @@ impl Session {
                 p.chain.retain(|&n| n != node);
             }
             s.build_parts()?;
+            s.forget_node_controls(node)?;
             s.scenes.forget_node(node);
             Ok(())
         })
@@ -697,15 +708,17 @@ impl Session {
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
     /// Only levels and mutes changed since the last commit: their live gains have them already.
-    // shortcut: no controls or modulation yet; they come with their sections.
+    /// A control driven by a lane follows the tree as it is now (RFC 0011's flattening).
     pub fn commit(&mut self) -> Result<(), String> {
-        let live = std::mem::take(&mut self.live_edit) && !self.staged;
+        let controls = self.stage_controls();
+        let live = std::mem::take(&mut self.live_edit) && !self.staged && !controls;
         let mute = std::mem::take(&mut self.live_mute);
         if !live {
-            self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+            self.graph.commit(std::mem::take(&mut self.ramp_gains)).map_err(|r| r.0.to_owned())?;
         }
         self.staged = false;
-        // Levels moved live reach clients as values, with no graph to read again; a mute changes what the views show.
+        self.sync_modulation(); // after the plan, so a new plugin has it from its first block
+                                // Levels moved live reach clients as values, with no graph to read again; a mute changes what the views show.
         if !live || mute {
             self.revision += 1;
             self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
@@ -724,15 +737,17 @@ impl Session {
 
     /// Session::service, the control tick: plans let go freed, each plugin's main-thread work, what the plugins said of
     /// their parameters published, and the values waiting sent.
-    // shortcut: no controllers, recorder, residents, scenes, fades, retiring sounds, meters, measurements or worker
-    // failures yet; each comes with its section.
-    pub fn service(&mut self) {
+    /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
+    /// once and goes on (AudioEngine::contained), and the next tick starts again.
+    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters, measurements or worker failures
+    // yet; each comes with its section.
+    pub fn service(&mut self) -> Result<(), String> {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
-        let _ = self.advance_scenes(); // shortcut: a scene that fails to apply is dropped silently; the C++ throws out of service()
+        self.advance_scenes()?;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
@@ -782,6 +797,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        Ok(())
     }
 
     /// The parameter values and gestures waiting, to their plugins: what each takes now (Session::sendParameters).
