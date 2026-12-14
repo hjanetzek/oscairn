@@ -280,6 +280,8 @@ pub struct Session {
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
+    // Each node's stored mode when off (graph.offMode, issue 477); absent: the default where it is placed (off_mode).
+    off_modes: BTreeMap<u32, OffMode>,
     // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
@@ -289,6 +291,27 @@ pub struct Session {
     grouping: u32,
     grouped: Vec<undo::ParameterChange>,
     group_label: String,
+}
+
+/// What an off plugin does (parts.h's OffMode, issue 477).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffMode {
+    BypassTrails,
+    BypassNoTrails,
+    Silent,
+}
+
+impl OffMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            OffMode::BypassTrails => "bypassTrails",
+            OffMode::BypassNoTrails => "bypassNoTrails",
+            OffMode::Silent => "silent",
+        }
+    }
+    pub fn named(name: &str) -> Option<OffMode> {
+        [OffMode::BypassTrails, OffMode::BypassNoTrails, OffMode::Silent].into_iter().find(|m| m.name() == name)
+    }
 }
 
 /// The audio thread's Session.
@@ -432,6 +455,7 @@ impl Session {
             info_revision: 0,
             info_reserved: 0,
             pads: PadMap::default(),
+            off_modes: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
@@ -490,6 +514,7 @@ impl Session {
     fn drop_node(&mut self, node: u32) {
         self.graph.remove(node);
         self.nodes.remove(&node);
+        self.off_modes.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);
@@ -639,6 +664,34 @@ impl Session {
             for p in &mut s.parts {
                 p.chain.retain(|&n| n != node);
             }
+            s.build_parts()
+        })
+    }
+
+    /// Session::offMode: the mode a node is off with, its own or the default where it is placed (issue 477): Silent in no
+    /// part (a user wire branch), BypassTrails in a part's chain.
+    // shortcut: no split lanes or buses yet, whose plugins default to Silent; they come with their sections.
+    pub fn off_mode(&self, node: u32) -> OffMode {
+        if let Some(&mode) = self.off_modes.get(&node) {
+            return mode;
+        }
+        if self.parts.iter().any(|p| p.chain.contains(&node)) {
+            OffMode::BypassTrails
+        } else {
+            OffMode::Silent
+        }
+    }
+
+    /// Session::setNodeOffMode: an edit, staged; scenes leave it alone.
+    pub fn set_node_off_mode(&mut self, node: u32, mode: OffMode) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        if self.off_modes.contains_key(&node) && self.off_mode(node) == mode {
+            return Ok(());
+        }
+        self.edit_wires(|s| {
+            s.off_modes.insert(node, mode);
             s.build_parts()
         })
     }
