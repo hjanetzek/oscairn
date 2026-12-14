@@ -427,3 +427,47 @@ fn the_layouts_fm_view_gives_every_operator_its_own_color() {
     inks.dedup();
     assert_eq!(inks.len(), 8, "eight operators, eight inks: {inks:?}");
 }
+
+/// A file of nested pages (RFC 0051 step 3): `pages` the first level, `tabs` the `tabs` block or none.
+fn nested(tabs: serde_json::Value, pages: serde_json::Value) -> String {
+    let mut doc = json!({"format": "oscairn.layout", "version": 1, "screen": {"mode": "full", "min": {"width": 300, "height": 200}}, "pages": pages});
+    if !tabs.is_null() {
+        doc["tabs"] = tabs;
+    }
+    doc.to_string()
+}
+
+fn leaf(title: &str, id: u32) -> serde_json::Value {
+    json!({"id": title, "title": title, "elements": [{"element": "knob", "parameter": {"id": id}}]})
+}
+
+// Nested pages read into the pages model: the first level the pages, the second their tabs, a third the tabs of a tab
+// (each nested page of elements one tab, a second-level entry of pages a group of them); the `tabs` block's placements by
+// level, the host's where it says none. The reader refuses what the check refuses: a placement outside the five, more
+// levels than the pages have, a page with both elements and pages, a fourth level, more than 16 pages in a level.
+#[test]
+fn nested_pages_and_the_tabs_block_read_into_the_model() {
+    let params = crate::grid::parse(&list());
+    let three = json!([leaf("Main", 1), {"id": "ops", "title": "Operators", "pages": [leaf("Cutoff", 3), {"id": "e", "title": "Envelopes", "pages": [leaf("One", 13), leaf("Two", 23)]}]}]);
+    let tabs = json!({"levels": [{"placement": "left"}, {"placement": "bottom"}, {}]});
+    let l = crate::plugin_layout::parse(&nested(tabs.clone(), three.clone()), &params).unwrap();
+    assert_eq!(l.places, [1, 2, -1]);
+    let m = l.model();
+    assert_eq!(m.pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Main", "Operators"]);
+    assert_eq!((m.pages[0].tabs.len(), m.pages[0].groups.len()), (0, 0), "a page of elements has no tabs");
+    assert_eq!(m.pages[1].tabs, ["Cutoff", "One", "Two"]);
+    assert_eq!(m.pages[1].groups, vec![("Cutoff".to_string(), 0..1), ("Envelopes".to_string(), 1..3)]);
+    assert_eq!(m.pages[1].second(), ["Cutoff", "Envelopes"]);
+    assert_eq!((m.pages[1].third(0), m.pages[1].third(2)), (0..0, 1..3), "a tab alone in its group has no third row");
+    assert_eq!(m.pages[1].params.iter().map(|x| (x.param, x.tab)).collect::<Vec<_>>(), [(2, Some(0)), (6, Some(1)), (9, Some(2))], "each control on its tab");
+    let two = json!([{"id": "a", "title": "A", "pages": [leaf("X", 1), leaf("Y", 2)]}]);
+    let l2 = crate::plugin_layout::parse(&nested(json!({"levels": [{"placement": "right"}, {"placement": "top"}]}), two), &params).unwrap();
+    assert_eq!((l2.places, l2.model().pages[0].groups.len()), ([3, 0, -1], 0), "two levels: the tabs are the second, no groups");
+    let err = |tabs: serde_json::Value, pages: serde_json::Value| crate::plugin_layout::parse(&nested(tabs, pages), &params).unwrap_err();
+    assert_eq!(err(json!({"levels": [{"placement": "middle"}]}), three.clone()), "tabs placement \"middle\" is not top, bottom, left, right or host");
+    assert_eq!(err(json!({"levels": [{}, {}]}), json!([leaf("Main", 1)])), "tabs.levels has 2 levels; the pages have 1");
+    assert_eq!(err(json!(null), json!([{"id": "a", "elements": [], "pages": [leaf("X", 1)]}])), "a page has both elements and pages");
+    assert_eq!(err(json!(null), json!([{"id": "a", "pages": [{"id": "b", "pages": [{"id": "c", "pages": [leaf("X", 1)]}]}]}])), "a fourth level of pages");
+    let many: Vec<serde_json::Value> = (0..17).map(|_| leaf("X", 1)).collect();
+    assert_eq!(err(json!(null), json!([{"id": "a", "pages": many}])), "more than 16 pages in a level");
+}

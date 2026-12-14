@@ -29,13 +29,20 @@ pub struct Layout {
     /// The cells `place` counts in: columns and rows (12 by 8 when the file gives none).
     pub grid: (u32, u32),
     pub pages: Vec<LayoutPage>,
+    /// The `tabs` block's placement of each level (RFC 0051 step 3): -1 the host's, 0 top, 1 left, 2 bottom, 3 right (the
+    /// numbers TabPages draws by).
+    pub places: [i32; 3],
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutPage {
     pub title: String,
-    /// The headings placed at their cells (`label` elements with a `place`).
-    pub labels: Vec<(String, Place)>,
+    /// The headings placed at their cells (`label` elements with a `place`), with the tab they are on.
+    pub labels: Vec<(String, Place, Option<usize>)>,
+    /// The page's nested pages (docs/layout-file.md "Pages"), as the pages model holds them (src/tabs.rs `Page`): the
+    /// pages of elements under it in order, and the second level's names with their range of those where there is a third.
+    pub tabs: Vec<String>,
+    pub groups: Vec<(String, std::ops::Range<usize>)>,
     /// In order: the heading it sits under, the parameter (an index into the editor's), the control the element
     /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
     /// must have).
@@ -64,6 +71,8 @@ pub struct Item {
     pub text: Option<String>,
     /// A `button`'s icon (`ICONS`' place from 1; 0 none).
     pub icon: i32,
+    /// The nested page it is on (an index into its page's `tabs`); None on a page of elements.
+    pub tab: Option<usize>,
 }
 
 /// The icons a `button` may name (docs/layout-file.md), in the order the widgets draw them from 1.
@@ -112,8 +121,77 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     };
     let grid = (cells("columns", 12)?, cells("rows", 8)?);
     let mut pages = Vec::new();
-    for page in doc["pages"].as_array().filter(|p| !p.is_empty()).ok_or("no pages")? {
-        let mut out = LayoutPage { title: page["title"].as_str().unwrap_or_default().to_string(), labels: vec![], items: vec![] };
+    let mut depth = 1;
+    for page in nested(&doc)? {
+        let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![] };
+        if page.get("pages").is_none() {
+            leaf(page, None, &mut out, grid, params)?;
+            pages.push(out);
+            continue;
+        }
+        depth = depth.max(2);
+        for second in nested(page)? {
+            let start = out.tabs.len();
+            if second.get("pages").is_none() {
+                out.tabs.push(title(second));
+                leaf(second, Some(start), &mut out, grid, params)?;
+            } else {
+                depth = 3;
+                for third in nested(second)? {
+                    if third.get("pages").is_some() {
+                        return Err("a fourth level of pages".into());
+                    }
+                    out.tabs.push(title(third));
+                    leaf(third, Some(out.tabs.len() - 1), &mut out, grid, params)?;
+                }
+            }
+            out.groups.push((title(second), start..out.tabs.len()));
+        }
+        if depth < 3 || out.groups.iter().all(|g| g.1.len() == 1) {
+            out.groups.clear(); // no third level under this page: the tabs are the second
+        }
+        pages.push(out);
+    }
+    let mut places = [-1; 3];
+    if let Some(levels) = doc["tabs"]["levels"].as_array() {
+        if levels.len() > depth {
+            return Err(format!("tabs.levels has {} levels; the pages have {depth}", levels.len()));
+        }
+        for (k, l) in levels.iter().enumerate() {
+            places[k] = match l["placement"].as_str().unwrap_or("host") {
+                "host" => -1,
+                "top" => 0,
+                "left" => 1,
+                "bottom" => 2,
+                "right" => 3,
+                other => return Err(format!("tabs placement \"{other}\" is not top, bottom, left, right or host")),
+            };
+        }
+    }
+    Ok(Layout { mode: mode.into(), min: (w as f32, h as f32), grid, pages, places })
+}
+
+/// A page's title.
+fn title(page: &Value) -> String {
+    page["title"].as_str().unwrap_or_default().to_string()
+}
+
+/// The pages a file or a page holds: one to `tabs::MOST`, none of them with both elements and pages.
+fn nested(v: &Value) -> Result<&Vec<Value>, String> {
+    let list = v["pages"].as_array().filter(|p| !p.is_empty()).ok_or("no pages")?;
+    if list.len() > crate::tabs::MOST {
+        return Err(format!("more than {} pages in a level", crate::tabs::MOST));
+    }
+    if list.iter().any(|p| p.get("pages").is_some() && p.get("elements").is_some()) {
+        return Err("a page has both elements and pages".into());
+    }
+    Ok(list)
+}
+
+/// A page of elements read into `out`, its items and placed headings on its nested page `tab`.
+fn leaf(page: &Value, tab: Option<usize>, out: &mut LayoutPage, grid: (u32, u32), params: &[Param]) -> Result<(), String> {
+    let (items, labels) = (out.items.len(), out.labels.len());
+    {
         let mut heading = String::new();
         let mut tables: Vec<(String, u64, String)> = vec![]; // the page's tables so far: id, rows, name
         for e in page["elements"].as_array().filter(|e| !e.is_empty()).ok_or("a page has no elements")? {
@@ -129,7 +207,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                         return Err("a button needs a whole-number parameter".into());
                     }
                     let (text, icon) = if kind == "button" { (e["label"].as_str().map(String::from), icon(&e["icon"])?) } else { (None, 0) };
-                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text, icon });
+                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text, icon, tab: None });
                 }
                 "range" => {
                     let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
@@ -141,12 +219,12 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                     if kind_of(&params[low]) != kind_of(&params[high]) {
                         return Err("a range's low and high ends are of different kinds".into());
                     }
-                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text: None, icon: 0 });
+                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text: None, icon: 0, tab: None });
                 }
                 "label" => {
                     let text = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string();
                     match place(&e["place"], grid)? {
-                        Some(at) => out.labels.push((text, at)),
+                        Some(at) => out.labels.push((text, at, None)),
                         None => heading = text,
                     }
                 }
@@ -157,7 +235,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                     for row in 1..=rows_n {
                         for c in e["columns"].as_array().ok_or("a table has no columns")? {
                             let param = resolve(&c["parameter"], Some(row), params)?;
-                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None, text: None, icon: 0 });
+                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None, text: None, icon: 0, tab: None });
                         }
                     }
                     tables.push((id, rows_n, name));
@@ -181,7 +259,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                                 if kind_of(&params[low]) != kind_of(&params[high]) {
                                     return Err("a range's low and high ends are of different kinds".into());
                                 }
-                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None, text: None, icon: 0 });
+                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None, text: None, icon: 0, tab: None });
                                 continue;
                             }
                             if !["knob", "slider", "drawbar", "switch", "list", "stepper"].contains(&kind) {
@@ -204,6 +282,7 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                                 place: None,
                                 text: None,
                                 icon: 0,
+                                tab: None,
                             });
                         }
                     }
@@ -221,15 +300,16 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
                         return Err(format!("the plugin has no parameters for the {name} view"));
                     }
                     let title = e["label"].as_str().unwrap_or_default().to_string();
-                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None, text: None, icon: 0 }));
+                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None, text: None, icon: 0, tab: None }));
                 }
                 "image" => {} // not drawn yet: see the module's shortcut
                 other => return Err(format!("unknown element \"{other}\"")),
             }
         }
-        pages.push(out);
     }
-    Ok(Layout { mode: mode.into(), min: (w as f32, h as f32), grid, pages })
+    out.items[items..].iter_mut().for_each(|i| i.tab = tab);
+    out.labels[labels..].iter_mut().for_each(|l| l.2 = tab);
+    Ok(())
 }
 
 /// An element's `place` ({x, y, w, h} whole cells), which must fit the screen's grid.
@@ -325,21 +405,27 @@ fn resolve(r: &Value, row: Option<u64>, params: &[Param]) -> Result<usize, Strin
 }
 
 impl Layout {
-    /// The pages model the grid draws: one page per layout page, no tabs (a layout page is a tab of the one row).
+    /// The pages model the grid draws: one page per layout page, its nested pages its tabs (and their groups).
     pub fn model(&self) -> Model {
         let pages = self
             .pages
             .iter()
-            .map(|p| Page { name: p.title.clone(), tabs: vec![], params: p.items.iter().map(|i| Placed { param: i.param, tab: None, heading: i.heading.clone() }).collect(), indexed: None })
+            .map(|p| Page {
+                name: p.title.clone(),
+                tabs: p.tabs.clone(),
+                params: p.items.iter().map(|i| Placed { param: i.param, tab: i.tab, heading: i.heading.clone() }).collect(),
+                indexed: None,
+                groups: p.groups.clone(),
+            })
             .collect();
         Model { pages }
     }
 
-    /// Whether a page's parameter under a heading is shown: every element of it there whose rules hold keeps it (`selected` is a
+    /// Whether a page's (and nested page's) parameter under a heading is shown: every element of it there whose rules hold keeps it (`selected` is a
     /// table's selected row by its id).
-    pub fn shown(&self, page: usize, heading: &str, param: usize, value: &dyn Fn(usize) -> f64, selected: &dyn Fn(&str) -> u64) -> bool {
+    pub fn shown(&self, page: usize, tab: Option<usize>, heading: &str, param: usize, value: &dyn Fn(usize) -> f64, selected: &dyn Fn(&str) -> u64) -> bool {
         self.pages.get(page).is_none_or(|p| {
-            p.items.iter().filter(|i| i.param == param && i.heading == heading).any(|i| {
+            p.items.iter().filter(|i| i.param == param && i.heading == heading && i.tab == tab).any(|i| {
                 i.visible.is_none_or(|(q, v)| value(q) == v)
                     && i.rows.as_ref().is_none_or(|(t, rows)| rows.contains(&selected(t)))
                     && i.detail.as_ref().is_none_or(|(t, row)| selected(t) == *row)

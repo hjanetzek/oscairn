@@ -18,7 +18,7 @@ Checked when built and tested; the sections below say how.
       on the FANTOM (binary size, memory, parse and draw time) (#621)
 - [x] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
-- [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
+- [x] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
       side) (#623)
 - [ ] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
       limits, fallback, focus stops, theme tokens, accessibility (#624)
