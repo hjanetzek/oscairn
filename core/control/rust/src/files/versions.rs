@@ -195,24 +195,29 @@ fn join(elements: &[String]) -> PathBuf {
 }
 
 /// std::filesystem's weakly_canonical: the longest leading part that exists made canonical, the
-/// rest put after it, then normal.
-fn weakly_canonical(p: &Path) -> PathBuf {
+/// rest put after it, then normal. As libc++ does it: from the whole path back, a part that is not
+/// there (or under a file) skipped; none when a part's status cannot be known (a folder that cannot
+/// be searched, a loop of links) or the existing part cannot be made canonical.
+fn weakly_canonical(p: &Path) -> Option<PathBuf> {
     let all = elements_of(p);
     let mut existing = all.len();
     loop {
-        let head = join(all.get(..existing).unwrap_or_default());
         if existing == 0 {
-            return lexically_normal(p);
+            return Some(lexically_normal(p));
         }
-        if let Ok(c) = std::fs::canonicalize(&head) {
-            let mut out = c.to_string_lossy().into_owned();
-            for e in all.get(existing..).unwrap_or_default() {
-                out.push('/');
-                out.push_str(e);
+        let head = join(all.get(..existing).unwrap_or_default());
+        match std::fs::metadata(&head) {
+            Ok(_) => {
+                let mut out = std::fs::canonicalize(&head).ok()?.to_string_lossy().into_owned();
+                for e in all.get(existing..).unwrap_or_default() {
+                    out.push('/');
+                    out.push_str(e);
+                }
+                return Some(lexically_normal(Path::new(&out)));
             }
-            return lexically_normal(Path::new(&out));
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => existing -= 1,
+            Err(_) => return None,
         }
-        existing -= 1;
     }
 }
 
@@ -249,7 +254,8 @@ fn lexically_relative(p: &Path, base: &Path) -> PathBuf {
 /// A folder relative to the data folder, with forward slashes; empty when it is not inside it.
 pub fn inside_data(folder: &Path) -> String {
     let Ok(home) = data_home() else { return String::new() };
-    let relative = lexically_relative(&weakly_canonical(folder), &weakly_canonical(&home));
+    let (Some(folder), Some(home)) = (weakly_canonical(folder), weakly_canonical(&home)) else { return String::new() };
+    let relative = lexically_relative(&folder, &home);
     let first = elements_of(&relative).into_iter().next();
     if relative.as_os_str().is_empty() || first.as_deref() == Some("..") || relative.is_absolute() {
         return String::new();
@@ -293,6 +299,18 @@ impl MovesLock {
     }
 }
 
+/// std::filesystem::rename's filesystem_error, as the C++ library this platform builds with words it:
+/// libc++ (macOS) quotes the paths, libstdc++ does not.
+fn rename_error(from: &Path, to: &Path, e: &std::io::Error) -> String {
+    let text = e.to_string();
+    let why = text.rsplit_once(" (os error ").map_or(text.as_str(), |(w, _)| w);
+    if cfg!(target_os = "macos") {
+        format!("filesystem error: in rename: {why} [\"{}\"] [\"{}\"]", from.display(), to.display())
+    } else {
+        format!("filesystem error: cannot rename: {why} [{}] [{}]", from.display(), to.display())
+    }
+}
+
 fn sync_path(p: &Path) {
     let _ = std::fs::File::open(p).and_then(|f| f.sync_all());
 }
@@ -302,7 +320,7 @@ fn write_durably(file: &Path, text: &str) -> Result<(), String> {
     let temporary = file.parent().unwrap_or(Path::new("")).join(format!(".{name}.tmp"));
     std::fs::write(&temporary, text).map_err(|_| format!("cannot write {}", file.display()))?;
     sync_path(&temporary);
-    std::fs::rename(&temporary, file).map_err(|e| format!("cannot rename {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, file).map_err(|e| rename_error(&temporary, file, &e))?;
     sync_path(file.parent().unwrap_or(Path::new("")));
     Ok(())
 }
@@ -319,7 +337,7 @@ fn crash_point() {
     });
     let count = COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     if at > 0 && count == at {
-        std::process::exit(86);
+        crate::sys::exit_now(86);
     }
     if pause > 0 && count == pause {
         std::thread::sleep(std::time::Duration::from_secs(4));
@@ -371,7 +389,7 @@ fn exists(p: &Path) -> bool {
 }
 
 fn rename_durably(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::rename(from, to).map_err(|e| format!("cannot rename {}: {e}", from.display()))?;
+    std::fs::rename(from, to).map_err(|e| rename_error(from, to, &e))?;
     let (a, b) = (to.parent().unwrap_or(Path::new("")), from.parent().unwrap_or(Path::new("")));
     sync_path(a);
     if a != b {
