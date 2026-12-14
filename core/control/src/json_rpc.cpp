@@ -739,13 +739,21 @@ namespace oscairn
                         invalid("An app or action is named with 1 to 128 letters, digits, dots, hyphens and underscores");
                     return v;
                 };
+                // An app's ID, which its host makes its data folder, log and cgroup of: the package rule (plain_id), so
+                // never `.`, `..` or a hidden name.
+                auto appId = [&] {
+                    auto v = name("app");
+                    if( v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' )
+                        invalid("An app's ID is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
+                    return v;
+                };
                 auto text = [&]( const char* field ) {
                     if( !member(p,field) ) return std::string();
                     std::string v( string(member(p,field)) );
                     if( v.size() > 16384 ) invalid("An argument or result is at most 16 KiB");
                     return v;
                 };
-                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(name("app")); return R"({"front":true})"; }
+                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(appId()); return R"({"front":true})"; }
                 if( method == "apps.connect" )
                 {
                     fields(p,{"app","permissions"});
@@ -758,9 +766,9 @@ namespace oscairn
                             if( at == permissionNames.end() ) invalid("Unknown permission");
                             *permissions |= 1u << (at - permissionNames.begin());
                         }
-                    return relay->connect(client,member(p,"app") ? name("app") : std::string(),permissions);
+                    return relay->connect(client,member(p,"app") ? appId() : std::string(),permissions);
                 }
-                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? name("app") : std::string(),name("action"),text("argument")); }
+                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? appId() : std::string(),name("action"),text("argument")); }
                 if( method == "apps.answer" ) { fields(p,{"request","result"}); return relay->answer(client,integer(member(p,"request")),text("result")); }
                 if( method == "apps.pong" ) { fields(p,{"ping"}); return relay->pong(client,integer(member(p,"ping"))); }
             }
