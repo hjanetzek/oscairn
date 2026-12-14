@@ -970,6 +970,19 @@ namespace
         for(int i = 0; i < 200; ++i) cc(s, 48, 1);
         s.service();
         check(near(s.parameter(a, 9), 4), "a high end that is no parameter leaves the knob its whole range: " + std::to_string(s.parameter(a, 9)));
+        // A high end equal to its low end is no range either: the knob is not held at its own value.
+        s.setParameter(a, 9, 0); s.commit(); s.service();
+        view("9");
+        for(int i = 0; i < 200; ++i) cc(s, 48, 1);
+        s.service();
+        check(near(s.parameter(a, 9), 4), "a high end equal to its low end leaves the knob its whole range: " + std::to_string(s.parameter(a, 9)));
+        // A high end with its own knob stops at the low end, turned down.
+        s.setParameter(a, 9, 1); s.setParameter(a, 8, 1); s.commit(); s.service();
+        const auto both = rpc.dispatch("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"controllers.view\",\"params\":{\"screen\":{\"name\":\"Mode\",\"params\":[{\"kind\":\"parameter\",\"node\":" + std::to_string(a) + ",\"param\":8},{\"kind\":\"parameter\",\"node\":" + std::to_string(a) + ",\"param\":9,\"high\":8}]}}}");
+        check(both && both->find("\"error\"") == std::string::npos, "controllers.view takes the high end's own knob");
+        for(int i = 0; i < 127; ++i) cc(s, 48, 127);
+        s.service();
+        check(near(s.parameter(a, 8), 1), "a screen knob on a range's high end stops at its low end: " + std::to_string(s.parameter(a, 8)));
     }
 
     // A Performance's `input.controls` off (`setControls(false)`): one switch takes every assignable

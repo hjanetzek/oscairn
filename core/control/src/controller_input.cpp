@@ -246,12 +246,31 @@ namespace oscairn
         }
     }
 
-    std::optional<uint32_t> ControllerInput::rangeHigh(const Assignment& a) const
+    double ControllerInput::withinRange(const Assignment& a, double v) const
     {
-        if(a.kind != Assignment::Kind::Parameter) return {};
+        if(a.kind != Assignment::Kind::Parameter) return v;
+        const auto own = ranges_.find(key(a));
+        if(own == ranges_.end() || !(own->second.maximum > own->second.minimum)) return v;
+        const auto& r = own->second;
+        const double span = r.maximum - r.minimum, plain = r.minimum + v * span;
+        double kept = plain;
+        // The app's ids are not trusted: an end of another node, of no parameter or equal to its other end is no range.
         for(size_t i = 0; i < screen_.params.size() && i < screen_.highs.size(); ++i)
-            if(screen_.highs[i] && screen_.params[i] == a) return screen_.highs[i];
-        return {};
+        {
+            const auto& low = screen_.params[i];
+            const uint32_t high = screen_.highs[i];
+            if(!high || low.kind != Assignment::Kind::Parameter || low.node != a.node || low.param == high || (low.param != a.param && high != a.param)) continue;
+            const Key other{int(Assignment::Kind::Parameter), a.node, low.param == a.param ? high : low.param, 0};
+            const auto o = ranges_.find(other);
+            const auto ov = values_.find(other);
+            if(o == ranges_.end() || ov == values_.end()) continue;
+            double end = o->second.minimum + ov->second * (o->second.maximum - o->second.minimum);
+            if(o->second.stepped) end = std::round(end);
+            kept = low.param == a.param ? std::min(kept, end) : std::max(kept, end);
+        }
+        if(kept == plain) return v;
+        // A stepped end is truncated when sent: a hair over the other end's step, so the round trip lands on it.
+        return std::clamp((kept - r.minimum) / span + (r.stepped ? 1e-9 : 0), 0.0, 1.0);
     }
 
     void ControllerInput::setFader(uint32_t part, std::optional<double> level, std::optional<bool> mute)
@@ -427,31 +446,13 @@ namespace oscairn
         if(!action.control.empty()) { touched_ = action.control; ++touches_; }
         ++moves_;
         const auto& target = action.target;
-        double v = action.value;
+        // A range's ends do not cross (#609): a knob on either end stops at the other, as a drag and the dial do.
+        const double v = withinRange(target, action.value);
         switch(target.kind)
         {
         case Assignment::Kind::PartLevel: setFader(target.id, v, {}); break;
         case Assignment::Kind::PartMute: setFader(target.id, {}, v >= .5); break;
-        case Assignment::Kind::Parameter:
-        {
-            // A range's ends do not cross: a knob on the low end stops at the high end's value the app
-            // published with the page, as a drag and the dial do.
-            if(const auto high = rangeHigh(target))
-            {
-                const auto low = ranges_.find(key(target));
-                const Key topKey{int(Assignment::Kind::Parameter), target.node, *high, 0};
-                const auto top = ranges_.find(topKey);
-                const auto topValue = values_.find(topKey);
-                if(low != ranges_.end() && low->second.writable && top != ranges_.end() && topValue != values_.end() && low->second.maximum > low->second.minimum)
-                {
-                    const double plain = low->second.minimum + v * (low->second.maximum - low->second.minimum);
-                    const double highPlain = top->second.minimum + topValue->second * (top->second.maximum - top->second.minimum);
-                    v = std::clamp((std::min(plain, highPlain) - low->second.minimum) / (low->second.maximum - low->second.minimum), 0.0, 1.0);
-                }
-            }
-            values_[key(target)] = v; unapplied_.insert(key(target)); send(key(target));
-            break;
-        }
+        case Assignment::Kind::Parameter: values_[key(target)] = v; unapplied_.insert(key(target)); send(key(target)); break;
         case Assignment::Kind::Control: drive(target.id, v); unapplied_.insert(key(target)); break;
         case Assignment::Kind::Panic: session_.allNotesOff(); break; // here on the MIDI thread: two atomic flags, heard at the next block
         case Assignment::Kind::Scene:

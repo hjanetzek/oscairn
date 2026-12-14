@@ -75,9 +75,9 @@ namespace oscairn
         struct Played { Assignment target; double value = 0; };
         // MIDI thread, under the lock.
         double value(const Assignment& target) const;
-        // The high end of the range a parameter is the low end of, as the app published it with the page
-        // (none: it is no range's low end).
-        std::optional<uint32_t> rangeHigh(const Assignment& target) const;
+        // A parameter's normalized value kept within the ranges the app published with the page: a low end at
+        // most its high end, a high end at least its low end.
+        double withinRange(const Assignment& target, double value) const;
         void play(const ControllerMapping::Action& action);
         void setFader(uint32_t part, std::optional<double> level, std::optional<bool> mute);
         void send(const Key& parameter, bool rounded = false); // rounded: a stepped one switches halfway (a control's target), else truncated (an assignment's)
