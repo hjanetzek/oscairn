@@ -876,6 +876,10 @@ namespace oscairn
         // The digest (bundleDigest) of the build at path; empty where there is none. Its writes are
         // looked at again after a second, or now when fresh.
         std::string buildDigest(const std::string& path, bool fresh = false) const;
+        // A document's pathHint where it names an installed build (the plugin store, the bundled folder, the plugin
+        // folders this machine scans, or a build add() was given in this process); empty anywhere else.
+        std::filesystem::path savedBuild(const std::string& hint) const;
+        static void addedBuild(const std::string& path); // a build add() or replace() was given: the caller chose it
         void lockPlugin(std::vector<LockEntry>& lock, const std::string& format, const std::string& id, const std::string& version, const std::string& path, bool standIn);
         void mergeLock(const std::vector<LockEntry>& more);
         // What an instance was loaded from (RFC 0021): its bundle's digest, and the snapshot whose state

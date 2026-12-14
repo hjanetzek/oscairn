@@ -1174,7 +1174,7 @@ namespace oscairn
         {
             const auto* plugin = detail::member(e->value, "plugin");
             const auto id = text(detail::member(plugin, "id")), key = text(detail::member(e->value, "key"));
-            const auto digest = buildDigest(text(detail::member(plugin, "pathHint"))); // the build it will load, where it is here
+            const auto digest = buildDigest(savedBuild(text(detail::member(plugin, "pathHint"))).string()); // the build it will load, where it is here
             const auto measuredKey = id + "@" + text(detail::member(plugin, "version")) + (digest.empty() ? std::string() : " " + digest);
             // Its own sound's figures where its saved state was measured here (it opened from that state: states_), else the build's.
             // A version with no record of its own follows the link to an older version's key (its figures borrowed).

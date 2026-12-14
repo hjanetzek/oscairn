@@ -399,7 +399,10 @@ fn part_page_at_rest_costs_no_request_and_no_frame() {
     let status = json!({"cpuLoad": 0.42, "audioDevice": "null", "sampleRate": 48000});
     f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "status", "params": status})));
     f.pump();
-    for _ in 0..3 {
+    // The chain tiles' level bars ask the meters (#531): silent answers let the asking sleep after the shell's two
+    // seconds of quiet, as on the Parts list and the Mixer.
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
         slint::platform::update_timers_and_animations();
         serve(&mut f, &graph, &mut saw);
     }
