@@ -399,8 +399,11 @@ impl Worker {
     }
 
     /// The engine's connection is gone: everything out is answered as failed, and the next request connects again.
-    /// The apps lose theirs too and end; they are started again when next asked.
+    /// The apps it started are stopped: the engine knows them as this connection's, so neither their requests nor the
+    /// host's reach them again, and their silence would go unseen (the engine may close it with them still running, as
+    /// it does a client whose queue is full). They are started again when next asked.
     fn lost(&mut self, why: &str) {
+        self.stop_apps();
         self.stream = None;
         self.fds.clear();
         let pending: Vec<Pending> = self.pending.drain().map(|(_, p)| p).collect();

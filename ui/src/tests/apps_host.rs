@@ -286,6 +286,12 @@ impl StandIn {
         let _ = s.as_ref().expect("the host connected").write_all(format!("{doc}\n").as_bytes());
     }
 
+    /// The engine closes the host's connection (as it does a client whose queue is full).
+    fn close(&self) {
+        let s = self.stream.lock().unwrap();
+        let _ = s.as_ref().expect("the host connected").shutdown(std::net::Shutdown::Both);
+    }
+
     fn connects(&self) -> usize {
         self.connects.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -368,6 +374,22 @@ fn a_crashing_app_is_reported_and_started_again_at_most_three_times_a_minute() {
     assert_eq!(token, 5);
     assert!(result.as_ref().is_err_and(|e| e.contains("stays closed")), "{result:?}");
     assert_eq!(engine.connects(), 4, "started at most 4 times in a minute");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The engine's connection lost: the apps started on it can no longer be reached (the engine knows them as that
+/// connection's), so they are stopped, and not reported as crashes.
+#[test]
+fn the_apps_stop_when_the_engines_connection_is_lost() {
+    reap_orphans();
+    let (root, gig) = supervised("lost", SLEEPER);
+    let (host, engine, _answers, reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    engine.close();
+    assert!(gone(pid, std::time::Duration::from_secs(5)), "stopped with the connection");
+    assert!(reports.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "not a crash");
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
 }
