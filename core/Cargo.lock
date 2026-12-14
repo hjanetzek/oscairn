@@ -276,6 +276,7 @@ dependencies = [
  "oscairn-clap-host",
  "oscairn-engine-core",
  "regex",
+ "sha2",
  "uds_windows",
  "windows-sys",
 ]
