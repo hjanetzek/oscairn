@@ -7,12 +7,12 @@
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
 //! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
-//! `input.controls`, parameter mappings, node roles, nodes). Off plugins and the key join it with their sections, as do Together
+//! `input.controls`, parameter mappings, node roles, the key, nodes). Off plugins join it with their section, as do Together
 //! (controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
 
 use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
-use super::{PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use super::{MusicalKey, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -35,6 +35,7 @@ pub(super) struct Model {
     pads: PadMap,
     mappings: Vec<Mapping>,
     master: (f64, f64),
+    key: MusicalKey,
     roles: BTreeMap<u32, String>,
     assignments: Vec<AssignmentOverride>,
     unlinked: Vec<String>,
@@ -133,6 +134,7 @@ impl Session {
             pads: self.pads,
             mappings: self.graph.mappings(),
             master: (self.master_level, self.master_pan),
+            key: self.key,
             roles: self.roles.clone(),
             assignments: self.physical.assignments.clone(),
             unlinked: self.physical.unlinked.clone(),
@@ -159,6 +161,7 @@ impl Session {
             && b.pads == now.pads
             && b.mappings == now.mappings
             && b.master == now.master
+            && b.key == now.key
             && b.roles == now.roles
             && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
             && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
@@ -399,6 +402,7 @@ impl Session {
                 field(&mut n.pan, &f.pan, &t.pan);
                 field(&mut n.mute, &f.mute, &t.mute);
                 field(&mut n.solo, &f.solo, &t.solo);
+                field(&mut n.key, &f.key, &t.key);
             },
         );
         // User wires by ID; a part's own wires are rebuilt from it, keeping a changed Mix.
@@ -430,6 +434,9 @@ impl Session {
         }
         if from.master != to.master {
             (self.master_level, self.master_pan) = to.master;
+        }
+        if from.key != to.key {
+            self.key = to.key;
         }
         if from.roles != to.roles {
             self.roles = to.roles.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, r)| (n, r.clone())).collect();
@@ -575,6 +582,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.pads != b.pads {
         return ("Pads".to_owned(), "pads".to_owned());
+    }
+    if a.key != b.key {
+        return plain("Key".to_owned());
     }
     if a.master != b.master {
         return ("Master".to_owned(), "master".to_owned());

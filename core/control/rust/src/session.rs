@@ -32,8 +32,8 @@ pub use controller_input::{
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS,
-    SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, DEVICE_MATCHES,
+    DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
@@ -324,6 +324,8 @@ pub struct Session {
     midi_inputs: Vec<parts::MidiEndpoint>,
     // RFC 0016's node roles.
     roles: BTreeMap<u32, String>,
+    // RFC 0033's key, the Performance's.
+    key: parts::MusicalKey,
 }
 
 /// The audio thread's Session.
@@ -489,6 +491,7 @@ impl Session {
             controller: controller_input::ControllerInput::default(),
             midi_inputs: Vec::new(),
             roles: BTreeMap::new(),
+            key: parts::MusicalKey::default(),
             scenes: scenes::Scenes::default(),
             master_level: 1.0,
             master_pan: 0.0,
