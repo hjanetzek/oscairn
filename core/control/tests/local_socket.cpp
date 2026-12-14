@@ -462,7 +462,7 @@ namespace
                 }
                 catch(const std::exception&) { closed = true; }
                 // The other app, at its own pace, during the flood: its budget is not the flooder's.
-                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
+                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
                 const auto at = std::chrono::steady_clock::now();
                 // Behind a save that runs past the takeover (a slow runner's disk), it is refused as busy (-32009, it did not run)
                 // and asked again, as the UI's client does: answered all the same, within the slowest bound below.
@@ -494,7 +494,7 @@ namespace
             // A well-behaved app, at its own pace, is never refused (the flooder's budget is not its).
             for(int i = 0; i < 60; ++i)
             {
-                check(!has(calm.call(i % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused");
+                check(!has(calm.call(i % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused");
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             // Batches: each request in one is charged, so ten batches of 64 overrun a burst of 500 at once; 17 expensive
@@ -524,7 +524,9 @@ namespace
                 check(count(dear, "-32010") == 17 && !has(dear, "retryMs"), "17 expensive requests in a batch are refused plainly: " + dear.substr(0, 300));
                 // A method is expensive unless it is listed as cheap: those that load a Performance or a plugin, or write a take,
                 // whatever the grant (the budget is spent before the grant is checked).
-                for(const auto* method : {"audition.start", "effects.create", "record.retro", "sounds.select", "presets.list", "audio.devices", "x.unknown"})
+                // And those that read the disk on every call: a library's documents, setlists, keys, trust, packages, version moves.
+                for(const auto* method : {"audition.start", "effects.create", "record.retro", "sounds.select", "presets.list", "audio.devices", "x.unknown",
+                                          "plugins.list", "versions.moves", "keys.list", "setlists.get", "library.query", "trust.list", "packages.repositories", "packages.installed"})
                     check(count(exchange(batch(method, "{}", 17)), "-32010") == 17, std::string(method) + " is expensive");
                 size_t over = 0;
                 for(int i = 0; i < 10; ++i) over += count(exchange(batch("session.status", "{}", 64)), "-32010");
