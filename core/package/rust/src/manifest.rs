@@ -470,10 +470,11 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
             if p.signatures.iter().any(|s| !signing::verify(s, &message)) {
                 return Err(refused(format!("an app's signature does not verify: {} {} {}", p.platform, p.id, p.version)));
             }
-            // Oscairn's own apps' IDs, in any case (a volume that ignores case gives them one data folder), are the
-            // official key's alone: another app under one would take that app's data and the musician's choices for it.
+            // Oscairn's own apps' IDs (`oscairn`, `oscairn.*`, `org.oscairn.*`), in any case (a volume that ignores case
+            // gives them one data folder), are the official key's alone: another app under one would take that app's data
+            // and the musician's choices for it.
             let own = p.id.to_ascii_lowercase();
-            if (own == "oscairn" || own.starts_with("oscairn.")) && !p.signatures.iter().any(|s| s.key == signing::OFFICIAL_KEY) {
+            if (own == "oscairn" || own.starts_with("oscairn.") || own.starts_with("org.oscairn.")) && !p.signatures.iter().any(|s| s.key == signing::OFFICIAL_KEY) {
                 return Err(refused(format!("the app ID {} is Oscairn's own, signed by its key alone", p.id)));
             }
         }
