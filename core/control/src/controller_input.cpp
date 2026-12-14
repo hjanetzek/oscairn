@@ -246,6 +246,14 @@ namespace oscairn
         }
     }
 
+    std::optional<uint32_t> ControllerInput::rangeHigh(const Assignment& a) const
+    {
+        if(a.kind != Assignment::Kind::Parameter) return {};
+        for(size_t i = 0; i < screen_.params.size() && i < screen_.highs.size(); ++i)
+            if(screen_.highs[i] && screen_.params[i] == a) return screen_.highs[i];
+        return {};
+    }
+
     void ControllerInput::setFader(uint32_t part, std::optional<double> level, std::optional<bool> mute)
     {
         const Key l{int(Assignment::Kind::PartLevel), 0, 0, part}, m{int(Assignment::Kind::PartMute), 0, 0, part};
@@ -265,7 +273,7 @@ namespace oscairn
     void ControllerInput::send(const Key& k, bool rounded)
     {
         const auto range = ranges_.find(k);
-        if(range == ranges_.end()) return;
+        if(range == ranges_.end() || !range->second.writable) return;
         const auto& r = range->second;
         double v = std::clamp(r.minimum + values_[k] * (r.maximum - r.minimum), r.minimum, r.maximum);
         if(r.stepped) v = rounded ? std::round(v) : std::trunc(v);
@@ -281,7 +289,7 @@ namespace oscairn
     void ControllerInput::setPlain(const Key& k, double plain)
     {
         const auto range = ranges_.find(k);
-        if(range == ranges_.end()) return;
+        if(range == ranges_.end() || !range->second.writable) return;
         const auto& r = range->second;
         plain = std::clamp(plain, r.minimum, r.maximum);
         if(r.stepped) plain = std::trunc(plain);
@@ -327,7 +335,7 @@ namespace oscairn
         };
         // A relative target's CLAP modulation, heard at the next block; the Session sends the same when it plays the move.
         auto modulate = [&](const MacroTarget& m, double x) {
-            if(const auto r = ranges_.find({int(Assignment::Kind::Parameter), m.node, m.param, 0}); r != ranges_.end())
+            if(const auto r = ranges_.find({int(Assignment::Kind::Parameter), m.node, m.param, 0}); r != ranges_.end() && r->second.writable)
                 session_.graph_.queueModulation(m.node, m.param, x * (r->second.maximum - r->second.minimum));
         };
         Session::drive(macros_, written_, mappingScene_, control, value, current, apply, modulate);
@@ -419,12 +427,31 @@ namespace oscairn
         if(!action.control.empty()) { touched_ = action.control; ++touches_; }
         ++moves_;
         const auto& target = action.target;
-        const double v = action.value;
+        double v = action.value;
         switch(target.kind)
         {
         case Assignment::Kind::PartLevel: setFader(target.id, v, {}); break;
         case Assignment::Kind::PartMute: setFader(target.id, {}, v >= .5); break;
-        case Assignment::Kind::Parameter: values_[key(target)] = v; unapplied_.insert(key(target)); send(key(target)); break;
+        case Assignment::Kind::Parameter:
+        {
+            // A range's ends do not cross: a knob on the low end stops at the high end's value the app
+            // published with the page, as a drag and the dial do.
+            if(const auto high = rangeHigh(target))
+            {
+                const auto low = ranges_.find(key(target));
+                const Key topKey{int(Assignment::Kind::Parameter), target.node, *high, 0};
+                const auto top = ranges_.find(topKey);
+                const auto topValue = values_.find(topKey);
+                if(low != ranges_.end() && low->second.writable && top != ranges_.end() && topValue != values_.end() && low->second.maximum > low->second.minimum)
+                {
+                    const double plain = low->second.minimum + v * (low->second.maximum - low->second.minimum);
+                    const double highPlain = top->second.minimum + topValue->second * (top->second.maximum - top->second.minimum);
+                    v = std::clamp((std::min(plain, highPlain) - low->second.minimum) / (low->second.maximum - low->second.minimum), 0.0, 1.0);
+                }
+            }
+            values_[key(target)] = v; unapplied_.insert(key(target)); send(key(target));
+            break;
+        }
         case Assignment::Kind::Control: drive(target.id, v); unapplied_.insert(key(target)); break;
         case Assignment::Kind::Panic: session_.allNotesOff(); break; // here on the MIDI thread: two atomic flags, heard at the next block
         case Assignment::Kind::Scene:
@@ -582,7 +609,7 @@ namespace oscairn
             {
                 const auto info = session_.parameterInfo(id, param.id);
                 values[{int(Assignment::Kind::Parameter), id, param.id, 0}] = info.maximum > info.minimum ? (session_.parameter(id, param.id) - info.minimum) / (info.maximum - info.minimum) : 0;
-                if(!(info.flags & CLAP_PARAM_IS_READONLY)) ranges[{int(Assignment::Kind::Parameter), id, param.id, 0}] = {info.minimum, info.maximum, info.stepped};
+                ranges[{int(Assignment::Kind::Parameter), id, param.id, 0}] = {info.minimum, info.maximum, info.stepped, !(info.flags & CLAP_PARAM_IS_READONLY)};
             }
         std::map<uint32_t, uint8_t> slots;
         for(const auto& [part, slot] : session_.faderSlots_) if(session_.liveFader(part)) slots[part] = slot;

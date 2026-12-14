@@ -75,6 +75,9 @@ namespace oscairn
         struct Played { Assignment target; double value = 0; };
         // MIDI thread, under the lock.
         double value(const Assignment& target) const;
+        // The high end of the range a parameter is the low end of, as the app published it with the page
+        // (none: it is no range's low end).
+        std::optional<uint32_t> rangeHigh(const Assignment& target) const;
         void play(const ControllerMapping::Action& action);
         void setFader(uint32_t part, std::optional<double> level, std::optional<bool> mute);
         void send(const Key& parameter, bool rounded = false); // rounded: a stepped one switches halfway (a control's target), else truncated (an assignment's)
@@ -112,8 +115,10 @@ namespace oscairn
         std::vector<Scene> scenes_;             // for morphs and scene buttons
         std::set<uint32_t> liveScenes_;         // those selecting changes only live gains and parameters in, at once (liveScene)
         bool blending_ = false;                 // a control a blend drives does not morph meanwhile (Session::applyingScene_)
-        struct Range { double minimum = 0, maximum = 0; bool stepped = false; };
-        std::map<Key, Range> ranges_;           // each writable parameter's, for its plain value
+        // A parameter's range, and whether a control may write it (a read-only one is still read, as a
+        // range's high end).
+        struct Range { double minimum = 0, maximum = 0; bool stepped = false; bool writable = true; };
+        std::map<Key, Range> ranges_;           // each parameter's, for its plain value
         std::vector<Played> played_;            // for the control thread, in order
         std::map<Key, double> sent_;            // each parameter's plain value queued since the control thread took the moves
         std::set<Key> driven_;                  // those of them a control's target set (not an assignment's)
