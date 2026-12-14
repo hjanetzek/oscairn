@@ -109,9 +109,6 @@ fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, split: u64, l
 }
 
 /// Part Edit's own action on the top bar: Routing. (No part switcher: the owner, 2026-12-13, switches parts from Play or the Parts list.)
-pub fn bar_tools() -> Vec<crate::topbar::Tool> {
-    vec![crate::topbar::Tool::new("Routing")]
-}
 
 #[derive(Default)]
 pub struct Column {
@@ -133,15 +130,6 @@ pub enum Add {
     Plugin { node: u64, after: bool, plugin: crate::scan::Plugin },
     /// A send to a bus.
     Send(u64),
-}
-
-/// What a choice of a plugin tile's action menu does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act {
-    /// Its editor in the pane, with the dial.
-    Parameters,
-    MoveUp,
-    MoveDown,
 }
 
 impl Column {
@@ -180,20 +168,16 @@ impl Column {
         self.tiles.get(self.at)
     }
 
-    /// The chosen plugin's action menu, as the chain screen offers its actions: its parameters, and Move up and
-    /// Move down, greyed at the first and the last place of its chain. None for PART, a send and "+ Add".
-    pub fn tile_menu(&self) -> Option<(String, Vec<crate::menu::Item>, Vec<Act>)> {
-        let t = self.chosen().filter(|t| t.moves())?;
-        let item = |label: &str, id: usize, on: bool| {
-            let item = crate::menu::Item::choice(label, id);
-            if on { item } else { item.off() }
-        };
-        let items = vec![
-            crate::menu::Item::choice("Parameters", 0),
-            item("Move up", 1, t.index > 0),
-            item("Move down", 2, t.index + 1 < t.count),
-        ];
-        Some((t.name.clone(), items, vec![Act::Parameters, Act::MoveUp, Act::MoveDown]))
+    /// The bar's own actions: Routing, then Move up and Move down for the chosen plugin (#531), greyed at the ends
+    /// of its chain and on PART, a send and "+ Add". On the bar, so Confirm on a tile still opens its editor.
+    pub fn bar_tools(&self) -> Vec<crate::topbar::Tool> {
+        use crate::topbar::Tool;
+        let t = self.chosen().filter(|t| t.moves());
+        vec![
+            Tool::new("Routing"),
+            Tool { enabled: t.is_some_and(|t| t.index > 0), ..Tool::new("Move up") },
+            Tool { enabled: t.is_some_and(|t| t.index + 1 < t.count), ..Tool::new("Move down") },
+        ]
     }
 
     /// `parts.move` for the chosen plugin one place up or down its chain, as the chain screen sends it (with the

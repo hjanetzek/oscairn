@@ -100,51 +100,20 @@ impl App {
         }
     }
 
-    /// The chosen plugin's action menu, as the chain screen offers its actions: its parameters, Move up and
-    /// Move down (greyed where it cannot go).
-    fn edit_tile_menu(&mut self) {
-        let Some((title, items, acts)) = self.edit.tile_menu() else { return };
-        self.edit_acts = acts;
-        self.open_menu(self.screen, &title, items);
-    }
-
-    /// A choice of that menu: the dial into the pane, or the plugin moved one place (`parts.move`, then
-    /// `graph.commit`, as the chain screen moves it).
-    pub(super) fn edit_act_choice(&mut self, id: usize) {
-        let Some(act) = std::mem::take(&mut self.edit_acts).into_iter().nth(id) else { return };
-        match act {
-            crate::edit::Act::Parameters => {
-                self.edit.pane = true;
-                self.edit_show_chosen();
-            }
-            crate::edit::Act::MoveUp | crate::edit::Act::MoveDown => {
-                if let Some(params) = self.edit.move_params(act == crate::edit::Act::MoveDown) {
-                    self.send(Request::Chain(chain::Request::Edit), "parts.move", params);
-                    self.send(Request::Chain(chain::Request::Edit), "graph.commit", json!({}));
-                }
-            }
-        }
-    }
-
-    /// A tap on a tile: it is chosen and the column has the dial; a tap on the chosen plugin opens its
-    /// actions, and "+ Add" opens the insert effects.
+    /// A tap on a tile: it is chosen and the column has the dial; "+ Add" opens the insert effects.
     pub(super) fn edit_tap(&mut self, i: usize) {
         if i >= self.edit.tiles.len() {
             return;
         }
-        let again = self.edit.at == i;
         self.edit.go(i);
         self.edit.pane = false;
-        self.edit_enter_or_show(again);
+        self.edit_enter_or_show(false);
     }
 
     fn edit_enter_or_show(&mut self, enter: bool) {
         let Some(kind) = self.edit.chosen().map(|t| t.kind) else { return };
         if kind == Kind::Add {
             return self.edit_add_menu();
-        }
-        if enter && self.edit.chosen().is_some_and(|t| t.moves()) {
-            return self.edit_tile_menu();
         }
         if enter {
             self.edit.pane = true;
@@ -168,8 +137,16 @@ impl App {
         }
     }
 
-    /// The bar's own action of Part Edit: Routing, with the chosen plugin chosen there.
-    pub(super) fn edit_tool(&mut self, _: usize) {
+    /// The bar's own actions of Part Edit: Routing, with the chosen plugin chosen there; Move up and Move down, the
+    /// chosen plugin one place along its chain (`parts.move`, then `graph.commit`, as the chain screen moves it).
+    pub(super) fn edit_tool(&mut self, i: usize) {
+        if i > 0 {
+            if let Some(params) = self.edit.move_params(i == 2) {
+                self.send(Request::Chain(chain::Request::Edit), "parts.move", params);
+                self.send(Request::Chain(chain::Request::Edit), "graph.commit", json!({}));
+            }
+            return;
+        }
         self.routing.opened();
         if let Some(node) = self.edit.chosen().map(|t| t.node).filter(|&n| n != 0) {
             self.routing.choose_node(node);

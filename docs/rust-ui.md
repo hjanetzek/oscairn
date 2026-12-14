@@ -620,11 +620,10 @@ red square, the tile outlined in the danger color and "Off · silent" there. An 
 says only `enabled`, and every off plugin is drawn bypassed, which is what it does in a chain. PART and a send show
 the Part screen in the pane, a plugin its parameter page; "+ Add" opens the Add menu. The part opens with PART chosen
 and the dial in its settings; Back goes from the pane to the column (the dial then walks the tiles, the pane
-following), and from the column to where the part was opened from. On a plugin tile, Confirm (or a tap on the chosen
-tile) opens its actions: Parameters, which puts the dial in the pane, and Move up and Move down, which send
-`parts.move` (with the split and lane inside one) then `graph.commit` and keep the moved tile chosen; the first
-plugin's Move up and the last one's Move down are greyed, and PART, the sends and "+ Add" offer no move. A tap on
-another tile chooses it. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
+following, and Confirm goes back in), and from the column to where the part was opened from. The bar's Move up and
+Move down (in More where the bar folds) move the chosen plugin one place along its chain: `parts.move` (with the split
+and lane inside one) then `graph.commit`, the moved tile kept chosen; the first plugin's Move up and the last one's
+Move down are greyed, as both are on PART, the sends and "+ Add". A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
 to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
 (no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
 keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
