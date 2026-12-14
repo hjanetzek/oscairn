@@ -78,8 +78,9 @@ fn back_works_on_every_screen_by_touch_by_the_dial_and_by_the_devices_button() {
         (S::Mixer, S::Parts),
         (S::Controls, S::Parts),
         (S::Routing, S::Parts),
-        (S::Chain, S::Part),
-        (S::Sounds, S::Part),
+        // Back to the PART page (#531), a page of the parameter pages' renderer.
+        (S::Chain, S::Params),
+        (S::Sounds, S::Params),
         (S::Scene, S::Play),
         (S::Params, S::Chain),
     ];
@@ -287,10 +288,7 @@ fn pictures_of_every_screen_with_the_chrome() {
             shoot(&mut f, "play");
             ui.global::<crate::PlayState>().invoke_part_tapped(0);
             shoot(&mut f, "part");
-            shell::act(Action::End(1));
-            shell::act(Action::End(1));
-            shell::act(Action::Move { pane: None, by: -3 });
-            shell::act(Action::Confirm(None));
+            super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
             shoot(&mut f, "chain");
             shell::act(Action::Move { pane: None, by: 1 });
             shell::act(Action::Move { pane: None, by: 1 });
@@ -303,11 +301,8 @@ fn pictures_of_every_screen_with_the_chrome() {
             back(&mut f);
             back(&mut f);
             back(&mut f);
-            assert_eq!(ui.get_screen(), 4);
-            shell::act(Action::End(1));
-            shell::act(Action::End(1));
-            shell::act(Action::Move { pane: None, by: -3 });
-            shell::act(Action::Confirm(None));
+            assert_eq!(ui.get_screen(), 7, "the PART page");
+            super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
             shoot(&mut f, "sounds");
             back(&mut f);
             back(&mut f); // Part Edit's pane to its chain column (#531)
