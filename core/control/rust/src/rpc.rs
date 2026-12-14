@@ -521,6 +521,16 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             controls::controls(session, method, p)
         }
         "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
+        "graph.role" => {
+            fields(p, &["node", "role"])?;
+            let n = node(session, p.member("node"))?;
+            let role = match p.member("role") {
+                Some(Value::Null) => "",
+                r => string(r)?,
+            };
+            session.set_node_role(n, role).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "assignments.get"
         | "assignments.set"
         | "assignments.link"
@@ -770,7 +780,7 @@ fn graph_json(session: &mut Session) -> String {
             (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
@@ -779,6 +789,7 @@ fn graph_json(session: &mut Session) -> String {
             h.ports(false, ports),
             h.note_input_ports(),
             h.note_output_ports(),
+            session.node_role(id).map_or_else(|| "null".to_owned(), json::quote),
             revisions.get(&id).copied().unwrap_or(0),
         ));
     }

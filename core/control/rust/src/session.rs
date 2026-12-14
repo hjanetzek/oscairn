@@ -322,6 +322,8 @@ pub struct Session {
     controller: controller_input::ControllerInput,
     // The host's MIDI inputs (the host status's midiInputs).
     midi_inputs: Vec<parts::MidiEndpoint>,
+    // RFC 0016's node roles.
+    roles: BTreeMap<u32, String>,
 }
 
 /// The audio thread's Session.
@@ -486,6 +488,7 @@ impl Session {
             physical: assignments::Physical::default(),
             controller: controller_input::ControllerInput::default(),
             midi_inputs: Vec::new(),
+            roles: BTreeMap::new(),
             scenes: scenes::Scenes::default(),
             master_level: 1.0,
             master_pan: 0.0,
@@ -541,6 +544,7 @@ impl Session {
     fn drop_node(&mut self, node: u32) {
         self.graph.remove(node);
         self.nodes.remove(&node);
+        self.roles.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);
@@ -1063,6 +1067,29 @@ impl Session {
     pub fn transport_state(&self) -> TransportState {
         let s = &self.shared;
         TransportState { playing: s.status_playing.load(SeqCst), tempo: s.status_tempo.load(SeqCst), beat: s.status_beat.load(SeqCst) }
+    }
+
+    /// RFC 0016's node roles (parts.h's nodeRoles): one or none per node; the converter sets it, the musician may
+    /// change it.
+    pub const NODE_ROLES: [&'static str; 8] = ["insertion-a", "insertion-b", "part-eq", "reverb", "variation", "master-effect", "master-eq", "arpeggiator"];
+    /// A node's role, if it has one.
+    pub fn node_role(&self, node: u32) -> Option<&str> {
+        self.roles.get(&node).map(String::as_str)
+    }
+    /// Session::setNodeRole: empty clears it.
+    pub fn set_node_role(&mut self, node: u32, role: &str) -> Result<(), String> {
+        if !self.nodes.contains_key(&node) {
+            return Err("unknown node".to_owned());
+        }
+        if !role.is_empty() && !Self::NODE_ROLES.contains(&role) {
+            return Err("a node's role is insertion-a, insertion-b, part-eq, reverb, variation, master-effect, master-eq or arpeggiator".to_owned());
+        }
+        if role.is_empty() {
+            self.roles.remove(&node);
+        } else {
+            self.roles.insert(node, role.to_owned());
+        }
+        Ok(())
     }
 
     /// Session::polyAftertouch: the Performance's input.aftertouch, poly (true) or channel.
