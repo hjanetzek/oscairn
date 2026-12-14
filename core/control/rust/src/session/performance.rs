@@ -1,0 +1,793 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Saving a Performance and its info (performance.cpp's savePerformance, writeDocument, setPerformanceInfo and the
+//! helpers they call; library.cpp's contentHash, infoJson and infoSpan; package.cpp's bundleDigest; assets.cpp's
+//! Store::addRoot), ported function by function.
+//!
+//! shortcut: the document holds the sections the Rust Session has so far (nodes, wires, parts with chains, pads,
+//! the transport). Its other sections are written as the C++ writes them empty or at their defaults (mappings,
+//! scenes, the untouched list, controls, assignments, unlinked and momentary controls, the key, the master, input,
+//! splits, buses, sends, MIDI out, a part's key and Sound); each section writes its own when it is ported. A node
+//! with sound assets is refused: the asset store's libraries, which the document names, are not in the Rust layer yet.
+
+use super::{Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
+use crate::json;
+use oscairn_clap_host::state::{fs_error, Bundle};
+use oscairn_clap_host::Port;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_DOCUMENT: usize = 4 * 1024 * 1024;
+const MAX_AUDIO_CONNECTIONS: usize = 4096; // Graph::maxAudioConnections
+
+/// Where an item came from (control.h's Origin): an installed library's item, by its hash.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Origin {
+    pub library: String,
+    pub item: String,
+    pub hash: String,
+}
+
+/// A Performance's library info (control.h's PerformanceInfo).
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct PerformanceInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub color: String,
+    pub revision: String,
+    pub parent: String,
+    pub hash: String,
+    pub origin: Origin,
+    pub unsaved: bool,
+}
+
+/// One plugin build a Performance uses, by its digest, per platform (RFC 0006; Session::LockEntry).
+#[derive(Clone, PartialEq, Debug)]
+pub struct LockEntry {
+    pub format: String,
+    pub id: String,
+    pub version: String,
+    pub platform: String,
+    pub sha256: String,
+}
+
+/// A build's digest as last read, and when (Session::digests_).
+#[derive(Default)]
+struct Digest {
+    digest: String,
+    newest: Option<SystemTime>,
+    checked: Option<Instant>,
+}
+
+/// The Session's Performance state so far.
+#[derive(Default)]
+pub(super) struct State {
+    info: PerformanceInfo,
+    /// The folder the open Performance's saved files are in (openRoot_), as given.
+    open_root: Option<String>,
+    /// Whether this engine has opened or saved one (opened_), which reopenPerformance reads.
+    opened: bool,
+    /// What the documents loaded said of the builds of their plugins (lock_).
+    lock: Vec<LockEntry>,
+    digests: BTreeMap<String, Digest>,
+}
+
+fn bad(why: impl std::fmt::Display) -> String {
+    format!("Performance: {why}")
+}
+
+/// performance.cpp's quote: a string the document may hold, quoted.
+fn quote(s: &str) -> Result<String, String> {
+    if s.len() > 4096 || s.contains('\0') {
+        return Err(bad("invalid string"));
+    }
+    Ok(json::quote(s))
+}
+
+/// A number as std::to_chars writes it, shortest: fixed or scientific, whichever is shorter, fixed on a tie.
+pub fn numeric(value: f64) -> Result<String, String> {
+    if !value.is_finite() {
+        return Err(bad("nonfinite value"));
+    }
+    let fixed = format!("{value}");
+    let e = format!("{value:e}");
+    let (mantissa, exponent) = e.split_once('e').unwrap_or((&e, "0"));
+    let (sign, digits) = exponent.strip_prefix('-').map_or(("+", exponent), |d| ("-", d));
+    let scientific = format!("{mantissa}e{sign}{digits:0>2}");
+    Ok(if scientific.len() < fixed.len() { scientific } else { fixed })
+}
+
+fn join(values: &[String]) -> String {
+    format!("[{}]", values.join(","))
+}
+
+/// A fresh ID: 16 hex digits, at random.
+fn fresh() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded from the system's random source once a thread, then stepped; the hash of the clock mixes in.
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    format!("{:016x}", h.finish())
+}
+
+/// library.cpp's infoJson.
+fn info_json(info: &PerformanceInfo) -> String {
+    let tags: Vec<String> = info.tags.iter().map(|t| json::quote(t)).collect();
+    let o = &info.origin;
+    let origin = if o.library.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(r#"{{"library":{},"item":{},"hash":{}}}"#, json::quote(&o.library), json::quote(&o.item), json::quote(&o.hash))
+    };
+    format!(
+        r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"revision":{},"parent":{},"hash":{},"origin":{origin}}}"#,
+        json::quote(&info.id),
+        json::quote(&info.name),
+        json::quote(&info.description),
+        join(&tags),
+        json::quote(&info.color),
+        json::quote(&info.revision),
+        json::quote(&info.parent),
+        json::quote(&info.hash)
+    )
+}
+
+/// library.cpp's infoSpan: the top-level info object, by its key, from its opening brace to just past its matching
+/// one, outside strings.
+pub fn info_span(text: &[u8]) -> Option<(usize, usize)> {
+    const KEY: &[u8] = b",\"info\":{";
+    let key = text.windows(KEY.len()).position(|w| w == KEY)?;
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for (at, &c) in text.iter().enumerate().skip(key + 8) {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => quoted = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((key + 8, at + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// assets::sha256File.
+pub fn sha256_file(file: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    let failed = || format!("cannot read {}", file.display());
+    let mut f = std::fs::File::open(file).map_err(|_| failed())?;
+    let mut s = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buffer).map_err(|_| failed())?;
+        if n == 0 {
+            break;
+        }
+        s.update(buffer.get(..n).unwrap_or_default());
+    }
+    Ok(s.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Every entry under `root`, its folders' contents after them, links not followed (recursive_directory_iterator).
+fn walk(root: &Path, each: &mut dyn FnMut(&Path, &std::fs::FileType) -> Result<(), String>) -> Result<(), String> {
+    let list = std::fs::read_dir(root).map_err(|e| fs_error("directory_iterator::directory_iterator", &e, &[root]).message)?;
+    for entry in list {
+        let entry = entry.map_err(|e| fs_error("directory_iterator::operator++", &e, &[root]).message)?;
+        let (path, kind) = (entry.path(), entry.file_type().map_err(|e| e.to_string())?);
+        each(&path, &kind)?;
+        if kind.is_dir() {
+            walk(&path, each)?;
+        }
+    }
+    Ok(())
+}
+
+/// The regular files under `root`, as paths relative to it, in std::filesystem::path's order (by component).
+fn files_under(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    if root.is_dir() {
+        walk(root, &mut |path, kind| {
+            if kind.is_file() {
+                files.push(path.strip_prefix(root).unwrap_or(path).to_path_buf());
+            }
+            Ok(())
+        })?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// library.cpp's contentHash: the document, then each file of the plugins' state with its SHA-256.
+fn content_hash(document: &str, nodes: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    let mut summary = format!("{document}\n");
+    for f in files_under(nodes)? {
+        let generic = f.to_string_lossy().replace('\\', "/");
+        summary += &format!("{generic} {}\n", sha256_file(&nodes.join(&f))?);
+    }
+    Ok(sha2::Sha256::digest(summary.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// performance.cpp's validateTree: at most 65,536 files and 16 GiB, no links, nothing but files and folders.
+fn validate_tree(root: &Path) -> Result<(), String> {
+    let (mut files, mut bytes) = (0usize, 0u64);
+    walk(root, &mut |path, kind| {
+        files += 1;
+        if files > 65536 || kind.is_symlink() || (!kind.is_dir() && !kind.is_file()) {
+            return Err(bad("invalid or oversized asset tree"));
+        }
+        if kind.is_file() {
+            let n = std::fs::metadata(path).map_err(|e| fs_error("file_size", &e, &[path]).message)?.len();
+            if n > (16u64 << 30) - bytes {
+                return Err(bad("assets exceed 16 GiB"));
+            }
+            bytes += n;
+        }
+        Ok(())
+    })
+}
+
+/// package.cpp's hidden: a path with a part named from a dot.
+fn hidden(relative: &Path) -> bool {
+    relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+}
+
+/// package.cpp's bundleDigest: a file's SHA-256; a folder's over its files' paths and theirs, hidden ones left out.
+fn bundle_digest(build: &Path) -> Result<String, String> {
+    use sha2::Digest;
+    if build.is_file() {
+        return sha256_file(build);
+    }
+    let mut files = Vec::new();
+    walk(build, &mut |path, kind| {
+        let relative = path.strip_prefix(build).unwrap_or(path).to_path_buf();
+        if kind.is_symlink() {
+            return Err(format!("a link in a plugin build: {}", path.display()));
+        }
+        if kind.is_file() && !hidden(&relative) {
+            files.push(relative);
+        }
+        Ok(())
+    })?;
+    files.sort();
+    let mut lines = String::new();
+    for f in files {
+        lines += &format!("{}\n{}\n", f.to_string_lossy().replace('\\', "/"), sha256_file(&build.join(&f))?);
+    }
+    Ok(sha2::Sha256::digest(lines.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The newest write to `path`, or to anything in its bundle.
+fn newest(path: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if path.is_dir() {
+        let _ = walk(path, &mut |p, _| {
+            if let Ok(t) = std::fs::symlink_metadata(p).and_then(|m| m.modified()) {
+                newest = newest.max(Some(t));
+            }
+            Ok(())
+        });
+    }
+    newest
+}
+
+/// performance.cpp's lv2Path.
+fn lv2_path(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e == "lv2")
+}
+
+/// The port list a node's entry holds.
+fn ports(list: &[Port]) -> String {
+    let items: Vec<String> = list.iter().map(|p| format!(r#"{{"id":{},"channels":{},"flags":{}}}"#, p.id, p.channels, p.flags)).collect();
+    join(&items)
+}
+
+/// performance.cpp's checkInfo: a name, description, tags and color the library can hold.
+fn check_info(info: &PerformanceInfo) -> Result<(), String> {
+    let color = info.color.is_empty() || (info.color.len() == 7 && info.color.starts_with('#') && info.color.bytes().skip(1).all(|c| c.is_ascii_hexdigit()));
+    if info.name.len() > 256
+        || info.description.len() > 4096
+        || info.tags.len() > 32
+        || info.tags.iter().any(|t| t.is_empty() || t.len() > 64 || t.contains('\0'))
+        || info.name.contains('\0')
+        || info.description.contains('\0')
+        || !color
+    {
+        return Err(bad("invalid info"));
+    }
+    Ok(())
+}
+
+/// The data folder's sound asset store (assets.cpp's defaultRoot).
+fn assets_root() -> Result<PathBuf, String> {
+    Ok(crate::files::data_home()?.join("assets"))
+}
+
+/// fs::absolute(path).lexically_normal().
+fn normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let mut out = PathBuf::new();
+    for c in absolute.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// assets.cpp's escape: a folder in roots.tsv, with '%', tab and line breaks escaped.
+fn escape(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '%' => "%25".to_owned(),
+            '\t' => "%09".to_owned(),
+            '\n' => "%0A".to_owned(),
+            '\r' => "%0D".to_owned(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        if c == b'%' && i + 2 < b.len() {
+            let n = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).map_or(0, |h| {
+                // strtol: the hex digits it reads from the start, 0 when none
+                let digits: String = h.chars().take_while(char::is_ascii_hexdigit).collect();
+                u8::from_str_radix(&digits, 16).unwrap_or(0)
+            });
+            out.push(n);
+            i += 3;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn plain(s: &str) -> bool {
+    !s.contains(['\t', '\n', '\r', '\0'])
+}
+
+/// assets.cpp's RegistryLock: engines in several processes may share one store, so registry changes re-read it
+/// under this exclusive lock. Held until dropped.
+fn registry_lock(root: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(root).map_err(|e| fs_error("create_directories", &e, &[root]).message)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(root.join(".lock")).map_err(|_| format!("cannot lock the sound asset registry in {}", root.display()))?;
+    file.lock().map_err(|_| "cannot lock the sound asset registry".to_owned())?;
+    Ok(file)
+}
+
+/// A sound asset a node's saved state names (assets::Ref).
+pub struct AssetRef {
+    pub library: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+/// assets.cpp's Store::addRoot: `folder` is a root for garbage collection, what it uses kept installed.
+fn add_root(folder: &Path, references: &[AssetRef]) -> Result<(), String> {
+    let root = assets_root()?;
+    let _registry = registry_lock(&root)?;
+    let mut all: BTreeMap<PathBuf, Vec<(String, String, String)>> = BTreeMap::new();
+    // Store::roots.
+    if let Ok(text) = std::fs::read(root.join("roots.tsv")) {
+        for line in String::from_utf8_lossy(&text).split('\n') {
+            let mut fields = line.splitn(4, '\t');
+            let Some(folder) = fields.next().filter(|f| !f.is_empty()) else { continue };
+            let refs = all.entry(PathBuf::from(unescape(folder))).or_default();
+            if let (Some(library), Some(sha256), Some(path)) = (fields.next(), fields.next(), fields.next()) {
+                refs.push((library.to_owned(), sha256.to_owned(), path.to_owned()));
+            }
+        }
+    }
+    let at = normal(folder);
+    all.insert(at.clone(), references.iter().map(|r| (r.library.clone(), r.sha256.clone(), r.path.clone())).collect());
+    let mut text = String::new();
+    for (f, refs) in &all {
+        if *f != at && !f.exists() && f.parent().is_some_and(Path::exists) {
+            continue; // deleted, not away
+        }
+        let name = escape(&f.to_string_lossy());
+        if refs.is_empty() {
+            text += &format!("{name}\n");
+        }
+        for (library, sha256, path) in refs {
+            if plain(library) && plain(sha256) && plain(path) {
+                text += &format!("{name}\t{library}\t{sha256}\t{path}\n");
+            }
+        }
+    }
+    crate::files::write_atomically(&root.join("roots.tsv"), &text)
+}
+
+impl Session {
+    /// Session::performanceInfo: the open Performance's info, and whether what is open is not what was saved.
+    pub fn performance_info(&self) -> PerformanceInfo {
+        PerformanceInfo { unsaved: self.unsaved(), ..self.performance.info.clone() }
+    }
+
+    /// Session::setPerformanceInfo: its name, description, tags and color; the ID, revisions and origin stay.
+    pub fn set_performance_info(&mut self, info: &PerformanceInfo) -> Result<(), String> {
+        check_info(info)?;
+        let now = &self.performance.info;
+        if info.name != now.name || info.description != now.description || info.tags != now.tags || info.color != now.color {
+            self.saved = u64::MAX; // no state is saved now, until a save writes it
+        }
+        let now = &mut self.performance.info;
+        (now.name, now.description, now.tags, now.color) = (info.name.clone(), info.description.clone(), info.tags.clone(), info.color.clone());
+        Ok(())
+    }
+
+    /// Session::savePerformance: the open Performance into a new folder, `directory`, written whole.
+    pub fn save_performance(&mut self, directory: &str) -> Result<(), String> {
+        let (info, assets) = self.write_document(directory, self.performance.info.clone())?;
+        self.performance.info = info;
+        self.mark_saved();
+        // A root for garbage collection (RFC 0009 step 4): what it uses stays installed.
+        add_root(Path::new(directory), &assets)?;
+        self.remember();
+        self.performance.open_root = Some(directory.to_owned()); // the open Performance's saved files are now here
+        Ok(())
+    }
+
+    /// Session::remember: this engine has opened or saved one. shortcut: no last.json yet (reopenPerformance names it),
+    /// so nothing is written, as in a C++ engine that has not reopened one.
+    fn remember(&mut self) {
+        self.performance.opened = true;
+    }
+
+    /// Session::lockPlugin: a plugin into a lock being written: this platform's build by its digest (once per build)
+    /// where it loaded, else what the documents loaded said; other platforms' builds as they said.
+    fn lock_plugin(&mut self, lock: &mut Vec<LockEntry>, format: &str, id: &str, version: &str, path: &str, stand_in: bool) {
+        if lock.iter().any(|l| l.format == format && l.id == id && l.version == version) {
+            return;
+        }
+        let here = oscairn_package::rules::platform();
+        let digest = if stand_in { String::new() } else { self.build_digest(path, true) };
+        for l in &self.performance.lock {
+            if l.format == format && l.id == id && l.version == version && (l.platform != here || digest.is_empty()) {
+                lock.push(l.clone());
+            }
+        }
+        if !digest.is_empty() {
+            lock.push(LockEntry { format: format.into(), id: id.into(), version: version.into(), platform: here, sha256: digest });
+        }
+    }
+
+    /// Session::buildDigest: a build's digest, read again once it is rebuilt (or, `fresh`, whenever asked), at most once
+    /// a second otherwise; empty when it is not there or cannot be read.
+    fn build_digest(&mut self, path: &str, fresh: bool) -> String {
+        let known = self.performance.digests.entry(path.to_owned()).or_default();
+        let now = Instant::now();
+        if !fresh && !known.digest.is_empty() && known.checked.is_some_and(|c| now - c < Duration::from_secs(1)) {
+            return known.digest.clone();
+        }
+        known.checked = Some(now);
+        let at = Path::new(path);
+        if !at.exists() {
+            known.digest.clear();
+            return String::new();
+        }
+        let newest = newest(at);
+        if known.digest.is_empty() || known.newest != newest {
+            known.newest = newest;
+            known.digest = bundle_digest(at).unwrap_or_default();
+        }
+        known.digest.clone()
+    }
+
+    /// Session::writeDocument for a Performance: performance.json and its plugins' saved state, in a new folder
+    /// published whole; the info it was saved with, and the sound assets it names.
+    fn write_document(&mut self, directory: &str, mut info: PerformanceInfo) -> Result<(PerformanceInfo, Vec<AssetRef>), String> {
+        if self.staged {
+            return Err(bad("commit staged graph edits before saving"));
+        }
+        self.service();
+        if !self.pending.is_empty() {
+            return Err(bad("parameter edits are still pending; retry after processing"));
+        }
+        if self.graph.nodes().count() > 256 || self.graph.note_connections().len() > 4096 {
+            return Err(bad("graph exceeds Performance limits"));
+        }
+        if directory.contains('\0') {
+            return Err("Invalid state directory".into()); // state_files::Bundle's
+        }
+        let bundle = Bundle::new(directory).map_err(|f| f.message)?;
+        let nodes_folder = bundle.temporary.join("nodes");
+        std::fs::create_dir(&nodes_folder).map_err(|e| fs_error("create_directory", &e, &[&nodes_folder]).message)?;
+        let mut keys: BTreeMap<u32, String> = BTreeMap::from([(GRAPH_INPUT, "input".to_owned()), (GRAPH_OUTPUT, "output".to_owned())]);
+        let ids: Vec<u32> = self.graph.nodes().map(|(id, _)| id).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            keys.insert(id, format!("node-{}", i + 1));
+        }
+        let key = |keys: &BTreeMap<u32, String>, n: u32| keys.get(&n).cloned().ok_or_else(|| "map::at:  key not found".to_owned());
+        let (mut nodes, mut lock, mut assets) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in &ids {
+            let Some(host) = self.graph.node(id).map(|n| n.host.clone()) else { continue };
+            let k = key(&keys, id)?;
+            let name = self.nodes.get(&id).cloned().unwrap_or_default();
+            let (plugin_id, version, path) =
+                host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
+            // shortcut: no shared engines or Sounds yet, so each node saves its own snapshot and is its own engine.
+            if let Err(e) = host.save_snapshot(&nodes_folder.join(&k).to_string_lossy()) {
+                return Err(bad(format!("cannot save {name} ({plugin_id}): {}", e.message)));
+            }
+            // Sound assets are dependencies (RFC 0009): references, never the files. Asked after saving.
+            let dependencies = host.asset_dependencies().map_err(|f| f.message)?;
+            if !dependencies.is_empty() {
+                return Err(bad(format!("{name} uses sound assets, which the Rust control layer does not save yet")));
+            }
+            let mut listed = Vec::new();
+            for (library, path, sha256, optional) in dependencies {
+                listed.push(format!(
+                    r#"{{"library":{},"path":{},"sha256":{}{}}}"#,
+                    quote(&library)?,
+                    quote(&path)?,
+                    quote(&sha256)?,
+                    if optional { r#","optional":true"# } else { "" }
+                ));
+                assets.push(AssetRef { library, path, sha256 });
+            }
+            let format = if lv2_path(&path) { "lv2" } else { "clap" };
+            // shortcut: no stand-ins yet, so every node's plugin loaded (failure() is empty).
+            self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, false);
+            nodes.push(format!(
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true,"sound":null}}"#,
+                quote(&k)?,
+                quote(&name)?,
+                quote(format)?,
+                quote(&plugin_id)?,
+                quote(&version)?,
+                quote(&path)?,
+                quote(&k)?,
+                host.ports(true, ports),
+                host.ports(false, ports),
+                host.note_input_ports(),
+                host.note_output_ports(),
+                join(&listed)
+            ));
+        }
+        // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
+        if self.wires.len() > MAX_AUDIO_CONNECTIONS || self.parts.len() > 256 {
+            return Err(bad("wires or parts exceed Performance limits"));
+        }
+        let mut wires = Vec::new();
+        for w in &self.wires {
+            wires.push(wire_text(w, &keys)?);
+        }
+        let mut parts = Vec::new();
+        for p in &self.parts {
+            parts.push(part_text(p, &keys)?);
+        }
+        // RFC 0021: the library's info; the ID is made at the first save and kept by every later one.
+        if info.id.is_empty() {
+            info.id = fresh();
+        }
+        // A new revision at every save, its parent the one it was saved over.
+        info.parent = std::mem::replace(&mut info.revision, fresh());
+        if info.name.is_empty() {
+            // fs::path::stem: none for a folder written with a slash at its end.
+            let given = Path::new(directory);
+            let named = !(directory.ends_with('/') || (cfg!(windows) && directory.ends_with('\\')));
+            info.name = given.file_stem().filter(|_| named).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+        let locked: Vec<String> = lock
+            .iter()
+            .map(|l| {
+                format!(
+                    r#"{{"format":{},"id":{},"version":{},"platform":{},"sha256":{}}}"#,
+                    json::quote(&l.format),
+                    json::quote(&l.id),
+                    json::quote(&l.version),
+                    json::quote(&l.platform),
+                    json::quote(&l.sha256)
+                )
+            })
+            .collect();
+        let pads = &self.pads;
+        let mut banks = Vec::new();
+        for bank in &pads.banks {
+            let mut list = Vec::new();
+            for a in bank {
+                let pressure = ["none", "poly", "channel"].get(usize::from(a.pressure)).copied().unwrap_or("none");
+                list.push(format!(r#"{{"note":{},"channel":{},"velocity":{},"pressure":"{pressure}"}}"#, a.note, a.channel, numeric(a.velocity)?));
+            }
+            banks.push(join(&list));
+        }
+        let source = if self.clock_source() == crate::transport::ClockSource::Internal { "internal" } else { "midi" };
+        // shortcut: the default audio layout only (no audio.set layouts in the Rust layer yet), whose outputs have no flags.
+        let outputs: Vec<String> = self.graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+        let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
+        // shortcut: the sections the Rust Session does not hold yet, as the C++ writes them empty or at their defaults.
+        let tail = format!(
+            r#","libraries":[],"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":[],"pads":{{"bank":{},"banks":{}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{{"level":1,"pan":0}},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{{"plugins":{}}}}}"#,
+            numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
+            json::quote(source),
+            join(&outputs),
+            join(&nodes),
+            join(&wires),
+            join(&parts),
+            pads.bank,
+            join(&banks),
+            join(&locked)
+        ) + "\n";
+        info.hash = content_hash(&format!("{head}{tail}"), &nodes_folder)?;
+        let out = format!("{head}{}{tail}", info_json(&info));
+        if out.len() > MAX_DOCUMENT {
+            return Err(bad("manifest exceeds size limit"));
+        }
+        if let Some(error) = json::preflight(out.as_bytes(), 32) {
+            return Err(bad(error));
+        }
+        oscairn_clap_host::state::write(&bundle.temporary.join("performance.json"), out.as_bytes()).map_err(|f| f.message)?;
+        validate_tree(&bundle.temporary)?;
+        bundle.publish().map_err(|f| f.message)?;
+        Ok((info, assets))
+    }
+}
+
+/// A wire's entry (writeDocument's), its ends by node key.
+fn wire_text(w: &Wire, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    let key = |n: u32| keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned()).and_then(|k| quote(k));
+    let pairs: Vec<String> = w.channels.iter().map(|(a, b)| format!("[{a},{b}]")).collect();
+    let owner = if w.owner == WireOwner::Part { format!(r#""part","part":{}"#, w.part) } else { r#""user""#.to_owned() };
+    Ok(format!(
+        r#"{{"kind":{},"owner":{owner},"from":{},"to":{},"fromPort":{},"toPort":{},"channels":{},"level":{},"pan":{},"mute":{},"solo":{},"zones":{},"send":{},"split":{},"lane":{},"fader":{},"enabled":{}}}"#,
+        if w.kind == WireKind::Audio { r#""audio""# } else { r#""notes""# },
+        key(w.from)?,
+        key(w.to)?,
+        w.from_port,
+        w.to_port,
+        join(&pairs),
+        numeric(w.level)?,
+        numeric(w.pan)?,
+        w.mute,
+        w.solo,
+        zones_text(&w.zones)?,
+        w.send,
+        w.split,
+        w.lane,
+        w.fader,
+        w.enabled
+    ))
+}
+
+/// performance.cpp's zonesText.
+fn zones_text(zones: &[super::NoteZone]) -> Result<String, String> {
+    let mut out = Vec::new();
+    for z in zones {
+        out.push(format!(
+            r#"{{"keys":[{},{}],"velocities":[{},{}],"channels":{},"transpose":{},"curve":{},"fixedVelocity":{}}}"#,
+            z.low_key,
+            z.high_key,
+            numeric(z.low_velocity)?,
+            numeric(z.high_velocity)?,
+            z.channels,
+            z.transpose,
+            numeric(z.curve)?,
+            numeric(z.fixed_velocity)?
+        ));
+    }
+    Ok(join(&out))
+}
+
+/// A part's entry (writeDocument's), its chain by node key.
+fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    let mut chain = Vec::new();
+    for &n in &p.chain {
+        chain.push(if n & SPLIT_MARK != 0 {
+            format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK)
+        } else {
+            quote(keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned())?)?
+        });
+    }
+    let i = &p.input;
+    let kind = match i.kind {
+        super::InputKind::Notes => "notes",
+        super::InputKind::Audio => "audio",
+        super::InputKind::Bus => "bus",
+        super::InputKind::None => "none",
+    };
+    let mut devices = Vec::new();
+    for r in &i.devices {
+        let name = |names: &[&'static str], n: usize| names.get(n).copied().unwrap_or_default();
+        devices.push(format!(
+            r#"{{"kind":"{}","port":{},"pattern":{},"match":"{}"}}"#,
+            name(&super::DEVICE_RULE_KINDS, r.kind),
+            r.port,
+            quote(&r.pattern)?,
+            name(&super::DEVICE_MATCHES, r.matching)
+        ));
+    }
+    // shortcut: no splits, buses, sends, MIDI out, part keys or Sounds yet: written as the C++ writes them unset.
+    Ok(format!(
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":null,"from":null}}"#,
+        p.id,
+        quote(&p.name)?,
+        i.port,
+        zones_text(&i.zones)?,
+        join(&devices),
+        i.max_notes,
+        i.reserve,
+        i.priority,
+        super::pedals_json(i.pedals, i.functions),
+        join(&chain),
+        p.output,
+        numeric(p.level)?,
+        numeric(p.pan)?,
+        p.mute,
+        p.solo
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_as_to_chars_writes_them() {
+        // Each as libc++'s std::to_chars(double) wrote it.
+        for (value, text) in [
+            (1.0, "1"),
+            (0.25, "0.25"),
+            (120.0, "120"),
+            (-0.0, "-0"),
+            (100000.0, "1e+05"),
+            (12345.0, "12345"),
+            (1e21, "1e+21"),
+            (1e-7, "1e-07"),
+            (0.0001, "1e-04"),
+            (1e15, "1e+15"),
+            (123e20, "1.23e+22"),
+            (1.5e-10, "1.5e-10"),
+            (123456789012.0, "123456789012"),
+            (0.1 + 0.2, "0.30000000000000004"),
+        ] {
+            assert_eq!(numeric(value).ok().as_deref(), Some(text), "{value}");
+        }
+        assert!(numeric(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn the_info_block_is_found_outside_strings() {
+        let text = br#"{"format":"x","info":{"id":"a}{","origin":{"library":"b"}},"rest":{}}"#;
+        let (from, to) = info_span(text).unwrap_or_default();
+        assert_eq!(text.get(from..to), Some(&br#"{"id":"a}{","origin":{"library":"b"}}"#[..]));
+        assert_eq!(info_span(br#"{"info":{}}"#), None); // not after a comma: not the top-level block written
+    }
+
+    #[test]
+    fn roots_escape_and_back() {
+        let folder = "a%b\tc\nd\re";
+        assert_eq!(escape(folder), "a%25b%09c%0Ad%0De");
+        assert_eq!(unescape(&escape(folder)), folder);
+    }
+}

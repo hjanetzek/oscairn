@@ -14,7 +14,8 @@ pub mod plugin_discovery;
 pub mod services;
 mod more;
 mod queue;
-mod state;
+/// StateFiles.h's bundle, published whole, and std::filesystem's error text, for the control layer's saves too.
+pub mod state;
 mod window;
 
 use bindings::*;

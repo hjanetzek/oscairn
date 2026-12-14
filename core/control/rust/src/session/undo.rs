@@ -8,7 +8,7 @@
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, pads, nodes). Scenes, the
 //! untouched list, controls (macros), assignments, unlinked and momentary controls, parameter mappings, off plugins,
 //! the key, the master, node roles, poly aftertouch and `input.controls` join it with their sections, as do Quiet and
-//! Together (scenes, controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
+//! Together (scenes, controls, Sounds) and markEdited (parts from Sounds).
 
 use super::{Part, PadMap, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::Hosted;
@@ -51,11 +51,12 @@ pub(super) struct Step {
     from: f64,
     to: f64,
     changes: Vec<ParameterChange>, // undone last to first
+    serial: u64,                   // the state it leaves (Session::state)
 }
 
 impl Step {
     fn new(label: String, key: String) -> Step {
-        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new() }
+        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new(), serial: 0 }
     }
 }
 
@@ -146,7 +147,28 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.mergeable = false;
+        self.serial += 1;
+        (self.floor, self.saved) = (self.serial, self.serial);
         self.baseline = Some(Arc::new(self.model()));
+    }
+
+    /// Session::state: the serial of what is there now, the last step's, or the floor with none left to undo.
+    fn state(&self) -> u64 {
+        self.undo.last().map_or(self.floor, |s| s.serial)
+    }
+
+    /// Session::markSaved: a save or an open. What is there now is saved, and the next edit is a step of its own, so
+    /// undoing it comes back to here.
+    pub(super) fn mark_saved(&mut self) {
+        self.record();
+        self.saved = self.state();
+        self.mergeable = false;
+    }
+
+    /// Session::unsaved: whether what is there now is not what was last saved.
+    // shortcut: no audition yet, whose own history it would read.
+    pub fn unsaved(&self) -> bool {
+        self.state() != self.saved
     }
 
     /// Session::push: a step, merged into the last when they change the same thing within the merge window.
@@ -165,21 +187,25 @@ impl Session {
                         last.to = step.to;
                     }
                     last.when = step.when;
+                    self.serial += 1;
+                    last.serial = self.serial;
                     self.redo.clear();
                     return;
                 }
             }
         }
+        self.serial += 1;
+        step.serial = self.serial;
         self.undo.push(step);
         if self.undo.len() > HISTORY_DEPTH {
-            self.undo.remove(0); // its held nodes go with it
+            self.floor = self.undo.remove(0).serial; // its held nodes go with it
         }
         self.redo.clear();
         self.mergeable = true;
         // Every step before a removal still holds the removed plugin, so count the plugins the whole history holds
         // that the graph no longer has, and drop the oldest steps past the limit.
         while self.undo.len() > 1 && self.held() > MAX_HELD_PLUGINS {
-            self.undo.remove(0);
+            self.floor = self.undo.remove(0).serial;
         }
     }
     fn held(&self) -> usize {
