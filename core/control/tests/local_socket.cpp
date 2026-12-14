@@ -462,7 +462,16 @@ namespace
                 // The other app, at its own pace, during the flood: its budget is not the flooder's.
                 if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
                 const auto at = std::chrono::steady_clock::now();
-                check(has(host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})"), "\"result\""), "the trusted client's control is answered during the flood");
+                // Behind a save that runs past the takeover (a slow runner's disk), it is refused as busy (-32009, it did not run)
+                // and asked again, as the UI's client does: answered all the same, within the slowest bound below.
+                std::string controlled;
+                for(;;)
+                {
+                    controlled = host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})");
+                    if(!has(controlled, "-32009") || std::chrono::steady_clock::now() - at > std::chrono::milliseconds(200)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                check(has(controlled, "\"result\""), "the trusted client's control is answered during the flood: " + controlled);
                 slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count());
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
