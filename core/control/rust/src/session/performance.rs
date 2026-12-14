@@ -510,7 +510,7 @@ impl Session {
         if self.staged {
             return Err(bad("commit staged graph edits before saving"));
         }
-        self.service();
+        self.service()?; // as the C++ throws out of it
         if !self.pending.is_empty() {
             return Err(bad("parameter edits are still pending; retry after processing"));
         }
