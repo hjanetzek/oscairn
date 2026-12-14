@@ -744,8 +744,9 @@ it. The server relays; it never interprets an action. These methods exist only o
 transport (other transports answer "Method not found"), and are not in `session.hello`'s
 capabilities.
 
-- `apps.connect {app, permissions?}` makes a connection for the app named (1 to 128 letters,
-  digits, `.`, `-` and `_`) and answers `{app, connection}` with the other end of it as a descriptor riding
+- `apps.connect {app, permissions?}` makes a connection for the app named (its ID, by the
+  package rule: 1 to 64 letters, digits, `.`, `-` and `_`, beginning with a letter or digit and
+  not ending in `.`) and answers `{app, connection}` with the other end of it as a descriptor riding
   on the reply (`SCM_RIGHTS`); `LocalClient::takeDescriptor()` gives it, close-on-exec. The
   caller becomes the app's *host* (the shell), and the connection the app's *main* one, held to
   `permissions` (below; none when left out), which the shell takes from the app's manifest. On

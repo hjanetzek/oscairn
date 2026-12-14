@@ -72,9 +72,17 @@ pub struct Manifest {
     pub maximum: u64,
 }
 
-/// 1 to 128 letters, digits, dots, hyphens and underscores: an app's ID, an action, a permission.
+/// 1 to 128 letters, digits, dots, hyphens and underscores: an action, a permission.
 fn named(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+}
+
+/// An app's ID, which names its data folder, log and cgroup: the package rule (core/package/rust/src/rules.rs's
+/// `plain_id`), 1 to 64 letters, digits, dots, hyphens and underscores, starting with a letter or digit and not ending in
+/// a dot, so never `.`, `..` or a hidden name.
+fn app_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s)
 }
 
 /// This build's platform, as package builds are named (core/package/rust/src/rules.rs).
@@ -114,7 +122,7 @@ pub fn read(folder: &Path) -> Result<Manifest, String> {
     if doc["format"] != "oscairn.app" || doc["version"] != 1 {
         return Err("app.json is not a version 1 app manifest".into());
     }
-    let id = doc["id"].as_str().filter(|s| named(s)).ok_or("an app's id is 1 to 128 letters, digits, dots, hyphens and underscores")?;
+    let id = doc["id"].as_str().filter(|s| app_id(s)).ok_or("an app's id is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot")?;
     let name = doc["name"].as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 64).ok_or("an app's name is 1 to 64 characters")?;
     let mut m = Manifest { id: id.into(), name: name.into(), version: doc["appVersion"].as_str().unwrap_or_default().chars().take(64).collect(), folder: folder.into(), ..Default::default() };
     if let Some(path) = doc["builds"][platform()].as_str().filter(|p| !p.is_empty()) {
@@ -142,7 +150,7 @@ pub fn read(folder: &Path) -> Result<Manifest, String> {
 }
 
 /// The apps in `folder`'s subfolders that hold an `app.json`, by ID; one that cannot be read is left out and said on
-/// stderr. An ID found twice keeps the first folder (by name).
+/// stderr. An ID found twice, in any case, keeps the first folder (by name).
 pub fn find(folder: &Path) -> Vec<Manifest> {
     let Ok(entries) = std::fs::read_dir(folder) else { return vec![] };
     let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.join("app.json").is_file()).collect();
@@ -150,7 +158,8 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     let mut out: Vec<Manifest> = Vec::new();
     for dir in dirs.into_iter().take(1024) {
         match read(&dir) {
-            Ok(m) if !out.iter().any(|o| o.id == m.id) => out.push(m),
+            // In any case: a volume that ignores case (macOS's) gives two such IDs one data folder.
+            Ok(m) if !out.iter().any(|o| o.id.eq_ignore_ascii_case(&m.id)) => out.push(m),
             Ok(m) => eprintln!("oscairn-ui: the app {} in {} is there already", m.id, dir.display()),
             Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", dir.display()),
         }
@@ -208,7 +217,7 @@ impl Registry {
         let doc = file.as_ref().filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() <= MAX_MANIFEST)).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
         if let Some(map) = doc.as_ref().and_then(|d| d["defaults"].as_object()) {
             for (action, app) in map.iter().take(1024) {
-                if let Some(app) = app.as_str().filter(|a| named(a) && named(action)) {
+                if let Some(app) = app.as_str().filter(|a| app_id(a) && named(action)) {
                     defaults.insert(action.clone(), app.to_string());
                 }
             }
@@ -438,6 +447,16 @@ mod tests {
     }
 
     #[test]
+    fn an_id_found_twice_in_any_case_keeps_the_first_folder() {
+        let root = temp("twice");
+        app(&root, "a", setlist_app("com.example.gig", "Gig"));
+        app(&root, "b", setlist_app("COM.Example.Gig", "Other"));
+        let found = find(&root);
+        assert_eq!(found.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Gig"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_hostile_manifest_is_refused_and_never_panics() {
         let root = temp("hostile");
         let base = setlist_app("com.example.x", "X");
@@ -445,7 +464,11 @@ mod tests {
         for (key, value) in [
             ("id", json!("")),
             ("id", json!("../up")),
-            ("id", json!("x".repeat(129))),
+            ("id", json!("..")),
+            ("id", json!(".")),
+            ("id", json!(".hidden")),
+            ("id", json!("com.example.")),
+            ("id", json!("x".repeat(65))),
             ("id", json!(7)),
             ("name", json!("   ")),
             ("name", json!("n".repeat(65))),

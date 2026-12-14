@@ -222,6 +222,8 @@ namespace
             check(host.call("apps.request", R"({"app":"com.example.other","action":"x"})").find("not connected") != std::string::npos, "a request for an app not connected is refused");
             check(app.call("apps.request", R"({"app":"com.example.other","action":"x"})").find("host") != std::string::npos, "an app cannot address another app");
             check(host.call("apps.request", R"({"app":"bad name","action":"x"})").find("letters") != std::string::npos, "names are checked");
+            for(const auto* id : {"..", ".", ".hidden", "com.example."}) // an ID names the app's data folder: the package rule
+                check(host.call("apps.connect", std::string("{\"app\":\"") + id + "\"}").find("letters") != std::string::npos, std::string("the app ID ") + id + " is refused");
             // An app may ask for more connections, for itself only; those are not pinged.
             check(app.call("apps.connect", R"({"app":"com.example.other"})").find("itself") != std::string::npos, "not for another app");
             app.call("apps.connect", R"({"app":"com.example.setlist"})");
