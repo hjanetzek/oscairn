@@ -143,6 +143,12 @@ impl Screen {
                 Outcome::Stay
             }
             MenuFor::Library(menus) => self.library_chosen(menus, choice),
+            MenuFor::Answerer(id, offers) => {
+                if let Some(offer) = offers.get(choice) {
+                    self.answerer_chosen(&id, offer.clone());
+                }
+                Outcome::Stay
+            }
             MenuFor::Item(id) => {
                 let Some(item) = self.items.iter().find(|i| i.id == id).cloned() else { return Outcome::Stay };
                 match choice {

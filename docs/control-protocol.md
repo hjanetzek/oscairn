@@ -204,7 +204,7 @@ request members.
 | `controllers.choose` | `input` (a MIDI input's name, connected or not), and `profiles` (up to 16 ids; empty for none; several for identical controllers told apart by MIDI channel) or `automatic: true` | As `controllers.inputs`, after it. Each id must be one of the engine's profiles, else `-32602`. Kept per port name in the data folder (`controllers.json`) and played at once: which input is which profile's port, and the joined profiles' groups after those `controllers.set` gives. A change reaches `status` subscribers as `midiPortList` |
 | `controllers.ignore` | `input` (a MIDI input's name, connected or not), `ignored` | As `controllers.inputs`, after it: every message from the input is left out, or no longer. Kept as `controllers.choose` is |
 | `controllers.set` | `groups`: up to 64 control groups (below), the device's; `ports`: up to 64 `{input, device, port}`, each MIDI input (by name, as `session.status` lists it) that is bound to a group of them (`device` its profile's id, `port` from 1) | `{"accepted":true}`: replaces the last set. The engine joins the connected controllers' groups after these itself (`controllers.choose`) and binds their ports beside these. It maps every message from a bound input through RFC 0011's [controller-mapping service](rfcs/0011-performance-ui-and-editors.md#instant-controls) on its MIDI input thread; a name not connected now applies when it appears. Not saved: the app sends it again when the engine restarts |
-| `controllers.view` | optional `part` (the part the knobs follow; 0 the Performance's controls), `lists` (true: the screen shows lists, so a control the device's [panel map](panel-map.schema.json) makes a list's navigation (`navigate`) navigates and plays nothing; false: it plays what it is assigned, and navigates only if that is nothing), `screen` (the editor page shown: `name` and `params`, assignment targets as `assignments.get` writes them; empty `params`: Play's knob row) and `positions` (up to 64 `{group, position}`: a group's page, row or mode, by its place in `groups`) | `{"accepted":true}`: what the screen shows, which the controls follow; groups not listed keep their positions |
+| `controllers.view` | optional `part` (the part the knobs follow; 0 the Performance's controls), `lists` (true: the screen shows lists, so a control the device's [panel map](panel-map.schema.json) makes a list's navigation (`navigate`) navigates and plays nothing; false: it plays what it is assigned, and navigates only if that is nothing), `screen` (the editor page shown: `name` and `params`, assignment targets as `assignments.get` writes them, a range's low end carrying its high end's parameter id as `high`, so a screen knob on either end stops at the other (an id that is no parameter of the node, or the low end's own, makes no range); empty `params`: Play's knob row) and `positions` (up to 64 `{group, position}`: a group's page, row or mode, by its place in `groups`) | `{"accepted":true}`: what the screen shows, which the controls follow; groups not listed keep their positions |
 | `controllers.get` | omitted or `{}` | `positions` (each group's page, row or mode, in `groups` order), `touched` (the control moved last, `knob:3`; empty: none yet) `touches` (how many moves so far, so each shows, for learn) and `navigation`: what the panel did to lists, whatever the device, as totals since the engine started by key (`move` and `move:N`: the steps summed, negative towards the start; `step` and `step:N` the same for a screen's own previous and next, the FANTOM's DEC and INC (the Setlist's banks; a client without its own takes them as `move`); `confirm`, `confirm:N`, `cancel` and `cancel:N`: presses; `N` is a list pane counted from the left, none: the pane last touched), so a client takes the difference from the last it read and misses nothing between reads; and `waiting` (#545): each target an absolute control (a slider, knob or wheel) plays now that the control has not picked up, `{control, kind, node, param, id, position}` (`kind`, `node`, `param` and `id` as `assignments.get` writes a target; `position` where the control was last put, 0 to 1 across the target's range), for a screen to show a hollow handle there beside the value until they meet. A control never moved since the engine started, one in a group that jumps, one that would catch at its next move (within 1/127 of the value) and one that caught the value nothing else has moved since are not listed; with `input.controls` off, nothing is |
 
 A control group in `controllers.set` (RFC 0024's [control groups](rfcs/0024-device-profiles.md#control-groups), as
@@ -595,6 +595,7 @@ Example:
 | -32007 | Recording refused; `data.reason` says why ([Recording](#recording)) |
 | -32008 | Not open to this app's connection; `data.permissions` lists what would do ([Permissions](#permissions)) |
 | -32009 | The engine is busy with another client's long request; this one did not run. `data.busy` names that request, `data.ms` how long it has run ([Long requests](#long-requests)) |
+| -32010 | This app is sending too much; this did not run. `data.retryMs` says when its budget has room ([Permissions](#permissions)) |
 
 Input is limited to 65,536 bytes, 32 nested arrays/objects and 64 requests per batch.
 The adapter checks byte/depth limits before parsing and batch size before dispatching any
@@ -808,7 +809,19 @@ identities (`library.load {id}`).
 
 The local socket's path stays open to any process of the user's, which then connects as a trusted
 client: grants hold an app to what the shell gave it only once its sandbox keeps it from the
-socket (RFC 0022 step 6). Rate limits per app are not built.
+socket (RFC 0022 step 6).
+
+An app's connections share one budget, by app id, on both threads that read requests (the
+control thread and the helper that answers during a long request). Trusted clients have none.
+A line costs one token per request in it (a batch, one each) from a bucket for every request,
+and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
+installs) cost one from a second, smaller bucket too. A request without room is answered at
+once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
+than the expensive bucket holds, which can never run), and is not run; a notification
+without room is dropped. An app refused continually for 3 seconds has every connection closed,
+which its shell treats as a crash. The figures are proposals, to be tuned on a device: 500
+requests a second with a burst of 500, and 4 expensive ones a second with a burst of 16
+(`appRate`, `appBurst`, `costlyRate`, `costlyBurst`, `appFlood` in `local_socket.cpp`).
 
 `LocalClient::call` waits for its matching response while retaining interleaved
 notifications. The default deadline is 1 second. Timeout, malformed response, mismatched

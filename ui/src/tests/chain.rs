@@ -271,28 +271,13 @@ fn the_chain_walked_from_home_by_panel_moves_only() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f, &saw);
-    assert_eq!(ui.get_screen(), 4, "the press on a part opens the Part screen");
-    // Part: the dial down until the cursor reaches "Insert effects", then pressed → the chain.
-    let cursor_at = |ui: &Shell| -> Option<usize> {
-        ui.global::<crate::PartState>().get_rows().iter().position(|r| r.cursor)
-    };
-    let mut down = 0;
-    loop {
-        let Some(at) = cursor_at(&ui) else {
-            nav(&mut f, "move", 1);
-            settle(&mut f, &saw);
-            continue;
-        };
-        if at < ui.global::<crate::PartState>().get_rows().row_count() && ui.global::<crate::PartState>().get_rows().row_data(at).is_some_and(|r| r.label.as_str() == "Insert effects") {
-            break;
-        }
-        down += 1;
-        assert!(down < 40, "the Part list has no “Insert effects” the dial can stop on");
-        nav(&mut f, "move", 1);
+    assert_eq!(ui.get_screen(), 7, "the press on a part opens its PART page");
+    // The PART page: the dial onto the Sound tile, pressed, and its Insert effects chosen → the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
+        nav(&mut f, key, by);
         settle(&mut f, &saw);
-    }
-    nav(&mut f, "confirm", 1);
-    settle(&mut f, &saw);
+    });
+    let cursor_at = |ui: &Shell| -> Option<usize> { ui.global::<crate::PartState>().get_rows().iter().position(|r| r.cursor) };
     assert_eq!((ui.get_screen(), title(&ui)), (5, "Keys › Insert effects".to_string()), "Insert effects opens the chain");
     // Every row the chain's own model declares is a stop of the dial (no touch): the count is the
     // screen's — never a literal — and the dial reaches them all without a tap.
@@ -364,17 +349,7 @@ fn the_chain_walked_from_home_by_panel_moves_only() {
         assert!(back_in < 8, "could not return to the chain from Parts");
         mover("move:0", 1); // Parts' first part
         mover("confirm", 1);
-        let mut down = 0;
-        loop {
-            let Some(at) = chain_cursor(&ui) else { mover("move", 1); continue; };
-            if chain_labels(&ui).get(at).map(|l| l.as_str()) == Some("Insert effects") {
-                break;
-            }
-            down += 1;
-            assert!(down < 40, "the Part list has no “Insert effects” the dial can stop on");
-            mover("move", 1);
-        }
-        mover("confirm", 1);
+        super::part_page::choose(&ui, "Insert effects…", "", &mut mover);
     }
     // "Scene controls...": the node's control map is asked (params.list) and a menu opens; Cancel
     // closes the menu, then back to the List.

@@ -620,11 +620,10 @@ red square, the tile outlined in the danger color and "Off · silent" there. An 
 says only `enabled`, and every off plugin is drawn bypassed, which is what it does in a chain. PART and a send show
 the Part screen in the pane, a plugin its parameter page; "+ Add" opens the Add menu. The part opens with PART chosen
 and the dial in its settings; Back goes from the pane to the column (the dial then walks the tiles, the pane
-following), and from the column to where the part was opened from. On a plugin tile, Confirm (or a tap on the chosen
-tile) opens its actions: Parameters, which puts the dial in the pane, and Move up and Move down, which send
-`parts.move` (with the split and lane inside one) then `graph.commit` and keep the moved tile chosen; the first
-plugin's Move up and the last one's Move down are greyed, and PART, the sends and "+ Add" offer no move. A tap on
-another tile chooses it. A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
+following, and Confirm goes back in), and from the column to where the part was opened from. The bar's Move up and
+Move down (in More where the bar folds) move the chosen plugin one place along its chain: `parts.move` (with the split
+and lane inside one) then `graph.commit`, the moved tile kept chosen; the first plugin's Move up and the last one's
+Move down are greyed, as both are on PART, the sends and "+ Add". A plugin's Parameters on the chain screen open Part Edit on that plugin, and Back returns
 to the chain. The top bar is "Part N · name" (then the plugin's name), with Routing
 (no part switcher: parts are chosen from Play or the Parts list). The pane is the theme's `Pane` (`theme.slint`): it starts on the pixel after the splitter, its content
 keeps the margin, and a bar docked to its bottom spans its full width. Tests: `src/tests/part_edit.rs`.
@@ -895,12 +894,18 @@ the fourth end (status 1), a second launch finding the engine and starting none,
 The window structure first (the owner, 2026-11-25: "make sure the things that are missing are on
 the todo list, including window structure"); none of this is built:
 
-1. **Separate windows**, each resizable and responsive, in place of one Rust window. Done so far: Settings (#25), on a
-   computer in a window of its own, one at a time, from Home's tile and the macOS app menu's Settings... (Command-comma);
-   the window is a second `Shell` with an app and an engine connection of its own (`settings_window.rs`; `shell.rs` keeps an
-   app per window), and a device keeps Settings as a screen in its one shell. The JUCE app's were Plugins and
-   appearance and Recordings, which are gone (#285); the Rust Settings has theme choice and install, but not the plugin folders
-   to scan (`plugin-folders.txt`) or the demo graph's slot editor.
+1. **Separate windows**, each resizable and responsive, in place of one Rust window (#25). A computer starts in multi-window
+   mode (the owner, 2026-12-13): Home is a window of its own and each app opens in another, one per app (Performance with all
+   its screens, Library, Setlist, Settings, Recordings), from Home's tiles and the macOS Window menu (Settings from the app
+   menu's Settings..., Command-comma); a second request brings the open window forward on the screen it is on, the close box or
+   Back from the app's first screen hides it, and the top bar's Home brings Home's window forward. Another app's screen asked
+   for in a window (the Setlist's Play) shows in that app's window. Each window is a `Shell` with an app and an engine
+   connection of its own (`windows.rs`; `shell.rs` keeps an app per window), so menus, pickers and questions are over the
+   window that asked; the quit question is over Home's, brought forward. An app window brought forward (or, on macOS, clicked)
+   tells the engine its app is in front again (`apps.front`); a hidden one stops following `status` until shown. `--single-window` keeps every app a screen in one
+   shell, as a device does. Not yet: the playing keyboard and a detached Performance tab in windows of their own. The JUCE
+   app's Plugins and appearance and Recordings windows are gone (#285); the Rust Settings has theme choice and install, but
+   not the plugin folders to scan (`plugin-folders.txt`) or the demo graph's slot editor.
 2. **Plugin editor windows**: a plugin's own GUI. The Rust UI opens it through `window.show` (#408); the
    JUCE Parts view that opened it (`showPluginWindow`) is deleted (#285).
 3. **The app with a window, tried**: not yet checked with a window: that the Rust window takes keyboard focus and shows
@@ -909,7 +914,9 @@ the todo list, including window structure"); none of this is built:
 4. **Native scaling verified** on a Retina and a non-Retina display, and a window moved between
    them (main.rs sets `SLINT_SCALE_FACTOR` only from a profile's screen); not yet checked.
 5. **Resizable and responsive**: every Rust screen at small and large window sizes, and its least
-   size (the JUCE main window's limits are 900 by 620 to 1800 by 1200).
+   size. Each computer window is titled with its app and has a least size of 900 by 620 (the JUCE main window's least;
+   `windows::dress`); every app's first screen and the Performance app's Parts, Mixer and Routing are drawn at it in the
+   tests (`least-*.png`). A device's window sets neither. Larger sizes not yet looked at screen by screen.
 6. **Menus**: the JUCE menu bar (removed, #285) had: Performance (Save, Save As New,
    Export, Color, Save to Folder, Open Folder), Edit (Undo, Redo), View
    (layouts, input mode), Plugins, Appearance (themes, Manage themes), Apps (Recordings). The Part menu (Update from

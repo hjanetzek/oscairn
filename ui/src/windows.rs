@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The desktop's windows (#25). A computer starts in multi-window mode unless `--single-window` is given: Home is the first
+//! window (shell.rs window 0), and every app opens in a window of its own, one per app (a second request brings it forward),
+//! closed independently without ending the program. Each app window is another `Shell` with an app and an engine connection
+//! of its own (shell.rs keeps an app per window); what it changes is the engine's or a file's, which the other windows follow.
+//! A screen of another app asked for in a window (the Setlist's Play) shows in that app's window. Menus, pickers and questions
+//! stay over the window that asked: each is its own shell's. A device, and single-window mode, set nothing up: every app is a
+//! screen in the one shell and `open` says no.
+
+use crate::profile::Profile;
+use crate::shell::{self, Screen};
+use crate::{theme, Shell};
+use slint::ComponentHandle;
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+/// The apps with a window of their own, in their windows' order (window `i + 1`), with the screen each opens on.
+pub const APPS: [(&str, Screen); 5] = [
+    ("oscairn.performance", Screen::Play),
+    ("oscairn.library", Screen::Library),
+    ("oscairn.setlist", Screen::Setlist),
+    ("oscairn.settings", Screen::Settings),
+    ("oscairn.recordings", Screen::Recorder),
+];
+
+/// The least size of a computer's window in logical pixels (the JUCE main window's was the same): every screen fits it.
+pub const LEAST: (f32, f32) = (900., 620.);
+
+/// A computer's window: titled `title` (the app's name; "Oscairn" for Home's or the one window), resizable down to `LEAST`.
+pub fn dress(ui: &Shell, title: &str) {
+    ui.set_window_title(title.into());
+    ui.set_least_width(LEAST.0);
+    ui.set_least_height(LEAST.1);
+}
+
+/// Home's window and one per app.
+pub const COUNT: usize = APPS.len() + 1;
+
+/// The app a screen is part of; none for Home.
+pub fn app_of(screen: Screen) -> Option<&'static str> {
+    Some(match screen {
+        Screen::Home => return None,
+        Screen::Setlist => "oscairn.setlist",
+        Screen::Library => "oscairn.library",
+        Screen::Settings => "oscairn.settings",
+        Screen::Recorder => "oscairn.recordings",
+        _ => "oscairn.performance",
+    })
+}
+
+/// The window a screen shows in, in multi-window mode: 0 for Home.
+pub fn window_of(screen: Screen) -> usize {
+    app_of(screen).and_then(|app| APPS.iter().position(|a| a.0 == app)).map_or(0, |i| i + 1)
+}
+
+/// Tests: where an app window's engine events go, tagged with the window.
+#[cfg(test)]
+pub type Posted = std::sync::mpsc::Sender<(usize, crate::client::Event<shell::Request>)>;
+
+struct Setup {
+    socket: PathBuf,
+    profile: Profile,
+    home: slint::Weak<Shell>,
+}
+
+thread_local! {
+    /// What opening needs: the engine's socket, the profile and Home's window. Set only in multi-window mode.
+    static SETUP: RefCell<Option<Setup>> = const { RefCell::new(None) };
+    /// Each app's window once made, kept hidden after it is closed; with the timer that follows the theme chosen.
+    static WINDOWS: RefCell<[Option<(Shell, slint::Timer)>; COUNT]> = const { RefCell::new([const { None }; COUNT]) };
+    /// Tests: where the app windows' engine events go instead of the event loop the headless tests do not run.
+    #[cfg(test)]
+    static POST: RefCell<Option<Posted>> = const { RefCell::new(None) };
+}
+
+/// Multi-window mode, with `home` as Home's window; not called on a device or in single-window mode.
+pub fn set_up(socket: PathBuf, profile: &Profile, home: &Shell) {
+    if !profile.on_device {
+        SETUP.with(|s| *s.borrow_mut() = Some(Setup { socket, profile: profile.clone(), home: home.as_weak() }));
+    }
+}
+
+/// Whether apps open in windows of their own.
+pub fn multi() -> bool {
+    SETUP.with(|s| s.borrow().is_some())
+}
+
+/// `screen` asked for in window `from`: in multi-window mode, a screen of another app shows in that app's window (made, or
+/// brought forward) and true is returned; false where the screen is the asking window's (Home's is always), or with one shell.
+/// Home asks for an app (its tiles, the start page): an open window is brought forward on the screen it is on.
+pub fn elsewhere(from: usize, screen: Screen) -> bool {
+    let to = window_of(screen);
+    to != 0 && to != from && multi() && open(to, (from != 0).then_some(screen))
+}
+
+/// Opens app window `id` (1 and up, `APPS`' order), or brings it forward if it is open. `screen` is shown in it; with none,
+/// an open window keeps its screen and a closed one opens on its app's first. False when there are no windows (a device,
+/// single-window mode, a test) or the window could not be made.
+pub fn open(id: usize, screen: Option<Screen>) -> bool {
+    if !(1..COUNT).contains(&id) {
+        return false;
+    }
+    let Some((socket, profile)) = SETUP.with(|s| s.borrow().as_ref().map(|s| (s.socket.clone(), s.profile.clone()))) else { return false };
+    let made = WINDOWS.with(|w| w.borrow()[id].is_some());
+    if !made {
+        match make(id, socket, &profile) {
+            Ok(window) => WINDOWS.with(|w| w.borrow_mut()[id] = Some(window)),
+            Err(e) => {
+                eprintln!("oscairn-ui: the {} window: {e}", APPS[id - 1].0);
+                return false;
+            }
+        }
+    }
+    let ui = window(id).expect("made above");
+    // A closed window went back to Home: it opens again on its app's first screen.
+    match screen {
+        Some(screen) => shell::go_in(id, screen),
+        None if shell::screen_in(id) == Some(Screen::Home) => shell::go_in(id, APPS[id - 1].1),
+        None => {}
+    }
+    // Brought forward: its app is the one used last again (a new window's `go` said so already).
+    if made {
+        shell::fronted(id);
+    }
+    if ui.show().is_ok() {
+        focus(&ui);
+    }
+    true
+}
+
+/// Opens an app's window by the app's id (the macOS menu's); false for an app with no window.
+#[cfg(any(target_os = "macos", test))]
+pub fn open_app(app: &str) -> bool {
+    APPS.iter().position(|a| a.0 == app).is_some_and(|i| open(i + 1, None))
+}
+
+/// Brings Home's window forward (the top bar's Home in an app window, the quit question); false with one shell.
+pub fn front_home() -> bool {
+    let home = SETUP.with(|s| s.borrow().as_ref().and_then(|s| s.home.upgrade()));
+    if let Some(home) = &home {
+        let _ = home.show();
+        focus(home);
+    }
+    home.is_some()
+}
+
+/// App window `id`, if it was made.
+pub fn window(id: usize) -> Option<Shell> {
+    WINDOWS.with(|w| w.borrow().get(id).and_then(|w| w.as_ref().map(|w| w.0.clone_strong())))
+}
+
+/// Tests: the app windows' engine events are sent to `tx`, tagged with the window, for the test to dispatch.
+#[cfg(test)]
+pub fn post_to(tx: Posted) {
+    POST.with(|p| *p.borrow_mut() = Some(tx));
+}
+
+fn make(id: usize, socket: PathBuf, profile: &Profile) -> Result<(Shell, slint::Timer), String> {
+    let ui = Shell::new().map_err(|e| e.to_string())?;
+    let places = theme::Places::found();
+    dress(&ui, crate::home::APPS.iter().find(|a| a.id == APPS[id - 1].0).map_or("Oscairn", |a| a.name));
+    theme::attach(&ui);
+    ui.global::<crate::Theme>().set_touch_primary(profile.touch_primary);
+    theme::apply(&ui, &theme::chosen(&places, &crate::settings::chosen_theme(), &profile.theme));
+    let watch = slint::Timer::default();
+    theme::follow(&ui, places, profile.theme.clone(), &watch);
+    shell::show_settings(&ui, crate::settings::top_bar(profile.top_bar));
+    // The close box goes Back to Home, which hides the window; the program goes on.
+    ui.window().on_close_requested(move || {
+        shell::go_in(id, Screen::Home);
+        slint::CloseRequestResponse::HideWindow
+    });
+    #[cfg(test)]
+    let post = {
+        let tx = POST.with(|p| p.borrow().clone());
+        move |event| {
+            if let Some(tx) = &tx {
+                let _ = tx.send((id, event));
+            }
+        }
+    };
+    #[cfg(not(test))]
+    let post = {
+        let weak = ui.as_weak();
+        move |event| {
+            let _ = weak.upgrade_in_event_loop(move |_| shell::dispatch_in(id, event));
+        }
+    };
+    shell::start(id, &ui, socket, profile, post).map_err(|e| e.to_string())?;
+    on_focus(&ui, id);
+    Ok((ui, watch))
+}
+
+/// The window in front, which a window that was already open may not be.
+#[cfg(target_os = "macos")]
+fn focus(ui: &Shell) {
+    use slint::winit_030::WinitWindowAccessor;
+    ui.window().with_winit_window(|w| w.focus_window());
+}
+
+#[cfg(not(target_os = "macos"))]
+fn focus(_: &Shell) {}
+
+/// A click on the window makes its app the one used last again (`shell::fronted`), after the event, outside any app's turn.
+#[cfg(target_os = "macos")]
+fn on_focus(ui: &Shell, id: usize) {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    ui.window().on_winit_window_event(move |_, event| {
+        if matches!(event, WindowEvent::Focused(true)) {
+            let _ = slint::invoke_from_event_loop(move || shell::fronted(id));
+        }
+        EventResult::Propagate
+    });
+}
+
+// shortcut: winit is reached only on macOS (Cargo.toml), so a click elsewhere does not resend apps.front; Home's tiles and
+// the menu still do. Upgrade when winit is a dependency on Linux and Windows too.
+#[cfg(not(target_os = "macos"))]
+fn on_focus(_: &Shell, _: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_screen_shows_in_its_apps_window() {
+        assert_eq!(window_of(Screen::Home), 0);
+        for (i, (app, first)) in APPS.iter().enumerate() {
+            assert_eq!((window_of(*first), app_of(*first)), (i + 1, Some(*app)), "{app}");
+        }
+        // The Performance app's screens all share its window.
+        for screen in [Screen::Part, Screen::Chain, Screen::Sounds, Screen::Params, Screen::Scene, Screen::Parts, Screen::Mixer, Screen::Controls, Screen::Routing, Screen::Panel] {
+            assert_eq!(window_of(screen), 1, "{screen:?}");
+        }
+    }
+}

@@ -157,6 +157,11 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/pads.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_chain.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
@@ -341,6 +346,8 @@ add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
 target_link_libraries(oscairn-layout-check PRIVATE oscairn_control)
+# The host's own layout file, the PART page's (#531), checked as a plugin's is.
+target_compile_definitions(oscairn-layout-check PRIVATE OSCAIRN_PART_LAYOUT="${PROJECT_SOURCE_DIR}/ui/layouts/part.json")
 add_test(NAME control-layout-check COMMAND oscairn-layout-check)
 set_tests_properties(control-layout-check PROPERTIES TIMEOUT 60)
 # The document's elements table and the schema name the same elements, and the schema takes a stepper
@@ -457,6 +464,7 @@ add_test(NAME control-wheels-workers COMMAND oscairn-controller-input-test $<TAR
 add_test(NAME control-wheels-clap COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --wheels-clap) # a plugin that declares both dialects and prefers CLAP
 add_test(NAME control-wheels-clap-workers COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --wheels-clap)
 add_test(NAME control-table-curve COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --tables) # converted controller boxes: measured curves, polarity, summing, a stepped switch
+add_test(NAME control-controller-ranges COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --ranges) # a screen knob on a range stops at its high end
 set_tests_properties(control-wheels control-wheels-workers control-wheels-clap control-wheels-clap-workers control-table-curve PROPERTIES TIMEOUT 60)
 set_tests_properties(control-wheels-workers control-wheels-clap-workers PROPERTIES ENVIRONMENT "OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000") # the device runs every plugin in a worker
 set_tests_properties(control-controller-input PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE) # measures latency: alone, and judged on the best of three runs (see the test)

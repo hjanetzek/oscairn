@@ -74,14 +74,14 @@ fn part_edit_by_buttons_and_the_dial() {
     shell::act(Action::Move { pane: Some(1), by: 1 });
     shell::act(Action::Confirm(Some(1)));
     quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", false));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", false));
     assert_eq!(tiles(&ui), ["PART", "Chorus", "Rhodes", "Send to Reverb", "+ Add"], "the chain in signal order, its send, then + Add");
-    // The editor's pane starts on the splitter: the Part list moved right by the column, the column's width.
-    assert!(ui.get_edit_column_w() > 100. && ui.get_pane_x() == ui.get_edit_column_w() && ui.get_list_x() == ui.get_pane_x());
+    // The editor's pane starts on the splitter: the PART page moved right by the column, the column's width.
+    assert!(ui.get_edit_column_w() > 100. && ui.get_pane_x() == ui.get_edit_column_w() && ui.get_grid_x() == ui.get_pane_x());
     assert_eq!(ui.get_pane_width(), 1280. - ui.get_pane_x(), "the pane runs to the right edge");
     // Back: out of the pane to the column; the dial now walks the tiles and the pane follows.
     shell::act(Action::Cancel(None));
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", true));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", true));
     shell::act(Action::Move { pane: None, by: 1 });
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Chorus", "Chorus", true), "a plugin's tile shows its page");
@@ -89,17 +89,14 @@ fn part_edit_by_buttons_and_the_dial() {
     shell::act(Action::Move { pane: None, by: 1 });
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // Confirm: the plugin's actions, Parameters first; a press there puts the dial in the page, Back returns to the column.
-    shell::act(Action::Confirm(None));
-    f.screen.frame();
-    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", true), ("Move down", false)]);
+    // Confirm: into the page; Back: to the column again.
     shell::act(Action::Confirm(None));
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", false));
     shell::act(Action::Cancel(None));
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // The send shows the part's settings (its level is there).
+    // The send shows the PART page (its level is there).
     shell::act(Action::Move { pane: None, by: 1 });
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "Send to Reverb", true));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "Send to Reverb", true));
     // No part switcher on the bar (owner, 2026-12-13): parts are chosen from Play or the Parts list.
     assert!(ui.global::<Bar>().get_actions().iter().all(|a| a.label != "◀" && a.label != "▶"));
     // Back from the column: Play.
@@ -115,23 +112,17 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     let ui = f.screen.ui.clone_strong();
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     quiet(&mut f, &graph);
-    assert_eq!(at(&ui), s(4, "Part 1 · Keys", "PART", false));
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys", "PART", false));
     // A tap on a tile chooses it; the column has the dial.
     ui.global::<EditState>().invoke_tapped(2);
     quiet(&mut f, &graph);
     assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
-    // PART's Insert effects open the chain screen; there a plugin's Parameters open Part Edit focused on it.
+    // The PART page's Insert effects: the chain screen; there a plugin's Parameters open Part Edit focused on it.
     ui.global::<EditState>().invoke_tapped(0);
-    shell::act(Action::Confirm(None));
     quiet(&mut f, &graph);
-    for _ in 0..40 {
-        let rows = ui.global::<crate::PartState>().get_rows();
-        if rows.iter().any(|r| r.cursor && r.label == "Insert effects") {
-            break;
-        }
-        shell::act(Action::Move { pane: None, by: 1 });
-    }
-    shell::act(Action::Confirm(None));
+    let g = ui.global::<crate::GridState>();
+    let effects = g.get_tiles().iter().position(|t| t.name == "Insert effects…").unwrap();
+    g.invoke_tap(effects as i32, -1);
     quiet(&mut f, &graph);
     assert_eq!(ui.get_screen(), 5);
     shell::act(Action::Move { pane: None, by: 1 }); // the first move shows the cursor
@@ -147,7 +138,7 @@ fn part_edit_by_touch_from_the_chain_and_to_routing() {
     ui.global::<Bar>().invoke_back_tapped();
     ui.global::<Bar>().invoke_back_tapped();
     quiet(&mut f, &graph);
-    assert_eq!((ui.get_screen(), at(&ui).2), (4, "PART".to_string()));
+    assert_eq!((ui.get_screen(), at(&ui).2), (7, "PART".to_string()));
     // Routing opens the graph.
     let actions = |ui: &Shell| -> Vec<String> { ui.global::<Bar>().get_actions().iter().map(|a| a.label.to_string()).collect() };
     let routing = actions(&ui).iter().position(|a| a == "Routing").unwrap();
@@ -335,9 +326,10 @@ fn part_edit_folded_bar_by_the_dial_and_touch() {
     assert_eq!(ui.get_screen(), 12, "Routing from the More menu");
 }
 
-// A plugin tile moves one place up or down its chain from its action menu (#531), as the chain screen moves it:
-// `parts.move` then `graph.commit`, the moved tile still chosen. By the dial and buttons, then by touch; the
-// first plugin cannot move up and the last cannot move down (greyed, not hidden); PART, a send and "+ Add" never move.
+// A plugin tile moves one place up or down its chain by the bar's Move up and Move down (#531), as the chain screen
+// moves it: `parts.move` then `graph.commit`, the moved tile still chosen. Confirm on a tile still opens its editor, so
+// the moves are on the bar (folded into More at the keyboard's size). The first plugin's Move up and the last one's
+// Move down are greyed, as both are on PART, a send and "+ Add". By the dial and buttons through More, then by touch.
 #[test]
 fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
     let graph = super::part::part_graph();
@@ -345,77 +337,76 @@ fn part_edit_moves_a_plugin_by_the_dial_and_touch() {
     let mut saw = Vec::new();
     serve(&mut f, &graph, &mut saw);
     let ui = f.screen.ui.clone_strong();
+    let moves_shown = |ui: &Shell| -> Vec<(String, bool)> { ui.global::<Bar>().get_actions().iter().filter(|a| a.label.starts_with("Move")).map(|a| (a.label.to_string(), a.enabled)).collect() };
+    let sent = |saw: &[(String, serde_json::Value)]| -> Vec<(String, serde_json::Value)> { saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect() };
+    let changed = |f: &mut Fixture, g: &serde_json::Value, saw: &mut Vec<(String, serde_json::Value)>| {
+        f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
+        f.pump();
+        serve(f, g, saw);
+    };
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     serve(&mut f, &graph, &mut saw);
-    // By the dial: Back to the column, onto Chorus (its chain's first: Move up greyed, Move down there).
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), false)], "PART never moves");
+    // Chorus, its chain's first: Move up greyed, Move down offered.
     shell::act(Action::Cancel(None));
     shell::act(Action::Move { pane: None, by: 1 });
     assert_eq!(at(&ui).2, "Chorus");
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), true)]);
+    // By the dial at the keyboard's size: the bar (Back, then More), More's Move down; sent, and Chorus kept chosen.
+    f.screen.resize(1280, 720);
+    f.screen.set_scale(1.55);
+    f.screen.frame();
+    f.screen.frame();
+    assert!(ui.global::<Bar>().get_more(), "folded at the keyboard's size");
+    shell::act(Action::Move { pane: Some(2), by: 1 });
+    shell::act(Action::Move { pane: None, by: 1 });
+    assert!(ui.global::<Bar>().get_more_cursor());
     shell::act(Action::Confirm(None));
     f.screen.frame();
-    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), false, false), ("Move down".into(), true, false)]);
-    // Move down: parts.move 0 to 1, then graph.commit; the engine's graph with them swapped keeps Chorus chosen.
+    let rows = menu_rows(&ui);
+    assert_eq!(rows[..3].iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Routing", true), ("Move up", false), ("Move down", true)]);
+    f.screen.frame();
+    png(&f.screen, "part-edit-move-fantom-more");
     saw.clear();
-    shell::act(Action::Move { pane: None, by: 2 });
-    shell::act(Action::Confirm(None));
-    serve(&mut f, &graph, &mut saw);
-    let moves: Vec<(String, serde_json::Value)> = saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect();
-    assert_eq!(moves, [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))]);
-    let mut moved = graph.clone();
-    moved["parts"][0]["chain"] = json!([1, 2]);
-    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
-    f.pump();
-    serve(&mut f, &moved, &mut saw);
-    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Chorus", "Chorus", true), "the moved tile stays chosen");
-    assert_eq!(tiles(&ui), ["PART", "Rhodes", "Chorus", "Send to Reverb", "+ Add"]);
-    // Rhodes is first now: Move up greyed, Move down there; Chorus last: Move down greyed.
-    shell::act(Action::Move { pane: None, by: -1 });
-    shell::act(Action::Confirm(None));
-    f.screen.frame();
-    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), false, false), ("Move down".into(), true, false)]);
-    shell::act(Action::Cancel(None));
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Confirm(None));
-    f.screen.frame();
-    assert_eq!(menu_rows(&ui), [("Parameters".to_string(), true, true), ("Move up".into(), true, false), ("Move down".into(), false, false)]);
-    // By touch: Rhodes, a tap to choose and a tap again for its actions, Move down; it is sent and stays chosen.
-    shell::act(Action::Cancel(None));
-    saw.clear();
+    serve(&mut f, &graph, &mut saw);
+    assert_eq!(sent(&saw), [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))]);
+    let mut moved = graph.clone();
+    moved["parts"][0]["chain"] = json!([1, 2]);
+    changed(&mut f, &moved, &mut saw);
+    assert_eq!(tiles(&ui), ["PART", "Rhodes", "Chorus", "Send to Reverb", "+ Add"]);
+    assert_eq!(at(&ui).2, "Chorus", "the moved tile stays chosen");
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), true), ("Move down".into(), false)], "last now");
+    // By touch: a tap on Rhodes, then More and its Move down.
     ui.global::<EditState>().invoke_tapped(1);
     serve(&mut f, &moved, &mut saw);
     assert_eq!(at(&ui).2, "Rhodes");
-    ui.global::<EditState>().invoke_tapped(1);
-    f.screen.frame();
-    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", false), ("Move down", true)]);
-    ui.global::<crate::MenuState>().invoke_tapped(2);
+    assert!(!ui.global::<crate::MenuState>().get_open(), "a tap chooses the tile, no menu");
+    let tap_more = |ui: &Shell, f: &mut Fixture, label: &str| {
+        ui.global::<Bar>().invoke_more_tapped();
+        f.screen.frame();
+        let row = menu_rows(ui).iter().position(|r| r.0 == label).unwrap();
+        ui.global::<crate::MenuState>().invoke_tapped(row as i32);
+    };
+    saw.clear();
+    tap_more(&ui, &mut f, "Move down");
     serve(&mut f, &moved, &mut saw);
-    let moves: Vec<(String, serde_json::Value)> = saw.iter().filter(|(m, _)| m == "parts.move" || m == "graph.commit").cloned().collect();
-    assert_eq!(moves, [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))], "Rhodes, first, moves down");
+    assert_eq!(sent(&saw), [("parts.move".to_string(), json!({"part": 10, "from": 0, "to": 1})), ("graph.commit".into(), json!({}))], "Rhodes, first, moves down");
     let mut back = moved.clone();
     back["parts"][0]["chain"] = json!([2, 1]);
-    f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "graph.changed", "params": {}})));
-    f.pump();
-    serve(&mut f, &back, &mut saw);
-    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", true));
+    changed(&mut f, &back, &mut saw);
     assert_eq!(tiles(&ui), ["PART", "Chorus", "Rhodes", "Send to Reverb", "+ Add"]);
-    // PART and the send open their editor, "+ Add" its menu: none of them offers a move.
-    shell::act(Action::Move { pane: None, by: -2 });
-    assert_eq!(at(&ui).2, "PART");
-    shell::act(Action::Confirm(None));
-    assert_eq!(at(&ui).3, false, "PART's settings, the dial in the pane");
-    assert!(!ui.global::<crate::MenuState>().get_open(), "PART has no move menu");
-    shell::act(Action::Cancel(None));
-    shell::act(Action::Move { pane: None, by: 3 });
-    assert_eq!(at(&ui).2, "Send to Reverb");
-    shell::act(Action::Confirm(None));
-    assert_eq!(at(&ui).3, false, "the send shows the part's settings");
-    assert!(!ui.global::<crate::MenuState>().get_open(), "a send has no move menu");
-    shell::act(Action::Cancel(None));
-    shell::act(Action::Move { pane: None, by: 1 });
-    shell::act(Action::Confirm(None));
-    f.screen.frame();
-    assert!(menu_rows(&ui)[0].0.starts_with("Effect"), "the + Add menu, not a move");
-    assert!(!menu_rows(&ui).iter().any(|r| r.0.starts_with("Move")), "+ Add never moves");
+    assert_eq!(at(&ui).2, "Rhodes");
+    // A greyed Move sends nothing; the send never moves.
+    saw.clear();
+    tap_more(&ui, &mut f, "Move down");
+    ui.global::<EditState>().invoke_tapped(3);
+    serve(&mut f, &back, &mut saw);
+    assert_eq!(moves_shown(&ui), [("Move up".to_string(), false), ("Move down".into(), false)], "a send never moves");
+    tap_more(&ui, &mut f, "Move up");
+    serve(&mut f, &back, &mut saw);
+    assert_eq!(sent(&saw), [], "nothing sent");
 }
 
 // A plugin that does not play (#531, owner 2026-12-05): bypassed draws a hollow ring with the signal line through
@@ -454,15 +445,6 @@ fn part_edit_off_looks_by_the_dial_and_touch() {
     f.screen.frame();
     f.screen.frame();
     png(&f.screen, "part-edit-off-fantom-silent");
-    // The middle plugin's action menu: both moves offered (the ends have one greyed).
-    shell::act(Action::Move { pane: None, by: -1 });
-    assert_eq!(at(&ui).2, "Rhodes");
-    shell::act(Action::Confirm(None));
-    f.screen.frame();
-    f.screen.frame();
-    png(&f.screen, "part-edit-off-fantom-actions");
-    assert_eq!(menu_rows(&ui).iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("Parameters", true), ("Move up", true), ("Move down", true)]);
-    shell::act(Action::Cancel(None));
     // By touch: a tap on Hall shows it silent off.
     ui.global::<EditState>().invoke_tapped(3);
     serve(&mut f, &graph, &mut saw);

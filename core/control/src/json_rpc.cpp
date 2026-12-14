@@ -2453,12 +2453,14 @@ namespace oscairn
                     ScreenPage page; page.name = std::string(string(member(s,"name")));
                     for(auto a:array(member(s,"params"),64,0))
                     {
-                        fields(a, {"kind","node","param","id"});
+                        fields(a, {"kind","node","param","id","high"});
                         Assignment t;
                         t.kind = Assignment::Kind(named(assignmentKinds, string(member(a,"kind")), "kind is parameter, control, partLevel, partMute or scene"));
-                        if( t.kind == Assignment::Kind::Parameter ) { t.node = node(c,member(a,"node")); t.param = integer(member(a,"param")); }
+                        uint32_t high = 0;
+                        if( t.kind == Assignment::Kind::Parameter ) { t.node = node(c,member(a,"node")); t.param = integer(member(a,"param")); if(member(a,"high")) high = integer(member(a,"high")); }
                         else if( t.kind != Assignment::Kind::None ) t.id = integer(member(a,"id"));
                         page.params.push_back(t);
+                        page.highs.push_back(high);
                     }
                     view.screen = std::move(page);
                 }

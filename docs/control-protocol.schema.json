@@ -3980,6 +3980,11 @@
                           "id": {
                             "type": "integer",
                             "minimum": 0
+                          },
+                          "high": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "A range's low end: its high end's parameter id (0: none)"
                           }
                         },
                         "required": [

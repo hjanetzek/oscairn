@@ -9,6 +9,7 @@
 //! "Setlist" is the one, made with a first page when there is none (Setlist.cpp `create`).
 
 use super::*;
+use crate::apps::{Answerer, Offer};
 use std::path::PathBuf;
 
 /// The most slots a setlist holds (docs/setlist-format.md).
@@ -52,7 +53,50 @@ impl Screen {
         self.state_file = file;
     }
 
+    /// Add to setlist: the app that takes Performances does it (RFC 0022): the shell's own Setlist here, another app's
+    /// process through the shell, and where several take them and none is chosen, the musician chooses, once.
     pub(super) fn add_to_setlist(&mut self, id: &str) {
+        match self.apps.answerer(crate::apps::SEND_PERFORMANCE) {
+            Answerer::One(offer) => self.add_with(id, offer),
+            Answerer::Choose(offers) => {
+                let items = offers.iter().enumerate().map(|(i, o)| menu::Item::choice(o.name.clone(), i)).collect();
+                self.menu = Some(("Add to setlist with".into(), items));
+                self.menu_for = Some(MenuFor::Answerer(id.into(), offers));
+            }
+            Answerer::None => {}
+        }
+    }
+
+    /// The app chosen to add Performances to setlists: kept as the musician's choice (Settings' Apps page changes it).
+    pub(super) fn answerer_chosen(&mut self, id: &str, offer: Offer) {
+        if let Err(e) = self.apps.choose(crate::apps::SEND_PERFORMANCE, Some(&offer.app)) {
+            eprintln!("oscairn-ui: the choice of app is not kept: {e}");
+        }
+        self.add_with(id, offer);
+    }
+
+    fn add_with(&mut self, id: &str, offer: Offer) {
+        if offer.built_in {
+            return self.add_here(id);
+        }
+        let (Some(item), Some(app)) = (self.items.iter().find(|i| i.id == id).cloned(), self.apps.app(&offer.app).cloned()) else { return };
+        self.next_ask += 1;
+        self.asked_apps.insert(self.next_ask, offer.name.clone());
+        self.to_apps.push((app, crate::apps::SEND_PERFORMANCE, item.id.clone(), self.next_ask));
+        self.say(format!("Adding {} with {}...", item.title(), offer.name));
+    }
+
+    /// An app's answer to a request of the screen's (`to_apps`): an empty result is a cancel.
+    pub fn app_answered(&mut self, token: u64, answer: Result<String, String>) {
+        let Some(name) = self.asked_apps.remove(&token) else { return };
+        match answer {
+            Ok(r) if !r.is_empty() => self.say(format!("Added with {name}")),
+            Ok(_) => self.say(format!("{name} did not add it")),
+            Err(e) => self.say(format!("{name}: {e}")),
+        }
+    }
+
+    fn add_here(&mut self, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id).cloned() else { return };
         let state = self.state_file.as_deref().and_then(read_state);
         let add = Add { id: item.id.clone(), name: item.name.clone(), current: state.as_ref().and_then(|s| s.1) };

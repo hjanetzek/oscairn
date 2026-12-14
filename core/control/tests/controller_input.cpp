@@ -7,6 +7,7 @@
 // (MIDI to the rendered level, paced like an audio device, judged in blocks rendered) and to
 // reach a client's cached values over the socket (what a UI shows, judged against the clock).
 #include "oscairn/session.h"
+#include "oscairn/json_rpc.h"
 #include "oscairn/local_socket.h"
 #include "oscairn/remote_control.h"
 #include "AllocationGuard.h"
@@ -931,6 +932,59 @@ namespace
         std::filesystem::remove_all(root);
     }
 
+    // A screen knob on a range's low end stops at the high end the app published with the page
+    // (`controllers.view` `screen` `high`), as a drag and the dial do on the parameter screen (#609).
+    void ranges(const char* fixture)
+    {
+        Session s(48000, frames);
+        const auto a = s.add("a", fixture, "org.kick.test.stepped");
+        const auto pa = s.addPart("A");
+        s.insertIntoPart(pa, 0, a);
+        s.setParameter(a, 8, 1); // the range's high end: Toggle, 0 to 1
+        s.commit();
+        auto screen = group(Role::Screen, "knobs", 1, {48});
+        screen.midi.encodings = {Encoding::TwosComplement};
+        s.setControllers({screen}, {{"SMK-37 Elite -Master", "smk", 1}});
+        Control::SessionStatus status; status.midiInputs = {{MidiEndpoint::Kind::Usb, smk, "SMK-37 Elite -Master"}};
+        s.setHostStatus(status);
+        s.service(); render(s); s.service();
+        JsonRpc rpc{s};
+        auto view = [&](const std::string& high) {
+            const auto answer = rpc.dispatch("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"controllers.view\",\"params\":{\"screen\":{\"name\":\"Mode\",\"params\":[{\"kind\":\"parameter\",\"node\":" + std::to_string(a) + ",\"param\":9,\"high\":" + high + "}]}}}");
+            check(answer && answer->find("\"error\"") == std::string::npos, "controllers.view takes a range's high end: " + answer.value_or("no answer"));
+        };
+        view("8");
+        check(s.controllerSurface().screen.highs == std::vector<uint32_t>{8}, "the page keeps the high end published with it");
+        s.service();
+        check(near(s.parameter(a, 9), 0) && near(s.parameter(a, 8), 1), "the page's range starts at Mode 0, its high end at 1");
+        // Turned all the way up, the knob stops at the high end; without the check it reaches Mode 4.
+        for(int i = 0; i < 127; ++i) cc(s, 48, 1);
+        s.service();
+        check(near(s.parameter(a, 9), 1), "a screen knob on a range stops at its high end: " + std::to_string(s.parameter(a, 9)));
+        // One step down leaves it at once (not stuck at the top).
+        cc(s, 48, 127); s.service();
+        check(s.parameter(a, 9) < 1, "and a step down moves it again: " + std::to_string(s.parameter(a, 9)));
+        // A high end that is no parameter of the node is no high end: the knob is not held.
+        s.setParameter(a, 9, 0); s.commit(); s.service();
+        view("12345");
+        for(int i = 0; i < 200; ++i) cc(s, 48, 1);
+        s.service();
+        check(near(s.parameter(a, 9), 4), "a high end that is no parameter leaves the knob its whole range: " + std::to_string(s.parameter(a, 9)));
+        // A high end equal to its low end is no range either: the knob is not held at its own value.
+        s.setParameter(a, 9, 0); s.commit(); s.service();
+        view("9");
+        for(int i = 0; i < 200; ++i) cc(s, 48, 1);
+        s.service();
+        check(near(s.parameter(a, 9), 4), "a high end equal to its low end leaves the knob its whole range: " + std::to_string(s.parameter(a, 9)));
+        // A high end with its own knob stops at the low end, turned down.
+        s.setParameter(a, 9, 1); s.setParameter(a, 8, 1); s.commit(); s.service();
+        const auto both = rpc.dispatch("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"controllers.view\",\"params\":{\"screen\":{\"name\":\"Mode\",\"params\":[{\"kind\":\"parameter\",\"node\":" + std::to_string(a) + ",\"param\":8},{\"kind\":\"parameter\",\"node\":" + std::to_string(a) + ",\"param\":9,\"high\":8}]}}}");
+        check(both && both->find("\"error\"") == std::string::npos, "controllers.view takes the high end's own knob");
+        for(int i = 0; i < 127; ++i) cc(s, 48, 127);
+        s.service();
+        check(near(s.parameter(a, 8), 1), "a screen knob on a range's high end stops at its low end: " + std::to_string(s.parameter(a, 8)));
+    }
+
     // A Performance's `input.controls` off (`setControls(false)`): one switch takes every assignable
     // control's input — an assigned knob, and the panel's — off the parts at once, while notes and a
     // sustain pedal still play; turned back on it restores the parts' settings unchanged.
@@ -1000,6 +1054,13 @@ int main(int argc, char** argv)
         try { tables(argv[1]); }
         catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
         if(!failures) std::puts("ok: a part's wheel moves its effect's parameters through measured curves by the box law");
+        return failures ? 1 : 0;
+    }
+    if(argc > 2 && std::string(argv[2]) == "--ranges")
+    {
+        try { ranges(argv[1]); }
+        catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
+        if(!failures) std::puts("ok: a screen knob on a range stops at its high end");
         return failures ? 1 : 0;
     }
     try { mapping(argv[1]); parameters(argv[1]); morphs(argv[1]); sends(argv[1]); transportButtons(); panelPedal(argv[1]); loneWheels(argv[1], false); navigation(); sceneButtons(argv[1]); switches(argv[1]); identical(argv[1]); controlsOff(argv[1]); for(int run = 1; run <= 3 && !latency(argv[1], run == 3); ++run) {} panLatency(argv[1]); }

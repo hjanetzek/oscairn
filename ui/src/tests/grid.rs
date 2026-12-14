@@ -161,6 +161,7 @@ fn the_page_is_laid_out_from_the_plugins_data() {
     assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12], "the shown tiles by priority, numbered first");
     assert_eq!(view.1["screen"]["name"], "Voice");
     assert_eq!(view.1["screen"]["params"][0], json!({"kind": "parameter", "node": 2, "param": 0}));
+    assert_eq!(view.1["screen"]["params"][6], json!({"kind": "parameter", "node": 2, "param": 6, "high": 7}), "a range's high end travels with its low end");
     // Every value of a stepped parameter's text is asked for (the list's, the buttons' names).
     assert!((0..6).all(|v| out.iter().any(|o| o.0 == "params.text" && o.1["param"] == 5 && o.1["value"] == v as f64)));
     p.reply(Request::Values, Ok(json!({"values": every_kind_values().iter().map(|(id, v)| json!({"node": 2, "param": id, "value": v})).collect::<Vec<_>>()})));
@@ -174,7 +175,7 @@ fn the_page_is_laid_out_from_the_plugins_data() {
     assert_eq!(t[3].chosen, 1);
     assert_eq!((t[4].on, t[4].value.as_str()), (true, "On"));
     assert_eq!(t[5].value.as_str(), "Saw", "the list shows its value's text");
-    assert_eq!(t[6].value.as_str(), "C2 – C6", "a range shows both ends");
+    assert_eq!(t[6].value.as_str(), "C2–C6", "a range shows both ends");
     assert!((t[6].high - 84. / 127.).abs() < 1e-6);
     assert_eq!(t[7].value.as_str(), "50 %", "read only: the plugin's text alone");
     let g = ui.global::<crate::GridState>();
@@ -874,19 +875,10 @@ fn params_reachable_from_home_by_panel_moves() {
     assert_eq!(ui.get_screen(), 3, "the shell opens on Play");
     walk_act(&mut f, &mut total, "move:1", 1, &list, &mut published);
     walk_act(&mut f, &mut total, "confirm:1", 1, &list, &mut published);
-    assert_eq!(ui.get_screen(), 4, "the press on a part opens the Part screen");
-    // The Part screen: the dial down to "Insert effects", pressed, opens the chain.
-    let part_cursor = |ui: &Shell| -> Option<String> {
-        ui.global::<crate::PartState>().get_rows().iter().find(|r| r.cursor).map(|r| r.label.to_string())
-    };
-    let mut moves = 0;
-    while part_cursor(&ui).as_deref() != Some("Insert effects") {
-        walk_act(&mut f, &mut total, "move", 1, &list, &mut published);
-        moves += 1;
-        let rows: Vec<String> = ui.global::<crate::PartState>().get_rows().iter().map(|r| r.label.to_string()).collect();
-        assert!(moves < 60, "the dial never reached Insert effects: {:?} among {rows:?}", part_cursor(&ui));
-    }
-    walk_act(&mut f, &mut total, "confirm", 1, &list, &mut published);
+    assert_eq!(ui.get_screen(), 7, "the press on a part opens its PART page");
+    // The PART page: the dial onto Sound, pressed, and its Insert effects chosen: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| walk_act(&mut f, &mut total, key, by, &list, &mut published));
+    let part_cursor = |ui: &Shell| -> Option<String> { ui.global::<crate::PartState>().get_rows().iter().find(|r| r.cursor).map(|r| r.label.to_string()) };
     assert_eq!(ui.get_screen(), 5, "Insert effects opens the chain");
     // The chain: the dial onto the plugin, pressed: its actions; on to Parameters.
     let mut moves = 0;
