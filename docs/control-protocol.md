@@ -802,7 +802,7 @@ listing those that would do (empty for a method apps may not call at all):
 A `subscribe` naming a topic outside the grant is refused whole. **No file paths from apps:** a
 method given a path on the engine's filesystem is refused (`-32008`, "takes no file path from an
 app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
-`budget.estimate`, `library.export`, `.contents` and `.install`, `plugins.addBuild`,
+`budget.estimate`, `library.export`, `.contents`, `.install` and `.removeFolder`, `record.export`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
 `graph.add`, `graph.replace` and a `path` value in `properties.set`. Allowed are a Performance's
 folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that

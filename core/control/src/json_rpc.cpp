@@ -692,7 +692,7 @@ namespace oscairn
                         refuse(topic->first,topic->second);
             static const std::map<std::string_view,std::string_view> paths{
                 {"performance.save","directory"},{"performance.load","directory"},{"performance.prepare","directory"},{"performance.warmth","directories"},{"budget.estimate","directory"},
-                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},
+                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},{"library.removeFolder","folder"},{"record.export","folder"},
                 {"library.contents","file"},{"library.install","file"},{"plugins.addBuild","path"},{"assets.register","folder"},{"assets.import","file"},
                 {"state.save","directory"},{"sounds.prepare","state"},{"graph.add","path"},{"graph.replace","path"},
                 {"packages.list","source"},{"packages.install","source"},{"packages.addRepository","address"}};

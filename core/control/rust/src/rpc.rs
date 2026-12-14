@@ -335,6 +335,8 @@ const PATHS: &[(&str, &str)] = &[
     ("library.export", "file"),
     ("library.exportLibrary", "file"),
     ("library.addFolder", "folder"),
+    ("library.removeFolder", "folder"),
+    ("record.export", "folder"),
     ("library.contents", "file"),
     ("library.install", "file"),
     ("plugins.addBuild", "path"),
