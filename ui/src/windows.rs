@@ -162,6 +162,7 @@ fn make(id: usize, socket: PathBuf, profile: &Profile) -> Result<(Shell, slint::
     theme::attach(&ui);
     ui.global::<crate::Theme>().set_touch_primary(profile.touch_primary);
     theme::apply(&ui, &theme::chosen(&places, &crate::settings::chosen_theme(), &profile.theme));
+    ui.global::<crate::Theme>().set_tab_placement_setting(crate::settings::tab_placement());
     let watch = slint::Timer::default();
     theme::follow(&ui, places, profile.theme.clone(), &watch);
     shell::show_settings(&ui, crate::settings::top_bar(profile.top_bar));
