@@ -284,6 +284,20 @@ impl Replay {
                 }
                 mark(format!("! {line}").as_bytes());
             }
+            "asset-library" => {
+                // A library in the sound asset store's registry, as assets.register leaves one (replay.cpp's).
+                let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
+                let mut words = line.splitn(4, ' ').skip(1);
+                let (id, fingerprint, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""), words.next().unwrap_or("").trim_start());
+                if id.is_empty() || fingerprint.is_empty() || name.is_empty() {
+                    return Err("asset-library ID FINGERPRINT NAME".into());
+                }
+                let root = std::path::Path::new(self.fixtures.get("data").ok_or("no data folder")?).join("assets");
+                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("libraries.tsv")).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, format!("{id}\t{fingerprint}\t\t{name}\n").as_bytes()).map_err(|e| e.to_string())?;
+                mark(text);
+            }
             _ => return Err("unknown host line".into()),
         }
         Ok(())

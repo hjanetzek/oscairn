@@ -266,6 +266,17 @@ namespace
                 else ::unsetenv(name.c_str());
                 mark("! " + line);
             }
+            else if( word == "asset-library" ) // a library in the sound asset store's registry, as assets.register leaves one
+            {
+                std::string id, fingerprint, name;
+                words >> id >> fingerprint >> std::ws;
+                std::getline(words,name);
+                if( id.empty() || fingerprint.empty() || name.empty() ) throw std::runtime_error("asset-library ID FINGERPRINT NAME");
+                const auto root = fs::path(fixtures.at("data")) / "assets";
+                fs::create_directories(root);
+                std::ofstream(root / "libraries.tsv",std::ios::binary | std::ios::app) << id << '\t' << fingerprint << '\t' << '\t' << name << '\n';
+                mark(text);
+            }
             else throw std::runtime_error("unknown host line (! end without ! repeat?)");
         }
     };
