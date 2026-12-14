@@ -8,6 +8,32 @@
 #[cfg(unix)]
 pub mod host;
 
+/// Held around every process this program starts (`spawn`) and, where recvmsg cannot mark a received descriptor
+/// close-on-exec itself (macOS), from an app's descriptor received to its mark (host.rs): no process started meanwhile
+/// inherits a descriptor not meant for it (#632).
+pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts `command`: every process this program starts goes through here (a test holds the source to it).
+pub fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
+/// Connects to the engine's socket: every connection this program makes goes through here (the same test). The
+/// shell's connection carries every permission, so no process may inherit it: on macOS std makes the socket and marks
+/// it close-on-exec in two steps, so both happen under SPAWNING (Linux makes it close-on-exec at once).
+#[cfg(unix)]
+pub fn connect(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    #[cfg(not(target_os = "linux"))]
+    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    std::os::unix::net::UnixStream::connect(path)
+}
+
+#[cfg(windows)]
+pub fn connect(path: &Path) -> std::io::Result<uds_windows::UnixStream> {
+    uds_windows::UnixStream::connect(path)
+}
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -280,6 +306,122 @@ mod tests {
         json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
             "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE, "name": "Add to setlist"}],
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
+    }
+
+    /// What starts a process or makes a descriptor in two steps (macOS: made, then marked close-on-exec), each of which
+    /// must go through `spawn` or `connect` or happen under SPAWNING: a method call on a `Command` (`.spawn()`,
+    /// `.output()`, `.status()`) or the same named as a path (`Command::spawn(&mut c)`, a `let f = Command::spawn`), a
+    /// `Command` renamed by `use`, libc's fork, exec, posix_spawn and system, and the sockets and pipes std makes in two
+    /// steps there. Comments are not read; spaces are ignored.
+    fn unguarded(line: &str) -> bool {
+        const FORMS: &[&str] = &[
+            ".spawn()", ".output()", ".status()", "Command::spawn", "Command::output", "Command::status", "Command>::spawn",
+            "Command>::output", "Command>::status", "CommandExt::exec", ".exec()", "fork(", "libc::exec", "execv(", "execve(",
+            "execvp(", "execl(", "execle(", "execlp(", "posix_spawn", "libc::system(", "UnixStream::connect",
+            "UnixStream::pair", "UnixListener::bind", "UnixDatagram", "io::pipe(", "libc::pipe", "libc::socket",
+        ];
+        let code = line.split("//").next().unwrap_or_default();
+        let tight: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        FORMS.iter().any(|f| tight.contains(f)) || code.contains("Command as ")
+    }
+
+    #[test]
+    fn the_spawn_check_catches_every_form() {
+        for planted in [
+            "let child = Command::spawn(&mut c)?;",
+            "let child = std::process::Command::spawn ( &mut c );",
+            "let start = std::process::Command::spawn; start(&mut c)",
+            "let mut c = std::process::Command::new(\"x\"); let child = c.spawn();",
+            "Command::new(\"x\").output()",
+            "c.status ()",
+            "<Command>::spawn(&mut c)",
+            "use std::process::Command as Cmd;",
+            "let pid = unsafe { libc::fork() };",
+            "unsafe { libc::execvp(p, a) };",
+            "libc::posix_spawn(&mut pid, path, null(), null(), argv, envp)",
+            "let s = UnixStream::connect(&path)?;",
+            "let (r, w) = std::io::pipe()?;",
+        ] {
+            assert!(unguarded(planted), "missed: {planted}");
+        }
+        for fine in ["thread::Builder::new().spawn(move || run())", "std::thread::spawn(f)", "self.status(&params)", "// c.spawn() in a comment"] {
+            assert!(!unguarded(fine), "not a start: {fine}");
+        }
+    }
+
+    /// The close-on-exec gap (#632): on macOS a descriptor is made, then marked close-on-exec, so a process started in
+    /// between inherits it. Every process this program starts is started through `spawn`, and every engine connection
+    /// made through `connect`, both under SPAWNING. Not read: code built only for tests (it never runs in the shell):
+    /// `tests.rs` and `tests/` (`#[cfg(test)] mod tests;` in main.rs), `theme/tests.rs` (in theme.rs), and a file's
+    /// `#[cfg(test)] (pub) mod tests { ... }`. The only lines allowed are in EXEMPT, each found exactly once.
+    /// shortcut: the crates the UI links start processes and make descriptors of their own that this cannot see.
+    #[test]
+    fn every_process_is_started_through_spawn() {
+        const TEST_ONLY: &[&str] = &["tests.rs", "tests", "theme/tests.rs"];
+        // The guarded forms themselves: the one spawn, the one connect, and the app's output pipe, made under the lock.
+        const EXEMPT: &[(&str, &str)] =
+            &[("apps/mod.rs", "command.spawn()"), ("apps/mod.rs", "std::os::unix::net::UnixStream::connect(path)"),
+            ("apps/mod.rs", "uds_windows::UnixStream::connect(path)"),
+            ("apps/host.rs", "std::io::pipe()")];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (declared, by) in [("main.rs", "#[cfg(test)]\nmod tests;"), ("theme.rs", "#[cfg(test)]\nmod tests;")] {
+            assert!(std::fs::read_to_string(src.join(declared)).unwrap().contains(by), "{declared} declares its tests for tests only");
+        }
+        fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                let relative = p.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+                if TEST_ONLY.contains(&relative.as_str()) {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(src, &p, found);
+                } else if relative.ends_with(".rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let mut lines = text.lines().peekable();
+                    while let Some(line) = lines.next() {
+                        // A test module, from `#[cfg(test)]` to the first `}` at the line's start: its contents are
+                        // indented, so this ends it no later (a `}` in a string there only ends it early: read, not missed).
+                        if line == "#[cfg(test)]" && lines.peek().is_some_and(|l| l.starts_with("mod tests {") || l.starts_with("pub mod tests {")) {
+                            lines.by_ref().take_while(|l| *l != "}").for_each(drop);
+                        } else if unguarded(line) {
+                            found.push((relative.clone(), line.trim().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&src, &src, &mut found);
+        for (file, line) in EXEMPT {
+            let at = found.iter().filter(|(f, l)| f == file && l.contains(line)).count();
+            assert_eq!(at, 1, "{file}: {line} is exempt where it is, once");
+        }
+        found.retain(|(f, l)| !EXEMPT.iter().any(|(file, line)| f == file && l.contains(line)));
+        let found: Vec<String> = found.iter().map(|(f, l)| format!("{f}: {l}")).collect();
+        assert!(found.is_empty(), "started or made other than through apps::spawn and apps::connect:\n{}", found.join("\n"));
+    }
+
+    /// The engine connection is made under SPAWNING on macOS: a spawn under way holds it off.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_connection_is_made_under_the_spawn_lock() {
+        let dir = temp("connect");
+        let path = dir.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let held = SPAWNING.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || tx.send(connect(&p).map(|s| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: reads the descriptor's flags, the stream's own.
+            unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFD) & libc::FD_CLOEXEC }
+        })));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "connected while a spawn held the lock");
+        drop(held);
+        let cloexec = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_ne!(cloexec, 0, "close-on-exec when the lock is let go");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
