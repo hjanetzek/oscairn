@@ -5,8 +5,12 @@
 
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::time::Duration;
 
 use crate::{EditState, EditTile, Shell};
+
+/// How often the meters are asked while Part Edit is shown: the Mixer's rate, the same `parts.meters`.
+pub const METER_INTERVAL: Duration = crate::mixer::METER_INTERVAL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -41,6 +45,12 @@ fn look(node: &Value) -> Look {
     }
 }
 
+/// Whether a node carries audio: any audio input or output port with a channel (`graph.get`'s `audioInputs` and
+/// `audioOutputs`). A MIDI effect has neither, so its tile has no level bars.
+fn audio(node: &Value) -> bool {
+    ["audioInputs", "audioOutputs"].iter().any(|key| node[key].as_array().is_some_and(|ports| ports.iter().any(|p| p["channels"].as_u64().unwrap_or(0) > 0)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     /// The plugin's node (0 for PART, a send and Add).
@@ -56,12 +66,15 @@ pub struct Tile {
     pub lane: usize,
     pub index: usize,
     pub count: usize,
+    /// Whether the tile carries audio: its level bars are the part's meter's, one per channel; a MIDI effect
+    /// carries none (owner, 2026-12-13).
+    pub audio: bool,
 }
 
 impl Tile {
     /// A tile that is not a plugin: PART, a send or Add.
     fn plain(name: String, kind: Kind) -> Tile {
-        Tile { node: 0, name, kind, look: Look::Plays, branch: String::new(), split: 0, lane: 0, index: 0, count: 0 }
+        Tile { node: 0, name, kind, look: Look::Plays, branch: String::new(), split: 0, lane: 0, index: 0, count: 0, audio: matches!(kind, Kind::Part | Kind::Send) }
     }
 
     /// A plugin tile: a plugin moves, PART, a send and Add never do.
@@ -96,7 +109,7 @@ fn chain(graph: &Value, part: &Value, chain: &Value, branch: &str, split: u64, l
                 _ => Kind::Other,
             };
             let name = node["name"].as_str().unwrap_or("a plugin").into();
-            out.push(Tile { node: n, name, kind, look: look(node), branch: branch.into(), split, lane, index, count: entries.len() });
+            out.push(Tile { node: n, name, kind, look: look(node), branch: branch.into(), split, lane, index, count: entries.len(), audio: audio(node) });
         } else if let Some(s) = part["splits"].as_array().and_then(|s| s.iter().find(|s| s["id"] == e["split"])).filter(|_| depth < 8) {
             let word = if s["kind"].as_str().unwrap_or("copy") == "copy" { "Zone" } else { "Lane" };
             let id = s["id"].as_u64().unwrap_or(0);
@@ -124,6 +137,9 @@ pub struct Column {
     pub last: u64,
     /// What "+ Add" just added (a node, else a send's tile name): chosen once the graph has it.
     pub want: Option<(u64, String)>,
+    /// The part's recent peaks per channel as `parts.meters` gave them, on the Mixer's -60..+6 dB scale: the
+    /// tiles that carry audio show them, a bar each (the first two channels, as Play's strips).
+    pub peaks: Vec<f32>,
 }
 
 /// What a choice of the "+ Add" menu adds.
@@ -150,6 +166,8 @@ impl Column {
         self.part = part;
         self.last = 0;
         self.tiles = tiles(graph, part);
+        // Another part's levels are not this one's: the bars wait for its meters.
+        self.peaks.clear();
         self.choose_node(node);
     }
 
@@ -299,9 +317,35 @@ impl Column {
         }
     }
 
+    /// `parts.meters`: the part's channels' recent peaks, the first two (as Play's strips, the loudest of the
+    /// rest in the second), for the tiles' level bars.
+    pub fn meters(&mut self, result: &Value) {
+        self.peaks = result["meters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["part"].as_u64() == Some(self.part as u64))
+            .and_then(|m| m["channels"].as_array())
+            .map(|channels| channels.iter().filter_map(Value::as_f64).take(2).map(crate::mixer::meter).collect())
+            .unwrap_or_default();
+    }
+
+    /// The level bars of `t`: the part's peaks, one per channel, on a tile that carries audio; none on a tile
+    /// that carries none (a MIDI effect's).
+    pub fn bars(&self, t: &Tile) -> Vec<f32> {
+        if t.audio { self.peaks.clone() } else { Vec::new() }
+    }
+
     pub fn show(&self, ui: &Shell) {
         let state = ui.global::<EditState>();
-        let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile { name: t.name.as_str().into(), kind: t.kind as i32, look: t.look as i32, failed: false, branch: t.branch.as_str().into() }).collect();
+        let rows: Vec<EditTile> = self.tiles.iter().map(|t| EditTile {
+            name: t.name.as_str().into(),
+            kind: t.kind as i32,
+            look: t.look as i32,
+            failed: false,
+            branch: t.branch.as_str().into(),
+            peaks: ModelRc::new(VecModel::from(self.bars(t))),
+        }).collect();
         let model = state.get_tiles();
         let same = model.row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| model.row_data(i).as_ref() == Some(r));
         if !same {
@@ -343,6 +387,38 @@ mod tests {
             names,
             [("PART", Kind::Part, Look::Plays, ""), ("B3", Kind::Instrument, Look::Plays, ""), ("Drive", Kind::Effect, Look::Bypassed, ""), ("Delay", Kind::Effect, Look::Plays, "Zone 1"), ("Chorus", Kind::Effect, Look::Plays, "Zone 2"), ("Send to Reverb", Kind::Send, Look::Plays, ""), ("+ Add", Kind::Add, Look::Plays, "")]
         );
+    }
+
+    // A tile's level bars are the part's meters, one per channel (owner, 2026-12-13): a MIDI effect's tile, with no
+    // audio, has none; the first two channels are its two bars (as Play's strips), and another part's meters are
+    // not this part's.
+    #[test]
+    fn the_tiles_bars_are_the_parts_meters_one_per_channel() {
+        let g = json!({
+            "parts": [
+                {"id": 1, "name": "Organ", "chain": [9, 10, 11], "sends": [{"bus": 2, "level": 0.5}]},
+                {"id": 2, "name": "Reverb", "input": {"kind": "bus"}, "chain": []},
+            ],
+            "nodes": [
+                {"id": 9, "name": "Arp", "noteInputs": 1, "noteOutputs": 1},
+                {"id": 10, "name": "B3", "audioOutputs": [{"channels": 2}], "noteInputs": 1},
+                {"id": 11, "name": "Drive", "audioInputs": [{"channels": 2}], "audioOutputs": [{"channels": 2}]},
+            ]
+        });
+        let mut c = Column::default();
+        c.open(1, &g, None);
+        c.meters(&json!({"meters": [{"part": 1, "channels": [0.5, 0.25]}]}));
+        let bars: Vec<(&str, Vec<f32>)> = c.tiles.iter().map(|t| (t.name.as_str(), c.bars(t))).collect();
+        let stereo = vec![crate::mixer::meter(0.5), crate::mixer::meter(0.25)];
+        assert_eq!(bars, [("PART", stereo.clone()), ("Arp", vec![]), ("B3", stereo.clone()), ("Drive", stereo.clone()), ("Send to Reverb", stereo.clone()), ("+ Add", vec![])]);
+        c.meters(&json!({"meters": [{"part": 1, "channels": [0.5]}]}));
+        assert_eq!(c.bars(&c.tiles[0]), vec![crate::mixer::meter(0.5)], "a mono part has one bar");
+        c.meters(&json!({"meters": [{"part": 1, "channels": [0.5, 0.25, 0.5, 0.25]}]}));
+        assert_eq!(c.bars(&c.tiles[0]).len(), 2, "the first two channels, as Play's strips");
+        c.meters(&json!({"meters": [{"part": 1, "channels": []}]}));
+        assert!(c.bars(&c.tiles[0]).is_empty(), "no channels, no bars");
+        c.meters(&json!({"meters": [{"part": 2, "channels": [1.0]}]}));
+        assert!(c.bars(&c.tiles[0]).is_empty(), "another part's meters are not this part's");
     }
 
     #[test]

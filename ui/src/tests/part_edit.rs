@@ -8,24 +8,45 @@ use super::*;
 
 use crate::EditState;
 
+/// What `quiet` and `meters` answer a request with.
+fn quiet_result(r: &serde_json::Value, graph: &serde_json::Value) -> serde_json::Value {
+    match r["method"].as_str().unwrap_or_default() {
+        "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
+        "graph.get" => graph.clone(),
+        "edit.history" => json!({"undo": "", "redo": ""}),
+        "params.list" => super::pages::param_list(),
+        "params.get" => json!({"values": []}),
+        "params.text" => json!({"text": "t"}),
+        "window.info" => json!({"available": false}),
+        "session.status" => json!({"midiInputs": [], "failures": []}),
+        "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
+        "parts.meters" | "wires.meters" => json!({"meters": []}),
+        "library.query" => json!({"items": [], "total": 0}),
+        _ => json!({}),
+    }
+}
+
 fn quiet(f: &mut Fixture, graph: &serde_json::Value) {
     while let Some(r) = f.engine.try_request(std::time::Duration::from_millis(30)) {
-        let result = match r["method"].as_str().unwrap_or_default() {
-            "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
-            "graph.get" => graph.clone(),
-            "edit.history" => json!({"undo": "", "redo": ""}),
-            "params.list" => super::pages::param_list(),
-            "params.get" => json!({"values": []}),
-            "params.text" => json!({"text": "t"}),
-            "window.info" => json!({"available": false}),
-            "session.status" => json!({"midiInputs": [], "failures": []}),
-            "harmony.get" => json!({"key": {"root": 0, "scale": [0, 2, 4, 5, 7, 9, 11], "name": "Major"}, "parts": [], "scales": ["Major", "Minor"]}),
-            "parts.meters" | "wires.meters" => json!({"meters": []}),
-            "library.query" => json!({"items": [], "total": 0}),
-            _ => json!({}),
-        };
+        let result = quiet_result(&r, graph);
         f.reply(&r, json!({"result": result}));
     }
+}
+
+/// Waits for the shell's next `parts.meters` (the meters' timer), answering it with part 10's `channels` (its
+/// linear peaks) and everything else as `quiet` does; whether the meters were asked.
+fn meters(f: &mut Fixture, graph: &serde_json::Value, channels: serde_json::Value) -> bool {
+    for _ in 0..20 {
+        slint::platform::update_timers_and_animations();
+        let Some(r) = f.engine.try_request(std::time::Duration::from_millis(40)) else { continue };
+        let asked = r["method"] == "parts.meters";
+        let result = if asked { json!({"meters": [{"part": 10, "channels": channels}]}) } else { quiet_result(&r, graph) };
+        f.reply(&r, json!({"result": result}));
+        if asked {
+            return true;
+        }
+    }
+    false
 }
 
 fn tiles(ui: &Shell) -> Vec<String> {
@@ -456,4 +477,74 @@ fn part_edit_off_looks_by_the_dial_and_touch() {
     serve(&mut f, &old, &mut saw);
     assert_eq!(looks(&ui), [0, 1, 0, 1, 0, 0], "without offMode, both are bypassed");
     assert_eq!(note(&ui), ("Bypassed · passes through".to_string(), false));
+}
+
+// Part Edit's tiles show the part's meters as level bars (#531, owner 2026-12-13): one per channel of its sound,
+// on the tiles that carry audio; a MIDI effect's tile has none. The meters are `parts.meters`, the answer the
+// Parts list asks, which the shell asks here too.
+#[test]
+fn part_edit_tiles_show_the_parts_meters_one_bar_per_channel() {
+    let mut graph = super::part::part_graph();
+    // An Arp before the instrument: a note effect, carrying no audio to meter.
+    graph["nodes"].as_array_mut().unwrap().push(json!({"id": 9, "name": "Arp", "plugin": {"name": "Arp"}, "audioInputs": [], "audioOutputs": [], "noteInputs": 1, "noteOutputs": 1, "enabled": true}));
+    graph["parts"][0]["chain"] = json!([9, 2, 1]);
+    let mut f = super::bar::play_on_the_shell("part-edit-meters", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    quiet(&mut f, &graph);
+    let ui = f.screen.ui.clone_strong();
+    ui.global::<crate::PlayState>().invoke_part_tapped(0);
+    quiet(&mut f, &graph);
+    assert_eq!(ui.get_screen(), 4, "the part opens Part Edit");
+    let bars = |ui: &Shell| -> Vec<(String, Vec<f32>)> { ui.global::<EditState>().get_tiles().iter().map(|t| (t.name.to_string(), t.peaks.iter().collect())).collect() };
+    // Two channels: two bars on every tile that carries audio, at the meter's values; none on the Arp's.
+    assert!(meters(&mut f, &graph, json!([0.5, 0.25])), "Part Edit asks the meters");
+    quiet(&mut f, &graph);
+    let stereo = vec![crate::mixer::meter(0.5), crate::mixer::meter(0.25)];
+    assert_eq!(bars(&ui), [
+        ("PART".to_string(), stereo.clone()),
+        ("Arp".to_string(), vec![]),
+        ("Chorus".to_string(), stereo.clone()),
+        ("Rhodes".to_string(), stereo.clone()),
+        ("Send to Reverb".to_string(), stereo.clone()),
+        ("+ Add".to_string(), vec![]),
+    ], "a bar per channel, none on the MIDI effect");
+    // One channel: one bar.
+    assert!(meters(&mut f, &graph, json!([0.5])), "the meters are asked again");
+    quiet(&mut f, &graph);
+    assert_eq!(bars(&ui)[0].1, vec![crate::mixer::meter(0.5)], "a mono part has one bar");
+    // The bars are drawn: the meter's green at the foot of a tile that carries audio, none on the Arp's.
+    assert!(meters(&mut f, &graph, json!([0.5, 0.25])));
+    f.screen.frame();
+    f.screen.frame();
+    let t = ui.global::<crate::Theme>();
+    let (margin, touch, pad) = (t.get_margin(), t.get_touch(), t.get_pad_tight());
+    let top = ui.get_content_top();
+    let green = |i: usize| {
+        let y = (top + margin + i as f32 * (touch + pad)) as usize;
+        let (x0, x1) = (margin as usize, ui.get_edit_column_w() as usize);
+        let (y0, y1) = ((y + (touch - pad - 5.) as usize), (y + (touch - pad) as usize));
+        let c = t.get_positive();
+        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| {
+            let p = f.screen.pixels[y * f.screen.w + x];
+            (p.r, p.g, p.b) == (c.red(), c.green(), c.blue())
+        }).count()
+    };
+    assert!(green(3) > 50, "Rhodes' tile draws its level bars: {} green pixels", green(3));
+    assert_eq!(green(1), 0, "the Arp's tile, carrying no audio, draws none");
+    // The stripe down the tiles' left edge, in each kind's color (Theme.kind-color): the instrument's accent on
+    // Rhodes, none of it on the Arp (notes and the rest).
+    let edge = |i: usize| {
+        let y = (top + margin + i as f32 * (touch + pad)) as usize;
+        let c = t.get_accent();
+        (y..y + touch as usize).filter(|&y| {
+            let p = f.screen.pixels[y * f.screen.w + (margin + 2.) as usize];
+            (p.r, p.g, p.b) == (c.red(), c.green(), c.blue())
+        }).count()
+    };
+    assert!(edge(3) > 20, "the instrument tile's stripe is the instrument color: {} pixels", edge(3));
+    assert_eq!(edge(1), 0, "the Arp's stripe is not");
+    // The picture at the FANTOM's size and scale, for a look by eye.
+    f.screen.set_scale(1.55);
+    f.screen.frame();
+    f.screen.frame();
+    png(&f.screen, "part-edit-meters-fantom");
 }
