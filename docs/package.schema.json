@@ -167,7 +167,7 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["kind", "role", "platform", "id", "version", "name", "sha256", "listing", "installed"],
-            "description": "One platform's build of an app (RFC 0022): the folder its app.json is in. sha256 is the whole part's digest as a folder bundle's; each signature is over oscairn-app-1, the ID, version and digest.",
+            "description": "One platform's build of an app (RFC 0022): the folder its app.json is in. sha256 is the whole part's digest as a folder bundle's; each signature is over oscairn-app-1, the ID, version, platform and digest.",
             "properties": {
               "kind": { "const": "app" },
               "role": { "const": "required" },

@@ -207,8 +207,9 @@ another, each `{key, signature}` (the signer's public key and the signature, in 
   key) gets another entry; nothing in the bundle changes.
 - **App signature: who made this app?** An app travels in a package of format 4 as one `app` part
   per platform ([library-archive.md](../library-archive.md#version-4), RFC 0022 step 5), and each
-  carries `signatures` over `oscairn-app-1\0` + its ID, version and digest, each NUL-terminated
-  (`oscairn-sign app` makes one), to be judged for install as a plugin build is, against keys
+  carries `signatures` over `oscairn-app-1\0` + its ID, version, platform and digest, each
+  NUL-terminated (`oscairn-sign app` makes one; the platform is signed so that one platform's
+  build cannot be relabeled as another's), to be judged for install as a plugin build is, against keys
   trusted for `apps` (not installed yet, #156). The install
   check already takes each code component's kind, so an app is one more entry in it.
 - **Archive signature: who put this archive together?** A sound designer's library, a
