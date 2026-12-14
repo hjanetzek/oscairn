@@ -475,7 +475,11 @@ namespace oscairn::assets
         std::error_code ec;
         if(!fs::is_regular_file(file, ec)) fail("file not found: " + file.string());
         const auto name = file.filename().string(); if(!plain(name) || name.size() > 255) fail("unsupported file name: " + name);
-        const auto hash = sha256File(file); auto& library = user();
+        auto& library = user();
+        // Room for the copy, with 256 MiB left over, before it is read.
+        const auto size = fs::file_size(file, ec); const auto room = fs::space(library.path, ec).available;
+        if(ec || size > room || room - size < (uint64_t(256) << 20)) fail("not enough room for " + name);
+        const auto hash = sha256File(file);
         const auto relative = hash.substr(0, 16) + "/" + name;
         const auto target = fs::path(library.path) / relative;
         if(!fs::exists(target)) { fs::create_directories(target.parent_path()); fs::copy_file(file, target); }
@@ -497,6 +501,8 @@ namespace oscairn::assets
                 return ref;
             }
             catch(const std::exception&) {}
+        // A plugin's file is hashed and copied on the control thread: its size bounds how long that takes.
+        if(fs::file_size(path, ec) > maxCreatedBytes) fail("file too large for the user library (over 512 MiB): " + file);
         return import(path);
     }
 

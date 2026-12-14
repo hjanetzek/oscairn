@@ -17,9 +17,9 @@ const O_FLAGS: (c_int, c_int) = (0x200, 0x800); // O_CREAT, O_EXCL
 #[cfg(not(target_os = "linux"))]
 const O_RDWR: c_int = 2;
 #[cfg(target_os = "linux")]
-const SOCKET_OPTIONS: (c_int, c_int) = (1, 20); // SOL_SOCKET, SO_RCVTIMEO
+const SOCKET_OPTIONS: (c_int, c_int, c_int) = (1, 20, 21); // SOL_SOCKET, SO_RCVTIMEO, SO_SNDTIMEO
 #[cfg(target_os = "macos")]
-const SOCKET_OPTIONS: (c_int, c_int) = (0xffff, 0x1006);
+const SOCKET_OPTIONS: (c_int, c_int, c_int) = (0xffff, 0x1006, 0x1005);
 
 extern "C" {
     #[cfg(not(target_os = "linux"))]
@@ -146,11 +146,14 @@ pub fn spawn(program: &str, limit: &str, slot: &str) -> Result<(Socket, Pid), St
     }
     Ok((pair[0], pid))
 }
-/// SO_RCVTIMEO in seconds.
+/// SO_RCVTIMEO and SO_SNDTIMEO in seconds.
 pub fn receive_timeout(socket: Socket, seconds: i64) {
     let t = [seconds, 0i64]; // timeval: tv_sec, then tv_usec (an int on macOS, zero either way)
                              // SAFETY: our timeval, its size.
     unsafe { setsockopt(socket, SOCKET_OPTIONS.0, SOCKET_OPTIONS.1, t.as_ptr().cast(), 16) };
+    // The same for sends, so a worker that stops reading cannot hold one for good.
+    // SAFETY: as above.
+    unsafe { setsockopt(socket, SOCKET_OPTIONS.0, SOCKET_OPTIONS.2, t.as_ptr().cast(), 16) };
 }
 
 /// A shared mapping of `bytes`, made by name and unlinked at once, close-on-exec, its pages taken (Linux: with /dev/shm

@@ -826,7 +826,7 @@ oscairn_rust_worker(oscairn-protocol-hostile-worker oscairn_protocol_hostile_wor
 add_executable(oscairn-worker-hostile-test engine/tests/worker_hostile.cpp)
 target_link_libraries(oscairn-worker-hostile-test PRIVATE oscairn_plugin_host)
 add_dependencies(oscairn-worker-hostile-test oscairn-sysex-fixture oscairn-protocol-hostile-worker)
-foreach(way pools truncate channels parameters flood trickle)
+foreach(way pools truncate channels parameters flood trickle drip deaf asset)
     add_test(NAME worker-hostile-${way} COMMAND oscairn-worker-hostile-test $<TARGET_FILE:oscairn-protocol-hostile-worker> $<TARGET_FILE:oscairn-sysex-fixture> ${way})
     set_tests_properties(worker-hostile-${way} PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_REPLY_SECONDS=1;OSCAIRN_WORKER_BUDGET_US=50000")
 endforeach()

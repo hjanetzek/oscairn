@@ -17,7 +17,11 @@
 //!   channels: a description claiming 0xFFFFFFFF input channels and one output, which wrap to none;
 //!   parameters: a description with one parameter more than the block holds values for;
 //!   flood: a parameter's text asked, memory reservations asked of the engine instead, without end;
-//!   trickle: a parameter's text asked, a reply sent a byte every 200 ms, each in the receive timeout.
+//!   trickle: a parameter's text asked, a reply sent a byte every 200 ms, each in the receive timeout;
+//!   drip: a parameter's text asked, a memory reservation asked of the engine after every 700 ms of busy work, without end;
+//!   deaf: a parameter's text asked, memory reservations sent without end and the engine's answers never read;
+//!   asset: a parameter's text asked, each file of OSCAIRN_TEST_HOSTILE_ASSETS (one a line) asked to be made an asset,
+//!   the text the answers, a line each ("made" or the engine's reason).
 use super::{Shared, MAX_CONTEXTS, MAX_VOICE_NOTES};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 
@@ -35,6 +39,9 @@ pub const CHANNELS: u8 = 3;
 pub const PARAMETERS: u8 = 4;
 pub const FLOOD: u8 = 5;
 pub const TRICKLE: u8 = 6;
+pub const DRIP: u8 = 7;
+pub const DEAF: u8 = 8;
+pub const ASSET: u8 = 9;
 static MODE: AtomicU8 = AtomicU8::new(0);
 static POOL_AT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)]; // the true offsets, put back before each block
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -55,7 +62,7 @@ pub fn read_stall() {
 
 /// OSCAIRN_TEST_WORKER_HOSTILE, read before anything starts.
 pub fn read_mode() {
-    let ways = ["", "pools", "truncate", "channels", "parameters", "flood", "trickle"];
+    let ways = ["", "pools", "truncate", "channels", "parameters", "flood", "trickle", "drip", "deaf", "asset"];
     let v = std::env::var("OSCAIRN_TEST_WORKER_HOSTILE").unwrap_or_default();
     MODE.store(ways.iter().position(|w| *w == v).unwrap_or(0) as u8, Relaxed);
 }

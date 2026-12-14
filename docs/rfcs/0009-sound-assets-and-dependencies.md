@@ -249,6 +249,8 @@ Step 3 (2026-11-09):
   other copied into the user library. `prepared-instances` has the CLAP fixture keep a file it
   made: its saved state names `user/<hash>/made.wav`, and the Performance opens with the made
   file deleted.
+  A file to copy is refused over 512 MiB, or when the copy would leave the user library's disk
+  under 256 MiB free; a plugin worker may name only a file in the temporary folder (2026-12-14).
 - **LV2:** with a store, `state:mapPath`'s `abstract_path` turns each file the state names into an
   asset reference through `create`, stored under the abstract name
   `oscairn-assets/<first 16 hex digits>/<file name>` and listed in `assets.tsv` beside `state.ttl`;

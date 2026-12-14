@@ -121,7 +121,8 @@ fn f64_of(a: &AtomicU64) -> f64 {
 /// No socket: -1 on POSIX, INVALID_SOCKET on Windows.
 pub(crate) const NO_SOCKET: Socket = !0;
 const TIMEOUT: &str = "Plugin worker did not answer in time"; // worker/sys.rs's read_all, on SO_RCVTIMEO
-const MAX_ASKED: u32 = 1 << 20; // a worker's requests (memory, assets) while it serves one of the engine's
+const MAX_ASKED: u32 = 1 << 16; // a worker's requests (memory, assets) while it serves one of the engine's: a load of a
+                                // large multisample resolves some thousands
 
 pub(crate) static REQUESTS: AtomicU64 = AtomicU64::new(0); // the requests made to any worker (workerRequests)
 pub(crate) static FAILURES: AtomicU64 = AtomicU64::new(0); // worker processes failed (workerFailures)
@@ -513,12 +514,11 @@ impl Process {
     }
 
     /// Under a ReplyBound (an open), until the reply can be read, the worker failed (lost) once it has made no progress for
-    /// the bound: no CPU time used and, on Linux, its request thread neither running, runnable nor waiting on a disk. Under
-    /// control.
-    fn await_reply(&self, stall_ms: u64) -> R<()> {
+    /// the bound: no CPU time used and, on Linux, its request thread neither running, runnable nor waiting on a disk; or
+    /// once the exchange's `deadline` (sys::steady_ns) passed. Under control.
+    fn await_reply(&self, stall_ms: u64, deadline: i64) -> R<()> {
         let pid = self.pid.load(SeqCst);
-        let began = sys::steady_ns();
-        let mut still = began;
+        let mut still = sys::steady_ns();
         let mut cpu = os::usage(pid, 0).1;
         loop {
             match sys::poll_in(self.socket(), 20) {
@@ -545,7 +545,7 @@ impl Process {
             if moving {
                 still = now;
             }
-            if (now - still) as u64 >= stall_ms * 1_000_000 || now - began >= self.reply_seconds * 1_000_000_000 {
+            if (now - still) as u64 >= stall_ms * 1_000_000 || now >= deadline {
                 return Err(self.lost(TIMEOUT));
             }
         }
@@ -563,24 +563,27 @@ impl Process {
             Error::Runtime(e)
         };
         let socket = self.socket();
+        // The whole exchange, the worker's requests in between and the engine's answers to them included, gets the receive
+        // timeout once, by the clock; and the worker's requests are capped. Past either, or a worker not reading what the
+        // engine sends, it is lost as a silent one.
+        let deadline = sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        let send = |m: &[u8]| match wire::send_by(socket, m, deadline) {
+            Err(e) if e == TIMEOUT => Err(self.lost(&e)),
+            r => r.map_err(broke),
+        };
         record!(message(socket, message, false));
-        wire::send(socket, message).map_err(broke)?;
-        // The worker's time for the whole exchange, its requests in between included, is the receive timeout; the engine's
-        // answers do not count against it, but their number is capped: a worker asking forever is lost as a silent one.
-        let mut left = self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        send(message)?;
         let mut asked = 0u32;
         loop {
             let stall = REPLY_STALL.with(Cell::get);
             if bounded && stall != 0 {
-                self.await_reply(stall)?;
+                self.await_reply(stall, deadline)?;
             }
-            let began = sys::steady_ns();
-            let reply = match wire::receive_by(socket, began + left) {
+            let reply = match wire::receive_by(socket, deadline) {
                 Ok(r) => r,
                 Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
                 Err(e) => return Err(broke(e)),
             };
-            left -= sys::steady_ns() - began;
             let kind = reply.first().copied();
             if kind != Some(wire::DONE) {
                 asked += 1;
@@ -595,7 +598,7 @@ impl Process {
                     answer = [&[wire::FAILED][..], e.text().as_bytes()].concat();
                 }
                 record!(message(socket, &answer, true));
-                wire::send(socket, &answer)?;
+                send(&answer)?;
                 continue;
             }
             if !matches!(kind, Some(wire::RESOLVE_ASSET | wire::CREATE_ASSET | wire::LIBRARY_ROOT | wire::RESOLVE_SAMPLE)) {
@@ -617,7 +620,7 @@ impl Process {
                 _ => [&[wire::FAILED][..], b"No sound asset store"].concat(),
             };
             record!(message(socket, &answer, true));
-            wire::send(socket, &answer)?;
+            send(&answer)?;
         }
     }
 

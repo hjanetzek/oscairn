@@ -124,6 +124,11 @@ pub fn write_all(socket: Socket, mut data: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+/// As write_all: on Windows the engine's socket has a send timeout (SO_SNDTIMEO), which bounds each send instead.
+// shortcut: each send bounded, not the whole message by `deadline`; upgrade with WSAPoll and a non-blocking socket.
+pub fn write_by(socket: Socket, data: &[u8], _deadline: i64) -> Result<(), String> {
+    write_all(socket, data)
+}
 pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
     while !data.is_empty() {
         let n = read_some(socket, data)?;

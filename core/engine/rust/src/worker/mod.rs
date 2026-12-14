@@ -1197,6 +1197,35 @@ impl<const H: u8> Worker<H> {
                 }
                 return Err(Failure::runtime("The engine stopped listening"));
             }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::DRIP => {
+                let mut ask = Writer::default();
+                ask.u32(index).u8(0);
+                loop {
+                    let until = sys::steady_ns() + 700_000_000; // busy, so the engine sees it making progress
+                    while sys::steady_ns() < until {}
+                    if self.engine.ask(RESERVE, &ask).is_err() {
+                        return Err(Failure::runtime("The engine stopped answering"));
+                    }
+                }
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::DEAF => {
+                let mut ask = Writer::default();
+                ask.u32(index).u8(0);
+                let m = [&[RESERVE][..], &ask.0].concat();
+                while send(self.socket, &m).is_ok() {}
+                return Err(Failure::runtime("The engine stopped listening"));
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::ASSET => {
+                let files = std::env::var("OSCAIRN_TEST_HOSTILE_ASSETS").unwrap_or_default();
+                let answers: Vec<String> = files
+                    .split('\n')
+                    .map(|file| match self.engine.ask(CREATE_ASSET, Writer::default().str(file.as_bytes())) {
+                        Ok(_) => "made".to_string(),
+                        Err(e) => e,
+                    })
+                    .collect();
+                w.str(answers.join("\n").as_bytes());
+            }
             PARAMETER_TEXT => {
                 let id = r.u32().map_err(f)?;
                 w.str(&host.parameter_text(id, r.f64().map_err(f)?));

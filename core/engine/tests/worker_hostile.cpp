@@ -3,12 +3,16 @@
 // A plugin worker is untrusted: what it writes into its shared block, the file under that block, its description and
 // its control replies must not crash, corrupt or hold the engine. Each case runs oscairn-protocol-hostile-worker in one
 // of its ways (OSCAIRN_TEST_WORKER_HOSTILE, hostile.rs) and checks the engine contains it.
-//   oscairn-worker-hostile-test HOSTILE-WORKER SYSEX-FIXTURE pools|truncate|channels|parameters|flood|trickle
+//   oscairn-worker-hostile-test HOSTILE-WORKER SYSEX-FIXTURE pools|truncate|channels|parameters|flood|trickle|drip|deaf|asset
 #include <oscairn/plugin_host.h>
+#include <oscairn/assets.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -61,15 +65,62 @@ namespace
         check(why.find("too many") != std::string::npos, way + ": the load refused: " + why);
     }
 
-    // A request the worker never finishes answering ends within the reply timeout (1 s here), the worker failed.
+    // A request the worker never finishes answering ends within the reply timeout (1 s here), the worker failed; drip's
+    // under a ReplyBound (an open's), whose wait for each of the worker's requests must not start the clock again.
     void bounded(const std::string& worker, const std::string& fixture, const std::string& way)
     {
         auto p = oscairn::loadPluginInWorker(worker, fixture, echo, 48000, frames, oscairn::ProcessingMode::Offline);
         const auto began = std::chrono::steady_clock::now();
-        try { p->parameterText(0, 0); } catch(const std::exception&) {}
+        try
+        {
+            const oscairn::ReplyBound bound(std::chrono::milliseconds(way == "drip" ? 500 : 0));
+            p->parameterText(0, 0);
+        }
+        catch(const std::exception&) {}
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         check(seconds < 10, way + ": the request ended after " + std::to_string(seconds) + " s");
         check(!p->failure().empty(), way + ": the worker failed");
+    }
+
+    // A worker's asset is made only of a file in the temporary folder and of a bounded size: a file elsewhere and a huge
+    // (sparse) one are refused at once, nothing copied, and a small one is made.
+    void asset(const std::string& worker, const std::string& fixture)
+    {
+        namespace fs = std::filesystem;
+        const auto temp = fs::temp_directory_path() / ("oscairn-hostile-asset-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        struct Gone { fs::path p; ~Gone() { std::error_code e; fs::remove_all(p, e); } } gone{temp};
+        fs::create_directories(temp);
+        const auto huge = temp / "huge.wav", small = temp / "small.wav";
+        std::ofstream(huge).close();
+        fs::resize_file(huge, uint64_t(1) << 40); // 1 TiB, sparse: no disk used
+        std::ofstream(small) << "made";
+        const auto elsewhere = fs::canonical(worker).string(); // the build folder
+        const bool outside = elsewhere.find(fs::canonical(fs::temp_directory_path()).string()) != 0;
+        const auto files = elsewhere + "\n" + huge.string() + "\n" + small.string();
+#ifdef _WIN32
+        _putenv_s("OSCAIRN_TEST_HOSTILE_ASSETS", files.c_str());
+#else
+        setenv("OSCAIRN_TEST_HOSTILE_ASSETS", files.c_str(), 1);
+#endif
+        oscairn::assets::Store store(temp / "store");
+        auto p = oscairn::loadPluginInWorker(worker, fixture, echo, 48000, frames, oscairn::ProcessingMode::Offline);
+        p->setAssets(&store);
+        const auto began = std::chrono::steady_clock::now();
+        std::string text;
+        try { text = p->parameterText(0, 0); } catch(const std::exception& e) { text = e.what(); }
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        check(seconds < 10, "asset: the requests ended after " + std::to_string(seconds) + " s");
+        std::vector<std::string> lines; std::string line;
+        for(std::istringstream in(text); std::getline(in, line);) lines.push_back(line);
+        check(lines.size() == 3, "asset: three answers: " + text);
+        if(lines.size() != 3) return;
+        if(outside) check(lines[0].find("temporary folder") != std::string::npos, "asset: a file outside refused: " + lines[0]);
+        check(lines[1].find("too large") != std::string::npos, "asset: the huge file refused: " + lines[1]);
+        check(lines[2] == "made", "asset: the small file made: " + lines[2]);
+        size_t copies = 0;
+        for(const auto& f : fs::recursive_directory_iterator(temp / "store")) copies += f.is_regular_file() && f.path().filename() == "huge.wav";
+        check(copies == 0, "asset: no copy of the huge file");
+        check(p->failure().empty(), "asset: the worker kept running: " + p->failure());
     }
 }
 
@@ -86,7 +137,8 @@ int main(int argc, char** argv)
     {
         if(way == "pools" || way == "truncate") survives(worker, fixture, way);
         else if(way == "channels" || way == "parameters") refused(worker, fixture, way);
-        else if(way == "flood" || way == "trickle") bounded(worker, fixture, way);
+        else if(way == "flood" || way == "trickle" || way == "drip" || way == "deaf") bounded(worker, fixture, way);
+        else if(way == "asset") asset(worker, fixture);
         else { std::fprintf(stderr, "unknown way %s\n", way.c_str()); return 2; }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
