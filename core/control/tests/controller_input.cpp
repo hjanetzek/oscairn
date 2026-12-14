@@ -419,6 +419,8 @@ namespace
         s.selectScene(quiet); s.commit(); s.service();
         s.note(true, 60, 1); render(s); render(s);
         check(near(render(s), .5 * .2 + .25), "scene Quiet: A at .2, B at 1");
+        for(int i = 0; i < 8; ++i) render(s);
+        s.service(); // B switched off and on above fades; past its ramp, that plan settles (issue 477)
         const auto plans = s.plansCompiled();
 
         const double loudLevel = .5 * .8 * .5 + .5 * .75;
