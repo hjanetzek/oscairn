@@ -896,49 +896,69 @@ fn params_reachable_from_home_by_panel_moves() {
     }
     walk_act(&mut f, &mut total, "confirm", 1, &list, &mut published);
     assert_eq!(ui.get_screen(), 7, "Parameters opens the page");
-    // The page: the pages' rail, entry by entry; under it the tabs', and under that the tiles; the
-    // walk reads what the screen declares as it shows each entry, and what it visited is held against it.
+    // The page, in Part Edit's pane: its pages and tabs are strips along the bottom (RFC 0051), the tabs' over the pages'.
+    // The pages' strip entry by entry, over it the tabs', and over that the tiles; the walk reads what the screen
+    // declares as it shows each entry, and what it visited is held against it.
     let pages = |ui: &Shell| -> Vec<String> { ui.global::<crate::GridState>().get_pages().iter().map(|p| p.to_string()).collect() };
     let tabs = |ui: &Shell| -> Vec<String> { ui.global::<crate::GridState>().get_tabs().iter().map(|t| t.to_string()).collect() };
     let tiles = |ui: &Shell| -> Vec<String> { ui.global::<crate::GridState>().get_tiles().iter().map(|t| t.name.to_string()).collect() };
     let page_cursor = |ui: &Shell| -> i32 { ui.global::<crate::GridState>().get_page_cursor() };
     let tab_cursor = |ui: &Shell| -> i32 { ui.global::<crate::GridState>().get_tab_cursor() };
     let page = |ui: &Shell| -> i32 { ui.global::<crate::GridState>().get_page() };
+    let tile_cursor = |ui: &Shell| -> Option<usize> { ui.global::<crate::GridState>().get_tiles().iter().position(|t| t.cursor) };
+    assert_eq!(ui.global::<crate::GridState>().get_layout(), 2, "Part Edit's pane: the tabs along the bottom");
     let declared_pages = pages(&ui);
     let mut declared_entries: Vec<(String, String, Vec<String>)> = Vec::new(); // (page, tab or "", tiles)
     let mut visited_pages: Vec<String> = Vec::new();
     let mut visited_entry_count = 0;
+    // The dial up from a strip to the last tile, then back to the first, where the walk starts.
+    let mut to_first_tile = |f: &mut Fixture, total: &mut std::collections::BTreeMap<String, i64>, published: &mut Vec<(String, Vec<u64>)>| {
+        for _ in 0..80 {
+            if tile_cursor(&ui) == Some(0) {
+                return;
+            }
+            walk_act(f, total, "move", -1, &list, published);
+        }
+        panic!("the dial never reached the first tile");
+    };
     for p in 0..declared_pages.len() {
+        let mut moves = 0;
         while page_cursor(&ui) < 0 {
-            walk_act(&mut f, &mut total, "move", -1, &list, &mut published); // the dial back out of the tiles (and the tabs' rail)
+            walk_act(&mut f, &mut total, "move", 1, &list, &mut published); // the dial on past the tiles and the tabs' strip
+            moves += 1;
+            assert!(moves < 80, "the dial never reached the pages' strip");
         }
         while page_cursor(&ui) != p as i32 {
             let by = if page_cursor(&ui) < p as i32 { 1 } else { -1 };
-            walk_act(&mut f, &mut total, "move:1", by, &list, &mut published); // along the pages' rail (the rails stand at the side: pane 1 runs along one)
+            walk_act(&mut f, &mut total, "move:0", by, &list, &mut published); // along the pages' strip (pane 0 runs across)
         }
         if !visited_pages.contains(&pages(&ui)[p]) {
             visited_pages.push(pages(&ui)[p].clone());
         }
-        walk_act(&mut f, &mut total, "confirm", 1, &list, &mut published); // the page opens, the cursor stays on the rail
+        walk_act(&mut f, &mut total, "confirm", 1, &list, &mut published); // the page opens, the cursor stays on the strip
         let page_name = pages(&ui)[p].clone();
         let tab_names = tabs(&ui);
         if tab_names.len() > 1 {
-            walk_act(&mut f, &mut total, "move:0", 1, &list, &mut published); // across to the tabs' rail, on the page's open tab
-            assert!(tab_cursor(&ui) >= 0, "{page_name}: across from the pages' rail is the tabs'");
+            walk_act(&mut f, &mut total, "move:1", -1, &list, &mut published); // up to the tabs' strip, on the page's open tab
+            assert!(tab_cursor(&ui) >= 0, "{page_name}: over the pages' strip is the tabs'");
             let mut visited_tabs: Vec<String> = Vec::new();
             for t in 0..tab_names.len() {
                 while tab_cursor(&ui) != t as i32 {
                     let by = if tab_cursor(&ui) < t as i32 { 1 } else { -1 };
-                    walk_act(&mut f, &mut total, "move:1", by, &list, &mut published); // along the tabs' rail
+                    walk_act(&mut f, &mut total, "move:0", by, &list, &mut published); // along the tabs' strip
                 }
                 walk_act(&mut f, &mut total, "confirm", 1, &list, &mut published); // the tab opens
                 visited_tabs.push(tabs(&ui)[t].clone());
                 let declared = tiles(&ui);
                 declared_entries.push((page_name.clone(), tabs(&ui)[t].clone(), declared.clone()));
+                to_first_tile(&mut f, &mut total, &mut published);
                 walk_tiles(&mut f, &mut total, &ui, (page_name.clone(), tabs(&ui)[t].clone()), &declared, &list, &mut published);
                 visited_entry_count += 1;
+                let mut moves = 0;
                 while tab_cursor(&ui) < 0 {
-                    walk_act(&mut f, &mut total, "move", -1, &list, &mut published); // back up to the tabs' rail
+                    walk_act(&mut f, &mut total, "move", 1, &list, &mut published); // on past the last tile to the tabs' strip
+                    moves += 1;
+                    assert!(moves < 80, "{page_name}: the dial never came back to the tabs' strip");
                 }
             }
             // The tabs the walk visited against what the page declares.
@@ -950,11 +970,9 @@ fn params_reachable_from_home_by_panel_moves() {
         } else {
             let declared = tiles(&ui);
             declared_entries.push((page_name.clone(), String::new(), declared.clone()));
-            walk_tiles(&mut f, &mut total, &ui, (page_name.clone(), String::new()), &declared, &list, &mut published); // across to the tiles (walk_tiles descends)
+            to_first_tile(&mut f, &mut total, &mut published);
+            walk_tiles(&mut f, &mut total, &ui, (page_name.clone(), String::new()), &declared, &list, &mut published);
             visited_entry_count += 1;
-        }
-        while page_cursor(&ui) < 0 {
-            walk_act(&mut f, &mut total, "move", -1, &list, &mut published); // back up to the pages' rail
         }
     }
     // The pages the walk visited against what the screen declares, and every entry once.

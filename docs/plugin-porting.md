@@ -517,6 +517,11 @@ can declare them correctly:
 The fields and rules in full:
 [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md#pages-and-tabs-tab_count-tab-param_tab-draft-6-each-may-be-null).
 
+Where the pages and tabs go is the host's: along the bottom in Part Edit's pane, strips or rails
+elsewhere by the room there is, and the person's Tab placement setting over both
+([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#the-hosts-placement-step-2)). A plugin says which
+pages and tabs it has, never where they go.
+
 ### The generated editor
 
 A plugin with no layout file that fits the screen (and no editor of its own) is edited on the
