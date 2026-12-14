@@ -14,6 +14,8 @@ use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod scenes;
+
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
 pub const MAX_DEPTH: usize = 32;
@@ -507,6 +509,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "graph.connect" | "graph.disconnect" => graph_connect(session, p, method == "graph.connect"),
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
+        "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
+        | "scenes.untouched" => scenes::scenes(session, method, p),
+        "master.set" => scenes::master_set(session, p),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
@@ -744,8 +749,8 @@ fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -
 }
 
 /// graph.get: the graph as the views read it.
-// shortcut: no parts, mappings, scenes, controls, roles, disabled or shared nodes yet: those lists are empty and the
-// master at unity, as a Session without those sections has them.
+// shortcut: no mappings, controls, roles, disabled or shared nodes yet: those lists are empty, as a Session without
+// those sections has them.
 fn graph_json(session: &mut Session) -> String {
     let revisions = session.parameter_revisions();
     let ports = |list: &[oscairn_clap_host::Port]| {
@@ -795,7 +800,7 @@ fn graph_json(session: &mut Session) -> String {
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
     let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
     format!(
-        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":{},"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":{},"wires":{}{}}}"#,
         session.revision(),
         session.staged(),
         crate::session::GRAPH_INPUT,
@@ -804,7 +809,8 @@ fn graph_json(session: &mut Session) -> String {
         join(&nodes),
         join(&connections),
         join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
-        join(&wires)
+        join(&wires),
+        scenes::scenes_json(session)
     )
 }
 /// graph.connect and graph.disconnect: a user wire between two nodes' main ports, or on explicit channel pairs.
