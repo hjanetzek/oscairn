@@ -252,20 +252,12 @@ fn piano_walked_from_home_by_panel_moves_only() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!(ui.get_screen(), 4, "the press on a part opens the Part screen");
-    // The Part screen: the dial down the rows, page to page, until the Keyboard row is under the cursor, pressed.
-    let keyboard_row = |ui: &Shell| ui.global::<crate::PartState>().get_rows().iter().position(|r| r.label == "Keyboard");
-    let row_cursor = |ui: &Shell| ui.global::<crate::PartState>().get_rows().iter().position(|r| r.cursor);
-    let mut moves = 0;
-    nav(&mut f, "move", 1); // show the cursor on the first row
-    settle(&mut f);
-    while row_cursor(&ui) != keyboard_row(&ui) {
-        nav(&mut f, "move", 1);
+    assert_eq!(ui.get_screen(), 7, "the press on a part opens its PART page");
+    // The PART page: the Name's list, and its Play on the screen keys.
+    super::part_page::choose(&ui, "Play on the screen keys…", "", &mut |key, by| {
+        nav(&mut f, key, by);
         settle(&mut f);
-        moves += 1;
-        assert!(moves < 400, "the dial never reached the Keyboard row");
-    }
-    nav(&mut f, "confirm", 1);
+    });
     assert!(ui.global::<PianoState>().get_open(), "the Keyboard row opens the playing keyboard");
     // What the screen offers, from its own models: the keys and the header buttons.
     let (keys_n, controls_n) = {
@@ -352,7 +344,7 @@ fn piano_walked_from_home_by_panel_moves_only() {
             }
             _ => {
                 assert!(!ui.global::<PianoState>().get_open(), "Close ends the keyboard");
-                assert_eq!(ui.get_screen(), 4, "Close is back on the Part screen");
+                assert_eq!(ui.get_screen(), 7, "Close is back on the PART page");
             }
         }
         stop.push(("control", c));

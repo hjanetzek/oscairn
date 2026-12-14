@@ -215,6 +215,7 @@
             "switch",
             "list",
             "stepper",
+            "button",
             "range",
             "label",
             "image",
@@ -256,6 +257,12 @@
         "high": {
           "$ref": "#/$defs/parameter"
         },
+        "icon": {
+          "enum": [
+            "power",
+            "edit"
+          ]
+        },
         "visible": {
           "$ref": "#/$defs/visible"
         },
@@ -292,6 +299,23 @@
             "properties": {
               "element": {
                 "const": "stepper"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "parameter"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "button"
               }
             },
             "required": [

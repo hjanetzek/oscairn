@@ -180,27 +180,13 @@ fn chain_at_rest_costs_no_request_and_no_frame() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!(ui.get_screen(), 4, "a press on a part opens the Part screen");
-    // The dial onto Insert effects: the first row the walk meets that opens the chain.
-    let open_chain = {
-        let mut opened = false;
-        nav(&mut f, "move", 1);
+    assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
+        nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
         settle(&mut f);
-        for _ in 0..30 {
-            let at = rows(&ui).iter().position(|r| r.cursor).expect("the cursor is on a row");
-            let label = rows(&ui)[at].label.clone();
-            if label == "Insert effects" {
-                nav(&mut f, "confirm", 1);
-                settle(&mut f);
-                opened = ui.get_screen() == 5;
-                break;
-            }
-            nav(&mut f, "move", 1);
-            settle(&mut f);
-        }
-        opened
-    };
-    assert!(open_chain, "the chain opens from Insert effects by confirm");
+    });
+    assert_eq!(ui.get_screen(), 5, "the chain opens from Insert effects by confirm");
     // The Rhodes's presets, in the chain (its actions list Presets...).
     // The chain opens with no cursor (it drops when the screen changes): moving shows it.
     let mut open_presets = false;
@@ -331,9 +317,12 @@ fn every_preset_is_reached_and_pressed_from_home_by_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!(ui.get_screen(), 4, "a press on a part opens the Part screen");
-    // The Part screen's Insert effects opens the chain.
-    press_row(&mut f, &mut nav, "Insert effects");
+    assert_eq!(ui.get_screen(), 7, "a press on a part opens its PART page");
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
+        nav(&mut f, if key == "move" { "move" } else { "confirm" }, by);
+        settle(&mut f);
+    });
     assert_eq!(ui.get_screen(), 5, "Insert effects opens the chain");
     // The chain's Rhodes opens its actions, whose Presets... opens the presets list.
     press_row(&mut f, &mut nav, "2. Rhodes");
