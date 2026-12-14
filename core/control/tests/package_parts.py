@@ -223,10 +223,11 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         put(stepper / 'bin' / 'stepper', 'not really a program')
         run(tool, 'app', temp / 'publisher.key', second, stepper)
         run(tool, 'app', temp / 'publisher.key', here, stepper)
-        with_app = temp / 'with-app.olib'
-        run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{here}={stepper}', '--app', f'{second}={stepper}', with_app)
-        lines = run(tool, 'verify', with_app).stdout.splitlines()
-        check(all(f'app com.example.stepper 1.0.0 {p} {keys["publisher"][0]}' in lines for p in (here, second)), 'an app part is packed, signed and read back, one folder signed for two platforms: ' + json.dumps(lines))
+        for platform in (second, here):  # a package for each device: each finds its platform's signature beside the folder
+            with_app = temp / f'with-app-{platform}.olib'
+            run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{platform}={stepper}', with_app)
+            lines = run(tool, 'verify', with_app).stdout.splitlines()
+            check(f'app com.example.stepper 1.0.0 {platform} {keys["publisher"][0]}' in lines, 'an app part is packed, signed and read back: ' + json.dumps(lines))
         refused(with_app, 'apps are not installed yet', 'a package carrying an app is refused until apps install')
 
         tampered = temp / 'tampered.olib'
