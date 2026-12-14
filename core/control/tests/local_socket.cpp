@@ -522,6 +522,10 @@ namespace
                 };
                 const auto dear = exchange(batch("library.save", R"({"name":"never","new":true})", 17));
                 check(count(dear, "-32010") == 17 && !has(dear, "retryMs"), "17 expensive requests in a batch are refused plainly: " + dear.substr(0, 300));
+                // A method is expensive unless it is listed as cheap: those that load a Performance or a plugin, or write a take,
+                // whatever the grant (the budget is spent before the grant is checked).
+                for(const auto* method : {"audition.start", "effects.create", "record.retro", "sounds.select", "presets.list", "audio.devices", "x.unknown"})
+                    check(count(exchange(batch(method, "{}", 17)), "-32010") == 17, std::string(method) + " is expensive");
                 size_t over = 0;
                 for(int i = 0; i < 10; ++i) over += count(exchange(batch("session.status", "{}", 64)), "-32010");
                 check(over > 0, "ten batches of 64 overrun the app's budget: each request is charged");
