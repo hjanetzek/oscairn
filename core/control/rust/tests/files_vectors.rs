@@ -29,7 +29,12 @@ fn count(v: &Value) -> usize {
     }
 }
 
-const SMALL_ORDER_KEY: &str = "0100000000000000000000000000000000000000000000000000000000000000";
+// The identity point as a key: canonical, as y = p + 1, and with its x sign bit set (Monocypher takes all three).
+const SMALL_ORDER_KEYS: [&str; 3] = [
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "0100000000000000000000000000000000000000000000000000000000000080",
+];
 const REPLACEMENTS: [&str; 8] = ["null", "\"x\"", "9", "-1", "[]", "{}", "true", "\"\\u0000\""];
 const REMOVED: i64 = 100;
 const TWICE: i64 = 101;
@@ -279,7 +284,16 @@ fn build_repository(scenario: &Value, scratch: &Path) -> Built {
         named(&mut vars, "REV", &t);
         b.files.insert(format!("revocations/{}.json", sha(&t)), t);
     }
-    if let Some(t) = file(&vars, "root") {
+    // "rootSize", "sigSize", "keptSize": that file padded to so many bytes, spaces before its closing bracket (the limits' edges).
+    let padded = |mut t: Vec<u8>, key: &str| {
+        let n = scenario.member(key).map_or(0, |n| integer(Some(n)) as usize);
+        if !t.is_empty() && t.len() < n {
+            let at = t.len() - 1;
+            t.splice(at..at, std::iter::repeat_n(b' ', n - t.len()));
+        }
+        t
+    };
+    if let Some(t) = file(&vars, "root").map(|t| padded(t, "rootSize")) {
         let by_index = index.sign(&index_message(&t)).signature;
         vars.push(("$ROOTSIG".into(), by_index.clone()));
         vars.push(("$ROOTBYROOT".into(), root.sign(&index_message(&t)).signature));
@@ -289,7 +303,10 @@ fn build_repository(scenario: &Value, scratch: &Path) -> Built {
     if let Some(t) = file(&vars, "sig") {
         b.files.insert("repository.sig".into(), t);
     }
-    b.kept = file(&vars, "kept").unwrap_or_default();
+    if let Some(sig) = b.files.remove("repository.sig") {
+        b.files.insert("repository.sig".into(), padded(sig, "sigSize"));
+    }
+    b.kept = padded(file(&vars, "kept").unwrap_or_default(), "keptSize");
     b.kept_revocations = file(&vars, "keptRevocations").unwrap_or_default();
     for (list, into) in [("trusted", &mut b.trusted), ("revoked", &mut b.revoked), ("expected", &mut b.expected)] {
         if let Some(Value::Array(items)) = scenario.member(list) {
@@ -1209,9 +1226,10 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
             recorded = String::from_utf8_lossy(&recorded).replace('\u{fffd}', "").into_bytes();
             split += 1;
         }
-        // The other listed difference: a signature by a small-order key (the identity point here), which no honest signer
-        // makes and which Monocypher takes for any message; the Rust (ed25519-dalek's verify_strict) refuses it.
-        if op == "verify" && input.starts_with(SMALL_ORDER_KEY.as_bytes()) && recorded == b"1" && got == b"0" {
+        // The other listed difference: a signature by a small-order key (the identity point here, in any encoding, with R
+        // the identity in any encoding), which no honest signer makes and which Monocypher takes for any message; the
+        // Rust (ed25519-dalek's verify_strict) refuses it, the stricter answer.
+        if op == "verify" && SMALL_ORDER_KEYS.iter().any(|k| input.starts_with(k.as_bytes())) && recorded == b"1" && got == b"0" {
             small_order += 1;
             continue;
         }
@@ -1234,7 +1252,7 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     // twice whose last value named nothing); a key twice where both draw, the first value counting now.
     assert_eq!((twice, refused_now, drawn_now), (24, 742, 21), "the layouts drawn otherwise, by kind");
     assert_eq!(split, 4, "the names the C++ splits");
-    assert_eq!(small_order, 2, "the signatures by a small-order key the C++ takes");
+    assert_eq!(small_order, 6, "the signatures by a small-order key the C++ takes");
     assert_eq!(not_utf8_rows, 1, "the index rows not UTF-8 the C++ takes");
     assert!(cases > 2000, "only {cases} cases in {}", file.display());
     assert!(
