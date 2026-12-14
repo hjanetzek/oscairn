@@ -277,7 +277,9 @@ def replay(driver, fixtures, transcript, socket=False):
         proc = subprocess.run(args + [transcript], env=dict(os.environ, OSCAIRN_TRANSCRIPT=out),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
         got = lines_of(out) if os.path.exists(out) else []
-        error = proc.stderr.decode('utf-8', 'replace')
+        # The Session's log lines ("oscairn: ...", what a switch could not ring out) are no failure; what they say reaches
+        # clients through session.status.
+        error = ''.join(l for l in proc.stderr.decode('utf-8', 'replace').splitlines(True) if not l.startswith('oscairn: '))
         if proc.returncode:
             error += f'{driver} exited with {proc.returncode}\n'
         return got, error
