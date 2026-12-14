@@ -2842,7 +2842,12 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
     const auto p=readPackage(file,into);
     // Checked against the revocation lists last kept from the repositories that are on (RFC 0031), with no network.
     if(const auto why=revokedFile(p);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error(why);}
+    // Owned as format 4's are: an asset library, or a locked library, under its ID (no version from a file but an asset library's).
+    const auto kind=p.kind=="asset"?std::string("asset"):p.kind=="library" && asLibrary?std::string("library"):std::string();
+    const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
+    if(const auto why=kind.empty()?std::string():ownerConflict(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer,false);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error("refused: "+why);}
     const auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    if(!kind.empty())ownerKept(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer);
     // From a file, no repository and no version, but a plugin package's: its first plugin's, the package's unless that plugin names its own.
     // Its manifest's SHA-256, its identity, as a repository's index lists it (RFC 0031).
     recordPackage(p,asLibrary,p.plugins.empty()?std::string():p.plugins.front().version,{},p.manifestSha256,out.otherBuild);
@@ -3340,6 +3345,24 @@ std::string recordedListing(const std::vector<Recorded>& all,const std::string& 
 }
 }
 
+// RFC 0050 decision 5 for every library installed under its own ID: the key that installed it first owns the ID here.
+// Empty owner: installed before owners were kept. An asset library's version is the store's; a locked library's kept here.
+// A locked library installed unsigned (an export's init library) goes to the first signed package of its ID.
+std::string Session::ownerConflict(const std::string& kind,const std::string& id,const std::string& version,const std::string& signer,bool downgrade){
+    std::ifstream in(kind=="asset"?signerFile(assets_,id):library().libraries()/id/"signer");std::string owner,here;std::getline(in,owner);std::getline(in,here);
+    if(kind=="asset")here=assets_.libraryVersion(id);
+    const auto what=std::string(kind=="asset"?"the asset library ":"the library ")+id;
+    if(!owner.empty() && owner!=signer && !(kind=="library" && owner=="unsigned"))return what+" is installed here from the key "+owner+"; this package is signed by "+signer+", another publisher";
+    if(!downgrade && !version.empty() && !here.empty() && assets::older(version,here))return what+" "+here+" here is newer than this package's "+version;
+    return {};
+}
+void Session::ownerKept(const std::string& kind,const std::string& id,const std::string& version,const std::string& signer){
+    if(kind=="asset")writeAtomically(signerFile(assets_,id),signer+'\n');
+    else{const auto file=library().libraries()/id/"signer";std::string here=version;
+        if(here.empty()){std::ifstream in(file);std::getline(in,here);std::getline(in,here);} // none from a file: the last one known stays
+        writeAtomically(file,signer+'\n'+here+'\n');}
+}
+
 Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs) {
     Installed out;
     std::vector<Recorded> records;
@@ -3368,8 +3391,13 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     for(auto& u:staged.libraries){
         const auto& part=p.parts[u.part];
         if(part.optional && !std::count(optional.begin(),optional.end(),part.id))continue;
-        if(const auto listing=recordedListing(records,"library",part.id,part.version);!listing.empty() && listing!=part.listing)
+        const auto listing=recordedListing(records,"library",part.id,part.version);
+        if(!listing.empty() && listing!=part.listing)
             refuse("the library "+part.id+" "+part.version+" here is not the one this package carries: one version has one set of files");
+        // Locked, under its own ID and not the one here already: the package's own library is refused; one it carries (an init library) is left as it is here.
+        if(const auto why=(asLibraryOwn || u.package.id!=p.id) && listing.empty()?ownerConflict("library",part.id,part.version,signer,replace):std::string();!why.empty()){
+            if(u.package.id==p.id)refuse(why);
+            out.notes.push_back(p.name+" carries the library "+part.id+" "+part.version+", not installed: "+why);continue;}
         std::vector<std::string> items;
         for(const auto& i:part.items)if(std::count(chosen.begin(),chosen.end(),i.id))items.push_back(i.id);
         if(!chosen.empty() && items.empty())continue;
@@ -3449,6 +3477,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(asLibrary && !fs::exists(root))undo.push_back([this,root]{std::error_code e;fs::remove_all(root,e);});
             else if(asLibrary)keep(root);
             add(installUnpacked(u->package,u->into,asLibrary,items,acceptUnsignedCode,false,false,false,false));
+            if(asLibrary)ownerKept("library",u->package.id,p.parts[u->part].version,signer);
         }
         step("libraries");
         if(recordAs)recordParts(p,optional,*recordAs,out.otherBuild);

@@ -1899,7 +1899,12 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   it is installed only under the key that signed the package that installed it first, so another
   publisher's of the same ID refuses the package, naming both keys; the same ID and version with another
   listing is refused ("one version has one set of files"); one newer here is kept, and said, never
-  downgraded. A part of a kind this device does not know refuses the whole package ("a system update may
+  downgraded. A locked library is owned the same way, its key and version kept in `Libraries/<id>/signer`:
+  another key's library of that ID, or an older version unless `replace` (the user chose it), refuses the
+  package when the library is the package's own, and is left out with a note when the package only carries
+  it (an init library); one installed unsigned, as an export's init library, goes to the first signed
+  package of its ID. A version 3 archive's asset library or locked library is held to the same rules. A part
+  of a kind this device does not know refuses the whole package ("a system update may
   read it"). A required library holding a Performance that needs an item only an optional part holds is
   refused. From a repository (index version 2) the job fetches the manifest and its signature first, then
   the listings of the parts this device needs, then, once there is room for what is left and what it

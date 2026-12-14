@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         put(folder / f'{kind.capitalize()}s' / name / f'{kind}.json', json.dumps({'format': f'oscairn.{kind}', 'version': version, 'info': {'id': item_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': item_id, 'parent': '', 'hash': '', 'origin': None}, **(extra or {})}, separators=(',', ':')))
 
     def package(out, package_id='com.example.organ', release='2.1.0', plugin_id='com.example.organ', voicings='{"drawbars":"888000000"}', voicings_version='1.0.0',
-                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0'):
+                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0', library_id=None):
         src = temp / 'src' / out.stem
         for platform in (here, other):
             build = src / platform / 'Organ.clap'
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
                    '--license', 'GPL-3.0-or-later', '--license-file', src / 'COPYING', '--source', 'https://example.com/organ.git', 'v2.1.0',
                    '--plugin', f'{plugin_id}@{plugin_version}', 'Example Organ', *(['--allow-outside-libraries'] if real else []), '--build', f'{here}={src / here / "Organ.clap"}', '--build', f'{other}={src / other / "Organ.clap"}',
                    '--assets', assets_id, voicings_version, 'Organ voicings', src / 'voicings',
-                   '--library', f'{package_id}.init', release, 'Init', src / 'init',
+                   '--library', library_id or f'{package_id}.init', release, 'Init', src / 'init',
                    '--library', f'{package_id}.examples', release, 'Examples', src / 'examples', '--optional', out)
 
     organ = temp / 'organ.olib'
@@ -186,6 +186,21 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         error = rpc('library.install', {'file': str(theirs), 'asLibrary': True}, expect_error=True)
         check(keys['publisher'][0] in error['message'] and keys['other'][0] in error['message'] and not stored('org.other.organ') and 'org.other.organ' not in installed(),
               'another publisher\'s asset library of the same ID is refused, naming both keys: ' + error['message'])
+        # A locked library is owned the same way: another key's library of an installed ID is refused, and an older version.
+        init_files = lambda: sorted(str(f.relative_to(home)) for f in (home / 'Libraries' / 'com.example.organ.init').rglob('*'))
+        before = init_files()
+        thief = temp / 'thief.olib'
+        package(thief, package_id='org.other.thief', plugin_id='org.other.thief', release='2.3.0', assets_id='org.other.voicings', key='other', library_id='com.example.organ.init', init=lambda f: item(f, 'sound', 'other', 'Other'))
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['other'][0] in n for n in notes) and init_files() == before,
+              'another publisher\'s library of an installed ID is not installed, the library as it was: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        older = temp / 'older.olib'
+        package(older, package_id='com.example.organ5', plugin_id='com.example.organ5', release='2.0.0', library_id='com.example.organ.init', init=lambda f: item(f, 'sound', 'older', 'Older'))
+        notes = rpc('library.install', {'file': str(older), 'asLibrary': True})['notes']
+        check(any('newer than this package\'s 2.0.0' in n for n in notes) and init_files() == before,
+              'an older version of an installed library is not installed over it: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'com.example.organ5', 'withUnused': True})
         changed = temp / 'changed.olib'
         package(changed, package_id='com.example.organ2', plugin_id='com.example.organ2', voicings='{"drawbars":"000000008"}')
         error = rpc('library.install', {'file': str(changed), 'asLibrary': True}, expect_error=True)

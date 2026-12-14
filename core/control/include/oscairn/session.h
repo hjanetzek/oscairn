@@ -1038,6 +1038,10 @@ namespace oscairn
         // puts the device back on what it had: parts first installed removed, folders it changed (asset libraries, plugin
         // versions, locked libraries) and packages.json restored. checkOnly: every refusal it would give, nothing installed.
         // recordAs: records it (recordParts) from that repository address, inside the rollback; none: not recorded.
+        // A library a package installs under its own ID (kind "library", locked, or "asset"): why it may not replace the one
+        // here (another key owns that ID, or version is older unless downgrade, the user's choice), empty when it may; ownerKept records it.
+        std::string ownerConflict(const std::string& kind, const std::string& id, const std::string& version, const std::string& signer, bool downgrade);
+        void ownerKept(const std::string& kind, const std::string& id, const std::string& version, const std::string& signer);
         Installed installParts(const Package4& package, StagedParts& staged, bool asLibrary, const std::vector<std::string>& items, const std::vector<std::string>& optional,
                                bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt);
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
