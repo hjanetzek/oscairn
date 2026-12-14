@@ -7,7 +7,7 @@
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
 //! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
-//! `input.controls`, parameter mappings, nodes). Off plugins, the key and node roles join it with their sections, as do Together
+//! `input.controls`, parameter mappings, node roles, nodes). Off plugins and the key join it with their sections, as do Together
 //! (controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
 
 use super::assignments::AssignmentOverride;
@@ -35,6 +35,7 @@ pub(super) struct Model {
     pads: PadMap,
     mappings: Vec<Mapping>,
     master: (f64, f64),
+    roles: BTreeMap<u32, String>,
     assignments: Vec<AssignmentOverride>,
     unlinked: Vec<String>,
     momentary: Vec<String>,
@@ -132,6 +133,7 @@ impl Session {
             pads: self.pads,
             mappings: self.graph.mappings(),
             master: (self.master_level, self.master_pan),
+            roles: self.roles.clone(),
             assignments: self.physical.assignments.clone(),
             unlinked: self.physical.unlinked.clone(),
             momentary: self.physical.momentary.clone(),
@@ -157,6 +159,7 @@ impl Session {
             && b.pads == now.pads
             && b.mappings == now.mappings
             && b.master == now.master
+            && b.roles == now.roles
             && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
             && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
             && same_nodes(&b.nodes, &now.nodes);
@@ -428,6 +431,9 @@ impl Session {
         if from.master != to.master {
             (self.master_level, self.master_pan) = to.master;
         }
+        if from.roles != to.roles {
+            self.roles = to.roles.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, r)| (n, r.clone())).collect();
+        }
         if from.assignments != to.assignments {
             self.physical.assignments.clone_from(&to.assignments);
         }
@@ -572,6 +578,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.master != b.master {
         return ("Master".to_owned(), "master".to_owned());
+    }
+    if a.roles != b.roles {
+        return plain("Node role".to_owned());
     }
     if (&a.assignments, &a.unlinked, &a.momentary) != (&b.assignments, &b.unlinked, &b.momentary) {
         return plain("Physical controls".to_owned());

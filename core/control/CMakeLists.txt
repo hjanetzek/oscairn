@@ -171,7 +171,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
 set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
