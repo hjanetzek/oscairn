@@ -94,8 +94,8 @@ namespace oscairn
         constexpr double costlyRate=4,costlyBurst=16;        // expensive requests (below)
         constexpr uint64_t appFlood=3000000000,appFloodGap=1000000000; // ns: refused this long, a refusal each within a gap of the last
         // What an app may ask at the full rate: reading what is in memory, playing, values, meters and the apps relay (bounded
-        // apart, below). Every other method is expensive (plugins loaded or opened, files read or written, the graph built
-        // again, a snapshot taken), so a method added later is held until it is listed here.
+        // apart, below). Every other method is expensive (plugins loaded or opened, files read or written on every call, the
+        // graph built again, a snapshot taken), so a method added later is held until it is listed here.
         const std::set<std::string,std::less<>> cheapMethods{
             "session.hello","session.status","subscribe","unsubscribe","hardware.capabilities",
             "apps.connect","apps.request","apps.answer","apps.pong","apps.front","memory.reserve","memory.unreserve",
@@ -109,10 +109,10 @@ namespace oscairn
             "wires.enable","wires.mix","wires.zones",
             "scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched",
             "controls.add","controls.remove","controls.name","controls.targets","controls.source",
-            "library.query","library.types","library.folders","library.libraries","setlists.get","performance.info",
-            "audition.get","record.get","record.takes","record.storage","record.exportJob","record.exportCancel","assets.libraries","versions.job","versions.moves",
+            "library.types","library.folders","library.libraries","performance.info",
+            "audition.get","record.get","record.takes","record.storage","record.exportJob","record.exportCancel","assets.libraries","versions.job",
             "controllers.get","controllers.view","controllers.inputs","panel.lamps",
-            "trust.list","keys.list","plugins.list","packages.job","packages.installed","packages.preinstalled","packages.repositories",
+            "packages.job","packages.preinstalled",
             "memory.state","memory.lock","memory.unlock","engine.timing"};
         const std::set<std::string> duringLoad{"session.status","parts.meters","wires.meters","notes.send","notes.panic","subscribe","unsubscribe"};
     }
