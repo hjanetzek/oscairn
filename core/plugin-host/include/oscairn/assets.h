@@ -83,6 +83,9 @@ namespace oscairn::assets
         // Over maxCreatedBytes it is refused.
         Ref create(const std::string& file) override;
         static constexpr uint64_t maxCreatedBytes = uint64_t(512) << 20;
+        // A file a plugin worker made, by a descriptor the engine opened (`name` its file name): copied into the user
+        // library, read once through the descriptor, refused over maxCreatedBytes or when it changes while read.
+        Ref createOpened(int file, const std::string& name) override;
         std::vector<Library> libraries() const;
         // A registered library containing this absolute directory, and the directory's path in it.
         bool locate(const std::filesystem::path& directory, std::string& library, std::string& relative) const;

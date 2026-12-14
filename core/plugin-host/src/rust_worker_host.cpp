@@ -11,6 +11,13 @@
 #include <cmath>
 #include <filesystem>
 #include <string_view>
+#ifdef _WIN32
+#include "posix_win32.h"
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace oscairn
 {
@@ -38,21 +45,73 @@ namespace oscairn
             BlockTiming* all[] = {&timing.roundTrip, &timing.collect, &timing.wake, &timing.run, &timing.cpu};
             return *all[which < 5 ? which : 0];
         }
-        // A file a worker asks to make an asset of, by its real path: only one in the temporary folder, where a plugin
-        // writes what it makes. Anything else the engine would copy into the user library and so hand back to a worker
-        // that could not read it itself (once workers are sandboxed, #648); a library's files it reaches by reference.
-        std::string madeByWorker(const std::string& file)
+        // A file a worker asks to make an asset of: only one in the temporary folder, where a plugin writes what it makes.
+        // Anything else the engine would copy into the user library and so hand back to a worker that could not read it
+        // itself (once workers are sandboxed, #648). Opened once, here, and read only through that descriptor: the worker
+        // can neither grow it nor swap in a link or a FIFO after the check.
+        struct Opened
+        {
+            int fd = -1; std::string name;
+            Opened() = default;
+            Opened(Opened&& o) noexcept : fd(o.fd), name(std::move(o.name)) { o.fd = -1; }
+            ~Opened() { if(fd >= 0) ::close(fd); }
+        };
+        Opened madeByWorker(const std::string& file)
         {
             namespace fs = std::filesystem;
+            const auto refuse = [&](const char* why) { throw std::runtime_error(std::string(why) + file); };
+            Opened opened; opened.name = fs::path(file).filename().string();
             std::error_code e;
-            const auto at = fs::canonical(file, e);
-            if(!e)
-                for(const auto& folder : {fs::temp_directory_path(e), fs::path("/tmp")})
+            const auto temp = fs::temp_directory_path(e);
+            if(e) refuse("no temporary folder for ");
+#ifdef _WIN32
+            // Shared for reading only: while it is open no one writes, renames or deletes it. Its final path, by the handle,
+            // must be in the temporary folder's, and it a plain file (no reparse point).
+            const auto finalPath = [](HANDLE h) {
+                std::wstring p(32768, L'\0');
+                p.resize(GetFinalPathNameByHandleW(h, p.data(), DWORD(p.size()), FILE_NAME_NORMALIZED));
+                return p;
+            };
+            const HANDLE folder = CreateFileW(temp.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            if(folder == INVALID_HANDLE_VALUE) refuse("no temporary folder for ");
+            auto base = finalPath(folder); CloseHandle(folder);
+            if(!base.empty() && base.back() == L'\\') base.pop_back();
+            const HANDLE h = CreateFileW(fs::path(file).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if(h == INVALID_HANDLE_VALUE) refuse("cannot open (missing, or still open for writing): ");
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            const auto at = finalPath(h);
+            const bool plain = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof tag) && GetFileType(h) == FILE_TYPE_DISK
+                && !(tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+            const bool inside = !base.empty() && at.size() > base.size() + 1 && _wcsnicmp(at.c_str(), base.c_str(), base.size()) == 0 && at[base.size()] == L'\\';
+            if(!plain || !inside) { CloseHandle(h); refuse("a plugin worker may make assets only of files in the temporary folder: "); }
+            opened.fd = _open_osfhandle(intptr_t(h), _O_RDONLY | _O_BINARY);
+            if(opened.fd < 0) { CloseHandle(h); refuse("cannot open "); }
+            return opened;
+#else
+            // Each component below the folder opened from the last, links not followed, the file without waiting (a FIFO).
+            const auto asked = fs::path(file).lexically_normal();
+            for(const auto& folder : {temp, fs::path("/tmp")})
+                for(auto base : {folder, fs::canonical(folder, e)})
                 {
-                    const auto base = fs::canonical(folder, e);
-                    if(!e && at != base && std::mismatch(base.begin(), base.end(), at.begin(), at.end()).first == base.end()) return at.string();
+                    base = base.lexically_normal(); if(!base.has_filename()) base = base.parent_path();
+                    const auto relative = asked.lexically_relative(base);
+                    if(base.empty() || relative.empty() || *relative.begin() == ".." || *relative.begin() == ".") continue;
+                    int at = ::open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                    for(auto part = relative.begin(); at >= 0 && part != relative.end();)
+                    {
+                        const auto name = part->string(); const bool last = ++part == relative.end();
+                        const int next = name == ".." ? -1 : ::openat(at, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : O_DIRECTORY));
+                        ::close(at); at = next;
+                    }
+                    opened.fd = at;
+                    struct stat info{};
+                    if(at < 0 || ::fstat(at, &info) != 0 || !S_ISREG(info.st_mode))
+                        refuse("a plugin worker may make assets only of plain files (no link, folder or FIFO) in the temporary folder: ");
+                    return opened;
                 }
-            throw std::runtime_error("a plugin worker may make assets only of files in the temporary folder: " + file);
+            refuse("a plugin worker may make assets only of files in the temporary folder: ");
+            return opened; // not reached
+#endif
         }
         void answer(void* assets, const char* request, size_t size, oscairn_worker_keep give, void* to)
         {
@@ -74,7 +133,8 @@ namespace oscairn
                 }
                 else if(kind == CreateAsset)
                 {
-                    const auto ref = resolver->create(madeByWorker(r.str()));
+                    const auto file = madeByWorker(r.str());
+                    const auto ref = resolver->createOpened(file.fd, file.name);
                     answer = std::string(1, Done) + Writer().str(ref.library).str(ref.path).str(ref.sha256).data;
                 }
                 else
