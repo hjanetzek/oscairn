@@ -13,6 +13,9 @@ import { ScrollBar } from "part.slint";
 
 export struct PartRowData {
     kind: int, // 0 a part, 1 a bus, 2 a node several parts are wired into in Routing
+    // The tile kind whose color the row's left stripe takes (Theme.kind-color): 1 a part (the instrument's),
+    // 4 a bus, a shared row's plugin role.
+    stripe: int,
     heading: bool, // "Shared buses" above this row
     number: string,
     name: string,
@@ -226,8 +229,16 @@ component PartRow inherits Section {
             }
         }
     }
+    // The left stripe, as Part Edit's tiles have it, in the row's kind color.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: Theme.stripe;
+        height: parent.height;
+        background: Theme.kind-color(data.stripe);
+    }
     Text {
-        x: Theme.pad-narrow;
+        x: max(Theme.pad-narrow, Theme.stripe + Theme.pad-tight);
         width: cells.number-w;
         height: parent.height;
         text: data.number;
