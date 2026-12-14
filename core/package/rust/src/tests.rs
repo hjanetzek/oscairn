@@ -957,8 +957,21 @@ fn staged_files(p: &crate::Package) -> Vec<(String, Vec<u8>)> {
 #[test]
 fn changed_bytes_never_panic_and_never_change_what_is_accepted() {
     let t = Temp::new();
-    let olib = valid(&t.0, false, true);
-    let original = staged_files(&try_read(&olib, &t.0, &everything()).unwrap());
+    fuzz(&t, &valid(&t.0, false, true), 2, &everything());
+}
+
+/// The same for a package of app parts (RFC 0022): its listing fuzzed is the first app part's.
+#[test]
+fn changed_app_parts_never_panic_and_never_change_what_is_accepted() {
+    let t = Temp::new();
+    fuzz(&t, &app_package(&t.0), 0, &Selection { platform: Some(MAC.into()), ..Selection::default() });
+}
+
+/// Changes `olib`'s bytes, and its manifest's and part `listed`'s listing's re-signed: nothing panics, and nothing
+/// changed is accepted unless it stages what the original does.
+fn fuzz(t: &Temp, olib: &Path, listed: usize, selection: &Selection) {
+    let olib = olib.to_path_buf();
+    let original = staged_files(&try_read(&olib, &t.0, selection).unwrap());
     let bytes = fs::read(&olib).unwrap();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     // The container: a few bytes changed anywhere, signed content or zip records.
@@ -970,7 +983,7 @@ fn changed_bytes_never_panic_and_never_change_what_is_accepted() {
         }
         let f = t.0.join("fuzz.olib");
         fs::write(&f, &b).unwrap();
-        if let Ok(p) = try_read(&f, &t.0, &everything()) {
+        if let Ok(p) = try_read(&f, &t.0, selection) {
             assert_eq!(staged_files(&p), original, "a change was accepted and staged something else");
         }
         fs::remove_file(&f).unwrap();
@@ -979,7 +992,7 @@ fn changed_bytes_never_panic_and_never_change_what_is_accepted() {
     let base = folder(&t.0, &olib);
     let manifest_bytes = fs::read(base.join("library.json")).unwrap();
     let m = manifest(&base);
-    let listing_hash = m["parts"][2]["listing"]["sha256"].as_str().unwrap().to_owned();
+    let listing_hash = m["parts"][listed]["listing"]["sha256"].as_str().unwrap().to_owned();
     let listing_bytes = fs::read(blob_path(&base, &listing_hash)).unwrap();
     for n in 0..300 {
         let f = t.0.join(format!("fz-{n}"));
@@ -1004,7 +1017,7 @@ fn changed_bytes_never_panic_and_never_change_what_is_accepted() {
                 .replace(&format!("\"size\":{}", listing_bytes.len()), &format!("\"size\":{size}"));
             set_manifest_bytes(&f, text.as_bytes());
         }
-        let _ = try_read(&f, &t.0, &everything());
+        let _ = try_read(&f, &t.0, selection);
         fs::remove_dir_all(&f).unwrap();
     }
 }
@@ -1021,7 +1034,7 @@ fn app_package(t: &Path) -> PathBuf {
         put(&src, &format!("{dir}/bin/stepper"), format!("the {platform} program").as_bytes());
         let mut p = part(Kind::App);
         (p.platform, p.id, p.version, p.name) = (platform.into(), "com.example.stepper".into(), "1.2.0".into(), "Stepper".into());
-        p.signatures = vec![k.sign(&app_message(&p.id, &p.version, &bundle_digest(&src.join(dir)).unwrap()))];
+        p.signatures = vec![k.sign(&app_message(&p.id, &p.version, platform, &bundle_digest(&src.join(dir)).unwrap()))];
         parts.push(p);
     }
     let m = Manifest {
@@ -1040,6 +1053,17 @@ fn app_package(t: &Path) -> PathBuf {
     out
 }
 
+/// The bytes an app's signature is over, exactly: the domain, then ID, version, platform and digest, each NUL-ended. A
+/// change to any (the domain `oscairn-build-1`'s, a field left out) would let one kind of signature pass as another.
+#[test]
+fn an_apps_signature_is_over_exactly_these_bytes() {
+    let digest = "ab".repeat(32);
+    let expected = [b"oscairn-app-1\0com.example.stepper\x001.2.0\0macos-arm64\0".as_slice(), digest.as_bytes(), b"\0"].concat();
+    assert_eq!(app_message("com.example.stepper", "1.2.0", MAC, &digest), expected);
+    let s = Key::from_seed(&[7; 32]).sign(&expected);
+    assert!(!crate::signing::verify(&s, &build_message("app", "com.example.stepper", "1.2.0", MAC, &digest)), "not a build's");
+}
+
 #[test]
 fn an_app_part_reads_with_its_digest_and_signature() {
     let t = Temp::new();
@@ -1048,7 +1072,7 @@ fn an_app_part_reads_with_its_digest_and_signature() {
     let app = &p.manifest.parts[0];
     assert_eq!((app.kind, app.platform.as_str(), app.id.as_str(), app.version.as_str(), app.name.as_str()), (Kind::App, MAC, "com.example.stepper", "1.2.0", "Stepper"));
     assert_eq!(app.sha256, bundle_digest(&t.0.join("src/mac")).unwrap(), "the digest is the folder's, as a bundle's");
-    assert!(crate::signing::verify(&app.signatures[0], &app_message("com.example.stepper", "1.2.0", &app.sha256)));
+    assert!(crate::signing::verify(&app.signatures[0], &app_message("com.example.stepper", "1.2.0", MAC, &app.sha256)));
     let PartState::Read { root, .. } = &p.parts[0] else { panic!("read") };
     assert_eq!(fs::read(root.join("bin/stepper")).unwrap(), format!("the {MAC} program").into_bytes());
     assert!(root.join("app.json").is_file());
@@ -1076,14 +1100,20 @@ fn every_app_part_rule_refuses() {
         ("role is not required", change(|m| m["parts"][0]["role"] = json!("optional"))),
         // Signed over another version, or another key's signature moved onto another digest.
         ("an app's signature does not verify", change(|m| m["parts"][0]["version"] = json!("1.2.1"))),
+        // One platform's build relabeled as another's: the platform is signed.
+        ("an app's signature does not verify", change(|m| m["parts"][0]["platform"] = json!("windows-x86_64"))),
         (
             "an app's signature does not verify",
             change(move |m| {
-                let s = Key::from_seed(&[9; 32]).sign(&app_message("com.example.stepper", "1.2.0", &"0".repeat(64)));
+                let s = Key::from_seed(&[9; 32]).sign(&app_message("com.example.stepper", "1.2.0", MAC, &"0".repeat(64)));
                 m["parts"][0]["signatures"] = json!([{"key": s.key, "signature": s.signature}]);
             }),
         ),
-        ("two macos-arm64 parts of the app com.example.stepper", change(|m| m["parts"][1]["platform"] = json!(MAC))),
+        // Unsigned, so the platform's signature does not refuse it first.
+        ("two macos-arm64 parts of the app com.example.stepper", change(|m| {
+            m["parts"][1]["platform"] = json!(MAC);
+            m["parts"][1]["signatures"] = json!([]);
+        })),
         ("at two versions", change(|m| {
             m["parts"][1]["version"] = json!("1.3.0");
             m["parts"][1]["signatures"] = json!([]);

@@ -465,8 +465,8 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
             if !plain_id(&p.id) || !plain_id(&p.version) || p.name.trim().is_empty() || !name_ok(&p.name) || !is_sha256(&p.sha256) {
                 return Err(refused(format!("an app part's ID, version, name or digest is wrong: {}", p.id)));
             }
-            // Each signature over the app's ID, version and digest (RFC 0006, "App signature"), checked here as a build's is.
-            let message = signing::app_message(&p.id, &p.version, &p.sha256);
+            // Each signature over the app's ID, version, platform and digest (RFC 0006, "App signature"), checked here as a build's is.
+            let message = signing::app_message(&p.id, &p.version, &p.platform, &p.sha256);
             if p.signatures.iter().any(|s| !signing::verify(s, &message)) {
                 return Err(refused(format!("an app's signature does not verify: {} {} {}", p.platform, p.id, p.version)));
             }
