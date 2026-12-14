@@ -9,12 +9,16 @@
 //
 // oscairn-files-vectors-test <folder>: checks the vectors in <folder> are what the C++ gives now.
 // --record <folder>: writes them.
+#include "oscairn/assets.h"
 #include "oscairn/item_types.h"
 #include "oscairn/library.h"
 #include "oscairn/setlist.h"
 #include "oscairn/signing.h"
 #include "sheredom/json.h"
+#include "sqlite/sqlite3.h"
 #include "../src/JsonInput.h"
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +34,7 @@
 #include <vector>
 #ifdef _WIN32
 #include "../src/local_transport.h" // writePrivateFile
+#include <process.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -230,6 +235,277 @@ namespace
         return text;
     }
 
+    // ---- the library: library.cpp's Library over a data folder a case builds, driven by steps
+
+    V at(V v, size_t i)
+    {
+        size_t n = 0;
+        if(v && v->type == json_type_array) for(auto* e = static_cast<const json_array_s*>(v->payload)->start; e; e = e->next) if(n++ == i) return e->value;
+        return nullptr;
+    }
+    std::vector<V> elements(V v)
+    {
+        std::vector<V> out;
+        if(v && v->type == json_type_array) for(auto* e = static_cast<const json_array_s*>(v->payload)->start; e; e = e->next) out.push_back(e->value);
+        return out;
+    }
+    std::string text(V v)
+    {
+        if(!v || v->type != json_type_string) return {};
+        const auto* s = static_cast<const json_string_s*>(v->payload);
+        return {s->string, s->string_size};
+    }
+    int64_t integer(V v)
+    {
+        if(!v || v->type != json_type_number) return 0;
+        const auto* n = static_cast<const json_number_s*>(v->payload);
+        return std::stoll(std::string(n->number, n->number_size));
+    }
+    int64_t stampOf(const fs::path& f)
+    {
+        std::error_code e;
+        const auto t = fs::last_write_time(f, e);
+        return e ? 0 : int64_t(t.time_since_epoch().count());
+    }
+    // Seconds since 1970, or before now when negative.
+    void setTime(const fs::path& f, int64_t seconds)
+    {
+        const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        fs::last_write_time(f, std::chrono::file_clock::from_sys(std::chrono::sys_seconds{std::chrono::seconds{seconds < 0 ? now + seconds : seconds}}));
+    }
+    long ownPid()
+    {
+#ifdef _WIN32
+        return long(_getpid());
+#else
+        return long(::getpid());
+#endif
+    }
+    // A planted index row's value as SQL: text quoted, numbers and null as written, {"stamp":file} that file's time, {"sql":expression} as written.
+    std::string sqlValue(V v, const fs::path& home)
+    {
+        if(v->type == json_type_string)
+        {
+            // <home>/a/b: that file in the data folder, by the platform's separators.
+            auto value = text(v);
+            if(value.starts_with("<home>/")) value = (home / value.substr(7)).make_preferred().string();
+            std::string out = "'";
+            for(const char c : value) out += c == '\'' ? std::string("''") : std::string(1, c);
+            return out + "'";
+        }
+        if(v->type == json_type_number) return std::to_string(integer(v));
+        if(V s = detail::member(v, "stamp")) return std::to_string(stampOf(home / text(s)));
+        if(V s = detail::member(v, "sql")) return text(s);
+        return "NULL";
+    }
+    std::string itemDump(const Control::LibraryItem& i, const std::string& in)
+    {
+        auto masked = [&](const std::string& id) { return id == assets::sha256(i.path) ? std::string("<path hash>") : id.size() == 16 && in.find(id) == std::string::npos ? std::string("<random>") : id; };
+        std::string fields;
+        for(const auto& [k, v] : i.fields) fields += std::string(fields.empty() ? "" : ",") + detail::quote(k) + ':' + detail::quote(v);
+        std::string tags;
+        for(const auto& t : i.tags) tags += std::string(tags.empty() ? "" : ",") + detail::quote(t);
+        return "{\"id\":" + detail::quote(masked(i.id)) + ",\"kind\":" + detail::quote(i.kind) + ",\"name\":" + detail::quote(i.name) + ",\"description\":" + detail::quote(i.description) +
+               ",\"path\":" + detail::quote(i.path) + ",\"tags\":[" + tags + "],\"favorite\":" + (i.favorite ? "true" : "false") + ",\"recent\":" + std::to_string(i.recent) +
+               ",\"color\":" + detail::quote(i.color) + ",\"revision\":" + detail::quote(masked(i.revision)) + ",\"hash\":" + detail::quote(i.hash) + ",\"library\":" + detail::quote(i.library) +
+               ",\"origin\":[" + detail::quote(i.origin.library) + ',' + detail::quote(i.origin.item) + ',' + detail::quote(i.origin.hash) + "],\"readOnly\":" + (i.readOnly ? "true" : "false") +
+               ",\"inPlace\":" + (i.inPlace ? "true" : "false") + ",\"fields\":{" + fields + "}}";
+    }
+    // The index as written: every row by path, each value as SQL gives it; a time that is its file's (or a file's in its folder) as "file".
+    std::string indexDump(const fs::path& home, const std::string& in)
+    {
+        const auto file = home / "library" / "index.sqlite";
+        if(!fs::exists(file)) return "none";
+        sqlite3* db = nullptr;
+        std::string out;
+        sqlite3_stmt* s = nullptr;
+        if(sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+           sqlite3_prepare_v2(db, "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields FROM items ORDER BY path", -1, &s, nullptr) == SQLITE_OK)
+            while(sqlite3_step(s) == SQLITE_ROW)
+            {
+                const std::string path(reinterpret_cast<const char*>(sqlite3_column_text(s, 0)), size_t(sqlite3_column_bytes(s, 0)));
+                std::string row;
+                for(int c = 0; c < 14; ++c)
+                {
+                    row += c ? "," : "";
+                    const int type = sqlite3_column_type(s, c);
+                    if(type == SQLITE_INTEGER)
+                    {
+                        const auto n = sqlite3_column_int64(s, c);
+                        bool file = c == 2 && n == stampOf(path);
+                        std::error_code e;
+                        if(c == 2) for(const auto& f : fs::directory_iterator(path, e)) file = file || n == stampOf(f.path());
+                        row += file ? std::string("\"file\"") : std::to_string(n);
+                    }
+                    else if(type == SQLITE_TEXT)
+                    {
+                        const std::string value(reinterpret_cast<const char*>(sqlite3_column_text(s, c)), size_t(sqlite3_column_bytes(s, c)));
+                        // An ID or revision made here at random (a converted setlist's).
+                        const bool made = (c == 3 || c == 8) && value.size() == 16 && in.find(value) == std::string::npos;
+                        row += detail::quote(made ? "<random>" : c == 3 && value == assets::sha256(path) ? "<path hash>" : value);
+                    }
+                    else row += type == SQLITE_NULL ? "null" : "\"(blob)\"";
+                }
+                out += "\n[" + row + "]";
+            }
+        else out = "unreadable";
+        sqlite3_finalize(s);
+        sqlite3_close(db);
+        return out;
+    }
+    void forgetDeclaredTypes()
+    {
+        for(const auto& t : itemTypes()) if(!t.owner.empty()) removeItemType(t.id);
+    }
+    std::string libraryRun(const std::string& in)
+    {
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(in.data(), in.size()), &std::free};
+        if(!doc) throw std::logic_error("a library case that is not JSON");
+        const V d = doc.get();
+        const fs::path home = scratch / "Home";
+        fs::remove_all(home);
+        fs::create_directories(home);
+        forgetDeclaredTypes();
+        auto place = [&](V v) {
+            auto rel = text(v);
+            for(size_t p; (p = rel.find("<pid>")) != std::string::npos;) rel.replace(p, 5, std::to_string(ownPid()));
+            return home / rel;
+        };
+        auto write = [&](V f) {
+            const auto file = place(at(f, 0));
+            if(text(at(f, 0)).ends_with("/")) { fs::create_directories(file); return; }
+            put(file, text(at(f, 1)) + std::string(size_t(integer(at(f, 2))), ' '));
+        };
+        for(V f : elements(detail::member(d, "files"))) write(f);
+        for(V m : elements(detail::member(d, "many")))
+        {
+            const auto folder = place(at(m, 0));
+            fs::create_directories(folder);
+            for(int64_t i = 0; i < integer(at(m, 1)); ++i) std::ofstream(folder / ("f" + std::to_string(i) + text(at(m, 2))));
+        }
+        for(V t : elements(detail::member(d, "times"))) setTime(place(at(t, 0)), integer(at(t, 1)));
+        if(V sql = detail::member(d, "indexSql"))
+        {
+            fs::create_directories(home / "library");
+            std::string all = text(sql);
+            for(V row : elements(detail::member(d, "index")))
+            {
+                std::string values;
+                for(V v : elements(row)) values += (values.empty() ? "" : ",") + sqlValue(v, home);
+                all += ";INSERT INTO items VALUES(" + values + ")";
+            }
+            sqlite3* db = nullptr;
+            sqlite3_open((home / "library" / "index.sqlite").string().c_str(), &db);
+            if(sqlite3_exec(db, all.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) throw std::logic_error("a planted index that SQLite refuses: " + std::string(sqlite3_errmsg(db)));
+            sqlite3_close(db);
+        }
+        std::unique_ptr<Library> library;
+        std::string out;
+        for(V step : elements(detail::member(d, "steps")))
+        {
+            const std::string name = step->type == json_type_string ? text(step) : std::string(static_cast<const json_object_s*>(step->payload)->start->name->string, static_cast<const json_object_s*>(step->payload)->start->name->string_size);
+            const V arg = step->type == json_type_object ? static_cast<const json_object_s*>(step->payload)->start->value : nullptr;
+            out += name + ": " + attempt([&]() -> std::string {
+                if(name == "open") { library = std::make_unique<Library>(home); return std::to_string(library->items().size()); }
+                if(name == "close") { library.reset(); return "closed"; }
+                if(name == "write") { write(arg); return "written"; }
+                if(name == "time") { setTime(place(at(arg, 0)), integer(at(arg, 1))); return "set"; }
+                if(name == "remove") { fs::remove_all(place(arg)); return "removed"; }
+                if(name == "user") { std::error_code e; return fs::exists(home / "library" / "user.json", e) ? slurp(home / "library" / "user.json") : "none"; }
+                if(name == "index") return indexDump(home, in);
+                if(name == "listing")
+                {
+                    std::set<std::string> names;
+                    std::error_code e;
+                    for(const auto& f : fs::directory_iterator(place(arg), e))
+                    {
+                        auto n = f.path().filename().string();
+                        if(const auto p = n.find("-" + std::to_string(ownPid()) + "-"); p != std::string::npos) n.replace(p + 1, std::to_string(ownPid()).size(), "<pid>");
+                        names.insert(n);
+                    }
+                    std::string o;
+                    for(const auto& n : names) o += (o.empty() ? "" : ",") + n;
+                    return o;
+                }
+                if(name == "types")
+                {
+                    std::set<std::string> kinds; // sorted: a package's types are known in the order its folder lists them
+                    for(const auto& t : itemTypes()) kinds.insert(t.kind() + (t.owner.empty() ? "" : "@" + t.owner));
+                    std::string o;
+                    for(const auto& k : kinds) o += (o.empty() ? "" : ",") + k;
+                    return o;
+                }
+                if(!library) throw std::logic_error("no library open for " + name);
+                if(name == "rescan") return std::to_string(library->rescan());
+                if(name == "items")
+                {
+                    auto items = library->items();
+                    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.path < b.path; });
+                    std::string o;
+                    for(const auto& i : items) o += "\n" + itemDump(i, in);
+                    return o;
+                }
+                if(name == "query")
+                {
+                    Control::LibraryQuery q;
+                    q.text = text(detail::member(arg, "text"));
+                    for(V t : elements(detail::member(arg, "tags"))) q.tags.push_back(text(t));
+                    for(V t : elements(detail::member(arg, "types"))) q.types.push_back(text(t));
+                    q.favorites = detail::member(arg, "favorites") != nullptr;
+                    q.recent = detail::member(arg, "recent") != nullptr;
+                    if(V l = detail::member(arg, "limit")) q.limit = uint32_t(integer(l));
+                    q.kind = text(detail::member(arg, "kind"));
+                    q.source = text(detail::member(arg, "source"));
+                    q.id = text(detail::member(arg, "id"));
+                    const auto r = library->query(q);
+                    std::string o = "total " + std::to_string(r.total);
+                    for(const auto& i : r.items) o += "\n" + itemDump(i, in);
+                    o += "\ntags:";
+                    for(const auto& [t, n] : r.tags) o += " " + t + "=" + std::to_string(n);
+                    o += "\ncolors:";
+                    for(const auto& [t, c] : r.tagColors) o += " " + t + "=" + c;
+                    o += "\nhidden:";
+                    for(const auto& t : r.hiddenTags) o += " " + t;
+                    return o;
+                }
+                if(name == "installed")
+                {
+                    std::string o;
+                    for(const auto& l : library->installed()) o += "\n" + l.id + " " + l.name + " " + std::to_string(l.items);
+                    return o;
+                }
+                if(name == "favorite") { library->setFavorite(text(at(arg, 0)), at(arg, 1)->type == json_type_true); return "ok"; }
+                if(name == "tag") { library->setTag(text(at(arg, 0)), at(arg, 1)->type == json_type_true, text(at(arg, 2))); return "ok"; }
+                if(name == "used") { library->used(text(arg)); return "ok"; }
+                if(name == "newFolder") return library->newFolder(text(at(arg, 0)), text(at(arg, 1))).string();
+                if(name == "installType") { const auto manifest = text(at(arg, 1)); library->installType(readDeclaredType(manifest, text(at(arg, 0))), manifest); return "ok"; }
+                if(name == "forgetOrphans") { library->forgetOrphans(); return "ok"; }
+                if(name == "addFolder") { library->addFolder(place(arg).string()); return "ok"; }
+                if(name == "removeFolder")
+                {
+                    std::error_code e;
+                    const auto canonical = fs::canonical(place(arg), e);
+                    library->removeFolder((e ? place(arg) : canonical).string());
+                    return "ok";
+                }
+                if(name == "folders")
+                {
+                    std::string o;
+                    for(const auto& f : library->folders()) o += (o.empty() ? "" : "|") + f;
+                    return o;
+                }
+                throw std::logic_error("no library step " + name);
+            }) + "\n";
+        }
+        library.reset();
+        forgetDeclaredTypes();
+        // The data folder as the system names it (a canonical path, macOS's /private/var) is <dir> too.
+        std::error_code e;
+        const auto real = fs::canonical(scratch, e).string();
+        for(size_t p; !e && real != scratch.string() && (p = out.find(real)) != std::string::npos;) out.replace(p, real.size(), scratch.string());
+        return placeless(out);
+    }
+
     std::string run(const Case& c)
     {
         const std::string in = c.in + std::string(c.pad, ' ');
@@ -317,7 +593,226 @@ namespace
             privateFile(file, in);
             return placeless(attempt([&] { return signing::loadKey(file).publicKey; }));
         }
+        if(c.op == "library") return libraryRun(in);
+        if(c.op == "extracted")
+            return attempt([&] {
+                const auto e = readExtracted(in, readItemType(typeManifests()[size_t(std::stoul(c.format))]));
+                std::string fields;
+                for(const auto& [k, v] : e.fields) fields += std::string(fields.empty() ? "" : ",") + detail::quote(k) + ':' + detail::quote(v);
+                return e.identity + "\n{" + fields + "}";
+            });
         throw std::logic_error("no op " + c.op);
+    }
+
+    // ---- the library's cases: data folders and the steps over them
+
+    std::string q(const std::string& s) { return detail::quote(s); }
+    std::string performance(const std::string& id, const std::string& name, const std::string& tags = "[]", const std::string& color = "")
+    {
+        return R"({"format":"oscairn.performance","version":13,"info":{"id":)" + q(id) + R"(,"name":)" + q(name) + R"(,"description":)" + q("About " + name) + R"(,"tags":)" + tags +
+               R"(,"color":)" + q(color) + R"(,"revision":"1","parent":"","hash":"","origin":null},"tempo":120})";
+    }
+    std::string file(const std::string& rel, const std::string& text, size_t pad = 0) { return "[" + q(rel) + "," + q(text) + (pad ? "," + std::to_string(pad) : "") + "]"; }
+    std::string list(const std::vector<std::string>& v)
+    {
+        std::string out;
+        for(const auto& e : v) out += (out.empty() ? "" : ",") + e;
+        return "[" + out + "]";
+    }
+    std::string padded(std::string base, size_t n, char c) { base.resize(n, c); return base; }
+
+    std::vector<std::string> libraryCases()
+    {
+        std::vector<std::string> out;
+        const std::string p1 = "1111111111111111", p2 = "2222222222222222", p3 = "3333333333333333", p4 = "4444444444444444";
+        const std::string library = R"({"format":"oscairn.library","id":"org.example.lib","name":"Lib A"})";
+        // What is listed: the user's own items and two installed libraries', duplicates, damage and hidden folders.
+        const std::vector<std::string> listing = {
+            file("Performances/Bass.oscairn/performance.json", performance(p1, "Bass Split", R"(["split","Live"])")),
+            file("Performances/Lead.oscairn/performance.json", performance(p2, "lead", R"(["Live","solo"])", "#E5484D")),
+            file("Performances/.Saving.oscairn/performance.json", performance(p3, "Hidden")),
+            file("Performances/Empty.oscairn/", ""),
+            file("Performances/Bad.oscairn/performance.json", "{not json"),
+            file("Performances/Sound.oscairn/performance.json", R"({"format":"oscairn.sound","version":8,"info":{}})"),
+            file("Performances/loose.json", performance(p3, "Loose")),
+            file("Sounds/Pad.osound/sound.json", soundDocument()),
+            file("Setlists/Gig.osetlist/setlist.json", setlistDocument()),
+            file("Setlists/old.json", version1Setlist()),
+            file("Setlists/broken.json", "{}"),
+            file("Libraries/org.example.lib/library.json", library),
+            file("Libraries/org.example.lib/Performances/Same.oscairn/performance.json", performance(p1, "Bass from a library")),
+            file("Libraries/org.example.lib/Performances/Organ.oscairn/performance.json", performance(p4, "Organ older")),
+            file("Libraries/org.example.new/library.json", R"({"id":"org.example.new","name":"Lib B"})"),
+            file("Libraries/org.example.new/Performances/Organ.oscairn/performance.json", performance(p4, "Organ newer", R"(["keys"])")),
+            file("Libraries/org.example.new/Sounds/Pad.osound/sound.json", soundDocument()),
+            file("Libraries/wrong/library.json", R"({"id":"other","name":"W"})"),
+            file("Libraries/broken/library.json", "x"),
+            file("Libraries/noname/library.json", R"({"id":"noname"})"),
+            file("Libraries/.hidden/library.json", R"({"id":".hidden","name":"H"})"),
+            file("Libraries/loose", "x"),
+        };
+        const std::string times = R"([["Libraries/org.example.lib",1800000000],["Libraries/org.example.new",1800000100]])";
+        out.push_back(R"({"files":)" + list(listing) + R"(,"times":)" + times + R"(,"steps":["open","items","installed",{"query":{}},{"query":{"text":"LIVE"}},{"query":{"text":"about org"}},)"
+                      R"({"query":{"tags":["Live","split"]}},{"query":{"kind":"sound"}},{"query":{"types":["oscairn.performance","setlist"]}},{"query":{"types":["nothing"]}},{"query":{"source":"mine"}},)"
+                      R"({"query":{"source":"org.example.new"}},{"query":{"id":")" + p4 + R"("}},{"query":{"limit":1}},{"query":{"limit":0}},{"query":{"text":"zzz"}},"index",{"listing":"Setlists"},)"
+                      R"({"write":["Performances/Lead.oscairn/performance.json",)" + q(performance(p2, "Lead renamed")) + R"(]},{"remove":"Performances/Bass.oscairn"},"rescan","items","index","close",)"
+                      R"("open","items","types"]})");
+        // The user's own: favorites, recents and tags, kept and read again.
+        {
+            std::string used;
+            for(int i = 0; i < 52; ++i) used += R"({"used":"u)" + std::to_string(i) + R"("},)";
+            out.push_back(R"({"files":)" + list({listing[0], listing[1], listing[7]}) +
+                          R"(,"steps":["open",{"favorite":["nope",true]},{"favorite":[")" + p1 + R"(",true]},{"favorite":[")" + p2 + R"(",true]},{"favorite":[")" + p1 + R"(",false]},)"
+                          R"({"tag":["",true,""]},{"tag":[")" + std::string(65, 't') + R"(",true,""]},{"tag":[")" + std::string(64, 't') + R"(",true,""]},{"tag":["a\u0000b",false,""]},)"
+                          R"({"tag":["Live",false,"red"]},{"tag":["Live",false,"#00ff00"]},{"tag":["split",true,"#ABCDEF"]},{"tag":["split",true,""]},{"tag":["solo",false,"#123456"]},)" +
+                          used + R"({"used":")" + p2 + R"("},{"used":"u51"},"user",{"query":{"favorites":true}},{"query":{"recent":true}},{"query":{"recent":true,"text":"lead"}},{"query":{}},)"
+                          R"("close","open","user",{"query":{}}]})");
+        }
+        // The user file as found: each damaged in turn, then rewritten from what was read.
+        const std::string small = R"({"favorites":["a"],"recent":[],"hiddenTags":[]})";
+        for(const auto& [user, pad] : std::vector<std::pair<std::string, size_t>>{
+                {R"({"favorites":["a"],"recent":["b"],"hiddenTags":["h"],"tagColors":{"x":"#zzzzzz","b":"#00ff00","b":"#0000ff","c":"","d":"#ABCDEF"},"folders":["/nowhere"]})", 0},
+                {R"({"favorites":["a"],"recent":["b"],"hiddenTags":["h"],"tagColors":{}})", 0},
+                {R"({"favorites":["a"],"recent":["b"],"hiddenTags":["h"],"tagColors":{"a":1}})", 0},
+                {R"({"favorites":["a"],"recent":["b"],"hiddenTags":["h"],"tagColors":[],"folders":"x"})", 0},
+                {R"({"favorites":[1],"recent":[],"hiddenTags":[]})", 0},
+                {R"({"recent":[],"hiddenTags":[]})", 0},
+                {R"({"favorites":["a"],"favorites":["b"],"recent":[],"hiddenTags":[]})", 0},
+                {"not json", 0},
+                {small, 4 * 1024 * 1024 - small.size()},
+                {small, 4 * 1024 * 1024 - small.size() + 1}})
+            out.push_back(R"({"files":)" + list({file("library/user.json", user, pad)}) + R"(,"steps":["open",{"query":{}},"folders",{"used":"z"},"user"]})");
+        // The index as found: rows the library could have written are taken (each name shows which was), the rest read from their files.
+        {
+            std::vector<std::string> files, rows;
+            auto row = [&](int i, const std::vector<std::string>& change) {
+                const std::string folder = "Performances/R" + std::to_string(i) + ".oscairn", id = padded("r" + std::to_string(i) + "x", 16, '0'); // unique: "r4x0..." and "r40x..."
+                files.push_back(file(folder + "/performance.json", performance(id, "File " + std::to_string(i))));
+                std::vector<std::string> v = {q("<home>/" + folder), q("performance"), R"({"stamp":")" + folder + R"(/performance.json"})", q(id), q("Row " + std::to_string(i)), q(""), q("[]"), q(""), q(""), q(""), q(""), q(""), q(""), q("{}")};
+                for(size_t c = 0; c + 1 < change.size(); c += 2) v[size_t(std::stoul(change[c]))] = change[c + 1];
+                rows.push_back(list(v));
+            };
+            int i = 0;
+            row(i++, {});
+            for(const auto& [column, values] : std::vector<std::pair<int, std::vector<std::string>>>{
+                    {3, {q(""), q(padded("r", 64, 'x')), q(padded("r", 65, 'x'))}},
+                    {4, {q(std::string(1024, 'n')), q(std::string(1025, 'n')), "5", "null"}},
+                    {5, {q(std::string(4096, 'd')), q(std::string(4097, 'd'))}},
+                    {7, {q("#00FF00"), q("red"), q("#00FF0")}},
+                    {1, {q("unknown"), q("sound"), q("oscairn.performance")}},
+                    {8, {q(std::string(128, 'v')), q(std::string(129, 'v'))}},
+                    {9, {q(std::string(128, 'h')), q(std::string(129, 'h'))}},
+                    {10, {q(std::string(128, 'l')), q(std::string(129, 'l'))}},
+                    {11, {q(std::string(128, 'i')), q(std::string(129, 'i'))}},
+                    {12, {q(std::string(128, 'o')), q(std::string(129, 'o'))}},
+                    {6, {q(R"(["t","t2"])"), q("not json"), q("[1]"), q(R"([""])"), q("[\"" + std::string(64, 't') + "\"]"), q("[\"" + std::string(65, 't') + "\"]"), q("{}"), q(std::string(40, '[') + std::string(40, ']'))}},
+                    {13, {q(R"({"a":"1","a":"2"})"), q("[]"), q(R"({"a":1})"), q(R"({"a":")" + std::string(256, 'v') + R"("})"), q(R"({"a":")" + std::string(257, 'v') + R"("})"), q("not json")}},
+                    {2, {"1", q("x"), "null"}}})
+                for(const auto& v : values) row(i++, {std::to_string(column), v});
+            for(size_t n : {31, 32, 33})
+            {
+                std::string tags, fields;
+                for(size_t k = 0; k < n; ++k) { tags += std::string(k ? "," : "") + "\"t\""; fields += std::string(k ? "," : "") + "\"f" + std::to_string(k) + "\":\"v\""; }
+                row(i++, {"6", q("[" + tags + "]")});
+                row(i++, {"13", q("{" + fields + "}")});
+            }
+            // Rows of no file here: a path gone, one not UTF-8, and the same path twice is refused by its key.
+            rows.push_back(list({q("<home>/Performances/Gone.oscairn"), q("performance"), "1", q("gone000000000000"), q("Gone"), q(""), q("[]"), q(""), q(""), q(""), q(""), q(""), q(""), q("{}")}));
+            rows.push_back(list({R"x({"sql":"CAST(X'2fff' AS TEXT)"})x", q("performance"), "1", q("bytes00000000000"), q("Bytes"), q(""), q("[]"), q(""), q(""), q(""), q(""), q(""), q(""), q("{}")}));
+            const std::string schema = "CREATE TABLE items(path TEXT PRIMARY KEY, kind, modified, id, name, description, tags, color, revision, hash, origin_library, origin_item, origin_hash, fields) WITHOUT ROWID; PRAGMA user_version=1";
+            out.push_back(R"({"files":)" + list(files) + R"(,"indexSql":)" + q(schema) + R"(,"index":)" + list(rows) + R"(,"steps":["open","items","index"]})");
+            // Listed: rows whose name is a blob or text that is not UTF-8, which the library never writes. The C++ takes their
+            // bytes as the name; the Rust refuses the rows and reads their files again.
+            out.push_back(R"({"files":)" + list({files[0], files[1]}) + R"(,"indexSql":)" + q(schema) + R"(,"index":[[")" + "<home>/Performances/R0.oscairn" +
+                          R"x(","performance",{"stamp":"Performances/R0.oscairn/performance.json"},"r0x0000000000000",{"sql":"CAST(X'4eff' AS TEXT)"},"","[]","","","","","","","{}"],)x"
+                          R"x([")x" + "<home>/Performances/R1.oscairn" +
+                          R"x(","performance",{"stamp":"Performances/R1.oscairn/performance.json"},")x" + padded("r1x", 16, '0') + R"x(",{"sql":"X'4e'"},"","[]","","","","","","","{}"]],"steps":["open","items"]})x");
+        }
+        // An index that is not one: rebuilt from the files.
+        for(const std::string& sql : {std::string("CREATE TABLE t(x); PRAGMA user_version=2"), std::string("CREATE TABLE t(x); PRAGMA user_version=1"), std::string("CREATE TABLE items(x)"),
+                                      std::string("CREATE TABLE items(path TEXT PRIMARY KEY, kind) WITHOUT ROWID; PRAGMA user_version=1")})
+            out.push_back(R"({"files":)" + list({listing[0]}) + R"(,"indexSql":)" + q(sql) + R"(,"steps":["open","items","index"]})");
+        for(const auto& text : {std::string("not a database at all"), std::string("SQLite format 3") + std::string(1, '\0') + std::string(200, 'x')})
+            out.push_back(R"({"files":)" + list({listing[0], file("library/index.sqlite", text)}) + R"(,"steps":["open","items","index"]})");
+        out.push_back(R"({"files":)" + list({listing[0], file("library", "a file where the folder goes")}) + R"(,"steps":["open","items","rescan"]})");
+        // New folders' names.
+        out.push_back(R"({"files":)" + list({file("Performances/My Perf.oscairn/", ""), file("Performances/My Perf 2.oscairn/", ""), file("Sounds/Pad.osound/x", "")}) +
+                      R"(,"steps":["open",{"newFolder":["My Perf","performance"]},{"newFolder":["a/b:c.d","oscairn.performance"]},{"newFolder":["été","performance"]},)"
+                      R"({"newFolder":["   ","setlist"]},{"newFolder":["",""]},{"newFolder":["trailing  ","sound"]},{"newFolder":["Pad","sound"]},{"newFolder":["x","sample"]},{"newFolder":["x","nothing"]},)"
+                      R"({"newFolder":["-_ Az09\t","performance"]}]})");
+        // Declared types: installed, refused, orphaned (read-only with items, forgotten without), at and over their size limit.
+        {
+            const auto pattern = typeManifests()[0], recordings = typeManifests()[2];
+            const std::string item = R"({"format":"org.example.pattern","version":1,"info":{"id":"pattern000000001","name":"Steps","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null}})";
+            auto bad = pattern;
+            bad.replace(bad.find("\"Patterns\""), 10, "\"Performances\"");
+            for(size_t pad : {size_t(0), 64 * 1024 - pattern.size(), 64 * 1024 - pattern.size() + 1})
+                out.push_back(R"({"files":)" + list({file("Types/org.example/pattern.json", pattern, pad), file("Types/org.example/recordings.json", recordings), file("Types/org.other/pattern.json", pattern),
+                                                     file("Types/org.example/.hidden.json", pattern), file("Types/org.example/notes.txt", pattern), file("Types/loose.json", pattern),
+                                                     file("Types/org.example/clash.json", bad), file("Patterns/Steps.opattern/pattern.json", item)}) +
+                              R"(,"steps":["types","open","types","items",{"listing":"Types/org.example"},{"newFolder":["P","pattern"]},{"remove":"Patterns/Steps.opattern"},"rescan","forgetOrphans","types",)"
+                              R"({"listing":"Types"},{"installType":["org.example",)" + q(recordings) + R"(]},{"installType":["org.other",)" + q(recordings) + R"(]},"types",{"listing":"Types/org.example"},"close","open","types"]})");
+        }
+        // A declared type kept by a handler: held while its store has anything but hidden files.
+        {
+            const std::string waves = R"({"format":"oscairn.type","version":1,"id":"org.example.waves","name":"Wave","plural":"Waves","recognize":{"extensions":[".owf"]},"storage":"content","folder":"Waves","identity":"content","handler":"waveform","fields":[]})";
+            for(const auto& store : std::vector<std::string>{"", file("assets/waveforms/.lock", ""), file("assets/waveforms/abc.owf", "w"), file("assets/samples/abc.osp", "s")})
+                out.push_back(R"({"files":[)" + file("Types/org.example/waves.json", waves) + (store.empty() ? "" : "," + store) + R"(],"steps":["open","types",{"listing":"Types"}]})");
+        }
+        // Files indexed in place, and the walk's limit at and past it.
+        {
+            const std::string installed = file("Libraries/org.example/library.json", R"({"id":"org.example","name":"Example"})");
+            auto content = typeManifests()[2];
+            content.replace(content.find("\"payload\""), 9, "\"content\"");
+            content.replace(content.find(",\"extractor\":\"audio\""), 20, "");
+            content.replace(content.find("\"folder\":\"Recordings\""), 21, "\"folder\":\"Takes\"");
+            content.replace(content.find("org.example.recordings"), 22, "org.example.takes");
+            content.replace(content.find("[\".wav\",\".flac\"]"), 16, "[\".aif\"]");
+            out.push_back(R"({"files":)" + list({installed, file("Types/org.example/recordings.json", typeManifests()[2]), file("Types/org.example/takes.json", content), file("Rec/a.wav", "a"),
+                                                 file("Rec/b.FLAC", "b"), file("Rec/c.mp3", "c"), file("Rec/.h.wav", "h"), file("Rec/.hid/d.wav", "d"), file("Rec/sub/e.wav", "e"), file("Rec/sub/deeper/f.Wav", "f"),
+                                                 file("Rec/g.wav.txt", "g"), file("Rec/noext", "n"), file("Rec/t.aif", "one take"), file("Rec/sub/u.aif", "another"), file("Other/x.wav", "x")}) +
+                          R"(,"steps":["open","types",{"addFolder":"Rec"},"items",{"addFolder":"Rec"},{"addFolder":"Nope"},{"addFolder":"Rec/a.wav"},{"addFolder":"Other"},"folders","index",)"
+                          R"({"write":["Rec/sub/e.wav","changed"]},"rescan",{"removeFolder":"Elsewhere"},{"removeFolder":"Rec"},"items","index","user","close","open","folders","items"]})");
+            for(int n : {100000, 100001})
+                out.push_back(R"({"files":)" + list({installed, file("Types/org.example/recordings.json", typeManifests()[2])}) + R"(,"many":[["Many",)" + std::to_string(n) +
+                              R"(,".wav"]],"steps":["open",{"addFolder":"Many"},"rescan"]})");
+        }
+        // Staging folders left behind: a gone process's, this one's, another form's by age, and things that are not folders.
+        out.push_back(R"({"files":)" + list({file(".install-999999999-a/x", ""), file(".install-<pid>-b/x", ""), file(".export-999999999-c/", ""), file(".move-999999999-d/", ""),
+                                             file(".export-old/x", ""), file(".move-new/", ""), file(".install-1234567890-e/", ""), file(".install-999999999/", ""), file(".install-999999999-file", ""),
+                                             file(".installs-999999999-f/", ""), file(".install--g/", "")}) +
+                      R"(,"times":[[".export-old",-90000],[".install-1234567890-e",-90000],[".install-999999999",-3600]],"steps":[{"listing":""},"open",{"listing":""}]})");
+        // An installed library's manifest at and past its size limit.
+        for(size_t extra : {0, 1})
+        {
+            const std::string m = R"({"id":"org.example.big","name":"Big"})";
+            out.push_back(R"({"files":)" + list({file("Libraries/org.example.big/library.json", m, 64 * 1024 * 1024 - m.size() + extra),
+                                                 file("Libraries/org.example.big/Performances/A.oscairn/performance.json", performance(p1, "In a big library"))}) +
+                          R"(,"steps":["open","installed","items"]})");
+        }
+        return out;
+    }
+
+    // What an extractor answers, for a type that declares fields (0) and one whose identity is the payload's (2).
+    std::vector<std::pair<std::string, std::string>> extractedCases()
+    {
+        const std::string sha(64, 'a');
+        std::vector<std::pair<std::string, std::string>> out;
+        for(const char* type : {"0", "2"})
+            for(const auto& answer : std::vector<std::string>{
+                    R"({"identity":")" + sha + R"(","fields":{"length":"3:20","key":"C","steps":"16","other":"x"}})", R"({"fields":{"steps":16,"length":1e3}})", "{}", "[]", "", "null", "{",
+                    R"({"identity":")" + padded(sha, 63, 'a') + R"("})", R"({"identity":")" + padded(sha, 65, 'a') + R"("})", R"({"identity":")" + std::string(64, 'A') + R"("})",
+                    R"({"identity":")" + std::string(63, 'a') + R"(g"})", R"({"identity":7})", R"({"identity":"","fields":{}})", R"({"identity":")" + sha + R"(","identity":7})",
+                    R"({"identity":")" + sha + R"(","fields":[]})", R"({"identity":")" + sha + R"(","fields":{"key":true}})", R"({"identity":")" + sha + R"(","fields":{"steps":null}})",
+                    R"({"identity":")" + sha + R"(","fields":{"key":"a","key":"b"}})", R"({"identity":")" + sha + R"(","fields":{"other":1,"other":2}})",
+                    R"({"identity":")" + sha + R"(","fields":{"key":")" + std::string(256, 'k') + R"("}})", R"({"identity":")" + sha + R"(","fields":{"key":")" + std::string(257, 'k') + R"("}})",
+                    R"({"identity":")" + sha + R"(","fields":{"key":")" + std::string(254, 'k') + "\xc3\xa9" + R"("}})", R"({"identity":")" + sha + R"(","fields":{"key":")" + std::string(255, 'k') + "\xc3\xa9" + R"("}})",
+                    R"({"identity":")" + sha + R"(","fields":{"key":"a\u0001"}})", R"({"identity":")" + sha + R"(","fields":{"key":"a\u007f"}})", R"({"identity":")" + sha + R"(","fields":{"key":"a\ud800"}})",
+                    R"({"identity":")" + sha + R"(","fields":{"key":"😀"}})", R"({"identity":")" + sha + R"(","fields":{"key":"é"}})", R"({"identity":")" + sha + R"(","fields":{"key":"a\n"}})",
+                    R"({"identity":")" + sha + R"(","fields":{"length":[[]]}})", R"({"identity":")" + sha + R"(","fields":{"length":[[[]]]}})", R"({"identity":")" + sha + R"(","x":[[[[]]]]})",
+                    "{\"identity\":\"" + sha + "\",\"fields\":{\"key\":\"\xff\"}}"})
+                out.emplace_back(type, answer);
+        return out;
     }
 
     std::vector<Case> cases()
@@ -437,6 +932,12 @@ namespace
                 out.push_back({"setlist", "", e});
             }
         }
+        for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
+        for(auto& [type, answer] : extractedCases()) out.push_back({"extracted", type, std::move(answer)});
+        // An answer at its size limit, then over it.
+        const std::string answer = "{\"identity\":\"" + std::string(64, 'a') + "\"}";
+        for(const char* type : {"0", "2"})
+            for(size_t extra : {0, 1}) out.push_back({"extracted", type, answer, 64 * 1024 - answer.size() + extra});
         return out;
     }
 

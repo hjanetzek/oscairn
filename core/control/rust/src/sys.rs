@@ -126,6 +126,39 @@ mod unix {
         let n = unsafe { libc::send(raw(socket), bytes.as_ptr().cast(), bytes.len(), flags) };
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }
+
+    /// kill(pid, 0) failing with ESRCH: no process has that ID (removeStaleStaging's check).
+    pub fn process_gone(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+        // SAFETY: signal 0 only checks the process is there.
+        unsafe { libc::kill(pid, 0) != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    }
+
+    /// plugin_host.cpp's residentBytes(pid): its resident memory (macOS: the task's resident size; Linux: statm's
+    /// resident pages), 0 when it cannot be read.
+    pub fn resident_bytes(pid: u32) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            const PROC_PIDTASKINFO: libc::c_int = 4;
+            extern "C" {
+                fn proc_pidinfo(pid: libc::c_int, flavor: libc::c_int, arg: u64, buffer: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+            }
+            let mut info = [0u64; 12]; // proc_taskinfo: pti_virtual_size, pti_resident_size, ... (96 bytes)
+            let size = std::mem::size_of_val(&info) as libc::c_int;
+            // SAFETY: a buffer of proc_taskinfo's size for PROC_PIDTASKINFO.
+            if unsafe { proc_pidinfo(pid as libc::c_int, PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size) } != size {
+                return 0;
+            }
+            info[1]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+            let resident: u64 = statm.split_whitespace().nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
+            // SAFETY: sysconf has no preconditions.
+            resident * u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -464,6 +497,25 @@ mod windows {
         let wrote = unsafe { WriteFile(file.0, bytes.as_ptr(), length, &mut written, std::ptr::null_mut()) } != 0 && written == length;
         // SAFETY: an open handle.
         Some(wrote && unsafe { FlushFileBuffers(file.0) } != 0)
+    }
+
+    /// posix_win32.h's kill(pid, 0) failing with ESRCH: no process has that ID, or it has ended.
+    pub fn process_gone(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        // SAFETY: a handle opened here and closed by Handle.
+        let process = Handle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) });
+        if process.0.is_null() {
+            // SAFETY: no preconditions.
+            return unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
+        }
+        // SAFETY: an open handle.
+        unsafe { WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT }
+    }
+
+    /// Extractors do not run on Windows (isolated.rs): nothing to measure.
+    pub fn resident_bytes(_pid: u32) -> u64 {
+        0
     }
 
     /// Bytes from the system's random number generator, for a key's seed (signing.cpp's BCryptGenRandom).

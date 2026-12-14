@@ -17,6 +17,8 @@ regex = { version = "1", default-features = false, features = ["std"] }
 oscairn-package = { path = "../../package/rust" }
 # SHA-256 of a document and its nodes for an item's content hash (src/files/info.rs), as the package reader has it.
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
+# The library's index, index.sqlite (src/files/library.rs): SQLite built inside the crate (RFC 0049, "Replacements").
+rusqlite = { version = "0.38", features = ["bundled"] }
 
 # The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
 [target.'cfg(unix)'.dependencies]
