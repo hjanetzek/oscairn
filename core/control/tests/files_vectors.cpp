@@ -1212,14 +1212,15 @@ namespace
                     replaceAll(p, "<home>", home.path.string());
                     return files::insideData(p);
                 }
+                if(name == "mode") { fs::permissions(home.path / text(at(arg, 0)), fs::perms(integer(at(arg, 1)))); return "set"; }
                 if(name == "lock")
                 {
-                    // Held, then not while another open file holds .moves.lock, then held again.
+                    // Held, then not while another open file holds .moves.lock (exclusively, or shared with {"lock":"shared"}), then held again.
                     std::string l;
                     { const files::MovesLock lock; l += lock.held() ? "held" : "free"; }
 #ifndef _WIN32
                     const int fd = ::open((home.path / ".moves.lock").c_str(), O_RDWR | O_CREAT, 0600);
-                    if(fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) != 0) throw std::logic_error("cannot hold the lock");
+                    if(fd < 0 || ::flock(fd, (text(arg) == "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB) != 0) throw std::logic_error("cannot hold the lock");
                     {
                         const files::MovesLock lock;
                         l += lock.held() ? " held" : " free";
@@ -1234,6 +1235,13 @@ namespace
                 throw std::logic_error("no moves step " + name);
             }) + "\n";
         }
+        // A rename's filesystem_error as libc++ (macOS) and libstdc++ word it, written one way so every runner records the same.
+        // A rename's filesystem_error, as libc++ (macOS) and libstdc++ word it, written one way so every runner records the
+        // same: its paths left out (libc++ cuts a long what() short, so the second path's bracket can be missing).
+        replaceAll(out, "filesystem error: in rename: ", "rename: ");
+        replaceAll(out, "filesystem error: cannot rename: ", "rename: ");
+        for(size_t at = 0; (at = out.find("rename: ", at)) != std::string::npos; ++at)
+            if(const auto paths = out.find(" [", at), line = out.find('\n', at); paths < line) out.erase(paths, line - paths);
         return placeless(out);
     }
     // op "claim": a plugin store with builds of two versions signed by seed keys, and `to`'s plugin.json as the case gives
@@ -1697,6 +1705,12 @@ namespace
                       R"(],"steps":[{"listed":[[],false]},{"listed":[[)" + repo("https://device.example", "Oscairn", files::official.key, "device") + "," + repo("/d", "plain", keyC, "device") + R"(],true]}]})");
         return out;
     }
+    // A name told apart that then reads like an earlier one's is told apart again: [2] becomes "X (key F)", the name [0] has.
+    std::string listedAgain()
+    {
+        return R"({"files":[["repositories.json",)" + q(R"({"added":[{"address":"/a","name":"X (key )" + signing::keyId(keyB) + R"x()","key":")x" + keyA + R"("},{"address":"/c","name":"X","key":")" + keyC +
+                                                         R"("},{"address":"/b","name":"X","key":")" + keyB + R"("}]})") + R"(]],"steps":[{"listed":[[],false]}]})";
+    }
     std::vector<std::string> movesCases()
     {
         std::vector<std::string> out;
@@ -1737,8 +1751,13 @@ namespace
         // Where a folder is inside the data folder.
         out.push_back(R"({"files":[["Library/A/x","a"]],"steps":[{"inside":"<home>/Library/A"},{"inside":"<home>/Library/../Library/A"},{"inside":"<home>"},{"inside":"<home>/"},{"inside":"<home>/missing/x/../y"},)"
                       R"({"inside":"<home>/../outside"},{"inside":"/elsewhere/x"},{"inside":"<home>/./Library/"},{"inside":"no-such-relative-thing"},{"inside":"<home>/Library/A/."},{"inside":"<home>/missing/.."},{"inside":"<home>/Library/A/../../.."}]})");
-        // The lock, held and not.
+        // The lock, held and not: another holder's exclusive lock and its shared one both keep it.
         out.push_back(R"({"steps":["lock","tree"]})");
+        out.push_back(R"({"steps":[{"lock":"shared"}]})");
+        // A folder that cannot be searched: where a folder under it is cannot be said.
+        out.push_back(R"({"files":[["Locked/A/x","a"]],"steps":[{"mode":["Locked",0]},{"inside":"<home>/Locked/A"},{"inside":"<home>/Locked/A/missing"},{"inside":"<home>/Locked"},{"mode":["Locked",493]},{"inside":"<home>/Locked/A"}]})");
+        // A swap whose copy cannot be put in place (its item's folder is gone): the rename's error.
+        out.push_back(R"({"files":[)" + file("Moves/m1/move.json", journal("swapping", entry("A", "Gone/Sub/A"), "")) + R"(,["Moves/m1/A.new/x","a new"]],"steps":[{"swap":"m1"},"tree"]})");
         return out;
     }
 
@@ -2028,6 +2047,7 @@ namespace
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());
         for(auto& r : repositoriesCases()) out.push_back({"repositories", "", std::move(r)});
+        out.push_back({"repositories", "", listedAgain()});
         all("preinstalled", "", "preinstalled", preinstalledSeed());
         out.push_back({"preinstalled", "", preinstalledSeed(), 1024 * 1024 - preinstalledSeed().size()});
         out.push_back({"preinstalled", "", preinstalledSeed(), 1024 * 1024 - preinstalledSeed().size() + 1});

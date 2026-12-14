@@ -128,6 +128,12 @@ mod unix {
     }
 
     /// kill(pid, 0) failing with ESRCH: no process has that ID (removeStaleStaging's check).
+    /// Ends the process at once, as C's _Exit: no atexit handlers, no static destructors.
+    pub fn exit_now(code: i32) -> ! {
+        // SAFETY: _exit takes any status and does not return.
+        unsafe { libc::_exit(code) }
+    }
+
     pub fn process_gone(pid: u32) -> bool {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
         // SAFETY: signal 0 only checks the process is there.
@@ -500,6 +506,13 @@ mod windows {
     }
 
     /// posix_win32.h's kill(pid, 0) failing with ESRCH: no process has that ID, or it has ended.
+    /// Ends the process at once, as the C runtime's _Exit does on Windows.
+    pub fn exit_now(code: i32) -> ! {
+        // SAFETY: TerminateProcess on the current process's pseudo-handle ends it; it does not return.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+        std::process::abort()
+    }
+
     pub fn process_gone(pid: u32) -> bool {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};

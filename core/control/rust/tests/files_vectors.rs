@@ -1391,6 +1391,14 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     s("removed".into())
                 }
                 "inside" => s(versions::inside_data(Path::new(&text_of(arg).replace("<home>", &home.path.display().to_string())))),
+                "mode" => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(home.path.join(text_of(at(arg, 0))), std::fs::Permissions::from_mode(integer(at(arg, 1)) as u32)).unwrap();
+                    }
+                    s("set".into())
+                }
                 "lock" => {
                     // Held, then not while another open file holds .moves.lock, then held again.
                     let held = |l: &versions::MovesLock| if l.held() { "held" } else { "free" };
@@ -1398,7 +1406,7 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     #[cfg(unix)]
                     {
                         let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.path.join(".moves.lock")).unwrap();
-                        other.try_lock().expect("cannot hold the lock");
+                        if text_of(arg) == "shared" { other.try_lock_shared() } else { other.try_lock() }.expect("cannot hold the lock");
                         {
                             let lock = versions::MovesLock::new()?;
                             l += &format!(" {}", held(&lock));
@@ -1416,6 +1424,20 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
         }));
         out.push(b'\n');
     }
+    // A rename's filesystem_error, as libc++ (macOS) and libstdc++ word it, written one way so every runner records the
+    // same: its paths left out.
+    let out = replace_bytes(&out, b"filesystem error: in rename: ", b"rename: ");
+    let out = replace_bytes(&out, b"filesystem error: cannot rename: ", b"rename: ");
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    let mut at = 0;
+    while let Some(found) = text[at..].find("rename: ") {
+        at += found + 1;
+        let line = text[at..].find('\n').map_or(text.len(), |n| at + n);
+        if let Some(paths) = text[at..line].find(" [") {
+            text.replace_range(at + paths..line, "");
+        }
+    }
+    let out = text.into_bytes();
     placeless_bytes(scratch, out)
 }
 
