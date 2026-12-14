@@ -295,8 +295,9 @@ const MIB64: u64 = 64 << 20;
 
 impl Process {
     pub fn new(program: &str, rate: f64, frames: u32, offline: bool, memory_limit: u64) -> R<Arc<Process>> {
-        // Read here, on the creating thread: OSCAIRN_WORKER_REPLY_SECONDS shortens it for tests.
-        let reply_seconds = std::env::var("OSCAIRN_WORKER_REPLY_SECONDS").ok().map_or(30, |s| atol(&s).max(1));
+        // Read here, on the creating thread: OSCAIRN_WORKER_REPLY_SECONDS shortens it for tests; a day at most, so the
+        // deadlines' nanoseconds cannot overflow.
+        let reply_seconds = std::env::var("OSCAIRN_WORKER_REPLY_SECONDS").ok().map_or(30, |s| atol(&s).clamp(1, 86_400));
         let records = std::env::temp_dir().join(format!("oscairn-worker-{}-{}", os::pid(), COUNTER.fetch_add(1, SeqCst)));
         let (bell_fd, memory, bell_event) = os::doorbell(&format!("/osc-{}-bell-{}", os::pid(), COUNTER.fetch_add(1, SeqCst)), size_of::<Doorbell>())?;
         crate::worker::dirty_pages(memory, size_of::<Doorbell>()); // no first write faults on the audio thread (Worker.h)
@@ -563,11 +564,13 @@ impl Process {
             Error::Runtime(e)
         };
         let socket = self.socket();
-        // The whole exchange, the worker's requests in between and the engine's answers to them included, gets the receive
-        // timeout once, by the clock; and the worker's requests are capped. Past either, or a worker not reading what the
-        // engine sends, it is lost as a silent one.
-        let deadline = sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000;
-        let send = |m: &[u8]| match wire::send_by(socket, m, deadline) {
+        // The whole exchange, the worker's requests in between included, gets the receive timeout once, by the clock; and
+        // the worker's requests are capped. Past either, or a worker not reading what the engine sends, it is lost as a
+        // silent one. The time the engine spends answering asset requests (copying a big file) moves the deadline on, as it
+        // is not the worker's, up to the timeout once more: a worker asking again and again still cannot hold the thread.
+        let timeout = self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        let (deadline, mut credit) = (Cell::new(sys::steady_ns() + timeout), timeout);
+        let send = |m: &[u8]| match wire::send_by(socket, m, deadline.get()) {
             Err(e) if e == TIMEOUT => Err(self.lost(&e)),
             r => r.map_err(broke),
         };
@@ -577,9 +580,9 @@ impl Process {
         loop {
             let stall = REPLY_STALL.with(Cell::get);
             if bounded && stall != 0 {
-                self.await_reply(stall, deadline)?;
+                self.await_reply(stall, deadline.get())?;
             }
-            let reply = match wire::receive_by(socket, deadline) {
+            let reply = match wire::receive_by(socket, deadline.get()) {
                 Ok(r) => r,
                 Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
                 Err(e) => return Err(broke(e)),
@@ -606,6 +609,7 @@ impl Process {
             }
             // The store locks itself, so a restart may resolve from the supervisor thread.
             let resolver = self.assets.load(SeqCst);
+            let began = sys::steady_ns();
             let answer = match calls().and_then(|c| c.answer) {
                 Some(answer) if !resolver.is_null() => {
                     let mut out = Vec::new();
@@ -619,6 +623,9 @@ impl Process {
                 }
                 _ => [&[wire::FAILED][..], b"No sound asset store"].concat(),
             };
+            let spent = (sys::steady_ns() - began).min(credit);
+            credit -= spent;
+            deadline.set(deadline.get() + spent);
             record!(message(socket, &answer, true));
             send(&answer)?;
         }
