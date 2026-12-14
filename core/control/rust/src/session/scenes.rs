@@ -2,10 +2,9 @@
 //! Scenes (parts.cpp's scene half, parts.h's Scene) and the master (setMaster): a scene records what plays, and
 //! selecting it gives that back for the kinds in its scope, at once or over its glide, now or at the next beat or bar.
 //!
-//! shortcut: no controls (macros), off plugins (graph.enable), wires.enable or wires.mix, splits, sends, static faders
-//! or the controller input's scene playing yet. So a scene's `controls`, `off`, lanes and sends stay empty, a morph
-//! (morphScenes) and modulation (syncModulation) have nothing to move, and every fader and pan with a slot is live;
-//! each comes with its section. Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the
+//! shortcut: no off plugins (graph.enable), wires.enable or wires.mix, splits, sends, static faders or the controller
+//! input's scene playing yet. So a scene's `off`, lanes and sends stay empty and every fader and pan with a slot is
+//! live; each comes with its section. Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the
 //! Performance section.
 
 use super::{NoteZone, Part, Session, Wire, WireKind, WireOwner};
@@ -220,7 +219,7 @@ impl Session {
         (self.master_level, self.master_pan)
     }
 
-    fn find_scene(&self, id: u32) -> Result<&Scene, String> {
+    pub(super) fn find_scene(&self, id: u32) -> Result<&Scene, String> {
         self.scenes.list.iter().find(|s| s.id == id).ok_or_else(|| "unknown scene".to_owned())
     }
     fn find_scene_mut(&mut self, id: u32) -> Result<&mut Scene, String> {
@@ -229,7 +228,7 @@ impl Session {
 
     /// Session::Quiet around `f`: playing, not editing. An edit waiting for its step comes first, and what `f` changed
     /// is the baseline after.
-    fn quietly<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
+    pub(super) fn quietly<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
         self.record();
         self.quiet += 1;
         let t = f(self);
@@ -278,7 +277,7 @@ impl Session {
                 }
             }
         }
-        scene.macros.clear(); // shortcut: no controls yet (macros_)
+        scene.macros = self.controls.list.iter().map(|m| (m.id, m.value)).collect();
         (scene.master_level, scene.master_pan) = (self.master_level, self.master_pan);
     }
 
@@ -316,8 +315,14 @@ impl Session {
         result
     }
     fn apply_scene_flagged(&mut self, scene: &Scene, has: impl Fn(u32) -> bool) -> Result<(), String> {
-        // shortcut: no controls yet to drive first (driveMacro), and no off plugins to switch (enable), so nothing
-        // switches and the wires compile only when the mix needs it.
+        // Controls first: the scene's own faders and parameter values then have the last word. A control that morphs
+        // between scenes keeps its place: it is the hand moving it.
+        let mut faders = false;
+        if has(PARAMETERS) {
+            self.drive_scene_controls(&scene.macros, &mut faders)?;
+        }
+        // shortcut: no off plugins to switch yet (enable), so nothing switches and the wires compile only when the mix
+        // needs it.
         let switched = false;
         self.edit_mix(switched, |s| {
             if has(MIX) {
@@ -395,8 +400,11 @@ impl Session {
     }
 
     /// Session::liveOnly: whether the parts and wires differ from before only in what live gains play.
-    // shortcut: no static master, faders or pans, and no sends yet: every slot given is live.
-    fn live_only(&self, before: &[Part], wires_before: &[Wire], _level: f64, _pan: f64) -> bool {
+    // shortcut: no static faders or pans, and no sends yet: every slot given is live.
+    fn live_only(&self, before: &[Part], wires_before: &[Wire], level: f64, pan: f64) -> bool {
+        if (level != self.master_level || pan != self.master_pan) && self.static_master {
+            return false;
+        }
         if before.len() != self.parts.len() || wires_before.len() != self.wires.len() {
             return false;
         }
@@ -448,15 +456,22 @@ impl Session {
             }
             s.scenes.selected = scene.id;
             if scene.glide == 0 {
-                return s.apply_scene(scene, scene.scope);
+                s.apply_scene(scene, scene.scope)?;
+                s.sync_modulation(); // its mappings may change what modulates
+                return Ok(());
             }
             let mut from = Scene::default();
             s.capture(&mut from);
             let frames = ((f64::from(scene.glide) * s.rate / 1000.0) as u64).max(1);
             let start = s.shared.frames_processed.load(Relaxed);
-            let result = s.blend_scenes(&from, scene, 0.0, scene.curve, 0.0, scene.scope); // what cannot glide changes now
-            s.scenes.transition = Some(Transition { from, to: scene.clone(), start, frames, applied: s.fader_levels() });
-            result
+            s.scenes.transition = Some(Transition { from: from.clone(), to: scene.clone(), start, frames, applied: Vec::new() });
+            s.blend_scenes(&from, scene, 0.0, scene.curve, 0.0, scene.scope)?; // what cannot glide changes now
+            let applied = s.fader_levels();
+            if let Some(t) = &mut s.scenes.transition {
+                t.applied = applied;
+            }
+            s.sync_modulation();
+            Ok(())
         })
     }
 
@@ -497,7 +512,7 @@ impl Session {
         })
     }
 
-    fn fader_levels(&self) -> Vec<(f64, bool)> {
+    pub(super) fn fader_levels(&self) -> Vec<(f64, bool)> {
         self.parts.iter().map(|p| (p.level, p.mute)).collect()
     }
 
@@ -572,7 +587,7 @@ impl Session {
     pub fn remove_scene(&mut self, id: u32) -> Result<(), String> {
         self.find_scene(id)?;
         self.scenes.list.retain(|s| s.id != id);
-        // shortcut: no controls yet whose offIn and morph targets name it.
+        self.forget_scene_controls(id);
         if self.scenes.pending.is_some_and(|(p, _)| p == id) {
             self.scenes.pending = None;
         }
@@ -582,6 +597,24 @@ impl Session {
         if self.scenes.mapping == id {
             self.scenes.mapping = 0;
         }
+        self.sync_modulation();
+        Ok(())
+    }
+
+    /// Session::morphScenes: a control moving between two scenes by hand, the state at its value; what cannot glide
+    /// switches halfway. Not while a scene is being applied (that control keeps its place).
+    pub(super) fn morph_scenes(&mut self, from: u32, to: u32, t: f64) -> Result<(), String> {
+        if self.scenes.applying {
+            return Ok(());
+        }
+        let (Ok(from), Ok(to)) = (self.find_scene(from).cloned(), self.find_scene(to).cloned()) else { return Ok(()) };
+        self.scenes.transition = None;
+        self.scenes.pending = None;
+        if to.scope & MAPPINGS != 0 {
+            self.scenes.mapping = if t >= 0.5 { to.id } else { from.id };
+        }
+        self.blend_scenes(&from, &to, t, to.curve, 0.5, to.scope)?;
+        self.sync_modulation();
         Ok(())
     }
 
@@ -658,10 +691,16 @@ impl Session {
     }
 
     /// Session::setMaster: the Performance's main output, by its live gains.
-    // shortcut: the master is never static in the Rust Session (staticMaster_), so it is always a live edit.
+    /// Until the wires first compile the master is baked into their routes, so moving it compiles them.
     pub fn set_master(&mut self, level: f64, pan: f64) -> Result<(), String> {
         if !level.is_finite() || !(0.0..=2.0).contains(&level) || !pan.is_finite() || !(-1.0..=1.0).contains(&pan) {
             return Err("the master level is 0..2 and its pan -1..1".into());
+        }
+        if self.static_master {
+            return self.edit_wires(|s| {
+                (s.master_level, s.master_pan) = (level, pan);
+                Ok(())
+            });
         }
         (self.master_level, self.master_pan) = (level, pan);
         self.write_live_gains();

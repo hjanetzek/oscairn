@@ -152,7 +152,6 @@ fn wire_ref_json(r: &WireRef) -> String {
 }
 
 /// scenesJson: graph.get's scenes, sceneUntouched, scene, controls and master, with a leading comma.
-// shortcut: no controls yet, so `controls` is empty (macrosJson).
 pub(super) fn scenes_json(session: &Session) -> String {
     let mut scenes = Vec::new();
     for s in session.scenes() {
@@ -225,10 +224,11 @@ pub(super) fn scenes_json(session: &Session) -> String {
     let untouched: Vec<String> = session.scene_untouched().iter().map(|(n, p)| format!(r#"{{"node":{n},"param":{p}}}"#)).collect();
     let (level, pan) = session.master();
     format!(
-        r#","scenes":{},"sceneUntouched":{},"scene":{},"controls":[],"master":{{"level":{},"pan":{}}}"#,
+        r#","scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"master":{{"level":{},"pan":{}}}"#,
         join(&scenes),
         join(&untouched),
         session.selected_scene(),
+        super::controls::macros_json(session.macros()),
         encode(level),
         encode(pan)
     )
