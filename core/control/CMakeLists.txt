@@ -48,7 +48,7 @@ set_tests_properties(control-setlists PROPERTIES TIMEOUT 60)
 # RFC 0049 step 2: the file readers' recorded vectors, which the Rust port replays (rust/tests/files_vectors.rs).
 add_executable(oscairn-files-vectors-test tests/files_vectors.cpp)
 target_include_directories(oscairn-files-vectors-test SYSTEM PRIVATE third_party)
-target_link_libraries(oscairn-files-vectors-test PRIVATE oscairn_control)
+target_link_libraries(oscairn-files-vectors-test PRIVATE oscairn_control oscairn_local_transport) # writePrivateFile, on Windows
 target_compile_options(oscairn-files-vectors-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-files-vectors COMMAND oscairn-files-vectors-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
 

@@ -275,6 +275,7 @@ dependencies = [
  "libc",
  "oscairn-clap-host",
  "oscairn-engine-core",
+ "oscairn-package",
  "regex",
  "sha2",
  "uds_windows",

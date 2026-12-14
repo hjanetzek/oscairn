@@ -9,6 +9,9 @@
 use oscairn_control::files::info::{content_hash_file, info_json, read_info, read_info_file, write_info, Info};
 use oscairn_control::files::item_types::{add_item_type, built_in, read_declared_type, read_item_type, ItemType};
 use oscairn_control::files::setlist::{read_setlist, setlist_from_version_1, setlist_json, setlist_performances, write_setlist, Setlist};
+use oscairn_control::files::signing::{
+    archive_message, build_message, index_message, item_message, key_id, load_key, read_signatures, verify, write_private_file, write_signatures, Signature,
+};
 use oscairn_control::json::{self, quote, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +24,7 @@ fn count(v: &Value) -> usize {
     }
 }
 
+const SMALL_ORDER_KEY: &str = "0100000000000000000000000000000000000000000000000000000000000000";
 const REPLACEMENTS: [&str; 8] = ["null", "\"x\"", "9", "-1", "[]", "{}", "true", "\"\\u0000\""];
 const REMOVED: i64 = 100;
 const TWICE: i64 = 101;
@@ -190,6 +194,73 @@ fn run(op: &str, format: &str, need_id: bool, input: &[u8], scratch: &Path) -> S
             out += &attempt(|| write_info(&file, &info).map(|()| String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned()));
             placeless(scratch, out)
         }
+        "sign" => {
+            let file = scratch.join("sign.key");
+            let _ = std::fs::remove_file(&file);
+            write_private_file(&file, format!("oscairn-key-1\n{format}\n").as_bytes()).unwrap();
+            let key = load_key(&file).unwrap();
+            let s = key.sign(input);
+            let flipped = |at: usize| {
+                let mut t = s.clone();
+                let c = if &t.signature[at..=at] == "0" { "1" } else { "0" };
+                t.signature.replace_range(at..=at, c);
+                t
+            };
+            let hex = |b: Vec<u8>| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let message = text();
+            let mut out = format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                key.public_key(),
+                key_id(&key.public_key()),
+                s.signature,
+                hex(build_message(&message, "id", "1.0", "linux-x86_64", "digest")),
+                hex(archive_message(input)),
+                hex(item_message(&message)),
+                hex(index_message(input))
+            );
+            let longer = [input, b"x"].concat();
+            let checks: [(Signature, &[u8]); 8] = [
+                (s.clone(), input),
+                (s.clone(), &longer),
+                (flipped(0), input),
+                (flipped(63), input),
+                (flipped(64), input),
+                (flipped(127), input),
+                (Signature { key: s.key.clone(), signature: format!("{}00", s.signature) }, input),
+                (Signature { key: s.key[2..].to_owned(), signature: s.signature.clone() }, input),
+            ];
+            for (t, m) in checks {
+                out.push(if verify(&t, m) { '1' } else { '0' });
+            }
+            out
+        }
+        "verify" => {
+            let t = text();
+            let mut parts = t.splitn(3, ' ');
+            let (key, signature, message) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            (if verify(&Signature { key: key.into(), signature: signature.into() }, message.as_bytes()) { "1" } else { "0" }).to_owned()
+        }
+        "sigfile" => {
+            let (file, again) = (scratch.join("Synth.clap.sig"), scratch.join("again.sig"));
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(&again);
+            put(&file, input);
+            placeless(
+                scratch,
+                attempt(|| {
+                    let list = read_signatures(&file)?;
+                    write_signatures(&again, &list)?;
+                    Ok(String::from_utf8_lossy(&std::fs::read(&again).unwrap()).into_owned())
+                }),
+            )
+        }
+        "keyfile" => {
+            let file = scratch.join("Keys").join("author.key");
+            let _ = std::fs::remove_dir_all(file.parent().unwrap());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            write_private_file(&file, input).unwrap();
+            placeless(scratch, attempt(|| load_key(&file).map(|k| k.public_key())))
+        }
         _ => panic!("no op {op} for {}", text()),
     }
 }
@@ -221,7 +292,7 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     let scratch = std::env::temp_dir().join(format!("oscairn-files-vectors-rust-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut seeds: HashMap<String, Value> = HashMap::new();
-    let (mut cases, mut split, mut failures) = (0, 0, Vec::new());
+    let (mut cases, mut split, mut small_order, mut failures) = (0, 0, 0, Vec::new());
     for (n, line) in all.split(|&b| b == b'\n').enumerate().filter(|(_, l)| !l.is_empty()) {
         assert!(json::preflight(line, 8).is_none(), "line {} is not JSON", n + 1);
         let line = json::parse(line).unwrap_or_else(|| panic!("line {} is not JSON", n + 1));
@@ -255,6 +326,12 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
             recorded = String::from_utf8_lossy(&recorded).replace('\u{fffd}', "").into_bytes();
             split += 1;
         }
+        // The other listed difference: a signature by a small-order key (the identity point here), which no honest signer
+        // makes and which Monocypher takes for any message; the Rust (ed25519-dalek's verify_strict) refuses it.
+        if op == "verify" && input.starts_with(SMALL_ORDER_KEY.as_bytes()) && recorded == b"1" && got == "0" {
+            small_order += 1;
+            continue;
+        }
         if got.as_bytes() != recorded {
             failures.push(format!(
                 "line {}: {op}\n  in:       {}\n  recorded: {}\n  Rust:     {got}",
@@ -266,6 +343,7 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert_eq!(split, 4, "the names the C++ splits");
+    assert_eq!(small_order, 2, "the signatures by a small-order key the C++ takes");
     assert!(cases > 2000, "only {cases} cases in {}", file.display());
     assert!(
         failures.is_empty(),

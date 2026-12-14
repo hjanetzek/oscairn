@@ -13,6 +13,8 @@ oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
 # DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
 regex = { version = "1", default-features = false, features = ["std"] }
+# Ed25519, key IDs and signed messages as the package reader has them (src/files/signing.rs).
+oscairn-package = { path = "../../package/rust" }
 # SHA-256 of a document and its nodes for an item's content hash (src/files/info.rs), as the package reader has it.
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
 
@@ -23,7 +25,7 @@ libc = "0.2"
 # Windows: AF_UNIX sockets as std's Unix ones, and the endpoint's DACL, at the versions the UI's lock has (ui/Cargo.toml).
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [lints.rust]
 unsafe_code = "deny"
