@@ -3,6 +3,7 @@
 //! readers of the files the control layer keeps (RFC 0049 step 2).
 
 pub mod info;
+pub mod library;
 pub mod item_types;
 pub mod setlist;
 pub mod signing;

@@ -8,6 +8,7 @@
 
 use oscairn_control::files::info::{content_hash_file, info_json, read_info, read_info_file, write_info, Info};
 use oscairn_control::files::item_types::{add_item_type, built_in, read_declared_type, read_item_type, ItemType};
+use oscairn_control::files::library::{fields_json, read_extracted, stamp, Library, LibraryItem, LibraryQuery};
 use oscairn_control::files::setlist::{read_setlist, setlist_from_version_1, setlist_json, setlist_performances, write_setlist, Setlist};
 use oscairn_control::files::signing::{
     archive_message, build_message, index_message, item_message, key_id, load_key, read_signatures, verify, write_private_file, write_signatures, Signature,
@@ -265,6 +266,417 @@ fn run(op: &str, format: &str, need_id: bool, input: &[u8], scratch: &Path) -> S
     }
 }
 
+// ---- the library: files_vectors.cpp's libraryRun, the same steps over the Rust Library
+
+fn at(v: Option<&Value>, i: usize) -> Option<&Value> {
+    match v {
+        Some(Value::Array(items)) => items.get(i),
+        _ => None,
+    }
+}
+
+fn elements(v: Option<&Value>) -> &[Value] {
+    match v {
+        Some(Value::Array(items)) => items,
+        _ => &[],
+    }
+}
+
+fn text_of(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn integer(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.parse().unwrap(),
+        _ => 0,
+    }
+}
+
+fn stamp_of(f: &Path) -> i64 {
+    stamp(f).unwrap_or(0)
+}
+
+/// Seconds since 1970, or before now when negative.
+fn set_time(f: &Path, seconds: i64) {
+    use std::time::{Duration, SystemTime};
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs((if seconds < 0 { now + seconds } else { seconds }) as u64);
+    let mut options = std::fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x100).custom_flags(0x0200_0000); // FILE_WRITE_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS (a folder too)
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(f).unwrap().set_modified(at).unwrap();
+}
+
+fn sql_value(v: &Value, home: &Path) -> String {
+    match v {
+        Value::String(s) => {
+            // <home>/a/b: that file in the data folder, by the platform's separators.
+            let value = match s.strip_prefix("<home>/") {
+                Some(rel) => home.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)).display().to_string(),
+                None => s.clone(),
+            };
+            format!("'{}'", value.replace('\'', "''"))
+        }
+        Value::Number(n) => n.parse::<i64>().unwrap().to_string(),
+        Value::Object(_) => match (v.member("stamp"), v.member("sql")) {
+            (Some(s), _) => stamp_of(&home.join(text_of(Some(s)))).to_string(),
+            (_, Some(s)) => text_of(Some(s)),
+            _ => "NULL".into(),
+        },
+        _ => "NULL".into(),
+    }
+}
+
+fn sha256(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn item_dump(i: &LibraryItem, input: &str) -> String {
+    let masked = |id: &str| {
+        if id == sha256(&i.path) {
+            "<path hash>".to_owned()
+        } else if id.len() == 16 && !input.contains(id) {
+            "<random>".to_owned()
+        } else {
+            id.to_owned()
+        }
+    };
+    let fields: Vec<String> = i.fields.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v))).collect();
+    let tags: Vec<String> = i.tags.iter().map(|t| quote(t)).collect();
+    format!(
+        r#"{{"id":{},"kind":{},"name":{},"description":{},"path":{},"tags":[{}],"favorite":{},"recent":{},"color":{},"revision":{},"hash":{},"library":{},"origin":[{},{},{}],"readOnly":{},"inPlace":{},"fields":{{{}}}}}"#,
+        quote(&masked(&i.id)),
+        quote(&i.kind),
+        quote(&i.name),
+        quote(&i.description),
+        quote(&i.path),
+        tags.join(","),
+        i.favorite,
+        i.recent,
+        quote(&i.color),
+        quote(&masked(&i.revision)),
+        quote(&i.hash),
+        quote(&i.library),
+        quote(&i.origin.library),
+        quote(&i.origin.item),
+        quote(&i.origin.hash),
+        i.read_only,
+        i.in_place,
+        fields.join(",")
+    )
+}
+
+/// The index as written, as files_vectors.cpp's indexDump writes it.
+fn index_dump(home: &Path, input: &str) -> Vec<u8> {
+    use rusqlite::types::ValueRef;
+    let file = home.join("library").join("index.sqlite");
+    if !file.exists() {
+        return b"none".to_vec();
+    }
+    let mut out = Vec::new();
+    let read = (|| -> rusqlite::Result<()> {
+        let db = rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut s = db.prepare("SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields FROM items ORDER BY path")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let path = match r.get_ref(0)? {
+                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                _ => String::new(),
+            };
+            let mut row: Vec<Vec<u8>> = Vec::new();
+            for c in 0..14 {
+                row.push(match r.get_ref(c)? {
+                    ValueRef::Integer(n) => {
+                        let mut file = c == 2 && n == stamp_of(Path::new(&path));
+                        if c == 2 {
+                            for f in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                                file = file || n == stamp_of(&f.path());
+                            }
+                        }
+                        if file { b"\"file\"".to_vec() } else { n.to_string().into_bytes() }
+                    }
+                    ValueRef::Text(t) => {
+                        let made = (c == 3 || c == 8) && t.len() == 16 && !input.as_bytes().windows(16).any(|w| w == t);
+                        if made {
+                            quote("<random>").into_bytes()
+                        } else if c == 3 && t == sha256(&path).as_bytes() {
+                            quote("<path hash>").into_bytes()
+                        } else {
+                            quote_bytes(t)
+                        }
+                    }
+                    ValueRef::Null => b"null".to_vec(),
+                    _ => b"\"(blob)\"".to_vec(),
+                });
+            }
+            out.extend_from_slice(b"\n[");
+            out.extend_from_slice(&row.join(&b","[..]));
+            out.push(b']');
+        }
+        Ok(())
+    })();
+    if read.is_err() {
+        return b"unreadable".to_vec();
+    }
+    out
+}
+
+/// detail::quote over bytes that may not be UTF-8.
+fn quote_bytes(t: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(t) {
+        Ok(s) => quote(s).into_bytes(),
+        Err(_) => {
+            let mut out = vec![b'"'];
+            for &c in t {
+                match c {
+                    b'"' | b'\\' => out.extend_from_slice(&[b'\\', c]),
+                    c if c < 32 => out.extend_from_slice(format!("\\u{:04x}", c).as_bytes()),
+                    c => out.push(c),
+                }
+            }
+            out.push(b'"');
+            out
+        }
+    }
+}
+
+fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
+    let in_text = String::from_utf8(input.to_vec()).unwrap();
+    let d = json::parse(input).expect("a library case that is not JSON");
+    let home = scratch.join("Home");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let place = |v: Option<&Value>| home.join(text_of(v).replace("<pid>", &std::process::id().to_string()));
+    let write = |f: Option<&Value>| {
+        let file = place(at(f, 0));
+        if text_of(at(f, 0)).ends_with('/') {
+            std::fs::create_dir_all(&file).unwrap();
+            return;
+        }
+        let mut bytes = text_of(at(f, 1)).into_bytes();
+        bytes.extend(std::iter::repeat_n(b' ', integer(at(f, 2)) as usize));
+        put(&file, &bytes);
+    };
+    for f in elements(d.member("files")) {
+        write(Some(f));
+    }
+    for m in elements(d.member("many")) {
+        let folder = place(at(Some(m), 0));
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..integer(at(Some(m), 1)) {
+            std::fs::write(folder.join(format!("f{i}{}", text_of(at(Some(m), 2)))), b"").unwrap();
+        }
+    }
+    for t in elements(d.member("times")) {
+        set_time(&place(at(Some(t), 0)), integer(at(Some(t), 1)));
+    }
+    if let Some(sql) = d.member("indexSql") {
+        std::fs::create_dir_all(home.join("library")).unwrap();
+        let mut all = text_of(Some(sql));
+        for row in elements(d.member("index")) {
+            let values: Vec<String> = elements(Some(row)).iter().map(|v| sql_value(v, &home)).collect();
+            all += &format!(";INSERT INTO items VALUES({})", values.join(","));
+        }
+        rusqlite::Connection::open(home.join("library").join("index.sqlite")).unwrap().execute_batch(&all).expect("a planted index that SQLite refuses");
+    }
+    let mut library: Option<Library> = None;
+    let mut out: Vec<u8> = Vec::new();
+    for step in elements(d.member("steps")) {
+        let (name, arg) = match step {
+            Value::String(s) => (s.clone(), None),
+            Value::Object(members) => (members[0].0.clone(), Some(&members[0].1)),
+            _ => panic!("a step that is neither"),
+        };
+        let result: Result<Vec<u8>, String> = (|| {
+            let s = |t: String| Ok(t.into_bytes());
+            match name.as_str() {
+                "open" => {
+                    let l = Library::new(&home, built_in(), "")?;
+                    let n = l.items().len();
+                    library = Some(l);
+                    return s(n.to_string());
+                }
+                "close" => {
+                    library = None;
+                    return s("closed".into());
+                }
+                "write" => {
+                    write(arg);
+                    return s("written".into());
+                }
+                "time" => {
+                    set_time(&place(at(arg, 0)), integer(at(arg, 1)));
+                    return s("set".into());
+                }
+                "remove" => {
+                    let p = place(arg);
+                    let _ = std::fs::remove_dir_all(&p).or_else(|_| std::fs::remove_file(&p));
+                    return s("removed".into());
+                }
+                "user" => {
+                    let f = home.join("library").join("user.json");
+                    return Ok(if f.exists() { std::fs::read(f).unwrap() } else { b"none".to_vec() });
+                }
+                "index" => return Ok(index_dump(&home, &in_text)),
+                "listing" => {
+                    let pid = std::process::id().to_string();
+                    let mut names: Vec<String> = std::fs::read_dir(place(arg))
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| {
+                            let n = e.file_name().to_string_lossy().into_owned();
+                            match n.find(&format!("-{pid}-")) {
+                                Some(p) => format!("{}<pid>{}", &n[..p + 1], &n[p + 1 + pid.len()..]),
+                                None => n,
+                            }
+                        })
+                        .collect();
+                    names.sort();
+                    names.dedup();
+                    return s(names.join(","));
+                }
+                "types" => {
+                    let mut kinds: Vec<String> = library.as_ref().map_or_else(built_in, |l| l.types.clone()).iter().map(|t| format!("{}{}", t.kind(), if t.owner.is_empty() { String::new() } else { format!("@{}", t.owner) })).collect();
+                    kinds.sort();
+                    kinds.dedup();
+                    return s(kinds.join(","));
+                }
+                _ => {}
+            }
+            let Some(l) = library.as_mut() else { panic!("no library open for {name}") };
+            match name.as_str() {
+                "rescan" => s(l.rescan().to_string()),
+                "items" => {
+                    let mut items = l.items().to_vec();
+                    items.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+                    s(items.iter().map(|i| format!("\n{}", item_dump(i, &in_text))).collect())
+                }
+                "query" => {
+                    let a = arg;
+                    let q = LibraryQuery {
+                        text: text_of(a.and_then(|a| a.member("text"))),
+                        tags: elements(a.and_then(|a| a.member("tags"))).iter().map(|t| text_of(Some(t))).collect(),
+                        types: elements(a.and_then(|a| a.member("types"))).iter().map(|t| text_of(Some(t))).collect(),
+                        favorites: a.and_then(|a| a.member("favorites")).is_some(),
+                        recent: a.and_then(|a| a.member("recent")).is_some(),
+                        limit: a.and_then(|a| a.member("limit")).map_or(200, |l| integer(Some(l)) as u32),
+                        kind: text_of(a.and_then(|a| a.member("kind"))),
+                        source: text_of(a.and_then(|a| a.member("source"))),
+                        id: text_of(a.and_then(|a| a.member("id"))),
+                    };
+                    let r = l.query(&q);
+                    let mut o = format!("total {}", r.total);
+                    for i in &r.items {
+                        o += &format!("\n{}", item_dump(i, &in_text));
+                    }
+                    o += "\ntags:";
+                    for (t, n) in &r.tags {
+                        o += &format!(" {t}={n}");
+                    }
+                    o += "\ncolors:";
+                    for (t, c) in &r.tag_colors {
+                        o += &format!(" {t}={c}");
+                    }
+                    o += "\nhidden:";
+                    for t in &r.hidden_tags {
+                        o += &format!(" {t}");
+                    }
+                    s(o)
+                }
+                "installed" => s(l.installed().iter().map(|x| format!("\n{} {} {}", x.id, x.name, x.items)).collect()),
+                "favorite" => l.set_favorite(&text_of(at(arg, 0)), at(arg, 1) == Some(&Value::Bool(true))).map(|()| b"ok".to_vec()),
+                "tag" => l.set_tag(&text_of(at(arg, 0)), at(arg, 1) == Some(&Value::Bool(true)), &text_of(at(arg, 2))).map(|()| b"ok".to_vec()),
+                "used" => l.used(&text_of(arg)).map(|()| b"ok".to_vec()),
+                "newFolder" => l.new_folder(&text_of(at(arg, 0)), &text_of(at(arg, 1))).map(|p| p.display().to_string().into_bytes()),
+                "installType" => {
+                    let manifest = text_of(at(arg, 1));
+                    let t = read_declared_type(&l.types, manifest.as_bytes(), &text_of(at(arg, 0)))?;
+                    l.install_type(t, manifest.as_bytes()).map(|()| b"ok".to_vec())
+                }
+                "forgetOrphans" => {
+                    l.forget_orphans();
+                    s("ok".into())
+                }
+                "addFolder" => l.add_folder(&place(arg).display().to_string()).map(|()| b"ok".to_vec()),
+                "removeFolder" => {
+                    let p = place(arg);
+                    let p = std::fs::canonicalize(&p).unwrap_or(p);
+                    l.remove_folder(&p.display().to_string()).map(|()| b"ok".to_vec())
+                }
+                "folders" => s(l.folders().join("|")),
+                _ => panic!("no library step {name}"),
+            }
+        })();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        match result {
+            Ok(r) => out.extend_from_slice(&r),
+            Err(e) => out.extend_from_slice(format!("error: {}", e.split('\0').next().unwrap_or_default()).as_bytes()),
+        }
+        out.push(b'\n');
+    }
+    drop(library);
+    // The data folder as the system names it (a canonical path, macOS's /private/var) is <dir> too.
+    let real = std::fs::canonicalize(scratch).unwrap().display().to_string();
+    let dir = scratch.display().to_string();
+    if real != dir {
+        out = replace_bytes(&out, real.as_bytes(), dir.as_bytes());
+    }
+    placeless_bytes(scratch, out)
+}
+
+fn replace_bytes(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(from) {
+            out.extend_from_slice(to);
+            i += from.len();
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// placeless over bytes that may not be UTF-8.
+fn placeless_bytes(scratch: &Path, text: Vec<u8>) -> Vec<u8> {
+    let dir = scratch.display().to_string();
+    let mut text = text;
+    while let Some(at) = text.windows(dir.len()).position(|w| w == dir.as_bytes()) {
+        text.splice(at..at + dir.len(), b"<dir>".iter().copied());
+        if cfg!(windows) {
+            let end = text[at..].iter().position(|&c| c == b'\n').map_or(text.len(), |n| at + n);
+            for c in &mut text[at..end] {
+                if *c == b'\\' {
+                    *c = b'/';
+                }
+            }
+        }
+    }
+    text
+}
+
+/// What an extractor answered, for typeManifests()[format], whose text the vectors hold as the seed type<format>.
+fn extracted_run(seeds: &HashMap<String, Value>, format: &str, input: &[u8]) -> String {
+    let mut manifest = String::new();
+    emit(&seeds[&format!("type{format}")], &mut manifest, &mut 0, usize::MAX, -1);
+    let t = read_item_type(manifest.as_bytes()).unwrap();
+    attempt(|| read_extracted(input, &t).map(|(identity, fields)| format!("{identity}\n{}", fields_json(&fields))))
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
@@ -292,7 +704,7 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     let scratch = std::env::temp_dir().join(format!("oscairn-files-vectors-rust-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut seeds: HashMap<String, Value> = HashMap::new();
-    let (mut cases, mut split, mut small_order, mut failures) = (0, 0, 0, Vec::new());
+    let (mut cases, mut split, mut small_order, mut not_utf8_rows, mut failures) = (0, 0, 0, 0, Vec::new());
     for (n, line) in all.split(|&b| b == b'\n').enumerate().filter(|(_, l)| !l.is_empty()) {
         assert!(json::preflight(line, 8).is_none(), "line {} is not JSON", n + 1);
         let line = json::parse(line).unwrap_or_else(|| panic!("line {} is not JSON", n + 1));
@@ -315,9 +727,25 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
         };
         input.extend(std::iter::repeat_n(b' ', number(&line, "pad").unwrap_or(0) as usize));
         let need_id = line.member("needId") != Some(&Value::Bool(false));
-        let got = run(op, format, need_id, &input, &scratch);
+        let got = match op.as_str() {
+            "library" => library_run(&input, &scratch),
+            "extracted" => extracted_run(&seeds, format, &input).into_bytes(),
+            _ => run(op, format, need_id, &input, &scratch).into_bytes(),
+        };
         cases += 1;
         let mut recorded = bytes(&line, "out").unwrap_or_default();
+        // The library's listed difference: index rows whose name is text that is not UTF-8, or a blob, which the library
+        // never writes (it reads only UTF-8 documents, and writes text). The C++ takes their bytes as the item's name; the
+        // Rust refuses the rows and reads the items' files again, as for any other row the library could not have written.
+        if op == "library" && std::str::from_utf8(&recorded).is_err() {
+            let has = |text: &[u8], what: &[u8]| text.windows(what.len()).any(|w| w == what);
+            assert!(has(&recorded, b"\"name\":\"N\xff\",\"description\":\"\""), "line {}: the C++ took the row not UTF-8", n + 1);
+            assert!(has(&recorded, b"\"name\":\"N\",\"description\":\"\""), "line {}: the C++ took the blob", n + 1);
+            assert!(has(&got, b"\"name\":\"File 0\",\"description\":\"About File 0\""), "line {}: the Rust read the first file", n + 1);
+            assert!(has(&got, b"\"name\":\"File 1\",\"description\":\"About File 1\""), "line {}: the Rust read the second file", n + 1);
+            not_utf8_rows += 1;
+            continue;
+        }
         if let Err(e) = std::str::from_utf8(&recorded) {
             // The one listed difference: a version 1 setlist's name cut at 256 bytes, which the C++
             // cuts at the byte, splitting a character (and its own reader then refuses the setlist it
@@ -328,22 +756,24 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
         }
         // The other listed difference: a signature by a small-order key (the identity point here), which no honest signer
         // makes and which Monocypher takes for any message; the Rust (ed25519-dalek's verify_strict) refuses it.
-        if op == "verify" && input.starts_with(SMALL_ORDER_KEY.as_bytes()) && recorded == b"1" && got == "0" {
+        if op == "verify" && input.starts_with(SMALL_ORDER_KEY.as_bytes()) && recorded == b"1" && got == b"0" {
             small_order += 1;
             continue;
         }
-        if got.as_bytes() != recorded {
+        if got != recorded {
             failures.push(format!(
-                "line {}: {op}\n  in:       {}\n  recorded: {}\n  Rust:     {got}",
+                "line {}: {op}\n  in:       {}\n  recorded: {}\n  Rust:     {}",
                 n + 1,
                 String::from_utf8_lossy(&input[..input.len().min(400)]),
-                String::from_utf8_lossy(&recorded)
+                String::from_utf8_lossy(&recorded),
+                String::from_utf8_lossy(&got)
             ));
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert_eq!(split, 4, "the names the C++ splits");
     assert_eq!(small_order, 2, "the signatures by a small-order key the C++ takes");
+    assert_eq!(not_utf8_rows, 1, "the index rows not UTF-8 the C++ takes");
     assert!(cases > 2000, "only {cases} cases in {}", file.display());
     assert!(
         failures.is_empty(),

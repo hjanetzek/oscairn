@@ -56,7 +56,7 @@ pub fn valid_color(c: &str) -> bool {
     c.is_empty() || (c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|x| x.is_ascii_hexdigit()))
 }
 
-fn sha256_file(file: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(file: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut f = std::fs::File::open(file).map_err(|_| format!("cannot read {}", file.display()))?;
     let mut hash = Sha256::new();
