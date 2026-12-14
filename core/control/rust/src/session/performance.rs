@@ -6,8 +6,10 @@
 //! shortcut: the document holds the sections the Rust Session has so far (nodes, wires, parts with chains, pads,
 //! the transport). Its other sections are written as the C++ writes them empty or at their defaults (mappings,
 //! scenes, the untouched list, controls, assignments, unlinked and momentary controls, the key, the master, input,
-//! splits, buses, sends, MIDI out, a part's key and Sound); each section writes its own when it is ported. A node
-//! with sound assets is refused: the asset store's libraries, which the document names, are not in the Rust layer yet.
+//! splits, buses, sends, MIDI out, a part's key and Sound); each section writes its own when it is ported. The
+//! Session now holds scenes, controls, the master and mappings (#662, #666) but a save still writes them empty: #667.
+//! A node with sound assets is refused: the asset store's libraries, which the document names, are not in the Rust
+//! layer yet.
 
 use super::{Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
 use crate::json;
@@ -626,7 +628,7 @@ impl Session {
         // shortcut: the default audio layout only (no audio.set layouts in the Rust layer yet), whose outputs have no flags.
         let outputs: Vec<String> = self.graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"channels":{},"flags":0}}"#, p.id, p.channels)).collect();
         let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
-        // shortcut: the sections the Rust Session does not hold yet, as the C++ writes them empty or at their defaults.
+        // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
         let tail = format!(
             r#","libraries":[],"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":[],"pads":{{"bank":{},"banks":{}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{{"level":1,"pan":0}},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{{"plugins":{}}}}}"#,
             numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
