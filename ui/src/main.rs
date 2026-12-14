@@ -15,6 +15,7 @@
 // Windows: a desktop program, with no console window of its own.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod apps;
 mod browser;
 mod chain;
 mod client;
@@ -54,6 +55,7 @@ mod sounds;
 mod setlist;
 mod settings;
 mod settings_app;
+mod settings_apps;
 mod settings_audio;
 mod settings_controllers;
 mod settings_keys;
