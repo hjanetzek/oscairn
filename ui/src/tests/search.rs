@@ -182,10 +182,7 @@ fn the_search_on_the_shell_uses_the_keyboard() {
     let ui = f.screen.ui.clone_strong();
     // The Part's chain, the plugin's Parameters: the screen and its list asked for, as the other shell test does.
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    shell::act(Action::Confirm(None));
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Confirm(None));

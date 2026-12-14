@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Part Edit (#531) on the shell: the chain column beside the Part screen or a plugin's page. The
+//! Part Edit (#531) on the shell: the chain column beside the PART page or a plugin's page. The
 //! column's cursor switches the pane to the chosen tile's editor; Confirm moves the dial into the
 //! pane, Back out of it to the column, and Back again to where Part Edit was opened from.
 
@@ -13,13 +13,27 @@ impl App {
         }
     }
 
-    /// A part opened (Play, the Parts list, Routing): PART chosen, its settings in the pane with the dial.
+    /// A part opened (Play, the Parts list, Routing): PART chosen, its page in the pane with the dial.
     pub(super) fn edit_open(&mut self, id: u32) {
         self.edit.open(id, &self.last_graph, None);
         self.edit.pane = true;
-        self.part.open(id);
-        self.go(Screen::Part);
+        self.on_part(|p| {
+            p.open(id);
+            p.hidden(); // the part's settings are the PART page's, not the list's
+        });
+        self.edit_part_page();
         self.edit_shown();
+    }
+
+    /// The PART page (#531): the part's settings drawn from the host's layout file by the plugin pages' renderer, its
+    /// values the part's (part/page.rs), with the devices and the keys it lists asked for.
+    fn edit_part_page(&mut self) {
+        self.params_from = Screen::Part;
+        self.params.open_local("PART", crate::part::PAGE_LAYOUT);
+        self.send(Request::Part(part::Request::Status), "session.status", json!({}));
+        self.send(Request::Part(part::Request::Harmony), "harmony.get", json!({}));
+        self.go(Screen::Params);
+        self.part_page();
     }
 
     /// A place that names a plugin (the chain, a Part row): Part Edit with that plugin chosen and its page in the pane.
@@ -34,7 +48,8 @@ impl App {
     pub(super) fn edit_show_chosen(&mut self) {
         match self.edit.chosen().cloned() {
             Some(t) if t.node != 0 => self.open_params(t.node, &t.name, Screen::Part),
-            _ => self.go(Screen::Part),
+            _ if self.screen == Screen::Params && self.params.is_local() => {}
+            _ => self.edit_part_page(),
         }
         self.edit_shown();
     }
@@ -117,9 +132,6 @@ impl App {
         }
         if enter {
             self.edit.pane = true;
-            if self.screen == Screen::Part {
-                self.on_part(|p| p.open(p.id()));
-            }
         }
         self.edit_show_chosen();
     }
