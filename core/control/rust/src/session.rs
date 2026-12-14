@@ -22,9 +22,11 @@ use std::sync::Arc;
 
 mod controls;
 mod parts;
+mod performance;
 mod scenes;
 mod undo;
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
+pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
 pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
@@ -304,6 +306,12 @@ pub struct Session {
     // Controls (controls.rs), and whether the next commit is played (a control moved): its gains ramp.
     controls: controls::Controls,
     ramp_gains: bool,
+    // The save state (Session::serial_, floor_, saved_): each step's serial, the state with no step left to undo, and
+    // the state last saved (u64::MAX: none, since its info changed).
+    serial: u64,
+    floor: u64,
+    saved: u64,
+    performance: performance::State,
 }
 
 /// The audio thread's Session.
@@ -463,6 +471,10 @@ impl Session {
             master_pan: 0.0,
             live_edit: false,
             live_mute: false,
+            serial: 0,
+            floor: 0,
+            saved: 0,
+            performance: performance::State::default(),
         };
         session.baseline = Some(Arc::new(session.model()));
         Ok(session)

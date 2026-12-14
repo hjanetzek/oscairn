@@ -571,6 +571,43 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             let text = session.parameter_text(n, id, number(p.member("value"))?).map_err(|e| invalid(&e))?;
             Ok(format!(r#"{{"text":{}}}"#, json::quote(&text)))
         }
+        "performance.save" => {
+            fields(p, &["directory"])?;
+            let directory = string(p.member("directory"))?;
+            session.save_performance(directory).map_err(|e| Failure::new(-32005, e))?;
+            Ok(r#"{"saved":true}"#.to_owned())
+        }
+        // RFC 0021: the open Performance's info.
+        "performance.info" | "performance.setInfo" => {
+            if method == "performance.setInfo" {
+                fields(p, &["name", "description", "tags", "color"])?;
+                let mut info = crate::session::PerformanceInfo {
+                    name: string(p.member("name"))?.to_owned(),
+                    description: string(p.member("description"))?.to_owned(),
+                    ..Default::default()
+                };
+                for t in array(p.member("tags"), 32, 0)? {
+                    info.tags.push(string(Some(t))?.to_owned());
+                }
+                if p.member("color").is_some() {
+                    info.color = string(p.member("color"))?.to_owned();
+                }
+                session.set_performance_info(&info).map_err(|e| Failure::new(-32005, e))?;
+            } else {
+                fields(p, &[])?;
+            }
+            let i = session.performance_info();
+            let tags: Vec<String> = i.tags.iter().map(|t| json::quote(t)).collect();
+            Ok(format!(
+                r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"unsaved":{}}}"#,
+                json::quote(&i.id),
+                json::quote(&i.name),
+                json::quote(&i.description),
+                join(&tags),
+                json::quote(&i.color),
+                i.unsaved
+            ))
+        }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
