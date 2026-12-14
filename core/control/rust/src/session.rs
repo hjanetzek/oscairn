@@ -104,6 +104,10 @@ struct Shared {
     panic: AtomicBool,
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
+    // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
+    // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
+    poly_aftertouch: AtomicBool,
+    input_controls: AtomicBool,
 }
 
 fn curve_number(c: TempoCurve) -> u8 {
@@ -324,6 +328,9 @@ pub struct SessionAudio {
     ramp_taken: u32,
     merged: Box<[Event]>,
     merged_sources: Box<[u8]>,
+    // fold_pressure's: each channel's keys' pressure, and the channel pressure last sent.
+    key_pressure: [[u8; 128]; 16],
+    pressure_sent: [u8; 16],
 }
 
 /// The ports' channels, by ID, of a node or the graph's own ends.
@@ -410,6 +417,8 @@ impl Session {
             panic: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
+            poly_aftertouch: AtomicBool::new(true),
+            input_controls: AtomicBool::new(true),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -424,6 +433,8 @@ impl Session {
             ramp_taken: 0,
             merged: vec![Event::default(); capacity].into_boxed_slice(),
             merged_sources: vec![0; capacity].into_boxed_slice(),
+            key_pressure: [[0; 128]; 16],
+            pressure_sent: [0; 16],
         };
         let mut session = Session {
             rate,
@@ -1042,6 +1053,21 @@ impl Session {
         TransportState { playing: s.status_playing.load(SeqCst), tempo: s.status_tempo.load(SeqCst), beat: s.status_beat.load(SeqCst) }
     }
 
+    /// Session::polyAftertouch: the Performance's input.aftertouch, poly (true) or channel.
+    pub fn poly_aftertouch(&self) -> bool {
+        self.shared.poly_aftertouch.load(Relaxed)
+    }
+    pub fn set_poly_aftertouch(&mut self, poly: bool) {
+        self.shared.poly_aftertouch.store(poly, Relaxed);
+    }
+    /// Session::controls: the Performance's input.controls, whether assignable controls reach the parts.
+    pub fn input_controls(&self) -> bool {
+        self.shared.input_controls.load(Relaxed)
+    }
+    pub fn set_input_controls(&mut self, on: bool) {
+        self.shared.input_controls.store(on, Relaxed);
+    }
+
     /// Session::note: a note from the built-in keys into the queue. False: the queue was full, and an emergency release
     /// is on its way.
     // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
@@ -1076,6 +1102,73 @@ impl SessionAudio {
     /// Session::process for the graph's outputs alone: the control tick's requests taken (a new plan, the tempo, the
     /// queued notes), then the block. False: invalid arguments, outputs silenced. Allocates nothing, takes no lock.
     // shortcut: no audio inputs, external events, MIDI clock in or out, MIDI outputs, recorder or held-key ledger yet.
+    /// Session::foldPressure: channel aftertouch made of key pressure (a source's 0xA0, or the pressure expression made of
+    /// it): a key's pressure becomes its channel's, the highest of that channel's keys', sent only when that changes. A
+    /// note's end clears its key. False: nothing to send.
+    // shortcut: one table across sources and ports, and a key released while pressed leaves the channel's value until
+    // the next pressure; per source if two poly keyboards share a channel.
+    fn fold_pressure(key_pressure: &mut [[u8; 128]; 16], pressure_sent: &mut [u8; 16], event: &mut Event) -> bool {
+        use clap_sys::events::{
+            CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_NOTE_EXPRESSION_PRESSURE,
+        };
+        // Offsets in clap_event_note_t and clap_event_note_expression_t (the engine core's event.rs).
+        const NOTE_ID: usize = 16;
+        const EXPR_ID: usize = 16;
+        const EXPR_NOTE: usize = 20;
+        const EXPR_VALUE: usize = 32;
+        const NOTE_EXPRESSION: u16 = CLAP_EVENT_NOTE_EXPRESSION;
+        const MIDI: u16 = CLAP_EVENT_MIDI;
+        const NOTE_OFF: u16 = CLAP_EVENT_NOTE_OFF;
+        const NOTE_CHOKE: u16 = CLAP_EVENT_NOTE_CHOKE;
+        if event.space() != CLAP_CORE_EVENT_SPACE_ID {
+            return true;
+        }
+        let (port, channel, key, value) = match event.kind() {
+            NOTE_EXPRESSION => {
+                let (_, port, channel, key) = event.address(EXPR_NOTE);
+                if event.i32_at(EXPR_ID) != CLAP_NOTE_EXPRESSION_PRESSURE || key < 0 {
+                    return true;
+                }
+                (port, i32::from(channel), i32::from(key), (event.f64_at(EXPR_VALUE).clamp(0.0, 1.0) * 127.0).round() as u8)
+            }
+            MIDI => {
+                let (port, [status, a, b]) = event.midi_bytes();
+                let kind = status & 0xf0;
+                if kind == 0x80 || (kind == 0x90 && b == 0) {
+                    if let Some(k) = key_pressure.get_mut(usize::from(status & 15)).and_then(|c| c.get_mut(usize::from(a & 127))) {
+                        *k = 0;
+                    }
+                    return true;
+                }
+                if kind != 0xa0 {
+                    return true;
+                }
+                (port as i16, i32::from(status & 15), i32::from(a & 127), b & 127)
+            }
+            NOTE_OFF | NOTE_CHOKE => {
+                let (_, _, channel, key) = event.address(NOTE_ID);
+                if let Some(k) = usize::try_from(channel).ok().filter(|&c| c < 16).zip(usize::try_from(key).ok().filter(|&k| k < 128)) {
+                    if let Some(p) = key_pressure.get_mut(k.0).and_then(|c| c.get_mut(k.1)) {
+                        *p = 0;
+                    }
+                }
+                return true;
+            }
+            _ => return true,
+        };
+        let (Ok(c), Ok(k)) = (usize::try_from(channel), usize::try_from(key)) else { return true };
+        let (Some(keys), Some(sent)) = (key_pressure.get_mut(c), pressure_sent.get_mut(c)) else { return true };
+        let Some(at) = keys.get_mut(k) else { return true };
+        *at = value;
+        let top = keys.iter().copied().max().unwrap_or(0);
+        if top == *sent {
+            return false;
+        }
+        *sent = top;
+        *event = Event::pressure(event.time(), port, channel as i16, -1, top);
+        true
+    }
+
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
         if frames == 0 || frames > self.max_frames || (outputs.len() as u32) < 2 || outputs.len() > 256 || outputs.iter().take(2).any(|o| o.is_null()) {
             let _ = self.graph.process(outputs, frames, None, &[], None); // refuses these too, silencing what it can
@@ -1122,7 +1215,7 @@ impl SessionAudio {
         }
         // The queued notes; after a lost one, the burst is dropped.
         // shortcut: no emergency release to the graph input yet (Graph::panicInput); the queue is only emptied.
-        let mut count = 0;
+        let mut count = 0usize;
         let mut tail = s.note_tail.load(Relaxed);
         let panic = s.panic.swap(false, Acquire);
         let head = s.note_head.load(Acquire);
@@ -1144,6 +1237,20 @@ impl SessionAudio {
             }
         }
         s.note_tail.store(tail, Release);
+        if !s.poly_aftertouch.load(Relaxed) {
+            // input.aftertouch channel, only where the Performance says so (poly is the default)
+            let mut kept = 0;
+            for i in 0..count {
+                let (Some(mut e), Some(&source)) = (self.merged.get(i).copied(), self.merged_sources.get(i)) else { break };
+                if Self::fold_pressure(&mut self.key_pressure, &mut self.pressure_sent, &mut e) {
+                    if let (Some(to), Some(to_source)) = (self.merged.get_mut(kept), self.merged_sources.get_mut(kept)) {
+                        (*to, *to_source) = (e, source);
+                    }
+                    kept += 1;
+                }
+            }
+            count = kept;
+        }
         let t = self.transport.current();
         s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
         s.status_tempo.store(t.tempo, Relaxed);
@@ -1164,6 +1271,36 @@ mod tests {
     fn block(audio: &mut SessionAudio) {
         let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
         assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // input.aftertouch channel: key pressure folds into its channel's, the highest key's, sent only on change
+    // (foldPressure). No transcript can send key pressure to the Rust Session yet, so this holds it to the C++'s rule.
+    #[test]
+    fn key_pressure_folds_into_channel_pressure() {
+        let (mut keys, mut sent) = ([[0u8; 128]; 16], [0u8; 16]);
+        let mut fold = |e: Event| {
+            let mut e = e;
+            let kept = SessionAudio::fold_pressure(&mut keys, &mut sent, &mut e);
+            (kept, e.0)
+        };
+        let channel = |value| Event::pressure(0, 0, 3, -1, value).0;
+        let (kept, e) = fold(Event::midi(0xa3, 60, 100, 0));
+        assert!(kept);
+        assert_eq!(e, channel(100));
+        assert!(!fold(Event::midi(0xa3, 62, 50, 0)).0, "below the highest key: nothing to send");
+        let off = Event::midi(0x83, 60, 0, 0);
+        assert_eq!(fold(off), (true, off.0), "a note's end clears its key and passes");
+        assert_eq!(fold(Event::pressure(7, 0, 3, 62, 50)).1, Event::pressure(7, 0, 3, -1, 50).0);
+        let note_off = Event::note(false, 62, 0.0, 0, 3, 0);
+        assert!(fold(note_off).0);
+        assert_eq!(fold(Event::midi(0xa3, 62, 0, 0)).1, channel(0), "every key released: the channel goes to 0 again");
+        let whole = Event::pressure(0, 0, 3, -1, 90);
+        assert_eq!(fold(whole), (true, whole.0), "channel pressure passes as it is");
+        for hostile in
+            [Event::pressure(0, 0, 99, 60, 10), Event::pressure(0, 0, -5, 60, 10), Event::pressure(0, 0, 3, 300, 10), Event::note(false, -1, 0.0, 0, 40, 0)]
+        {
+            assert!(fold(hostile).0);
+        }
     }
 
     // Issue #592: process() takes the tempo the control thread set, at once or as a ramp.

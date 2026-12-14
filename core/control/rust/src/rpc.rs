@@ -529,6 +529,25 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         | "assignments.takeUp"
         | "assignments.controls" => assignments::assignments(session, method, p),
         "controllers.set" => assignments::controllers_set(session, p),
+        "input.get" => {
+            fields(p, &[])?;
+            let aftertouch = if session.poly_aftertouch() { "poly" } else { "channel" };
+            Ok(format!(r#"{{"aftertouch":"{aftertouch}","controls":{}}}"#, session.input_controls()))
+        }
+        "input.set" => {
+            fields(p, &["aftertouch", "controls"])?;
+            if p.member("aftertouch").is_some() {
+                let mode = string(p.member("aftertouch"))?;
+                if mode != "channel" && mode != "poly" {
+                    return Err(invalid("aftertouch is channel or poly"));
+                }
+                session.set_poly_aftertouch(mode == "poly");
+            }
+            if p.member("controls").is_some() {
+                session.set_input_controls(boolean(p.member("controls"))?);
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
