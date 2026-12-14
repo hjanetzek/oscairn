@@ -158,6 +158,10 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_chain.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt")
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
@@ -286,7 +290,9 @@ add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
-add_dependencies(oscairn-moves-review-test oscairn_package_sign)
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
+    add_dependencies(oscairn-moves-review-test oscairn_package_sign)
+endif()
 add_dependencies(oscairn-moves-review-test oscairn-plugin-worker kick-clap-fixture-v2 kick-clap-fixture-v2_hang kick-clap-fixture-v2_hog)
 add_test(NAME control-moves-review COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}")
 add_test(NAME control-moves-review-isolation COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}"
@@ -340,6 +346,8 @@ add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
 target_link_libraries(oscairn-layout-check PRIVATE oscairn_control)
+# The host's own layout file, the PART page's (#531), checked as a plugin's is.
+target_compile_definitions(oscairn-layout-check PRIVATE OSCAIRN_PART_LAYOUT="${PROJECT_SOURCE_DIR}/ui/layouts/part.json")
 add_test(NAME control-layout-check COMMAND oscairn-layout-check)
 set_tests_properties(control-layout-check PROPERTIES TIMEOUT 60)
 # The document's elements table and the schema name the same elements, and the schema takes a stepper
@@ -736,7 +744,9 @@ set_tests_properties(control-worker-prestart PROPERTIES TIMEOUT 120)
 # RFC 0043: moving library items to a newer plugin version, in process and with plugins in workers.
 add_executable(oscairn-version-moves-test tests/version_moves.cpp)
 target_link_libraries(oscairn-version-moves-test PRIVATE oscairn_control)
-add_dependencies(oscairn-version-moves-test oscairn_package_sign)
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
+    add_dependencies(oscairn-version-moves-test oscairn_package_sign)
+endif()
 add_test(NAME control-version-moves COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
     $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> "${package_sign}")
 add_test(NAME control-version-moves-workers COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>

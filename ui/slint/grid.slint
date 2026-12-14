@@ -14,7 +14,7 @@ export struct GridTile {
     y: length,
     w: length,
     h: length,
-    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper
+    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button
     name: string,
     value: string,
     norm: float, // the value from 0 to 1 (a range's low end)
@@ -32,6 +32,8 @@ export struct GridTile {
     linked: bool,
     cell: bool, // a compact knob too small to be one (src/grid.rs `knob_is_cell`): a value and a thin bar instead
     compact: bool, // a compact control of a master's detail (Theme.compact-height): the name over a small control and its value
+    line: bool, // a layout's control on one line (src/grid.rs `LINE`): its name at the left, the control beside it
+    symbol: int, // a button's icon: 0 none, 1 power, 2 edit (src/plugin_layout.rs `ICONS`)
     op: int, // the operator whose color the control's fill takes (a master's detail follows the one in front), -1 the accent
     default: bool, // the value differs from the parameter's reported default (`params.list` `defaultValue`): a marker on a list row (#511)
     ghost: float, // where a physical control waiting to pick the value up sits, 0 to 1 as `norm` (-1: none): a hollow handle (#545)
@@ -45,7 +47,9 @@ export struct GridCard {
 }
 
 export struct GridHeading {
+    x: length,
     y: length,
+    w: length, // below 0: the page's width
     text: string,
 }
 
@@ -133,6 +137,8 @@ export global GridState {
     in property <[GridTile]> tiles;
     // The generated editor (no layout file): the tiles are a compact list's rows, each its name and value (#509).
     in property <bool> list-rows;
+    // The pages are tabs along the bottom of the pane (a host page's: the PART page, #531).
+    in property <bool> pages-bottom;
     callback wheel(int, int); // a wheel over a row: the row and -1 or 1
     in property <[GridCard]> cards;
     in property <[GridHeading]> headings;
@@ -427,10 +433,31 @@ component Tile inherits Rectangle {
     // A compact tile (a master's detail, Theme.compact-height): tight paddings, the name line as high as its type, the
     // control as high as what is left, a knob at the left with its value beside it.
     property <bool> compact: data.compact;
+    // On one line (a layout's row that would not fit as tiles): the name at the left as wide as it needs (at most 45%,
+    // 60% beside a switch or a stepper, whose value is short),
+    // the control beside it, a slider's or range's value at the right; a button has no name line either way.
+    property <bool> line: data.line && data.kind != 10;
+    property <length> name-w: root.line ? min(name-measure.preferred-width, self.width * (data.kind == 3 || data.kind == 9 ? 0.6 : 0.45)) : 0px;
+    property <length> value-w: root.line && (data.kind == 0 || data.kind == 5) ? min(value-measure.preferred-width, self.width * 0.3) + Theme.pad-narrow : 0px;
     property <length> pad: compact ? Theme.pad-tight : Theme.pad;
     property <length> name-y: compact ? Theme.pad-tight : Theme.pad-narrow;
-    property <length> control-y: compact ? Theme.pad-tight + Theme.compact-name : Theme.pad-narrow + Theme.small + Theme.pad-narrow;
-    property <length> control-h: compact ? self.height - self.control-y - Theme.pad-tight : min(Theme.touch, self.height - self.control-y - Theme.pad-narrow);
+    property <length> line-h: min(Theme.touch, self.height - 2 * Theme.pad-tight);
+    property <length> control-y: root.line ? (self.height - root.line-h) / 2 : compact ? Theme.pad-tight + Theme.compact-name : Theme.pad-narrow + Theme.small + Theme.pad-narrow;
+    property <length> control-h: root.line ? root.line-h : compact ? self.height - self.control-y - Theme.pad-tight : min(Theme.touch, self.height - self.control-y - Theme.pad-narrow);
+    // Where the control is across: under the name, or beside it on a line.
+    property <length> cx: root.line ? root.pad + root.name-w + Theme.pad-narrow : root.pad;
+    property <length> cw: root.line ? max(0px, self.width - root.cx - root.pad - root.value-w) : self.width - 2 * root.pad;
+    name-measure := Text {
+        visible: false;
+        text: data.name;
+        font-size: Theme.small;
+        font-weight: 700;
+    }
+    value-measure := Text {
+        visible: false;
+        text: data.value;
+        font-size: Theme.small;
+    }
     property <length> knob-max: compact ? Theme.touch : 76px;
     property <length> drag-span: 150px;
     property <length> reach: Theme.thumb / 2; // a slider's thumb reaches past its ends
@@ -443,11 +470,35 @@ component Tile inherits Rectangle {
     property <bool> upright: data.kind == 7 || data.kind == 8;
     property <length> foot: root.upright ? Theme.small * 1.5 + Theme.pad-narrow : 0px;
     // A tile alone is a section; one in a run is drawn by its card.
-    if !data.linked: Section {
+    if !data.linked && data.kind != 10: Section {
         width: parent.width;
         height: parent.height;
     }
-    if !root.compact: Text {
+    if root.line: Text {
+        x: root.pad;
+        width: root.name-w;
+        height: parent.height;
+        text: data.name;
+        color: Theme.muted;
+        font-size: Theme.small;
+        font-weight: 700;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // A line's value: a slider's or range's at the right, a read-only one's beside the name.
+    if root.line && (data.kind == 0 || data.kind == 5 || data.kind == 6): Text {
+        x: data.kind == 6 ? root.cx : parent.width - root.pad - root.value-w;
+        width: data.kind == 6 ? root.cw : root.value-w;
+        height: parent.height;
+        text: data.value;
+        color: data.editing ? Theme.accent : Theme.text;
+        font-size: data.kind == 6 ? Theme.body : Theme.small;
+        font-weight: data.kind == 6 ? 700 : 400;
+        horizontal-alignment: data.kind == 6 ? left : right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if !root.compact && !root.line && data.kind != 10: Text {
         x: root.pad;
         y: root.name-y;
         width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
@@ -471,7 +522,7 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9) || root.says) && !(root.compact && data.kind == 1): Text {
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10) || root.says) && !(root.compact && data.kind == 1) && !root.line: Text {
         x: root.upright ? root.pad : parent.width * 0.55;
         y: root.upright ? parent.height - root.foot : root.name-y;
         width: root.upright ? parent.width - 2 * root.pad : parent.width * 0.45 - root.pad;
@@ -483,9 +534,9 @@ component Tile inherits Rectangle {
         overflow: elide;
     }
     if data.kind == 9: Stepper {
-        x: root.pad;
+        x: root.cx;
         y: root.control-y;
-        width: parent.width - 2 * root.pad;
+        width: root.cw;
         height: root.control-h;
         value: data.value;
         lit: root.lit;
@@ -494,9 +545,9 @@ component Tile inherits Rectangle {
         pick => { root.tap(root.index, -1); }
     }
     if data.kind == 0 || data.kind == 5: SliderBar {
-        x: root.pad + root.reach;
+        x: root.cx + root.reach;
         y: root.control-y;
-        width: parent.width - 2 * root.pad - 2 * root.reach;
+        width: root.cw - 2 * root.reach;
         height: root.control-h;
         norm: data.norm;
         high: data.kind == 5 ? data.high : -1;
@@ -581,22 +632,24 @@ component Tile inherits Rectangle {
     }
     // A switch is a button, on in the accent.
     if data.kind == 3: Button {
-        x: root.pad;
+        x: root.cx;
         y: root.control-y;
-        width: parent.width - 2 * root.pad;
+        width: root.cw;
         height: root.control-h;
         text: data.value;
         on: data.on;
         size: root.compact ? Theme.small : Theme.button;
     }
     if data.kind == 4: Field {
-        x: root.pad;
+        x: root.cx;
         y: root.control-y;
-        width: parent.width - 2 * root.pad;
+        width: root.cw;
         height: root.control-h;
+        // On a line the chevron is narrower, leaving the value more room.
+        property <length> chevron: root.line ? self.height * 0.6 : self.height;
         Label {
             x: Theme.pad;
-            width: parent.width - Theme.pad - parent.height;
+            width: parent.width - Theme.pad - parent.chevron;
             height: parent.height;
             text: data.value;
             icon: data.icon;
@@ -605,8 +658,8 @@ component Tile inherits Rectangle {
             left: true;
         }
         Image {
-            x: parent.width - parent.height;
-            width: parent.height;
+            x: parent.width - parent.chevron - (root.line ? Theme.pad-tight : 0px);
+            width: parent.chevron;
             height: parent.height;
             source: @image-url("../../hosts/standalone/icons/chevron-down.svg");
             image-fit: contain;
@@ -616,9 +669,9 @@ component Tile inherits Rectangle {
     // Split buttons (ParameterGrid's Choices): a raised track with the theme's button ends and edge, equal cells,
     // the chosen one a lifted accent cell inside it; no dividers.
     if data.kind == 2: split := Rectangle {
-        x: root.pad;
+        x: root.cx;
         y: root.control-y;
-        width: parent.width - 2 * root.pad;
+        width: root.cw;
         height: root.control-h;
         property <length> corner: Theme.button-radius(self.height);
         property <length> lift: Theme.cursor-width;
@@ -657,6 +710,42 @@ component Tile inherits Rectangle {
             }
         }
     }
+    // A button (a layout file's `button`): the whole tile, a touch target high; its icon and its text, lit while on
+    // (a power button in the positive color, as a part's power).
+    if data.kind == 10: button := Rectangle {
+        // On a line, the line's whole height, as the controls beside it; else a touch target high.
+        property <length> side: data.line ? parent.height : min(Theme.touch, parent.height);
+        property <color> ink: data.on ? Theme.on-accent : Theme.text;
+        y: (parent.height - self.side) / 2;
+        height: self.side;
+        Button {
+            text: "";
+            on: data.on;
+            tint: data.symbol == 1 ? Theme.positive : Theme.accent;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.pad-narrow;
+            padding-left: Theme.pad;
+            padding-right: Theme.pad;
+            if data.symbol > 0: Image {
+                width: Theme.button * 1.3;
+                source: data.symbol == 1 ? @image-url("../../hosts/standalone/icons/power.svg") : @image-url("../../hosts/standalone/icons/pencil.svg");
+                image-fit: contain;
+                colorize: button.ink;
+            }
+            if data.value != "": Text {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                text: data.value;
+                color: button.ink;
+                font-size: Theme.button;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
     if data.ghost >= 0 && (data.kind == 2 || data.kind == 3 || data.kind == 4): GhostStrip {
         x: root.pad;
         y: min(root.control-y + root.control-h + Theme.pad-tight, parent.height - self.height - Theme.hair);
@@ -669,7 +758,7 @@ component Tile inherits Rectangle {
     if data.kind != 2 && data.kind != 6 && data.kind != 9: TouchArea {
         property <float> start;
         property <int> end;
-        property <float> across: (self.mouse-x - root.pad - root.reach) / max(1px, root.width - 2 * root.pad - 2 * root.reach);
+        property <float> across: (self.mouse-x - root.cx - root.reach) / max(1px, root.cw - 2 * root.reach);
         property <float> up: 1 - (self.mouse-y - root.control-y - Theme.pad-tight) / max(1px, root.height - root.control-y - Theme.pad - Theme.pad-tight - root.foot);
         pointer-event(e) => {
             if (data.kind != 0 && data.kind != 1 && data.kind != 5 && data.kind != 7 && data.kind != 8) { return; }
@@ -693,7 +782,7 @@ component Tile inherits Rectangle {
             }
         }
         clicked => {
-            if (data.kind == 3 || data.kind == 4) { root.tap(root.index, -1); }
+            if (data.kind == 3 || data.kind == 4 || data.kind == 10) { root.tap(root.index, -1); }
         }
     }
     // A parameter whose value differs from its default: one edited mark in the padding at the left, clear of the name,
@@ -911,6 +1000,7 @@ export component Grid inherits Rectangle {
         width: root.width;
         height: root.height;
         reserve: root.footer;
+        bottom: GridState.pages-bottom;
         pages: GridState.pages;
         page-labels: GridState.page-labels;
         page-heading: GridState.page-heading;
@@ -942,9 +1032,10 @@ export component Grid inherits Rectangle {
             }
         }
         for h in GridState.headings: Text {
+            x: h.x;
             y: h.y - GridState.scroll;
             height: root.heading;
-            width: parent.width;
+            width: h.w < 0 ? parent.width : h.w;
             vertical-alignment: center;
             text: h.text;
             color: Theme.muted;
@@ -1068,7 +1159,7 @@ export component Grid inherits Rectangle {
     }
     if GridState.message != "": Text {
         x: tabs.content-x;
-        y: root.height - Theme.margin - root.footer;
+        y: root.height - Theme.margin - root.footer - tabs.bottom-h;
         width: tabs.content-width;
         height: root.footer;
         vertical-alignment: center;
