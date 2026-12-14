@@ -6,8 +6,8 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, NoteZone, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
-    DEVICE_RULE_KINDS, PADS, PAD_BANKS, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, MusicalKey, NoteZone, PadMap, Part, PartInput, Session,
+    DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
@@ -521,6 +521,29 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             controls::controls(session, method, p)
         }
         "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
+        "harmony.get" => {
+            fields(p, &[])?;
+            let parts: Vec<String> = session
+                .parts()
+                .iter()
+                .map(|part| format!(r#"{{"part":{},"key":{}}}"#, part.id, part.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))))
+                .collect();
+            let scales: Vec<String> = PAD_SCALES.iter().map(|s| json::quote(s.0)).collect();
+            Ok(format!(r#"{{"key":{},"parts":{},"scales":{}}}"#, key_json(&session.key()), join(&parts), join(&scales)))
+        }
+        "harmony.set" => {
+            fields(p, &["part", "key"])?;
+            let key = p.member("key");
+            let refused = |e: String| Failure::new(-32003, &e);
+            if p.member("part").is_none() {
+                session.set_key(key_from(key)?).map_err(refused)?;
+            } else {
+                let part = integer(p.member("part"), u32::MAX)?;
+                let key = if matches!(key, Some(Value::Null)) { None } else { Some(key_from(key)?) };
+                session.set_part_key(part, key).map_err(refused)?;
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "graph.role" => {
             fields(p, &["node", "role"])?;
             let n = node(session, p.member("node"))?;
@@ -621,6 +644,37 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
 
 /// The topics a client may subscribe to (some answered by sections still to come).
 const TOPICS: [&str; 7] = ["params.changed", "transport", "graph.changed", "status", "record", "controllers", "controls.changed"];
+
+/// keyJson: a key's root, its scale's pitch classes, and the scale's name when it has one.
+fn key_json(k: &MusicalKey) -> String {
+    let steps: Vec<u8> = (0..12u8).filter(|i| k.scale >> i & 1 != 0).collect();
+    let text: Vec<String> = steps.iter().map(u8::to_string).collect();
+    let name = PAD_SCALES.iter().find(|s| s.1 == steps.as_slice()).map_or_else(|| "null".to_owned(), |s| json::quote(s.0));
+    format!(r#"{{"root":{},"scale":{},"name":{name}}}"#, k.root, join(&text))
+}
+/// keyFrom: a scale is a name from padScales, or pitch classes above the root (0 included).
+fn key_from(v: Option<&Value>) -> Result<MusicalKey> {
+    let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
+    fields(v, &["root", "scale"])?;
+    let mut k = MusicalKey { root: integer(v.member("root"), 11)? as u8, scale: 0 };
+    match v.member("scale") {
+        Some(Value::String(name)) => {
+            let found = PAD_SCALES.iter().find(|s| s.0 == name).ok_or_else(|| invalid("Unknown scale"))?;
+            for &i in found.1 {
+                k.scale |= 1 << i;
+            }
+        }
+        scale => {
+            for s in array(scale, 12, 0)? {
+                k.scale |= 1 << integer(Some(s), 11)?;
+            }
+        }
+    }
+    if !k.valid() {
+        return Err(invalid("A scale holds its root, 0"));
+    }
+    Ok(k)
+}
 
 /// A node by its name or ID (json_rpc.cpp's node): -32001 when there is none.
 fn node(session: &Session, v: Option<&Value>) -> Result<u32> {
@@ -1053,7 +1107,7 @@ fn input_from(v: &Value) -> Result<PartInput> {
     Ok(input)
 }
 /// partJson: a part as graph.get writes it.
-// shortcut: no splits, buses, sends, MIDI out, key or library source yet; written as a part without them.
+// shortcut: no splits, buses, sends, MIDI out or library source yet; written as a part without them.
 fn part_json(p: &Part) -> String {
     let chain: Vec<String> = p.chain.iter().map(|&n| if n & SPLIT_MARK != 0 { format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK) } else { n.to_string() }).collect();
     let kind = match p.input.kind {
@@ -1064,7 +1118,7 @@ fn part_json(p: &Part) -> String {
     };
     let i = &p.input;
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":null,"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1079,7 +1133,8 @@ fn part_json(p: &Part) -> String {
         encode(p.level),
         encode(p.pan),
         p.mute,
-        p.solo
+        p.solo,
+        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
     )
 }
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
