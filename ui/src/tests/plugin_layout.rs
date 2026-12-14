@@ -268,6 +268,31 @@ fn a_place_must_fit_the_grid() {
     assert_eq!(crate::plugin_layout::parse(&placed(), &params).unwrap().grid, (4, 2));
 }
 
+// A layout's range element publishes its high end with its low end, so a screen knob on the low end stops
+// where a drag and the dial do (#609).
+#[test]
+fn a_layout_range_publishes_its_high_end_for_the_screen_knobs() {
+    let mut s = Screen::new();
+    let ui = &s.ui.clone_strong();
+    let keys = json!({"parameters": [
+        param(1, "Low", "Keys", "keyLow", 1, 127., true),
+        param(2, "High", "Keys", "keyHigh", 1, 127., true)]});
+    let layout = json!({
+        "format": "oscairn.layout", "version": 1,
+        "screen": {"mode": "full", "min": {"width": 900, "height": 400}},
+        "pages": [{"id": "keys", "title": "Keys", "elements": [
+            {"element": "range", "parameter": reference("Keys", "keyLow", json!(1)),
+             "high": reference("Keys", "keyHigh", json!(1))}]}]
+    })
+    .to_string();
+    let mut p = open_list(&mut s, vec![layout], keys);
+    assert_eq!(names(ui), ["Low"], "the high end has no tile");
+    assert_eq!(kinds(ui), [5], "a range");
+    let out = sent(&mut p.out);
+    let view = out.iter().rev().find(|o| o.0 == "controllers.view").expect("published");
+    assert_eq!(view.1["screen"]["params"], json!([{"kind": "parameter", "node": 2, "param": 1, "high": 2}]));
+}
+
 fn detailed() -> String {
     let attack = reference("OP{i}", "attack", json!("{i}"));
     json!({
