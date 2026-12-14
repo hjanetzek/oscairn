@@ -251,7 +251,8 @@ impl SysexPool {
         }
         let mut x: clap_event_midi_sysex = e.get();
         // Read once: a pool in shared memory may have its count written by the other process at any time.
-        let (size, used) = (x.size as usize, self.used as usize);
+        // SAFETY: our own field; volatile so it is fetched exactly once.
+        let (size, used) = (x.size as usize, unsafe { std::ptr::read_volatile(&raw const self.used) } as usize);
         if x.buffer.is_null() || x.size > MAX_SYSEX || used > SYSEX_BLOCK || size > SYSEX_BLOCK - used {
             return false;
         }
