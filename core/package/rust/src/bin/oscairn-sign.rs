@@ -8,7 +8,7 @@ use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
 use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, Part, Plugin};
 use oscairn_package::read::{read, PartState, Selection};
-use oscairn_package::rules::known_platform;
+use oscairn_package::rules::{known_platform, PLATFORMS};
 use oscairn_package::signing::{app_message, build_message, key_id, verify, Key, Signature};
 use oscairn_package::write::{bundle_digest, files, write};
 use oscairn_package::{Error, Result};
@@ -21,10 +21,10 @@ const USAGE: &str = "usage:
       sign a plugin build, adding the signature to <build>.sig beside it and replacing this key's
       others there; <id> is a comma-separated list for a bundle holding several plugins, each
       signed, and each may be <id>@<version> for a plugin whose version is not <version>
-  oscairn-sign app <key-file> <folder>
+  oscairn-sign app <key-file> <platform> <folder>
       sign one platform's build of an app (RFC 0022), the folder its app.json is in, adding the
-      signature over its ID, appVersion and digest to <folder>.sig beside it and replacing this
-      key's others there
+      signature over its ID, appVersion, platform and digest to <folder>.sig beside it and
+      replacing this key's others there
   oscairn-sign file <key-file> <file> <signature-file>
       sign a repository's file (its root, or its index key), writing <signature-file>
   oscairn-sign verify-file <file> <signature-file>
@@ -280,6 +280,12 @@ fn app_folder(folder: &Path, platform: Option<&str>) -> Result<(String, String, 
     Ok((field("id"), field("appVersion"), field("name")))
 }
 
+/// Whether `s` is over this app folder as another platform's build: one folder may be several platforms' builds, each
+/// signed apart, its signatures in the one `.sig` beside it.
+fn over_another_platform(s: &Signature, id: &str, version: &str, platform: &str, digest: &str) -> bool {
+    PLATFORMS.iter().any(|p| *p != platform && verify(s, &app_message(id, version, p, digest)))
+}
+
 fn empty_part(kind: Kind) -> Part {
     Part {
         kind,
@@ -420,12 +426,13 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         part.platform = platform.clone();
         part.sha256 = bundle_digest(folder)?;
         let sig_file = PathBuf::from(format!("{}.sig", folder.display()));
-        let message = app_message(&part.id, &part.version, &part.sha256);
+        let message = app_message(&part.id, &part.version, &part.platform, &part.sha256);
         for s in read_signatures(&sig_file)? {
-            if !verify(&s, &message) {
+            if verify(&s, &message) {
+                part.signatures.push(s);
+            } else if !over_another_platform(&s, &part.id, &part.version, platform, &part.sha256) {
                 return Err(fail(format!("a signature in {} by {} is not over this build of the app", sig_file.display(), key_id(&s.key))));
             }
-            part.signatures.push(s);
         }
         m.parts.push(part);
         folders.push(folder.clone());
@@ -600,16 +607,20 @@ fn run(args: &[String]) -> Result<Option<()>> {
             Ok(Some(()))
         }
         "app" => {
-            let [key, folder] = args else { return Ok(None) };
+            let [key, platform, folder] = args else { return Ok(None) };
             let (k, folder) = (load_key(Path::new(key))?, Path::new(folder));
-            let (id, version, _) = app_folder(folder, None)?;
+            if !known_platform(platform) {
+                return Err(fail(format!("unknown platform {platform}; one of linux-arm64, linux-x86_64, macos-arm64, macos-x86_64, windows-x86_64")));
+            }
+            let (id, version, _) = app_folder(folder, Some(platform))?;
             let digest = bundle_digest(folder)?;
             let sig_file = PathBuf::from(format!("{}.sig", folder.display()));
             let mut list = read_signatures(&sig_file)?;
-            list.retain(|s| s.key != k.public_key()); // this key's again, over this build
-            list.push(k.sign(&app_message(&id, &version, &digest)));
+            // This key's again, over this build for this platform; its signatures of the same folder for others stay.
+            list.retain(|s| s.key != k.public_key() || over_another_platform(s, &id, &version, platform, &digest));
+            list.push(k.sign(&app_message(&id, &version, platform, &digest)));
             write_signatures(&sig_file, &list)?;
-            println!("signed app {id} {version} {digest} by {}", key_id(&k.public_key()));
+            println!("signed app {id} {version} {platform} {digest} by {}", key_id(&k.public_key()));
             Ok(Some(()))
         }
         "file" => {

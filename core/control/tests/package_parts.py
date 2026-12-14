@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         stepper = temp / 'src' / 'stepper'
         put(stepper / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': 'com.example.stepper', 'appVersion': '1.0.0', 'name': 'Stepper', 'builds': {here: 'bin/stepper'}}))
         put(stepper / 'bin' / 'stepper', 'not really a program')
-        run(tool, 'app', temp / 'publisher.key', stepper)
+        run(tool, 'app', temp / 'publisher.key', here, stepper)
         with_app = temp / 'with-app.olib'
         run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{here}={stepper}', with_app)
         lines = run(tool, 'verify', with_app).stdout.splitlines()
