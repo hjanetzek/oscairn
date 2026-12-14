@@ -62,6 +62,7 @@ namespace oscairn
     // Where each group is now: its page, its row, or its mode, by group, in the device's order.
     using GroupPositions = std::vector<uint32_t>;
 
-    // A generated editor's page on screen (RFC 0019): its name and its parameters by priority.
-    struct ScreenPage { std::string name; std::vector<Assignment> params; bool operator==(const ScreenPage&) const = default; };
+    // A generated editor's page on screen (RFC 0019): its name and its parameters by priority, and for a
+    // range's low end the high end's parameter id (0: none), by the same place.
+    struct ScreenPage { std::string name; std::vector<Assignment> params; std::vector<uint32_t> highs; bool operator==(const ScreenPage&) const = default; };
 }
