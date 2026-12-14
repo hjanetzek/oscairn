@@ -136,7 +136,7 @@ pub struct Column {
     /// What "+ Add" just added (a node, else a send's tile name): chosen once the graph has it.
     pub want: Option<(u64, String)>,
     /// The part's recent peaks per channel as `parts.meters` gave them, on the Mixer's -60..+6 dB scale: the
-    /// tiles that carry audio show them, a bar each (the first two channels, as Play's strips).
+    /// tiles that carry audio show them, a bar each (the first channel and the loudest of the rest, as Play's strips).
     pub peaks: Vec<f32>,
 }
 
@@ -302,8 +302,8 @@ impl Column {
         }
     }
 
-    /// `parts.meters`: the part's channels' recent peaks, the first two (as Play's strips, the loudest of the
-    /// rest in the second), for the tiles' level bars.
+    /// `parts.meters`: the part's channels' recent peaks for the tiles' level bars: the first channel's, then the
+    /// loudest of the rest (as Play's strips).
     pub fn meters(&mut self, result: &Value) -> bool {
         let peaks: Vec<f32> = result["meters"]
             .as_array()
@@ -311,7 +311,14 @@ impl Column {
             .flatten()
             .find(|m| m["part"].as_u64() == Some(self.part as u64))
             .and_then(|m| m["channels"].as_array())
-            .map(|channels| channels.iter().filter_map(Value::as_f64).take(2).map(crate::mixer::meter).collect())
+            .map(|channels| {
+                let c: Vec<f64> = channels.iter().filter_map(Value::as_f64).collect();
+                match c.as_slice() {
+                    [] => vec![],
+                    [a] => vec![crate::mixer::meter(*a)],
+                    [a, rest @ ..] => vec![crate::mixer::meter(*a), crate::mixer::meter(rest.iter().copied().fold(0., f64::max))],
+                }
+            })
             .unwrap_or_default();
         // The same peaks are not a change: nothing at rest costs a frame.
         if peaks == self.peaks {
@@ -381,8 +388,8 @@ mod tests {
     }
 
     // A tile's level bars are the part's meters, one per channel (owner, 2026-12-13): a MIDI effect's tile, with no
-    // audio, has none; the first two channels are its two bars (as Play's strips), and another part's meters are
-    // not this part's.
+    // audio, has none; the first channel and the loudest of the rest are its two bars (as Play's strips), and another
+    // part's meters are not this part's.
     #[test]
     fn the_tiles_bars_are_the_parts_meters_one_per_channel() {
         let g = json!({
@@ -400,12 +407,13 @@ mod tests {
         c.open(1, &g, None);
         c.meters(&json!({"meters": [{"part": 1, "channels": [0.5, 0.25]}]}));
         let bars: Vec<(&str, Vec<f32>)> = c.tiles.iter().map(|t| (t.name.as_str(), c.bars(t))).collect();
-        let stereo = vec![crate::mixer::meter(0.5), crate::mixer::meter(0.25)];
+        let stereo_of = |a: f64, b: f64| vec![crate::mixer::meter(a), crate::mixer::meter(b)];
+        let stereo = stereo_of(0.5, 0.25);
         assert_eq!(bars, [("PART", stereo.clone()), ("Arp", vec![]), ("B3", stereo.clone()), ("Drive", stereo.clone()), ("Send to Reverb", stereo.clone()), ("+ Add", vec![])]);
         c.meters(&json!({"meters": [{"part": 1, "channels": [0.5]}]}));
         assert_eq!(c.bars(&c.tiles[0]), vec![crate::mixer::meter(0.5)], "a mono part has one bar");
-        c.meters(&json!({"meters": [{"part": 1, "channels": [0.5, 0.25, 0.5, 0.25]}]}));
-        assert_eq!(c.bars(&c.tiles[0]).len(), 2, "the first two channels, as Play's strips");
+        c.meters(&json!({"meters": [{"part": 1, "channels": [0.5, 0.25, 0.75, 0.25]}]}));
+        assert_eq!(c.bars(&c.tiles[0]), stereo_of(0.5, 0.75), "the first channel and the loudest of the rest, as Play's strips");
         c.meters(&json!({"meters": [{"part": 1, "channels": []}]}));
         assert!(c.bars(&c.tiles[0]).is_empty(), "no channels, no bars");
         c.meters(&json!({"meters": [{"part": 2, "channels": [1.0]}]}));

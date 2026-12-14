@@ -475,7 +475,7 @@ fn part_edit_tiles_show_the_parts_meters_one_bar_per_channel() {
     let ui = f.screen.ui.clone_strong();
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     quiet(&mut f, &graph);
-    assert_eq!(ui.get_screen(), 4, "the part opens Part Edit");
+    assert_eq!(ui.get_screen(), 7, "the part opens Part Edit on its PART page");
     let bars = |ui: &Shell| -> Vec<(String, Vec<f32>)> { ui.global::<EditState>().get_tiles().iter().map(|t| (t.name.to_string(), t.peaks.iter().collect())).collect() };
     // Two channels: two bars on every tile that carries audio, at the meter's values; none on the Arp's.
     assert!(meters(&mut f, &graph, json!([0.5, 0.25])), "Part Edit asks the meters");
@@ -525,8 +525,14 @@ fn part_edit_tiles_show_the_parts_meters_one_bar_per_channel() {
     assert!(edge(3) > 20, "the instrument tile's stripe is the instrument color: {} pixels", edge(3));
     assert_eq!(edge(1), 0, "the Arp's stripe is not");
     // The picture at the FANTOM's size and scale, for a look by eye.
+    f.screen.resize(1280, 720);
     f.screen.set_scale(1.55);
     f.screen.frame();
     f.screen.frame();
     png(&f.screen, "part-edit-meters-fantom");
+    // Hidden, the bars cost nothing: Home draws no meters, so they are not asked.
+    ui.global::<crate::Bar>().invoke_home();
+    quiet(&mut f, &graph);
+    assert_ne!(ui.get_screen(), 7, "Home leaves Part Edit");
+    assert!(!meters(&mut f, &graph, json!([0.5, 0.25])), "the meters stop once Part Edit is hidden");
 }
