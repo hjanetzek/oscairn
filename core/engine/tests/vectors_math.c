@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // exp, log1p and pow for the engine core's vector tests (vectors.h), in IEEE arithmetic alone, so the cores' results
 // do not depend on the platform's libm. These definitions take the place of the C library's in the test executables:
-// the Rust core's calls (a curve's shape, a zone's velocity curve) and the C++'s land here. Libms differ in the last bit
+// the Rust core's calls (a zone's velocity curve; a curve's shape has math.rs, this arithmetic in Rust) and the C++'s land here. Libms differ in the last bit
 // (macOS's pow(x, 2) is not the correctly rounded x * x for 0.13 % of x in 0..1; glibc's is another algorithm), which recorded
 // vectors cannot hold. Built -ffp-contract=off. Accuracy is a few ulps: the tests need the same answer everywhere,
 // not the best one. oscairn_vectors_math_calls counts them, so a test can tell the definitions took.

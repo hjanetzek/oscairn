@@ -13,6 +13,7 @@ mod edit;
 mod edit_nodes;
 mod edit_notes;
 mod event;
+mod math;
 pub mod graph;
 mod notes;
 #[cfg(feature = "package")]
@@ -216,6 +217,12 @@ pub unsafe extern "C" fn rust_core_route_free(route: *mut NoteRoute) {
 pub unsafe extern "C" fn rust_core_route_live(route: *const NoteRoute) -> u32 {
     // SAFETY: a live route (engine_core.h's contract).
     unsafe { &*route }.live()
+}
+
+/// Graph::ControlCurve::shape, the one shape the C++ and the Rust both use (math.rs: the same on every platform).
+#[no_mangle]
+pub extern "C" fn rust_core_curve_shape(kind: u8, low: f64, high: f64, exponent: f64, value: f64) -> f64 {
+    graph::ControlCurve { kind, low, high, exponent, ..Default::default() }.shape(value)
 }
 
 /// # Safety

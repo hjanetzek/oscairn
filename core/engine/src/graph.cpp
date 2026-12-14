@@ -601,21 +601,10 @@ namespace oscairn
         paramTargets_.erase( { source, lane } );
     }
 
-    double Graph::ControlCurve::shape( double value ) const noexcept
-    {
-        const double x = std::clamp( value, 0.0, 1.0 );
-        switch( kind )
-        {
-        case Kind::Linear: break;
-        case Kind::Exponential: return ( std::exp( 4 * x ) - 1 ) / ( std::exp( 4.0 ) - 1 );
-        case Kind::Logarithmic: return std::log1p( ( std::exp( 4.0 ) - 1 ) * x ) / 4;
-        case Kind::SCurve: return x * x * ( 3 - 2 * x );
-        // exp, not pow( 10, y ): clang turns that into exp10 from -O1 up, which rounds differently from pow; the Rust run does the same sum.
-        case Kind::Db: return x > 0 ? std::exp( std::fma( high - low, x, low ) / 20 * std::numbers::ln10 ) : 0;
-        case Kind::Power: return std::pow( x, exponent );
-        }
-        return x;
-    }
+    extern "C" double rust_core_curve_shape( uint8_t kind, double low, double high, double exponent, double value ); // lib.rs
+
+    // The Rust core's: its exp, log1p and pow are its own, not the platform libm's, whose last bit differs (glibc's log1p and macOS's).
+    double Graph::ControlCurve::shape( double value ) const noexcept { return rust_core_curve_shape( uint8_t( kind ), low, high, exponent, value ); }
 
     void Graph::setControlTargets( ControlTargets targets )
     {
