@@ -809,7 +809,8 @@ method given a path on the engine's filesystem is refused (`-32008`, "takes no f
 app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
 `budget.estimate`, `library.export`, `.contents`, `.install` and `.removeFolder`, `record.export`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
-`graph.add`, `graph.replace` and a `path` value in `properties.set`. Allowed are a Performance's
+`graph.add`, `graph.replace`, a `path` value in `properties.set` and a folder's path as an
+`address` in `packages.setDeviceRepositories`' `repositories`. Allowed are a Performance's
 folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that
 read one, and a repository's `https://` or `http://` address. Items are named by their store
 identities (`library.load {id}`).

@@ -707,10 +707,17 @@ namespace oscairn
             const bool web = method.starts_with("packages.") && (text.starts_with("https://") || text.starts_with("http://"));
             const auto preset = method == "sounds.prepare" ? member(p,"preset") : nullptr; // a preset's URI may name a file
             const auto type = method == "properties.set" ? member(member(p,"value"),"type") : nullptr;
+            // packages.setDeviceRepositories names its repositories in a list: each address a web one, never a folder's path.
+            bool folderRepository = false;
+            if( method == "packages.setDeviceRepositories" )
+                if( const auto list = member(p,"repositories"); list && list->type == json_type_array )
+                    for( auto e : array(list,64,0) )
+                        if( const auto a = e->type == json_type_object ? member(e,"address") : nullptr; a && (a->type != json_type_string || !(string(a).starts_with("https://") || string(a).starts_with("http://"))) )
+                            folderRepository = true;
             const bool inLibrary = v && v->type == json_type_array
                 ? std::all_of(listed.begin(),listed.end(),[&](const auto& m){return c.inLibrary(m);})
                 : reads && c.inLibrary(text);
-            if( (v && !web && !inLibrary) || preset || (type && type->type == json_type_string && string(type) == "path") )
+            if( (v && !web && !inLibrary) || preset || folderRepository || (type && type->type == json_type_string && string(type) == "path") )
                 throw Failure{ -32008, std::string(method) + " takes no file path from an app", R"({"permissions":[]})" };
         }
 
