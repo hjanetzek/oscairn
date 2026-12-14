@@ -21,6 +21,8 @@ pub const SECTION_GAP: f32 = 6.;
 pub const TILE: f32 = 84.;
 pub const KNOB_EXTRA: f32 = 36.;
 pub const HEADING: f32 = 30.;
+/// A control on one line (a tile's `line`): a touch target high, the control inside it by the tight paddings.
+pub const LINE: f32 = TOUCH;
 /// The views' heights in touch mode (ParameterGrid.cpp build): envelope, LFO, filter, key map. The FM operator
 /// view has no fixed one: it is the top pane of a master and detail block that fills the area.
 const ENVELOPE: f32 = 180.;
@@ -156,6 +158,9 @@ pub enum Control {
     Drawbar = 8,
     /// A whole-number value with a minus and a plus button and its value between (a layout file's `stepper`, #531).
     Stepper = 9,
+    /// A two-valued parameter as one button: its text, or an icon, lit while on; a press flips it (a layout file's
+    /// `button`, #531: an action whose press sets it, or a toggle such as a part's power).
+    Button = 10,
 }
 
 /// Off and On (or 0 and 1, a plugin without names for them): a switch, not two buttons.
@@ -176,6 +181,7 @@ pub fn control(p: &Param, labels: &[String], params: &[Param]) -> Control {
         "slider" => Control::Slider,
         "drawbar" => Control::Drawbar,
         "stepper" if p.stepped => Control::Stepper,
+        "button" if p.stepped => Control::Button,
         "buttons" if count <= 8 => Control::Buttons,
         "buttons" | "list" if count <= MAX_LISTED => Control::List,
         "buttons" | "list" => Control::Slider,
@@ -222,6 +228,9 @@ pub struct Tile {
     pub linked: bool,
     /// A compact control of a master's detail (`compact_height`): smaller than a tile, for a dense row.
     pub compact: bool,
+    /// A layout's control on one line (`LINE` high): its name at the left and the control beside it, where the page's
+    /// rows would not fit the view as tiles.
+    pub line: bool,
     /// The envelope stage the control moves, which names it and says how its value reads, where the tile is one of a
     /// master's Time or Level rows.
     pub stage: Option<Stage>,
@@ -256,6 +265,8 @@ pub struct Panel {
 pub struct Laid {
     pub tiles: Vec<Tile>,
     pub headings: Vec<(f32, String)>,
+    /// A layout's headings at their cells (a `label` with a `place`).
+    pub placed_headings: Vec<(Rect, String)>,
     pub cards: Vec<Rect>,
     pub panels: Vec<Panel>,
     pub height: f32,
@@ -499,7 +510,7 @@ pub fn layout_with(params: &[Param], groups: &[(String, Vec<usize>)], width: f32
                     }
                     card = Some(card.map_or(cell, |c| c.union(&cell)));
                 }
-                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, stage: None });
+                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, line: false, stage: None });
                 column += 1;
             }
             if let Some(c) = card {
@@ -639,7 +650,7 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
         for (param, k, stage, level) in stage_tiles {
             let rect = slot_rect(k, if level { time_y + sc + cg } else { time_y });
             let control = if params[param].readonly() { Control::Value } else { Control::Knob };
-            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, stage: Some(stage) });
+            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, line: false, stage: Some(stage) });
         }
         next += stages_h(graph) + cg;
     }
@@ -648,7 +659,7 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
     let shown: Vec<usize> = rest.iter().copied().skip(row * cols).take(per * cols).collect();
     for (k, &param) in shown.iter().enumerate() {
         let rect = Rect { x: (k % cols) as f32 * (tile_w + cg), y: next + (k / cols) as f32 * (sc + cg), w: tile_w, h: sc };
-        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, stage: None });
+        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, line: false, stage: None });
     }
     out.detail = Some(Detail { view, index, count, own, params: list, columns: cols, rows, row, per, tiles: out.tiles.len() - before, fixed });
     top + gap + detail_h(graph, per)
@@ -673,7 +684,7 @@ pub fn list_layout(params: &[Param], groups: &[(String, Vec<usize>)], width: f32
                 Control::Range => Control::Slider,
                 c => c,
             };
-            out.tiles.push(Tile { param, rect: Rect { x: 0., y, w: width, h: row }, control, linked: false, compact: false, stage: None });
+            out.tiles.push(Tile { param, rect: Rect { x: 0., y, w: width, h: row }, control, linked: false, compact: false, line: false, stage: None });
             y += row + gap;
         }
     }
@@ -734,6 +745,8 @@ pub fn row_tile(rect: Rect, face: &Face) -> crate::GridTile {
         linked: false,
         cell: false,
         compact: false,
+        line: false,
+        symbol: 0,
         op: -1,
         default: false,
         ghost: -1.,
