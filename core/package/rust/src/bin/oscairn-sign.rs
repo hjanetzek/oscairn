@@ -8,8 +8,8 @@ use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
 use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, Part, Plugin};
 use oscairn_package::read::{read, PartState, Selection};
-use oscairn_package::rules::known_platform;
-use oscairn_package::signing::{build_message, key_id, verify, Key, Signature};
+use oscairn_package::rules::{known_platform, PLATFORMS};
+use oscairn_package::signing::{app_message, build_message, key_id, verify, Key, Signature};
 use oscairn_package::write::{bundle_digest, files, write};
 use oscairn_package::{Error, Result};
 use std::fs;
@@ -21,6 +21,10 @@ const USAGE: &str = "usage:
       sign a plugin build, adding the signature to <build>.sig beside it and replacing this key's
       others there; <id> is a comma-separated list for a bundle holding several plugins, each
       signed, and each may be <id>@<version> for a plugin whose version is not <version>
+  oscairn-sign app <key-file> <platform> <folder>
+      sign one platform's build of an app (RFC 0022), the folder its app.json is in, adding the
+      signature over its ID, appVersion, platform and digest to <folder>.sig beside it and
+      replacing this key's others there
   oscairn-sign file <key-file> <file> <signature-file>
       sign a repository's file (its root, or its index key), writing <signature-file>
   oscairn-sign verify-file <file> <signature-file>
@@ -32,6 +36,7 @@ const USAGE: &str = "usage:
                        [--asset-dependency <library-id> <least-version>]... [--estimate <platform> <cpu> <memory-bytes>]...
                        [--opens-state-from <id> <version>]... [--sound-changes <id> <text>]...
                        [--assets <id> <version> <name> <folder>]... [--library <id> <version> <name> <folder> [--optional]]...
+                       [--app <platform>=<folder>]...
                        <package.olib>
       pack a version 4 package (RFC 0050) and, with --key, sign it. Each --build is a part: a .clap
       or .lv2 bundle for a platform, holding every --plugin (its version the release unless given),
@@ -40,7 +45,9 @@ const USAGE: &str = "usage:
       asset libraries packed with --assets and those named by --asset-dependency. --assets packs a
       folder as an asset library under the package's license; --library packs a folder as a library
       part (its Performances/, Sounds/ and Setlists/ items listed from their info), optional when
-      followed by --optional. --license-file texts make the licenses part. The claim and estimate
+      followed by --optional. Each --app is an app part: the folder its app.json is in, for a
+      platform its app.json names a build for, signed by the signatures in <folder>.sig beside it.
+      --license-file texts make the licenses part. The claim and estimate
       flags are oscairn-sign plugin-package's. The package is read back whole before it is kept
   oscairn-sign plugin-package [--key <key-file>] [--plugin <id> <name>]... [--allow-outside-libraries]
                               --license <spdx> [--license-file <file>]... [--source <url> <commit-or-tag>]
@@ -57,7 +64,8 @@ const USAGE: &str = "usage:
   oscairn-sign verify [--into <folder>] [--platform <platform>] [--blobs <folder>]... <package>
       check a package (a .olib or a package folder) whole and say what it holds, one line each:
       \"archive <id> <signer>\", \"build <format> <id> <version> <platform> <signers>\" or
-      \"absent <format> <id> <version> <platform>\" for each build, \"part <kind> <id> <version>
+      \"absent <format> <id> <version> <platform>\" for each build, \"app <id> <version> <platform>
+      <signers>\" for each app part read, \"part <kind> <id> <version>
       <platform> <listing sha256>\" (- for none) or \"absent-part <kind> <id> <version> <platform>
       <listing sha256>\" for each part, and \"outside <format> <id> <version> <platform> <problem>\"
       for what a build loads from outside the system and its bundle. With --platform, that
@@ -142,6 +150,7 @@ struct Spec {
     dependencies: Vec<Dependency>,
     plugins: Vec<(String, String)>, // <id>[@<version>], name
     builds: Vec<(String, PathBuf)>,
+    apps: Vec<(String, PathBuf)>, // platform, folder
     allow_outside: bool,
     asset_needs: Vec<AssetNeed>,
     estimates: Vec<(String, f64, u64)>,
@@ -153,13 +162,15 @@ struct Spec {
     part_sources: Vec<(String, String, String)>,  // selector, url, revision
 }
 
-/// A part's selector for --part-license and --part-source: build:<platform>, assets:<ID> or library:<ID>.
+/// A part's selector for --part-license and --part-source: build:<platform>, assets:<ID>, library:<ID> or
+/// app:<ID>:<platform>.
 fn selector(p: &Part) -> String {
     match p.kind {
         Kind::Build => format!("build:{}", p.platform),
         Kind::Assets => format!("assets:{}", p.id),
         Kind::Library => format!("library:{}", p.id),
         Kind::Licenses => String::new(),
+        Kind::App => format!("app:{}:{}", p.id, p.platform),
     }
 }
 
@@ -197,9 +208,9 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
             "--name" => spec.name = at(0),
             "--release" => spec.release = at(0),
             "--plugin" => spec.plugins.push((at(0), at(1))),
-            "--build" => {
-                let Some((platform, bundle)) = at(0).split_once('=').map(|(p, b)| (p.to_owned(), PathBuf::from(b))) else { return Ok(None) };
-                spec.builds.push((platform, bundle));
+            "--build" | "--app" => {
+                let Some((platform, path)) = at(0).split_once('=').map(|(p, b)| (p.to_owned(), PathBuf::from(b))) else { return Ok(None) };
+                if flag == "--app" { &mut spec.apps } else { &mut spec.builds }.push((platform, path));
             }
             "--allow-outside-libraries" => spec.allow_outside = true,
             "--asset-dependency" => spec.asset_needs.push(AssetNeed { id: at(0), version: at(1) }),
@@ -248,6 +259,33 @@ fn items(folder: &Path) -> Result<Vec<Item>> {
     Ok(out)
 }
 
+/// An app's folder: its ID, version and name from its app.json, which must name a build for `platform` that is there.
+fn app_folder(folder: &Path, platform: Option<&str>) -> Result<(String, String, String)> {
+    let file = folder.join("app.json");
+    let bytes = match fs::metadata(&file) {
+        Ok(m) if m.is_file() && m.len() <= 256 * 1024 => fs::read(&file).map_err(|e| Error::io(e, &file))?,
+        _ => return Err(fail(format!("no app.json of at most 256 KiB in {}", folder.display()))),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| fail(format!("{}: {e}", file.display())))?;
+    let field = |k: &str| v.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    if v.get("format").and_then(serde_json::Value::as_str) != Some("oscairn.app") {
+        return Err(fail(format!("{} is not an app manifest (format oscairn.app)", file.display())));
+    }
+    if let Some(platform) = platform {
+        let build = v.get("builds").and_then(|b| b.get(platform)).and_then(serde_json::Value::as_str).unwrap_or_default();
+        if build.is_empty() || !folder.join(build).is_file() {
+            return Err(fail(format!("{} names no {platform} build that is in its folder", file.display())));
+        }
+    }
+    Ok((field("id"), field("appVersion"), field("name")))
+}
+
+/// Whether `s` is over this app folder as another platform's build: one folder may be several platforms' builds, each
+/// signed apart, its signatures in the one `.sig` beside it.
+fn over_another_platform(s: &Signature, id: &str, version: &str, platform: &str, digest: &str) -> bool {
+    PLATFORMS.iter().any(|p| *p != platform && verify(s, &app_message(id, version, p, digest)))
+}
+
 fn empty_part(kind: Kind) -> Part {
     Part {
         kind,
@@ -264,6 +302,8 @@ fn empty_part(kind: Kind) -> Part {
         source_revision: String::new(),
         builds: Vec::new(),
         items: Vec::new(),
+        sha256: String::new(),
+        signatures: Vec::new(),
     }
 }
 
@@ -377,6 +417,26 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         m.parts.push(part);
         folders.push(folder.clone());
     }
+    for (platform, folder) in &spec.apps {
+        if !known_platform(platform) {
+            return Err(fail(format!("unknown platform {platform}; one of linux-arm64, linux-x86_64, macos-arm64, macos-x86_64, windows-x86_64")));
+        }
+        let mut part = empty_part(Kind::App);
+        (part.id, part.version, part.name) = app_folder(folder, Some(platform))?;
+        part.platform = platform.clone();
+        part.sha256 = bundle_digest(folder)?;
+        let sig_file = PathBuf::from(format!("{}.sig", folder.display()));
+        let message = app_message(&part.id, &part.version, &part.platform, &part.sha256);
+        for s in read_signatures(&sig_file)? {
+            if verify(&s, &message) {
+                part.signatures.push(s);
+            } else if !over_another_platform(&s, &part.id, &part.version, platform, &part.sha256) {
+                return Err(fail(format!("a signature in {} by {} is not over this build of the app", sig_file.display(), key_id(&s.key))));
+            }
+        }
+        m.parts.push(part);
+        folders.push(folder.clone());
+    }
     if !spec.license_files.is_empty() {
         let folder = scratch.0.join("licenses");
         fs::create_dir_all(&folder).map_err(|e| Error::io(e, &folder))?;
@@ -475,6 +535,9 @@ fn verify_command(args: &[String]) -> Result<Option<()>> {
                 for b in &part.builds {
                     lines.push(format!("build {} {} {} {} {}", b.format, b.id, b.version, part.platform, signers(&b.signatures)));
                 }
+                if part.kind == Kind::App {
+                    lines.push(format!("app {} {} {} {}", part.id, part.version, part.platform, signers(&part.signatures)));
+                }
                 if let Some(b) = part.builds.first() {
                     for problem in outside_libraries(&root.join(&b.path))? {
                         for b in &part.builds {
@@ -543,6 +606,23 @@ fn run(args: &[String]) -> Result<Option<()>> {
             println!("{}", signed.join("\n"));
             Ok(Some(()))
         }
+        "app" => {
+            let [key, platform, folder] = args else { return Ok(None) };
+            let (k, folder) = (load_key(Path::new(key))?, Path::new(folder));
+            if !known_platform(platform) {
+                return Err(fail(format!("unknown platform {platform}; one of linux-arm64, linux-x86_64, macos-arm64, macos-x86_64, windows-x86_64")));
+            }
+            let (id, version, _) = app_folder(folder, Some(platform))?;
+            let digest = bundle_digest(folder)?;
+            let sig_file = PathBuf::from(format!("{}.sig", folder.display()));
+            let mut list = read_signatures(&sig_file)?;
+            // This key's again, over this build for this platform; its signatures of the same folder for others stay.
+            list.retain(|s| s.key != k.public_key() || over_another_platform(s, &id, &version, platform, &digest));
+            list.push(k.sign(&app_message(&id, &version, platform, &digest)));
+            write_signatures(&sig_file, &list)?;
+            println!("signed app {id} {version} {platform} {digest} by {}", key_id(&k.public_key()));
+            Ok(Some(()))
+        }
         "file" => {
             let [key, file, sig] = args else { return Ok(None) };
             let k = load_key(Path::new(key))?;
@@ -568,7 +648,7 @@ fn run(args: &[String]) -> Result<Option<()>> {
         }
         "verify" => verify_command(args),
         "package" => {
-            let extra: Vec<&str> = claims.iter().copied().chain(["--id", "--name", "--release", "--build", "--assets", "--library", "--optional", "--part-license", "--part-source"]).collect();
+            let extra: Vec<&str> = claims.iter().copied().chain(["--id", "--name", "--release", "--build", "--app", "--assets", "--library", "--optional", "--part-license", "--part-source"]).collect();
             let Some(rest) = options(args, &mut spec, &extra)? else { return Ok(None) };
             let [out] = rest.as_slice() else { return Ok(None) };
             pack(Path::new(out), spec).map(Some)
