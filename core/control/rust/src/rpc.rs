@@ -394,6 +394,14 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     if (v.is_some() && !web && !in_library) || preset || path_type {
         return Err(Failure::with_data(-32008, format!("{method} takes no file path from an app"), r#"{"permissions":[]}"#));
     }
+    // Replacing what is installed (an older version, an unsigned library) is the user's own choice, never an app's.
+    if method == "packages.install" && matches!(p.member("replace"), Some(Value::Bool(true))) {
+        return Err(Failure::with_data(
+            -32008,
+            "packages.install takes no replace from an app: replacing what is installed is the user's choice".to_string(),
+            r#"{"permissions":[]}"#,
+        ));
+    }
     Ok(())
 }
 

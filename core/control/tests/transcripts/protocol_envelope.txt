@@ -720,5 +720,8 @@
 4< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"library.install takes no file path from an app","data":{"permissions":[]}}}
 4> {"jsonrpc":"2.0","id":1,"method":"packages.install","params":{"source":"/x"}}
 4< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"packages.install takes no file path from an app","data":{"permissions":[]}}}
+# nor may it choose to replace what is installed, even from a repository's web address: that is the user's choice
+4> {"jsonrpc":"2.0","id":1,"method":"packages.install","params":{"source":"https://example.com/repository","id":"org.example.x","replace":true}}
+4< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"packages.install takes no replace from an app: replacing what is installed is the user's choice","data":{"permissions":[]}}}
 4> {"jsonrpc":"2.0","id":1,"method":"state.save","params":{"directory":"<data>"}}
 4< {"jsonrpc":"2.0","id":1,"error":{"code":-32008,"message":"state.save takes no file path from an app","data":{"permissions":[]}}}

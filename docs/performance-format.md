@@ -120,8 +120,11 @@ Plugin identity is `(format, id)`, plus the observed version as state provenance
 `pathHint` locates an installed binary/bundle and is verified against that identity and
 version. It is only a hint: it is used only where it names an installed build (in the plugin
 store, the app's bundled plugin folder, the plugin folders this machine scans, or a build the
-control client added by path in this run), never a build anywhere else a document names, such
-as beside a library item or on a drive; elsewhere it is passed over as if missing. The [plugin store](library-archive.md#the-plugin-store)
+control client added by path in this run), strictly inside one of those folders and judged by
+how it is written before anything there is looked at, never a build anywhere else a document names,
+such as beside a library item or on a drive; elsewhere it is passed over as if missing. A stand-in
+keeps only the build's name as its `pathHint`, and an export writes each `pathHint` as the build's
+name alone, so no document leaves a machine saying where things are on it. The [plugin store](library-archive.md#the-plugin-store)
 (`OSCAIRN_DATA_HOME/Plugins/<format>/<id>@<version>/<platform>/<bundle>`, RFC 0006, where
 installing an archive puts the builds it carries) is tried next, then the plugins bundled with
 the app (the engine's `--plugins` folder, wherever the app is now: a release in
