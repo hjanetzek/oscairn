@@ -365,7 +365,8 @@ mod tests {
             ("apps/host.rs", "std::io::pipe()")];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (declared, by) in [("main.rs", "#[cfg(test)]\nmod tests;"), ("theme.rs", "#[cfg(test)]\nmod tests;")] {
-            assert!(std::fs::read_to_string(src.join(declared)).unwrap().contains(by), "{declared} declares its tests for tests only");
+            // A Windows checkout may have CRLF line ends.
+            assert!(std::fs::read_to_string(src.join(declared)).unwrap().replace("\r\n", "\n").contains(by),"{declared} declares its tests for tests only");
         }
         fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
             for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
