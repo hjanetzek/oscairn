@@ -1,0 +1,151 @@
+# Performance switches (performance.load and reload, RFC 0021, issues 330 and 340) with notes held: a held note rings on
+# in the last Performance's instance until its release, through a switch and a cut; a pedal holds it past its key; an
+# instance whose state is the saved one is kept as it is, its notes going on (holding); a silent instance of the same
+# plugin is taken over and given the new state; the last Performance's nodes go once they rang out.
+# Recorded from the C++ Session.
+! fixture basic_synth <basic_synth>
+! fixture delay <delay>
+! session 48000 256
+# Three Performances: a synth (a), the same synth with another sound (b), and the synth into a delay (c).
+> {"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"name":"synth","path":"<basic_synth>"}}
+< {"jsonrpc":"2.0","id":1,"result":{"node":1}}
+> {"jsonrpc":"2.0","id":2,"method":"parts.add","params":{"name":"Keys"}}
+< {"jsonrpc":"2.0","id":2,"result":{"part":1}}
+> {"jsonrpc":"2.0","id":3,"method":"parts.insert","params":{"part":1,"index":0,"node":"synth"}}
+< {"jsonrpc":"2.0","id":3,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":4,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":4,"result":{"revision":1}}
+> {"jsonrpc":"2.0","id":5,"method":"performance.save","params":{"directory":"<data>/a"}}
+< {"jsonrpc":"2.0","id":5,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":6,"method":"params.set","params":{"values":[{"node":"synth","param":1,"value":0.25}]}}
+< {"jsonrpc":"2.0","id":6,"result":{"values":[{"node":1,"param":1,"value":0.25}]}}
+> {"jsonrpc":"2.0","id":7,"method":"performance.save","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":7,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":8,"method":"graph.add","params":{"name":"echo","path":"<delay>"}}
+< {"jsonrpc":"2.0","id":8,"result":{"node":2}}
+> {"jsonrpc":"2.0","id":9,"method":"parts.insert","params":{"part":1,"index":1,"node":"echo"}}
+< {"jsonrpc":"2.0","id":9,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":10,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":10,"result":{"revision":2}}
+> {"jsonrpc":"2.0","id":11,"method":"performance.save","params":{"directory":"<data>/c"}}
+< {"jsonrpc":"2.0","id":11,"result":{"saved":true}}
+# Hostile requests: no folder, none there, a folder with no Performance. A reload before any load opens the one saved last.
+> {"jsonrpc":"2.0","id":12,"method":"performance.load","params":{"directory":""}}
+< {"jsonrpc":"2.0","id":12,"error":{"code":-32005,"message":"Performance: invalid directory","data":null}}
+> {"jsonrpc":"2.0","id":13,"method":"performance.load","params":{"directory":"<data>/none"}}
+< {"jsonrpc":"2.0","id":13,"error":{"code":-32005,"message":"filesystem error: in canonical: No such file or directory [\"<data>/none\"] [\"\"]","data":null}}
+> {"jsonrpc":"2.0","id":14,"method":"performance.load","params":{"directory":"<data>"}}
+< {"jsonrpc":"2.0","id":14,"error":{"code":-32005,"message":"filesystem error: in file_size: No such file or directory [\"<data>/performance.json\"]","data":null}}
+> {"jsonrpc":"2.0","id":35,"method":"performance.reload"}
+< {"jsonrpc":"2.0","id":35,"result":{"reloaded":true}}
+# Opened: what plays is a, nothing held.
+> {"jsonrpc":"2.0","id":15,"method":"performance.load","params":{"directory":"<data>/a"}}
+< {"jsonrpc":"2.0","id":15,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":16,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":16,"result":{"revision":4,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":5,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621554}],"connections":[{"kind":"notes","from":4294967294,"to":5,"draining":false},{"kind":"audio","from":5,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":5,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[5],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":5,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":5,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+> {"jsonrpc":"2.0","id":17,"method":"performance.info"}
+< {"jsonrpc":"2.0","id":17,"result":{"id":"f89f49b85a2fab2b","name":"a","description":"","tags":[],"color":"","unsaved":false}}
+! render 4 256
+< {"silent":true,"hash":"1d00c08067be8383"}
+# A note held through a switch to b rings on in a's instance; b's synth is a new instance. Its release reaches a's.
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":true,"key":60,"velocity":0.8}}
+<
+! render 4 256
+< {"silent":false,"hash":"bb1343263584a8b7"}
+> {"jsonrpc":"2.0","id":18,"method":"performance.load","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":18,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":19,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":19,"result":{"revision":5,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":6,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621555}],"connections":[{"kind":"notes","from":4294967294,"to":6,"draining":false},{"kind":"audio","from":6,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":6,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[6],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":6,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":6,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+! render 8 256
+< {"silent":false,"hash":"6be07416ceba4b2f"}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":true,"key":64,"velocity":0.6}}
+<
+! render 4 256
+< {"silent":false,"hash":"56b62675de20cb8f"}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":false,"key":60,"velocity":0.8}}
+<
+! render 40 256
+< {"silent":false,"hash":"d0a4151ff3a219ef"}
+! render 400 256
+< {"silent":false,"hash":"6a553cc494a8fef7"}
+! render 4 256
+< {"silent":false,"hash":"237823c92702926f"}
+> {"jsonrpc":"2.0","id":20,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":20,"result":{"revision":5,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":6,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621555}],"connections":[{"kind":"notes","from":4294967294,"to":6,"draining":false},{"kind":"audio","from":6,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":6,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[6],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":6,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":6,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+# b again with 64 held, reloaded first (afresh: 64 rings on in the instance before), then loaded: its synth holds b's
+# state as it is, so it is kept and the note goes on through it.
+> {"jsonrpc":"2.0","id":21,"method":"performance.reload"}
+< {"jsonrpc":"2.0","id":21,"result":{"reloaded":true}}
+> {"jsonrpc":"2.0","id":22,"method":"performance.load","params":{"directory":"<data>/b"}}
+< {"jsonrpc":"2.0","id":22,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":23,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":23,"result":{"revision":7,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":8,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621556}],"connections":[{"kind":"notes","from":4294967294,"to":8,"draining":false},{"kind":"audio","from":8,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":8,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[8],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":8,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":8,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+! render 4 256
+< {"silent":false,"hash":"86e67bdf8a1e299b"}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":false,"key":64,"velocity":0.6}}
+<
+! render 40 256
+< {"silent":false,"hash":"bde626e511afb1af"}
+! render 400 256
+< {"silent":false,"hash":"0c87c1770b0b358b"}
+! render 4 256
+< {"silent":true,"hash":"1d00c08067be8383"}
+# The pedal holds a note past its key through a switch to c; the pedal's release ends it.
+> {"jsonrpc":"2.0","method":"notes.controller","params":{"controller":64,"value":127}}
+<
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":true,"key":67,"velocity":0.7}}
+<
+! render 4 256
+< {"silent":false,"hash":"97694b7e9ccc6aff"}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":false,"key":67,"velocity":0.7}}
+<
+! render 4 256
+< {"silent":false,"hash":"0616305c8af2af27"}
+> {"jsonrpc":"2.0","id":24,"method":"performance.load","params":{"directory":"<data>/c"}}
+< {"jsonrpc":"2.0","id":24,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":25,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":25,"result":{"revision":8,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":9,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621557},{"id":10,"name":"echo","plugin":{"id":"org.oscairn.delay","path":"<delay>","name":"Oscairn Delay","lanes":[]},"audioInputs":[{"id":0,"name":"Input","channels":2,"flags":1}],"audioOutputs":[{"id":0,"name":"Output","channels":2,"flags":1}],"noteInputs":0,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621558}],"connections":[{"kind":"notes","from":4294967294,"to":9,"draining":false},{"kind":"audio","from":9,"to":10,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":9,"to":10,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1},{"kind":"audio","from":10,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":10,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[9,10],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":9,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":9,"to":10,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":3,"kind":"audio","owner":"part","part":1,"from":10,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+! render 20 256
+< {"silent":false,"hash":"c695fbd6d970c3ab"}
+> {"jsonrpc":"2.0","method":"notes.controller","params":{"controller":64,"value":0}}
+<
+! render 40 256
+< {"silent":false,"hash":"ffa8104627da3c63"}
+! render 400 256
+< {"silent":false,"hash":"6d9e2c1527d366db"}
+! render 4 256
+< {"silent":true,"hash":"1d00c08067be8383"}
+> {"jsonrpc":"2.0","id":26,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":26,"result":{"revision":8,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":9,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621557},{"id":10,"name":"echo","plugin":{"id":"org.oscairn.delay","path":"<delay>","name":"Oscairn Delay","lanes":[]},"audioInputs":[{"id":0,"name":"Input","channels":2,"flags":1}],"audioOutputs":[{"id":0,"name":"Output","channels":2,"flags":1}],"noteInputs":0,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621558}],"connections":[{"kind":"notes","from":4294967294,"to":9,"draining":false},{"kind":"audio","from":9,"to":10,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":9,"to":10,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1},{"kind":"audio","from":10,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":10,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[9,10],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":9,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":9,"to":10,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":3,"kind":"audio","owner":"part","part":1,"from":10,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+# Nothing held: a switch to a takes c's silent synth over with a's state; c's delay goes.
+> {"jsonrpc":"2.0","id":27,"method":"performance.load","params":{"directory":"<data>/a"}}
+< {"jsonrpc":"2.0","id":27,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":28,"method":"graph.get"}
+< {"jsonrpc":"2.0","id":28,"result":{"revision":9,"staged":false,"input":4294967294,"output":4294967295,"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":0}],"nodes":[{"id":11,"name":"synth","plugin":{"id":"org.oscairn.basic-synth","path":"<basic_synth>","name":"Oscairn Basic Synth","lanes":[]},"audioInputs":[],"audioOutputs":[{"id":0,"name":"Main","channels":2,"flags":1},{"id":1,"name":"Sound bus 1","channels":2,"flags":0},{"id":2,"name":"Sound bus 2","channels":2,"flags":0},{"id":3,"name":"Sound bus 3","channels":2,"flags":0},{"id":4,"name":"Sound bus 4","channels":2,"flags":0},{"id":5,"name":"Sound bus 5","channels":2,"flags":0},{"id":6,"name":"Sound bus 6","channels":2,"flags":0},{"id":7,"name":"Sound bus 7","channels":2,"flags":0},{"id":8,"name":"Sound bus 8","channels":2,"flags":0}],"noteInputs":1,"noteOutputs":0,"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":1797252024621559}],"connections":[{"kind":"notes","from":4294967294,"to":11,"draining":false},{"kind":"audio","from":11,"to":4294967295,"fromPort":0,"fromChannel":0,"toPort":0,"toChannel":0,"channels":1,"gain":1},{"kind":"audio","from":11,"to":4294967295,"fromPort":0,"fromChannel":1,"toPort":0,"toChannel":1,"channels":1,"gain":1}],"mappings":[],"parts":[{"id":1,"name":"Keys","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[11],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}],"wires":[{"id":1,"kind":"notes","owner":"part","part":1,"from":4294967294,"to":11,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":false,"connected":true,"enabled":true,"faders":[],"fixed":1,"fixedMute":false,"share":0},{"id":2,"kind":"audio","owner":"part","part":1,"from":11,"to":4294967295,"fromPort":0,"toPort":0,"channels":[],"level":1,"pan":0,"mute":false,"solo":false,"zones":[],"send":0,"split":0,"lane":0,"fader":true,"connected":true,"enabled":true,"faders":[1],"fixed":1,"fixedMute":false,"share":0}],"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{"level":1,"pan":0}}}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":true,"key":60,"velocity":0.8}}
+<
+! render 8 256
+< {"silent":false,"hash":"bf01971304cefd6f"}
+> {"jsonrpc":"2.0","method":"notes.send","params":{"on":false,"key":60,"velocity":0.8}}
+<
+! render 40 256
+< {"silent":false,"hash":"f0ed6bc07a7d450f"}
+! render 400 256
+< {"silent":false,"hash":"976787664c495177"}
+! render 4 256
+< {"silent":true,"hash":"1d00c08067be8383"}
+# A reload after an edit opens the saved one afresh; undo does not reach back into the last Performance.
+> {"jsonrpc":"2.0","id":29,"method":"params.set","params":{"values":[{"node":"synth","param":1,"value":0.75}]}}
+< {"jsonrpc":"2.0","id":29,"result":{"values":[{"node":11,"param":1,"value":0.75}]}}
+> {"jsonrpc":"2.0","id":30,"method":"performance.info"}
+< {"jsonrpc":"2.0","id":30,"result":{"id":"f89f49b85a2fab2b","name":"a","description":"","tags":[],"color":"","unsaved":true}}
+> {"jsonrpc":"2.0","id":31,"method":"performance.reload"}
+< {"jsonrpc":"2.0","id":31,"result":{"reloaded":true}}
+> {"jsonrpc":"2.0","id":32,"method":"performance.info"}
+< {"jsonrpc":"2.0","id":32,"result":{"id":"f89f49b85a2fab2b","name":"a","description":"","tags":[],"color":"","unsaved":false}}
+> {"jsonrpc":"2.0","id":33,"method":"edit.undo"}
+< {"jsonrpc":"2.0","id":33,"result":{"undo":"","redo":""}}
+> {"jsonrpc":"2.0","id":34,"method":"params.get","params":{"values":[{"node":"synth","param":1}]}}
+< {"jsonrpc":"2.0","id":34,"result":{"values":[{"node":12,"param":1,"value":1}]}}
+! render 4 256
+< {"silent":true,"hash":"1d00c08067be8383"}
