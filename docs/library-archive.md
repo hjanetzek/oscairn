@@ -1,5 +1,9 @@
 # Library archive format, version 3
 
+Version 4, packages with several part types ([RFC 0050](rfcs/0050-packages-with-multiple-part-types.md)),
+is being built: its format is [below](#version-4), read and written by `core/package/rust`. Devices
+read version 3 until the cutover (#541), when this document is rewritten as version 4.
+
 A library, an exported Performance, Sound or setlist, or a plugin package is one archive file
 ([RFC 0021](rfcs/0021-sounds-performances-and-library.md#libraries)): a zip holding
 
@@ -326,6 +330,15 @@ oscairn-sign plugin-package --key author.key --license GPL-3.0-or-later --licens
     Organ.olib clap com.example.organ 2.1.0 "Example Organ" linux-arm64=Organ.clap
 ```
 
+A build, assets or library part of a version 4 package may name its own `license` and `source`. A
+package whose plugins come from different repositories names each build part's source. A build part
+that names neither takes the manifest's; an assets or library part's `source` is its own, else the
+manifest's. An export copies each build part's license and source from the package its plugin came
+from. It refuses a build part under the GPL, LGPL or AGPL that has no source (or whose builds name
+two sources, which one part cannot name); a build under no copyleft license exports without a
+source, so a local development build exports as it is. An export's copyleft build parts carry each
+plugin's license texts in its licenses part, under the plugin's ID.
+
 `library.contents` gives the license and source, and the desktop's install dialog shows them
 under **License**, the source as a link. Installing a plugin package copies `Licenses/` into
 each of its plugins' folders in the [plugin store](#the-plugin-store), beside the builds. A
@@ -644,3 +657,93 @@ installed as a library on the device it came from shows the original, not the lo
 Installed into the user's own storage (the default for an export) it is a new copy.
 
 Not yet: a Sound from a locked library exported as that library's item, and grouped cleanup of plugins nothing uses (RFC 0006).
+
+## Version 4
+
+The format of [RFC 0050](rfcs/0050-packages-with-multiple-part-types.md), read and written by
+`core/package/rust` (the reader, `read.rs`; the writer, `write.rs`). The RFC says why; this says what.
+
+**The container.** A `.olib` is a zip (the writer stores its entries; a reader takes deflated ones too), and a package folder is the same tree:
+
+| Entry | What it is |
+| --- | --- |
+| `library.json` | The manifest, format `oscairn.package`, version 4 ([schema](package.schema.json)), at most 16 MiB, JSON nested at most 16 deep, no key twice |
+| `library.sig` | Optional: `{key, signature}`, at most 4 KiB, over `oscairn-archive-1\0` and the manifest's exact bytes, as in version 3 |
+| `blobs/<ab>/<sha256>` | Each part listing, pack, file blob and chunk, named by its SHA-256 (64 lowercase hex digits; `<ab>` its first two) |
+
+A zip holding anything else, a folder or link entry, an entry twice, an encrypted entry or one with
+a data descriptor is refused. A folder's hidden files are not the package's. Blobs not in the
+container may come from a blob store (a folder of `<sha256>` files), as a repository's submission
+may leave out what the repository holds.
+
+**The manifest** names the package (`id`, `name`, `release`: its own version, apart from its
+plugins'), its `license` and `source` as in version 3, `dependencies.packages` (each `{id, version,
+repository?}`), its `plugins` (each `{format, id, version, name}`, the RFC 0043 claim
+`opensStateFrom` and `soundChanges` under version 3's rules, and `assets`, the asset libraries it
+needs, each `{id, version}`), and its `parts`. Every part has `kind`, `role` (`required`, or
+`optional` for a library part), `listing` (`{sha256, size}`, at most 64 MiB) and `installed` (the
+bytes its files take, which must be the sum of its listing's sizes):
+
+| Kind | Its own fields |
+| --- | --- |
+| `build` | `platform` (one of the five), `license?` and `source?` (its own, [below](#license-and-source)), `builds`: 1 to 64 entries, one per plugin the bundle holds, each `{format, id, version, path, sha256, signatures?, estimate?}`. `path` is the one `.clap` or `.lv2` bundle at the part's root; `sha256` is its `bundleDigest`, which the reader computes from the listing and compares; each signature is over `oscairn-build-1\0` and the build's format, ID, version, platform and digest |
+| `assets` | `id`, `version`, `name`, `license`, `source?` (its own, else the manifest's) |
+| `library` | `id`, `version`, `name`, `license?` (its own, or none) and `source?` (its own, else the manifest's), `items`: each `{kind, id, name, path, signatures?}`, `path` being `<type folder>/<folder>` holding at least one of the part's files |
+| `licenses` | none |
+
+A kind this reader does not know refuses the whole package, naming it (`app` is reserved). A
+field the format does not define is refused, as is a missing one or one of the wrong type; numbers
+that are sizes are whole numbers written as such.
+
+Rules across the manifest: IDs, releases and part versions are plain (1 to 64 ASCII letters, digits,
+`.`, `-` and `_`, starting with a letter or digit, not ending in `.`); plugin IDs (at most 256 bytes)
+and versions (at most 128) hold no character of Unicode's Cc, Cf or White_Space (#505, #507); each
+plugin appears once and has a build; each build names a plugin; a plugin has at most one build per
+platform; one part per (kind, ID) for assets and library parts, one licenses part, one build part
+per (platform, path); no two parts share a listing; package and part names at most 128 characters; at most 4,096
+parts, 1,024 plugins, 256 package dependencies, 256 asset libraries per plugin and 256 GiB
+installed. A package with build parts names its license, or each build part names its own. A build
+part's `license` is its own, else the manifest's; an assets or library part's is its own (a library
+part may name none). A part's `source` is its own, else the manifest's. A build under the GPL, LGPL
+or AGPL, and an assets or library part under one of them, needs a source and a licenses part; a
+`LicenseRef-` license needs a licenses part.
+
+**A part listing**, format `oscairn.part`, version 1 ([schema](package-part.schema.json)): `files`,
+1 to 1,048,576, each `{path, sha256, size}` with a path as version 3's archives allow (relative,
+plain components, at most 1,024 bytes; no path twice, no two differing only in case, none both a
+file and a folder; 64 MiB of names at most), and `packs`, each `{sha256, size}` of at most 64 MiB.
+Each file travels one way:
+
+- `pack`, an index into `packs`: the pack is a zip of exactly the files that name it (at most
+  65,536), stored or deflated, no folders, links, encryption or data descriptors; each entry is
+  extracted to its listed size and no more, and hashed. Every pack holds at least one file.
+- `chunks`: the file is these blobs in order, 16,777,216 bytes each but the last. Only a file larger
+  than one chunk is chunked, in exactly as many chunks as its size takes (at most 4,096).
+- neither: the file is one blob, named by its SHA-256, at most one chunk long.
+
+At most 262,144 chunks in a package. The writer's packing rule, which a reader does not check: a
+file under 1 MiB goes in a pack, one pack per library item's folder and otherwise per top folder,
+a new pack before 64 MiB; a file up to 16 MiB is one blob; a larger one is chunked. Packs are
+stored zips of their files in path order dated 1980-01-01, so the same files make the same bytes.
+
+**Reading.** The manifest and its signature first, then every listing the read needs (each checked
+against the manifest's size and hash, and against its part: installed bytes, a build part's digest,
+a library part's items), then every blob, each checked against its size and SHA-256 as it is read,
+and the parts staged into a new folder, one folder per part named by its listing's hash. The build
+parts of the reading device's platform and the optional parts chosen must be there; any other
+build or optional part may be absent, but a part whose listing is there is read whole. Every other
+part must be there. The first break refuses the package, and nothing staged is kept.
+
+Not yet read by the Rust reader: each item type's own rules (the item's document in its folder, item
+signatures over the content hash, setlists naming the Performances they hold, declared item types) and
+the rule that a required library names no item only an optional one holds. The installer checks them on
+each staged library part (`libraryPart` and `stageParts` in `core/control/src/package4.cpp`) until they
+come with the item types' port (RFC 0049 step 2).
+
+**Installing.** The installer (`Session::installParts`, `core/control/src/performance.cpp`) reaches the
+reader through one C call into the engine's Rust library (`core/engine/rust/src/package.rs`), from a
+file (`library.install`) or a repository whose index is version 2 (`packages.install`), and installs
+each part by its kind's rule: an `assets` part as an asset library (shared, the first signer's, never
+downgraded), the build parts into the plugin store with the licenses part beside them, each `library`
+part as a locked library. The rules, as clients see them, are in the
+[control protocol](control-protocol.md) under "Packages with parts".

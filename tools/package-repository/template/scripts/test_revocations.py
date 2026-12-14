@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """build-index.py's checks of revoked.json, on a sample repository made here.
 
-usage: test_revocations.py <oscairn-sign>
+usage: test_revocations.py <oscairn-sign (core/package/rust)>
 
 Makes throwaway root, index and publisher keys, a publisher and one signed release, then builds
 the index with revocation lists: valid ones pass and are published as given; each malformed one
@@ -15,6 +15,7 @@ only in a temporary folder.
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -41,14 +42,20 @@ def main(tool):
     temp = Path(tempfile.mkdtemp(prefix="oscairn-revocations-test-"))
     try:
         keys, made = temp / "keys", {}
+        keys.mkdir()
         for name in ("publisher", "root", "index"):
-            out = run(tool, "key", keys / f"{name}.key")
+            # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
+            key = keys / f"{name}.key"
+            key.write_bytes(b"oscairn-key-1\n" + os.urandom(32).hex().encode() + b"\n")
+            key.chmod(0o600)
+            (keys / "probe").write_bytes(b"probe")
+            out = run(tool, "file", key, keys / "probe", keys / "probe.sig")
             assert out.returncode == 0, out.stderr
-            _, _, made[name] = out.stdout.split()
+            _, _, made[name] = run(tool, "verify-file", keys / "probe", keys / "probe.sig").stdout.split()
 
         repo = temp / "repo"
         (repo / "publishers").mkdir(parents=True)
-        (temp / "index-key.pub").write_text(made["index"] + "\n")
+        (temp / "index-key.pub").write_bytes((made["index"] + "\n").encode())
         out = run(tool, "file", keys / "root.key", temp / "index-key.pub", temp / "index-key.sig")
         assert out.returncode == 0, out.stderr
         signature = json.loads((temp / "index-key.sig").read_text())[0]["signature"]

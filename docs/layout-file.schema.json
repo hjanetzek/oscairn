@@ -211,8 +211,12 @@
           "enum": [
             "knob",
             "slider",
+            "drawbar",
             "switch",
             "list",
+            "stepper",
+            "button",
+            "range",
             "label",
             "image",
             "view",
@@ -250,6 +254,15 @@
         "parameter": {
           "$ref": "#/$defs/parameter"
         },
+        "high": {
+          "$ref": "#/$defs/parameter"
+        },
+        "icon": {
+          "enum": [
+            "power",
+            "edit"
+          ]
+        },
         "visible": {
           "$ref": "#/$defs/visible"
         },
@@ -279,7 +292,61 @@
         "place": {
           "$ref": "#/$defs/place"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "stepper"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "parameter"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "button"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "parameter"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "range"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "parameter",
+              "high"
+            ]
+          }
+        }
+      ]
     },
     "place": {
       "type": "object",

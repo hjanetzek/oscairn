@@ -110,7 +110,7 @@ fn the_tile_opens_the_rust_app() {
     assert_eq!(ui.get_screen(), 14);
     assert_eq!(title(&ui), "Settings › Appearance");
     assert!(ui.global::<Bar>().get_back() && ui.global::<Bar>().get_home_button());
-    assert_eq!(tabs(&ui), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Start", "About"], "the keyboard fixes its audio device: the page shows it read-only");
+    assert_eq!(tabs(&ui), ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Apps", "Start", "About"], "the keyboard fixes its audio device: the page shows it read-only");
     let actions: Vec<String> = ui.global::<Bar>().get_actions().iter().map(|a| a.label.to_string()).collect();
     assert_eq!(actions, ["Install...", "Record", "Capture"], "the page's own action and the two every screen has; Undo, Redo and Save are the Performance app's");
     // Back goes Home.
@@ -119,24 +119,24 @@ fn the_tile_opens_the_rust_app() {
 }
 
 // On a computer the tile opens Settings in a window of its own, once; closing it leaves the program running; a device has the
-// screen in its one shell. (The macOS menu's Settings... item calls the same `settings_window::open`; AppKit's menu is not headless.)
+// screen in its one shell. (The macOS menu's Settings... item calls the same `windows::open_app`; AppKit's menu is not headless.)
 #[test]
 fn settings_opens_in_its_own_window_once() {
     let same = |a: &Shell, b: &Shell| std::ptr::eq(a.window(), b.window());
     let mut s = Shelf::on("settings-window", None, Fake::new());
     let ui = s.ui();
     let none = std::env::temp_dir().join(format!("oscairn-ui-no-engine-{}.sock", std::process::id()));
-    crate::settings_window::set_up(none, &crate::profile::Profile::load(None).unwrap());
+    crate::windows::set_up(none, &crate::profile::Profile::load(None).unwrap(), &ui);
     let tap = |s: &mut Shelf| {
         ui.global::<crate::HomeState>().invoke_tapped(tile_of(&ui, "Settings"));
         s.serve();
     };
     tap(&mut s);
-    let window = crate::settings_window::window().expect("the window was made");
+    let window = crate::windows::window(4).expect("the window was made");
     assert_eq!((ui.get_screen(), window.get_screen(), window.window().is_visible()), (0, 14, true), "main stays on Home, the window shows Settings");
     // A second request brings the same window forward; it is not made again.
     tap(&mut s);
-    assert!(same(&crate::settings_window::window().unwrap(), &window));
+    assert!(same(&crate::windows::window(4).unwrap(), &window));
     assert_eq!((ui.get_screen(), window.get_screen(), window.window().is_visible()), (0, 14, true));
     // The close box hides it; the program is not asked to end, and the main window is as it was.
     window.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
@@ -144,7 +144,7 @@ fn settings_opens_in_its_own_window_once() {
     assert_eq!(ui.get_screen(), 0);
     // Opened again, from the first page, in the same window; Back (Escape) closes it the same way.
     tap(&mut s);
-    assert!(same(&crate::settings_window::window().unwrap(), &window) && window.window().is_visible() && window.get_screen() == 14);
+    assert!(same(&crate::windows::window(4).unwrap(), &window) && window.window().is_visible() && window.get_screen() == 14);
     assert!(window.invoke_key(slint::SharedString::from(slint::platform::Key::Escape)));
     assert!(!window.window().is_visible() && !shell::quit_done());
 }
@@ -154,12 +154,12 @@ fn settings_opens_in_its_own_window_once() {
 fn a_device_keeps_settings_a_screen() {
     let mut s = Shelf::new("settings-no-window");
     let ui = s.ui();
-    crate::settings_window::set_up(std::env::temp_dir().join("oscairn-ui-none.sock"), &crate::profile::Profile::load(Some("fantom-07")).unwrap());
-    assert!(!crate::settings_window::open());
+    crate::windows::set_up(std::env::temp_dir().join("oscairn-ui-none.sock"), &crate::profile::Profile::load(Some("fantom-07")).unwrap(), &ui);
+    assert!(!crate::windows::open_app("oscairn.settings"));
     ui.global::<crate::HomeState>().invoke_tapped(tile_of(&ui, "Settings"));
     s.serve();
     assert_eq!(ui.get_screen(), 14);
-    assert!(crate::settings_window::window().is_none());
+    assert!(crate::windows::window(4).is_none());
 }
 
 // A choice is a list over the screen: the dial and a press choose, the bar and the file follow (T1, T4).
@@ -322,7 +322,7 @@ fn every_page_is_reached_by_moves_alone() {
         assert!(!ui.global::<crate::Theme>().get_bar_cursor(), "the top bar did not take the move");
     };
     open_settings(&mut s, &mut nav);
-    let pages = ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Start", "About"];
+    let pages = ["Appearance", "Top bar", "MIDI controllers", "Audio", "Package repositories", "Installed", "Available", "Signing keys", "Apps", "Start", "About"];
     let last = pages.len() as i32 - 1;
     for (want, name) in pages.iter().enumerate() {
         let want = want as i32;

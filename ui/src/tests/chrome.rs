@@ -78,8 +78,9 @@ fn back_works_on_every_screen_by_touch_by_the_dial_and_by_the_devices_button() {
         (S::Mixer, S::Parts),
         (S::Controls, S::Parts),
         (S::Routing, S::Parts),
-        (S::Chain, S::Part),
-        (S::Sounds, S::Part),
+        // Back to the PART page (#531), a page of the parameter pages' renderer.
+        (S::Chain, S::Params),
+        (S::Sounds, S::Params),
         (S::Scene, S::Play),
         (S::Params, S::Chain),
     ];
@@ -92,17 +93,25 @@ fn back_works_on_every_screen_by_touch_by_the_dial_and_by_the_devices_button() {
             assert!(ui.global::<Bar>().get_back(), "{at}: the bar has Back");
             // The screen's own cursor is somewhere, as it may be when the player wants out.
             shell::act(Action::Move { pane: None, by: 1 });
-            match how {
-                "touch" => ui.global::<Bar>().invoke_back_tapped(),
-                "dial" => {
-                    shell::act(Action::Move { pane: Some(2), by: 1 });
-                    assert!(ui.global::<Bar>().get_back_cursor() && ui.global::<crate::Theme>().get_bar_cursor(), "{at}: the dial reaches Back, the one cursor");
-                    shell::act(Action::Confirm(None));
+            // Part Edit's pane goes back to its chain column first, and the column's Back leaves (#531).
+            for k in 0..if screen == S::Part { 2 } else { 1 } {
+                if k > 0 && ui.get_screen() != screen as i32 {
+                    break; // no graph read here: no column
                 }
-                "escape" => assert!(shell::key(&slint::SharedString::from(slint::platform::Key::Escape)), "{at}"),
-                _ => {
-                    f.navigation(json!({"cancel": 0})); // the first read is a baseline
-                    f.navigation(json!({"cancel": 1}));
+                match how {
+                    "touch" => ui.global::<Bar>().invoke_back_tapped(),
+                    "dial" => {
+                        shell::act(Action::Move { pane: Some(2), by: 1 });
+                        assert!(ui.global::<Bar>().get_back_cursor() && ui.global::<crate::Theme>().get_bar_cursor(), "{at}: the dial reaches Back, the one cursor");
+                        shell::act(Action::Confirm(None));
+                    }
+                    "escape" => assert!(shell::key(&slint::SharedString::from(slint::platform::Key::Escape)), "{at}"),
+                    _ => {
+                        if k == 0 {
+                            f.navigation(json!({"cancel": 0})); // the first read is a baseline
+                        }
+                        f.navigation(json!({"cancel": k + 1}));
+                    }
                 }
             }
             // Chain, Sounds and Params go up a level of their own first, when they have one open; none has here.
@@ -183,17 +192,19 @@ fn room(screen: S) -> Vec<(&'static str, f32)> {
 }
 
 // Every screen has the old header row's room for its content: a touch target and a gap, 48 logical pixels at the
-// theme's own spacing. The figures before are from the same measure run on the tree before the change (bc6e42d6).
+// theme's own spacing, less the bar of what the screen's knobs do at the foot (issue #473, a compact line: the test
+// fixture's FANTOM profile has one). The figures before are from the same measure run on the tree before the change (bc6e42d6).
 #[test]
 fn every_screen_gained_the_header_rows_height() {
     let header = 44. + 4.; // Theme.touch + Theme.gap, spacing 1
+    let knob_bar = 16. + 2. * 4.; // Theme.footer(true): body + 2 pad-tight, spacing 1
     let before = BEFORE;
     for (screen, was) in before {
         let now = room(screen);
         for ((name, then), (now_name, now)) in was.iter().zip(&now) {
             assert_eq!(name, now_name);
             if name.contains("height") {
-                assert!((now - then - header).abs() < 1., "{screen:?} {name}: {then} before, {now} now, and {header} more were the header's");
+                assert!((now - then - header + knob_bar).abs() < 1., "{screen:?} {name}: {then} before, {now} now, and {header} more were the header's, less the knob bar's {knob_bar}");
             } else {
                 assert!(now >= then, "{screen:?} {name}: {then} before, {now} now");
             }
@@ -277,10 +288,7 @@ fn pictures_of_every_screen_with_the_chrome() {
             shoot(&mut f, "play");
             ui.global::<crate::PlayState>().invoke_part_tapped(0);
             shoot(&mut f, "part");
-            shell::act(Action::End(1));
-            shell::act(Action::End(1));
-            shell::act(Action::Move { pane: None, by: -3 });
-            shell::act(Action::Confirm(None));
+            super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
             shoot(&mut f, "chain");
             shell::act(Action::Move { pane: None, by: 1 });
             shell::act(Action::Move { pane: None, by: 1 });
@@ -293,13 +301,11 @@ fn pictures_of_every_screen_with_the_chrome() {
             back(&mut f);
             back(&mut f);
             back(&mut f);
-            assert_eq!(ui.get_screen(), 4);
-            shell::act(Action::End(1));
-            shell::act(Action::End(1));
-            shell::act(Action::Move { pane: None, by: -3 });
-            shell::act(Action::Confirm(None));
+            assert_eq!(ui.get_screen(), 7, "the PART page");
+            super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
             shoot(&mut f, "sounds");
             back(&mut f);
+            back(&mut f); // Part Edit's pane to its chain column (#531)
             back(&mut f);
             assert_eq!(ui.get_screen(), 3);
             ui.global::<Bar>().invoke_action(3); // Scene

@@ -1,7 +1,7 @@
 # RFC 0041 step 4: the control library, its JSON layer and the control socket build with MSVC too, with the tests below
 # that need no plugin worker and nothing else still POSIX's; those that do stay behind OSCAIRN_POSIX_HOST.
 set(oscairn_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
+add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
@@ -86,6 +86,14 @@ add_test(NAME control-session COMMAND oscairn-session-test
     $<TARGET_FILE:oscairn_step_sequencer> $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay>)
 set_tests_properties(control-session PROPERTIES TIMEOUT 30)
 
+# Issue #471: a scene's optional tempo, a tempo ramp request, and keep-tempo across a switch.
+add_executable(oscairn-tempo-control-test tests/tempo_control.cpp)
+target_include_directories(oscairn-tempo-control-test PRIVATE ../clap-host/tests ../plugin-host/src)
+target_link_libraries(oscairn-tempo-control-test PRIVATE oscairn_control oscairn_control_json)
+target_compile_options(oscairn-tempo-control-test PRIVATE "${oscairn_warnings}")
+add_test(NAME control-tempo COMMAND oscairn-tempo-control-test)
+set_tests_properties(control-tempo PROPERTIES TIMEOUT 60)
+
 # RFC 0045's timing report: one stalled block in a worker, and each part of it apart.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(oscairn-tick-signal-test tests/tick_signal.cpp)
@@ -94,11 +102,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME control-tick-signal COMMAND oscairn-tick-signal-test)
     set_tests_properties(control-tick-signal PROPERTIES TIMEOUT 30)
 endif()
-if(OSCAIRN_POSIX_HOST) # RFC 0041 step 7: the plugin worker
+if(OSCAIRN_POSIX_HOST) # RFC 0041: mlock and /proc (Windows: VirtualLock, step 8)
 add_executable(oscairn-memory-lock-test tests/memory_lock.cpp)
 target_link_libraries(oscairn-memory-lock-test PRIVATE oscairn_control)
 add_test(NAME control-memory-lock COMMAND oscairn-memory-lock-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(control-memory-lock PROPERTIES TIMEOUT 60)
+endif()
 add_executable(oscairn-worker-timing-test tests/worker_timing.cpp)
 target_link_libraries(oscairn-worker-timing-test PRIVATE oscairn_control_json oscairn_control)
 add_test(NAME control-worker-timing COMMAND oscairn-worker-timing-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn_basic_synth> ${worker_timing})
@@ -116,7 +125,6 @@ add_executable(oscairn-worker-deadline-test tests/worker_deadline.cpp)
 target_link_libraries(oscairn-worker-deadline-test PRIVATE oscairn_control)
 add_test(NAME control-worker-deadline COMMAND oscairn-worker-deadline-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal> ${worker_timing})
 set_tests_properties(control-worker-deadline PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
-endif()
 
 add_executable(oscairn-json-rpc-test tests/json_rpc.cpp)
 target_include_directories(oscairn-json-rpc-test PRIVATE ../clap-host/tests)
@@ -125,10 +133,84 @@ target_compile_options(oscairn-json-rpc-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-json-audio COMMAND oscairn-json-rpc-test $<TARGET_FILE:oscairn_basic_synth>)
 set_tests_properties(control-json-audio PROPERTIES TIMEOUT 30)
 find_package(Python3 COMPONENTS Interpreter QUIET)
+
+# RFC 0049 step 3: transcripts replayed through the control layer and compared (tests/replay.py).
+# The protocol cases of json_rpc.py and json_rpc.cpp moved there (json_protocol, pads, budget, assignments, roland_next_boot).
+add_executable(oscairn-replay tests/replay.cpp)
+target_include_directories(oscairn-replay PRIVATE ../clap-host/tests)
+target_link_libraries(oscairn-replay PRIVATE oscairn_control_socket oscairn_local_transport) # --socket's server and connections
+target_compile_options(oscairn-replay PRIVATE "${oscairn_warnings}")
+# RFC 0049 step 4: the control layer in Rust (rust/, the oscairn-control crate), grown section by section beside the C++.
+# OSCAIRN_CONTROL picks the one control-replay replays: cpp (the default) over every transcript, or rust over those its
+# sections answer so far (control_rust_transcripts, which grows with them). In every build control-replay-rust replays
+# those through both, the Rust against the transcript and against the C++, and envelope-fuzz sends both random messages.
+set(OSCAIRN_CONTROL cpp CACHE STRING "The control layer control-replay replays: cpp or rust (RFC 0049 step 4)")
+set_property(CACHE OSCAIRN_CONTROL PROPERTY STRINGS cpp rust)
+if(NOT OSCAIRN_CONTROL MATCHES "^(cpp|rust)$")
+    message(FATAL_ERROR "OSCAIRN_CONTROL is cpp or rust, not ${OSCAIRN_CONTROL}")
+endif()
+set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_envelope.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/hardware_audio.txt")
+# Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+    list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/pads.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_chain.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt")
+endif()
+set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
+set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
+if(NOT CMAKE_CROSSCOMPILING)
+    # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
+    set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
+    set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked
+        -p oscairn-control --target-dir "${control_cargo_dir}")
+    set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
+        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} build --release --locked
+            -p oscairn-control --bins --target-dir "${control_cargo_dir}" ${core_cargo_source}
+        BYPRODUCTS "${oscairn_replay_rust}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+        COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
+    # A fixture plugin for tests/held_removed.rs; not under ThreadSanitizer, where the Rust cannot load it (above).
+    set(control_rust_env "")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+        set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth>)
+    endif()
+    add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
+    set_tests_properties(control-rust PROPERTIES TIMEOUT 300)
+    if(OSCAIRN_CONTROL STREQUAL "rust")
+        set(control_replay_driver "${oscairn_replay_rust}")
+        set(control_replay_transcripts ${control_rust_transcripts})
+    endif()
+elseif(OSCAIRN_CONTROL STREQUAL "rust")
+    message(FATAL_ERROR "OSCAIRN_CONTROL=rust is not built in a cross build yet")
+endif()
 if(Python3_Interpreter_FOUND)
-    add_test(NAME control-json-protocol COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/json_rpc.py"
-        $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay>)
-    set_tests_properties(control-json-protocol PROPERTIES TIMEOUT 30)
+    # Each transcript replayed twice: the first run against its recorded answers, the second against the first, audio too.
+    add_test(NAME control-replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run
+        --driver ${control_replay_driver} --driver ${control_replay_driver}
+        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_replay_transcripts})
+    if(NOT CMAKE_CROSSCOMPILING)
+        # --messages: the Rust answers with the C++'s error messages, word for word (#599).
+        add_test(NAME control-replay-rust COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --messages
+            --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_rust_transcripts})
+        add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
+            --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
+        # The same over sockets: each client a connection of its own to the server of each layer (replay.py run --socket).
+        add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
+            --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_rust_transcripts})
+        set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
+    endif()
+    add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
+    set_tests_properties(control-replay PROPERTIES TIMEOUT 60)
 endif()
 
 add_library(oscairn-control-fixture MODULE tests/control_fixture.cpp)
@@ -185,9 +267,17 @@ set_tests_properties(control-remote-parts PROPERTIES TIMEOUT 30)
 add_executable(oscairn-sign ../../tools/oscairn-sign/oscairn_sign.cpp)
 target_link_libraries(oscairn-sign PRIVATE oscairn_control)
 target_compile_options(oscairn-sign PRIVATE "${oscairn_warnings}")
+# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
+# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
+set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
+if(NOT CMAKE_CROSSCOMPILING)
+    add_custom_target(oscairn_package_sign ALL COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
+        ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source} -p oscairn-package ${package_sanitized} --bin oscairn-sign --target-dir "${CMAKE_BINARY_DIR}/package-cargo"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/core/package/rust" BYPRODUCTS "${package_sign}" COMMENT "cargo build oscairn-sign (package format 4)" VERBATIM)
+endif()
 add_executable(oscairn-libraries-test tests/libraries.cpp)
 target_link_libraries(oscairn-libraries-test PRIVATE oscairn_control)
-add_test(NAME control-libraries COMMAND oscairn-libraries-test $<TARGET_FILE:oscairn-sign>
+add_test(NAME control-libraries COMMAND oscairn-libraries-test "${package_sign}"
     $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn_step_sequencer>
     $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> $<TARGET_FILE:kick-clap-fixture-normal>
     "$<$<TARGET_EXISTS:oscairn_modular>:$<TARGET_FILE:oscairn_modular>>")
@@ -196,14 +286,16 @@ if(OSCAIRN_POSIX_HOST) # RFC 0041: fork and file modes; then the plugin worker (
 add_executable(oscairn-archives-test tests/archives.cpp)
 target_include_directories(oscairn-archives-test SYSTEM PRIVATE third_party)
 target_link_libraries(oscairn-archives-test PRIVATE oscairn_control)
-add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
+add_test(NAME control-archives COMMAND oscairn-archives-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-sign> "${package_sign}" $<TARGET_FILE:oscairn_splitters> $<TARGET_FILE:oscairn-test-sampler>)
 # The independent review's cases (RFC 0043): claims, a failed swap, crashes at each step, worker isolation.
 add_executable(oscairn-moves-review-test tests/moves_review.cpp)
 target_link_libraries(oscairn-moves-review-test PRIVATE oscairn_control)
-add_dependencies(oscairn-moves-review-test oscairn-sign)
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
+    add_dependencies(oscairn-moves-review-test oscairn_package_sign)
+endif()
 add_dependencies(oscairn-moves-review-test oscairn-plugin-worker kick-clap-fixture-v2 kick-clap-fixture-v2_hang kick-clap-fixture-v2_hog)
-add_test(NAME control-moves-review COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> $<TARGET_FILE:oscairn-sign>)
-add_test(NAME control-moves-review-isolation COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> $<TARGET_FILE:oscairn-sign>
+add_test(NAME control-moves-review COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}")
+add_test(NAME control-moves-review-isolation COMMAND oscairn-moves-review-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2> "${package_sign}"
     isolation $<TARGET_FILE:kick-clap-fixture-v2_hang> $<TARGET_FILE:kick-clap-fixture-v2_hog>)
 set_tests_properties(control-moves-review PROPERTIES TIMEOUT 300)
 set_tests_properties(control-moves-review-isolation PROPERTIES TIMEOUT 300 ENVIRONMENT "OSCAIRN_WORKER_MEMORY_MB=256")
@@ -213,23 +305,32 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME package-repository-index COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index.py" $<TARGET_FILE:oscairn-sign>)
     set_tests_properties(package-repository-index PROPERTIES TIMEOUT 120)
     # Its checks of revoked.json, at least as strict as a device's reading of the list.
-    add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" $<TARGET_FILE:oscairn-sign>)
+    add_test(NAME package-repository-revocations COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/test_revocations.py" "${package_sign}")
     set_tests_properties(package-repository-revocations PROPERTIES TIMEOUT 300)
+    if(NOT CMAKE_CROSSCOMPILING)
+        # The index builder's version 4 path through the Rust oscairn-sign.
+        add_test(NAME package-repository-index-4 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/package-repository/test_build_index_v4.py" "${package_sign}")
+        set_tests_properties(package-repository-index-4 PROPERTIES TIMEOUT 300)
+        # Installing packages with parts (RFC 0050) from a file and from a repository, each install rule, through RPC.
+        add_test(NAME control-package-parts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_parts.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
+            "${package_sign}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:kick-clap-fixture-normal>)
+        set_tests_properties(control-package-parts PROPERTIES TIMEOUT 300)
+    endif()
     # Installing from a repository that index builder made (RFC 0031 step 1), through RPC.
     add_test(NAME control-repository COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repository.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
     set_tests_properties(control-repository PROPERTIES TIMEOUT 120)
     # Packages that need packages, of any kind, installed in order from a repository (dependencies.packages).
     add_test(NAME control-package-dependencies COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_dependencies.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal> "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/types/org.oscairn.sample-types/sample.json")
     set_tests_properties(control-package-dependencies PROPERTIES TIMEOUT 120)
     # Removing an installed package of any kind: what uses it, and what nothing else would use (packages.removal, packages.uninstall).
     add_test(NAME control-package-removal COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_removal.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
-        $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal>)
+        "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal>)
     set_tests_properties(control-package-removal PROPERTIES TIMEOUT 120)
     # The packages that come with a release, from a repository snapshot (RFC 0031).
-    add_test(NAME control-preinstall COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/preinstall.py" $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:kick-clap-fixture-normal>
+    add_test(NAME control-preinstall COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/preinstall.py" "${package_sign}" $<TARGET_FILE:kick-clap-fixture-normal>
         "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>)
     set_tests_properties(control-preinstall PROPERTIES TIMEOUT 120)
 endif()
@@ -245,8 +346,15 @@ add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
 target_link_libraries(oscairn-layout-check PRIVATE oscairn_control)
+# The host's own layout file, the PART page's (#531), checked as a plugin's is.
+target_compile_definitions(oscairn-layout-check PRIVATE OSCAIRN_PART_LAYOUT="${PROJECT_SOURCE_DIR}/ui/layouts/part.json")
 add_test(NAME control-layout-check COMMAND oscairn-layout-check)
 set_tests_properties(control-layout-check PROPERTIES TIMEOUT 60)
+# The document's elements table and the schema name the same elements, and the schema takes a stepper
+# and a range while refusing one without its parameter or high end (docs/layout-file.md).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME control-layout-docs COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/layout_docs.py")
+endif()
 # RFC 0025's CPU estimates: a stall or a burst does not spoil them, and a spoiled one can be forgotten.
 # RFC 0025's admission per core: parallel parts spread over the cores, a chain within one block, uncertain figures allowed.
 add_executable(oscairn-admission-test tests/admission.cpp)
@@ -356,6 +464,7 @@ add_test(NAME control-wheels-workers COMMAND oscairn-controller-input-test $<TAR
 add_test(NAME control-wheels-clap COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --wheels-clap) # a plugin that declares both dialects and prefers CLAP
 add_test(NAME control-wheels-clap-workers COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --wheels-clap)
 add_test(NAME control-table-curve COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --tables) # converted controller boxes: measured curves, polarity, summing, a stepped switch
+add_test(NAME control-controller-ranges COMMAND oscairn-controller-input-test $<TARGET_FILE:kick-clap-fixture-normal> --ranges) # a screen knob on a range stops at its high end
 set_tests_properties(control-wheels control-wheels-workers control-wheels-clap control-wheels-clap-workers control-table-curve PROPERTIES TIMEOUT 60)
 set_tests_properties(control-wheels-workers control-wheels-clap-workers PROPERTIES ENVIRONMENT "OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000") # the device runs every plugin in a worker
 set_tests_properties(control-controller-input PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE) # measures latency: alone, and judged on the best of three runs (see the test)
@@ -418,6 +527,12 @@ set_tests_properties(control-performance PROPERTIES TIMEOUT 60)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set_tests_properties(control-performance PROPERTIES TIMEOUT 600) # 58 to 59 s in CI's ThreadSanitizer job
 endif()
+# Issue 475, engine part: Performances prepared ahead in a list, used by the open that matches them.
+add_executable(oscairn-warmth-test tests/warmth.cpp)
+target_include_directories(oscairn-warmth-test PRIVATE ../clap-host/tests)
+target_link_libraries(oscairn-warmth-test PRIVATE oscairn_control_json)
+add_test(NAME control-warmth COMMAND oscairn-warmth-test $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(control-warmth PROPERTIES TIMEOUT 60)
 # The Performance-switch tests load and render many instances; a sanitizer slows that several
 # times over (control-performance-switch-workers took 183 s in a local ThreadSanitizer build).
 set(switch_timeout 120)
@@ -630,28 +745,27 @@ set_tests_properties(control-worker-prestart PROPERTIES TIMEOUT 120)
 # RFC 0043: moving library items to a newer plugin version, in process and with plugins in workers.
 add_executable(oscairn-version-moves-test tests/version_moves.cpp)
 target_link_libraries(oscairn-version-moves-test PRIVATE oscairn_control)
-add_dependencies(oscairn-version-moves-test oscairn-sign)
+if(TARGET oscairn_package_sign) # not made when cross compiling (above)
+    add_dependencies(oscairn-version-moves-test oscairn_package_sign)
+endif()
 add_test(NAME control-version-moves COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
-    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> $<TARGET_FILE:oscairn-sign>)
+    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> "${package_sign}")
 add_test(NAME control-version-moves-workers COMMAND oscairn-version-moves-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-v2>
-    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> $<TARGET_FILE:oscairn-sign> $<TARGET_FILE:oscairn-plugin-worker>)
+    $<TARGET_FILE:kick-clap-fixture-v2_changed> $<TARGET_FILE:kick-clap-fixture-v2_ports> "${package_sign}" $<TARGET_FILE:oscairn-plugin-worker>)
 set_tests_properties(control-version-moves control-version-moves-workers PROPERTIES TIMEOUT 120)
 endif()
 
 if(NOT OSCAIRN_POSIX_HOST)
     # RFC 0041: built on Windows but failing there, each for a cause of its own not yet looked into (#257); disabled, so
     # they show as such in the Windows job. The plugin store opens a build from its first path, not the store's
-    # (plugin-check's "opens from the plugin store"); state-from moves need the plugin worker (step 7); a repository's
+    # (plugin-check's "opens from the plugin store"); state-from-state, not yet looked into; a repository's
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
     # and the index left open when Python removes the folder (library); the mutation fixture (performance).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
-        control-plugin-check-audio-effect control-plugin-check-state-from control-plugin-check-state-from-changed
-        control-plugin-check-state-from-sound control-plugin-check-state-from-sound-changes control-plugin-check-state-from-ports
-        control-plugin-check-state-from-silent control-plugin-check-state-from-added control-plugin-check-state-from-added-loud
-        control-plugin-check-state-from-state control-performance control-library control-recording PROPERTIES DISABLED TRUE)
+        control-plugin-check-audio-effect control-plugin-check-state-from-state control-performance control-library control-recording PROPERTIES DISABLED TRUE)
 endif()
 
 if(WIN32) # RFC 0041: the tests' setenv, unsetenv and popen (tests/win32/unistd.h, found for <unistd.h> and included first)

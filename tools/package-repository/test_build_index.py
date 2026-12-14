@@ -50,22 +50,25 @@ def main(tool):
             made[name] = (key_id, public)
 
         # A signed archive: one CLAP build for linux-arm64, signed by the publisher, and the whole.
-        def archive(path, signed=True, key="publisher", plugin="com.example.organ", content=b"not really a plugin", absent=None):
+        def archive(path, signed=True, key="publisher", plugin="com.example.organ", content=b"not really a plugin", absent=None, package=None, build_signed=True, version="2.1.0"):
             build = temp / "Organ.clap"
             build.write_bytes(content)
             Path(str(build) + ".sig").unlink(missing_ok=True)
-            out = run(tool, "build", keys / f"{key}.key", "clap", plugin, "2.1.0", "linux-arm64", build)
-            assert out.returncode == 0, out.stderr
-            digest = out.stdout.split()[5]
+            if build_signed:
+                out = run(tool, "build", keys / f"{key}.key", "clap", plugin, "2.1.0", "linux-arm64", build)
+                assert out.returncode == 0, out.stderr
+                digest = out.stdout.split()[5]
+            else:
+                digest = hashlib.sha256(content).hexdigest()
             inside = f"Plugins/clap/{plugin}@2.1.0/linux-arm64/Organ.clap"
             copying = b"GNU GENERAL PUBLIC LICENSE\n"
             manifest = {
-                "format": "oscairn.library", "version": 3, "id": plugin, "name": "Example Organ", "kind": "plugin",
+                "format": "oscairn.library", "version": 3, "id": package or plugin, "name": "Example Organ", "kind": "plugin",
                 "license": "GPL-3.0-or-later", "source": SOURCE,
                 "items": [],
-                "plugins": [{"format": "clap", "id": plugin, "version": "2.1.0", "name": "Example Organ", "builds": [
+                "plugins": [{"format": "clap", "id": plugin, "version": version, "name": "Example Organ", "builds": [
                     {"platform": "linux-arm64", "path": inside, "sha256": digest,
-                     "signatures": json.loads(Path(str(build) + ".sig").read_text()) if signed else []}] +
+                     "signatures": json.loads(Path(str(build) + ".sig").read_text()) if signed and build_signed else []}] +
                     ([{"platform": absent, "path": inside.replace("linux-arm64", absent), "sha256": digest, "signatures": []}] if absent else [])}],
                 "files": {inside: hashlib.sha256(build.read_bytes()).hexdigest(), "Licenses/COPYING": hashlib.sha256(copying).hexdigest()},
             }
@@ -82,7 +85,7 @@ def main(tool):
         repo = temp / "packages-repo"
         shutil.copytree(HERE / "template", repo)
         signature = temp / "index-key.sig"
-        (temp / "index-key.pub").write_text(made["index"][1] + "\n")
+        (temp / "index-key.pub").write_bytes((made["index"][1] + "\n").encode())
         out = run(tool, "file", keys / "root.key", temp / "index-key.pub", signature)
         check(out.returncode == 0, "the root key signs the index key: " + out.stderr.strip())
         config = json.loads((repo / "repository-config.json").read_text())
@@ -108,6 +111,35 @@ def main(tool):
 
         def pieces_of(cache, version):
             return json.loads((cache / version["pieces"]["sha256"]).read_bytes())["pieces"]
+
+        # #557: build-index writes the index key to a temporary file for verify-file; a device signs
+        # the key and exactly one LF, so the file must hold those bytes with no CR (write_text writes
+        # CRLF on Windows). A CRLF key file is refused, and what build-index writes is the key and one LF.
+        crlf_key = temp / "crlf-key.pub"
+        crlf_key.write_bytes((made["index"][1] + "\r\n").encode())
+        out = run(tool, "verify-file", crlf_key, signature)
+        check(out.returncode != 0, "verify-file refuses a key file whose line end is CRLF, not LF: " + (out.stderr + out.stdout).strip())
+        spec = importlib.util.spec_from_file_location("build_index", BUILDER)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        kept = temp / "kept-temp"
+        kept.mkdir()
+        class KeepTemp:
+            def __init__(self, *a, **k):
+                pass
+            def __enter__(self):
+                return kept
+            def __exit__(self, *a):
+                return False
+        real_tempfile = builder.tempfile
+        builder.tempfile = type("FakeTempfile", (), {"TemporaryDirectory": KeepTemp})
+        try:
+            builder.check_delegation(config, tool, builder.Problems())
+        finally:
+            builder.tempfile = real_tempfile
+        key_bytes = (kept / "index-key.pub").read_bytes()
+        check(key_bytes == made["index"][1].encode() + b"\n" and b"\r" not in key_bytes,
+              "build-index writes the key file as the key and exactly one LF, with no CR: " + repr(key_bytes))
 
         # A good build.
         site = temp / "site"
@@ -242,6 +274,22 @@ def main(tool):
         partial = archive(temp / "partial.olib", signed=False, absent="windows-x86_64").read_bytes()
         refused(dict(release, archive=dict(release["archive"], sha256=hashlib.sha256(partial).hexdigest(), size=len(partial))),
                 "leaves out the windows-x86_64 build", "an archive leaving out a build is refused as a submission", partial)
+        # Both archives below are left unsigned: oscairn-sign refuses to sign such a package (#507).
+        # A plugin ID with a space: `oscairn-sign verify` prints the ID as it is, so its `build`
+        # line has more words than a fixed count and the build was dropped from the report; with no
+        # `exportDownload` nothing else counts the builds, so the unsigned build was published.
+        spaced = archive(temp / "spaced.olib", plugin="com.example.bad id", package="com.example.organ", signed=False, build_signed=False).read_bytes()
+        (repo / "repository-config.json").write_text(json.dumps({k: v for k, v in config.items() if k != "exportDownload"}))
+        refused(dict(release, platforms=[], archive=dict(release["archive"], sha256=hashlib.sha256(spaced).hexdigest(), size=len(spaced))),
+                "holds a space or a control character", "an unsigned build whose plugin ID holds a space is refused", spaced)
+        (repo / "repository-config.json").write_text(json.dumps(config))
+        # A version holding a line break: the rest of the version, printed as it is, makes a build line
+        # of its own that names the publisher's key as the signer of a build nobody signed.
+        forged = archive(temp / "forged.olib", version=f"2.1.0 linux-arm64 {made['publisher'][0]}\nx", signed=False, build_signed=False).read_bytes()
+        (repo / "repository-config.json").write_text(json.dumps({k: v for k, v in config.items() if k != "exportDownload"}))
+        refused(dict(release, platforms=[], archive=dict(release["archive"], sha256=hashlib.sha256(forged).hexdigest(), size=len(forged))),
+                "holds a space or a control character", "a version that forges a build line is refused", forged)
+        (repo / "repository-config.json").write_text(json.dumps(config))
 
         # A package keeps its publisher, and publisher IDs do not nest: the owner of `io.github`
         # cannot publish a new release of `io.github.alice.synth`, whose releases come from

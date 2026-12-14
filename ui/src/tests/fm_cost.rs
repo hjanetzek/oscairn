@@ -39,7 +39,7 @@ pub(super) fn open() -> Cost {
     s.frame();
     s.ui.set_screen(7);
     let start = Instant::now();
-    let mut p = crate::params::Screen::new(&s.ui);
+    let mut p = crate::params::Screen::new(&s.ui).on_grid();
     p.open(2, "Synth");
     p.shown();
     sent(&mut p.out);
@@ -170,10 +170,7 @@ fn page_on_the_shell() -> Fixture {
     settle(&mut f);
     f.screen.ui.global::<crate::PlayState>().invoke_part_tapped(0);
     settle(&mut f);
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    shell::act(Action::Confirm(None)); // the chain
+    super::part_page::choose(&f.screen.ui.clone_strong(), "Insert effects…", "", &mut super::part_page::by_actions); // the chain
     settle(&mut f);
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Move { pane: None, by: 1 });
@@ -194,7 +191,7 @@ fn a_burst_of_drag_events_is_one_update_a_frame() {
     let mut f = page_on_the_shell();
     let ui = f.screen.ui.clone_strong();
     let g = ui.global::<crate::GridState>();
-    let tile = g.get_tiles().iter().position(|t| t.kind == 1).expect("a knob");
+    let tile = g.get_tiles().iter().position(|t| t.name == "Level 1").expect("an operator's level");
     g.invoke_grab(tile as i32, 0);
     f.screen.frame();
     f.drain();

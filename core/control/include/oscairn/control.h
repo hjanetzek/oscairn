@@ -417,6 +417,21 @@ namespace oscairn
         // still prepared, as opportunistic data let go first, when free memory allows. Empty: lets go of the
         // prepared one; preparing another or loading any other Performance does too.
         virtual bool preparePerformance(const std::string& directory) = 0;
+        // Several Performances prepared ahead at once (issue 475), the list the UI gives, nearest
+        // first: the first is the committed next entry as above, the rest are held as opportunistic
+        // data, the farthest given up first. The list is the neighbor set: an entry it does not name
+        // is no longer a neighbor and is let go, and an open takes the entry that matches it and lets
+        // the rest go. An entry that would not fit beside what is committed and held so far is not
+        // prepared, nor any after it. Returns, for each, whether it is held prepared. Default: one at a time.
+        virtual std::vector<bool> preparePerformances(const std::vector<std::string>& directories) {
+            std::vector<bool> held; for(const auto& d : directories) held.push_back(preparePerformance(d)); return held;
+        }
+        // Whether each Performance is warm (issue 475): held prepared above, or the open one, whose
+        // instances are resident while it plays. Only what an open would really reuse: a prepared
+        // entry read from a folder saved over since is not warm, and an open of it reads it again.
+        virtual std::vector<bool> performanceWarmth(const std::vector<std::string>& directories) const {
+            (void)directories; return std::vector<bool>(directories.size(), false);
+        }
         // The Performance's own details (format 3's info block, RFC 0021): saved with it, read
         // by the library. The ID is made on the first save and kept.
         // color: "#rrggbb", or empty for none; how lists and setlists show it.
@@ -508,7 +523,15 @@ namespace oscairn
         // whole archive's. Signatures that do not verify refuse the archive. license: its SPDX
         // expression; sourceUrl and sourceRevision: where its source is, the commit or tag (empty
         // when it names none; a plugin package under the GPL, LGPL or AGPL always does).
-        struct Archive { std::string id, name, kind; std::vector<LibraryItem> items; std::vector<Signer> code; Signer signer; std::string license, sourceUrl, sourceRevision; }; // items: kind, id, name
+        // A part of a package of format 4 (RFC 0050): its kind ("build", "assets", "library" or
+        // "licenses"), role ("required" or "optional"), ID, version and name (an assets or library
+        // part's), platform (a build part's), items (a library part's count), size (to download,
+        // where known) and installed (the bytes it installs). here: in the archive (an archive made
+        // for one device leaves out other platforms' builds, an export its optional parts).
+        struct PackagePartInfo { std::string kind, role, id = {}, version = {}, name = {}, platform = {}; uint32_t items = 0; uint64_t size = 0, installed = 0; bool here = true; };
+        // format: the archive's version (3, or 4 for a package with parts); release and parts: a
+        // format 4 package's own version and its parts, which installArchive's `optional` chooses from.
+        struct Archive { std::string id, name, kind; std::vector<LibraryItem> items; std::vector<Signer> code; Signer signer; std::string license, sourceUrl, sourceRevision; uint32_t format = 3; std::string release = {}; std::vector<PackagePartInfo> parts = {}; }; // items: kind, id, name
         virtual Archive archiveContents(const std::string& file) = 0;
         // Installs an archive, all of it or the chosen items (IDs), with the samples they use.
         // asLibrary: locked, under its name and its items' IDs; installing again puts back what
@@ -525,7 +548,14 @@ namespace oscairn
         // plugins was here already and kept (said in notes; not sent on its own). dependencies: a
         // repository install's packages it installed first because the package needs them, each ID and version.
         struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; };
-        virtual Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false) = 0;
+        // A format 4 package (RFC 0050) installs every required part (this device's builds), and
+        // the optional parts named in `optional` (their IDs), every one the archive holds when it
+        // is not given; its library parts go in as locked libraries unless !asLibrary. Its asset
+        // libraries are shared: one is installed only under the key that signed the package that
+        // first installed it, never downgraded, and the same ID and version with another listing is
+        // refused; a newer one here is kept. A part of a kind this device does not know refuses the
+        // whole package. A failure at any step leaves the device on what it had: an update is all or nothing.
+        virtual Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) = 0;
         struct InstalledLibrary { std::string id, name; uint32_t items = 0; };
         virtual std::vector<InstalledLibrary> libraries() = 0;
         virtual void uninstallLibrary(const std::string& library) = 0; // its items go; Performances keep their parts, copies, and samples
@@ -635,7 +665,7 @@ namespace oscairn
         // platform. exports: each ready-made archive (RFC 0031), its platform (empty for a package with no
         // builds) and its address under the repository's web address; none from a folder no web address is known for.
         struct RepositoryVersion { std::string version, channel, yanked, incompatible, sha256; uint64_t size = 0, installed = 0; std::vector<std::pair<std::string, uint64_t>> types; std::vector<std::pair<std::string, std::string>> dependencies; Withdrawal withdrawn;
-                                   std::vector<std::pair<std::string, std::string>> exports = {}; };
+                                   std::vector<std::pair<std::string, std::string>> exports = {}; std::vector<PackagePartInfo> parts = {}; }; // parts: a format 4 package's assets and library parts (RFC 0050)
         struct RepositoryPackage { std::string id, name, summary, license, publisher, publisherKey; std::vector<std::string> tags; std::vector<RepositoryVersion> versions; };
         // state: "running", "done" or "failed" (error says why). rootKey: the repository's root key
         // once read. name: this device's name for the repository read (repositories(), by the
@@ -646,7 +676,17 @@ namespace oscairn
         // package and version: what an install installed, and installed what installArchive returns.
         struct PackageJob { uint64_t id = 0; std::string state, error, repository, name, rootKey; uint64_t serial = 0; std::vector<RepositoryPackage> packages; std::string package, version; Installed installed; std::string claimedName; };
         virtual uint64_t listRepository(const std::string& source) = 0;
-        virtual uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false) = 0;
+        // optional (RFC 0050): the optional parts of a format 4 package to install, by ID; when not
+        // given, the choice remembered from its last install (a part new since then left out), or
+        // every one for a first install.
+        virtual uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false,
+                                               const std::optional<std::vector<std::string>>& optional = std::nullopt) = 0;
+        // An installed format 4 package's optional part (RFC 0050, packages.addPart and
+        // packages.removePart): added from the repository it came from, at its installed release,
+        // fetching only that part (a job, as installFromRepository's), or removed alone, its locked
+        // library going and the user's copies staying. The choice is remembered for updates.
+        virtual uint64_t addPackagePart(const std::string& id, const std::string& part) = 0;
+        virtual void removePackagePart(const std::string& id, const std::string& part) = 0;
         virtual PackageJob packageJob(uint64_t id) = 0;
         // The packages installed here (RFC 0031), each version once: its ID, version, kind
         // ("plugin", "asset" or "library") and the repository's address it came from. Each install
@@ -664,7 +704,10 @@ namespace oscairn
         // signed it, as each was last read (empty reason when not): said, never acted on, so the user
         // can remove or replace it; nothing removes or disables it. dependency: an asset library
         // installed only because a package needed it (RFC 0009), not by hand.
-        struct InstalledPackage { std::string id, version, kind, repository, sha256; std::vector<std::string> signers; bool otherBuild = false; Withdrawal withdrawn; bool dependency = false; std::string name = {}; }; // name: to show (a library's, a plugin package's product name)
+        // A format 4 package (RFC 0050) is kind "package", its version its release; parts: what it
+        // installed or holds (an asset library kept newer here counts), each with its role, and the
+        // optional ones chosen.
+        struct InstalledPackage { std::string id, version, kind, repository, sha256; std::vector<std::string> signers; bool otherBuild = false; Withdrawal withdrawn; bool dependency = false; std::string name = {}; std::vector<PackagePartInfo> parts = {}; }; // name: to show (a library's, a plugin package's product name)
         virtual std::vector<InstalledPackage> installedPackages() = 0;
         // What removing an installed package means, nothing changed (packages.removal). dependents:
         // what needs it, by kind: "library" (an installed library whose dependencies name it or
@@ -891,6 +934,10 @@ namespace oscairn
         virtual void setSceneScope( uint32_t scene, uint32_t scope ) = 0; // Scene::Kind bits
         // How selecting it moves there (parts.h): glide in milliseconds (at most a minute), curve, launch.
         virtual void setSceneTransition( uint32_t scene, uint32_t glide, Scene::Curve curve, Scene::Launch launch ) = 0;
+        // The tempo a scene sets when recalled (issue #471): none leaves the tempo alone; a value
+        // with `length` 0 is instant, over `length` seconds, or, when negative, over `-length`
+        // beats, along `curve`.
+        virtual void setSceneTempo( uint32_t scene, std::optional<double> tempo, double length, Transport::TempoCurve curve ) = 0;
         // The plugin parameters scenes never touch (a sample's tuning, a level set by ear); scenes
         // touch every other automatable one. One taken back gets its current value in every scene.
         virtual void setSceneUntouched( const std::vector<SceneParameter>& parameters ) = 0;
@@ -930,6 +977,11 @@ namespace oscairn
 
         virtual void setPlaying( bool playing ) = 0;
         virtual void setTempo( double bpm ) = 0;
+        // A tempo change that glides from the tempo now to `bpm` over `length` seconds (or, when
+        // `length` is negative, over `-length` beats), along `curve`. The transport moves the
+        // tempo sample by sample and carries the per-sample change to plugins in `tempo_inc`;
+        // with MIDI clock as the source the incoming clock wins and the ramp is off.
+        virtual void rampTempo( double bpm, double length, Transport::TempoCurve curve ) = 0;
         virtual void setClockSource( Transport::ClockSource source ) = 0;
         virtual Transport::ClockSource clockSource() const = 0;
         // RFC 0012 step 2: MIDI clock (24 a beat), Start, Stop, Continue and Song Position from the
@@ -1058,7 +1110,9 @@ namespace oscairn
         // The groups as set, with the part and editor page setControlView last gave and the positions: what a control surface the host drives reads.
         struct SurfaceView { std::vector<ControlGroup> groups; uint32_t part = 0; ScreenPage screen; GroupPositions positions; };
         // navigation: each Navigation key's total since the engine started (steps summed for a move, presses counted), so a client that reads now and then takes the difference
-        struct ControllerState { GroupPositions positions; std::string touched; uint64_t touches = 0; std::map<std::string, int64_t> navigation; bool operator==( const ControllerState& ) const = default; };
+        // waiting: each target an absolute control plays now that it has not picked up, and where the control sits (0 to 1 across the target's range), for a screen's hollow handle (#545)
+        struct Waiting { std::string control; Assignment target; double position = 0; bool operator==( const Waiting& ) const = default; };
+        struct ControllerState { GroupPositions positions; std::string touched; uint64_t touches = 0; std::map<std::string, int64_t> navigation; std::vector<Waiting> waiting; bool operator==( const ControllerState& ) const = default; };
         virtual ControllerState controllerState() const = 0;
         // The values controls and faders play, as they are now: each control's value, each part's
         // level and mute, the master. Cheap (no graph read), for clients showing them or sending
@@ -1127,6 +1181,11 @@ namespace oscairn
         virtual void recordDelete( uint32_t take ) = 0;
         virtual void recordRename( uint32_t take, const std::string& name ) = 0;
         virtual void recordPlay( uint32_t take ) = 0;
+        // A Settings-level option (issue #471): keep the current tempo when switching
+        // Performances, so a live set stays at one tempo. Saved in the engine's config; a
+        // Performance's own `transport.tempo` is the default when it is off.
+        virtual void setKeepTempo( bool keep ) = 0;
+        virtual bool keepTempo() const = 0;
     };
 
     // RFC 0011's target editor: target `target` of control `macro` starts (or ends) where its

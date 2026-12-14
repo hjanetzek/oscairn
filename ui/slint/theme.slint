@@ -23,6 +23,9 @@ export enum EdgeStyle { none, hairline, outlined }
 export enum DepthStyle { flat, soft }
 export enum SliderStyle { filled, line, cap }
 export enum TabStyle { folder, segmented }
+// Whether neighboring tabs sit apart (the theme's gap between them, a hairline each) or joined (no gap, one line
+// between neighbors), in a row, a column and a rail.
+export enum TabJoin { apart, joined }
 // Where two levels of tabs go on a screen: two strips (top), two columns at the left (side), or by the window's height (auto).
 export enum TabPlacement { auto, top, side }
 export enum MarkStyle { square, round }
@@ -46,6 +49,9 @@ export global Theme {
     in property <color> warning: #a78815;
     // The text that reads on the warning color (black on a bright one, as `on-accent` is for the accent).
     in property <color> on-warning: #000000;
+    // Where something differs from its reference: a parameter whose value differs from its reported default
+    // (`params.list` `defaultValue`, #511), a Performance with unsaved edits (#531). The accent, as the cursor's is.
+    in property <color> edited-mark: accent;
     // A wait the player expects (a Performance opening): its chip's fill and the text on it, the theme's attention color and
     // the text paired with it unless a theme restyles the chip.
     in property <color> loading-background: warning;
@@ -92,6 +98,7 @@ export global Theme {
     in property <SliderStyle> sliders: SliderStyle.line;
     in property <TabStyle> tabs: TabStyle.segmented;
     in property <TabPlacement> tab-placement: TabPlacement.auto;
+    in property <TabJoin> tab-join: TabJoin.apart;
     in property <MarkStyle> marks: MarkStyle.square;
     in property <SectionStyle> sections: SectionStyle.separate;
     in property <RowStyle> rows: RowStyle.left;
@@ -115,6 +122,11 @@ export global Theme {
     // Sizes with no theme property: touch targets (RFC 0019).
     out property <length> bar-height: 48px;
     out property <length> touch: 44px;
+    // A compact list's row (the generated parameter page's, the Library's): the body type and a tight padding and a half, not a
+    // touch target, where the device is navigated by knobs, a dial or a mouse (about twice the rows); a device whose primary input
+    // is touch (`touch-primary`, set once at startup from the profile) keeps the touch target.
+    in property <bool> touch-primary: false;
+    out property <length> list-row: touch-primary ? touch : body + 1.5 * pad-tight;
     // A row of dropdowns a quarter taller than a touch target (the Setlist's bar): this factor on it.
     out property <float> tall-row-scale: 1.25;
     out property <length> tall-row: touch * tall-row-scale;
@@ -187,6 +199,12 @@ export global Theme {
     out property <length> arc: 6px;
     // A row's color mark (6 wide, rounded by half) and the playing mark's width.
     out property <length> mark: 6px;
+    // The control popup (ui/slint/popup.slint): a card above every screen while a physical control moves, its
+    // fill, the ink on it and the bar's fill (its track is the sliders' own); its height is the touch target and
+    // its width the overlay's, as the other cards over a screen (the notice's panel).
+    out property <color> popup-fill: raised;
+    out property <color> popup-ink: text;
+    out property <color> popup-bar: accent;
     // Alphas of the theme's colors: a selected row's wash, a lit scene's, a track behind a fill, a dimmed part.
     out property <float> wash: 0.25;
     out property <float> wash-light: 0.17;
@@ -267,6 +285,19 @@ export global Theme {
     pure public function mark-radius(side: length) -> length {
         return marks == MarkStyle.round ? side / 2 : min(min(6px, side * 0.28), radius);
     }
+}
+
+// A pane of a two-pane screen (#531): it runs from the splitter (or the screen's edge) to the right edge and the
+// bottom. Its content keeps the theme's margin on every side; a bar docked to its bottom (`dock-bottom` high)
+// ignores that margin on the sides it touches: it spans the pane's full width from `dock-y` to the bottom, outside
+// the content area, so no scroll lane narrows it.
+export component Pane inherits Rectangle {
+    in property <length> dock-bottom: 0px;
+    out property <length> content-x: Theme.margin;
+    out property <length> content-y: Theme.margin;
+    out property <length> content-w: max(0px, root.width - 2 * Theme.margin);
+    out property <length> content-h: max(0px, root.height - root.dock-bottom - 2 * Theme.margin);
+    out property <length> dock-y: root.height - root.dock-bottom;
 }
 
 // A section: a card, a tile, a strip (drawSection). Separate: rounded, with the theme's edge.
@@ -406,29 +437,44 @@ export component Mark inherits Rectangle {
     }
 }
 
+// Where something differs from its reference (a parameter's default, #511; a Performance's unsaved edits, #531):
+// one small accent asterisk, at no other size. No text. The glyph is the background, so it reads on the accent.
+export component EditedMark inherits Rectangle {
+    background: Theme.edited-mark;
+    Text {
+        text: "*";
+        color: Theme.background;
+        font-size: Theme.small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 // A slider's thumb or a knob's disc by the slider style (drawLinearSlider, drawRotarySlider):
 // filled, an accent disc; line, a light disc; cap, a short bar across the track. `size` is the
-// thumb's diameter; `upright` turns a cap across a vertical track.
+// thumb's diameter; `upright` turns a cap across a vertical track. `hollow` is the one handle style for where a
+// physical control sits while it waits to pick the value up: the same shape, its outline alone in the text's color (#545).
 export component Thumb inherits Rectangle {
     in property <length> size: 16px;
     in property <bool> upright;
     in property <bool> bar-cap: true; // a cap thumb is a bar (sliders); a knob's disc stays round
+    in property <bool> hollow;
     property <bool> cap: Theme.sliders == SliderStyle.cap && root.bar-cap;
     property <length> w: root.cap ? (root.upright ? root.size * 1.375 : root.size * 0.625) : root.size;
     property <length> h: root.cap ? (root.upright ? root.size * 0.625 : root.size * 1.125) : root.size;
     property <length> corner: root.cap ? min(2px, Theme.radius) : root.size / 2;
     width: root.w;
     height: root.h;
-    if Theme.depth == DepthStyle.soft && Theme.sliders != SliderStyle.filled: Rectangle {
+    if Theme.depth == DepthStyle.soft && Theme.sliders != SliderStyle.filled && !root.hollow: Rectangle {
         y: 1px;
         border-radius: root.corner;
         background: Theme.thumb-shadow;
     }
     Rectangle {
         border-radius: root.corner;
-        background: Theme.sliders == SliderStyle.filled ? Theme.accent : #ffffff;
-        border-width: Theme.sliders == SliderStyle.filled ? 0px : Theme.hair;
-        border-color: Theme.thumb-edge;
+        background: root.hollow ? transparent : Theme.sliders == SliderStyle.filled ? Theme.accent : #ffffff;
+        border-width: root.hollow ? Theme.cursor-width : Theme.sliders == SliderStyle.filled ? 0px : Theme.hair;
+        border-color: root.hollow ? Theme.text : Theme.thumb-edge;
     }
 }
 
@@ -456,14 +502,32 @@ component TabShape inherits Rectangle {
     in property <bool> selected;
     in property <bool> cursor;
     in property <bool> vertical;
+    // A cell of a bar docked flush to a pane's edge (HTabs' `fill`): joined and segmented whatever the theme's tab
+    // style, each cell the bar's whole height, a line between neighbors, the selected one filled.
+    in property <bool> docked;
     // How far the box goes past the edge the tab's own part ends at: a vertical folder's selected piece reaches over it,
     // to the page it opens, and the ring stays round the tab's own part.
     in property <length> reach;
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
+    property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <length> inset: Theme.tab-pad;
-    // A folder's unselected tab sits back from the edge the selected one reaches.
-    property <length> back: 4px;
-    if root.segmented && root.selected && Theme.depth == DepthStyle.soft: Rectangle {
+    // A folder's unselected tab sits back from the edge the selected one reaches; joined, the column is one piece (the
+    // decided look, shots/part-edit tabs-vertical-v4.png).
+    property <length> back: root.joined ? 0px : 4px;
+    if root.docked: Rectangle {
+        background: root.selected ? Theme.tab-on : Theme.tab-off;
+    }
+    if root.docked && !root.selected: Rectangle {
+        x: 0px;
+        width: Theme.hair;
+        background: Theme.rule;
+    }
+    if root.docked && !root.selected: Rectangle {
+        y: 0px;
+        height: Theme.hair;
+        background: Theme.rule;
+    }
+    if root.segmented && root.selected && Theme.depth == DepthStyle.soft && !root.docked: Rectangle {
         x: root.inset;
         y: root.inset + 1px;
         width: parent.width - 2 * root.inset;
@@ -471,7 +535,7 @@ component TabShape inherits Rectangle {
         border-radius: Theme.inner(root.inset);
         background: Theme.shadow;
     }
-    if root.segmented && root.selected: Rectangle {
+    if root.segmented && root.selected && !root.docked: Rectangle {
         x: root.inset;
         y: root.inset;
         width: parent.width - 2 * root.inset;
@@ -480,12 +544,21 @@ component TabShape inherits Rectangle {
         background: Theme.tab-on;
     }
     // A row's folder tab is the whole box, selected or not: the row's height, on its rule (the row's gap is between them, HTabs).
-    if !root.segmented && !root.vertical: Rectangle {
+    if !root.segmented && !root.vertical && !root.docked: Rectangle {
         border-top-left-radius: Theme.corner;
         border-top-right-radius: Theme.corner;
         background: root.selected ? Theme.tab-on : Theme.tab-off;
-        border-width: root.selected ? 0px : Theme.hair;
+        // Apart: the tab's own hairline all round. Joined: no border of its own, and a line at its left edge, so the
+        // line it shares with the tab before it is one line, not two side by side.
+        border-width: root.selected || root.joined ? 0px : Theme.hair;
         border-color: Theme.rule;
+    }
+    if root.joined && !root.segmented && !root.vertical && !root.selected && !root.docked: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: Theme.hair;
+        height: parent.height;
+        background: Theme.rule;
     }
     // A column's folder tab is the whole box, selected or not (the column's gap is between them, VTabs, Rail): the
     // selected one reaches the rule and the page past it, the others stopping short of it at the rule's side.
@@ -497,8 +570,15 @@ component TabShape inherits Rectangle {
         border-top-left-radius: Theme.inner(root.inset);
         border-bottom-left-radius: Theme.inner(root.inset);
         background: root.selected ? Theme.tab-on : Theme.tab-off;
-        border-width: root.selected ? 0px : Theme.hair;
+        border-width: root.selected || root.joined ? 0px : Theme.hair;
         border-color: Theme.rule;
+    }
+    if root.joined && !root.segmented && root.vertical && !root.selected: Rectangle {
+        x: root.inset + root.back;
+        y: 0px;
+        width: parent.width - root.reach - Theme.hair - self.x;
+        height: Theme.hair;
+        background: Theme.rule;
     }
     Cursor {
         x: 0px;
@@ -515,6 +595,8 @@ component TabItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> cursor;
     in property <bool> vertical;
+    // A row's tab that takes its share of a docked bar's width (HTabs' `fill`).
+    in property <bool> fill;
     // The tab the strip keeps in view (the cursor's, else the selected one).
     in property <bool> active;
     callback clicked();
@@ -524,7 +606,7 @@ component TabItem inherits Rectangle {
     // shrinks to 70% of the type and is then cut (FitText).
     preferred-width: min(Theme.touch * 4.5, max(Theme.touch, probe.preferred-width + 2 * (Theme.pad-wide + Theme.tab-pad)));
     min-width: self.vertical ? 0px : self.preferred-width;
-    max-width: self.vertical ? 100000px : self.preferred-width;
+    max-width: self.vertical || self.fill ? 100000px : self.preferred-width;
     changed active => { if self.active { root.reveal(); } }
     changed x => { if self.active { root.reveal(); } }
     changed y => { if self.active { root.reveal(); } }
@@ -543,6 +625,7 @@ component TabItem inherits Rectangle {
         selected: root.selected;
         cursor: root.cursor;
         vertical: root.vertical;
+        docked: root.fill;
     }
     FitText {
         x: root.inset + Theme.pad-wide;
@@ -619,13 +702,16 @@ component HTabs inherits Rectangle {
     in property <int> current;
     in property <int> cursor;
     in property <string> empty-name;
+    // The tabs share the row's whole width (a bar docked along a pane's edge), as long as they fit.
+    in property <bool> fill;
     callback picked(int);
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
+    property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <int> keep: root.cursor >= 0 ? root.cursor : root.current;
     property <length> more: Theme.touch * 0.6;
     // A row whose whole names do not fit shows what they share once and each tab what differs.
     property <bool> short: root.heading != "" && root.labels.length == root.names.length && whole.preferred-width > root.width + 0.5px;
-    property <length> content: row.preferred-width;
+    property <length> content: root.fill ? max(root.width, row.preferred-width) : row.preferred-width;
     out property <bool> over: root.content > root.width + 0.5px;
     // How wide the row of tabs is by itself, for a screen that puts something beside it.
     out property <length> natural: whole.preferred-width;
@@ -648,13 +734,14 @@ component HTabs inherits Rectangle {
         width: self.preferred-width;
         height: 0px;
         alignment: start;
-        spacing: root.segmented ? 0px : Theme.gap;
+        spacing: root.segmented || root.joined ? 0px : Theme.gap;
         for name in root.names: TabItem {
             text: name == "" ? root.empty-name : name;
         }
     }
-    if !root.segmented: Rectangle {
-        y: parent.height - Theme.hair;
+    // The rule the row's tabs stand on; a docked bar's is along its top, the side facing the page.
+    if !root.segmented || root.fill: Rectangle {
+        y: root.fill ? 0px : parent.height - Theme.hair;
         height: Theme.hair;
         background: Theme.rule;
     }
@@ -663,7 +750,7 @@ component HTabs inherits Rectangle {
         height: parent.height;
         content-width: root.content;
         interactive: root.over;
-        if root.segmented: Rectangle {
+        if root.segmented && !root.fill: Rectangle {
             x: 0px;
             width: root.content;
             height: parent.height;
@@ -672,14 +759,16 @@ component HTabs inherits Rectangle {
         }
         row := HorizontalLayout {
             x: 0px;
-            width: self.preferred-width;
+            width: root.fill ? root.content : self.preferred-width;
             height: parent.height;
-            alignment: start;
-            spacing: root.segmented ? 0px : Theme.gap;
+            alignment: root.fill ? stretch : start;
+            spacing: root.segmented || root.joined || root.fill ? 0px : Theme.gap;
             if root.short: TabHeading {
                 text: root.heading;
             }
             for name[i] in root.names: TabItem {
+                fill: root.fill;
+                horizontal-stretch: root.fill ? 1 : 0;
                 text: root.short ? root.labels[i].short : name == "" ? root.empty-name : name;
                 selected: i == root.current;
                 cursor: i == root.cursor;
@@ -714,9 +803,10 @@ component VTabs inherits Rectangle {
     in property <length> item;
     callback picked(int);
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
+    property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <int> keep: root.cursor >= 0 ? root.cursor : root.current;
     property <length> more: Theme.touch * 0.6;
-    property <length> gap: root.segmented ? 0px : Theme.gap;
+    property <length> gap: root.segmented || root.joined ? 0px : Theme.gap;
     property <length> content: root.names.length * root.item + max(0, root.names.length - 1) * root.gap;
     out property <bool> over: root.content > root.height + 0.5px;
     function settle() {
@@ -754,7 +844,7 @@ component VTabs inherits Rectangle {
             width: parent.width;
             height: root.content;
             alignment: start;
-            spacing: root.segmented ? 0px : Theme.gap;
+            spacing: root.segmented || root.joined ? 0px : Theme.gap;
             for name[i] in root.names: TabItem {
                 vertical: true;
                 min-height: root.item;
@@ -904,12 +994,13 @@ component Rail inherits Rectangle {
     in property <length> reach;
     callback picked(int);
     property <bool> segmented: Theme.tabs == TabStyle.segmented;
+    property <bool> joined: Theme.tab-join == TabJoin.joined;
     property <length> over-edge: root.segmented ? 0px : root.reach;
     property <int> keep: root.cursor >= 0 ? root.cursor : root.current;
     property <length> more: Theme.touch * 0.6;
     out property <length> head: root.heading == "" ? 0px : Theme.small * 2;
     out property <length> room: max(0px, root.height - root.head);
-    property <length> gap: root.segmented ? 0px : Theme.gap;
+    property <length> gap: root.segmented || root.joined ? 0px : Theme.gap;
     out property <length> item: max(Theme.touch, max(0px, root.room - max(0, root.labels.length - 1) * root.gap) / max(1, root.labels.length));
     property <length> content: root.labels.length * root.item + max(0, root.labels.length - 1) * root.gap;
     out property <bool> over: root.content > root.room + 0.5px;
@@ -1017,6 +1108,7 @@ export component TabBar inherits Rectangle {
     in property <length> reach;
     in property <length> item: Theme.touch;
     in property <string> empty-name: "General";
+    in property <bool> fill;
     callback picked(int);
     // A rail says how much of the small type its labels got (1, or down to 0.7).
     callback fitted(float);
@@ -1032,6 +1124,7 @@ export component TabBar inherits Rectangle {
         current: root.current;
         cursor: root.cursor;
         empty-name: root.empty-name;
+        fill: root.fill;
         picked(i) => { root.picked(i); }
     }
     if root.vertical && !root.rail: VTabs {
@@ -1075,6 +1168,9 @@ export component TabPages inherits Rectangle {
     in property <int> tab;
     in property <int> tab-cursor: -1;
     in property <length> reserve;
+    // The pages are tabs along the bottom, docked flush (the Pane rule): a host page's (the PART page's, #531), shorter
+    // than a row on top and sharing the whole width. Its pages only: a page of it has no tabs.
+    in property <bool> bottom;
     callback page-picked(int);
     callback tab-picked(int);
     // How much of the small type each rail's labels got: 1, or down to 0.7 (a rail the labels of which do not fit across).
@@ -1107,8 +1203,11 @@ export component TabPages inherits Rectangle {
     }
     property <length> rails: (root.has-pages ? root.rail : 0px) + (root.has-tabs ? root.rail : 0px) + (root.has-pages && root.has-tabs ? Theme.gap : 0px);
     property <length> rows: (root.has-pages ? Theme.touch + Theme.gap : 0px) + (root.has-tabs ? Theme.touch + Theme.gap : 0px);
-    // The content's room in each placement, and the one that has more of it.
-    property <length> side-x: root.rails > 0px ? root.rails + Theme.margin : Theme.margin;
+    // The content's room in each placement, and the one that has more of it. A rail's selected tab reaches a margin
+    // past its edge (Rail's `reach`), so the content leaves a margin after the rails as well: the theme's margin
+    // between side-by-side areas, as the Library's sidebar and the Part's list leave it, and the selected tab does not
+    // touch the content.
+    property <length> side-x: root.rails > 0px ? root.rails + 2 * Theme.margin : Theme.margin;
     property <length> side-w: max(0px, root.width - root.side-x - Theme.margin);
     property <length> side-h: max(0px, root.height - 2 * Theme.margin - root.reserve);
     property <length> top-w: max(0px, root.width - 2 * Theme.margin);
@@ -1120,17 +1219,19 @@ export component TabPages inherits Rectangle {
     out property <float> side-area: root.base-side-w / 1px * (root.side-h / 1px);
     out property <float> top-area: root.top-w / 1px * (root.top-h / 1px);
     // 0 two strips, 1 two rails.
-    out property <int> mode: Theme.tab-placement == TabPlacement.top ? 0 : Theme.tab-placement == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
+    out property <int> mode: root.bottom ? 0 : Theme.tab-placement == TabPlacement.top ? 0 : Theme.tab-placement == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
     property <bool> side: root.mode == 1;
+    out property <length> bottom-h: root.bottom && root.has-pages ? Theme.touch * 0.77 : 0px;
     out property <length> content-x: root.side ? root.side-x : Theme.margin;
-    out property <length> content-y: root.side ? Theme.margin : Theme.margin + root.rows;
+    out property <length> content-y: root.side || root.bottom ? Theme.margin : Theme.margin + root.rows;
     out property <length> content-width: root.side ? root.side-w : root.top-w;
-    out property <length> content-height: root.side ? root.side-h : root.top-h;
+    out property <length> content-height: root.side ? root.side-h : root.bottom ? max(0px, root.height - 2 * Theme.margin - root.reserve - root.bottom-h) : root.top-h;
     if root.has-pages: TabBar {
-        x: root.side ? 0px : Theme.margin;
-        y: root.side ? 0px : Theme.margin;
-        width: root.side ? root.rail : root.width - 2 * Theme.margin;
-        height: root.side ? root.height : Theme.touch;
+        x: root.side || root.bottom ? 0px : Theme.margin;
+        y: root.bottom ? root.height - root.bottom-h : root.side ? 0px : Theme.margin;
+        width: root.side ? root.rail : root.bottom ? root.width : root.width - 2 * Theme.margin;
+        height: root.side ? root.height : root.bottom ? root.bottom-h : Theme.touch;
+        fill: root.bottom;
         rail: root.side;
         reach: root.has-tabs ? Theme.gap : Theme.margin;
         names: root.pages;
@@ -1201,6 +1302,11 @@ export component SliderBar inherits Rectangle {
     in property <bool> upright;
     in property <bool> from-top;
     in property <bool> lit;
+    // Where a physical control waiting to pick the value up sits, on the value's scale (-1: none): a hollow thumb (#545).
+    in property <float> ghost: -1;
+    // The fill's colors: the accent, or an operator's where a view's controls follow the operator in front.
+    in property <color> ink: Theme.accent;
+    in property <color> ink-dim: Theme.accent-dim;
     property <length> cross: upright ? self.width : self.height;
     // The track: 4 px (line), 3 (cap); filled, a quarter of the box's width, at most 6.
     property <length> thick: Theme.sliders == SliderStyle.cap ? 3px : Theme.sliders == SliderStyle.line ? 4px : min(6px, self.cross * 0.25);
@@ -1222,7 +1328,7 @@ export component SliderBar inherits Rectangle {
         width: upright ? root.thick : (root.b - root.a) * root.along;
         height: upright ? (root.b - root.a) * root.along : root.thick;
         border-radius: root.thick / 2;
-        background: root.lit ? Theme.accent : Theme.accent-dim;
+        background: root.lit ? root.ink : root.ink-dim;
     }
     // A centered range's middle.
     if root.bipolar && root.high < 0: Rectangle {
@@ -1237,6 +1343,15 @@ export component SliderBar inherits Rectangle {
         upright: root.upright;
         x: upright ? (parent.width - self.width) / 2 : v * root.along - self.width / 2;
         y: upright ? (1 - v) * root.along - self.height / 2 : (parent.height - self.height) / 2;
+    }
+    // Over the value's thumb, so it shows where the two overlap.
+    if root.ghost >= 0: Thumb {
+        property <float> v: root.from-top ? 1 - root.ghost : root.ghost;
+        size: Theme.thumb;
+        upright: root.upright;
+        hollow: true;
+        x: upright ? (parent.width - self.width) / 2 : self.v * root.along - self.width / 2;
+        y: upright ? (1 - self.v) * root.along - self.height / 2 : (parent.height - self.height) / 2;
     }
 }
 

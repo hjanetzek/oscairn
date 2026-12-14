@@ -26,11 +26,74 @@ extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, _app: &AnyObject) -
 extern "C" fn open_settings(_this: &AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
     // From the event loop, not inside AppKit's menu handling: the window is made there.
     let _ = slint::invoke_from_event_loop(|| {
-        crate::settings_window::open();
+        // Single-window mode: Settings is a screen in the one window.
+        if !crate::windows::open_app("oscairn.settings") {
+            crate::shell::go_in(0, crate::shell::Screen::Settings);
+        }
     });
 }
 
-/// The app menu's "Settings…" (Command-comma), after About and its separator: the Settings window. The delegate the winit
+extern "C" fn open_window(_this: &AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    // SAFETY: the sender is the menu item whose action this is.
+    let tag: isize = if sender.is_null() { -1 } else { unsafe { msg_send![sender, tag] } };
+    let _ = slint::invoke_from_event_loop(move || {
+        match WINDOW_MENU.get(tag as usize) {
+            Some((_, None)) => {
+                crate::windows::front_home();
+            }
+            Some((_, Some(app))) => {
+                crate::windows::open_app(app);
+            }
+            None => {}
+        }
+    });
+}
+
+/// The Window menu's items in multi-window mode: Home's window and each app's (Settings is the app menu's).
+const WINDOW_MENU: [(&std::ffi::CStr, Option<&str>); 5] =
+    [(c"Home", None), (c"Performance", Some("oscairn.performance")), (c"Library", Some("oscairn.library")), (c"Setlist", Some("oscairn.setlist")), (c"Recordings", Some("oscairn.recordings"))];
+
+/// Adds an action of `imp`'s to the delegate's class; false if it could not be added and is not there.
+unsafe fn add_action(delegate: *mut AnyObject, sel: Sel, imp: extern "C" fn(&AnyObject, Sel, *mut AnyObject)) -> bool {
+    let class = (*delegate).class();
+    let imp: unsafe extern "C" fn() = std::mem::transmute(imp);
+    objc2::ffi::class_addMethod(class as *const _ as *mut _, sel.as_ptr(), Some(imp), c"v@:@".as_ptr()) || class.responds_to(sel)
+}
+
+unsafe fn ns_string(text: &std::ffi::CStr) -> *mut AnyObject {
+    msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()]
+}
+
+/// Multi-window mode: a Window menu (AppKit's own, which lists the open windows too) with Minimize and each window to open
+/// or bring forward.
+unsafe fn add_window_menu(app: *mut AnyObject, delegate: *mut AnyObject, main: *mut AnyObject) -> bool {
+    if !add_action(delegate, sel!(openWindow:), open_window) {
+        return false;
+    }
+    let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+    let menu: *mut AnyObject = msg_send![menu, initWithTitle: ns_string(c"Window")];
+    let minimize: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+    let minimize: *mut AnyObject = msg_send![minimize, initWithTitle: ns_string(c"Minimize"), action: sel!(performMiniaturize:), keyEquivalent: ns_string(c"m")];
+    let _: () = msg_send![menu, addItem: minimize];
+    let separator: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+    let _: () = msg_send![menu, addItem: separator];
+    for (i, (title, _)) in WINDOW_MENU.iter().enumerate() {
+        let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+        let item: *mut AnyObject = msg_send![item, initWithTitle: ns_string(title), action: sel!(openWindow:), keyEquivalent: ns_string(c"")];
+        let _: () = msg_send![item, setTarget: delegate];
+        let _: () = msg_send![item, setTag: i as isize];
+        let _: () = msg_send![menu, addItem: item];
+    }
+    let holder: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+    let holder: *mut AnyObject = msg_send![holder, initWithTitle: ns_string(c"Window"), action: None::<Sel>, keyEquivalent: ns_string(c"")];
+    let _: () = msg_send![holder, setSubmenu: menu];
+    let _: () = msg_send![main, addItem: holder];
+    let _: () = msg_send![app, setWindowsMenu: menu];
+    true
+}
+
+/// The app menu's "Settings…" (Command-comma), after About and its separator: the Settings window; in multi-window mode also
+/// the Window menu (`add_window_menu`). The delegate the winit
 /// event loop made takes the action; false until the menu and the delegate are there.
 pub fn install_menu() -> bool {
     // SAFETY: AppKit's shared application, its main menu and delegate on the main thread (a Slint timer's); the method added has
@@ -66,6 +129,9 @@ pub fn install_menu() -> bool {
         // Command is the key equivalent's default modifier.
         let _: () = msg_send![app_menu, insertItem: item, atIndex: 2isize];
         let _: () = msg_send![app_menu, insertItem: separator, atIndex: 3isize];
+        if crate::windows::multi() {
+            add_window_menu(app, delegate, menu);
+        }
         true
     }
 }

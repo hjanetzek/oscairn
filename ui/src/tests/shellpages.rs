@@ -54,13 +54,9 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
         f.reply(&r, json!({"result": result}));
     };
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
-    assert_eq!(ui.get_screen(), 4);
-    // The last view of the Part list: Name, Remove part (the list scrolls the row the cursor needs; Sound and Insert effects are the ones before).
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    assert_eq!(ui.global::<crate::PartState>().get_rows().iter().find(|r| r.cursor).map(|r| r.label.to_string()).as_deref(), Some("Insert effects"), "the cursor is on it");
-    shell::act(Action::Confirm(None));
+    assert_eq!(ui.get_screen(), 7, "the PART page");
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!((ui.get_screen(), title(&ui)), (5, "Keys › Insert effects".to_string()));
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
     // Chorus, then its Parameters.
@@ -70,43 +66,39 @@ fn part_to_chain_parameters_and_sounds_on_the_shell() {
     assert_eq!(rows(&ui)[0].0, "Parameters");
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Confirm(None));
-    assert_eq!((ui.get_screen(), title(&ui)), (7, "Keys › Insert effects › Chorus".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys › Chorus".to_string()));
     let r = next(&mut f, "params.list");
     assert_eq!(r["params"], json!({"node": 2}));
     f.reply(&r, json!({"result": super::pages::param_list()}));
     let r = next(&mut f, "params.get");
     f.reply(&r, json!({"result": {"values": [{"node": 2, "param": 1, "value": 0.25}]}}));
-    // The filter by name (Cutoff, Resonance, Type) is one run, in the filter's order: Type first.
-    assert_eq!(tiles(&ui).iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Type", "Cutoff", "Resonance", "Bypass"]);
+    // A plugin without a layout file: the compact list, a row each in the plugin's priority order (#509).
+    assert_eq!(tiles(&ui).iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Resonance", "Cutoff", "Type", "Bypass"]);
     // A change from the engine shows (the shell subscribed to params.changed on opening).
     f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "params.changed", "params": {"changes": [{"node": 2, "param": 1, "kind": "value", "value": 0.5}]}})));
     f.pump();
     std::thread::sleep(Duration::from_millis(30)); // shown a frame later (changes within a frame are one update)
     f.screen.frame();
-    assert_eq!(tiles(&ui)[2], ("Resonance".to_string(), "0.5".to_string()));
+    assert_eq!(tiles(&ui)[0], ("Resonance".to_string(), "0.5".to_string()));
     // Cancel: back to the chain, and params.changed let go.
     shell::act(Action::Cancel(None)); // the cursor was never put on a tile: back at once
     assert_eq!(ui.get_screen(), 5);
     let r = next(&mut f, "unsubscribe");
     assert_eq!((r["method"].as_str(), r["params"]["topics"][0].as_str()), (Some("unsubscribe"), Some("params.changed")));
     f.reply(&r, json!({"result": {}}));
-    // The chain (its cursor went with the screen): its actions close, then it goes back to the Part screen.
+    // The chain (its cursor went with the screen): its actions close, then it goes back to the PART page.
     shell::act(Action::Cancel(None));
     shell::act(Action::Cancel(None));
-    assert_eq!(ui.get_screen(), 4);
-    // Sound: four rows up from the last, which turns the view back.
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -4 });
-    assert!(rows(&ui).iter().any(|r| r.0 == "Sound"));
-    shell::act(Action::Confirm(None));
+    assert_eq!(ui.get_screen(), 7);
+    // Sound: its Load sound.
+    super::part_page::choose(&ui, "Load sound…", "", &mut super::part_page::by_actions);
     assert_eq!((ui.get_screen(), title(&ui)), (6, "Keys › Sound".to_string()));
     let r = next(&mut f, "library.query");
     assert_eq!(r["params"], json!({"kind": "sound", "limit": 1000}));
     f.reply(&r, json!({"result": {"items": [{"id": "s1", "name": "Warm Rhodes"}], "total": 1}}));
     assert_eq!(rows(&ui).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["Search", "Filters", "Warm Rhodes"]);
     shell::act(Action::Cancel(None));
-    assert_eq!(ui.get_screen(), 4);
+    assert_eq!(ui.get_screen(), 7);
 }
 
 // The FM page's burst of params.text (one per operator value, a hundred and more) goes out while the engine is not
@@ -154,10 +146,7 @@ fn the_fm_page_opened_from_the_shell_keeps_the_connection() {
     settle(&mut f, "");
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
     settle(&mut f, "");
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    shell::act(Action::Confirm(None)); // the chain
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions); // the chain
     settle(&mut f, "");
     shell::act(Action::Move { pane: None, by: 1 });
     shell::act(Action::Move { pane: None, by: 1 });
@@ -247,13 +236,8 @@ fn a_session_resync_reads_the_page_values_again() {
     settle(&mut f); // Play's data: its parts, so the tap finds one
     ui.global::<crate::PlayState>().invoke_part_tapped(0); // Performance: Play's Part
     settle(&mut f);
-    assert_eq!(ui.get_screen(), 4);
-    // The last view of the Part list: Name, Remove part (the list scrolls the row the cursor needs; Sound and Insert effects are the ones before).
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    assert_eq!(ui.global::<crate::PartState>().get_rows().iter().find(|r| r.cursor).map(|r| r.label.to_string()).as_deref(), Some("Insert effects"), "the cursor is on it");
-    shell::act(Action::Confirm(None)); // the chain opens
+    assert_eq!(ui.get_screen(), 7, "the PART page");
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions); // the chain opens
     settle(&mut f);
     assert_eq!((ui.get_screen(), title(&ui)), (5, "Keys › Insert effects".to_string()));
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
@@ -268,8 +252,8 @@ fn a_session_resync_reads_the_page_values_again() {
     shell::act(Action::Move { pane: None, by: 1 }); // the first move shows the cursor, on Parameters
     shell::act(Action::Confirm(None));
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (7, "Keys › Insert effects › Chorus".to_string()));
-    assert_eq!(tiles(&ui)[2], ("Resonance".to_string(), "0.25".to_string()));
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys › Chorus".to_string()));
+    assert_eq!(tiles(&ui)[0], ("Resonance".to_string(), "0.25".to_string()));
     // A `session.resync` (the engine's parameter-change history wrapped, or a pending command dropped:
     // docs/control-protocol.md) means the page's values may be stale: it reads them again, as an Undo
     // does, in requests of at most 128, and the page shows what came back.
@@ -311,7 +295,7 @@ let mut asked: Vec<usize> = Vec::new();
     assert!(!asked.is_empty(), "a session.resync with the page shown asked for its values again: nothing came");
     let shown: usize = super::pages::param_list()["parameters"].as_array().unwrap().iter().filter(|p| p["flags"].as_u64().unwrap_or(0) & 4 == 0).count(); // FLAG_HIDDEN
     assert_eq!(asked.iter().sum::<usize>(), shown, "every parameter of the page asked again");
-    assert_eq!(tiles(&ui)[2], ("Resonance".to_string(), "0.75".to_string()), "the value read again is shown");
+    assert_eq!(tiles(&ui)[0], ("Resonance".to_string(), "0.75".to_string()), "the value read again is shown");
     // Back on the chain (the page gone, params.changed let go): a resync asks nothing.
     shell::act(Action::Cancel(None));
     settle(&mut f);
@@ -359,12 +343,8 @@ fn the_parameter_pages_at_rest_cost_no_request_and_no_frame() {
         f.reply(&r, json!({"result": result}));
     };
     ui.global::<crate::PlayState>().invoke_part_tapped(0);
-    assert_eq!(ui.get_screen(), 4);
-    shell::act(Action::End(1));
-    shell::act(Action::End(1));
-    shell::act(Action::Move { pane: None, by: -3 });
-    assert_eq!(ui.global::<crate::PartState>().get_rows().iter().find(|r| r.cursor).map(|r| r.label.to_string()).as_deref(), Some("Insert effects"), "the cursor is on it");
-    shell::act(Action::Confirm(None));
+    assert_eq!(ui.get_screen(), 7, "the PART page");
+    super::part_page::choose(&ui, "Insert effects…", "", &mut super::part_page::by_actions);
     assert_eq!(ui.get_screen(), 5);
     assert_eq!(rows(&ui)[1].0, "1. Chorus");
     // Chorus, then its Parameters.

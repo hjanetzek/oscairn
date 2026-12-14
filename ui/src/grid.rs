@@ -18,9 +18,11 @@ const MAX_LISTED: usize = 64;
 /// Sizes in the shell's logical pixels, the JUCE grid's in touch mode (RFC 0019: a control 44 high).
 /// The gap between sections when they are apart; a theme whose sections join has none (`theme::section_gap`).
 pub const SECTION_GAP: f32 = 6.;
-const TILE: f32 = 84.;
-const KNOB_EXTRA: f32 = 36.;
-const HEADING: f32 = 30.;
+pub const TILE: f32 = 84.;
+pub const KNOB_EXTRA: f32 = 36.;
+pub const HEADING: f32 = 30.;
+/// A control on one line (a tile's `line`): a touch target high, the control inside it by the tight paddings.
+pub const LINE: f32 = TOUCH;
 /// The views' heights in touch mode (ParameterGrid.cpp build): envelope, LFO, filter, key map. The FM operator
 /// view has no fixed one: it is the top pane of a master and detail block that fills the area.
 const ENVELOPE: f32 = 180.;
@@ -149,11 +151,16 @@ pub enum Control {
     Range = 5,
     /// Read only: the value's text alone.
     Value = 6,
-    // shortcut: no params.list field selects these two yet (RFC 0042, draft 6); Play's slider row will.
+    // shortcut: no params.list field selects the upright slider yet (RFC 0042, draft 6); Play's slider row will.
     #[allow(dead_code)]
     VSlider = 7,
-    #[allow(dead_code)]
+    /// An organ's drawbar: upright, pulled down for more (a layout file's `drawbar`, #545).
     Drawbar = 8,
+    /// A whole-number value with a minus and a plus button and its value between (a layout file's `stepper`, #531).
+    Stepper = 9,
+    /// A two-valued parameter as one button: its text, or an icon, lit while on; a press flips it (a layout file's
+    /// `button`, #531: an action whose press sets it, or a toggle such as a part's power).
+    Button = 10,
 }
 
 /// Off and On (or 0 and 1, a plugin without names for them): a switch, not two buttons.
@@ -172,6 +179,9 @@ pub fn control(p: &Param, labels: &[String], params: &[Param]) -> Control {
     let c = match p.widget.as_str() {
         "knob" => Control::Knob,
         "slider" => Control::Slider,
+        "drawbar" => Control::Drawbar,
+        "stepper" if p.stepped => Control::Stepper,
+        "button" if p.stepped => Control::Button,
         "buttons" if count <= 8 => Control::Buttons,
         "buttons" | "list" if count <= MAX_LISTED => Control::List,
         "buttons" | "list" => Control::Slider,
@@ -218,6 +228,9 @@ pub struct Tile {
     pub linked: bool,
     /// A compact control of a master's detail (`compact_height`): smaller than a tile, for a dense row.
     pub compact: bool,
+    /// A layout's control on one line (`LINE` high): its name at the left and the control beside it, where the page's
+    /// rows would not fit the view as tiles.
+    pub line: bool,
     /// The envelope stage the control moves, which names it and says how its value reads, where the tile is one of a
     /// master's Time or Level rows.
     pub stage: Option<Stage>,
@@ -252,6 +265,8 @@ pub struct Panel {
 pub struct Laid {
     pub tiles: Vec<Tile>,
     pub headings: Vec<(f32, String)>,
+    /// A layout's headings at their cells (a `label` with a `place`).
+    pub placed_headings: Vec<(Rect, String)>,
     pub cards: Vec<Rect>,
     pub panels: Vec<Panel>,
     pub height: f32,
@@ -495,7 +510,7 @@ pub fn layout_with(params: &[Param], groups: &[(String, Vec<usize>)], width: f32
                     }
                     card = Some(card.map_or(cell, |c| c.union(&cell)));
                 }
-                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, stage: None });
+                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, line: false, stage: None });
                 column += 1;
             }
             if let Some(c) = card {
@@ -593,6 +608,8 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
     let rest: Vec<usize> = list.iter().copied().filter(|i| !in_stages.contains(i) && !matches!(params[*i].field.as_str(), "operatorMute" | "operatorSolo")).collect();
     let has_levels = stage_tiles.iter().any(|t| t.3);
     let env_rows = if !has_stages { 0 } else if has_levels { 2 } else { 1 };
+    // Few controls spread across the whole width rather than leave the row's end empty.
+    let cols = cols.min(rest.len().max(2));
     let rows_of = |n: usize| n.div_ceil(cols);
     let rest_rows = rows_of(rest.len());
     let stages_h = |graph: f32| -> f32 {
@@ -606,27 +623,18 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
     // The detail under the overview: the heading, the stages (their graph over the two rows), the other controls.
     let detail_h = |graph: f32, r: usize| DETAIL_HEAD + if env_rows > 0 { cg + stages_h(graph) } else { 0. } + if r > 0 { cg + params_h(r) } else { 0. };
     let area = (master.height - y).max(0.);
-    let (least, pref, greatest) = (crate::fm::least_height(count, scale, spacing), crate::fm::preferred_height(count, scale, spacing), crate::fm::greatest_height(count, scale, spacing));
-    let (gmin, gmax) = (3. * small, 9. * small);
-    // Rows of the other controls: one, and more while the overview keeps what it prefers and the graph its least.
+    let (least, pref) = (crate::fm::least_height(count, scale, spacing), crate::fm::preferred_height(count, scale, spacing));
+    // Rows of the other controls: one, and more while the overview keeps what it prefers.
     let mut per = rest_rows.min(1);
     for r in 2..=rest_rows {
-        if area - gap - detail_h(if has_stages { gmin } else { 0. }, r) >= pref {
+        if area - gap - detail_h(0., r) >= pref {
             per = r;
         }
     }
-    let room = area - gap - detail_h(0., per);
-    let (top, graph) = if env_rows > 0 && room - cg - least >= gmin {
-        let mut top = (room - cg - gmin).clamp(least, pref);
-        let mut graph = room - cg - top;
-        if graph > gmax {
-            top = (room - cg - gmax).min(greatest).max(top);
-            graph = room - cg - top;
-        }
-        (top, graph)
-    } else {
-        (room.max(least), 0.)
-    };
+    // The detail has no graph of its own: the overview's combined envelope graph, with the selected operator in front, is
+    // the one, and it takes the room (the table and the diagram stay the size their rows give them).
+    let graph = 0.;
+    let top = (area - gap - detail_h(graph, per)).max(least);
     let row = master.row.min(rest_rows.saturating_sub(per));
     let title = master.names.iter().find(|n| n.0 == index).map_or_else(|| format!("Operator {index}"), |n| n.1.clone());
     out.panels.push(Panel { rect: Rect { x: 0., y, w: width, h: top }, view: View::Fm(fm.clone()), params: vec![] });
@@ -642,7 +650,7 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
         for (param, k, stage, level) in stage_tiles {
             let rect = slot_rect(k, if level { time_y + sc + cg } else { time_y });
             let control = if params[param].readonly() { Control::Value } else { Control::Knob };
-            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, stage: Some(stage) });
+            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, line: false, stage: Some(stage) });
         }
         next += stages_h(graph) + cg;
     }
@@ -651,10 +659,37 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
     let shown: Vec<usize> = rest.iter().copied().skip(row * cols).take(per * cols).collect();
     for (k, &param) in shown.iter().enumerate() {
         let rect = Rect { x: (k % cols) as f32 * (tile_w + cg), y: next + (k / cols) as f32 * (sc + cg), w: tile_w, h: sc };
-        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, stage: None });
+        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, line: false, stage: None });
     }
     out.detail = Some(Detail { view, index, count, own, params: list, columns: cols, rows, row, per, tiles: out.tiles.len() - before, fixed });
     top + gap + detail_h(graph, per)
+}
+
+/// The generated editor as a compact list (#509): a row for each parameter of `groups`, `row` high and `gap` apart, in
+/// the plugin's priority order within each group, a group's heading over its rows (a heading is no row: the cursor
+/// passes it). A range's ends are a row each.
+pub fn list_layout(params: &[Param], groups: &[(String, Vec<usize>)], width: f32, row: f32, gap: f32, control_of: &dyn Fn(usize) -> Control) -> Laid {
+    let mut out = Laid::default();
+    let mut y = 0.;
+    for (heading, members) in groups {
+        if !heading.is_empty() {
+            out.headings.push((y, heading.replace('/', " › ")));
+            y += HEADING;
+        }
+        let mut members = members.clone();
+        by_priority(params, &mut members);
+        for param in members {
+            // shortcut: a range's ends are separate rows and may cross; a range row of its own when a plugin needs one.
+            let control = match control_of(param) {
+                Control::Range => Control::Slider,
+                c => c,
+            };
+            out.tiles.push(Tile { param, rect: Rect { x: 0., y, w: width, h: row }, control, linked: false, compact: false, line: false, stage: None });
+            y += row + gap;
+        }
+    }
+    out.height = (y - gap).max(0.);
+    out
 }
 
 /// What a row of knob tiles is as high as: a tile (84) and the knob's extra (36), as the pages' tiles with a knob.
@@ -710,6 +745,11 @@ pub fn row_tile(rect: Rect, face: &Face) -> crate::GridTile {
         linked: false,
         cell: false,
         compact: false,
+        line: false,
+        symbol: 0,
+        op: -1,
+        default: false,
+        ghost: -1.,
     }
 }
 
@@ -1132,18 +1172,10 @@ fn norm_or(p: Option<usize>, fixed: f64, norm: &dyn Fn(usize) -> f64) -> f64 {
 /// The slots of an envelope's stages in a plot from `left` to `right`: stage k's slot, `envelope_layout_slots` and the
 /// controls under the plot go by it.
 pub fn stage_slots(e: &Envelope, left: f32, right: f32) -> Vec<(f32, f32)> {
-    let aw = right - left;
-    let hold = if e.points.iter().any(|p| p.sustain) { aw * 0.14 } else { 0. };
-    let segment = (aw - hold) / e.points.len().max(1) as f32;
-    let mut slot = left;
-    e.points
-        .iter()
-        .map(|p| {
-            let at = (slot, slot + segment);
-            slot += segment + if p.sustain { hold } else { 0. };
-            at
-        })
-        .collect()
+    // Every slot as wide and none between them: the controls under the plot make one continuous row (there is no graph
+    // above them to leave a hold's gap for).
+    let segment = (right - left) / e.points.len().max(1) as f32;
+    (0..e.points.len()).map(|k| (left + k as f32 * segment, left + (k + 1) as f32 * segment)).collect()
 }
 
 /// An envelope laid out in slots, as the master's detail draws it: stage k has the slot k of the plot, every slot as
@@ -1206,6 +1238,12 @@ pub fn without_index(name: &str, index: u64) -> String {
         let rest = rest.trim();
         (!rest.is_empty()).then(|| rest.to_string())
     };
+    // An id-like name, "op5.coarse": the operator's prefix goes and the field is capitalized, "Coarse".
+    if let Some(field) = name.to_lowercase().strip_prefix(&format!("op{n}.")).filter(|f| !f.is_empty()) {
+        let mut c = field.replace('_', " ").chars().collect::<Vec<_>>();
+        c[0] = c[0].to_ascii_uppercase();
+        return c.into_iter().collect();
+    }
     let words: Vec<&str> = name.split_whitespace().collect();
     if words.len() > 1 {
         if words.last() == Some(&n.as_str()) {
@@ -1492,6 +1530,8 @@ mod tests {
         assert_eq!(without_index("Operator 3 Mix", 3), "Mix");
         assert_eq!(without_index("5 Mix", 5), "Mix");
         assert_eq!(without_index("Op5 Coarse", 5), "Coarse");
+        assert_eq!(without_index("op5.coarse", 5), "Coarse", "an id-like name");
+        assert_eq!(without_index("op1.detune", 5), "op1.detune", "another operator stays");
         assert_eq!(without_index("Level", 5), "Level", "a number in a one-word name stays");
         assert_eq!(without_index("5", 5), "5", "a name that is only the number stays");
         assert_eq!(without_index("Cutoff 5 X", 5), "Cutoff 5 X", "an index in the middle stays");

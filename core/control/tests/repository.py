@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Installing from a package repository (RFC 0031 step 1), through RPC.
 
-usage: repository.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py [WEB-RPC-SERVER]
+usage: repository.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py [WEB-RPC-SERVER]
 
 Makes throwaway keys, packs plugin packages with oscairn-sign, builds a repository with the
 package repository template's index builder, signs its root, and installs from it as a folder:
@@ -90,7 +90,13 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index', 'other', 'impostor', 'impostor-index'):
-        _, key_id, public = run(tool, 'key', temp / f'{name}.key').split()
+        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
+        key = temp / f'{name}.key'
+        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
+        key.chmod(0o600)
+        (temp / 'probe').write_bytes(b'probe')
+        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
+        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
         keys[name] = (key_id, public)
 
     # Plugin packages, each build and archive signed by the publisher: the synth for this
@@ -99,6 +105,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
     repo = temp / 'submissions'
     shutil.copytree(builder.parents[1], repo)
     releases = []
+    packed = {}  # each package's build for this platform, as packed
 
     def package(plugin_id, version, platform, requires=None, needs=None, asset_library=None):
         folder = repo / 'packages' / plugin_id
@@ -113,8 +120,11 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                 build = temp / 'builds' / plugin_id / version / each / 'Synth.clap'
                 build.parent.mkdir(parents=True)
                 shutil.copyfile(fixture, build)
-                if each != here:  # another digest than this platform's, so revoking one build is not revoking both
-                    build.write_bytes(build.read_bytes() + b'\0' * 16)
+                # Past the end of the binary, so it loads the same: each build a blob of its own (blobs are shared by hash, RFC 0050),
+                # and another platform's another digest than this platform's, so revoking one build is not revoking both.
+                build.write_bytes(build.read_bytes() + f'{plugin_id} {version} {each}'.encode() + b'\0' * 16)
+                if each == here:
+                    packed[(plugin_id, version)] = build
                 run(tool, 'build', temp / 'publisher.key', 'clap', plugin_id, version, each, build)
                 builds.append(f'{each}={build}')
             depends = ['--asset-dependency', *needs] if needs else []
@@ -125,8 +135,6 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
                   'archive': {'path': olib.name, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}
         if requires:
             record['requires'] = {'oscairn': requires}
-        if needs:
-            record['dependencies'] = {'assets': [{'id': needs[0], 'version': needs[1]}]}
         (folder / f'{version}.json').write_text(json.dumps(record))
         releases.append(olib)
         return olib
@@ -145,7 +153,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
     # A plugin package with builds for this platform and another (RFC 0031: stored in pieces, so a
     # device fetches only its own).
     duo = package('org.kick.duo', '1.0.0', [here, elsewhere])
-    (temp / 'index-key.pub').write_text(keys['index'][1] + '\n')
+    (temp / 'index-key.pub').write_bytes((keys['index'][1] + '\n').encode())
     run(tool, 'file', temp / 'root.key', temp / 'index-key.pub', temp / 'index-key.sig')
     config = json.loads((repo / 'repository-config.json').read_text())
     config.update(repository='org.example.test', name='Test repository', rootKey=keys['root'][1],
@@ -169,19 +177,21 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         return out
 
     def release(at, package_id, version):
-        """A version as a site's index gives it, and its pieces."""
+        """A version as a site's index gives it, and its manifest."""
         root = json.loads((at / 'repository.json').read_text())
         index = json.loads(gzip.decompress((at / root['index']['path']).read_bytes()))
         v = next(v for p in index['packages'] if p['id'] == package_id for v in p['versions'] if v['version'] == version)
-        listed = v['pieces']['sha256']
-        return v, json.loads((at / 'blobs' / listed[:2] / listed).read_bytes())['pieces']
+        listed = v['manifest']['sha256']
+        return v, json.loads((at / 'blobs' / listed[:2] / listed).read_bytes())
 
     def manifest_of(olib):
         with zipfile.ZipFile(olib) as z:
             return hashlib.sha256(z.read('library.json')).hexdigest()
 
     def build_piece(at, package_id, version, platform=here):
-        return next(p for p in release(at, package_id, version)[1] if p.get('platform') == platform)['sha256']
+        """The pack holding a version's build for `platform` (RFC 0050)."""
+        listed = next(q['listing']['sha256'] for q in release(at, package_id, version)[1]['parts'] if q['kind'] == 'build' and q['platform'] == platform)
+        return json.loads((at / 'blobs' / listed[:2] / listed).read_bytes())['packs'][0]['sha256']
 
     def resign(at, change):
         """A site whose index change(index) altered, named again in its root and signed again with the index key."""
@@ -308,7 +318,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
             paths = fetched()
             check(listing['state'] == 'done' and listing['serial'] == 7 and len(listing['packages']) == 5, 'a repository on the web lists what it offers: ' + listing['error'])
             exports = {v['version']: v['exports'] for p in listing['packages'] if p['id'] == 'org.kick.duo' for v in p['versions']}
-            check(exports == {'1.0.0': [{'platform': p, 'address': f'{base}exports/org.kick.duo/1.0.0/org.kick.duo-1.0.0-{p}.olib'} for p in sorted([here, elsewhere])]},
+            check({v: sorted(e, key=lambda x: x['platform']) for v, e in exports.items()} == {'1.0.0': [{'platform': p, 'address': f'{base}exports/org.kick.duo/1.0.0/org.kick.duo-1.0.0-{p}.olib'} for p in sorted([here, elsewhere])]},
                   'each version lists its ready-made archives by platform, at the repository\'s address: ' + json.dumps(exports))
             # The revocation list too, since 2026-11-11: read with the root, then kept, so later refreshes with the same list do not fetch it.
             check(paths[:2] == ['/repository.json', '/repository.sig'] and len(paths) == 4 and paths[2].startswith('/revocations/') and paths[3].startswith('/index/') and paths[3].endswith('.json.gz'),
@@ -356,10 +366,10 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
             state['bad'] = state['site']
             state['cut'] = {'/bad/' + blob_path, '/good/' + blob_path, '/' + blob_path}
             first = job('packages.install', {'source': base, 'id': 'org.kick.test.synth'})
-            kept = home / f'.install-{synth_blob}.partial'
+            kept = home / '.download' / f'{synth_blob}.partial'  # the download cache (RFC 0050)
             have = kept.stat().st_size if kept.is_file() else 0
-            check(first['state'] == 'failed' and 'resumes' in first['error'] and 0 < have < synth_size and store() == [] and leftovers() == [kept.name],
-                  'a download cut short fails, keeping what it fetched of that piece and nothing else: ' + first['error'] + ' ' + json.dumps(leftovers()))
+            check(first['state'] == 'failed' and 'resumes' in first['error'] and 0 < have < synth_size and store() == [] and leftovers() == [],
+                  'a download cut short fails, keeping what it fetched of that blob and nothing else: ' + first['error'] + ' ' + json.dumps(leftovers()))
             fetched()
             second = job('packages.install', {'source': base, 'id': 'org.kick.test.synth'})
             ranges = [r for path, r in state['log'] if path.endswith(synth_blob)]
@@ -438,8 +448,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
     def store():
         return rpc('plugins.list')['plugins']
 
-    def records():
-        return rpc('packages.installed')['packages']
+    def records():  # each record but the parts a package with parts lists (RFC 0050)
+        return [{k: v for k, v in r.items() if k != 'parts'} for r in rpc('packages.installed')['packages']]
 
     def recorded():  # what each record names, without what it was installed from
         return [{k: r[k] for k in ('id', 'version', 'kind', 'repository')} for r in records()]
@@ -461,20 +471,23 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         check('no build for this device' in listed['org.kick.other']['versions'][0]['incompatible'] and listed['org.kick.other']['publisherKey'] == keys['publisher'][0],
               'a package without a build for this device says so')
         analog = listed['org.kick.analog']['versions'][0]
-        check(analog['types'] == {'clap': 1} and analog['dependencies'] == [{'id': 'org.kick.factory', 'version': '1.1.0'}] and
+        # A plugin names the asset libraries it needs in its manifest (RFC 0050), which a device reads before it installs.
+        check(analog['types'] == {'clap': 1} and release(good, 'org.kick.analog', '1.0.0')[1]['plugins'][0]['assets'] == [{'id': 'org.kick.factory', 'version': '1.1.0'}] and
               listed['org.kick.factory']['versions'][0]['types'] == {'oscairn.asset': 1} and listed['org.kick.factory']['versions'][0]['dependencies'] == [],
-              'each version lists what it holds by type and the packages it needs: ' + json.dumps(analog))
-        # Stored in pieces (RFC 0031): a version's size here is what every platform shares and this
+              'each version lists what it holds by type and the asset libraries it needs: ' + json.dumps(analog))
+        # Stored as blobs (RFC 0050): a version's size here is what every platform shares and this
         # platform's builds, not another platform's; and its ready-made archives are listed only where a web address is known.
-        indexed, duo_pieces = release(good, 'org.kick.duo', '1.0.0')
+        indexed, duo_manifest = release(good, 'org.kick.duo', '1.0.0')
         duo_listed = listed['org.kick.duo']['versions'][0]
+        duo_build = next(q['listing'] for q in duo_manifest['parts'] if q['kind'] == 'build' and q['platform'] == here)
+        duo_pack = json.loads((good / 'blobs' / duo_build['sha256'][:2] / duo_build['sha256']).read_bytes())['packs']
         check(duo_listed['size'] == indexed['common']['size'] + indexed['platforms'][here]['size'] and
               duo_listed['installed'] == indexed['common']['installed'] + indexed['platforms'][here]['installed'] and set(indexed['platforms']) == {here, elsewhere} and
-              duo_listed['size'] == sum(p['size'] for p in duo_pieces if p.get('platform') in (None, here)) and duo_listed['exports'] == [],
+              indexed['platforms'][here]['size'] == duo_build['size'] + sum(q['size'] for q in duo_pack) and duo_listed['exports'] == [],
               'the download and installed sizes are this platform\'s and the shared part\'s: ' + json.dumps(indexed))
-        check(sorted(p['path'] for p in duo_pieces if 'platform' not in p) == ['library.json', 'library.sig'] and
-              sorted(p['platform'] for p in duo_pieces if 'platform' in p) == sorted([here, elsewhere]) and all(p['type'] == 'zip' for p in duo_pieces if 'platform' in p),
-              'a release is its manifest, its signature and a piece per platform\'s build: ' + json.dumps(duo_pieces))
+        check(sorted((q['kind'], q.get('platform')) for q in duo_manifest['parts']) == sorted([('build', here), ('build', elsewhere)]) and 'pieces' not in indexed and
+              {'manifest', 'signature'} <= set(indexed),
+              'a release is its manifest, its signature and a part per platform\'s build: ' + json.dumps(duo_manifest['parts']))
         with zipfile.ZipFile(duo) as z:
             manifest_sha = hashlib.sha256(z.read('library.json')).hexdigest()
         check(duo_listed['sha256'] == manifest_sha == indexed['manifest']['sha256'] and 'archive' not in indexed,
@@ -500,7 +513,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
               'the newest version this device can install installs: ' + json.dumps(state)[:300])
         check(len(plugins) == 1 and plugins[0]['id'] == 'org.kick.test.synth' and plugins[0]['platforms'] == [here], 'its build is in the store: ' + json.dumps(plugins))
         check(plugins[0].get('license') == 'MIT', 'the store keeps its license: ' + json.dumps(plugins))
-        check(recorded() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'plugin', 'repository': str(good)}] and (home / 'packages.json').is_file(),
+        check(recorded() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'package', 'repository': str(good)}] and (home / 'packages.json').is_file(),
               'the install is recorded with its version, kind and repository: ' + json.dumps(recorded()))
 
         # Refused, each with its reason, installing nothing.
@@ -511,11 +524,12 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         state = job('packages.install', {'source': str(good), 'id': 'org.example.none'})
         check(state['state'] == 'failed' and 'no package' in state['error'], 'a package it does not have: ' + state['error'])
 
-        # Only this device's pieces are read: with the other platform's build piece gone from the drive, it installs.
+        # Only this device's parts are read: with the other platform's build part (its listing and pack) gone from the drive, it installs.
         partial = temp / 'partial'
         shutil.copytree(good, partial)
-        gone = build_piece(partial, 'org.kick.duo', '1.0.0', elsewhere)
-        (partial / 'blobs' / gone[:2] / gone).unlink()
+        listing = next(q['listing']['sha256'] for q in release(partial, 'org.kick.duo', '1.0.0')[1]['parts'] if q['kind'] == 'build' and q['platform'] == elsewhere)
+        for gone in (build_piece(partial, 'org.kick.duo', '1.0.0', elsewhere), listing):
+            (partial / 'blobs' / gone[:2] / gone).unlink()
         state = job('packages.install', {'source': str(partial), 'id': 'org.kick.duo'})
         check(state['state'] == 'done' and [p['platforms'] for p in store() if p['id'] == 'org.kick.duo'] == [[here]] and leftovers() == [],
               'only what every platform shares and this platform\'s build are read: ' + state['error'])
@@ -530,35 +544,15 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         rpc('plugins.remove', {'format': 'clap', 'id': 'org.kick.test.synth', 'version': '1.0.0'})
         check(recorded() == [] and 'org.kick.test.synth' not in (home / 'packages.json').read_text(), 'removing its plugin removes the record: ' + json.dumps(recorded()))
         state = job('packages.install', {'source': str(tampered), 'id': 'org.kick.test.synth'})
-        check(state['state'] == 'failed' and 'not the one the index names' in state['error'] and store() == [] and leftovers() == [],
+        check(state['state'] == 'failed' and 'not what its listing says' in state['error'] and store() == [] and leftovers() == [],
               'a tampered blob is refused, leaving nothing: ' + state['error'])
         blob.unlink()
         state = job('packages.install', {'source': str(tampered), 'id': 'org.kick.test.synth'})
-        # As a drive pulled midway: the manifest and its signature were read and written, and its build's piece is gone.
-        check(state['state'] == 'failed' and 'missing' in state['error'] and store() == [] and leftovers() == [],
-              'a piece not on the drive, after the pieces before it were read, is refused, leaving nothing: ' + state['error'])
+        # As a drive pulled midway: the manifest and its signature were read and written, and its build's pack is gone.
+        check(state['state'] == 'failed' and 'not on this drive' in state['error'] and store() == [] and leftovers() == [],
+              'a blob not on the drive, after the blobs before it were read, is refused, leaving nothing: ' + state['error'])
 
-        # Free space (RFC 0031): checked for what the pieces restore to, and the largest piece once
-        # more, after the manifest and before anything else; here a list claiming far more than any disk holds.
-        roomy = temp / 'roomy'
-        shutil.copytree(good, roomy)
-        v, listed_pieces = release(roomy, 'org.kick.test.synth', '1.0.0')
-        listed_pieces += [{'sha256': '0' * 64, 'size': 1, 'installed': 8 << 30, 'type': 'zip', 'path': f'Licenses/huge{n}'} for n in range(4096)]
-        claim = json.dumps({'format': 'oscairn.repository-pieces', 'version': 1, 'pieces': listed_pieces}).encode()
-        claim_sha = hashlib.sha256(claim).hexdigest()
-        (roomy / 'blobs' / claim_sha[:2]).mkdir(exist_ok=True)
-        (roomy / 'blobs' / claim_sha[:2] / claim_sha).write_bytes(claim)
-
-        def claims(index):
-            index['repository'] = 'org.example.roomy'  # not the kept index of the repository it copies, at the same serial
-            for p in index['packages']:
-                for x in p['versions']:
-                    if p['id'] == 'org.kick.test.synth' and x['version'] == '1.0.0':
-                        x['pieces'] = {'sha256': claim_sha, 'size': len(claim)}
-        resign(roomy, claims)
-        state = job('packages.install', {'source': str(roomy), 'id': 'org.kick.test.synth'})
-        check(state['state'] == 'failed' and 'not room for it' in state['error'] and store() == [] and leftovers() == [],
-              'an install that does not fit is refused before its pieces are fetched, leaving nothing: ' + state['error'])
+        # Free space is not checked here: with parts (RFC 0050) every size is the signed manifest's and its listings', which this test cannot forge.
 
         forged = temp / 'forged'
         shutil.copytree(good, forged)
@@ -582,7 +576,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         fake = temp / 'impostor-submissions'
         shutil.copytree(repo, fake)
         shutil.rmtree(fake / 'packages' / 'org.kick.other')
-        (temp / 'impostor-index-key.pub').write_text(keys['impostor-index'][1] + '\n')
+        (temp / 'impostor-index-key.pub').write_bytes((keys['impostor-index'][1] + '\n').encode())
         run(tool, 'file', temp / 'impostor.key', temp / 'impostor-index-key.pub', temp / 'impostor-index-key.sig')
         fake_config = json.loads((fake / 'repository-config.json').read_text())
         fake_config.update(name='Impostor', rootKey=keys['impostor'][1],
@@ -653,17 +647,19 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
             z.extractall(unpacked)
         (unpacked / '.DS_Store').write_text('desktop junk')
         contents = rpc('library.contents', {'file': str(unpacked)})
-        check(contents['kind'] == 'plugin' and contents['code'][0]['status'] == 'trusted', 'an unpacked package folder is read: ' + json.dumps(contents)[:200])
+        check(contents['kind'] == 'package' and contents['code'][0]['status'] == 'trusted', 'an unpacked package folder is read: ' + json.dumps(contents)[:200])
         changed = temp / 'changed'
         shutil.copytree(unpacked, changed)
-        bundle = next(f for f in changed.rglob('*.clap') if f.is_file())  # the fixture is one file
-        bundle.write_bytes(bundle.read_bytes() + b'changed')
+        bundle = changed / 'blobs' / build_piece(good, 'org.kick.test.synth', '1.0.0')[:2] / build_piece(good, 'org.kick.test.synth', '1.0.0')  # the pack holding the build
+        data = bytearray(bundle.read_bytes())
+        data[len(data) // 2] ^= 1
+        bundle.write_bytes(bytes(data))
         error = rpc('library.install', {'file': str(changed)}, expect_error=True)
-        check('not what the manifest says' in error['message'] and store() == [] and leftovers() == [], 'a folder package with a changed file is refused, leaving nothing: ' + error['message'])
+        check('not what its listing says' in error['message'] and store() == [] and leftovers() == [], 'a folder package with a changed file is refused, leaving nothing: ' + error['message'])
         installed = rpc('library.install', {'file': str(unpacked)})
-        check(installed['code'][0]['status'] == 'trusted' and len(store()) == 1 and leftovers() == [] and unpacked.is_dir() and any(unpacked.rglob('*.clap')),
+        check(installed['code'][0]['status'] == 'trusted' and len(store()) == 1 and leftovers() == [] and unpacked.is_dir() and any((unpacked / 'blobs').rglob('*')),
               'and the unpacked one installs, read in place and left as it was')
-        check(recorded() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'plugin', 'repository': ''}], 'installed from a file, it is recorded with no repository: ' + json.dumps(recorded()))
+        check(recorded() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'package', 'repository': ''}], 'installed from a file, it is recorded with no repository: ' + json.dumps(recorded()))
 
         # What an install came from (the owner's rule, 2026-11-11): the release's manifest SHA-256
         # (since RFC 0031's pieces, its identity) as the repository lists it, and its signer. The
@@ -677,7 +673,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         stored = home / 'Plugins' / 'clap' / 'org.kick.test.synth@1.0.0' / here / 'Synth.clap'
         rpc('plugins.remove', {'format': 'clap', 'id': 'org.kick.test.synth', 'version': '1.0.0'})
         state = job('packages.install', {'source': str(good), 'id': 'org.kick.test.synth'})
-        check(state['state'] == 'done' and records() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'plugin', 'repository': str(good),
+        check(state['state'] == 'done' and records() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'package', 'repository': str(good),
                                                           'sha256': listed['1.0.0'], 'signers': [keys['publisher'][0]], 'otherBuild': False, 'withdrawn': None, 'dependency': False, 'name': 'Test Synth'}],
               'from the repository, the listed manifest hash and its signer are recorded: ' + json.dumps(records()))
         again = job('packages.install', {'source': str(good), 'id': 'org.kick.test.synth'})
@@ -726,8 +722,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         rpc('graph.remove', {'node': node})
         rpc('graph.commit')
         state = job('packages.install', {'source': str(good), 'id': 'org.kick.test.synth', 'replace': True})
-        check(state['state'] == 'done' and state['installed']['notes'] == [] and stored.read_bytes() == fixture.read_bytes() and
-              records() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'plugin', 'repository': str(good), 'sha256': listed['1.0.0'], 'signers': [keys['publisher'][0]], 'otherBuild': False, 'withdrawn': None, 'dependency': False, 'name': 'Test Synth'}],
+        check(state['state'] == 'done' and state['installed']['notes'] == [] and stored.read_bytes() == packed[('org.kick.test.synth', '1.0.0')].read_bytes() and
+              records() == [{'id': 'org.kick.test.synth', 'version': '1.0.0', 'kind': 'package', 'repository': str(good), 'sha256': listed['1.0.0'], 'signers': [keys['publisher'][0]], 'otherBuild': False, 'withdrawn': None, 'dependency': False, 'name': 'Test Synth'}],
               'asked to, the repository\'s build replaces it and is recorded as the repository\'s: ' + json.dumps(records()))
 
         # A plugin package that needs an asset library: installing it from the repository pulls
@@ -737,8 +733,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         check(state['state'] == 'done' and state['installed']['notes'] == [] and sorted(e.name for e in library.iterdir() if not e.name.startswith('.')) == ['1.1.0'] and (library / '.terms').read_text() == 'MIT\t1\n' and
               (library / '1.1.0' / 'patches' / 'Pad.fxp').read_bytes() == b'another patch' and any(p['id'] == 'org.kick.analog' for p in store()) and leftovers() == [],
               'a plugin package installs with the asset library it needs: ' + json.dumps(state)[:400])
-        check(next(r for r in records() if r['id'] == 'org.kick.factory')['dependency'] and not next(r for r in records() if r['id'] == 'org.kick.analog')['dependency'],
-              'listed as installed only as a dependency, the package needing it not: ' + json.dumps(records()))
+        check(state['installed']['dependencies'] == [{'id': 'org.kick.factory', 'version': '1.1.0'}],
+              'the package carrying it is said to be installed as a dependency: ' + json.dumps(state['installed']))
         # The library came only because the package needs it (RFC 0009 step 4): kept while the
         # package is installed, refused to uninstall, and collected once the package is removed.
         check(rpc('assets.collect')['libraries'] == [], 'a library a plugin package needs is not collected')
@@ -756,7 +752,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         # An update (RFC 0031): an older version installed, the listing's newest stable version this
         # device can install is newer, and installing it replaces the old one and its record.
         state = job('packages.install', {'source': str(good), 'id': 'org.kick.factory', 'version': '1.0.0'})
-        check(state['state'] == 'done' and {'id': 'org.kick.factory', 'version': '1.0.0', 'kind': 'asset', 'repository': str(good)} in recorded(),
+        check(state['state'] == 'done' and {'id': 'org.kick.factory', 'version': '1.0.0', 'kind': 'package', 'repository': str(good)} in recorded(),
               'an asset package installed at an older version is recorded at it: ' + json.dumps(recorded()))
         listing = {x['id']: x for x in job('packages.list', {'source': str(good)})['packages']}
         def key(version):
@@ -764,13 +760,14 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         newer = [v['version'] for v in listing['org.kick.factory']['versions'] if v['channel'] == 'stable' and not v['yanked'] and not v['incompatible'] and key(v['version']) > key('1.0.0')]
         check(newer == ['1.1.0'], 'the listing has a newer version to update to: ' + json.dumps(newer))
         state = job('packages.install', {'source': str(good), 'id': 'org.kick.factory'})
-        check(state['state'] == 'done' and state['version'] == '1.1.0' and [x for x in recorded() if x['id'] == 'org.kick.factory'] == [{'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'asset', 'repository': str(good)}] and
+        check(state['state'] == 'done' and state['version'] == '1.1.0' and [x for x in recorded() if x['id'] == 'org.kick.factory'] == [{'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'package', 'repository': str(good)}] and
               sorted(e.name for e in library.iterdir() if not e.name.startswith('.')) == ['1.1.0'], 'updated, the new version replaces the old one and its record: ' + json.dumps(recorded()))
         # Installed before installs were recorded: an asset library is derived at its version, a plugin package is not.
         # A record written before the archive hash was (no sha256) still reads, with none.
         (home / 'packages.json').write_text(json.dumps({'format': 'oscairn.packages', 'version': 1, 'packages': [
             {'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'asset', 'repository': str(good), 'plugins': []}]}))
-        check(records() == [{'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'asset', 'repository': str(good), 'sha256': '', 'signers': [], 'otherBuild': False, 'withdrawn': None, 'dependency': False, 'name': 'Test factory content'}],
+        # A package's assets part is collectible once nothing holds it, as a dependency is (RFC 0050, "Holders").
+        check(records() == [{'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'asset', 'repository': str(good), 'sha256': '', 'signers': [], 'otherBuild': False, 'withdrawn': None, 'dependency': True, 'name': 'Test factory content'}],
               'an older record reads, with no archive hash: ' + json.dumps(records()))
         (home / 'packages.json').unlink()
         check(recorded() == [{'id': 'org.kick.factory', 'version': '1.1.0', 'kind': 'asset', 'repository': ''}] and any(x['id'] == 'org.kick.test.synth' for x in store()),
@@ -947,7 +944,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-repository-') as temporary:
         # build revoked leaves this device's install and ready-made archive, and that platform's
         # archive is not made; this platform's revoked refuses the install here.
         with zipfile.ZipFile(duo) as z:
-            digest = {b['platform']: b['sha256'] for b in json.loads(z.read('library.json'))['plugins'][0]['builds']}
+            digest = {q['platform']: q['builds'][0]['sha256'] for q in json.loads(z.read('library.json'))['parts'] if q['kind'] == 'build'}
         build_revoked = {'reason': 'a test build revocation', 'date': '2026-11-12'}
         out = publish('revoking24', 24, {'builds': [{'sha256': digest[elsewhere], **build_revoked}]})
         state = job('packages.install', {'source': str(at), 'id': 'org.kick.duo'})

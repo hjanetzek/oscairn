@@ -18,6 +18,13 @@
 //! the pages and tabs; a drag on the background scrolls. The shown tiles are published by priority
 //! (`controllers.view` `screen`), which the device's screen knobs play (engine side, RFC 0011).
 //! Values follow the engine (`params.changed`) except the one being changed.
+//!
+//! A plugin without a layout file that fits (the generated editor) is a compact list instead (#509, `lists`): a row per
+//! parameter (grid.rs `list_layout`) drawn by the shared list row, the headings over their rows. The dial and the left
+//! knob move the cursor over the rows, the right knob, left and right change the row's value; a tap chooses a row, a drag
+//! or a wheel changes it; Backspace puts the row back at the default the plugin reported, marked while the value
+//! differs from it (#511). A layout page's tile is marked the same way, and Backspace puts the cursor's tile back at
+//! the defaults. The engine is told the screen shows a list, so those knobs navigate rather than play.
 
 use crate::fm;
 use crate::grid::{self, by_priority, Control, Laid, Param, FLAG_HIDDEN};
@@ -102,7 +109,7 @@ fn sync_panels(current: ModelRc<GridPanel>, new: Vec<GridPanel>) -> Option<Model
     let Some(m) = current.as_any().downcast_ref::<VecModel<GridPanel>>().filter(|m| m.row_count() == new.len()) else { return Some(Rc::new(VecModel::from(new)).into()) };
     for (k, mut row) in new.into_iter().enumerate() {
         let Some(old) = m.row_data(k) else { continue };
-        if (old.x, old.y, old.w, old.h) != (row.x, row.y, row.w, row.h) || old.title != row.title {
+        if (old.x, old.y, old.w, old.h) != (row.x, row.y, row.w, row.h) || old.title != row.title || old.node != row.node {
             m.set_row_data(k, row);
             continue;
         }
@@ -265,6 +272,9 @@ pub struct Screen {
     memory: Option<usize>,
     /// Where each FM operator's most recent voice is on its envelope (the dots), when the plugin says.
     positions: Vec<Option<views::Along>>,
+    /// The parameters (node, id) a physical control plays but has not picked up, and where the control sits (0 to 1
+    /// across the range): each of this node's tiles draws a hollow handle there (#545).
+    waiting: Vec<(u64, u32, f64)>,
     pub out: Vec<Out>,
     /// params.text requests sent and not yet answered, and the ones waiting for an answer to make room: a page asks the text of
     /// every value of every stepped parameter (hundreds for an FM plugin), paced so no burst is out at once (#341).
@@ -281,8 +291,22 @@ pub struct Screen {
     layout_texts: Vec<String>,
     layouts: Vec<plugin_layout::Layout>,
     picked: Option<usize>,
+    /// The view toggle: the generated editor though a layout fits (RFC 0048 "The pick").
+    generated: bool,
+    /// The selected row of each table of the layout drawn, by the table's id (1 where none was chosen).
+    selected: HashMap<String, u64>,
+    /// A layout `range`'s pair: the low parameter's id to its high end's.
+    ranges: HashMap<u32, u32>,
     /// What the plugin declares of its pages and tabs, for the generated editor.
     declared: Option<tabs::Declared>,
+    /// The host's own page (the PART page, #531): its parameters, values and texts are given whole (`local`), nothing is
+    /// asked of the engine, and its pages are tabs along the bottom.
+    local: bool,
+    /// The host page's parameters that differ from their reference (the part's sound): its edited marks.
+    edited: std::collections::HashSet<u32>,
+    /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
+    #[cfg(test)]
+    grid: bool,
 }
 
 /// The most values a parameter has to be asked the text of all of them at once (a switch's or buttons'; a longer list's
@@ -292,6 +316,9 @@ const BUTTONS_MOST: usize = 8;
 /// How many params.text requests a page has out at once.
 const TEXTS_AT_ONCE: usize = 32;
 
+/// A heading and the parameters under it.
+type Group = (String, Vec<usize>);
+
 impl Screen {
     pub fn new(ui: &Shell) -> Screen {
         Screen { ui: ui.as_weak(), ..Screen::new_detached() }
@@ -299,8 +326,57 @@ impl Screen {
 
     pub fn open(&mut self, node: u64, name: &str) {
         let ui = self.ui.clone();
+        #[cfg(test)]
+        let grid = self.grid;
         *self = Screen { ui, node, name: name.into(), shared: false, coalesce: self.coalesce, ..Screen::new_detached() };
+        #[cfg(test)]
+        {
+            self.grid = grid;
+        }
         self.out.push((Request::List, "params.list", json!({"node": node})));
+        self.show();
+    }
+
+    /// The host's own page drawn from its layout file (the PART page, #531): nothing is asked of the engine; `local` gives
+    /// the parameters, and the values set go out as `params.set` for the shell to apply.
+    pub fn open_local(&mut self, name: &str, layout: &str) {
+        let ui = self.ui.clone();
+        #[cfg(test)]
+        let grid = self.grid;
+        *self = Screen { ui, name: name.into(), coalesce: self.coalesce, local: true, layout_texts: vec![layout.to_string()], ..Screen::new_detached() };
+        #[cfg(test)]
+        {
+            self.grid = grid;
+        }
+        self.show();
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// The host page's parameters (as `params.list` words them), values and value texts, whole: listed again only when
+    /// the parameters changed (the page and tab stay), a value being changed kept.
+    pub fn local(&mut self, list: &Value, values: &[(u32, f64)], texts: HashMap<(u32, u64), String>, edited: std::collections::HashSet<u32>, message: &str) {
+        self.message = message.to_string();
+        self.edited = edited;
+        if editor_parameters(grid::parse(list)) != self.params {
+            let entry = self.entry;
+            self.listed(list);
+            self.out.clear();
+            self.entry = entry.min(self.entries.len().saturating_sub(1));
+            self.relayout();
+        }
+        self.texts = texts;
+        let mut watched = false;
+        for &(id, v) in values {
+            if !self.gestures.contains(&id) && self.values.insert(id, v) != Some(v) {
+                watched |= self.picked.is_some_and(|k| self.params.iter().position(|p| p.id == id).is_some_and(|i| self.layouts[k].watches(i)));
+            }
+        }
+        if watched {
+            self.relayout();
+        }
         self.show();
     }
 
@@ -342,6 +418,7 @@ impl Screen {
             names: vec![],
             memory: None,
             positions: vec![],
+            waiting: vec![],
             out: vec![],
             texts_out: 0,
             backlog: VecDeque::new(),
@@ -352,7 +429,14 @@ impl Screen {
             layout_texts: vec![],
             layouts: vec![],
             picked: None,
+            generated: false,
+            selected: HashMap::new(),
+            ranges: HashMap::new(),
             declared: None,
+            local: false,
+            edited: Default::default(),
+            #[cfg(test)]
+            grid: false,
         }
     }
 
@@ -377,7 +461,8 @@ impl Screen {
         let mut groups = self.model.groups(e.page, e.tab);
         if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
             for g in &mut groups {
-                g.1.retain(|&i| l.shown(e.page, i, &|q| self.value(&self.params[q])));
+                let heading = g.0.clone();
+                g.1.retain(|&i| l.shown(e.page, &heading, i, &|q| self.value(&self.params[q]), &|t| self.selected_row(t)));
             }
             groups.retain(|g| !g.1.is_empty());
         }
@@ -390,13 +475,51 @@ impl Screen {
         self.layout_texts = texts;
     }
 
+    /// The selected row (from 1) of a table of the layout.
+    fn selected_row(&self, table: &str) -> u64 {
+        self.selected.get(table).copied().unwrap_or(1)
+    }
+
+    /// The table row the cursor is on, with its table: the row selected follows the cursor onto a table's tile, and stays
+    /// where it was while the cursor is elsewhere. The page is laid out again where the selection changed.
+    fn follow_row(&mut self) {
+        let Some(k) = self.picked else { return };
+        let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        let Some(param) = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| t.param) else { return };
+        let Some((table, row)) = self.layouts[k].pages.get(page).and_then(|p| p.items.iter().find(|i| i.param == param && i.table.is_some())).and_then(|i| i.table.clone()) else { return };
+        if self.selected_row(&table) != row {
+            self.selected.insert(table, row);
+            self.relayout();
+            // The tiles after the table changed: the cursor stays on its parameter.
+            self.cursor = self.laid.tiles.iter().position(|t| t.param == param);
+        }
+    }
+
+    /// The view toggle of the top bar: the layout, or the generated editor.
+    fn toggle_view(&mut self) {
+        self.generated = !self.generated;
+        self.cursor = None;
+        self.scroll = 0.;
+        self.relayout();
+        self.ask_values();
+        self.show();
+    }
+
     /// The layout for the screen's size, or the generated editor: the pages built again when the choice changes.
     fn pick_layout(&mut self) {
-        let pick = plugin_layout::pick(&self.layouts, self.width, if self.height > 0. { self.height } else { 405. });
+        let pick = plugin_layout::pick(&self.layouts, self.width, if self.height > 0. { self.height } else { 405. }).filter(|_| !self.generated);
         if pick == self.picked && !self.model.pages.is_empty() {
             return;
         }
         self.picked = pick;
+        self.ranges.clear();
+        if let Some(k) = pick {
+            for item in self.layouts[k].pages.iter().flat_map(|p| &p.items) {
+                if let Some(high) = item.high {
+                    self.ranges.insert(self.params[item.param].id, self.params[high].id);
+                }
+            }
+        }
         self.model = match pick {
             Some(k) => self.layouts[k].model(),
             None => Model::build(&self.params, self.declared.as_ref()),
@@ -429,7 +552,13 @@ impl Screen {
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
         let named = self.picked.and_then(|k| self.layouts[k].pages.get(page)?.items.iter().find(|x| x.param == i && !x.widget.is_empty()));
         match named {
-            Some(x) => grid::control(&Param { widget: x.widget.into(), ..p.clone() }, labels, &self.params),
+            Some(x) => {
+                let mut q = Param { widget: x.widget.into(), ..p.clone() };
+                if let Some(high) = x.high {
+                    q.range_high = Some(self.params[high].id);
+                }
+                grid::control(&q, labels, &self.params)
+            }
             None => grid::control(p, labels, &self.params),
         }
     }
@@ -443,15 +572,16 @@ impl Screen {
         });
         self.names = self.entries.get(self.entry).and_then(|e| self.model.pages[e.page].indexed.as_ref()).map(|i| i.names.clone()).unwrap_or_default();
         let master = grid::Master { height: if self.height > 0. { self.height } else { 405. }, selected: self.operator, row: self.detail_row, scale, spacing, names: &self.names };
+        let (placed, groups) = self.split_placed(groups);
         // The page can be taller than the view: the shared scroll bar shows, in the lane the tiles leave by the
         // theme's scroll gap (issue #269). Laid out first at the width given, to know; if it overflows, again
         // narrower by the lane so the bar never draws over a tile.
-        self.laid = grid::layout_with(&self.params, &groups, self.width, self.gap, &|i| self.control(i), &master);
+        self.laid = self.lay(&groups, &placed, self.width, &master);
         let view = if self.height > 0. { self.height } else { 405. };
         let lane = self.scroll_lane();
         self.long = lane > 0. && self.laid.height > view;
         if self.long {
-            self.laid = grid::layout_with(&self.params, &groups, (self.width - lane).max(0.), self.gap, &|i| self.control(i), &master);
+            self.laid = self.lay(&groups, &placed, (self.width - lane).max(0.), &master);
         }
         if let Some(d) = &self.laid.detail {
             self.detail_row = d.row;
@@ -460,6 +590,195 @@ impl Screen {
             self.cursor = None;
         }
         self.publish();
+    }
+
+    /// The page's controls with a `place` (the parameter and its cells), and the groups without them. While searching
+    /// nothing is placed.
+    fn split_placed(&self, groups: Vec<Group>) -> (Vec<(usize, plugin_layout::Place)>, Vec<Group>) {
+        let (Some(l), true) = (self.picked.map(|k| &self.layouts[k]), self.search.is_empty()) else { return (vec![], groups) };
+        let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        let mut placed: Vec<(usize, plugin_layout::Place)> = vec![];
+        for i in groups.iter().flat_map(|g| g.1.iter().copied()) {
+            if let Some(at) = l.pages.get(page).and_then(|p| p.items.iter().find(|x| x.param == i)).and_then(|x| x.place) {
+                placed.push((i, at));
+            }
+        }
+        placed.sort_by_key(|p| (p.1.y, p.1.x)); // the dial walks them in reading order
+        let groups = groups.into_iter().map(|(h, m)| (h, m.into_iter().filter(|i| !placed.iter().any(|p| p.0 == *i)).collect::<Vec<_>>())).filter(|g| !g.1.is_empty()).collect();
+        (placed, groups)
+    }
+
+    /// The groups flowed on the grid, the placed controls at their cells of the layout's grid above them (a row of cells is
+    /// as high as its controls need and its share of the view's height left: a page that does not fit scrolls).
+    fn lay(&self, groups: &[(String, Vec<usize>)], placed: &[(usize, plugin_layout::Place)], width: f32, master: &grid::Master) -> grid::Laid {
+        if self.lists() {
+            let (row, gap) = self.ui.upgrade().map_or((22., 4.), |ui| {
+                let theme = ui.global::<crate::Theme>();
+                (theme.get_list_row(), theme.get_list_gap())
+            });
+            return grid::list_layout(&self.params, groups, width, row, gap, &|i| self.control(i));
+        }
+        let mut flowed = grid::layout_with(&self.params, groups, width, self.gap, &|i| self.control(i), master);
+        let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        let labels: &[(String, plugin_layout::Place)] = self.picked.and_then(|k| self.layouts[k].pages.get(page)).filter(|_| self.search.is_empty()).map_or(&[], |p| &p.labels);
+        let Some(l) = self.picked.map(|k| &self.layouts[k]).filter(|_| !placed.is_empty()) else { return flowed };
+        let columns = l.grid.0 as f32;
+        let column = ((width - self.gap * (columns - 1.)) / columns).max(1.);
+        // Each row of cells as high as the controls on it need (a tile, a knob's tile, a drawbar two tiles, each shared
+        // over the rows it spans; a heading's height where only a placed heading is; a tile where none is).
+        // The rows down to the last one the page uses: a page shorter than the file's grid is not padded to it.
+        let rows = placed.iter().map(|(_, at)| at.y + at.h).chain(labels.iter().map(|(_, at)| at.y + at.h)).max().unwrap_or(1).min(l.grid.1) as usize;
+        let mut row_h = vec![0f32; rows];
+        let mut headed = vec![false; rows];
+        for (_, at) in labels {
+            headed[at.y as usize] = true;
+            row_h[at.y as usize] = row_h[at.y as usize].max(grid::HEADING);
+        }
+        for &(param, at) in placed {
+            // A button or a read-only value says all it has on one line.
+            let need = match self.control(param) {
+                Control::Knob => grid::TILE + grid::KNOB_EXTRA,
+                Control::Drawbar => 2. * grid::TILE,
+                Control::Button | Control::Value => grid::LINE,
+                _ => grid::TILE,
+            } / at.h as f32;
+            for r in &mut row_h[at.y as usize..(at.y + at.h) as usize] {
+                *r = r.max(need);
+            }
+        }
+        row_h.iter_mut().filter(|r| **r == 0.).for_each(|r| *r = grid::TILE);
+        let view = if self.height > 0. { self.height } else { 405. };
+        // A page whose rows do not fit the view as tiles draws a row of one-row controls on one line each (`grid::LINE`):
+        // a knob, a drawbar or an upright slider keeps its tile, and the page scrolls if it still does not fit.
+        // A row of buttons and values alone is a line wherever the page is.
+        let fits = |row_h: &[f32]| row_h.iter().sum::<f32>() + self.gap * (rows as f32 - 1.) <= view + 0.5;
+        let squeeze = !fits(&row_h);
+        let mut lined = vec![false; rows];
+        for (r, h) in row_h.iter_mut().enumerate() {
+            let on: Vec<_> = placed.iter().filter(|(_, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r)).collect();
+            let tall = on.iter().any(|&&(param, at)| at.h > 1 || matches!(self.control(param), Control::Knob | Control::Drawbar | Control::VSlider));
+            let short = on.iter().all(|&&(param, _)| matches!(self.control(param), Control::Button | Control::Value));
+            if !tall && !on.is_empty() && (squeeze || short) {
+                *h = grid::LINE.max(if headed[r] { grid::HEADING } else { 0. });
+                lined[r] = true;
+            } else if squeeze && on.is_empty() && !headed[r] {
+                *h = grid::LINE;
+            }
+        }
+        // What the view has left is shared among the rows: in full by a row of drawbars or upright sliders (a longer
+        // column to pull), at most a fifth of a tile by any other, so a page that fits is not stretched to a tall
+        // window's height with its tiles mostly empty.
+        let share = ((view - self.gap * (rows as f32 - 1.) - row_h.iter().sum::<f32>()) / rows as f32).max(0.);
+        let spare: Vec<f32> = (0..rows)
+            .map(|r| {
+                let upright = placed.iter().any(|&(param, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r) && matches!(self.control(param), Control::Drawbar | Control::VSlider));
+                if upright { share } else { share.min(grid::TILE / 5.) }
+            })
+            .collect();
+        let row_y: Vec<f32> = row_h.iter().zip(&spare).scan(0., |y, (h, s)| Some(std::mem::replace(y, *y + h + s + self.gap))).collect();
+        let tiles: Vec<grid::Tile> = placed
+            .iter()
+            .map(|&(param, at)| {
+                let (top, end) = (at.y as usize, (at.y + at.h) as usize - 1);
+                let rect = grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare[end] - row_y[top] };
+                grid::Tile { param, rect, control: self.control(param), linked: false, compact: false, line: lined[top], stage: None }
+            })
+            .collect();
+        // A heading sits at the foot of its row, over the controls under it.
+        let headings: Vec<(grid::Rect, String)> = labels
+            .iter()
+            .map(|(text, at)| {
+                let r = at.y as usize;
+                (grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[r] + row_h[r] + spare[r] - grid::HEADING, w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: grid::HEADING }, text.clone())
+            })
+            .collect();
+        let bottom = tiles.iter().map(|t| t.rect.y + t.rect.h).fold(0., f32::max);
+        if flowed.tiles.is_empty() && flowed.panels.is_empty() && flowed.headings.is_empty() {
+            return grid::Laid { tiles, placed_headings: headings, height: bottom.max(1.), ..Default::default() };
+        }
+        // What the page flows goes under the placed controls.
+        let down = bottom + self.gap;
+        flowed.headings.iter_mut().for_each(|h| h.0 += down);
+        flowed.placed_headings = headings;
+        flowed.cards.iter_mut().for_each(|c| c.y += down);
+        flowed.panels.iter_mut().for_each(|p| p.rect.y += down);
+        flowed.tiles.iter_mut().for_each(|t| t.rect.y += down);
+        flowed.height += down;
+        // A master's detail counts the first of the tiles: the placed ones come after it.
+        if flowed.detail.is_some() {
+            flowed.tiles.extend(tiles);
+        } else {
+            flowed.tiles.splice(0..0, tiles);
+        }
+        flowed
+    }
+
+    /// The generated editor is a compact list (#509): no layout file is drawn. The dial and the left knob (pane 0) move
+    /// the cursor over its rows, the right knob (pane 1) changes the row's value; the engine is told the screen shows a
+    /// list, so those knobs navigate rather than play.
+    pub fn lists(&self) -> bool {
+        #[cfg(test)]
+        if self.grid {
+            return false;
+        }
+        self.picked.is_none()
+    }
+
+    /// For the grid's own tests (views, masters, every control kind): pages without a layout file drawn on the grid that
+    /// draws a layout file's flowed elements, as the generated editor was before it became a list (#509).
+    #[cfg(test)]
+    pub fn on_grid(mut self) -> Screen {
+        self.grid = true;
+        self
+    }
+
+    /// The right knob (or a wheel) on the cursor's row: its value `by` steps on, in a gesture that ends when the cursor
+    /// leaves the row. With no cursor, the first move shows it on the first row in view.
+    fn edit_row(&mut self, by: i32) {
+        let Some(k) = self.cursor else {
+            if self.strip.is_none() {
+                self.cursor = self.laid.tiles.iter().position(|t| t.rect.y >= self.scroll - 0.5);
+            }
+            return;
+        };
+        let Some(p) = self.param_of(k, 0).filter(|p| !p.readonly()) else { return };
+        if !self.gestures.contains(&p.id) {
+            self.end_gestures();
+            self.begin(p.id);
+        }
+        self.dial(k, 0, by);
+    }
+
+    /// Puts the cursor's tile back at the default the plugin reported (`params.list` `defaultValue`), through the same
+    /// `params.set` an edit sends (#511). A read-only parameter, and one already at its default, are left alone; a
+    /// range's two ends are each put back.
+    fn reset_tile(&mut self) {
+        let Some(k) = self.cursor else { return };
+        let Some(t) = self.laid.tiles.get(k) else { return };
+        let low = self.params[t.param].clone();
+        let high = if t.control == Control::Range { self.high(&low).cloned() } else { None };
+        for p in high.into_iter().chain(std::iter::once(low)) {
+            let to = default_of(&p);
+            if !p.readonly() && to != self.value(&p) {
+                self.set_once(&p, to);
+            }
+        }
+    }
+
+    /// A wheel turned over a row of the list: the row takes the cursor and its value moves `by` steps.
+    pub fn wheel(&mut self, tile: i32, by: i32) {
+        let k = tile.max(0) as usize;
+        if k >= self.laid.tiles.len() {
+            return;
+        }
+        if self.cursor != Some(k) {
+            self.end_gestures();
+        }
+        self.edit = Edit::None;
+        self.strip = None;
+        self.cursor = Some(k);
+        self.edit_row(by);
+        self.show();
     }
 
     /// The shared scroll bar's lane: its own width and the gap the tiles leave between them and it.
@@ -506,6 +825,26 @@ impl Screen {
         self.show();
     }
 
+    /// The engine's `controllers` notification: what its physical controls wait to pick up (`waiting`). The page keeps
+    /// the parameters' and repaints only when this node's changed and the page is on screen (`shown` draws them later).
+    pub fn controllers(&mut self, state: &Value, on_screen: bool) {
+        let waiting: Vec<(u64, u32, f64)> = state["waiting"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w["kind"] == "parameter")
+            .filter_map(|w| Some((w["node"].as_u64()?, w["param"].as_u64()? as u32, w["position"].as_f64()?)))
+            .collect();
+        if waiting != self.waiting {
+            let mine = |l: &[(u64, u32, f64)]| l.iter().filter(|w| w.0 == self.node).copied().collect::<Vec<_>>();
+            let moved = mine(&waiting) != mine(&self.waiting);
+            self.waiting = waiting;
+            if on_screen && moved {
+                self.show_soon();
+            }
+        }
+    }
+
     /// Whether the page shown has an FM view, which draws dots when `set_positions` gives it positions.
     #[allow(dead_code)]
     pub fn wants_positions(&self) -> bool {
@@ -514,13 +853,22 @@ impl Screen {
 
     /// The tiles shown, by priority, for the device's screen knobs (as ParameterGrid::publishScreen). On a page
     /// with an FM view the selected operator's parameters come first, so the knobs play the operator in view.
-    fn publish(&mut self) {
+    fn shown_params(&self) -> Vec<usize> {
         if self.params.is_empty() {
-            return;
+            return Vec::new();
         }
         let detail = self.laid.detail.as_ref().map_or(0, |d| d.tiles);
-        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).map(|t| t.param).collect();
+        // A button is pressed, not turned: no knob plays it.
+        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).filter(|t| t.control != Control::Button).map(|t| t.param).collect();
         by_priority(&self.params, &mut shown);
+        // A layout's selected table row and its detail come first, so the knobs play the row in view.
+        if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
+            let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+            let first: Vec<usize> = l.pages.get(page).map_or(vec![], |p| p.items.iter().filter(|i| i.table.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r) || i.detail.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r)).map(|i| i.param).collect());
+            shown.sort_by_key(|i| !first.contains(i)); // stable: the order within each part stays
+            let mut seen = vec![];
+            shown.retain(|i| !seen.contains(i) && { seen.push(*i); true });
+        }
         // The selected one's parameters, all of them in the plugin's priority order, then the view's own, then the rest.
         if let Some(d) = &self.laid.detail {
             // The table's row of the selected operator first, its columns left to right (level, coarse, fine, ratio,
@@ -537,8 +885,44 @@ impl Screen {
             });
             shown = first;
         }
+        shown
+    }
+
+    /// What the bar of the screen's knobs says (issue #473): the name and the live value of the parameter
+    /// each knob would change, in the order the knobs play them, and nothing for a knob with none.
+    pub fn knob_labels(&self, count: usize) -> Vec<String> {
+        self.shown_params()
+            .into_iter()
+            .take(count)
+            .map(|i| {
+                let p = &self.params[i];
+                let value = self.value_text(p);
+                if value.is_empty() { p.name.clone() } else { format!("{} {}", p.name, value) }
+            })
+            .chain(std::iter::repeat(String::new()))
+            .take(count)
+            .collect()
+    }
+
+    fn publish(&mut self) {
+        if self.params.is_empty() {
+            return;
+        }
+        let shown = self.shown_params();
         let name = self.entries.get(self.entry).map(|e| self.model.pages[e.page].name.clone()).unwrap_or_default();
-        let params: Vec<Value> = shown.iter().take(64).map(|&i| json!({"kind": "parameter", "node": self.node, "param": self.params[i].id})).collect();
+        // A range's tile publishes its high end too, so a screen knob on it stops where a drag and the dial do.
+        let params: Vec<Value> = shown
+            .iter()
+            .take(64)
+            .map(|&i| {
+                let p = &self.params[i];
+                let mut entry = json!({"kind": "parameter", "node": self.node, "param": p.id});
+                if let Some(h) = self.high(p) {
+                    entry["high"] = json!(h.id);
+                }
+                entry
+            })
+            .collect();
         let screen = json!({"name": name, "params": params});
         if screen != self.published {
             self.published = screen.clone();
@@ -553,10 +937,16 @@ impl Screen {
         for (_, members) in self.groups() {
             for i in members {
                 let p = self.params[i].clone();
-                ids.push(p.id);
-                // Only the ones a tile spells out all of (switch or buttons: few values); a list's are asked when it opens.
-                if p.stepped && p.values() <= BUTTONS_MOST && !p.readonly() {
-                    self.ask_labels(&p);
+                // A layout range's high end is no group member: its value and texts are asked here too.
+                let high = self.high(&p).cloned();
+                for q in std::iter::once(p).chain(high) {
+                    if !ids.contains(&q.id) {
+                        ids.push(q.id);
+                    }
+                    // Only the ones a tile spells out all of (switch or buttons: few values); a list's are asked when it opens.
+                    if q.stepped && q.values() <= BUTTONS_MOST && !q.readonly() {
+                        self.ask_labels(&q);
+                    }
                 }
             }
         }
@@ -701,7 +1091,7 @@ impl Screen {
     }
 
     fn value(&self, p: &Param) -> f64 {
-        self.values.get(&p.id).copied().unwrap_or(p.default.clamp(p.min.min(p.max), p.max.max(p.min)))
+        self.values.get(&p.id).copied().unwrap_or_else(|| default_of(p))
     }
 
     fn value_text(&self, p: &Param) -> String {
@@ -712,7 +1102,19 @@ impl Screen {
     }
 
     fn high(&self, p: &Param) -> Option<&Param> {
-        p.range_high.and_then(|h| self.params.iter().find(|q| q.id == h))
+        let id = self.ranges.get(&p.id).copied().or(p.range_high)?;
+        self.params.iter().find(|q| q.id == id)
+    }
+
+    /// A range's text: the pair of ends. Keys are named as notes ("C-1–G9"), as the keyboard and the Parts list name
+    /// them (`play::note_name`); other pairs read as the plugin writes each end.
+    fn range_text(&self, low: &Param, high: &Param) -> String {
+        if matches!(low.field.as_str(), "keyLow" | "keyHigh") {
+            let key = |p: &Param| crate::play::note_name(self.value(p).round() as i64);
+            format!("{}–{}", key(low), key(high))
+        } else {
+            format!("{}–{}", self.value_text(low), self.value_text(high))
+        }
     }
 
     /// The parameter a tile's part sets: a range's high end for part 1.
@@ -732,7 +1134,7 @@ impl Screen {
             (theme.get_font_scale(), theme.get_spacing())
         });
         let mut value = self.value_text(p);
-        let mut name = p.name.clone();
+        let mut name = self.picked.and_then(|k| self.layouts[k].pages.get(self.entries.get(self.entry)?.page)?.items.iter().find(|x| x.param == t.param && x.label.is_some())?.label.clone()).unwrap_or_else(|| p.name.clone());
         // Under the heading "Operator 5" a control's own name does not say the number again; the cursor's readout and the
         // knobs keep the full name.
         if let (true, Some(d)) = (t.compact, &self.laid.detail) {
@@ -753,7 +1155,7 @@ impl Screen {
         if t.control == Control::Range {
             if let Some(h) = self.high(p) {
                 high = h.norm(self.value(h)) as f32;
-                value = format!("{} – {}", value, self.value_text(h));
+                value = self.range_text(p, h);
             }
         }
         if t.control == Control::Switch {
@@ -762,6 +1164,12 @@ impl Screen {
                 "0" | "" => "Off".into(),
                 _ => value,
             };
+        }
+        // A button says its element's text (empty: its icon alone), else its value's text.
+        let item = self.picked.and_then(|k| self.layouts[k].pages.get(self.entries.get(self.entry)?.page)?.items.iter().find(|x| x.param == t.param));
+        let symbol = item.filter(|_| t.control == Control::Button).map_or(0, |x| x.icon);
+        if let Some(text) = item.filter(|_| t.control == Control::Button).and_then(|x| x.text.clone()) {
+            value = text;
         }
         let labels: Vec<String> = if t.control == Control::Buttons { self.labels(p).0 } else { vec![] };
         let icons: Vec<i32> = grid::icons_for(p, &labels);
@@ -801,6 +1209,15 @@ impl Screen {
             linked: t.linked,
             cell: t.control == Control::Knob && t.compact && grid::knob_is_cell(t.rect.w, t.rect.h, scale, spacing),
             compact: t.compact,
+            line: t.line,
+            symbol,
+            // A master's detail follows the operator in front: its controls fill in that operator's color.
+            op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
+            // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
+            // values have no plugin default to differ from: it says which differ from their reference (#531).
+            default: if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
+            // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
+            ghost: self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32),
         }
     }
 
@@ -865,6 +1282,8 @@ impl Screen {
             points: ModelRc::new(VecModel::from(points)),
             labels: ModelRc::new(VecModel::from(labels)),
             boxes: ModelRc::new(VecModel::from(boxes)),
+            // The FM overview's handles are the operator in front's, in its color.
+            node: if matches!(panel.view, views::View::Fm(_)) { views::Ink::operator(self.operator).0 } else { 0 },
         }
     }
 
@@ -895,6 +1314,7 @@ impl Screen {
             self.gap = gap;
             self.relayout();
         }
+        self.follow_row();
         self.follow(g.get_view_height());
         g.set_name(self.name.as_str().into());
         self.side = g.get_layout() == 1;
@@ -934,15 +1354,25 @@ impl Screen {
         }
         let cards: Vec<GridCard> = self.laid.cards.iter().map(|c| GridCard { x: c.x, y: c.y, w: c.w, h: c.h }).collect();
         put!(get_cards, set_cards, cards);
-        let headings: Vec<GridHeading> = self.laid.headings.iter().map(|(y, t)| GridHeading { y: *y, text: t.as_str().into() }).collect();
+        let mut headings: Vec<GridHeading> = self.laid.headings.iter().map(|(y, t)| GridHeading { x: 0., y: *y, w: -1., text: t.as_str().into() }).collect();
+        headings.extend(self.laid.placed_headings.iter().map(|(r, t)| GridHeading { x: r.x, y: r.y, w: r.w, text: t.as_str().into() }));
         put!(get_headings, set_headings, headings);
         let panels: Vec<GridPanel> = (0..self.laid.panels.len()).map(|k| self.panel_data(k)).collect();
         if let Some(m) = sync_panels(g.get_panels(), panels) {
             g.set_panels(m);
         }
+        g.set_list_rows(self.lists());
+        g.set_pages_bottom(self.local);
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
-        let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() { "Reading the parameters...".to_string() } else { self.message.clone() };
+        let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() {
+            "Reading the parameters...".to_string()
+        } else if self.message.is_empty() && self.picked.is_none() && !self.generated && !self.layouts.is_empty() {
+            // The plugin has a layout, for a larger display than this: the generated editor is no fault.
+            "This plugin's own layout needs a larger display.".to_string()
+        } else {
+            self.message.clone()
+        };
         g.set_message(message.into());
         match self.edit {
             Edit::List(k) => {
@@ -1031,7 +1461,7 @@ impl Screen {
         let p = self.params[t.param].clone();
         match t.control {
             Control::Value => {}
-            Control::Switch => {
+            Control::Switch | Control::Button => {
                 let to = if self.value(&p) > p.min { p.min } else { p.max };
                 self.set_once(&p, to);
             }
@@ -1222,6 +1652,9 @@ impl Screen {
                         // Past the last tile of the rows in view the rows go on: a row on, the cursor at its start.
                         self.page_rows(1);
                         At::Tile((fixed + (per - 1) * columns).min(self.laid.tiles.len().saturating_sub(1)))
+                    } else if forward && self.local && t + 1 >= n {
+                        // The host page's tabs are along the bottom: after the last tile.
+                        bars.first().map_or(At::Tile(t), |&stop| self.selected(stop))
                     } else if forward {
                         At::Tile((t + 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t == fixed && self.can_page(t, -1) {
@@ -1229,6 +1662,8 @@ impl Screen {
                         At::Tile((fixed + columns - 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t > 0 {
                         At::Tile(t - 1)
+                    } else if self.local {
+                        At::Tile(0)
                     } else {
                         match bars.last() {
                             Some(&stop) => self.selected(stop),
@@ -1248,11 +1683,13 @@ impl Screen {
                     } else if forward {
                         match bars.get(place + 1) {
                             Some(&next) => self.selected(next),
-                            None if n > 0 => At::Tile(0),
+                            None if n > 0 && !self.local => At::Tile(0),
                             None => at,
                         }
                     } else if place > 0 {
                         self.selected(bars[place - 1])
+                    } else if self.local && n > 0 {
+                        At::Tile(n - 1)
                     } else {
                         at
                     }
@@ -1560,6 +1997,15 @@ impl Screen {
                     self.open_entry(row, i);
                 }
             }
+            // The list's rows: the right knob and left and right change the row's value; the dial, the left knob, up and down
+            // move. On the pages' or the tabs' row the knobs walk it as before.
+            // Backspace puts the cursor's tile back at its default, through the same `params.set` an edit sends (#511).
+            (Edit::None, Action::Reset) if self.strip.is_none() => self.reset_tile(),
+            (Edit::None, Action::Move { pane: Some(1), by } | Action::Arrow { dx: by, dy: 0 }) if self.lists() && self.strip.is_none() => self.edit_row(by),
+            (Edit::None, Action::Move { by, .. } | Action::Arrow { dx: 0, dy: by }) if self.lists() && self.strip.is_none() => {
+                self.end_gestures();
+                self.step(by);
+            }
             (Edit::None, Action::Move { pane: Some(0), by }) => self.arrow(by, 0),
             (Edit::None, Action::Move { pane: Some(1), by }) => self.arrow(0, by),
             (Edit::None, Action::Move { by, .. }) => self.step(by),
@@ -1579,6 +2025,7 @@ impl Screen {
             // Cancel backs out a layer: the cursor on the search, a row of tabs or a tile, the search (the
             // reference's Escape), then the screen.
             (Edit::None, Action::Cancel(_)) => {
+                self.end_gestures();
                 if self.at().is_some() {
                     self.go(At::Tile(0));
                     self.cursor = None;
@@ -1596,7 +2043,7 @@ impl Screen {
 
     /// Whether the page has a search field: a plugin of more than 24 parameters, as the reference's.
     fn search_shown(&self) -> bool {
-        self.params.len() > TABBED_ABOVE
+        self.params.len() > TABBED_ABOVE && !self.local
     }
 
     /// The search text changed: its matches from every page are laid out from the top.
@@ -1629,14 +2076,32 @@ impl Screen {
     /// The screen's own action, which the top bar carries: the search, for a plugin of more than 24 parameters; the
     /// text searched for while one is on.
     pub fn bar_tools(&self) -> Vec<crate::topbar::Tool> {
-        if !self.search_shown() {
-            return vec![];
+        let mut tools = vec![];
+        if self.search_shown() {
+            tools.push(crate::topbar::Tool::new(if self.search.is_empty() { "Search".to_string() } else { format!("Search: {}", self.search) }));
         }
-        vec![crate::topbar::Tool::new(if self.search.is_empty() { "Search".to_string() } else { format!("Search: {}", self.search) })]
+        // The view toggle, where the plugin has a layout: on while the generated editor is shown.
+        if !self.layouts.is_empty() && !self.local {
+            tools.push(crate::topbar::Tool { on: self.generated, ..crate::topbar::Tool::new("Generated editor") });
+        }
+        tools
+    }
+
+    /// The bar's action `i` of `bar_tools`.
+    pub fn tool(&mut self, i: usize) -> Outcome {
+        if self.search_shown() && i == 0 {
+            return self.search_tap();
+        }
+        self.toggle_view();
+        Outcome::Stay
     }
 
     /// The cursor is on the first stop, whichever it is: moving up leaves for the top bar.
     pub fn at_top(&self) -> bool {
+        if self.local {
+            // The host page's tabs are along the bottom: its first tile is its top.
+            return self.at() == Some(At::Tile(0)) && self.edit == Edit::None;
+        }
         match self.at() {
             Some(At::Bar(Stop::Row(row), _)) => self.bars().first() == Some(&Stop::Row(row)) && self.edit == Edit::None,
             Some(At::Tile(0)) => self.bars().is_empty() && self.edit == Edit::None,
@@ -1688,7 +2153,14 @@ impl Screen {
 
     fn drag_now(&mut self, tile: i32, part: i32, norm: f32) {
         let Some(p) = self.param_of(tile as usize, part as usize) else { return };
-        let to = p.denorm(norm as f64);
+        let mut to = p.denorm(norm as f64);
+        // A range's ends do not cross: the low end stays at or under the high, the high at or over the low.
+        if self.laid.tiles[tile as usize].control == Control::Range {
+            let low = self.params[self.laid.tiles[tile as usize].param].clone();
+            if let Some(h) = self.high(&low) {
+                to = if part == 1 { to.max(self.value(&low)) } else { to.min(self.value(h)) };
+            }
+        }
         if to != self.value(&p) {
             self.set(&p, to);
             self.show();
@@ -1805,8 +2277,17 @@ impl Screen {
         self.cursor = Some(k);
         self.strip = None;
         let p = self.params[t.param].clone();
-        if t.control == Control::Buttons && stop >= 0 {
+        if self.lists() {
+            // A row tapped is chosen; a drag or a wheel changes it.
+        } else if t.control == Control::Buttons && stop >= 0 {
             self.set_once(&p, p.min + stop as f64);
+        } else if t.control == Control::Stepper && stop >= 0 {
+            // The minus button (stop 0) and the plus (stop 1): one whole step, kept in the parameter's range.
+            let now = self.value(&p);
+            let to = (now + if stop == 1 { 1. } else { -1. }).clamp(p.min.min(p.max), p.max.max(p.min));
+            if to != now {
+                self.set_once(&p, to);
+            }
         } else {
             self.press(k);
         }
@@ -2046,6 +2527,23 @@ pub fn tabs_for(params: &[Param], page: &[usize]) -> Vec<String> {
 fn tidy(v: f64) -> String {
     let s = format!("{v:.4}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Whether a parameter's value differs from its reported default (`params.list` `defaultValue`): a stepped one by
+/// equality, a continuous one by more than half of one display step — the grid's dial steps a continuous parameter by
+/// `(max - min) / 100` (`dial`), so half a step is `(max - min) / 200`, the same step and not a new number.
+fn differs_from_default(p: &Param, v: f64) -> bool {
+    let d = default_of(p);
+    if p.stepped {
+        v != d
+    } else {
+        (v - d).abs() > (p.max - p.min) / 200.
+    }
+}
+
+/// The default as `value` reads it for a parameter no value has arrived for, and as Reset sends it: clamped into the range.
+fn default_of(p: &Param) -> f64 {
+    p.default.clamp(p.min.min(p.max), p.max.max(p.min))
 }
 
 

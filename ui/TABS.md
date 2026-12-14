@@ -70,7 +70,7 @@ So the family has three users today: the parameter pages (two levels), and Play'
   `Theme.side-share` (**12%**) of the screen's width (99 at 826, 77 at 640, 48 at 400). It grows with `fontScale` and
   `spacing` (74.6 at spacing 1.6, 97 at font 1.4, 55.6 at spacing 0.6 and font 0.8, tests/tabs.rs
   `a_rails_width_is_the_themes_and_at_most_twelve_percent_of_the_screen`). Between the pages' rail and the tabs' there is the
-  theme's gap; the content starts one margin after the last rail.
+  theme's gap; the content starts a margin after the last rail's reach (two margins after the last rail, #430).
   **A lone rail** (the Library's, the Settings': pages and no second level) is wider when its longest label needs it: the
   label on one line at the small type in bold (a word that cannot break; a label with a space may break as before) plus the
   tab's padding each side, at most `Theme.rail-label-share` (**16%**) of the width ("Performances" is 105 logical px at 826,
@@ -113,6 +113,10 @@ is unchanged.)
 
 Everything comes from the theme file: the `tabs` style, the colors, `radius`, `spacing`, `fontScale`; nothing
 is a literal.
+- `tabJoin` (optional, default `apart`): `joined` puts neighboring tabs together with no gap between them and one
+  line between neighbors (a row, a column and a rail, in both `tabs` styles), so a strip or a rail reads as one
+  segmented control (a joined column's unselected tabs do not sit back from the rule); `apart` is the theme's gap and a hairline each, as before. The app theme (oscairn-block) is
+  joined; the other built-in themes are apart.
 
 - `segmented`: the tabs lie in a track (the raised color, the radius + 4); the selected one is a piece lifted
   out of it (the soft shadow where `depth` is soft), rounded by the radius + 1. In a column the track is a
@@ -122,9 +126,10 @@ is a literal.
   the theme's gap between them, the first one at the row's left edge, rounded by the corner: the selected one differs by fill
   and ink only, not size, and the row is as tall as what stands beside it (the Library's search box: tests/library_tabs.rs, in
   every theme at 1.55 and 1). In a column or rail every tab is likewise the whole height of its row, the theme's gap
-  between them (none in a segmented style); the selected one reaches the rule and the page past it, the others stop short
-  of it and sit 4 px back, outlined by the hairline. The gap is designed: a strip of the screen between two tabs is not a
-  seam (tests/vertical_tabs.rs measures each tab's height and the gap between neighbors in every theme at 1.55 and 1).
+  between them (none in a segmented style, and none where the theme joins them, `tabJoin` above); the selected one reaches
+  the rule and the page past it, the others stop short of it and sit 4 px back, outlined by the hairline. The gap is
+  designed: a strip of the screen between two tabs is not a seam (tests/vertical_tabs.rs measures each tab's height and
+  the gap between neighbors in every theme at 1.55 and 1).
 - The selected tab is told by its fill, not an outline: `Theme.tab-on` with its text `Theme.tab-on-ink` in
   bold, against an unselected tab's `Theme.tab-off` with `Theme.tab-off-ink` in regular weight. They are set
   from the theme by src/palette.rs `tabs`: the selected fill is the accent where the accent holds
@@ -260,8 +265,8 @@ version (two columns as wide as the longest name, 104 and 109 for the five pages
 | the FM fixture (one page) | 814 x 405 = 329 198 (no rows: nothing to switch) | 814 x 405 = 329 198 | 814 x 405 = 329 198 (no rails) |
 
 The strips' numbers did not change. `side` leaves the tiles the full height (465 less the bar's 48 and the 6 px margin above and
-below) and now costs 142 + 4 + 6 + 6 of the width with both rails (the rails 2 x 71, the gap between them, the margin after
-them and at the right edge): the content is 668 wide, three columns of 210 or more (the reference's rule, GRID.md), where the first
+below) and now costs 142 + 4 + 6 + 6 + 6 of the width with both rails (the rails 2 x 71, the gap between them, the margin after
+them, the content's own margin and the margin at the right edge): the content is 662 wide, three columns of 210 or more (the reference's rule, GRID.md), where the first
 version's 593 had two. The rails leave 8% more area than two strips for the five pages and 4% more for two pages, and the tabs are
 as tall as the screen.
 

@@ -16,6 +16,8 @@ November 12, 2026, a read-only survey of a running FANTOM-07 over SSH with Rolan
 undisturbed and nobody at the panel: `/proc`, `/sys`, the live device tree, the kernel's own
 configuration (`/proc/config.gz`), the boot log, the start-up scripts and the app's open
 files, threads and memory maps. What that survey showed is in
+[What the unit shows](#what-the-unit-shows) below. [What Roland's programs do](#what-rolands-programs-do) points to where the keys,
+the audio link, the panel and the link to the BMCs are covered. Later that day the owner stopped Roland's
 app and read the devices by hand: [With Roland's app stopped](#with-rolands-app-stopped). What
 none of it settles is in
 [What needs the owner at the instrument](#what-needs-the-owner-at-the-instrument).
@@ -31,6 +33,8 @@ none of it settles is in
 - **Audio:** the i.MX's SAI1 runs a TDM link of 16 slots of 32 bits at 48 kHz, left-justified,
   to Roland's BMC chips, which are the bit clock and frame master: the i.MX makes no audio
   clock of its own (SAI1's master clock is off). ALSA calls it `hw:1,0`; Roland's app opens 6
+  channels each way, S32_LE. The app plays its sampler on channels 2 to 5,
+  leaves 0 and 1 silent, and samples from its first two input channels. **Audio played into `hw:1,0`
   is heard without Roland's app**, on every pair tried, and Oscairn's engine has played
   through it ([With Roland's app stopped](#with-rolands-app-stopped)).
 - **Panel:** Roland's driver (`i2c-slave-coms`, built into the kernel) makes the i.MX an I2C
@@ -151,6 +155,7 @@ swapped), with 100 KB locked.
   pointer, ALSA zeroing what has played. The stream's owner is a "SmplTask" thread, and the app
   holds its sample files open, so inferred: what the i.MX sends is **sample playback** (pads,
   the sampler) for the BMCs to mix, and what it receives is audio to **sample**; the synth
+  voices and the main mix are the BMCs'. The app's use of the six channels agrees.
 - **Slots:** NXP's SAI driver enables the first *n* slots for *n* channels, so Roland's six are
   inferred to be slots 0 to 5. Roland's `thru.sh` opens all 16 both ways
   (`arecord -D hw:1,0 -c 16 -f S32_LE --rate=48000 | aplay -D hw:1,0`), so 16 channels are
@@ -185,7 +190,7 @@ The i.MX has two USB 2.0 controllers (ChipIdea):
 - **DIN MIDI IN and OUT are not Linux's** (inferred, strongly): the four i.MX UARTs are UART1
   and UART3 (with RTS/CTS), UART2 (the console, `ttymxc1`, 115,200) and UART4; no process holds
   UART1, 3 or 4, and none has sent or received a byte since boot. Roland's test tool names a
-  ([MIDI ports](#midi-ports)).
+  raw MIDI device `hw:2,0,0`, a card that does not exist in normal use, in code it never calls.
 - **ALSA:** raw MIDI is built in (`CONFIG_SND_RAWMIDI=y`); the **sequencer is not**
   (`# CONFIG_SND_SEQUENCER is not set`, hence no `/dev/snd/seq`), nor `snd-aloop`, nor
   `snd-dummy`. `snd-usb-audio` and `snd-usbmidi-lib` are on the unit as modules, not loaded.
@@ -204,10 +209,12 @@ The i.MX has two USB 2.0 controllers (ChipIdea):
   device-tree node `i2c@30a40000/i2c_rx@08`, compatible `slave-rxtx`, on I2C3 at 100 kHz; the
   kernel device `2-1008` (address 0x08 with the slave flag). Roland's app opens it read and
   write, but neither it nor the test tool ever writes to it: the lamps go another way
+  (Lamps). I2C3 had raised 142 interrupts since boot with nobody touching the panel.
 - **Panel words travel the panel bus** (measured later that day, Roland's app running, one
   slider moved for 5 seconds and left for 5, in turn): I2C3 took about 200 interrupts a second
   while it moved and none at rest. Meanwhile the app's writes rose from about 1.6 to about
   4 kB a second and the message link's interrupts from 63 to about 180 a second: the app
+  passing each word on to the sound engine, as the app does.
   The bus also takes a burst at start-up: 3,277 interrupts in the first two minutes after boot.
 - **GPIO keys** (`gpio-keys`, `/dev/input/event1`): WRITE on GPIO5_11 (key code 157), MENU on
   GPIO5_12 (139) and TEMPO on GPIO5_13 (152). Roland's app and Weston both read it. Pressed on
@@ -224,6 +231,7 @@ The i.MX has two USB 2.0 controllers (ChipIdea):
   board).
 - **The wheels, lever, sliders and pedals** are panel analog sources by the test tool's
   names (above). Roland's app opens no other device for them; a slider's words were measured on
+  the panel bus (above), and the rest are expected there too.
 
 ### Display and touch
 
@@ -251,6 +259,7 @@ no hidraw. `cpufreq` governor `ondemand`. Modules can be loaded (177 on the unit
 
 Roland's kernel module `tickgen` has a kernel thread that, every millisecond, sends signal 42
 (SIGRTMIN + 8, "Real-time signal 8") to two pids that Roland's application registers through
+ioctls on `/proc/tickgen` (the unit has no kernel tracing, so
 the sending was not watched). Nothing clears them when that application ends, and Oscairn starts
 after it has run, so the signal goes on to a pid number nothing of Roland's holds. Once the pid
 space wraps, whatever process or thread gets that number is killed within a millisecond unless it
@@ -264,6 +273,7 @@ file or ends. So after Roland's application has run, `u_pid` holds a pid nothing
 **What Oscairn changes, at each start:** `oscairn-fantom-start`, once Roland's application has
 gone and the panel holder holds the panel, runs `oscairn-tickgen-reset`, which opens
 `/proc/tickgen` read-only and sets both pids back to -1: ioctl `0x80044B0E` (`u_pid`) and ioctl
+`0x80044B0F` (`u_dbg`), each given a pointer to an int -1. Each
 of the two only copies that int and stores it, nothing else, and -1 is the value the module
 loads with. A failure is logged and the start goes on. It is a runtime change to the module's
 memory, nothing on disk: **a reboot undoes it**, and so does Roland's application registering
@@ -287,6 +297,8 @@ played into `hw:1,0` while a program kept reading `/dev/ttyGS0`.
 
 - **The keys arrive on `/dev/ttyGS0` with nothing sent first.** Opened raw with echo off and
   only read, it gives 18 seconds of playing as 26,096 bytes, every byte in a frame of the shape
+  The message link gives. Each key event comes twice: a kind-3 frame from
+  0x02 to **0x61** (not 0x63 or 0x64) holding a MIDI word (first byte 0x29
   on, 0x28 off: port 2; then 0x91 or 0x81, the note and the velocity; a note off carries a
   release velocity), and a kind-6 frame from 0x02 to 0x60 holding a panel word (0x88 on, 0x87
   off, then the note, 0 and the velocity). In that capture the two always agree, and the panel
@@ -312,10 +324,12 @@ played into `hw:1,0` while a program kept reading `/dev/ttyGS0`.
   stopped, the instrument stayed silent while the owner played: Roland's engine keeps the
   setting after its app stops. It does not survive a power cycle (it was on again after one, and
   Roland's sound with it). On a fresh boot with Local Switch on, after Roland's app was stopped,
+  writing the two Local Switch frames (The message link) to `/dev/ttyGS0`,
   raw with echo off, turned it off: in the 12 seconds of playing after, the link carried only the
   keys' own frames, and no zone's MIDI word. The engine now sends them when it starts
   ([The key reader](#the-key-reader)).
 - **The panel reports only while a program holds its device** (measured that evening, and
+  what Roland's driver does: The panel's driver). Taken over within about
   a second of Roland's app letting go of `/dev/i2c-slave-2`, the panel went on sending with
   nothing sent to the instrument at all: 2,736 slider messages in a minute, 863 of them in the
   first 20 seconds, before anything else was done. Left unheld for about a minute, it went silent
@@ -350,6 +364,7 @@ played into `hw:1,0` while a program kept reading `/dev/ttyGS0`.
   23, 22, 21, 20 and 19: SAMPLING is 23 and PAD MODE 22, the other way round from the map until
   then. The pads, pressed from the bottom left, left to right and row by row upward, sent 101,
   103, 102, 100, then 98, 97, 96, 99, then 92, 94, 95, 93, then 91, 88, 89, 90: Roland's pad 1
+  (as its panel is taken to be printed: the owner has not yet checked the
   printed labels) is the top left. S1 and S2 are switches 86 and 87. **WRITE, MENU and TEMPO sent
   nothing on the panel bus**: they are gpio-keys only ([Panel, buttons and lights](#panel-buttons-and-lights)).
   E1 to E6 were turned and not pushed, so their push switches (40, 41, 48, 49, 56 and 57) are still
@@ -393,56 +408,13 @@ played into `hw:1,0` while a program kept reading `/dev/ttyGS0`.
   it showed "program version error" and did nothing, with nothing else holding the link. Treat
   stopping it as needing a power cycle to get it back.
 
+## What Roland's programs do
 
-confirm or refute each is in
-files stay off the repository.
-
-### The message link
-
-
-  them, were not read in detail.
-  bytes 1 to 3 are the MIDI message.
-
-### Keys
-
-  test (inferred: unmute).
-  down.
-
-
-  the app: the CTRL jacks and their
-  `/dev/i2c-slave-2`.
-
-### Panel messages
-
-  ([The panel holder](#the-panel-holder)).
-
-### The panel's driver
-
-
-  difference.
-  `i2c_slave_rx: Rx fifo over flow`).
-
-### Lamps
-
-  passes it to the panel (inferred).
-  level's low seven bits.
-  their blue.
-  seen lit on the unit by Oscairn. With
-
-### The audio link's channels
-
-  defaults.
-
-### MIDI ports
-
-  message link.
-  play them itself (inferred).
-
-
-
-- **Lamps** stop changing.
-  engine the kind-9 frame above.
-  (inferred, untested).
+How Roland's app and factory test tool use the message link, the audio link's channels,
+the MIDI ports and the panel is kept outside this repository. What Oscairn itself relies on
+from them is stated where it is used, in [The panel reader](#the-panel-reader),
+[The key reader](#the-key-reader) and [What Oscairn has](#what-oscairn-has). Roland's files
+stay off the repository.
 
 ## What Oscairn has
 
@@ -625,6 +597,7 @@ a FIFO (before the panel holder; it now reads from a holder only). That shows th
 run on the unit yet. Idle there with `--audio null`, the engine held 125 MiB resident (its
 memory locked, at the profile's `instrument` reliability) and its three plugin workers 52 MiB
 together. On 4.19 the engine can have no memory pressure trigger (PSI is Linux 4.20 and later):
+it then logs that it has none and goes on without. Until November 13 the app showed
 on the FANTOM's screen as one more X11 client of Roland's Xwayland on `:0`, whose abstract socket
 a chroot does not hide (seen on the unit on November 12: [The screen](#what-oscairn-has)); since
 then `oscairn-fantom-start` puts it on the bundle's own X server instead ([The display](#the-display)).
@@ -1199,7 +1172,10 @@ position has no steps; not yet). An analog or switch control may have `"invert":
 normally-closed pedal: its position reads 1 minus itself and a press reads as off (the map refuses
 it on an encoder, which has a negative `step`, and with a `navigate`). A device with no entry for a role does not have that control.
 
+The shipped map's layout and IDs are Roland's, and on the unit every
 control the owner touched decoded to its name
+([With Roland's app stopped](#with-rolands-app-stopped)): the factory test tool (`qctest`) prints each message's kind, number and
+value, and the app (`mi078`) reads the same bits. Its
 `estimated` list is empty. The layout:
 
 | Byte | Bits | What |
@@ -1250,6 +1226,8 @@ Not in the map, with Roland's numbers for them:
 
 Which physical control does what in a list is the **panel map's** (`navigate` on a control,
 [schema](panel-map.schema.json)); the app knows only the actions: move a pane's cursor by some
+steps, confirm the item under it, cancel. The FANTOM-07's map (the
+controls' names are as sure as the rest of the map; what each does on the unit is
 **unverified** until tried):
 
 | Control | Map entry | In a list |
@@ -1324,6 +1302,7 @@ has no uinput); not yet run on the unit. MENU held at power-on is still read on 
 
 ### What it does not do yet
 
+- **Lamps:** none is set; they go over `/dev/ttyGS0` (Lamps), which Oscairn only reads.
 - **Fixed controls** (the VALUE dial, cursor, ENTER, EXIT, transport and the rest) decode and show
   in the dump, and WRITE, MENU and TEMPO reach the engine from `gpio-keys`, but the engine has
   nothing to give most of them to: the controller layer plays assignable controls only. PLAY and
@@ -1402,9 +1381,11 @@ timeout. Before reading or writing anything it makes the device raw with echo an
 off, and reads the settings back; where they do not hold it neither reads nor writes (with echo
 on, the tty layer would send each byte received back to the BMC side). It opens the device for
 reading and writing, and **writes these only:** with the profile's `keyboard.localOff` (`--keyboard-local off`),
+the two Local Switch off frames (The message link), once, the first time the device is
 open and raw; on a cold start (`OSCAIRN_BMC_COLD` set) the panel's start word before them and the sound
 engine's two start messages after them ([The cold start's audio](#the-cold-starts-audio)), each logged
 (`cold start: ...`), all before any lamp frame; and the lamp frames `panel.lamps` asks for
+(Lamps), each whole, from the engine's control thread under a lock the reader holds
 while it opens or closes the device (a lamp asked for while the device is not open is not sent,
 and is sent at the next request that names it). A failed write is
 logged (`Local Switch off not sent: ...`, or `Local Switch off sent` when it went) and reading

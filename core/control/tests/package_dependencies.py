@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Packages that need packages (dependencies.packages, docs/library-archive.md), through RPC.
 
-usage: package_dependencies.py RPC-SERVER PLUGIN OSCAIRN-SIGN FIXTURE.clap BUILD-INDEX.py TYPE-MANIFEST
+usage: package_dependencies.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 FIXTURE.clap BUILD-INDEX.py TYPE-MANIFEST
 
 A repository built with the template's index builder holds a chain of three packages of three
 kinds: a plugin package needing a content library, which needs a types package declaring a type
@@ -43,14 +43,20 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
     temp = Path(temporary)
     keys = {}
     for name in ('publisher', 'root', 'index'):
-        _, key_id, public = run(tool, 'key', temp / f'{name}.key').split()
+        # A key file as the C++ oscairn-sign's `key` writes one; its public key read back through a signature.
+        key = temp / f'{name}.key'
+        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
+        key.chmod(0o600)
+        (temp / 'probe').write_bytes(b'probe')
+        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
+        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').split()
         keys[name] = (key_id, public)
     repo = temp / 'submissions'
     shutil.copytree(builder.parents[1], repo)
 
     def record(package_id, olib, platforms, needs=(), requires=None):
         data = olib.read_bytes()
-        dependencies = {'dependencies': {'assets': [], 'packages': [{'id': n, 'version': '1.0.0'} for n in needs]}} if needs else {}
+        dependencies = {'dependencies': {'packages': [{'id': n, 'version': '1.0.0'} for n in needs]}} if needs else {}
         if requires:
             dependencies['requires'] = {'oscairn': requires}
         (olib.parent / f'{olib.stem}.json').write_text(json.dumps({**dependencies,
@@ -59,18 +65,22 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
             'archive': {'path': olib.name, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}))
 
     def library(package_id, needs=(), types=None, requires=None):
-        """A library package with no items: the types it declares (as a type manifest's folder), needing `needs`."""
+        """A library package: the types it declares (as a type manifest's folder), or else a Sound, needing `needs`."""
         olib = repo / 'packages' / package_id / '1.0.0.olib'
         olib.parent.mkdir(parents=True)
         tree = temp / 'trees' / package_id
         tree.mkdir(parents=True)
+        if not types:  # a library part is never empty (RFC 0050)
+            (tree / 'Sounds' / package_id).mkdir(parents=True)
+            (tree / 'Sounds' / package_id / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': {
+                'id': package_id, 'name': package_id, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'nodes': []}))
         if types:
             (tree / 'Types' / package_id).mkdir(parents=True)
             manifest = json.loads(types.read_text())
             manifest['id'] = package_id + '.sample'
             (tree / 'Types' / package_id / 'sample.json').write_text(json.dumps(manifest))
         depends = [a for n in needs for a in ('--package-dependency', n, '1.0.0')]
-        run(tool, 'library-package', '--license', 'MIT', '--key', temp / 'publisher.key', *depends, olib, package_id, package_id, tree)
+        run(tool, 'library-package', '--release', '1.0.0', '--license', 'MIT', '--key', temp / 'publisher.key', *depends, olib, package_id, package_id, tree)
         record(package_id, olib, [], needs, requires)
 
     def plugin_package(package_id, needs):
@@ -93,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
     library('org.kick.absent', requires='99')
     library('org.kick.needy', needs=['org.kick.absent'])
 
-    (temp / 'index-key.pub').write_text(keys['index'][1] + '\n')
+    (temp / 'index-key.pub').write_bytes((keys['index'][1] + '\n').encode())
     run(tool, 'file', temp / 'root.key', temp / 'index-key.pub', temp / 'index-key.sig')
     config = json.loads((repo / 'repository-config.json').read_text())
     config.update(repository='org.example.dependencies', name='Test repository', rootKey=keys['root'][1],
@@ -150,13 +160,14 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
         state = job({'source': str(site), 'id': 'org.kick.needy'})
         check(state['state'] == 'failed' and 'org.kick.absent 1.0.0' in state['error'] and installed() == before,
               'a dependency the repository lacks is named before anything is installed: ' + state.get('error', ''))
-        error = rpc('library.uninstall', {'library': 'org.kick.types'}, expect_error=True)
-        check('needed by org.kick.content' in error['message'] and 'org.kick.types' in installed(), 'a package another needs is not uninstalled: ' + error['message'])
-        error = rpc('library.uninstall', {'library': 'org.kick.content'}, expect_error=True)
-        check('needed by org.kick.keys' in error['message'], 'nor one a plugin package needs: ' + error['message'])
+        # A package with parts (RFC 0050) is removed as a package, whatever its parts.
+        error = rpc('packages.uninstall', {'id': 'org.kick.types'}, expect_error=True)
+        check('used by org.kick.content' in error['message'] and 'org.kick.types' in installed(), 'a package another needs is not uninstalled: ' + error['message'])
+        error = rpc('packages.uninstall', {'id': 'org.kick.content'}, expect_error=True)
+        check('used by Test Keys' in error['message'], 'nor one a plugin package needs: ' + error['message'])
         rpc('plugins.remove', {'format': 'clap', 'id': 'org.kick.keys', 'version': '1.0.0'})
-        rpc('library.uninstall', {'library': 'org.kick.content'})
-        rpc('library.uninstall', {'library': 'org.kick.types'})
+        rpc('packages.uninstall', {'id': 'org.kick.content'})
+        rpc('packages.uninstall', {'id': 'org.kick.types'})
         check(installed() == [], 'once what needs them is gone, they uninstall in turn')
     finally:
         p.stdin.close()

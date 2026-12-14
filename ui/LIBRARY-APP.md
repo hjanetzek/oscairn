@@ -128,9 +128,12 @@ engine is not changed):
 - **Opening a download address** in a browser (D5): `juce::HyperlinkButton`; shown as text, a computer's shell may
   open it, a device has no browser.
 - **The audition's part** (B5): the JUCE window's `selectedPart()`; the Part screen's last part here.
-- **Add to setlist** (B8): an `apps.request` to a Setlist app process the JUCE launcher starts; the Rust shell has
-  no such process, so the slot is added in the setlist document itself
-  (`setlists.get`, `setlists.save`).
+- **Add to setlist** (B8): an `apps.request` to a Setlist app process the JUCE launcher starts; the Rust shell's own
+  Setlist adds the slot in the setlist document itself (`setlists.get`, `setlists.save`). Where another app takes
+  Performances too (RFC 0022 step 3), the first Add asks "Add to setlist with" which, keeps the choice (Settings' Apps
+  page changes it), and an app's process chosen gets `oscairn.send.performance` through the shell's host
+  (`src/apps/host.rs`), its answer said ("Added with NAME", or "NAME did not add it" for a cancel); tests/library_setlist.rs
+  `a_second_setlist_app_answers_once_chosen_and_the_choice_is_kept`.
 - **`library-view.txt`** (A10): a preference file; not used.
 - **Settings' repositories page** (D4's "Settings lists them"): the app that adds, removes and turns on package
   repositories is Settings, not the Library; the Library only reads them.

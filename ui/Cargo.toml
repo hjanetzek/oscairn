@@ -18,6 +18,9 @@ kms = ["slint/backend-linuxkms-noseat"]
 slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "unstable-fontique-011"] }
 serde_json = "1"
 libc = "0.2"
+# DeviceRule regex matching in the piano's plays() (ui/src/piano.rs), the engine's ECMAScript
+# icase semantics; already in Cargo.lock (a transitive dependency) at this version.
+regex = "1.13.1"
 
 # macOS: the winit event loop's activation policy, for the child of the desktop app (main.rs, no Dock icon of its own).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -27,6 +30,8 @@ objc2 = "0.5"
 # Windows: the engine's control socket is Winsock's AF_UNIX (core/control/src/local_transport.h), which std does not wrap.
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
+# Windows: the runtime folder's DACL and the stop events (src/desktop.rs), at the version uds_windows already brings.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [build-dependencies]
 slint-build = "=1.18.1"

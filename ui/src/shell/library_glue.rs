@@ -20,6 +20,7 @@ impl App {
                 }
             }
         }
+        self.send_to_apps();
         if let Some((title, items)) = self.library.take_menu() {
             self.open_menu(Screen::Library, &title, items);
         }

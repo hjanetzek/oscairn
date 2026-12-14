@@ -604,23 +604,13 @@ fn chain_splits_walked_from_home_with_panel_moves() {
     nav(&mut f, "move:1", 1);
     nav(&mut f, "confirm:1", 1);
     settle(&mut f);
-    assert_eq!((ui.get_screen(), title(&ui)), (4, "Keys".to_string()), "a press on a part opens the Part screen");
-    // The Part screen → the dial down to Insert effects → the chain.
-    nav(&mut f, "move", 1);
-    settle(&mut f);
-    let mut on_chain = false;
-    for _ in 0..50 {
-        let at = rows(&ui).iter().position(|r| r.cursor).expect("the cursor is on a row");
-        let label = rows(&ui)[at].label.clone();
-        if label == "Insert effects" {
-            nav(&mut f, "confirm", 1);
-            settle(&mut f);
-            on_chain = ui.get_screen() == 5;
-            break;
-        }
-        nav(&mut f, "move", 1);
+    assert_eq!((ui.get_screen(), title(&ui)), (7, "Part 1 · Keys".to_string()), "a press on a part opens its PART page");
+    // The PART page's Insert effects: the chain.
+    super::part_page::choose(&ui, "Insert effects…", "", &mut |key, by| {
+        nav(&mut f, key, by);
         settle(&mut f);
-    }
+    });
+    let on_chain = ui.get_screen() == 5;
     assert!(on_chain, "Insert effects opens the chain screen");
     assert_eq!(scrn_title(&ui), "Insert effects");
     // The chain's own count, from its view line ("Chain 1–N of N"), read while the screen is up.

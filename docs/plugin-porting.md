@@ -517,18 +517,48 @@ can declare them correctly:
 The fields and rules in full:
 [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md#pages-and-tabs-tab_count-tab-param_tab-draft-6-each-may-be-null).
 
+### The generated editor
+
+A plugin with no layout file that fits the screen (and no editor of its own) is edited on the
+generated editor, a compact list: one row per parameter, its name at the left and its value as the
+plugin writes it (`params.text`) at the right, in the plugin's priority order. The pages and tabs
+above come from the module paths (or what the plugin declares, above); within a page the rest of a
+parameter's module path is a heading over its rows, which the cursor passes. The dial and the left
+screen knob move a border cursor over the rows, the right screen knob changes the chosen row's value
+(a stepped parameter by one value a step, a continuous one by a hundredth of its range a step, in a
+gesture that ends when the cursor leaves the row); a press does what it did on the grid (a switch
+flips, a list opens, a value takes the dial). With a mouse or touch a tap chooses a row and a drag
+or the wheel changes it. A range's high end is a row of its own. Rich views (envelopes, FM) are
+drawn only on a layout file's pages.
+
 ### Layout files
 
 A plugin can lay out its own pages as data: a JSON file per screen mode in `Layouts/` beside its
 build ([layout-file.md](layout-file.md)), checked at install. The Rust UI draws the first mode whose
 `min` fits the screen (full before compact) in place of the generated editor, and the generated
 editor where no file fits or a file does not read against the plugin's parameters. Drawn today:
-pages, `label` as a heading, `knob`, `slider`, `switch` and `list`, a `table` as a heading per row
-with its columns, and a `visible` rule on a parameter's value; the controls flow on the grid. Not
-yet drawn (#430): `place`, `view`, `image`, `detail`, a table-selection rule, `logo`, `palette` and
-an element's own `label`. A plain parameter is referenced as its module with `field` `""` and
+pages, `label` as a heading, `knob`, `slider`, `drawbar` (a vertical organ drawbar, pulled down for
+more), `switch` and `list`, a `table` as a heading per row
+with its columns, a `visible` rule on a parameter's value, an element's own `label` (the tile's
+name) and `place` (a control at its cells of `screen.grid`, 12 by 8 where the file gives none; a
+cell is at least a tile, so a page that does not fit scrolls; controls without a `place` flow under
+the placed ones, and a `table`'s `place` is not used). Where no file fits the screen the generated
+editor draws, with a calm line that the plugin's own layout needs a larger display. A `detail`
+shows, under a heading of its own (its `label`, else the table's name, the row and "detail"), the
+controls of the table row that is selected: the selection follows the cursor (the dial or the arrow
+keys) onto a tile of a table row, and a `visible` rule by `table` and `rows` shows a control only
+for those rows; the device's screen knobs play the selected row and its detail first. A `view`
+adds the parameters of its family (`fm`, `envelope`, `keymap`) to the page, which the generated
+editor's rich view then draws (a plugin without any is refused as unreadable; `waveform` is not
+drawn). The top bar's "Generated editor" toggle switches a plugin with a layout to the generated
+editor and back, for the time the screen is open (not yet remembered per device). Not yet drawn
+(#430): `image`, `logo`, `palette`, a detail's elements that are not controls, and layout-assigned
+screen knobs beyond that order. A plain parameter is referenced as its module with `field` `""` and
 `index` 0; where two plain parameters share a module that is ambiguous and the install check refuses
-it, so name one by its CLAP parameter id instead (`{ "id": 42 }`).
+it, so name one by its CLAP parameter id instead (`{ "id": 42 }`). On a layout page and on the
+generated editor alike, a parameter a physical slider, knob or wheel plays but has not picked up
+shows a hollow handle at the control's position beside its value, until the control is moved to the
+value and takes it over: nothing for a plugin to do.
 
 ### Rich views for Oscairn's engines
 
@@ -1185,6 +1215,13 @@ What changes for the plugin:
   named by your plugin package with `--asset-dependency <library-id> <least-version>`: the
   Catalog lists it under Content, and one installed only because your package needed it says
   Installed with your package's name.
+  Package format 4 ([RFC 0050](rfcs/0050-packages-with-multiple-part-types.md)) puts all of this in one
+  package: the Rust `oscairn-sign package` (built as `package-cargo/release/oscairn-sign`) packs your
+  builds, your asset libraries (`--assets`), your init library (`--library`) and example libraries
+  (`--library ... --optional`) with one signature, and Oscairn installs it with `library.install` or
+  from a repository: every required part, and the example libraries the user leaves ticked. Your asset
+  library's ID is yours on a device: another publisher's package carrying the same ID is refused, and a
+  version once published must keep its files (give changed voicings a new version).
   To publish to Oscairn's package repository, sign the archive too and follow
   [Publishing a package](developer-guide.md#publishing-a-package). Submit one archive holding
   every platform's builds, signed once; the repository stores it in pieces, so a device
@@ -1272,6 +1309,10 @@ page:
   named values, flags and the `oscairn.ui` hint (widget, priority, group, role, rich view field and index). From it
   come `clap.params` with value texts and the hints. Values are atomics, set by the host's events before the plugin
   sees them.
+  A plugin whose models set defaults (a loaded model's) reports them through `Plugin::param_default`, which the
+  param info reads, and calls `Host::rescan_params` (from `on_main_thread`, after `Host::request_callback` on the
+  audio thread) with `CLAP_PARAM_RESCAN_INFO`, and `CLAP_PARAM_RESCAN_VALUES` when it set values too. The host does
+  not take a changed default in place yet (oscairn/oscairn#511).
 - **Processing** is split at every event: `event` at its sample, `render` for each run of samples between two
   events, with the input copied into the output port of the same index first, so an effect works in place. MIDI
   notes arrive as CLAP note events. `block.note_end` sends NOTE_END; `status` returning `Status::Sleep` is

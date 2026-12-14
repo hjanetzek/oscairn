@@ -11,6 +11,7 @@
 //   oscairn-setlists-test FIXTURE.clap
 #include "oscairn/session.h"
 #include "oscairn/package.h"
+#include "library_package4.h"
 #include "oscairn/setlist.h"
 #include "oscairn/wav_file.h"
 #include "../../plugin-host/src/StateFiles.h"
@@ -198,14 +199,14 @@ int main(int argc, char** argv)
             Package p; p.id = "hand-made"; p.name = "Hand made"; p.kind = "library";
             p.items = {{"setlist", "7d0c5e2a9b13f4c8", "Hand", "Setlists/Hand.osetlist"}, {"performance", bass, "Bass Split", "Performances/Bass Split.oscairn"}};
             write(stage / "Setlists/Hand.osetlist/setlist.json", document(R"({"id": ")" + bass + R"(", "name": "Bass Split", "color": "", "label": ""}, null, {"id": "", "name": "CP80", "color": "", "label": ""}, {"id": "feedfacefeedface", "name": "Missing", "color": "", "label": ""})"));
-            writePackage(temp.path / "Missing.olib", p, stage);
+            test::writeLibrary4(temp.path / "Missing.olib", p, stage);
             Session d(48000, 64);
             bool missing = false;
             try { d.installArchive((temp.path / "Missing.olib").string(), false, {}, true); }
             catch(const std::exception& e) { missing = std::string(e.what()).find("does not hold") != std::string::npos; }
             check(missing && ofType(d, "oscairn.setlist").empty() && ofType(d, "oscairn.performance").empty(), "a setlist naming a Performance the archive lacks is refused, leaving nothing");
             write(stage / "Setlists/Hand.osetlist/setlist.json", document(R"({"id": ")" + bass + R"(", "name": "Bass Split", "color": "", "label": ""}, null, {"id": "", "name": "CP80", "color": "", "label": "Placeholder"})"));
-            writePackage(temp.path / "Hand.olib", p, stage);
+            test::writeLibrary4(temp.path / "Hand.olib", p, stage);
             const auto installed = d.installArchive((temp.path / "Hand.olib").string(), false, {}, true);
             const auto setlists = ofType(d, "oscairn.setlist");
             const auto copies = ofType(d, "oscairn.performance");
