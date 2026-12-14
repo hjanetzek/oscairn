@@ -1801,6 +1801,8 @@ fn play_draws_in_every_theme() {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
+mod apps_host;
 mod bar;
 mod play;
 mod row;
