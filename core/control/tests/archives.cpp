@@ -933,6 +933,35 @@ int main(int argc, char** argv)
             check(older.find("is newer than this package's 0.9") != std::string::npos && m.assets().libraryVersion("org.example.owned") == "1.0", "an older version is refused: " + older);
             check(why(pack("Owned-1.1.olib", "1.1", mine)).empty() && m.assets().libraryVersion("org.example.owned") == "1.1", "the owner's newer version installs");
         }
+        // Device Owners: a version 3 archive of any kind but a plugin package installs locked under its ID, so it is owned as a
+        // library is, whatever kind it says; and one installed unsigned goes to a key only by the user's choice.
+        {
+            device(temp.path / "owners");
+            const auto files = temp.path / "owners-files";
+            fs::create_directories(files / "Sounds" / "s");
+            std::ofstream(files / "Sounds" / "s" / "sound.json", std::ios::binary)
+                << R"({"format":"oscairn.sound","version":8,"info":{"id":"n.sound","name":"Bass","description":"","tags":[],"color":"","revision":"r","parent":"","origin":null,"hash":")"
+                << std::string(64, '0') << R"("},"nodes":[]})";
+            const auto mine = signing::makeKey(temp.path / "owners-mine.key"), theirs = signing::makeKey(temp.path / "owners-theirs.key");
+            auto pack = [&](const std::string& name, const std::string& id, const std::string& kind, const signing::Key* key) {
+                Package a; a.kind = kind; a.id = id; a.name = "Owned"; a.license = "MIT";
+                a.items.push_back({"sound", "n.sound", "Bass", "Sounds/s", {}});
+                writePackage(temp.path / name, a, files, key);
+                return (temp.path / name).string();
+            };
+            Session o(48000, 64);
+            auto why = [&](const std::string& file) { try { o.installArchive(file, true); } catch(const std::exception& e) { return std::string(e.what()); } return std::string(); };
+            const auto installed = why(pack("O-lib.olib", "org.example.lib", "library", &mine));
+            check(installed.empty() && fs::is_directory(temp.path / "owners" / "Libraries" / "org.example.lib"), "a signed library installs locked: " + installed);
+            for(const auto& kind : {"performance", "sound"})
+            {
+                const auto other = why(pack(std::string("O-") + kind + ".olib", "org.example.lib", kind, &theirs));
+                check(other.find("another publisher") != std::string::npos, std::string("another key's version 3 archive of kind ") + kind + " under an installed library's ID is refused: " + other);
+            }
+            check(why(pack("O-free.olib", "org.example.free", "library", nullptr)).empty(), "an unsigned library installs");
+            const auto claimed = why(pack("O-claim.olib", "org.example.free", "performance", &theirs));
+            check(claimed.find("installed here unsigned") != std::string::npos, "a signed package does not take over an unsigned library unasked: " + claimed);
+        }
         // Device R (RFC 0009 step 4): no restriction on export. An export carries every asset file
         // it uses, whatever library it came from, with each library's license texts: one under an
         // SPDX license and one under the publisher's own terms (LicenseRef-, whose text it must
