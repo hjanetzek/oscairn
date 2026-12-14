@@ -4,6 +4,7 @@
 
 pub mod info;
 pub mod library;
+pub mod repository;
 pub mod item_types;
 pub mod setlist;
 pub mod signing;

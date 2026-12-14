@@ -16,10 +16,13 @@
 #include "oscairn/item_types.h"
 #include "oscairn/layout.h"
 #include "oscairn/library.h"
+#include "oscairn/package.h"
+#include "oscairn/repository.h"
 #include "oscairn/setlist.h"
 #include "oscairn/signing.h"
 #include "sheredom/json.h"
 #include "sqlite/sqlite3.h"
+#include "miniz/miniz.h"
 #include "../src/JsonInput.h"
 #include <algorithm>
 #include <chrono>
@@ -297,6 +300,261 @@ namespace
         }
     }
     // A file of the repository, its line ends as committed (a Windows checkout may give them carriage returns).
+
+    // ---- repositories (RFC 0031): a folder or a web host built from a scenario, read by repository::open
+
+    // Keys from fixed seeds: the root's, the index's, and one no repository uses.
+    signing::Key seedKey(const std::string& name, const std::string& seed)
+    {
+        const auto file = scratch / (name + ".key");
+        fs::remove(file);
+        privateFile(file, "oscairn-key-1\n" + seed + "\n");
+        return signing::loadKey(file);
+    }
+    const std::string rootSeed = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", indexSeed = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                      otherSeed = "f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5";
+    // A known platform that is not this build's, so a scenario reads the same on every runner.
+    std::string otherPlatform() { return platform() == "linux-arm64" ? "linux-x86_64" : "linux-arm64"; }
+    // sheredom's json_write_minified of a value, the bytes a scenario's file holds.
+    std::string minified(V v)
+    {
+        void* json = json_write_minified(v, nullptr);
+        if(!json) throw std::logic_error("cannot write a value");
+        std::string out = static_cast<const char*>(json);
+        std::free(json);
+        return out;
+    }
+    void replaceAll(std::string& text, const std::string& from, const std::string& to)
+    {
+        for(size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size()) text.replace(at, from.size(), to);
+    }
+    // A gzip file of stored deflate blocks: no compression, so both sides make the same bytes.
+    std::string storedGzip(const std::string& data)
+    {
+        std::string out("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", 10);
+        size_t at = 0;
+        do
+        {
+            const size_t n = std::min<size_t>(data.size() - at, 65535);
+            const bool last = at + n == data.size();
+            out += char(last ? 1 : 0);
+            out += char(n & 255); out += char(n >> 8); out += char(~n & 255); out += char((~n >> 8) & 255);
+            out.append(data, at, n);
+            at += n;
+        } while(at < data.size());
+        auto word = [&](uint32_t w) { for(int i = 0; i < 4; ++i) out += char((w >> (8 * i)) & 255); };
+        word(uint32_t(mz_crc32(MZ_CRC32_INIT, reinterpret_cast<const uint8_t*>(data.data()), data.size())));
+        word(uint32_t(data.size()));
+        return out;
+    }
+    // A scenario's files by their repository paths, its placeholders filled: "$ROOTKEY", "$INDEXKEY", "$OTHERKEY",
+    // "$DELEGATION" (the root key's signature of the index key), "$PLATFORM" (this build's), and each file's hash and
+    // size ("$INDEX_SHA", "$INDEX_SIZE", "$REV_SHA", "$REV_SIZE", "$DELTA_SHA", "$DELTA_SIZE", "$BLOB_SHA", "$BLOB_SIZE").
+    struct Built { std::map<std::string, std::string> files; std::string kept, keptRevocations, blobSha; std::vector<std::pair<std::string, std::string>> vars; std::vector<std::string> trusted, revoked, expected; bool cache = false; };
+    Built buildRepository(V scenario)
+    {
+        const auto root = seedKey("root", rootSeed), index = seedKey("index", indexSeed), other = seedKey("other", otherSeed);
+        std::vector<std::pair<std::string, std::string>> vars{{"$ROOTKEY", root.publicKey}, {"$INDEXKEY", index.publicKey}, {"$OTHERKEY", other.publicKey},
+                                                              {"$DELEGATION", signing::sign(root, signing::indexMessage(index.publicKey + "\n"))}, {"$PLATFORM", platform()},
+                                                              {"$OTHERPLATFORM", otherPlatform()}};
+        auto fill = [&](std::string text) {
+            for(const auto& [k, v] : vars)
+            {
+                if(k.find("_SIZE") != std::string::npos) replaceAll(text, "\"" + k + "\"", v);
+                replaceAll(text, k, v);
+            }
+            return text;
+        };
+        auto file = [&](const char* key) -> std::optional<std::string> { V v = detail::member(scenario, key); if(!v) return {}; return fill(minified(v)); };
+        Built b;
+        auto named = [&](const std::string& prefix, const std::string& bytes) { vars.push_back({"$" + prefix + "_SHA", assets::sha256(bytes)}); vars.push_back({"$" + prefix + "_SIZE", std::to_string(bytes.size())}); };
+        if(V v = detail::member(scenario, "blob")) // the blob's bytes: the text itself
+        {
+            const auto t = text(v);
+            named("BLOB", t);
+            b.blobSha = assets::sha256(t);
+            vars.insert(vars.begin(), {"$BLOB_SHA_2", b.blobSha.substr(0, 2)});
+            b.files[repository::blobPath(b.blobSha)] = t;
+        }
+        if(auto t = file("index")) { const auto gz = storedGzip(*t); named("INDEX", gz); b.files["index/" + assets::sha256(gz) + ".json.gz"] = gz; }
+        if(auto t = file("delta")) { const auto gz = storedGzip(*t); named("DELTA", gz); b.files["index/" + assets::sha256(gz) + ".delta.gz"] = gz; }
+        if(auto t = file("revocations")) { named("REV", *t); b.files["revocations/" + assets::sha256(*t) + ".json"] = *t; }
+        if(auto t = file("root"))
+        {
+            b.files["repository.json"] = *t;
+            vars.push_back({"$ROOTSIG", signing::sign(index, signing::indexMessage(*t))});
+            vars.push_back({"$ROOTBYROOT", signing::sign(root, signing::indexMessage(*t))});
+            b.files["repository.sig"] = "[{\"key\":\"" + index.publicKey + "\",\"signature\":\"" + signing::sign(index, signing::indexMessage(*t)) + "\"}]";
+        }
+        if(auto t = file("sig")) b.files["repository.sig"] = *t;
+        if(auto t = file("kept")) b.kept = *t;
+        if(auto t = file("keptRevocations")) b.keptRevocations = *t;
+        for(const char* list : {"trusted", "revoked", "expected"})
+            for(V k : elements(detail::member(scenario, list)))
+                (std::string(list) == "trusted" ? b.trusted : std::string(list) == "revoked" ? b.revoked : b.expected).push_back(fill(text(k)));
+        b.cache = detail::member(scenario, "cache") && detail::member(scenario, "cache")->type == json_type_true;
+        b.vars = vars;
+        return b;
+    }
+    std::string indexDump(const repository::Index& x)
+    {
+        auto list = [](const std::vector<std::string>& v) { std::string o; for(const auto& e : v) o += (o.empty() ? "" : ",") + detail::quote(e); return "[" + o + "]"; };
+        auto revoked = [](const std::vector<repository::Revoked>& v) { std::string o; for(const auto& r : v) o += " " + detail::quote(r.key) + detail::quote(r.id) + detail::quote(r.version) + detail::quote(r.sha256) + detail::quote(r.reason) + detail::quote(r.date); return o; };
+        std::string o = detail::quote(x.repository) + " " + detail::quote(x.name) + " " + x.rootKey + " " + x.indexKey + " " + detail::quote(x.blobBase) + " " + std::to_string(x.serial) + " " + std::to_string(x.format) +
+                        "\nmirrors " + list(x.mirrors) + "\nkeys" + revoked(x.revoked.keys) + "\nversions" + revoked(x.revoked.versions) + "\nbuilds" + revoked(x.revoked.builds) + "\nrevocations " + assets::sha256(x.revocationsJson);
+        for(const auto& p : x.packages)
+        {
+            o += "\npackage " + detail::quote(p.id) + detail::quote(p.name) + detail::quote(p.summary) + detail::quote(p.license) + detail::quote(p.publisherId) + detail::quote(p.publisherName) + detail::quote(p.publisherKey) + list(p.tags);
+            for(const auto& v : p.versions)
+            {
+                std::string types, deps;
+                for(const auto& [t, n] : v.types) types += detail::quote(t) + "=" + std::to_string(n) + ",";
+                for(const auto& [i, n] : v.dependencies) deps += detail::quote(i) + "@" + detail::quote(n) + ",";
+                o += "\n version " + detail::quote(v.version) + detail::quote(v.channel) + detail::quote(v.yanked) + detail::quote(v.needs) + " " + v.manifestSha256 + " " + v.piecesSha256 + " " + std::to_string(v.piecesSize) + " " +
+                     (v.code ? "code" : "data") + " " + list(v.platforms) + " " + std::to_string(v.size) + " " + std::to_string(v.installed) + " " + types + " " + deps + " " + list(v.exports) + " " + std::to_string(v.manifestSize) + " " +
+                     std::to_string(v.signatureSize) + " " + v.signatureSha256;
+                for(const auto& t : v.parts) o += "\n  part " + detail::quote(t.kind) + detail::quote(t.role) + detail::quote(t.id) + detail::quote(t.version) + " " + std::to_string(t.items) + " " + std::to_string(t.size) + " " + std::to_string(t.installed);
+            }
+        }
+        replaceAll(o, platform(), "$PLATFORM");
+        replaceAll(o, otherPlatform(), "$OTHERPLATFORM");
+        return o;
+    }
+    // The files under a folder, by relative path with forward slashes, each with its SHA-256.
+    std::string listing(const fs::path& folder)
+    {
+        std::vector<std::string> out;
+        std::error_code e;
+        if(fs::exists(folder, e))
+            for(const auto& f : fs::recursive_directory_iterator(folder))
+                if(f.is_regular_file()) out.push_back(fs::relative(f.path(), folder).generic_string() + " " + assets::sha256File(f.path()));
+        std::sort(out.begin(), out.end());
+        std::string o;
+        for(const auto& l : out) o += "\n" + l;
+        return o;
+    }
+    // A web host for a scenario: each URL its answers in turn (the last again), from the built files ("@<path>") or as
+    // written, sent in pieces of 7 bytes; one it has no answer for cannot be reached. The requests are logged.
+    std::string webLog;
+    std::map<std::string, std::vector<std::pair<int, std::string>>> webAnswers;
+    std::map<std::string, size_t> webAsked;
+    // OSCAIRN_TIME, the clock's state the web source asks (empty: unset).
+    void setTime(const std::string& state)
+    {
+#ifdef _WIN32
+        _putenv_s("OSCAIRN_TIME", state.c_str());
+#else
+        if(state.empty()) unsetenv("OSCAIRN_TIME"); else setenv("OSCAIRN_TIME", state.c_str(), 1);
+#endif
+    }
+    void serve(V scenario, const Built& b)
+    {
+        webLog.clear(); webAnswers.clear(); webAsked.clear();
+        const auto fill = [&](std::string t) { for(const auto& [k, v] : b.vars) replaceAll(t, k, v); return t; };
+        const V web = detail::member(scenario, "web");
+        if(web && web->type == json_type_object) for(auto* m = static_cast<const json_object_s*>(web->payload)->start; m; m = m->next)
+        {
+            const std::string url(m->name->string, m->name->string_size);
+            for(V a : elements(m->value))
+            {
+                auto body = fill(text(at(a, 1)));
+                if(body.rfind("@", 0) == 0) { const auto f = b.files.find(body.substr(1)); body = f == b.files.end() ? "" : f->second; }
+                webAnswers[fill(url)].push_back({int(integer(at(a, 0))), body});
+            }
+        }
+        repository::setTransport([](const std::string& url, uint64_t from, const std::function<bool(int, const char*, size_t)>& sink) {
+            webLog += "\nGET " + url + (from ? " from " + std::to_string(from) : "");
+            const auto found = webAnswers.find(url);
+            if(found == webAnswers.end() || found->second.empty()) throw std::runtime_error("cannot reach " + url);
+            const auto& [status, body] = found->second[std::min(webAsked[url]++, found->second.size() - 1)];
+            const size_t start = status == 206 ? std::min<size_t>(from, body.size()) : 0;
+            for(size_t at = start; at < body.size(); at += 7)
+                if(!sink(status, body.data() + at, std::min<size_t>(7, body.size() - at))) break;
+            return status;
+        });
+    }
+    std::string repositoryRun(const std::string& in, bool onWeb)
+    {
+        webLog.clear();
+        if(!detail::jsonPreflight(in, 64).empty()) return "not a scenario";
+        const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(in.data(), in.size()), &std::free};
+        if(!doc || doc->type != json_type_object) return "not a scenario";
+        V scenario = doc.get();
+        const auto folder = scratch / "Repo", cache = scratch / "Cache";
+        fs::remove_all(folder); fs::remove_all(cache);
+        fs::create_directories(folder);
+        Built b;
+        try { b = buildRepository(scenario); }
+        catch(const std::exception& e) { return std::string("not built: ") + e.what(); }
+        for(const auto& [path, bytes] : b.files) put(folder / path, bytes);
+        const auto rootKey = seedKey("root", rootSeed).publicKey;
+        if(!b.kept.empty()) put(cache / rootKey / "org.example.repo.index.json", b.kept);
+        if(!b.keptRevocations.empty()) put(cache / rootKey / "org.example.repo.revocations.json", b.keptRevocations);
+        std::string key, name, out;
+        if(onWeb) serve(scenario, b);
+        setTime(text(detail::member(scenario, "time")).empty() ? "known" : text(detail::member(scenario, "time")));
+        out = attempt([&] {
+            auto source = onWeb ? repository::web(text(detail::member(scenario, "base"))) : repository::folder(folder);
+            const auto index = repository::open(*source, b.trusted, b.revoked, key, name, b.cache ? cache : fs::path(), b.expected);
+            std::string o = indexDump(index);
+            if(V f = detail::member(scenario, "fetch"))
+            {
+                const auto to = scratch / "fetched";
+                if(V have = detail::member(scenario, "have")) put(to, text(have)); else fs::remove(to);
+                o += "\nfetch: " + attempt([&] { source->fetch(text(at(f, 0)) == "$BLOB_SHA" ? b.blobSha : text(at(f, 0)), uint64_t(integer(at(f, 1))), to); return std::string("ok"); });
+                std::error_code e;
+                o += " " + (fs::exists(to, e) ? assets::sha256File(to) : std::string("none"));
+            }
+            return o;
+        });
+        if(onWeb) repository::setTransport(nullptr);
+        setTime("");
+        return placeless("rootKey " + key + "\nname " + detail::quote(name) + "\n" + out + "\ncache:" + listing(cache) + webLog);
+    }
+    std::string revocationsDump(const repository::Revocations& r)
+    {
+        std::string o;
+        for(const auto* list : {&r.keys, &r.versions, &r.builds})
+        {
+            o += "[";
+            for(const auto& e : *list) o += detail::quote(e.key) + detail::quote(e.id) + detail::quote(e.version) + detail::quote(e.sha256) + detail::quote(e.reason) + detail::quote(e.date) + ";";
+            o += "]";
+        }
+        return o;
+    }
+    std::string repositorySeed()
+    {
+        return R"({"root":{"format":"oscairn.repository","version":1,"repository":"org.example.repo","name":"Example","serial":7,"rootKey":"$ROOTKEY",)"
+               R"("indexKey":{"key":"$INDEXKEY","signature":"$DELEGATION"},"blobBase":"https://blobs.example/","mirrors":["https://mirror.example/x"],)"
+               R"("index":{"path":"index/$INDEX_SHA.json.gz","sha256":"$INDEX_SHA","size":"$INDEX_SIZE"},)"
+               R"("revocations":{"path":"revocations/$REV_SHA.json","sha256":"$REV_SHA","size":"$REV_SIZE"},)"
+               R"("deltas":[{"from":6,"path":"index/$DELTA_SHA.delta.gz","sha256":"$DELTA_SHA","size":"$DELTA_SIZE"}]},)"
+               R"("index":{"format":"oscairn.repository-index","version":1,"repository":"org.example.repo","serial":7,"packages":[)"
+               R"({"id":"org.example.synth","name":"Synth","summary":"A synth","license":"MIT","tags":["synth","va"],"publisher":{"id":"org.example","name":"Example","key":"0123456789abcdef"},)"
+               R"("versions":[{"version":"1.2.0","channel":"stable","yanked":null,"requires":{"oscairn":"0.9","packages":[{"id":"org.example.lib","version":"1.0"}]},)"
+               R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"pieces":{"sha256":"2222222222222222222222222222222222222222222222222222222222222222","size":300},)"
+               R"("types":{"clap":1,"oscairn.sound":12},"platforms":{"$PLATFORM":{"size":1000,"installed":3000},"$OTHERPLATFORM":{"size":5,"installed":6}},"common":{"size":20,"installed":40},"noExport":["$OTHERPLATFORM"]},)"
+               R"({"version":"1.1.0","manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"},"pieces":{"sha256":"4444444444444444444444444444444444444444444444444444444444444444","size":10},"types":{"oscairn.sound":3},"noExport":true}]}]},)"
+               R"("revocations":{"format":"oscairn.repository-revocations","version":1,"keys":[{"key":"$OTHERKEY","reason":"lost","date":"2026-01-02"}],)"
+               R"("versions":[{"id":"org.example.synth","version":"1.0.0","reason":"broken","date":"2026-02-03"}],"builds":[{"sha256":"5555555555555555555555555555555555555555555555555555555555555555","reason":"bad","date":"2026-03-04"}]},)"
+               R"("delta":{"format":"oscairn.repository-delta","version":1,"repository":"org.example.repo","from":6,"serial":7,"packages":[{"id":"org.example.new","name":"New\ttab","publisher":{"id":"p","name":"P","key":"fedcba9876543210"},"versions":[]}],"removed":["org.example.gone"]},)"
+               R"("kept":{"format":"oscairn.repository-index","version":1,"repository":"org.example.repo","serial":6,"packages":[{"id":"org.example.gone","name":"Gone","publisher":{"id":"p","name":"P","key":"fedcba9876543210"},"versions":[]},)"
+               R"({"id":"org.example.synth","name":"Old","publisher":{"id":"p","name":"P","key":"fedcba9876543210"},"versions":[]}]},)"
+               R"("trusted":["$ROOTKEY"],"revoked":[],"expected":[],"cache":true})";
+    }
+    // Index version 2 (RFC 0050): a release by its manifest and signature, with its parts.
+    std::string repositorySeed2()
+    {
+        auto s = repositorySeed();
+        replaceAll(s, R"("version":1,"repository":"org.example.repo","serial":7,"packages":[)", R"("version":2,"repository":"org.example.repo","serial":7,"packages":[)");
+        replaceAll(s, R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"pieces":{"sha256":"2222222222222222222222222222222222222222222222222222222222222222","size":300},)",
+                   R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":900},"signature":{"sha256":"6666666666666666666666666666666666666666666666666666666666666666","size":200},)"
+                   R"("parts":[{"kind":"plugin","role":"main","id":"org.example.synth","version":"1.2.0","size":10,"installed":20},{"kind":"library","role":"sounds","id":"org.example.sounds","version":"2","items":40,"size":30,"installed":50}],)");
+        replaceAll(s, R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"},"pieces":{"sha256":"4444444444444444444444444444444444444444444444444444444444444444","size":10},)",
+                   R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333","size":1},"signature":{"sha256":"7777777777777777777777777777777777777777777777777777777777777777","size":1},)");
+        replaceAll(s, R"("cache":true})", R"("cache":false})");
+        return s;
+    }
     std::string repoFile(const std::string& rel)
     {
         std::string text = slurp(folder / "../../../.." / rel);
@@ -704,6 +962,21 @@ namespace
                 const auto add = attempt([&] { addItemType(added); removeItemType(added.id); return std::string("added"); });
                 return typeDump(t) + "\nadd: " + add + "\ndeclared by " + owner + ": " + attempt([&] { return typeDump(readDeclaredType(in, owner)); });
             });
+        if(c.op == "repository") return repositoryRun(in, false);
+        if(c.op == "web") return repositoryRun(in, true);
+        if(c.op == "revocations") return attempt([&] { return revocationsDump(repository::revocations(in)); });
+        if(c.op == "pieces")
+            return attempt([&] {
+                std::string o;
+                for(const auto& p : repository::pieces(in)) o += detail::quote(p.sha256) + detail::quote(p.type) + detail::quote(p.path) + detail::quote(p.platform) + " " + std::to_string(p.size) + " " + std::to_string(p.installed) + "\n";
+                return o;
+            });
+        if(c.op == "gunzip") return attempt([&] { return repository::gunzip(in, std::stoull(c.format)); });
+        if(c.op == "older")
+        {
+            const auto space = in.find(' ');
+            return std::string(repository::older(in.substr(0, space), in.substr(space + 1)) ? "1" : "0") + (repository::older(in.substr(space + 1), in.substr(0, space)) ? "1" : "0");
+        }
         if(c.op == "layout") return layoutError(in, "layout.json", layoutParams.at(c.format));
         if(c.op == "info") return attempt([&] { return infoJson(readInfo(std::string_view(in), c.format, c.needId)); });
         if(c.op == "setlist")
@@ -1116,6 +1389,133 @@ namespace
                 auto e = doc;
                 e.replace(e.find("\"CP80\""), 6, detail::quote(name));
                 out.push_back({"setlist", "", e});
+            }
+        }
+        // Repositories (RFC 0031): the root, its signatures, revocation list, index, delta and kept index, over a folder and the web.
+        {
+            const std::string list = R"({"format":"oscairn.repository-revocations","version":1,"keys":[{"key":"0000000000000000000000000000000000000000000000000000000000000001","reason":"lost","date":"2026-01-02"}],)"
+                                     R"("versions":[{"id":"a.b","version":"1.0","reason":"broken","date":"2026-02-03"}],"builds":[{"sha256":"5555555555555555555555555555555555555555555555555555555555555555","reason":"bad","date":"2026-03-04"}]})";
+            all("revocations", "", "revocations", list);
+            const std::string pieceList = R"({"format":"oscairn.repository-pieces","version":1,"pieces":[{"sha256":"1111111111111111111111111111111111111111111111111111111111111111","type":"file","path":"manifest.json","size":10,"installed":10},)"
+                                          R"({"sha256":"2222222222222222222222222222222222222222222222222222222222222222","type":"zip","path":"Plugins/x.clap","platform":"linux-arm64","size":5,"installed":90}]})";
+            all("pieces", "", "pieces", pieceList);
+            for(const char* path : {"a/../b", "/a", "a\\b", "a:b", ".hidden", "a//b", "Plugins/x.clap"})
+            {
+                auto p = pieceList;
+                replaceAll(p, "manifest.json", path);
+                out.push_back({"pieces", "", p});
+            }
+            for(const char* pair : {"1.2 1.10", "1.0 1.0.0", "1.0-beta 1.0-rc", "1.a 1.1", "007 7", "1..2 1.0.2", " 1", "2 10", "1.0+x 1.0+y", "a b", "", "18446744073709551616 18446744073709551615", "1-0 1.0"})
+                out.push_back({"older", "", pair});
+            // Gzip: stored and compressed, every header flag, cut short, damaged, too large.
+            const std::string data = performanceDocument() + performanceDocument();
+            std::string deflated;
+            {
+                size_t n = 0;
+                void* packed = tdefl_compress_mem_to_heap(data.data(), data.size(), &n, TDEFL_DEFAULT_MAX_PROBES);
+                deflated.assign(static_cast<const char*>(packed), n);
+                mz_free(packed);
+            }
+            const auto stored = storedGzip(data);
+            auto trailer = stored.substr(stored.size() - 8);
+            const std::string header("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", 10);
+            const auto real = header + deflated + trailer;
+            std::vector<std::pair<std::string, std::string>> gz{{"1000000", stored}, {"1000000", real}, {"1000000", storedGzip("")}, {std::to_string(data.size()), real}, {std::to_string(data.size() - 1), real},
+                                                               {"1000000", real.substr(0, real.size() - 1)}, {"1000000", real.substr(0, 17)}, {"1000000", real + "trailing"}, {"1000000", std::string("\x1f\x8b\x09") + real.substr(3)}};
+            auto flagged = [&](char flag, const std::string& extra) { auto g = header; g[3] = flag; return g + extra + deflated + trailer; };
+            gz.push_back({"1000000", flagged(4, std::string("\x03\x00" "abc", 5))});
+            gz.push_back({"1000000", flagged(4, std::string("\xff\xff", 2))});
+            gz.push_back({"1000000", flagged(8, std::string("name\0", 5))});
+            gz.push_back({"1000000", flagged(16, std::string("comment\0", 8))});
+            gz.push_back({"1000000", flagged(2, "hc")});
+            gz.push_back({"1000000", flagged(30, std::string("\x01\x00" "x" "n\0" "c\0" "hc", 10))});
+            for(size_t at : {size_t(20), real.size() - 12, real.size() - 6})
+            {
+                auto damaged = real;
+                damaged[at] = char(damaged[at] ^ 0x55);
+                gz.push_back({"1000000", damaged});
+            }
+            for(auto& [most, g] : gz) out.push_back({"gunzip", most, std::move(g)});
+            all("repository", "", "repository", repositorySeed());
+            out.push_back({"repository", "", repositorySeed2()});
+            // One change each from the seed, by a text replaced.
+            const std::vector<std::pair<std::string, std::string>> changes{
+                {R"("cache":true)", R"("cache":false)"},
+                {R"("serial":6,"packages":[{"id":"org.example.gone")", R"("serial":7,"packages":[{"id":"org.example.gone")"},
+                {R"("serial":6,"packages":[{"id":"org.example.gone")", R"("serial":8,"packages":[{"id":"org.example.gone")"},
+                {R"("repository":"org.example.repo","serial":6,"packages")", R"("repository":"org.example.other","serial":6,"packages")"},
+                {R"("kept":{)", R"("kept":"not json","x":{)"},
+                {R"("from":6,"path")", R"("from":5,"path")"},
+                {R"("from":6,"serial":7)", R"("from":6,"serial":8)"},
+                {R"("trusted":["$ROOTKEY"])", R"("trusted":[])"},
+                {R"("revoked":[])", R"("revoked":["$INDEXKEY"])"},
+                {R"("revoked":[])", R"("revoked":["$ROOTKEY"])"},
+                {R"("expected":[])", R"("expected":["$OTHERKEY","$INDEXKEY"])"},
+                {R"("expected":[])", R"("expected":["$ROOTKEY"])"},
+                {R"("keys":[{"key":"$OTHERKEY")", R"("keys":[{"key":"$INDEXKEY")"},
+                {R"("cache":true)", R"("cache":true,"sig":[])"},
+                {R"("cache":true)", R"("cache":true,"sig":[{"key":"$ROOTKEY","signature":"$ROOTBYROOT"}])"},
+                {R"("cache":true)", R"("cache":true,"sig":[{"key":"$INDEXKEY","signature":"$ROOTSIG"},{"key":"$ROOTKEY","signature":"$ROOTBYROOT"}])"},
+                {R"("cache":true)", R"("cache":true,"sig":[{"key":"$INDEXKEY","signature":"$ROOTSIG"},{"key":"$OTHERKEY","signature":"$ROOTSIG"}])"},
+                {R"("cache":true)", R"("cache":true,"sig":{"key":"$INDEXKEY"})"},
+                {R"("cache":true)", R"("cache":true,"sig":"[[[[[]]]]]")"},
+                {R"("signature":"$DELEGATION")", R"("signature":"$ROOTSIG")"},
+                {R"("repository":"org.example.repo","name":"Example")", R"("repository":"../x","name":"Example")"},
+                {R"("version":1,"repository":"org.example.repo","serial":7,"packages":[)", R"("version":3,"repository":"org.example.repo","serial":7,"packages":[)"},
+                {R"("noExport":true)", R"("noExport":false)"},
+                {R"("common":{"size":20,"installed":40})", R"("common":null)"},
+                {R"("common":{"size":20,"installed":40})", R"("common":{"size":18446744073709551615,"installed":40})"},
+                {R"("clap":1)", R"("clap":0,"lv2":2)"},
+            };
+            for(const auto& [from, to] : changes)
+            {
+                auto sc = repositorySeed();
+                if(sc.find(from) == std::string::npos) throw std::logic_error("no " + from + " in the repository seed");
+                replaceAll(sc, from, to);
+                out.push_back({"repository", "", sc});
+            }
+            // The kept revocation list: the same one (the folder's may then be gone), and another.
+            {
+                const auto seed = repositorySeed();
+                const auto revStart = seed.find(R"("revocations":{"format")") + 15, revEnd = seed.find(R"(,"delta":)");
+                const auto listText = seed.substr(revStart, revEnd - revStart);
+                out.push_back({"repository", "", seed.substr(0, seed.size() - 1) + R"(,"keptRevocations":)" + listText + "}"});
+                out.push_back({"repository", "", seed.substr(0, seed.size() - 1) + R"(,"keptRevocations":{"x":1}})"});
+            }
+            // The web: the root and index from the base, the index from a mirror when the base lacks it, a server error
+            // asked again, a file too large, the base unreachable, the clock not known; blobs resumed, from mirrors in turn.
+            const auto web = [&](const std::string& answers, const std::string& extra = "") {
+                auto sc = repositorySeed();
+                replaceAll(sc, R"("cache":true})", R"("cache":false,"base":"https://repo.example/r","blob":"the blob's bytes, twenty-nine")" + extra + R"(,"web":{)" + answers + "}}");
+                out.push_back({"web", "", sc});
+            };
+            const std::string base = R"("https://repo.example/r/repository.json":[[200,"@repository.json"]],"https://repo.example/r/repository.sig":[[200,"@repository.sig"]],)";
+            const std::string served = base + R"("https://repo.example/r/index/$INDEX_SHA.json.gz":[[200,"@index/$INDEX_SHA.json.gz"]],"https://repo.example/r/revocations/$REV_SHA.json":[[200,"@revocations/$REV_SHA.json"]])";
+            web(served);
+            web(base + R"("https://repo.example/r/index/$INDEX_SHA.json.gz":[[404,"no"]],"https://mirror.example/x/index/$INDEX_SHA.json.gz":[[200,"@index/$INDEX_SHA.json.gz"]],)"
+                       R"("https://repo.example/r/revocations/$REV_SHA.json":[[503,""],[200,"@revocations/$REV_SHA.json"]])");
+            web(R"("https://repo.example/r/repository.json":[[200,"@repository.json"]],"https://repo.example/r/repository.sig":[[200,")" + std::string(70000, 's') + R"("]])");
+            web(R"("https://repo.example/r/repository.json":[[301,"moved"]])");
+            web("");
+            const std::string blob = served + R"(,"https://mirror.example/x/blobs/$BLOB_SHA_2/$BLOB_SHA":[[200,"not the blob's bytes at all!!"]],"https://blobs.example/$BLOB_SHA_2/$BLOB_SHA":[[404,""]],)"
+                                              R"("https://repo.example/r/blobs/$BLOB_SHA_2/$BLOB_SHA")";
+            web(blob + R"(:[[200,"@blobs/$BLOB_SHA_2/$BLOB_SHA"]])", R"(,"fetch":["$BLOB_SHA",29])");
+            web(blob + R"(:[[206,"@blobs/$BLOB_SHA_2/$BLOB_SHA"]])", R"(,"fetch":["$BLOB_SHA",29],"have":"the blob's")");
+            web(blob + R"(:[[200,"@blobs/$BLOB_SHA_2/$BLOB_SHA"]])", R"(,"fetch":["$BLOB_SHA",29],"have":"the blob's")");
+            web(blob + R"(:[[200,"the blob's"]])", R"(,"fetch":["$BLOB_SHA",29])");
+            web(blob + R"(:[[200,"@blobs/$BLOB_SHA_2/$BLOB_SHA"]])", R"(,"fetch":["$BLOB_SHA",29],"have":"too long a file, longer than the blob is")");
+            web(blob + R"(:[[200,"@blobs/$BLOB_SHA_2/$BLOB_SHA"]])", R"(,"fetch":["$BLOB_SHA",29],"have":"the blob's bytes, twenty-nine")");
+            // A folder's blob: whole, the wrong size, not there, an unsafe name.
+            for(const char* f : {R"(["$BLOB_SHA",29])", R"(["$BLOB_SHA",28])", R"(["1111111111111111111111111111111111111111111111111111111111111111",29])", R"(["../x",1])"})
+            {
+                auto sc = repositorySeed();
+                replaceAll(sc, R"("cache":true})", std::string(R"("cache":false,"blob":"the blob's bytes, twenty-nine","fetch":)") + f + "}");
+                out.push_back({"repository", "", sc});
+            }
+            {
+                auto sc = repositorySeed();
+                replaceAll(sc, R"("cache":true})", R"("cache":false,"base":"https://repo.example/r","time":"unknown","web":{}})");
+                out.push_back({"web", "", sc});
             }
         }
         // Layout files: every fixture in the repository whole and cut, and two seeds covering every element, changed value by value.
