@@ -17,6 +17,8 @@ a request may hold any byte but LF (the transports' framing).
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
                         without its info block (where the fresh IDs are), and a JSON file parsed
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
+  ! replace FILE FROM TO  every FROM in FILE written TO (neither has a space; FROM must be there): a
+                        saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their
                         answers must be the same each time (a recording has them written out)
   # TEXT                a comment

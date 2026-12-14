@@ -336,10 +336,18 @@ impl Graph {
 
     /// Graph::reload: node `id`'s plugin loaded afresh in its place, the node's counters kept.
     pub fn reload(&mut self, id: u32, path: &str, plugin_id: &str) -> Result<(), String> {
-        let Some(mut node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
+        if !self.hosts.contains_key(&id) {
+            return Err("no such graph node".into());
+        }
         let host = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        self.set_host(id, Arc::new(host))
+    }
+
+    /// Graph::setHost: node `id` played by another plugin (a stand-in in its place), the node's counters kept.
+    pub fn set_host(&mut self, id: u32, host: Arc<Instance>) -> Result<(), String> {
+        let Some(mut node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
         (node.audio_inputs, node.audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
-        node.host = Arc::new(host);
+        node.host = host;
         if let Some(old) = self.hosts.insert(id, node) {
             self.removed.push(old.host);
         }

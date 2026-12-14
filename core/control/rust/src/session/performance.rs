@@ -575,8 +575,7 @@ impl Session {
                 assets.push(AssetRef { library, path, sha256 });
             }
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
-            // shortcut: no stand-ins yet, so every node's plugin loaded (failure() is empty).
-            self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, false);
+            self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
                 r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true,"sound":null}}"#,
                 quote(&k)?,
