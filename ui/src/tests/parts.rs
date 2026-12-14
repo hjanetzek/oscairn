@@ -599,6 +599,30 @@ fn the_list_draws_in_every_theme_at_two_sizes() {
     at_fantom_scale(&mut s, "parts", || p.shown());
 }
 
+// The Parts rows carry the left stripe Part Edit's tiles have (#531, owner 2026-12-13), in their kind's color:
+// a part row the instrument's, a bus row a send's, a shared row its plugin role's. Checked by the pixels at the
+// rows' leading edge.
+#[test]
+fn the_rows_carry_the_tiles_left_stripe_in_their_kind_color() {
+    let mut s = Screen::new();
+    let mut p = parts_screen(&mut s, &parts_graph());
+    s.frame();
+    s.frame();
+    let t = s.ui.global::<crate::Theme>();
+    let x = (t.get_margin() + t.get_stripe() / 2.) as usize;
+    let top = (t.get_margin() + t.get_small() + t.get_pad_narrow() + t.get_gap()) as usize;
+    let mut seen = std::collections::HashMap::new();
+    for y in top..s.h - 100 {
+        let px = s.pixels[y * s.w + x];
+        *seen.entry((px.r, px.g, px.b)).or_insert(0usize) += 1;
+    }
+    let count = |c: slint::Color| seen.get(&(c.red(), c.green(), c.blue())).copied().unwrap_or(0);
+    assert!(count(t.get_accent()) > 20, "a part row's stripe is the instrument's color: {}", count(t.get_accent()));
+    assert!(count(t.get_wire_audio()) > 20, "a bus row's stripe is a send's color: {}", count(t.get_wire_audio()));
+    assert!(count(t.get_positive()) > 20, "the shared row's stripe is its effect's color: {}", count(t.get_positive()));
+    at_fantom_scale(&mut s, "parts-stripe", || p.shown());
+}
+
 // The Parts list reached from Home by the panel alone (no taps), then every action it offers is
 // walked, counted from the screen's own models (the rows and their cells, the five tools); each
 // action is held to its real effect: the request that reached the engine, or the view that changed.

@@ -7,7 +7,7 @@ use super::*;
 use crate::edit::Kind;
 
 impl App {
-    fn edit_shown(&self) {
+    pub(super) fn edit_shown(&self) {
         if let Some(ui) = self.ui() {
             self.edit.show(&ui);
         }
