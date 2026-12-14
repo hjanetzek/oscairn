@@ -16,7 +16,11 @@
       "const": "oscairn.layout"
     },
     "version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ],
+      "description": "1, or 2 for nested pages and the tabs block (RFC 0051)."
     },
     "screen": {
       "type": "object",
@@ -116,6 +120,23 @@
       "maxItems": 16,
       "items": {
         "$ref": "#/$defs/page"
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "version": {
+        "const": 1
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "tabs": false,
+      "pages": {
+        "items": {
+          "$ref": "#/$defs/page3"
+        }
       }
     }
   },
@@ -465,7 +486,7 @@
       ]
     },
     "page3": {
-      "description": "A third-level page: elements only (three levels at most).",
+      "description": "A page of elements only: a third-level page (three levels at most), or any page of a version 1 file.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

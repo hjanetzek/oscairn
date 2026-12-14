@@ -428,9 +428,9 @@ fn the_layouts_fm_view_gives_every_operator_its_own_color() {
     assert_eq!(inks.len(), 8, "eight operators, eight inks: {inks:?}");
 }
 
-/// A file of nested pages (RFC 0051 step 3): `pages` the first level, `tabs` the `tabs` block or none.
+/// A file of nested pages (RFC 0051 step 3, format version 2): `pages` the first level, `tabs` the `tabs` block or none.
 fn nested(tabs: serde_json::Value, pages: serde_json::Value) -> String {
-    let mut doc = json!({"format": "oscairn.layout", "version": 1, "screen": {"mode": "full", "min": {"width": 300, "height": 200}}, "pages": pages});
+    let mut doc = json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 300, "height": 200}}, "pages": pages});
     if !tabs.is_null() {
         doc["tabs"] = tabs;
     }
@@ -443,8 +443,10 @@ fn leaf(title: &str, id: u32) -> serde_json::Value {
 
 // Nested pages read into the pages model: the first level the pages, the second their tabs, a third the tabs of a tab
 // (each nested page of elements one tab, a second-level entry of pages a group of them); the `tabs` block's placements by
-// level, the host's where it says none. The reader refuses what the check refuses: a placement outside the five, more
-// levels than the pages have, a page with both elements and pages, a fourth level, more than 16 pages in a level.
+// level, the host's where it says none. The reader refuses what the check and the schema refuse in the pages and the
+// `tabs` block: a placement outside the five, more levels than the pages have, a page with both elements and pages, a
+// fourth level, more than 16 pages in a level, a block, level or placement of the wrong type or with a field the format
+// does not define, and either in a version 1 file.
 #[test]
 fn nested_pages_and_the_tabs_block_read_into_the_model() {
     let params = crate::grid::parse(&list());
@@ -470,4 +472,30 @@ fn nested_pages_and_the_tabs_block_read_into_the_model() {
     assert_eq!(err(json!(null), json!([{"id": "a", "pages": [{"id": "b", "pages": [{"id": "c", "pages": [leaf("X", 1)]}]}]}])), "a fourth level of pages");
     let many: Vec<serde_json::Value> = (0..17).map(|_| leaf("X", 1)).collect();
     assert_eq!(err(json!(null), json!([{"id": "a", "pages": many}])), "more than 16 pages in a level");
+    for (tabs, why) in [
+        (json!(5), "tabs is not an object"),
+        (json!(null), "tabs is not an object"),
+        (json!([]), "tabs is not an object"),
+        (json!({"levels": 5}), "tabs.levels is not an array"),
+        (json!({"levels": null}), "tabs.levels is not an array"),
+        (json!({"levels": [3]}), "a tabs level is not an object"),
+        (json!({"levels": [{"placement": 5}]}), "a tabs placement is not a string"),
+        (json!({"levels": [{"placement": null}]}), "a tabs placement is not a string"),
+        (json!({"levels": [{"look": "round"}]}), "a tabs level has a field the format does not define: look"),
+        (json!({"style": "x"}), "tabs has a field the format does not define: style"),
+    ] {
+        let mut doc: serde_json::Value = serde_json::from_str(&nested(json!(null), three.clone())).unwrap();
+        doc["tabs"] = tabs.clone();
+        assert_eq!(crate::plugin_layout::parse(&doc.to_string(), &params).unwrap_err(), why, "{tabs}");
+    }
+    // Version 1 has neither (RFC 0051: the format goes to version 2 for `tabs`); its files of elements still read.
+    let v1 = |text: String| text.replace("\"version\":2", "\"version\":1");
+    assert_eq!(crate::plugin_layout::parse(&v1(nested(tabs.clone(), json!([leaf("Main", 1)]))), &params).unwrap_err(), "the tabs block needs format version 2");
+    assert_eq!(crate::plugin_layout::parse(&v1(nested(json!(null), three.clone())), &params).unwrap_err(), "nested pages need format version 2");
+    assert!(crate::plugin_layout::parse(&v1(nested(json!(null), json!([leaf("Main", 1)]))), &params).is_ok());
+    // Second-level entries of one page each keep their own names (the third level, one page, has no row).
+    let ones = json!([{"id": "a", "title": "A", "pages": [{"id": "g1", "title": "Group One", "pages": [leaf("Only1", 1)]}, {"id": "g2", "title": "Group Two", "pages": [leaf("Only2", 2)]}]}]);
+    let m = crate::plugin_layout::parse(&nested(json!(null), ones), &params).unwrap().model();
+    assert_eq!(m.pages[0].second(), ["Group One", "Group Two"]);
+    assert_eq!((m.pages[0].third(0), m.pages[0].third(1)), (0..0, 0..0));
 }

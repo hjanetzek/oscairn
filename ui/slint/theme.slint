@@ -1270,13 +1270,16 @@ export component TabPages inherits Rectangle {
     pure function rail-side(side: int) -> bool {
         return side == 1 || side == 3;
     }
-    // A declared level's side fits when the declared levels across that way leave the content at least half of it, and a
-    // rail gets the theme's width (a pane too narrow for that shrinks the host's rails, but takes no declared ones).
+    // A declared level's side fits when the levels a declaration puts across that way (declared, or under a declared one
+    // and following it) leave the content at least half of it, and a rail gets the theme's width (a pane too narrow for
+    // that shrinks the host's rails, but takes no declared ones).
+    property <int> tab-intended: root.tab-place >= 0 ? root.tab-place : root.page-place;
+    property <int> sub-intended: root.sub-place >= 0 ? root.sub-place : root.tab-intended;
     pure function declared(place: int, present: bool, rails: bool) -> int {
         return present && place >= 0 && root.rail-side(place) == rails ? 1 : 0;
     }
-    property <int> declared-rails: root.declared(root.page-place, root.has-pages, true) + root.declared(root.tab-place, root.has-tabs, true) + root.declared(root.sub-place, root.has-subs, true);
-    property <length> declared-rows: (root.declared(root.page-place, root.has-pages, false) + root.declared(root.tab-place, root.has-tabs, false) + root.declared(root.sub-place, root.has-subs, false)) * (Theme.touch + Theme.gap);
+    property <int> declared-rails: root.declared(root.page-place, root.has-pages, true) + root.declared(root.tab-intended, root.has-tabs, true) + root.declared(root.sub-intended, root.has-subs, true);
+    property <length> declared-rows: (root.declared(root.page-place, root.has-pages, false) + root.declared(root.tab-intended, root.has-tabs, false) + root.declared(root.sub-intended, root.has-subs, false)) * (Theme.touch + Theme.gap);
     property <bool> rails-fit: root.width * Theme.side-share >= Theme.rail-width && root.width - root.declared-rails * (root.base-rail + Theme.gap) - 2 * Theme.margin >= root.width / 2;
     property <bool> rows-fit: root.height - root.declared-rows - 2 * Theme.margin - root.reserve >= root.height / 2;
     pure function fits(place: int) -> bool {

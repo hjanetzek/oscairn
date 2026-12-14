@@ -321,6 +321,11 @@ fn tab_placement_pictures() {
 /// page of its four controls; the other pages are pages of elements. Its pages at the left, their tabs along the bottom,
 /// the third level at the right.
 fn three_levels(list: &serde_json::Value) -> String {
+    three_levels_placed(list, json!([{"placement": "left"}, {"placement": "bottom"}, {"placement": "right"}]))
+}
+
+/// The same pages with the `tabs` block's levels given.
+fn three_levels_placed(list: &serde_json::Value, levels: serde_json::Value) -> String {
     let ps = list["parameters"].as_array().unwrap();
     let knobs = |module: &str| -> Vec<serde_json::Value> { ps.iter().filter(|q| q["module"] == module).map(|q| json!({"element": "knob", "label": q["name"], "parameter": {"id": q["id"]}})).collect() };
     let op = |n: u32| json!({"id": format!("op{n}"), "title": format!("Operator {n}"), "elements": knobs(&format!("Operators/Operator {n}"))});
@@ -330,8 +335,8 @@ fn three_levels(list: &serde_json::Value) -> String {
     for name in ["Filter", "Amp", "Voicing", "Global"] {
         pages.push(json!({"id": name, "title": name, "elements": knobs(name)}));
     }
-    json!({"format": "oscairn.layout", "version": 1, "screen": {"mode": "full", "min": {"width": 300, "height": 200}},
-        "tabs": {"levels": [{"placement": "left"}, {"placement": "bottom"}, {"placement": "right"}]}, "pages": pages}).to_string()
+    json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 200, "height": 100}},
+        "tabs": {"levels": levels}, "pages": pages}).to_string()
 }
 
 /// How many pixels of the selected tab's fill lie in the window's box (logical).
@@ -475,4 +480,25 @@ fn a_level_that_does_not_fit_is_placed_by_the_host() {
     let host = ui.global::<GridState>().get_layout();
     assert_eq!((ui.get_grid_page_side(), ui.get_grid_tab_side(), ui.get_grid_sub_side()), (host, 2, 2), "{narrow} wide: the rails fall back");
     png(&s, "layout-tabs-narrow");
+}
+
+// The half-the-surface rule counts every level a declaration puts on a side, those that inherit it too: one level placed
+// on top with two under it (three rows) on a surface where one row fits and three would leave the tiles less than half
+// its height goes to the host's placement, all three levels with it.
+#[test]
+fn levels_that_inherit_a_side_count_toward_its_fit() {
+    let list = super::tabs::five_pages();
+    let top = three_levels_placed(&list, json!([{"placement": "top"}]));
+    let (probe, _) = open(&list, vec![top.clone()], DESKTOP, false);
+    let t = probe.ui.global::<Theme>();
+    let (row, margin) = (t.get_touch() + t.get_gap(), t.get_margin());
+    let chrome = DESKTOP.1 as f32 - (probe.ui.get_content_bottom() - probe.ui.get_content_top());
+    // A grid between what one row and what three rows need to keep half of it.
+    let grid = 2. * (2. * row + 2. * margin) + row;
+    let (s, _p) = open(&list, vec![top], (DESKTOP.0, (grid + chrome) as usize, 1.), false);
+    let ui = s.ui.clone_strong();
+    let host = ui.global::<GridState>().get_layout();
+    assert_ne!(host, 0, "a wide short window: the host's choice is rails");
+    assert_eq!((ui.get_grid_page_side(), ui.get_grid_tab_side(), ui.get_grid_sub_side()), (host, host, host), "three rows on top do not fit: the host's placement");
+    png(&s, "layout-tabs-short");
 }

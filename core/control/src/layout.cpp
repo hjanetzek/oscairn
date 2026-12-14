@@ -376,7 +376,7 @@ namespace oscairn
 
         // A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above
         // the third level, of pages. `depth` is the deepest level found.
-        Opt pagesOf(V pages, const std::string& file, const std::string& path, int level, int& depth, const std::vector<Control::ParamInfo>& ps, const Grid& grid)
+        Opt pagesOf(V pages, const std::string& file, const std::string& path, int level, int& depth, const std::vector<Control::ParamInfo>& ps, const Grid& grid, bool nesting)
         {
             if(!pages || pages->type != json_type_array) return problem(file, path, "is missing");
             const auto* list = static_cast<const json_array_s*>(pages->payload);
@@ -394,8 +394,9 @@ namespace oscairn
                 if(kids && els) return problem(file, here, "has both \"elements\" and \"pages\"");
                 if(kids)
                 {
+                    if(!nesting) return problem(file, here + "/pages", "needs format version 2");
                     if(level == 3) return problem(file, here + "/pages", "is a fourth level of pages (three at most)");
-                    if(auto e = pagesOf(kids, file, here + "/pages", level + 1, depth, ps, grid); e) return e;
+                    if(auto e = pagesOf(kids, file, here + "/pages", level + 1, depth, ps, grid, nesting); e) return e;
                     continue;
                 }
                 std::vector<std::pair<std::string, long long>> tables; // this page's tables, for its details
@@ -444,8 +445,9 @@ namespace oscairn
         if(auto e = stringMember(root, "format", file, "", f); e) return *e;
         if(f != "oscairn.layout") return fail("", "is not an oscairn.layout file (its \"format\" is not \"oscairn.layout\")");
         const V version = detail::member(root, "version");
-        if(!version || version->type != json_type_number || std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size) != "1")
-            return fail("", "is not oscairn.layout version 1");
+        const std::string v = version && version->type == json_type_number ? std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size) : "";
+        if(v != "1" && v != "2") return fail("", "is not oscairn.layout version 1 or 2");
+        const bool two = v == "2"; // version 2 (RFC 0051) adds nested pages and the tabs block
         // The screen: a mode the RFC defines and a minimum size.
         const V screen = detail::member(root, "screen");
         if(!screen || screen->type != json_type_object) return fail("/screen", "is missing");
@@ -473,9 +475,12 @@ namespace oscairn
         }
         std::size_t levels = 0;
         if(const V tabs = detail::member(root, "tabs"))
+        {
+            if(!two) return fail("/tabs", "needs format version 2");
             if(auto e = tabsBlock(tabs, file, levels); e) return *e;
+        }
         int depth = 0;
-        if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid); e) return *e;
+        if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid, two); e) return *e;
         if(levels > std::size_t(depth)) return fail("/tabs/levels", "has " + std::to_string(levels) + " levels; the pages have " + std::to_string(depth));
         return {};
     }
