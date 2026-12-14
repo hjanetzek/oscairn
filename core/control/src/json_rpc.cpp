@@ -692,7 +692,7 @@ namespace oscairn
                         refuse(topic->first,topic->second);
             static const std::map<std::string_view,std::string_view> paths{
                 {"performance.save","directory"},{"performance.load","directory"},{"performance.prepare","directory"},{"performance.warmth","directories"},{"budget.estimate","directory"},
-                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},
+                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},{"library.removeFolder","folder"},{"record.export","folder"},
                 {"library.contents","file"},{"library.install","file"},{"plugins.addBuild","path"},{"assets.register","folder"},{"assets.import","file"},
                 {"state.save","directory"},{"sounds.prepare","state"},{"graph.add","path"},{"graph.replace","path"},
                 {"packages.list","source"},{"packages.install","source"},{"packages.addRepository","address"}};
@@ -707,10 +707,17 @@ namespace oscairn
             const bool web = method.starts_with("packages.") && (text.starts_with("https://") || text.starts_with("http://"));
             const auto preset = method == "sounds.prepare" ? member(p,"preset") : nullptr; // a preset's URI may name a file
             const auto type = method == "properties.set" ? member(member(p,"value"),"type") : nullptr;
+            // packages.setDeviceRepositories names its repositories in a list: each address a web one, never a folder's path.
+            bool folderRepository = false;
+            if( method == "packages.setDeviceRepositories" )
+                if( const auto list = member(p,"repositories"); list && list->type == json_type_array )
+                    for( auto e : array(list,64,0) )
+                        if( const auto a = e->type == json_type_object ? member(e,"address") : nullptr; a && (a->type != json_type_string || !(string(a).starts_with("https://") || string(a).starts_with("http://"))) )
+                            folderRepository = true;
             const bool inLibrary = v && v->type == json_type_array
                 ? std::all_of(listed.begin(),listed.end(),[&](const auto& m){return c.inLibrary(m);})
                 : reads && c.inLibrary(text);
-            if( (v && !web && !inLibrary) || preset || (type && type->type == json_type_string && string(type) == "path") )
+            if( (v && !web && !inLibrary) || preset || folderRepository || (type && type->type == json_type_string && string(type) == "path") )
                 throw Failure{ -32008, std::string(method) + " takes no file path from an app", R"({"permissions":[]})" };
             // Replacing what is installed (an older version, an unsigned library) is the user's own choice, never an app's.
             if( const auto replace = method == "packages.install" ? member(p,"replace") : nullptr; replace && replace->type == json_type_true )
@@ -742,13 +749,21 @@ namespace oscairn
                         invalid("An app or action is named with 1 to 128 letters, digits, dots, hyphens and underscores");
                     return v;
                 };
+                // An app's ID, which its host makes its data folder, log and cgroup of: the package rule (plain_id), so
+                // never `.`, `..` or a hidden name.
+                auto appId = [&] {
+                    auto v = name("app");
+                    if( v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' )
+                        invalid("An app's ID is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
+                    return v;
+                };
                 auto text = [&]( const char* field ) {
                     if( !member(p,field) ) return std::string();
                     std::string v( string(member(p,field)) );
                     if( v.size() > 16384 ) invalid("An argument or result is at most 16 KiB");
                     return v;
                 };
-                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(name("app")); return R"({"front":true})"; }
+                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(appId()); return R"({"front":true})"; }
                 if( method == "apps.connect" )
                 {
                     fields(p,{"app","permissions"});
@@ -761,9 +776,9 @@ namespace oscairn
                             if( at == permissionNames.end() ) invalid("Unknown permission");
                             *permissions |= 1u << (at - permissionNames.begin());
                         }
-                    return relay->connect(client,member(p,"app") ? name("app") : std::string(),permissions);
+                    return relay->connect(client,member(p,"app") ? appId() : std::string(),permissions);
                 }
-                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? name("app") : std::string(),name("action"),text("argument")); }
+                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? appId() : std::string(),name("action"),text("argument")); }
                 if( method == "apps.answer" ) { fields(p,{"request","result"}); return relay->answer(client,integer(member(p,"request")),text("result")); }
                 if( method == "apps.pong" ) { fields(p,{"ping"}); return relay->pong(client,integer(member(p,"ping"))); }
             }
