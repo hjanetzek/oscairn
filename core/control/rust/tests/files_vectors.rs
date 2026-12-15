@@ -1667,8 +1667,9 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
             _ => run(op, format, need_id, &input, &scratch).into_bytes(),
         };
         cases += 1;
-        // Every case within a bound, as the C++'s: a hostile file must not take a reader long (#685).
-        if start.elapsed() > std::time::Duration::from_secs(10) {
+        // repositories.json within a bound, however hostile, as the C++'s (#685): a known case writes one small file and
+        // reads it, so its time is the readers'. Others, which set up many files, are not timed.
+        if op == "known" && start.elapsed() > std::time::Duration::from_secs(10) {
             failures.push(format!("line {}: {op} took {:?}, longer than 10 s", n + 1, start.elapsed()));
         }
         let mut recorded = bytes(&line, "out").unwrap_or_default();
