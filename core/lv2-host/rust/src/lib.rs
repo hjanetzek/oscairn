@@ -11,6 +11,7 @@
 //! never unwind: a panic is caught and turned into the C++ failure value (0, or a null pointer).
 
 pub mod patch;
+pub mod state_bridge;
 pub mod worker;
 
 use std::collections::HashMap;
