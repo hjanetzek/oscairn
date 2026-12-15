@@ -355,7 +355,7 @@ int main(int argc,char** argv)
 {
     vectors::Args args(argc,argv,150,1500,"engine-run-diff","core/engine/tests/run_diff.cpp (oscairn-run-diff-test record)");
     for(uint32_t p=0;p<args.plans;++p)run(p,args.blocks,args.tape);
-    const char* outcome=args.done(7); // a curve's shapes: exp, log1p, pow
+    const char* outcome=args.done(0); // a curve's shapes: math.rs's exp, log1p and pow, vectors_math.c's arithmetic, which these vectors were recorded through
     std::printf("engine run differential: %llu plans (%llu replaced), %llu blocks, %llu plugin calls, %llu MIDI messages: %s\n",
                 (unsigned long long)totals.plans,(unsigned long long)totals.replaced,(unsigned long long)totals.blocks,(unsigned long long)totals.calls,(unsigned long long)totals.midi,outcome);
     return 0;

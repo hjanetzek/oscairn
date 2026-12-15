@@ -14,6 +14,9 @@ use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod controls;
+mod scenes;
+
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
 pub const MAX_DEPTH: usize = 32;
@@ -441,8 +444,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status, record, controllers and controls.changed come with their sections; not found until then.
-            if topics.iter().any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed"].contains(&s.as_str()))) {
+            // shortcut: status, record and controllers come with their sections; not found until then.
+            if topics
+                .iter()
+                .any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed"].contains(&s.as_str())))
+            {
                 return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
@@ -532,6 +538,13 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
+        "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
+        | "scenes.untouched" => scenes::scenes(session, method, p),
+        "master.set" => scenes::master_set(session, p),
+        "controls.add" | "controls.remove" | "controls.name" | "controls.targets" | "controls.source" | "controls.set" => {
+            controls::controls(session, method, p)
+        }
+        "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
@@ -582,6 +595,43 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             let id = parameter(session, n, p.member("param"))?;
             let text = session.parameter_text(n, id, number(p.member("value"))?).map_err(|e| invalid(&e))?;
             Ok(format!(r#"{{"text":{}}}"#, json::quote(&text)))
+        }
+        "performance.save" => {
+            fields(p, &["directory"])?;
+            let directory = string(p.member("directory"))?;
+            session.save_performance(directory).map_err(|e| Failure::new(-32005, e))?;
+            Ok(r#"{"saved":true}"#.to_owned())
+        }
+        // RFC 0021: the open Performance's info.
+        "performance.info" | "performance.setInfo" => {
+            if method == "performance.setInfo" {
+                fields(p, &["name", "description", "tags", "color"])?;
+                let mut info = crate::session::PerformanceInfo {
+                    name: string(p.member("name"))?.to_owned(),
+                    description: string(p.member("description"))?.to_owned(),
+                    ..Default::default()
+                };
+                for t in array(p.member("tags"), 32, 0)? {
+                    info.tags.push(string(Some(t))?.to_owned());
+                }
+                if p.member("color").is_some() {
+                    info.color = string(p.member("color"))?.to_owned();
+                }
+                session.set_performance_info(&info).map_err(|e| Failure::new(-32005, e))?;
+            } else {
+                fields(p, &[])?;
+            }
+            let i = session.performance_info();
+            let tags: Vec<String> = i.tags.iter().map(|t| json::quote(t)).collect();
+            Ok(format!(
+                r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"unsaved":{}}}"#,
+                json::quote(&i.id),
+                json::quote(&i.name),
+                json::quote(&i.description),
+                join(&tags),
+                json::quote(&i.color),
+                i.unsaved
+            ))
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
@@ -769,8 +819,7 @@ fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -
 }
 
 /// graph.get: the graph as the views read it.
-// shortcut: no parts, mappings, scenes, controls, roles, disabled or shared nodes yet: those lists are empty and the
-// master at unity, as a Session without those sections has them.
+// shortcut: no roles, disabled or shared nodes yet: those are empty, as a Session without those sections has them.
 fn graph_json(session: &mut Session) -> String {
     let revisions = session.parameter_revisions();
     let ports = |list: &[oscairn_clap_host::Port]| {
@@ -820,8 +869,10 @@ fn graph_json(session: &mut Session) -> String {
     }
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
     let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+    let mappings: Vec<String> =
+        graph.mappings().iter().map(|m| format!(r#"{{"from":{},"lane":{},"to":{},"param":{}}}"#, m.source, m.lane, m.target, m.param)).collect();
     format!(
-        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":{},"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":{},"parts":{},"wires":{}{}}}"#,
         session.revision(),
         session.staged(),
         crate::session::GRAPH_INPUT,
@@ -829,8 +880,10 @@ fn graph_json(session: &mut Session) -> String {
         join(&outputs),
         join(&nodes),
         join(&connections),
+        join(&mappings),
         join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
-        join(&wires)
+        join(&wires),
+        scenes::scenes_json(session)
     )
 }
 /// graph.connect and graph.disconnect: a user wire between two nodes' main ports, or on explicit channel pairs.
@@ -1403,6 +1456,9 @@ pub struct JsonRpc {
     last_transport_value: String,
     graph: bool,
     graph_cursor: u64,
+    values: bool,
+    last_values: Option<u64>,
+    values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
 }
 
 impl JsonRpc {
@@ -1473,6 +1529,13 @@ impl JsonRpc {
                 }
                 self.graph = enabled;
             }
+            "controls.changed" => {
+                if enabled && !self.values {
+                    self.last_values = None;
+                    self.values_sent = None;
+                }
+                self.values = enabled;
+            }
             _ => {} // refused before (invoke)
         }
     }
@@ -1541,6 +1604,30 @@ impl JsonRpc {
                 self.last_transport_value = state;
             }
             self.last_transport = Some(now);
+        }
+        // Values controls and faders play (RFC 0011's instant controls), only those that changed, at most 60 times a
+        // second: what the views show and devices get back, with no graph read.
+        if self.values && due(self.last_values) {
+            let v = session.live_values();
+            let was = self.values_sent.as_ref();
+            let controls: Vec<String> =
+                v.0.iter()
+                    .filter(|c| was.is_none_or(|w| !w.0.contains(c)))
+                    .map(|(id, value)| format!(r#"{{"control":{id},"value":{}}}"#, encode(*value)))
+                    .collect();
+            let parts: Vec<String> =
+                v.1.iter()
+                    .filter(|f| was.is_none_or(|w| !w.1.contains(f)))
+                    .map(|(part, level, mute, pan)| format!(r#"{{"part":{part},"level":{},"mute":{mute},"pan":{}}}"#, encode(*level), encode(*pan)))
+                    .collect();
+            let master = was.is_none_or(|w| w.2 != v.2 || w.3 != v.3);
+            // The interval runs from the last one sent, so a move after a pause goes at the next poll.
+            if !controls.is_empty() || !parts.is_empty() || master {
+                let master = if master { format!(r#","master":{{"level":{},"pan":{}}}"#, encode(v.2), encode(v.3)) } else { String::new() };
+                send("controls.changed", &format!(r#"{{"controls":{},"parts":{}{master}}}"#, join(&controls), join(&parts)));
+                self.last_values = Some(now);
+            }
+            self.values_sent = Some(v);
         }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);

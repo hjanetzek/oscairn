@@ -117,11 +117,11 @@ impl Replay {
         let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
         let mut silent = true;
         for _ in 0..blocks {
-            session.service();
+            session.service()?;
             if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
                 return Err("render failed".into());
             }
-            session.service();
+            session.service()?;
             for x in left.iter().chain(&right) {
                 silent = silent && x.abs() <= 1e-6;
                 for b in x.to_bits().to_le_bytes() {
@@ -233,6 +233,42 @@ impl Replay {
                 mark(text);
                 self.render(blocks, length)?;
             }
+            "files" => {
+                // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let folder = PathBuf::from(line.get(6..).unwrap_or_default());
+                let mut files = Vec::new();
+                let mut folders = vec![folder.clone()];
+                while let Some(f) = folders.pop() {
+                    for e in std::fs::read_dir(&f).map_err(|e| e.to_string())? {
+                        let path = e.map_err(|e| e.to_string())?.path();
+                        if path.is_dir() {
+                            folders.push(path);
+                        } else if path.is_file() {
+                            files.push(path.strip_prefix(&folder).map_err(|e| e.to_string())?.to_path_buf());
+                        }
+                    }
+                }
+                files.sort();
+                let mut list = Vec::new();
+                for f in files {
+                    let mut text = std::fs::read(folder.join(&f)).map_err(|e| e.to_string())?;
+                    let json = f.extension().is_some_and(|e| e == "json");
+                    let mut hashed = text.clone();
+                    if let Some((from, to)) = oscairn_control::session::info_span(&text).filter(|_| json) {
+                        hashed.drain(from..to);
+                    }
+                    while json && text.last() == Some(&b'\n') {
+                        text.pop();
+                    }
+                    let inner = if json { format!(r#","json":{}"#, String::from_utf8_lossy(&text)) } else { String::new() };
+                    list.push(format!(r#"{{"path":"{}","sha256":"{}"{inner}}}"#, escaped(&generic(&f)), oscairn_package::sha256(&hashed)));
+                }
+                mark(format!("! {line}").as_bytes());
+                let reply = format!(r#"{{"files":[{}]}}"#, list.join(","));
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
+            }
             "env" | "unenv" => {
                 // A variable the control layer reads, set or removed (replay.cpp's env).
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
@@ -247,6 +283,29 @@ impl Replay {
                     None => std::env::remove_var(name),
                 }
                 mark(format!("! {line}").as_bytes());
+            }
+            "asset-library" => {
+                // A library in the sound asset store's registry, as assets.register leaves one (replay.cpp's).
+                // As replay.cpp reads it: two words (`>>`, any run of C-locale white space between), then the rest.
+                let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
+                let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+                let word = |s: &str| -> (String, String) {
+                    let s = s.trim_start_matches(space);
+                    let end = s.find(space).unwrap_or(s.len());
+                    (s.get(..end).unwrap_or_default().to_owned(), s.get(end..).unwrap_or_default().to_owned())
+                };
+                let (_, rest) = word(&line);
+                let (id, rest) = word(&rest);
+                let (fingerprint, rest) = word(&rest);
+                let name = rest.trim_start_matches(space);
+                if id.is_empty() || fingerprint.is_empty() || name.is_empty() {
+                    return Err("asset-library ID FINGERPRINT NAME".into());
+                }
+                let root = std::path::Path::new(self.fixtures.get("data").ok_or("no data folder")?).join("assets");
+                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("libraries.tsv")).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, format!("{id}\t{fingerprint}\t\t{name}\n").as_bytes()).map_err(|e| e.to_string())?;
+                mark(text);
             }
             _ => return Err("unknown host line".into()),
         }

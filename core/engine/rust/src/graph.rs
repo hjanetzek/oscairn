@@ -4,8 +4,8 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! shortcut: in-process CLAP plugins only, with notes and audio routes; no worker placement, shared engines or effect
-//! contexts, parameter lanes, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
+//! shortcut: in-process CLAP plugins only, with notes, audio routes and parameter lanes (mappings and controls); no worker
+//! placement, shared engines or effect contexts, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
 //! that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
@@ -14,6 +14,7 @@ use crate::budget::Activity;
 use crate::edit::{self, Facts, Port, Route as AudioRoute, Routes};
 use crate::edit_notes::{self, Hold, Note, Notes as NoteTable};
 use crate::event::Event;
+use crate::math;
 use crate::notes::Notes;
 use crate::plan;
 pub use crate::route::Zone;
@@ -24,7 +25,7 @@ use oscairn_clap_host::{Instance, TransportWatch};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -37,6 +38,9 @@ const NOTE_END_QUIET: f64 = 2.0; // Graph::noteEndQuiet, seconds
 const MIXING_RESERVE: f32 = 0.15; // worker::mixingReserve
 const MAX_MIDI_OUT: usize = 1024; // Graph::maxMidiOut
 const RETIRED: usize = 8; // Graph::Retired's room
+const QUEUED_PARAMETERS: usize = 256; // Graph::queuedParameters
+const PARAM_IS_READONLY: u32 = 1 << 2; // CLAP_PARAM_IS_READONLY
+const PARAM_IS_STEPPED: u32 = 1; // CLAP_PARAM_IS_STEPPED
 const AUDIO_PORT_IS_MAIN: u32 = 1; // CLAP_AUDIO_PORT_IS_MAIN
 const BEAT_SPACE: u16 = 1001; // kick::clap::Host::beatSpace
 const BEAT_FACTOR: f64 = (1u64 << 31) as f64; // CLAP_BEATTIME_FACTOR
@@ -77,6 +81,53 @@ pub struct Connection {
     pub channels: u32,
     pub gain: f64,
     pub live: [u8; 4],
+}
+
+/// Graph::ControlCurve: one curve on a control's path, its kind as MacroTarget::Curve numbers them (Table excepted).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct ControlCurve {
+    pub kind: u8,
+    pub start: f64,
+    pub end: f64,
+    pub shift: f64,
+    pub low: f64,
+    pub high: f64,
+    pub exponent: f64,
+}
+impl ControlCurve {
+    /// Graph::ControlCurve::shape: 0..1 to 0..1; std::fma where the C++ has it.
+    pub fn shape(&self, value: f64) -> f64 {
+        let x = value.clamp(0.0, 1.0);
+        match self.kind {
+            1 => (math::exp(4.0 * x) - 1.0) / (math::exp(4.0) - 1.0),
+            2 => math::log1p((math::exp(4.0) - 1.0) * x) / 4.0,
+            3 => x * x * (3.0 - 2.0 * x),
+            4 if x > 0.0 => math::exp((self.high - self.low).mul_add(x, self.low) / 20.0 * std::f64::consts::LN_10),
+            4 => 0.0,
+            5 => math::pow(x, self.exponent),
+            _ => x,
+        }
+    }
+}
+/// Graph::ControlTarget: a parameter a lane's control reaches, the curves on the way, the control's value when the
+/// path was made (a modulating event's origin), and whether it reaches the parameter as modulation.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ControlTarget {
+    pub target: u32,
+    pub param: u32,
+    pub path: Vec<ControlCurve>,
+    pub origin: f64,
+    pub modulate: bool,
+}
+/// Graph::ControlTargets: by (source node, lane).
+pub type ControlTargets = BTreeMap<(u32, u32), Vec<ControlTarget>>;
+/// Graph::Mapping: a lane's events straight to a parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapping {
+    pub source: u32,
+    pub lane: u32,
+    pub target: u32,
+    pub param: u32,
 }
 
 /// A node: its plugin, and what the plans share of it. A copy is the same node (Graph::Node), as the undo history holds it.
@@ -155,6 +206,10 @@ struct Exchange {
     tail: AtomicUsize, // the control thread's pops
     live_target: [AtomicU32; LIVE_GAINS],
     live_jump: [AtomicBool; LIVE_GAINS],
+    // Graph::queued_: parameter modulation for the next block, one producer (the control thread), one consumer.
+    queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param, amount's bits
+    queue_head: AtomicUsize,
+    queue_tail: AtomicUsize,
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -191,6 +246,9 @@ pub struct Graph {
     removed: Vec<Arc<Instance>>, // plugins taken out that a plan may still play: serviced until let go
     next_id: u32,
     exchange: Arc<Exchange>,
+    param_targets: BTreeMap<(u32, u32), (u32, u32)>, // (source, lane) -> (target, param)
+    control_targets: ControlTargets,
+    planned: BTreeMap<u32, *const Instance>, // the nodes at the last commit, by their plugin (Graph::planned_)
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -212,6 +270,7 @@ pub struct GraphAudio {
     drops: u64,
     midi: [oscairn_midi; MAX_MIDI_OUT],
     midi_count: u32,
+    params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued modulation (Graph::blockParameters_)
     deadlines: bool,
     low_slack: f32,
     worker_budget_us: f32,
@@ -258,6 +317,9 @@ impl Graph {
             tail: AtomicUsize::new(0),
             live_target: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             live_jump: std::array::from_fn(|_| AtomicBool::new(false)),
+            queued: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            queue_head: AtomicUsize::new(0),
+            queue_tail: AtomicUsize::new(0),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -277,12 +339,28 @@ impl Graph {
             drops: 0,
             midi: [oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
             midi_count: 0,
+            params: std::array::from_fn(|_| oscairn_param { node: 0, event: Event([0; 64]) }),
             deadlines: env("OSCAIRN_WORKER_DEADLINE").is_some_and(|v| v != "0"),
             low_slack: env("OSCAIRN_DEADLINE_SLACK_US").map_or(0.0, |us| us.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1e6)),
             worker_budget_us,
             audio_cores: audio_cores as f32,
         };
-        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), removed: Vec::new(), next_id: 1, exchange }, audio))
+        let graph = Graph {
+            rate,
+            max_frames,
+            outputs,
+            output_channels: 2,
+            routes,
+            notes,
+            hosts: BTreeMap::new(),
+            removed: Vec::new(),
+            next_id: 1,
+            exchange,
+            param_targets: BTreeMap::new(),
+            control_targets: BTreeMap::new(),
+            planned: BTreeMap::new(),
+        };
+        Ok((graph, audio))
     }
 
     pub fn rate(&self) -> f64 {
@@ -437,6 +515,11 @@ impl Graph {
         if let Some(gone) = self.hosts.remove(&node) {
             self.removed.push(gone.host);
         }
+        self.param_targets.retain(|from, to| from.0 != node && to.0 != node);
+        self.control_targets.retain(|from, list| {
+            list.retain(|t| t.target != node);
+            from.0 != node && !list.is_empty()
+        });
         // SAFETY: this graph's tables.
         unsafe {
             edit::erase_node(self.routes, node);
@@ -448,12 +531,66 @@ impl Graph {
     pub fn commit(&mut self, ramped: bool) -> Result<(), Refused> {
         let plan = self.compile(ramped)?;
         self.collect();
+        self.planned = self.hosts.iter().map(|(&id, n)| (id, Arc::as_ptr(&n.host))).collect();
         let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
         if !old.is_null() {
             // SAFETY: a plan the audio thread never took.
             drop(unsafe { Box::from_raw(old) });
         }
         Ok(())
+    }
+
+    /// Graph::planned: whether the plan last committed has this node's plugin (anything else waits for its commit).
+    pub fn planned(&self, node: u32) -> bool {
+        self.planned.get(&node).is_some_and(|&p| self.hosts.get(&node).is_some_and(|n| std::ptr::eq(p, Arc::as_ptr(&n.host))))
+    }
+
+    /// Graph::mapParamTarget: a lane of `source` drives `param` of `target`, staged.
+    pub fn map_param_target(&mut self, source: u32, lane: u32, target: u32, param: u32) -> Result<(), Refused> {
+        if !self.hosts.contains_key(&source) || source == target {
+            return Err(Refused("a parameter mapping needs two different nodes"));
+        }
+        let Some(t) = self.hosts.get(&target) else { return Err(Refused("a parameter mapping needs two different nodes")) };
+        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & PARAM_IS_READONLY == 0)) {
+            return Err(Refused("the target has no such parameter, or it is read-only"));
+        }
+        self.param_targets.insert((source, lane), (target, param));
+        Ok(())
+    }
+    /// Graph::unmapParamTarget.
+    pub fn unmap_param_target(&mut self, source: u32, lane: u32) {
+        self.param_targets.remove(&(source, lane));
+    }
+    /// Graph::mappings, by source and lane.
+    pub fn mappings(&self) -> Vec<Mapping> {
+        self.param_targets.iter().map(|(&(source, lane), &(target, param))| Mapping { source, lane, target, param }).collect()
+    }
+    /// Graph::setControlTargets: only what can be compiled, a source and targets in the graph and no lane driving its
+    /// own node; staged.
+    pub fn set_control_targets(&mut self, mut targets: ControlTargets) {
+        targets.retain(|from, list| {
+            list.retain(|t| self.hosts.contains_key(&t.target) && t.target != from.0 && !t.path.is_empty());
+            self.hosts.contains_key(&from.0) && !list.is_empty()
+        });
+        self.control_targets = targets;
+    }
+    pub fn control_targets(&self) -> &ControlTargets {
+        &self.control_targets
+    }
+    /// Graph::queueModulation: a parameter's CLAP modulation, plain, at the next block. False: the queue is full.
+    pub fn queue_modulation(&self, node: u32, param: u32, amount: f64) -> bool {
+        let x = &*self.exchange;
+        let head = x.queue_head.load(Relaxed);
+        if head - x.queue_tail.load(Acquire) == QUEUED_PARAMETERS {
+            return false;
+        }
+        if let Some(slot) = x.queued.get(head % QUEUED_PARAMETERS) {
+            slot[0].store(u64::from(node), Relaxed);
+            slot[1].store(u64::from(param), Relaxed);
+            slot[2].store(amount.to_bits(), Relaxed);
+        }
+        x.queue_head.store(head + 1, Release);
+        true
     }
 
     /// The plans the audio thread let go, freed, and the plugins taken out that only this graph still holds.
@@ -517,6 +654,24 @@ impl Graph {
             }
         };
         let ports = |h: &Instance, input: bool| h.ports(input, |p| p.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect());
+        // The parameters lanes target, sorted: a node's are listed in its plugin's order.
+        let mut targets: Vec<(u32, u32)> = self.param_targets.values().copied().collect();
+        targets.extend(self.control_targets.values().flatten().map(|t| (t.target, t.param)));
+        targets.sort_unstable();
+        let params = |id: u32, h: &Instance| -> Vec<plan::Param> {
+            h.parameters(|ps| {
+                ps.iter()
+                    .filter(|p| targets.binary_search(&(id, p.id)).is_ok())
+                    .map(|p| plan::Param {
+                        id: p.id,
+                        minimum: p.minimum,
+                        maximum: p.maximum,
+                        stepped: p.flags & PARAM_IS_STEPPED != 0,
+                        readonly: p.flags & PARAM_IS_READONLY != 0,
+                    })
+                    .collect()
+            })
+        };
         for (&id, node) in &self.hosts {
             input.nodes.push(plan::Node {
                 id,
@@ -528,6 +683,7 @@ impl Graph {
                 inputs: ports(&node.host, true),
                 outputs: ports(&node.host, false),
                 rings_out: node.host.rings_out(),
+                params: params(id, &node.host),
                 ..Default::default()
             });
         }
@@ -569,6 +725,17 @@ impl Graph {
                 draining: draining.binary_search(&(e.from, e.to)).is_ok(),
             });
         }
+        input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
+        let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
+        input.controls = self
+            .control_targets
+            .iter()
+            .map(|(&(source, lane), list)| plan::ControlLane {
+                source,
+                lane,
+                targets: list.iter().map(|t| plan::ControlTarget { target: t.target, param: t.param }).collect(),
+            })
+            .collect();
         let mut out = plan::Output::default();
         plan::plan(&input, &mut out).map_err(|f| Refused(f.message()))?;
 
@@ -709,6 +876,25 @@ impl Graph {
                 may_rest: s.may_rest,
             });
         }
+        // The controls the steps' lane routes name, by index: each its path of curves (the run copies them).
+        let mut chosen = Vec::new();
+        for &(lane, target) in &out.controls {
+            chosen.push(lanes.get(lane as usize).and_then(|l| l.get(target as usize)).ok_or(Refused(plan::Fail::Range.message()))?);
+        }
+        let paths: Vec<Vec<oscairn_curve>> = chosen
+            .iter()
+            .map(|c| {
+                c.path
+                    .iter()
+                    .map(|k| oscairn_curve { kind: k.kind, start: k.start, end: k.end, shift: k.shift, low: k.low, high: k.high, exponent: k.exponent })
+                    .collect()
+            })
+            .collect();
+        let controls: Vec<oscairn_control> = chosen
+            .iter()
+            .zip(&paths)
+            .map(|(c, p)| oscairn_control { path: p.as_ptr(), count: p.len() as u32, origin: c.origin, modulate: c.modulate })
+            .collect();
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -725,8 +911,8 @@ impl Graph {
                 0,
                 std::ptr::null(),
                 0,
-                std::ptr::null(),
-                0,
+                controls.as_ptr(),
+                controls.len() as u32,
             );
         }
         Ok(plan)
@@ -1000,6 +1186,22 @@ impl GraphAudio {
                 *was = to;
             }
         }
+        // Parameter modulation queued since the last block (queueModulation), for their nodes' steps.
+        let x = &*self.exchange;
+        let mut param_count = 0;
+        let (mut tail, head) = (x.queue_tail.load(Relaxed), x.queue_head.load(Acquire));
+        while tail != head {
+            if let (Some(q), Some(p)) = (x.queued.get(tail % QUEUED_PARAMETERS), self.params.get_mut(param_count)) {
+                let mut m = Event::header(crate::event::PARAM_SIZE, 0, crate::event::CORE_SPACE, crate::event::PARAM_MOD, 1); // CLAP_EVENT_IS_LIVE
+                m.set_u32(16, q[1].load(Relaxed) as u32);
+                m.set_address(crate::event::PARAM_NOTE, -1, -1, -1, -1);
+                m.set_f64(48, f64::from_bits(q[2].load(Relaxed)));
+                *p = oscairn_param { node: q[0].load(Relaxed) as u32, event: m };
+                param_count += 1;
+            }
+            tail += 1;
+            x.queue_tail.store(tail, Release);
+        }
         if self.current.is_null() {
             clear(outputs);
             return true;
@@ -1026,8 +1228,8 @@ impl GraphAudio {
             events: events.as_ptr(),
             count: events.len() as u32,
             tags: tags.map_or(std::ptr::null(), <[u8]>::as_ptr),
-            params: std::ptr::null(),
-            param_count: 0,
+            params: self.params.as_ptr(),
+            param_count: param_count as u32,
             beat: &beat,
             panic_input: false,
             panic_notes: false,

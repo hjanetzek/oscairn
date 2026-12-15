@@ -142,7 +142,7 @@ impl Zone {
         if self.fixed_velocity > 0.0 {
             self.fixed_velocity
         } else {
-            velocity.powf(self.curve)
+            crate::math::pow(velocity, self.curve)
         }
     }
 }
@@ -860,4 +860,15 @@ fn note_off(r: &mut NoteRoute, e: &Event, midi: bool, choke: bool, emit: &mut im
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    /// A velocity curve where macOS's libm and glibc's round apart: math.rs's pow, the same bits everywhere.
+    #[test]
+    fn velocity_curve_same_everywhere() {
+        let shape = |curve, velocity| super::Zone::new([0, 127], [0.0, 1.0], 0xffff, 0, curve, 0.0).shape(velocity).to_bits();
+        assert_eq!(shape(1.5, 37.0 / 127.0), 0x3fc4_20d7_e5a4_af40); // macOS's pow: ...3f
+        assert_eq!(shape(2.0, 119.0 / 127.0), 0x3fec_1871_63c9_9737); // x * x; macOS's pow: ...36
+    }
 }
