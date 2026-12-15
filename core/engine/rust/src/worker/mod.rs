@@ -557,6 +557,7 @@ unsafe fn render<const H: u8>(node: &Node, index: u32, bell: &Doorbell, live: &[
         let n = node.audio.get();
         let woke = sys::steady_ns();
         let cpu_at_wake = sys::thread_cpu_ns();
+        hostile::before_process::<H>(s, (*n).sizes); // first: what a hostile worker wrote over put back
         if (*s).fusedCount != 0 {
             mix(node, live, nodes);
         }
@@ -585,7 +586,6 @@ unsafe fn render<const H: u8>(node: &Node, index: u32, bell: &Doorbell, live: &[
                 kept += 1;
             }
         }
-        hostile::before_process::<H>(s, (*n).sizes);
         bell.rendering.store(index, Relaxed);
         let outputs = (*s).outputChannels.wrapping_sub(if (*s).ringOut != 0 { 0 } else { (*s).ringOutChannels });
         let transport = if (*s).hasTransport != 0 { &raw const (*s).transport } else { std::ptr::null() };
@@ -841,7 +841,7 @@ fn put_parameters(w: &mut Writer, params: &[Parameter]) -> Result<(), Failure> {
     }
     Ok(())
 }
-fn describe(w: &mut Writer, host: &Instance) -> Result<(), Failure> {
+fn describe<const H: u8>(w: &mut Writer, host: &Instance) -> Result<(), Failure> {
     host.descriptor(|d| {
         for s in [&d.path, &d.id, &d.name, &d.vendor, &d.version, &d.description] {
             w.str(s.as_bytes());
@@ -855,9 +855,25 @@ fn describe(w: &mut Writer, host: &Instance) -> Result<(), Failure> {
             w.u32(*lane).str(name.as_bytes());
         });
     });
-    host.parameters(|p| put_parameters(w, p))?;
-    host.ports(true, |p| put_ports(w, p));
-    host.ports(false, |p| put_ports(w, p));
+    if hostile::mode::<H>() == hostile::PARAMETERS {
+        w.u32(MAX_PARAMETERS as u32 + 1);
+        for id in 0..=MAX_PARAMETERS as u32 {
+            w.u32(id).str(b"gain").str(b"").f64(0.0).f64(1.0).f64(0.0);
+            (0..11).for_each(|_| {
+                w.u32(0); // flags, widget to index, then no algorithms and no times
+            });
+        }
+    } else {
+        host.parameters(|p| put_parameters(w, p))?;
+    }
+    if hostile::mode::<H>() == hostile::CHANNELS {
+        for channels in [u32::MAX, 1] {
+            w.u32(1).u32(0).str(b"").u32(channels).u32(0); // one port (id, name, channels, flags) a side
+        }
+    } else {
+        host.ports(true, |p| put_ports(w, p));
+        host.ports(false, |p| put_ports(w, p));
+    }
     let notes = host.note_input_ports();
     w.u32(notes).u32(host.note_output_ports());
     (0..notes).for_each(|i| {
@@ -890,7 +906,7 @@ fn padded<T>(v: &T, fields: usize) -> Vec<u8> {
 
 // ---- The control thread ----
 
-struct Worker {
+struct Worker<const H: u8> {
     socket: Socket,
     engine: Box<Engine>,
     nodes: Vec<Option<Box<Node>>>, // by index; None once destroyed, the index then given to the next node
@@ -906,7 +922,7 @@ fn failure(e: String) -> Failure {
     Failure::runtime(e)
 }
 
-impl Worker {
+impl<const H: u8> Worker<H> {
     fn vacant(&self) -> u32 {
         self.nodes.iter().position(Option::is_none).unwrap_or(self.nodes.len()) as u32
     }
@@ -937,7 +953,7 @@ impl Worker {
         host.set_assets(Some(self.assets()));
         let mut w = Writer::default();
         w.u32(index);
-        describe(&mut w, &host)?;
+        describe::<H>(&mut w, &host)?;
         self.reply(&w)?;
         let revision = host.revision();
         let mut r = Reader::new(receive(self.socket).map_err(failure)?);
@@ -966,6 +982,7 @@ impl Worker {
         });
         if r.u8().map_err(failure)? != 0 {
             let fd = sys::receive_descriptor(self.socket).map_err(failure)?;
+            hostile::keep_block::<H>(fd);
             n.done = sys::receive_event(self.socket).map_err(failure)?; // its done's event, which the engine sends after the block
             let least = shared_bytes(channels(&n.host, true), channels(&n.host, false), self.frames);
             let (memory, bytes) = sys::map_shared(fd, least, "Shared memory is too small").map_err(failure)?;
@@ -1167,6 +1184,73 @@ impl Worker {
                 e.bytes.copy_from_slice(r.bytes(64).map_err(f)?);
                 w.u8(u8::from(host.send_event(&e)));
             }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::FLOOD => {
+                let mut ask = Writer::default();
+                ask.u32(index).u8(0);
+                while self.engine.ask(RESERVE, &ask).is_ok() {}
+                return Err(Failure::runtime("The engine stopped answering"));
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::TRICKLE => {
+                sys::write_all(self.socket, &1000u32.to_ne_bytes()).map_err(failure)?;
+                while sys::write_all(self.socket, &[DONE]).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                return Err(Failure::runtime("The engine stopped listening"));
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::DRIP => {
+                let mut ask = Writer::default();
+                ask.u32(index).u8(0);
+                loop {
+                    let until = sys::steady_ns() + 700_000_000; // busy, so the engine sees it making progress
+                    while sys::steady_ns() < until {}
+                    if self.engine.ask(RESERVE, &ask).is_err() {
+                        return Err(Failure::runtime("The engine stopped answering"));
+                    }
+                }
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::DEAF => {
+                let mut ask = Writer::default();
+                ask.u32(index).u8(0);
+                let m = [&[RESERVE][..], &ask.0].concat();
+                while send(self.socket, &m).is_ok() {}
+                return Err(Failure::runtime("The engine stopped listening"));
+            }
+            PARAMETER_TEXT if hostile::mode::<H>() == hostile::ASSET => {
+                let files = std::env::var("OSCAIRN_TEST_HOSTILE_ASSETS").unwrap_or_default();
+                let answers: Vec<String> = files
+                    .split('\n')
+                    .map(|file| match self.engine.ask(CREATE_ASSET, Writer::default().str(file.as_bytes())) {
+                        Ok(_) => "made".to_string(),
+                        Err(e) => e,
+                    })
+                    .collect();
+                w.str(answers.join("\n").as_bytes());
+            }
+            PARAMETER_TEXT if matches!(hostile::mode::<H>(), hostile::ASSET_GROW | hostile::ASSET_FIFO | hostile::ASSET_LINK) => {
+                let way = hostile::mode::<H>();
+                let files = std::env::var("OSCAIRN_TEST_HOSTILE_ASSETS").unwrap_or_default();
+                let files: Vec<&str> = files.split('\n').collect();
+                let (stop, thread) = hostile::meddle(way, &files);
+                let ask = || self.engine.ask(CREATE_ASSET, Writer::default().str(files[0].as_bytes()));
+                let answer = if way == hostile::ASSET_GROW {
+                    ask().map_or_else(|e| e, |_| "made".to_string())
+                } else {
+                    let (until, mut made, mut refused) = (sys::steady_ns() + 300_000_000, 0, 0);
+                    while sys::steady_ns() < until && made + refused < 20_000 {
+                        if ask().is_ok() {
+                            made += 1
+                        } else {
+                            refused += 1
+                        }
+                    }
+                    format!("made {made} refused {refused}")
+                };
+                stop.store(true, Relaxed);
+                if let Some(t) = thread {
+                    let _ = t.join();
+                }
+                w.str(answer.as_bytes());
+            }
             PARAMETER_TEXT => {
                 let id = r.u32().map_err(f)?;
                 w.str(&host.parameter_text(id, r.f64().map_err(f)?));
@@ -1299,7 +1383,7 @@ fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64) 
 }
 
 /// Serves the engine on `socket` until it shuts the worker down or the connection ends (Worker.cpp's run).
-fn run(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> c_int {
+fn run<const H: u8>(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> c_int {
     ROLE.with(|r| r.set(CONTROL));
     sys::on_crash(crashed, mark);
     let audio = Arc::new(Audio {
@@ -1314,7 +1398,7 @@ fn run(socket: Socket, slot: i32, audio_thread: fn(Arc<Audio>)) -> c_int {
         frames: AtomicU32::new(0),
         slot,
     });
-    let mut worker = Worker {
+    let mut worker = Worker::<H> {
         socket,
         engine: Box::new(Engine { socket, node: Cell::new(NONE) }),
         nodes: Vec::new(),
@@ -1423,6 +1507,14 @@ pub unsafe extern "C" fn oscairn_stalling_worker_main(argc: c_int, argv: *const 
 }
 /// # Safety
 /// As oscairn_plugin_worker_main.
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_protocol_hostile_worker_main(argc: c_int, argv: *const *const c_char, sanitized: bool) -> c_int {
+    hostile::read_mode();
+    // SAFETY: the caller's.
+    unsafe { main::<{ hostile::PROTOCOL }>(argc, argv, sanitized) }
+}
+/// # Safety
+/// As oscairn_plugin_worker_main.
 unsafe fn main<const H: u8>(argc: c_int, argv: *const *const c_char, sanitized: bool) -> c_int {
     sys::ignore_tick_signal();
     if !(2..=4).contains(&argc) {
@@ -1450,7 +1542,7 @@ unsafe fn main<const H: u8>(argc: c_int, argv: *const *const c_char, sanitized: 
         eprintln!("oscairn-plugin-worker: {missed}");
     }
     match sys::engine_socket(&arg(1)) {
-        Ok(socket) => run(socket, slot, audio::<H>),
+        Ok(socket) => run::<H>(socket, slot, audio::<H>),
         Err(e) => {
             eprintln!("oscairn-plugin-worker: cannot reach the engine: {e}");
             2
