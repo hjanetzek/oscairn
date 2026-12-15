@@ -562,7 +562,7 @@ impl Session {
             // shortcut: no stand-ins yet, so every node's plugin loaded (failure() is empty).
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, false);
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true,"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{},"sound":null}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
@@ -574,7 +574,9 @@ impl Session {
                 host.ports(false, ports),
                 host.note_input_ports(),
                 host.note_output_ports(),
-                join(&listed)
+                join(&listed),
+                // Only a mode set on the node is stored; absent, it is the default where it sits (issue 477).
+                self.off_modes.get(&id).map_or(String::new(), |m| format!(r#","offMode":"{}""#, m.name()))
             ));
         }
         // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
