@@ -15,6 +15,10 @@ endfunction()
 
 oscairn_add_plugin(oscairn_step_sequencer oscairn-step-sequencer step-sequencer/step_sequencer.cpp)
 oscairn_add_plugin(oscairn_basic_synth oscairn-basic-synth basic-synth/basic_synth.cpp)
+# Its layout file goes in Layouts/<its CLAP id>/ beside the build (docs/layout-file.md), so the plugins sharing the folder
+# do not read it, and is installed the same way.
+add_custom_command(TARGET oscairn_basic_synth POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "$<TARGET_FILE_DIR:oscairn_basic_synth>/Layouts")
+install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
 oscairn_add_plugin(oscairn_delay oscairn-delay delay/delay.cpp)
 # A modulator with no sound: sends on a param-target lane (RFC 0002) to parameters and controls.
 oscairn_add_plugin(oscairn_lfo oscairn-lfo lfo/lfo.cpp)

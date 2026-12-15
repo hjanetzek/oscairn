@@ -39,7 +39,7 @@ and sine pitch-LFO phases are per voice and restart at note-on.
 | 5 | Detune | 0–50 cents either side of the note, saw-pair mode only |
 | 6 | Pitch LFO rate | 0–40 Hz |
 | 7 | Pitch LFO depth | 0–200 cents either side of the note |
-| 8 | Output bus | 0 = Main, 1–8 = separate stereo sound buses; captured at note-on |
+| 8 | Output bus | 0 = Main, 1–8 = separate stereo sound buses; captured at note-on; reads as "Main", "Bus 1" to "Bus 8" (a number is accepted too) |
 | 9 | Pitch bend range | 0–24 semitones either way at full bend; default 2 |
 | 10 | Mod wheel | 0 = vibrato (default), 1 = off |
 | 11 | Attack | 0–2 s, linear; default 0.002 |
