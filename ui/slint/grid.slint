@@ -479,11 +479,14 @@ component Tile inherits Rectangle {
     // An upright slider or a drawbar: its name across the top over the column, its value under it (the foot).
     property <bool> upright: data.kind == 7 || data.kind == 8;
     property <length> foot: root.upright ? Theme.small * 1.5 + Theme.pad-narrow : 0px;
-    // A knob whose name and value do not fit side by side (a narrow tile, twelve to a row): the name across the top and
-    // the value under the knob, shrunk to 70% before it is cut.
-    property <bool> stacked: data.kind == 1 && !root.compact && !root.line && !root.cell && name-measure.preferred-width + value-measure.preferred-width + 2 * root.pad + Theme.pad-narrow > self.width;
-    // The value beside the name: as wide as it needs where the name leaves the room, at least 45% of the tile.
-    property <length> beside-w: max(self.width * 0.45 - root.pad, min(value-measure.preferred-width, self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow));
+    // A knob whose name and the room kept for a value (`value-room`) do not fit side by side (a narrow tile, twelve to a
+    // row): the name across the top and the value under the knob, shrunk to 70% before it is cut. Decided by the name and
+    // the tile, never the value, so turning a knob does not move its tile's text.
+    property <length> value-room: Theme.small * 4.5;
+    property <bool> stacked: data.kind == 1 && !root.compact && !root.line && !root.cell && name-measure.preferred-width + root.value-room + 2 * root.pad + Theme.pad-narrow > self.width;
+    // The value beside the name: all the name leaves, and at least the value room (at most 45% of the tile), whatever
+    // the value says.
+    property <length> beside-w: max(self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow, min(root.value-room, (self.width - 2 * root.pad) * 0.45));
     // A tile alone is a section; one in a run is drawn by its card.
     if !data.linked && data.kind != 10: Section {
         width: parent.width;
