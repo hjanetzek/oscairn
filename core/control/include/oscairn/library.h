@@ -101,6 +101,8 @@ namespace oscairn
     // what the writer uses, from the document text it is about to write without its info.
     std::string contentHash(const std::filesystem::path& file);
     std::string contentHash(std::string_view documentWithoutInfo, const std::filesystem::path& nodes);
+    // The file's as if its document were text, info block and all (an item compared as another writer would write it).
+    std::string contentHashOf(const std::string& text, const std::filesystem::path& file);
     // The info block of an item's document (format names which, and the type reading that format
     // the document version it takes, RFC 0023); throws on a bad one.
     Control::PerformanceInfo readInfo(const std::filesystem::path& file, const std::string& format);

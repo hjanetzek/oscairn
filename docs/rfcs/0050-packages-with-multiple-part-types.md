@@ -144,7 +144,7 @@ install rule:
 | `assets` | One asset library ([RFC 0009](0009-sound-assets-and-dependencies.md)): files plugins read, such as voicings, wavetables and factory patches | none | yes | One version at a time, shared, into the asset store |
 | `library` | Items of any known [type](0023-item-types.md) (Sounds, Performances, setlists), the item types the package declares (`Types/`), and files of handler-kept types (`Samples/<id>.osp`, `Waveforms/<id>.owf`): today's library archive tree, without `Plugins/` | none | yes | One version at a time, as a locked library, or copied into the user's storage |
 | `licenses` | The package's license texts and notices | none | none | Beside each part it covers |
-| `app` | Reserved for [RFC 0022](0022-apps-and-requests.md)'s apps, with builds per platform like `build` | one | yes | Not specified here |
+| `app` | One platform's build of one of [RFC 0022](0022-apps-and-requests.md)'s apps: the folder its `app.json` is in, signed over its ID, version and digest ([library-archive.md](../library-archive.md#version-4)) | one | yes | Into `Apps/<id>@<version>/<platform>/` ([RFC 0022](0022-apps-and-requests.md#packaging)); not installed yet (#156) |
 
 A device that meets a kind it does not know refuses the whole package. It names the kind and says a
 system update may read it ([decision 6](#decided-by-the-owner-2026-12-06)). Skipping the part

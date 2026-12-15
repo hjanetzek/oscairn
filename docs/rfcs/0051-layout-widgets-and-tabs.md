@@ -16,7 +16,7 @@ Checked when built and tested; the sections below say how.
 
 - [ ] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
       on the FANTOM (binary size, memory, parse and draw time) (#621)
-- [ ] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
+- [x] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
 - [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
       side) (#623)
@@ -92,12 +92,16 @@ paths or from draft 6's `tab_count`, `tab` and `param_tab`, as now. The host dec
 knobs), the tabs' strip above it; `auto` stays the choice between `top` and `side` and never picks `bottom` on its
 own, since only a context does.
 
-The context's choice is a function of the screen (`params::Screen` is told its context when it is opened),
-so every screen that shows parameter pages gets it without code of its own.
+The context's choice is a function of the screen: the shell's `Grid` is told its context (`bottom` while Part Edit's
+chain column is beside it, else `auto`) and `params::Screen` reads the placement drawn (`grid-layout`), so every screen
+that shows parameter pages gets it without code of its own. (Built so in #622; a plugin's own desktop window does not
+exist yet, and a page outside Part Edit's pane gets `auto`, as that window will.)
 
-**The override.** Settings, Look, "Tab placement" (`tabPlacement` in the theme, [ui/THEME.md](../../ui/THEME.md))
-gains a first value, **Automatic** (the context's choice, the default), beside `top`, `side`, `bottom`. A
-person who picks a fixed placement gets it everywhere, over the context's choice. A plugin's tabs follow the
+**The override.** Settings, Appearance (the look page), "Tab placement": **Automatic** (the default), `top`, `side`,
+`bottom`, kept in the configuration folder's `tab-placement.txt` ([ui/SETTINGS-APP.md](../../ui/SETTINGS-APP.md) A8).
+Automatic takes the theme's `tabPlacement` ([ui/THEME.md](../../ui/THEME.md)) when it names one, else the context's
+choice (the theme format keeps `auto`, `top` and `side`, `auto` now meaning the context's). A person who picks a fixed
+placement gets it everywhere, over the theme's and the context's choice. A plugin's tabs follow the
 setting by default; a plugin whose layout places its tabs itself overrides it (decided by the owner, 2026-12-13).
 
 Without touch nothing changes: the strips are the tab family's ([ui/TABS.md](../../ui/TABS.md#without-touch)),

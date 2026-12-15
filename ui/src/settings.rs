@@ -142,6 +142,21 @@ pub fn control_popup() -> bool {
     read("control-popup.txt").is_none_or(|t| t.trim() != "off")
 }
 
+/// The person's Tab placement (RFC 0051), as the Settings' Appearance page keeps it in tab-placement.txt and names it; the
+/// first, Automatic, is the default: the theme's placement, else the screen's context.
+pub const TAB_PLACEMENTS: [(crate::TabPlacement, &str, &str); 4] =
+    [(crate::TabPlacement::Auto, "automatic", "Automatic"), (crate::TabPlacement::Top, "top", "Top"), (crate::TabPlacement::Side, "side", "Side"), (crate::TabPlacement::Bottom, "bottom", "Bottom")];
+
+/// The placement a word of tab-placement.txt keeps; anything unknown reads as Automatic.
+pub fn parse_tab_placement(word: &str) -> crate::TabPlacement {
+    TAB_PLACEMENTS.iter().find(|p| p.1 == word.trim()).map_or(crate::TabPlacement::Auto, |p| p.0)
+}
+
+/// The person's Tab placement from tab-placement.txt (Settings, Appearance); Automatic the default.
+pub fn tab_placement() -> crate::TabPlacement {
+    parse_tab_placement(&read("tab-placement.txt").unwrap_or_default())
+}
+
 /// What Oscairn opens to at start, as the Settings' Start page keeps it: the word in start.txt beside the theme ...
 /// (`start.txt`, like appearance.txt); the shell reads it after the splash, and the default keeps opening Home.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

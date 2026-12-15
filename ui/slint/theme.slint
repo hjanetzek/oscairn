@@ -26,8 +26,9 @@ export enum TabStyle { folder, segmented }
 // Whether neighboring tabs sit apart (the theme's gap between them, a hairline each) or joined (no gap, one line
 // between neighbors), in a row, a column and a rail.
 export enum TabJoin { apart, joined }
-// Where two levels of tabs go on a screen: two strips (top), two columns at the left (side), or by the window's height (auto).
-export enum TabPlacement { auto, top, side }
+// Where two levels of tabs go on a screen: two strips over the content (top), two columns at the left (side), two strips
+// under it (bottom), or automatic (auto): the context's choice, else the larger content area of top and side.
+export enum TabPlacement { auto, top, side, bottom }
 export enum MarkStyle { square, round }
 export enum SectionStyle { separate, joined }
 export enum RowStyle { left, right, dot, fill }
@@ -98,6 +99,8 @@ export global Theme {
     in property <SliderStyle> sliders: SliderStyle.line;
     in property <TabStyle> tabs: TabStyle.segmented;
     in property <TabPlacement> tab-placement: TabPlacement.auto;
+    // The person's Tab placement (Settings, Appearance): auto follows the theme and the context; any other wins over both.
+    in property <TabPlacement> tab-placement-setting: TabPlacement.auto;
     in property <TabJoin> tab-join: TabJoin.apart;
     in property <MarkStyle> marks: MarkStyle.square;
     in property <SectionStyle> sections: SectionStyle.separate;
@@ -1159,11 +1162,13 @@ export component TabBar inherits Rectangle {
     }
 }
 
-// Two levels: pages, and under each the page's tabs (none for a page with fewer than two), placed as the theme says
-// (`Theme.tab-placement`): `top` two strips stacked, the pages over the tabs, over the content; `side` two rails
-// at the left, from the top of this component to its bottom, the pages' and then the tabs', the content after them;
-// `auto` whichever of the two leaves the content the larger area at this size. This component is the whole of the
-// screen below the bar; `reserve` is a height at the bottom the content leaves free (a message), not the rails.
+// Two levels: pages, and under each the page's tabs (none for a page with fewer than two), placed by the person's
+// setting (`Theme.tab-placement-setting`), else the theme's (`Theme.tab-placement`), else the screen's `context`: `top`
+// two strips stacked, the pages over the tabs, over the content; `side` two rails at the left, from the top of this
+// component to its bottom, the pages' and then the tabs', the content after them; `bottom` two strips docked flush along
+// the bottom, the pages' lowest and the tabs' over it; `auto` whichever of top and side leaves the content the larger
+// area at this size. This component is the whole of the screen below the bar; `reserve` is a height at the bottom the
+// content leaves free (a message), not the rails.
 // The content goes where the out properties say, in this component's own pixels.
 export component TabPages inherits Rectangle {
     in property <[string]> pages;
@@ -1177,9 +1182,8 @@ export component TabPages inherits Rectangle {
     in property <int> tab;
     in property <int> tab-cursor: -1;
     in property <length> reserve;
-    // The pages are tabs along the bottom, docked flush (the Pane rule): a host page's (the PART page's, #531), shorter
-    // than a row on top and sharing the whole width. Its pages only: a page of it has no tabs.
-    in property <bool> bottom;
+    // Where the screen puts the tabs when neither the person nor the theme says (RFC 0051): `bottom` in Part Edit's pane.
+    in property <TabPlacement> context: TabPlacement.auto;
     callback page-picked(int);
     callback tab-picked(int);
     // How much of the small type each rail's labels got: 1, or down to 0.7 (a rail the labels of which do not fit across).
@@ -1227,19 +1231,24 @@ export component TabPages inherits Rectangle {
     property <length> base-side-w: max(0px, root.width - (root.base-rails > 0px ? root.base-rails + Theme.margin : Theme.margin) - Theme.margin);
     out property <float> side-area: root.base-side-w / 1px * (root.side-h / 1px);
     out property <float> top-area: root.top-w / 1px * (root.top-h / 1px);
-    // 0 two strips, 1 two rails.
-    out property <int> mode: root.bottom ? 0 : Theme.tab-placement == TabPlacement.top ? 0 : Theme.tab-placement == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
+    property <TabPlacement> placed: Theme.tab-placement-setting != TabPlacement.auto ? Theme.tab-placement-setting : Theme.tab-placement != TabPlacement.auto ? Theme.tab-placement : root.context;
+    // 0 two strips, 1 two rails, 2 two strips along the bottom.
+    out property <int> mode: root.placed == TabPlacement.bottom ? 2 : root.placed == TabPlacement.top ? 0 : root.placed == TabPlacement.side ? 1 : root.side-area > root.top-area ? 1 : 0;
     property <bool> side: root.mode == 1;
-    out property <length> bottom-h: root.bottom && root.has-pages ? Theme.touch * 0.77 : 0px;
+    property <bool> bottom: root.mode == 2;
+    // Along the bottom, docked flush (the Pane rule): each strip shorter than a row on top and sharing the whole width.
+    property <length> strip-h: Theme.touch * 0.77;
+    property <length> pages-h: root.bottom && root.has-pages ? root.strip-h : 0px;
+    out property <length> bottom-h: root.pages-h + (root.bottom && root.has-tabs ? root.strip-h : 0px);
     out property <length> content-x: root.side ? root.side-x : Theme.margin;
     out property <length> content-y: root.side || root.bottom ? Theme.margin : Theme.margin + root.rows;
     out property <length> content-width: root.side ? root.side-w : root.top-w;
     out property <length> content-height: root.side ? root.side-h : root.bottom ? max(0px, root.height - 2 * Theme.margin - root.reserve - root.bottom-h) : root.top-h;
     if root.has-pages: TabBar {
         x: root.side || root.bottom ? 0px : Theme.margin;
-        y: root.bottom ? root.height - root.bottom-h : root.side ? 0px : Theme.margin;
+        y: root.bottom ? root.height - root.pages-h : root.side ? 0px : Theme.margin;
         width: root.side ? root.rail : root.bottom ? root.width : root.width - 2 * Theme.margin;
-        height: root.side ? root.height : root.bottom ? root.bottom-h : Theme.touch;
+        height: root.side ? root.height : root.bottom ? root.pages-h : Theme.touch;
         fill: root.bottom;
         rail: root.side;
         reach: root.has-tabs ? Theme.gap : Theme.margin;
@@ -1252,10 +1261,11 @@ export component TabPages inherits Rectangle {
         fitted(f) => { root.pages-fit = f; }
     }
     if root.has-tabs: TabBar {
-        x: root.side ? (root.has-pages ? root.rail + Theme.gap : 0px) : Theme.margin;
-        y: root.side ? 0px : Theme.margin + (root.has-pages ? Theme.touch + Theme.gap : 0px);
-        width: root.side ? root.rail : root.width - 2 * Theme.margin;
-        height: root.side ? root.height : Theme.touch;
+        x: root.side ? (root.has-pages ? root.rail + Theme.gap : 0px) : root.bottom ? 0px : Theme.margin;
+        y: root.bottom ? root.height - root.bottom-h : root.side ? 0px : Theme.margin + (root.has-pages ? Theme.touch + Theme.gap : 0px);
+        width: root.side ? root.rail : root.bottom ? root.width : root.width - 2 * Theme.margin;
+        height: root.side ? root.height : root.bottom ? root.strip-h : Theme.touch;
+        fill: root.bottom;
         rail: root.side;
         reach: Theme.margin;
         names: root.tabs;

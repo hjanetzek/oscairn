@@ -638,7 +638,7 @@ namespace oscairn
                 {"state.info",Play|Edit},{"window.info",Play|Edit},{"presets.list",Play|Edit},{"properties.list",Play|Edit},{"properties.get",Play|Edit},
                 {"transport",Play|Edit},{"params.changed",Play|Edit},{"graph.changed",Play|Edit},{"controls.changed",Play|Edit},
                 {"graph.add",Edit},{"graph.remove",Edit},{"graph.replace",Edit},{"graph.connect",Edit},{"graph.disconnect",Edit},{"graph.map",Edit},{"graph.unmap",Edit},
-                {"graph.commit",Edit},{"graph.enable",Edit},{"graph.role",Edit},{"master.set",Edit},{"effects.create",Edit},{"instruments.share",Edit},{"harmony.set",Edit},
+                {"graph.commit",Edit},{"graph.enable",Edit},{"graph.offMode",Edit},{"graph.role",Edit},{"master.set",Edit},{"effects.create",Edit},{"instruments.share",Edit},{"harmony.set",Edit},
                 {"params.set",Edit},{"params.gesture",Edit},{"properties.set",Edit},{"properties.request",Edit},{"state.save",Edit},{"window.show",Edit},
                 {"sounds.prepare",Edit},{"sounds.select",Edit},{"sounds.discard",Edit},{"pads.set",Edit},{"assignments.set",Edit},
                 {"edit.undo",Edit},{"edit.redo",Edit},{"edit.history",Edit},
@@ -692,7 +692,7 @@ namespace oscairn
                         refuse(topic->first,topic->second);
             static const std::map<std::string_view,std::string_view> paths{
                 {"performance.save","directory"},{"performance.load","directory"},{"performance.prepare","directory"},{"performance.warmth","directories"},{"budget.estimate","directory"},
-                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},
+                {"performance.contents","directory"},{"performance.import","directory"},{"performance.export","file"},{"library.export","file"},{"library.exportLibrary","file"},{"library.addFolder","folder"},{"library.removeFolder","folder"},{"record.export","folder"},
                 {"library.contents","file"},{"library.install","file"},{"plugins.addBuild","path"},{"assets.register","folder"},{"assets.import","file"},
                 {"state.save","directory"},{"sounds.prepare","state"},{"graph.add","path"},{"graph.replace","path"},
                 {"packages.list","source"},{"packages.install","source"},{"packages.addRepository","address"}};
@@ -707,11 +707,21 @@ namespace oscairn
             const bool web = method.starts_with("packages.") && (text.starts_with("https://") || text.starts_with("http://"));
             const auto preset = method == "sounds.prepare" ? member(p,"preset") : nullptr; // a preset's URI may name a file
             const auto type = method == "properties.set" ? member(member(p,"value"),"type") : nullptr;
+            // packages.setDeviceRepositories names its repositories in a list: each address a web one, never a folder's path.
+            bool folderRepository = false;
+            if( method == "packages.setDeviceRepositories" )
+                if( const auto list = member(p,"repositories"); list && list->type == json_type_array )
+                    for( auto e : array(list,64,0) )
+                        if( const auto a = e->type == json_type_object ? member(e,"address") : nullptr; a && (a->type != json_type_string || !(string(a).starts_with("https://") || string(a).starts_with("http://"))) )
+                            folderRepository = true;
             const bool inLibrary = v && v->type == json_type_array
                 ? std::all_of(listed.begin(),listed.end(),[&](const auto& m){return c.inLibrary(m);})
                 : reads && c.inLibrary(text);
-            if( (v && !web && !inLibrary) || preset || (type && type->type == json_type_string && string(type) == "path") )
+            if( (v && !web && !inLibrary) || preset || folderRepository || (type && type->type == json_type_string && string(type) == "path") )
                 throw Failure{ -32008, std::string(method) + " takes no file path from an app", R"({"permissions":[]})" };
+            // Replacing what is installed (an older version, an unsigned library) is the user's own choice, never an app's.
+            if( const auto replace = method == "packages.install" ? member(p,"replace") : nullptr; replace && replace->type == json_type_true )
+                throw Failure{ -32008, "packages.install takes no replace from an app: replacing what is installed is the user's choice", R"({"permissions":[]})" };
         }
 
         std::string invoke( Control& c, JsonRpc& client, std::string_view method, Value p )
@@ -720,7 +730,7 @@ namespace oscairn
             if( method == "session.hello" )
             {
                 fields(p, {});
-                return R"({"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}})";
+                return R"({"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}})";
             }
             if( method == "engine.attach" || method == "engine.release" )
             {
@@ -739,13 +749,21 @@ namespace oscairn
                         invalid("An app or action is named with 1 to 128 letters, digits, dots, hyphens and underscores");
                     return v;
                 };
+                // An app's ID, which its host makes its data folder, log and cgroup of: the package rule (plain_id), so
+                // never `.`, `..` or a hidden name.
+                auto appId = [&] {
+                    auto v = name("app");
+                    if( v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' )
+                        invalid("An app's ID is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
+                    return v;
+                };
                 auto text = [&]( const char* field ) {
                     if( !member(p,field) ) return std::string();
                     std::string v( string(member(p,field)) );
                     if( v.size() > 16384 ) invalid("An argument or result is at most 16 KiB");
                     return v;
                 };
-                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(name("app")); return R"({"front":true})"; }
+                if( method == "apps.front" ) { fields(p,{"app"}); c.appFront(appId()); return R"({"front":true})"; }
                 if( method == "apps.connect" )
                 {
                     fields(p,{"app","permissions"});
@@ -758,9 +776,9 @@ namespace oscairn
                             if( at == permissionNames.end() ) invalid("Unknown permission");
                             *permissions |= 1u << (at - permissionNames.begin());
                         }
-                    return relay->connect(client,member(p,"app") ? name("app") : std::string(),permissions);
+                    return relay->connect(client,member(p,"app") ? appId() : std::string(),permissions);
                 }
-                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? name("app") : std::string(),name("action"),text("argument")); }
+                if( method == "apps.request" ) { fields(p,{"app","action","argument"}); return relay->request(client,member(p,"app") ? appId() : std::string(),name("action"),text("argument")); }
                 if( method == "apps.answer" ) { fields(p,{"request","result"}); return relay->answer(client,integer(member(p,"request")),text("result")); }
                 if( method == "apps.pong" ) { fields(p,{"ping"}); return relay->pong(client,integer(member(p,"ping"))); }
             }
@@ -1805,6 +1823,7 @@ namespace oscairn
                         ",\"noteInputs\":" + std::to_string(n.noteInputs) + ",\"noteOutputs\":" + std::to_string(n.noteOutputs) +
                         ",\"enabled\":" + (graph.disabled.count(n.id) ? "false" : "true") + ",\"ringing\":" + (graph.ringing.count(n.id) ? "true" : "false") +
                         ",\"role\":" + (graph.roles.count(n.id) ? quote(graph.roles.at(n.id)) : std::string("null")) +
+                        ",\"offMode\":" + (graph.offModes.count(n.id) ? quote(offModeNames[size_t(graph.offModes.at(n.id))]) : std::string("null")) +
                         ",\"shared\":" + (graph.shared.count(n.id) ? "{\"engine\":" + std::to_string(graph.shared.at(n.id).engine) + ",\"channel\":" + std::to_string(graph.shared.at(n.id).channel) +
                                          ",\"bus\":" + std::to_string(graph.shared.at(n.id).bus) + '}' : std::string("null")) +
                         ",\"parameterRevision\":" + std::to_string(graph.parameterRevisions.at(n.id)) + '}');
@@ -1856,6 +1875,7 @@ namespace oscairn
             }
             if( method == "graph.enable" ) { fields(p,{"node","enabled"}); c.setNodeEnabled(node(c,member(p,"node")),boolean(member(p,"enabled"))); return R"({"accepted":true})"; }
             if( method == "graph.role" ) { fields(p,{"node","role"}); const auto r = member(p,"role"); c.setNodeRole(node(c,member(p,"node")), r && r->type == json_type_null ? std::string() : std::string(string(r))); return R"({"accepted":true})"; }
+            if( method == "graph.offMode" ) { fields(p,{"node","mode"}); const auto m=std::string(string(member(p,"mode"))); if(!validOffMode(m))invalid("Invalid off mode"); c.setNodeOffMode(node(c,member(p,"node")),offModeNamed(m)); return R"({"accepted":true})"; }
             if( method == "master.set" ) { fields(p,{"level","pan"}); c.setMaster(number(member(p,"level")),number(member(p,"pan"))); return R"({"accepted":true})"; }
             if(method=="graph.replace")
             {
