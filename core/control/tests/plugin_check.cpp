@@ -61,7 +61,12 @@
 #include <thread>
 #include <limits>
 #include <chrono>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <clap/clap.h>
 
 using namespace oscairn;
@@ -209,7 +214,15 @@ namespace
         fs::path file = plugin;
         if(fs::is_directory(file))
             for(const auto& e : fs::recursive_directory_iterator(file)) if(e.is_regular_file() && e.path().parent_path().filename() == "MacOS") { file = e.path(); break; }
-        const auto* entry = [&]() -> const clap_plugin_entry_t* { void* lib = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL); return lib ? static_cast<const clap_plugin_entry_t*>(dlsym(lib, "clap_entry")) : nullptr; }(); // stays loaded: the Sessions load it again
+        const auto* entry = [&]() -> const clap_plugin_entry_t* {
+#ifdef _WIN32
+            HMODULE lib = LoadLibraryW(file.wstring().c_str());
+            return lib ? reinterpret_cast<const clap_plugin_entry_t*>(GetProcAddress(lib, "clap_entry")) : nullptr;
+#else
+            void* lib = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
+            return lib ? static_cast<const clap_plugin_entry_t*>(dlsym(lib, "clap_entry")) : nullptr;
+#endif
+        }(); // stays loaded: the Sessions load it again
         if(entry && entry->init(plugin.c_str()))
         {
             static const clap_host_t host{CLAP_VERSION, nullptr, "oscairn-plugin-check", "Oscairn", "", "1", [](const clap_host_t*, const char*) -> const void* { return nullptr; }, [](const clap_host_t*) {}, [](const clap_host_t*) {}, [](const clap_host_t*) {}};
