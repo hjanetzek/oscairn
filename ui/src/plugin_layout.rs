@@ -13,6 +13,9 @@
 //! `detail` (a heading of the selected row of its table, its controls bound to that row: the shown row follows the
 //! table's selected row, which the cursor sets), a `visible` rule by a table's selected row, and `view` (the
 //! parameters of a rich view the generated editor draws: `fm`, `envelope`, `keymap`).
+//! `widget` (format version 2, RFC 0051): a `.slint` file the widget runtime draws (src/widgets.rs, the `widgets`
+//! feature) with its focus stops as tiles; its `fallback`, an element read as any other, is drawn until it is ready and
+//! wherever it cannot be.
 //! shortcut: `waveform`, `image`, `logo` and `palette` are not drawn yet; #430 lists them.
 
 use crate::grid::{self, Param};
@@ -40,7 +43,45 @@ pub struct LayoutPage {
     /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
     /// must have).
     pub items: Vec<Item>,
+    /// The `widget` elements (RFC 0051, layout format version 2), each with the fallback drawn in its place until it is
+    /// ready, or for good where it cannot be.
+    pub widgets: Vec<Widget>,
 }
+
+/// A `widget` element: a `.slint` file in the plugin's `Layouts/` folder, drawn by the host's widget runtime
+/// (src/widgets.rs, the `widgets` feature).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget {
+    /// The file, relative to the `Layouts/` folder.
+    pub source: String,
+    pub component: String,
+    /// The widget API version it was written for.
+    pub api: u32,
+    /// Its bound parameters, in order: the widget's `values[0]`, `values[1]`...
+    pub params: Vec<usize>,
+    /// The `data` feeds it names (step 6 feeds them; until then each is empty).
+    pub data: Vec<String>,
+    pub place: Place,
+    /// The fallback's items and placed headings on the page (`items[...]`, `labels[...]`).
+    pub items: std::ops::Range<usize>,
+    pub labels: std::ops::Range<usize>,
+}
+
+/// A focus stop the widget lists (`out property <[Stop]> stops`): its rectangle in fractions of the widget's size, its
+/// label, whether a knob on it is the host's step of bound parameter `index` (`value`) or the widget's `adjust`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: String,
+    pub adjust: bool,
+    pub index: usize,
+}
+
+/// The most parameters a widget binds (RFC 0051, the widget element).
+pub const WIDGET_PARAMS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -77,12 +118,16 @@ pub struct Place {
     pub h: u32,
 }
 
-/// The layout files beside a plugin's build: `Layouts/*.json` in the build folder, or in the folder holding a build
-/// file (docs/layout-file.md "Where the files live"), by name. None readable: none.
-pub fn files(build: &str) -> Vec<String> {
+/// The `Layouts` folder beside a plugin's build: in the build folder, or in the folder holding a build file
+/// (docs/layout-file.md "Where the files live").
+pub fn folder(build: &str) -> std::path::PathBuf {
     let build = std::path::Path::new(build);
-    let folder = if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts");
-    let Ok(read) = std::fs::read_dir(folder) else { return vec![] };
+    if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts")
+}
+
+/// The layout files beside a plugin's build: `Layouts/*.json` (`folder`), by name. None readable: none.
+pub fn files(build: &str) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(folder(build)) else { return vec![] };
     let mut paths: Vec<_> = read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
@@ -97,8 +142,9 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
 /// A layout file read against the editor's parameters, or why it cannot be drawn.
 pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     let doc: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
-    if doc["format"] != "oscairn.layout" || doc["version"] != 1 {
-        return Err("not an oscairn.layout version 1 file".into());
+    let version = doc["version"].as_u64().unwrap_or(0);
+    if doc["format"] != "oscairn.layout" || !(1..=2).contains(&version) {
+        return Err("not an oscairn.layout version 1 or 2 file".into());
     }
     let mode = doc["screen"]["mode"].as_str().filter(|m| ["full", "compact"].contains(m)).ok_or("screen.mode is not full or compact")?;
     let min = &doc["screen"]["min"];
@@ -113,123 +159,159 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     let grid = (cells("columns", 12)?, cells("rows", 8)?);
     let mut pages = Vec::new();
     for page in doc["pages"].as_array().filter(|p| !p.is_empty()).ok_or("no pages")? {
-        let mut out = LayoutPage { title: page["title"].as_str().unwrap_or_default().to_string(), labels: vec![], items: vec![] };
+        let mut out = LayoutPage { title: page["title"].as_str().unwrap_or_default().to_string(), labels: vec![], items: vec![], widgets: vec![] };
         let mut heading = String::new();
         let mut tables: Vec<(String, u64, String)> = vec![]; // the page's tables so far: id, rows, name
         for e in page["elements"].as_array().filter(|e| !e.is_empty()).ok_or("a page has no elements")? {
-            let (visible, rows) = rules(e, &tables, params)?;
-            match e["element"].as_str().unwrap_or_default() {
-                kind @ ("knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" | "button") => {
-                    let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
-                    let param = resolve(&e["parameter"], None, params)?;
-                    if kind == "stepper" && !params[param].stepped {
-                        return Err("a stepper needs a whole-number parameter".into());
-                    }
-                    if kind == "button" && !params[param].stepped {
-                        return Err("a button needs a whole-number parameter".into());
-                    }
-                    let (text, icon) = if kind == "button" { (e["label"].as_str().map(String::from), icon(&e["icon"])?) } else { (None, 0) };
-                    out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text, icon });
-                }
-                "range" => {
-                    let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
-                    let low = resolve(&e["parameter"], None, params)?;
-                    let high = resolve(&e["high"], None, params)?;
-                    if low == high {
-                        return Err("a range's ends are the same parameter".into());
-                    }
-                    if kind_of(&params[low]) != kind_of(&params[high]) {
-                        return Err("a range's low and high ends are of different kinds".into());
-                    }
-                    out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text: None, icon: 0 });
-                }
-                "label" => {
-                    let text = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string();
-                    match place(&e["place"], grid)? {
-                        Some(at) => out.labels.push((text, at)),
-                        None => heading = text,
-                    }
-                }
-                "table" => {
-                    let rows_n = e["rows"].as_u64().filter(|&r| r >= 1).ok_or("a table has no rows")?;
-                    let id = e["id"].as_str().unwrap_or_default().to_string();
-                    let name = e["label"].as_str().or(e["id"].as_str()).unwrap_or_default().to_string();
-                    for row in 1..=rows_n {
-                        for c in e["columns"].as_array().ok_or("a table has no columns")? {
-                            let param = resolve(&c["parameter"], Some(row), params)?;
-                            out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None, text: None, icon: 0 });
-                        }
-                    }
-                    tables.push((id, rows_n, name));
-                }
-                "detail" => {
-                    let from = e["from"].as_str().unwrap_or_default();
-                    let (_, rows_n, name) = tables.iter().find(|t| t.0 == from).ok_or_else(|| format!("a detail's table \"{from}\" is not on the page before it"))?;
-                    for row in 1..=*rows_n {
-                        let title = e["label"].as_str().map_or_else(|| format!("{name} {row} detail"), String::from);
-                        for c in e["elements"].as_array().ok_or("a detail has no elements")? {
-                            let kind = c["element"].as_str().unwrap_or_default();
-                            // The detail's own rules apply to what it holds, unless the control has its own.
-                            let (cv, cr) = rules(c, &tables, params)?;
-                            let label = c["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
-                            if kind == "range" {
-                                let low = resolve(&c["parameter"], Some(row), params)?;
-                                let high = resolve(&c["high"], Some(row), params)?;
-                                if low == high {
-                                    return Err("a range's ends are the same parameter".into());
-                                }
-                                if kind_of(&params[low]) != kind_of(&params[high]) {
-                                    return Err("a range's low and high ends are of different kinds".into());
-                                }
-                                out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None, text: None, icon: 0 });
-                                continue;
-                            }
-                            if !["knob", "slider", "drawbar", "switch", "list", "stepper"].contains(&kind) {
-                                continue; // shortcut: a detail's other elements are not drawn yet
-                            }
-                            let param = resolve(&c["parameter"], Some(row), params)?;
-                            if kind == "stepper" && !params[param].stepped {
-                                return Err("a stepper needs a whole-number parameter".into());
-                            }
-                            out.items.push(Item {
-                                heading: title.clone(),
-                                param,
-                                high: None,
-                                widget: widget(kind),
-                                visible: cv.or(visible),
-                                rows: cr.or_else(|| rows.clone()),
-                                table: None,
-                                detail: Some((from.to_string(), row)),
-                                label,
-                                place: None,
-                                text: None,
-                                icon: 0,
-                            });
-                        }
-                    }
-                }
-                "view" => {
-                    let name = e["name"].as_str().unwrap_or_default();
-                    let family: Vec<usize> = match name {
-                        "fm" => (0..params.len()).filter(|&i| params[i].view != 0 && !views::is_map_field(&params[i].field)).collect(),
-                        "envelope" => (0..params.len()).filter(|&i| params[i].view != 0 && grid::is_envelope(&params[i].field)).collect(),
-                        "keymap" => (0..params.len()).filter(|&i| params[i].view != 0 && views::is_map_field(&params[i].field)).collect(),
-                        "waveform" => continue, // shortcut: not drawn yet
-                        other => return Err(format!("unknown view \"{other}\"")),
-                    };
-                    if family.is_empty() {
-                        return Err(format!("the plugin has no parameters for the {name} view"));
-                    }
-                    let title = e["label"].as_str().unwrap_or_default().to_string();
-                    out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None, text: None, icon: 0 }));
-                }
-                "image" => {} // not drawn yet: see the module's shortcut
-                other => return Err(format!("unknown element \"{other}\"")),
-            }
+            element(e, &mut out, &mut heading, &mut tables, params, grid, version)?;
         }
         pages.push(out);
     }
     Ok(Layout { mode: mode.into(), min: (w as f32, h as f32), grid, pages })
+}
+
+/// One element of a page, read into it (`heading` is the heading the elements after a `label` sit under; `tables` the
+/// page's tables so far: id, rows, name).
+#[allow(clippy::too_many_arguments)]
+fn element(e: &Value, out: &mut LayoutPage, heading: &mut String, tables: &mut Vec<(String, u64, String)>, params: &[Param], grid: (u32, u32), version: u64) -> Result<(), String> {
+    let (visible, rows) = rules(e, tables, params)?;
+    match e["element"].as_str().unwrap_or_default() {
+        kind @ ("knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" | "button") => {
+            let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
+            let param = resolve(&e["parameter"], None, params)?;
+            if kind == "stepper" && !params[param].stepped {
+                return Err("a stepper needs a whole-number parameter".into());
+            }
+            if kind == "button" && !params[param].stepped {
+                return Err("a button needs a whole-number parameter".into());
+            }
+            let (text, icon) = if kind == "button" { (e["label"].as_str().map(String::from), icon(&e["icon"])?) } else { (None, 0) };
+            out.items.push(Item { heading: heading.clone(), param, high: None, widget: widget(kind), visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text, icon });
+        }
+        "range" => {
+            let label = e["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
+            let low = resolve(&e["parameter"], None, params)?;
+            let high = resolve(&e["high"], None, params)?;
+            if low == high {
+                return Err("a range's ends are the same parameter".into());
+            }
+            if kind_of(&params[low]) != kind_of(&params[high]) {
+                return Err("a range's low and high ends are of different kinds".into());
+            }
+            out.items.push(Item { heading: heading.clone(), param: low, high: Some(high), widget: "range", visible, rows, table: None, detail: None, label, place: place(&e["place"], grid)?, text: None, icon: 0 });
+        }
+        "label" => {
+            let text = e["text"].as_str().or(e["label"].as_str()).unwrap_or_default().to_string();
+            match place(&e["place"], grid)? {
+                Some(at) => out.labels.push((text, at)),
+                None => *heading = text,
+            }
+        }
+        "table" => {
+            let rows_n = e["rows"].as_u64().filter(|&r| r >= 1).ok_or("a table has no rows")?;
+            let id = e["id"].as_str().unwrap_or_default().to_string();
+            let name = e["label"].as_str().or(e["id"].as_str()).unwrap_or_default().to_string();
+            for row in 1..=rows_n {
+                for c in e["columns"].as_array().ok_or("a table has no columns")? {
+                    let param = resolve(&c["parameter"], Some(row), params)?;
+                    out.items.push(Item { heading: format!("{name} {row}"), param, high: None, widget: "", visible, rows: rows.clone(), table: Some((id.clone(), row)), detail: None, label: None, place: None, text: None, icon: 0 });
+                }
+            }
+            tables.push((id, rows_n, name));
+        }
+        "detail" => {
+            let from = e["from"].as_str().unwrap_or_default();
+            let (_, rows_n, name) = tables.iter().find(|t| t.0 == from).ok_or_else(|| format!("a detail's table \"{from}\" is not on the page before it"))?;
+            for row in 1..=*rows_n {
+                let title = e["label"].as_str().map_or_else(|| format!("{name} {row} detail"), String::from);
+                for c in e["elements"].as_array().ok_or("a detail has no elements")? {
+                    let kind = c["element"].as_str().unwrap_or_default();
+                    // The detail's own rules apply to what it holds, unless the control has its own.
+                    let (cv, cr) = rules(c, tables, params)?;
+                    let label = c["label"].as_str().filter(|l| !l.is_empty()).map(String::from);
+                    if kind == "range" {
+                        let low = resolve(&c["parameter"], Some(row), params)?;
+                        let high = resolve(&c["high"], Some(row), params)?;
+                        if low == high {
+                            return Err("a range's ends are the same parameter".into());
+                        }
+                        if kind_of(&params[low]) != kind_of(&params[high]) {
+                            return Err("a range's low and high ends are of different kinds".into());
+                        }
+                        out.items.push(Item { heading: title.clone(), param: low, high: Some(high), widget: "range", visible: cv.or(visible), rows: cr.or_else(|| rows.clone()), table: None, detail: Some((from.to_string(), row)), label, place: None, text: None, icon: 0 });
+                        continue;
+                    }
+                    if !["knob", "slider", "drawbar", "switch", "list", "stepper"].contains(&kind) {
+                        continue; // shortcut: a detail's other elements are not drawn yet
+                    }
+                    let param = resolve(&c["parameter"], Some(row), params)?;
+                    if kind == "stepper" && !params[param].stepped {
+                        return Err("a stepper needs a whole-number parameter".into());
+                    }
+                    out.items.push(Item {
+                        heading: title.clone(),
+                        param,
+                        high: None,
+                        widget: widget(kind),
+                        visible: cv.or(visible),
+                        rows: cr.or_else(|| rows.clone()),
+                        table: None,
+                        detail: Some((from.to_string(), row)),
+                        label,
+                        place: None,
+                        text: None,
+                        icon: 0,
+                    });
+                }
+            }
+        }
+        "view" => {
+            let name = e["name"].as_str().unwrap_or_default();
+            let family: Vec<usize> = match name {
+                "fm" => (0..params.len()).filter(|&i| params[i].view != 0 && !views::is_map_field(&params[i].field)).collect(),
+                "envelope" => (0..params.len()).filter(|&i| params[i].view != 0 && grid::is_envelope(&params[i].field)).collect(),
+                "keymap" => (0..params.len()).filter(|&i| params[i].view != 0 && views::is_map_field(&params[i].field)).collect(),
+                "waveform" => return Ok(()), // shortcut: not drawn yet
+                other => return Err(format!("unknown view \"{other}\"")),
+            };
+            if family.is_empty() {
+                return Err(format!("the plugin has no parameters for the {name} view"));
+            }
+            let title = e["label"].as_str().unwrap_or_default().to_string();
+            out.items.extend(family.into_iter().map(|param| Item { heading: title.clone(), param, high: None, widget: "", visible, rows: rows.clone(), table: None, detail: None, label: None, place: None, text: None, icon: 0 }));
+        }
+        "widget" if version >= 2 => {
+            let text = |k: &str| e[k].as_str().filter(|s| !s.is_empty()).map(String::from).ok_or(format!("a widget has no {k}"));
+            let (source, component) = (text("source")?, text("component")?);
+            // The file is the plugin's own, in its Layouts/ folder: no way out of it (the loader checks again).
+            let path = std::path::Path::new(&source);
+            if path.is_absolute() || path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) || !source.ends_with(".slint") {
+                return Err(format!("a widget's source \"{source}\" is not a .slint file in the Layouts folder"));
+            }
+            let api = e["api"].as_u64().filter(|&a| a >= 1 && a <= u32::MAX as u64).ok_or("a widget has no api version")? as u32;
+            let refs = e["parameters"].as_array().map_or(&[][..], |a| &a[..]);
+            if refs.len() > WIDGET_PARAMS {
+                return Err(format!("a widget binds more than {WIDGET_PARAMS} parameters"));
+            }
+            let bound = refs.iter().map(|r| resolve(r, None, params)).collect::<Result<Vec<_>, _>>()?;
+            let data = e["data"].as_array().map_or(vec![], |d| d.iter().filter_map(|n| n.as_str().map(String::from)).collect());
+            let at = place(&e["place"], grid)?.ok_or("a widget has no place")?;
+            // The fallback is required (a widget never leaves a hole) and drawn at the widget's place unless it has its own.
+            let mut fallback = e["fallback"].clone();
+            if !fallback.is_object() || fallback["element"] == "widget" {
+                return Err("a widget's fallback is not an element".into());
+            }
+            if fallback["place"].is_null() {
+                fallback["place"] = e["place"].clone();
+            }
+            let (items, labels) = (out.items.len(), out.labels.len());
+            element(&fallback, out, heading, tables, params, grid, version)?;
+            out.widgets.push(Widget { source, component, api, params: bound, data, place: at, items: items..out.items.len(), labels: labels..out.labels.len() });
+        }
+        "image" => {} // not drawn yet: see the module's shortcut
+        other => return Err(format!("unknown element \"{other}\"")),
+    }
+    Ok(())
 }
 
 /// An element's `place` ({x, y, w, h} whole cells), which must fit the screen's grid.

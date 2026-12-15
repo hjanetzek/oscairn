@@ -1,7 +1,7 @@
 # RFC 0051: Custom widgets in layout files, and tabs the host places
 
-Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); not
-built. Tracker: #620.
+Status: proposed, 2026-12-13, from the owner's decisions of that day ([below](#decided-by-the-owner-2026-12-13)); steps
+1 and 4 built ([Progress](#progress)). Tracker: #620.
 Builds on the layout files of [RFC 0048](0048-plugin-sdk.md#layout-files-a-plugins-screen-as-data)
 ([format](../layout-file.md)), its focus map and theme tokens ([input](0048-plugin-sdk.md#3-input-on-devices),
 [theming](0048-plugin-sdk.md#theming)) and its UI channel ([section 2](0048-plugin-sdk.md#2-the-ui-to-dsp-channel)),
@@ -14,15 +14,17 @@ parts of [RFC 0050](0050-packages-with-multiple-part-types.md).
 
 Checked when built and tested; the sections below say how.
 
-- [ ] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
+- [x] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
       on the FANTOM (binary size, memory, parse and draw time) (#621): the container chosen and measured
-      ([Device cost](#device-cost)); the gates wait for the owner
+      ([Device cost](#device-cost)); the owner set the gates on these numbers ([2026-12-15](#decided-by-the-owner-2026-12-15))
 - [ ] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
 - [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
       side) (#623)
-- [ ] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
-      limits, fallback, focus stops, theme tokens, accessibility (#624)
+- [x] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
+      limits, fallback, focus stops, theme tokens, accessibility (#624): `ui/src/widgets.rs` and the parameter page
+      (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
+      ctest); `data` is bound but empty until step 6 feeds it
 - [ ] 5. The widget check and layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
@@ -47,6 +49,20 @@ and `waveform`. Two things are missing.
   `side`, `auto`; [ui/TABS.md](../../ui/TABS.md#placement-the-two-forms-on-the-keyboards-screen-2026-11-16))
   decides where they go for every screen alike. Part Edit's pane (#531) wants them along the bottom, a plugin's
   own desktop window wants what fits its shape, and some plugins want to arrange them themselves.
+
+## Decided by the owner (2026-12-15)
+
+On step 1's numbers (#621, #687):
+
+1. **Frame:** a widget's frame must stay under 33 ms (the 30-a-second cap) at Part Edit's pane, else its fallback
+   is drawn; the widget check warns when a widget's bound shapes repaint its whole rectangle.
+2. **Compile:** never when a page opens: at install or while the shell is idle, the fallback drawn until ready; a
+   widget file is at most 16 KiB.
+3. **Cache:** 8 compiled definitions.
+4. **Repeaters:** about 1,000 elements per widget.
+5. **Size:** within the gate (+5.7 MB binary).
+6. Before the runtime relies on the cache's limit: confirm whether a dropped definition frees its memory (it does:
+   [Device cost](#device-cost)).
 
 ## Decided by the owner 2026-12-13
 
@@ -276,8 +292,8 @@ device's density without work.
 | `begin(index)`, `end(index)` | the parameter's gesture begin and end (`CLAP_EVENT_PARAM_GESTURE_BEGIN/END`) |
 | `select(stop)` | moves the cursor to a focus stop (a touch on a handle) |
 
-**Focus stops.** `out property <[Stop]> stops` lists where the cursor can rest: each a rectangle in the widget's
-own coordinates, a label (for the top bar and for accessibility), and what turning a knob on it does: `value`
+**Focus stops.** `out property <[Stop]> stops` lists where the cursor can rest: each a rectangle in fractions of the
+widget's width and height (0 to 1, so it holds at every size), a label (for the top bar and for accessibility), and what turning a knob on it does: `value`
 (a bound parameter's index; the host adjusts it itself, by a step or a hundredth of its range as on a list
 row, in a gesture), or `adjust` (the host calls `adjust(stop, delta)` and the widget decides, for a stop that
 is not one parameter, such as a 2-D point that moves two). `activate(stop)` is called on a press (ENTER, the
@@ -301,10 +317,37 @@ version has. The library file is `@oscairn/widget-<api>.slint`, so an old widget
 it was written for, and the host ships every supported version's file.
 
 **Caching.** A compiled widget (`ComponentDefinition`) is kept per plugin id, plugin version, file digest and the
-host's own build, for the session, at most 32 of them, least recently used out. An instance lives while its page
-is shown. The compiler runs on the UI thread, because a compiled definition cannot leave it, so a page's widgets
-are compiled when a plugin's editor opens and drawn as their fallbacks until done; with step 1's device numbers,
-the host may instead compile the installed plugins' widgets when the shell is idle.
+host's own build, for the session, at most 8 of them (the owner, 2026-12-15), least recently used out. An instance
+lives while its page is shown. The compiler runs on the UI thread, because a compiled definition cannot leave it,
+and never when a page opens: the page draws each widget's fallback and queues the widget, and a timer of the shell's
+event loop compiles one queued widget a tick (every 100 ms), tries it (below) and lays the page out again with the
+widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
+of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session. Compiling the
+installed plugins' widgets at install is not built (the idle queue is enough for a cache of 8).
+
+**As built (step 4, #624).** What the first version of the runtime does, beyond the paragraphs above:
+
+- The host compiles the widget through a host file of its own, `export { Theme } from "@oscairn/widget-1.slint";
+  export { <component> } from "<source>";`, because an instance's globals are its own and only an exported global
+  can be set: the host sets each instance's `Theme` from its theme when the instance is made and again when the theme
+  changes. The library's `Theme` names: `background`, `surface`, `raised`, `border`, `ink`, `muted`, `accent`,
+  `on-accent`, `focus`, `positive`, `danger`, `operators` (eight colors), `stroke`, `hair`, `radius`, `small`, `body`,
+  `title`, `gap`, `pad`, `font-scale`, `spacing`, `dark`. The layout's `palette` is not passed yet.
+- slint-interpreter 1.18.1 makes public only what the exported component declares itself, so a widget declares the
+  contract's names it uses (`in property <[float]> values;`, `callback set(int, float);`...) and the host sets and
+  handles only those. `adjust(stop, delta)` and `activate(stop)` are callbacks the widget declares and implements;
+  the host calls them.
+- `OscairnWidget` inherits `Window` with a transparent background: a root that is not a window is wrapped by the
+  compiler in one whose background is the style's, which drew an opaque white page behind the widget.
+- Each focus stop is a tile of the parameter page (`Control::Stop`), drawn as nothing but the border cursor and an
+  accessible node (role slider, the stop's label, the parameter's value text), so the dial, the left screen knob
+  and the arrows move through them in the widget's order and the right screen knob changes a `value` stop's
+  parameter in a gesture (an `adjust` stop's goes to `adjust`). A press is `activate`, then the dial changes the stop
+  as a knob's tile. The widget's `set`, `begin`, `end` and `select` are applied after the event that caused them.
+- The stops are read once, when the widget is tried; stops that move with the values are not supported yet.
+- `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` is an empty list until step 6.
+- Images are not confined at run time: Slint loads an `@image-url` itself, not through the host's file loader, so
+  keeping a widget's images to its own folder is the install check's (step 5).
 
 ### Data from the plugin
 
@@ -371,7 +414,7 @@ Enforced in two places:
 
 - **At install, the widget check** (step 5), a Rust tool `oscairn-plugin-check` runs as a child process with a
   timeout (5 s per file), a memory limit (256 MiB) and its stderr captured:
-  - file at most 64 KiB, at most 32 widget files and 2 MiB of images per plugin;
+  - file at most 16 KiB, at most 32 widget files and 2 MiB of images per plugin;
   - compiles with the host's file loader (its own folder and `@oscairn/widget-<api>.slint` only) and
     no diagnostics of error level;
   - an **allow list** over the compiled document, not the text: the elements `Rectangle`, `Path` (and its
@@ -380,19 +423,25 @@ Enforced in two places:
     is refused, naming the file, the line and the element or function. The allow list reads the compiler's
     object tree, an internal API of the pinned version, so it is part of a Slint upgrade's work, with a test
     of a refused file per denied item;
-  - repeaters over a literal count at most 1,024, paths at most 4,096 commands, at most 2,000 elements once
+  - repeaters over a literal count at most 1,000, paths at most 4,096 commands, at most 1,000 elements once
     instantiated;
   - compiled, instantiated and drawn at its `place`'s size on the profile's screens, within the limits below.
 - **At run time, the host:**
   - the same file loader and the same limits (an installed file is checked again if the host's Slint changed);
-  - a widget whose frame takes longer than 4 ms three frames running, or whose compile takes longer than
-    100 ms, is replaced by its fallback for the rest of the session and reported in `session.status` (calm, in
-    the editor's header, not a banner: [loading, not alarm](../design-language.md));
+  - a widget file (and each file it imports) of more than 16 KiB, a widget API version the host does not support,
+    or a file that does not compile is its fallback, for the rest of the session; so is a widget that, tried once
+    after its compile in a window of its own at the size it is drawn (Part Edit's pane), has more than 1,000
+    elements, repeated ones counted, or takes more than 33 ms for any of four frames with every value changing
+    (the owner, 2026-12-15). The page says why, calmly, where its message goes ([loading, not
+    alarm](../design-language.md)). The elements are counted after the instance is made: a repeater over a huge
+    literal count costs its memory once before it is refused, which is why the install check limits literal
+    counts before a file is installed;
   - the arrays the host passes are bounded by the contract (64 parameters, 4,096 floats a feed), so a
     widget's work per frame is bounded by its own source.
 
-A frame cannot be interrupted in the UI thread: the run-time limit catches a slow widget after it has cost three
-frames, and the install check is what keeps a pathological one out. A crash in the interpreter on a checked
+A frame cannot be interrupted in the UI thread, and the shell's software renderer reports no frame times of its own:
+the run-time limit is the trial above, before the widget is ever drawn in the shell, and the install check is what
+keeps a pathological one out. A crash in the interpreter on a checked
 file would be a Slint bug; the check's run in a child process is what finds it before the shell does.
 
 ### Device cost
@@ -407,8 +456,10 @@ of the measurement harness for linux-arm64 with the device's toolchain:
   Performance plays (the audio path's own deadline counters must not move);
 - the offscreen option's copy cost per frame.
 
-The numbers go into this section. Gates proposed (the owner may change them): a compile under 20 ms, a frame
-under 2 ms for a typical widget, the image within its partition's free space. A product whose numbers do not fit
+The numbers go into this section. Gates first proposed: a compile under 20 ms, a frame under 2 ms for a typical
+widget, the image within its partition's free space. The owner's gates on step 1's numbers (2026-12-15): a frame
+under 33 ms at Part Edit's pane, compiles never when a page opens, a file at most 16 KiB, 8 cached definitions,
+about 1,000 elements, the binary's +5.7 MB ([below](#decided-by-the-owner-2026-12-15)). A product whose numbers do not fit
 builds the shell without the `widgets` feature and draws each widget's fallback, which is why `fallback` is
 required.
 
@@ -469,8 +520,25 @@ What the numbers say, for the owner's gates (decision 3):
 
 Not measured in step 1: the offscreen option's copy cost (not built, the container was chosen); a compiled
 equivalent of the sample widget, to split the draw time between the area and the interpreter; resident size on the
-Mac in the real window (only headless); repeaters above 10,000 on the unit; the compiler's memory after a definition
-is dropped (the unit's resident size stayed at 140.5 MB after the probe dropped its definitions).
+Mac in the real window (only headless); repeaters above 10,000 on the unit.
+
+**A dropped definition frees its memory (#624, 2026-12-15).** The unit's resident size stayed at 140.5 MB after the
+probe dropped its definitions, so step 4 measured whether they are freed before relying on the cache's limit: 32
+distinct sample definitions compiled, then dropped, six times over, reading the resident size and the allocator's
+own count of bytes in use (`cargo test --release --features widgets drop_frees -- --ignored --nocapture`):
+
+| | macOS (M5 Ultra, its malloc) | Linux arm64, glibc (Docker on the same Mac, the build without LTO) |
+| --- | --- | --- |
+| at the start: resident / in use | 34,448 / 4,925 KiB | 29,828 / 727 KiB |
+| 32 cached (each cycle) | resident 78,304–79,072, in use 48,828–48,883 KiB | resident 70,792–70,972, in use 42,901–42,940 KiB |
+| the 32 dropped (each cycle) | resident unchanged, in use **4,925 KiB** | resident unchanged, in use **811–843 KiB** |
+| after `malloc_trim(0)` | — | resident **30,308 KiB** |
+
+So a definition is freed when the last handle to it goes (in use falls back to where it began; on glibc 116 KiB
+over six cycles of 32, the compiler's interned names, not definitions), and the resident size does not grow from
+cycle to cycle: the allocator keeps the freed pages and uses them again. glibc returns them only when asked, which
+is what the unit showed. So the runtime calls `malloc_trim(0)` on Linux with glibc whenever the cache drops a
+definition, and the cache of 8 bounds what is held (about 11 MB on the unit) as well as what is in use.
 
 ### Versioning and compatibility
 

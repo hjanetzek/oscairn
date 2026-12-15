@@ -304,6 +304,17 @@ pub struct Screen {
     local: bool,
     /// The host page's parameters that differ from their reference (the part's sound): its edited marks.
     edited: std::collections::HashSet<u32>,
+    /// The plugin's id and version and its `Layouts` folder: a widget's file and its compiled definition's key (RFC 0051).
+    plugin: (String, String, Option<std::path::PathBuf>),
+    /// Each widget of the page drawn (`LayoutPage::widgets` order): its stops when it is drawn, None while its fallback is.
+    stops: Vec<Option<Vec<plugin_layout::Stop>>>,
+    /// Why a widget of the page shows its fallback for good, said calmly where the page's message goes.
+    widget_note: String,
+    /// The widgets drawn, and the runtime's count of what it finished when the page was laid out.
+    #[cfg(feature = "widgets")]
+    lives: Vec<Option<crate::widgets::Live>>,
+    #[cfg(feature = "widgets")]
+    epoch: u64,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
     grid: bool,
@@ -435,6 +446,13 @@ impl Screen {
             declared: None,
             local: false,
             edited: Default::default(),
+            plugin: Default::default(),
+            stops: vec![],
+            widget_note: String::new(),
+            #[cfg(feature = "widgets")]
+            lives: vec![],
+            #[cfg(feature = "widgets")]
+            epoch: 0,
             #[cfg(test)]
             grid: false,
         }
@@ -473,6 +491,77 @@ impl Screen {
     /// screen modes they cover.
     pub fn set_layouts(&mut self, texts: Vec<String>) {
         self.layout_texts = texts;
+    }
+
+    /// The plugin whose layouts these are: its id, its version and its `Layouts` folder (a widget's file is there).
+    pub fn set_plugin(&mut self, id: &str, version: &str, layouts: Option<std::path::PathBuf>) {
+        self.plugin = (id.into(), version.into(), layouts);
+    }
+
+    /// The widgets of the page shown (none while searching or on the generated editor).
+    fn page_widgets(&self) -> &[plugin_layout::Widget] {
+        let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        match (self.picked, self.search.is_empty()) {
+            (Some(k), true) => self.layouts[k].pages.get(page).map_or(&[], |p| &p.widgets[..]),
+            _ => &[],
+        }
+    }
+
+    /// Which of the page's widgets are drawn (the runtime's compiled ones), and the others' fallbacks. Without the
+    /// `widgets` feature every widget is its fallback.
+    fn look_widgets(&mut self) {
+        let n = self.page_widgets().len();
+        self.stops = vec![None; n];
+        self.widget_note.clear();
+        #[cfg(feature = "widgets")]
+        {
+            use crate::widgets::{look, Live, Look};
+            self.epoch = crate::widgets::epoch();
+            self.lives.resize_with(n, || None);
+            let Some(ui) = self.ui.upgrade() else { return };
+            let widgets = self.page_widgets().to_vec();
+            for (w, widget) in widgets.iter().enumerate() {
+                match look(&self.plugin.0, &self.plugin.1, self.plugin.2.as_deref(), widget) {
+                    Look::Ready(ready) => {
+                        self.stops[w] = Some(ready.stops.clone());
+                        let key = ready.key.clone();
+                        if self.lives[w].as_ref().is_none_or(|l| l.key != key) {
+                            self.lives[w] = Some(Live::new(&ui, key, &ready, widget.params.len()));
+                        }
+                    }
+                    Look::Waiting(..) => self.lives[w] = None,
+                    Look::Fallback(why) => {
+                        self.lives[w] = None;
+                        self.widget_note = format!("{} is shown as plain controls: {why}.", widget.source);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The waiting widgets queued for the idle compile at the size they were laid out at, and the drawn ones placed.
+    #[cfg(feature = "widgets")]
+    fn place_widgets(&mut self) {
+        use crate::widgets::{look, want, Look};
+        let Some(ui) = self.ui.upgrade() else { return };
+        let widgets = self.page_widgets().to_vec();
+        for (w, widget) in widgets.iter().enumerate() {
+            if let (Look::Waiting(key, folder), Some(r)) = (look(&self.plugin.0, &self.plugin.1, self.plugin.2.as_deref(), widget), self.laid.widgets.get(w)) {
+                want(&ui, key, folder, (r.w, r.h), widget.params.len());
+            }
+        }
+        let places: Vec<crate::WidgetPlace> = self
+            .lives
+            .iter()
+            .zip(&self.laid.widgets)
+            .filter_map(|(l, r)| l.as_ref().map(|l| crate::WidgetPlace { x: r.x, y: r.y, w: r.w, h: r.h, factory: l.factory.clone() }))
+            .collect();
+        let state = ui.global::<crate::WidgetState>();
+        let now = state.get_places();
+        let same = now.row_count() == places.len() && now.iter().zip(&places).all(|(a, b)| (a.x, a.y, a.w, a.h) == (b.x, b.y, b.w, b.h) && a.factory == b.factory);
+        if !same {
+            state.set_places(ModelRc::new(VecModel::from(places)));
+        }
     }
 
     /// The selected row (from 1) of a table of the layout.
@@ -565,6 +654,7 @@ impl Screen {
 
     fn relayout(&mut self) {
         self.pick_layout();
+        self.look_widgets();
         let groups = self.groups();
         let (scale, spacing) = self.ui.upgrade().map_or((1., 1.), |ui| {
             let theme = ui.global::<crate::Theme>();
@@ -589,6 +679,8 @@ impl Screen {
         if self.cursor.is_some_and(|c| c >= self.laid.tiles.len()) {
             self.cursor = None;
         }
+        #[cfg(feature = "widgets")]
+        self.place_widgets();
         self.publish();
     }
 
@@ -597,6 +689,14 @@ impl Screen {
     fn split_placed(&self, groups: Vec<Group>) -> (Vec<(usize, plugin_layout::Place)>, Vec<Group>) {
         let (Some(l), true) = (self.picked.map(|k| &self.layouts[k]), self.search.is_empty()) else { return (vec![], groups) };
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
+        // A widget drawn hides its fallback's controls (a parameter the page shows elsewhere too stays).
+        let items = l.pages.get(page).map_or(&[][..], |p| &p.items[..]);
+        let drawn: Vec<&plugin_layout::Widget> = self.page_widgets().iter().zip(&self.stops).filter(|(_, s)| s.is_some()).map(|(w, _)| w).collect();
+        let hidden = |i: usize| {
+            let fallback = |k: usize| drawn.iter().any(|w| w.items.contains(&k));
+            items.iter().enumerate().any(|(k, x)| x.param == i && fallback(k)) && !items.iter().enumerate().any(|(k, x)| x.param == i && !fallback(k))
+        };
+        let groups: Vec<Group> = groups.into_iter().map(|(h, m)| (h, m.into_iter().filter(|&i| !hidden(i)).collect::<Vec<_>>())).filter(|g| !g.1.is_empty()).collect();
         let mut placed: Vec<(usize, plugin_layout::Place)> = vec![];
         for i in groups.iter().flat_map(|g| g.1.iter().copied()) {
             if let Some(at) = l.pages.get(page).and_then(|p| p.items.iter().find(|x| x.param == i)).and_then(|x| x.place) {
@@ -620,17 +720,22 @@ impl Screen {
         }
         let mut flowed = grid::layout_with(&self.params, groups, width, self.gap, &|i| self.control(i), master);
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
-        let labels: &[(String, plugin_layout::Place)] = self.picked.and_then(|k| self.layouts[k].pages.get(page)).filter(|_| self.search.is_empty()).map_or(&[], |p| &p.labels);
-        let Some(l) = self.picked.map(|k| &self.layouts[k]).filter(|_| !placed.is_empty()) else { return flowed };
+        let all_labels: &[(String, plugin_layout::Place)] = self.picked.and_then(|k| self.layouts[k].pages.get(page)).filter(|_| self.search.is_empty()).map_or(&[], |p| &p.labels);
+        // The page's widgets at their places (each a drawn one's stops or its fallback's controls); a drawn one's
+        // fallback headings are left out.
+        let widgets = self.page_widgets();
+        let drawn = |k: usize| widgets.iter().zip(&self.stops).any(|(w, s)| s.is_some() && w.labels.contains(&k));
+        let labels: Vec<(String, plugin_layout::Place)> = all_labels.iter().enumerate().filter(|(k, _)| !drawn(*k)).map(|(_, l)| l.clone()).collect();
+        let Some(l) = self.picked.map(|k| &self.layouts[k]).filter(|_| !placed.is_empty() || !widgets.is_empty()) else { return flowed };
         let columns = l.grid.0 as f32;
         let column = ((width - self.gap * (columns - 1.)) / columns).max(1.);
         // Each row of cells as high as the controls on it need (a tile, a knob's tile, a drawbar two tiles, each shared
         // over the rows it spans; a heading's height where only a placed heading is; a tile where none is).
         // The rows down to the last one the page uses: a page shorter than the file's grid is not padded to it.
-        let rows = placed.iter().map(|(_, at)| at.y + at.h).chain(labels.iter().map(|(_, at)| at.y + at.h)).max().unwrap_or(1).min(l.grid.1) as usize;
+        let rows = placed.iter().map(|(_, at)| at.y + at.h).chain(labels.iter().map(|(_, at)| at.y + at.h)).chain(widgets.iter().map(|w| w.place.y + w.place.h)).max().unwrap_or(1).min(l.grid.1) as usize;
         let mut row_h = vec![0f32; rows];
         let mut headed = vec![false; rows];
-        for (_, at) in labels {
+        for (_, at) in &labels {
             headed[at.y as usize] = true;
             row_h[at.y as usize] = row_h[at.y as usize].max(grid::HEADING);
         }
@@ -646,6 +751,12 @@ impl Screen {
                 *r = r.max(need);
             }
         }
+        // A widget is drawn at least a tile high a row, and takes its rows' share of the view as an upright control does.
+        for at in widgets.iter().map(|w| w.place) {
+            for r in &mut row_h[at.y as usize..(at.y + at.h) as usize] {
+                *r = r.max(grid::TILE);
+            }
+        }
         row_h.iter_mut().filter(|r| **r == 0.).for_each(|r| *r = grid::TILE);
         let view = if self.height > 0. { self.height } else { 405. };
         // A page whose rows do not fit the view as tiles draws a row of one-row controls on one line each (`grid::LINE`):
@@ -656,7 +767,8 @@ impl Screen {
         let mut lined = vec![false; rows];
         for (r, h) in row_h.iter_mut().enumerate() {
             let on: Vec<_> = placed.iter().filter(|(_, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r)).collect();
-            let tall = on.iter().any(|&&(param, at)| at.h > 1 || matches!(self.control(param), Control::Knob | Control::Drawbar | Control::VSlider));
+            let tall = on.iter().any(|&&(param, at)| at.h > 1 || matches!(self.control(param), Control::Knob | Control::Drawbar | Control::VSlider))
+                || widgets.iter().any(|w| (w.place.y as usize..(w.place.y + w.place.h) as usize).contains(&r));
             let short = on.iter().all(|&&(param, _)| matches!(self.control(param), Control::Button | Control::Value));
             if !tall && !on.is_empty() && (squeeze || short) {
                 *h = grid::LINE.max(if headed[r] { grid::HEADING } else { 0. });
@@ -671,19 +783,35 @@ impl Screen {
         let share = ((view - self.gap * (rows as f32 - 1.) - row_h.iter().sum::<f32>()) / rows as f32).max(0.);
         let spare: Vec<f32> = (0..rows)
             .map(|r| {
-                let upright = placed.iter().any(|&(param, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r) && matches!(self.control(param), Control::Drawbar | Control::VSlider));
+                let upright = placed.iter().any(|&(param, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r) && matches!(self.control(param), Control::Drawbar | Control::VSlider))
+                    || widgets.iter().any(|w| (w.place.y as usize..(w.place.y + w.place.h) as usize).contains(&r));
                 if upright { share } else { share.min(grid::TILE / 5.) }
             })
             .collect();
         let row_y: Vec<f32> = row_h.iter().zip(&spare).scan(0., |y, (h, s)| Some(std::mem::replace(y, *y + h + s + self.gap))).collect();
-        let tiles: Vec<grid::Tile> = placed
-            .iter()
-            .map(|&(param, at)| {
-                let (top, end) = (at.y as usize, (at.y + at.h) as usize - 1);
-                let rect = grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare[end] - row_y[top] };
-                grid::Tile { param, rect, control: self.control(param), linked: false, compact: false, line: lined[top], stage: None }
-            })
-            .collect();
+        let cells = |at: plugin_layout::Place| {
+            let (top, end) = (at.y as usize, (at.y + at.h) as usize - 1);
+            grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare[end] - row_y[top] }
+        };
+        let mut tiles: Vec<grid::Tile> = placed.iter().map(|&(param, at)| grid::Tile { param, rect: cells(at), control: self.control(param), linked: false, compact: false, line: lined[at.y as usize], stage: None, stop: None }).collect();
+        // A drawn widget's stops are tiles at their rectangles, in the widget's order, where its place comes in reading order.
+        let widget_rects: Vec<grid::Rect> = widgets.iter().map(|w| cells(w.place)).collect();
+        for (w, (widget, stops)) in widgets.iter().zip(&self.stops).enumerate() {
+            let Some(stops) = stops else { continue };
+            let r = widget_rects[w];
+            let at = tiles.iter().position(|t| t.stop.is_none() && placed.iter().find(|p| p.0 == t.param).is_some_and(|p| (p.1.y, p.1.x) > (widget.place.y, widget.place.x))).unwrap_or(tiles.len());
+            let stop_tiles = stops.iter().enumerate().map(|(k, s)| grid::Tile {
+                param: widget.params.get(s.index).copied().unwrap_or(0),
+                rect: grid::Rect { x: r.x + s.x * r.w, y: r.y + s.y * r.h, w: s.w * r.w, h: s.h * r.h },
+                control: Control::Stop,
+                linked: false,
+                compact: false,
+                line: false,
+                stage: None,
+                stop: Some((w, k)),
+            });
+            tiles.splice(at..at, stop_tiles);
+        }
         // A heading sits at the foot of its row, over the controls under it.
         let headings: Vec<(grid::Rect, String)> = labels
             .iter()
@@ -692,9 +820,9 @@ impl Screen {
                 (grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[r] + row_h[r] + spare[r] - grid::HEADING, w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: grid::HEADING }, text.clone())
             })
             .collect();
-        let bottom = tiles.iter().map(|t| t.rect.y + t.rect.h).fold(0., f32::max);
+        let bottom = tiles.iter().map(|t| t.rect).chain(widget_rects.iter().copied()).map(|r| r.y + r.h).fold(0., f32::max);
         if flowed.tiles.is_empty() && flowed.panels.is_empty() && flowed.headings.is_empty() {
-            return grid::Laid { tiles, placed_headings: headings, height: bottom.max(1.), ..Default::default() };
+            return grid::Laid { tiles, placed_headings: headings, height: bottom.max(1.), widgets: widget_rects, ..Default::default() };
         }
         // What the page flows goes under the placed controls.
         let down = bottom + self.gap;
@@ -704,6 +832,7 @@ impl Screen {
         flowed.panels.iter_mut().for_each(|p| p.rect.y += down);
         flowed.tiles.iter_mut().for_each(|t| t.rect.y += down);
         flowed.height += down;
+        flowed.widgets = widget_rects;
         // A master's detail counts the first of the tiles: the placed ones come after it.
         if flowed.detail.is_some() {
             flowed.tiles.extend(tiles);
@@ -1140,6 +1269,10 @@ impl Screen {
         if let (true, Some(d)) = (t.compact, &self.laid.detail) {
             name = grid::without_index(&name, d.index);
         }
+        // A widget's stop is named by its label (a stop with none, the widget's one stop, by its parameter).
+        if let Some(label) = t.stop.and_then(|(w, k)| self.stops.get(w)?.as_ref()?.get(k)).map(|s| s.label.clone()).filter(|l| !l.is_empty()) {
+            name = label;
+        }
         if let Some(stage) = &t.stage {
             name = stage.name.clone();
             value = match stage.kind {
@@ -1215,7 +1348,9 @@ impl Screen {
             op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
             // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
             // values have no plugin default to differ from: it says which differ from their reference (#531).
-            default: if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
+            default: if t.control == Control::Stop {
+                false
+            } else if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
             // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
             ghost: self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32),
         }
@@ -1302,6 +1437,11 @@ impl Screen {
     fn show(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
         self.due = false;
+        // A widget compiled (or refused) since the page was laid out: drawn in its fallback's place.
+        #[cfg(feature = "widgets")]
+        if self.epoch != crate::widgets::epoch() && !self.laid.widgets.is_empty() {
+            self.relayout();
+        }
         let g = ui.global::<GridState>();
         let width = g.get_view_width();
         // Laid out again when the area's width changed, or the theme's gap between sections (a theme
@@ -1361,12 +1501,16 @@ impl Screen {
         if let Some(m) = sync_panels(g.get_panels(), panels) {
             g.set_panels(m);
         }
+        #[cfg(feature = "widgets")]
+        self.feed_widgets();
         g.set_list_rows(self.lists());
         g.set_pages_bottom(self.local);
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
         let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() {
             "Reading the parameters...".to_string()
+        } else if self.message.is_empty() && !self.widget_note.is_empty() {
+            self.widget_note.clone()
         } else if self.message.is_empty() && self.picked.is_none() && !self.generated && !self.layouts.is_empty() {
             // The plugin has a layout, for a larger display than this: the generated editor is no fault.
             "This plugin's own layout needs a larger display.".to_string()
@@ -1389,6 +1533,103 @@ impl Screen {
                 g.set_list_open(true);
             }
             _ => g.set_list_open(false),
+        }
+    }
+
+    /// Stop `k` of the page's widget `w`, while the widget is drawn.
+    fn stop(&self, w: usize, k: usize) -> Option<&plugin_layout::Stop> {
+        self.stops.get(w)?.as_ref()?.get(k)
+    }
+
+    /// Calls the drawn widget `w`'s `adjust(stop, by)`, or with no `by` its `activate(stop)`, and does what it asked
+    /// meanwhile.
+    #[allow(unused_variables)]
+    fn widget_call(&mut self, w: usize, stop: usize, by: Option<i32>) {
+        #[cfg(feature = "widgets")]
+        if let Some(live) = self.lives.get(w).and_then(Option::as_ref) {
+            match by {
+                Some(by) => live.adjust(stop, by),
+                None => live.activate(stop),
+            }
+            let events = live.take();
+            self.widget_events(w, events);
+        }
+    }
+
+    /// The drawn widget `w`'s instance (the tests look into it).
+    #[cfg(all(test, feature = "widgets"))]
+    pub fn widget_instance(&self, w: usize) -> Option<slint_interpreter::ComponentInstance> {
+        self.lives.get(w)?.as_ref()?.instance()
+    }
+
+    /// What the page's widgets asked (their `set`, `begin`, `end` and `select`), after the event that made them ask.
+    pub fn widget_input(&mut self) {
+        #[cfg(feature = "widgets")]
+        {
+            let asked: Vec<(usize, Vec<crate::widgets::Event>)> = self.lives.iter().enumerate().filter_map(|(w, l)| Some((w, l.as_ref()?.take()))).collect();
+            for (w, events) in asked {
+                self.widget_events(w, events);
+            }
+            self.publish();
+            self.show();
+        }
+    }
+
+    #[cfg(feature = "widgets")]
+    fn widget_events(&mut self, w: usize, events: Vec<crate::widgets::Event>) {
+        use crate::widgets::Event;
+        let bound = self.page_widgets().get(w).map(|x| x.params.clone()).unwrap_or_default();
+        for event in events {
+            match event {
+                Event::Set(i, v) => {
+                    let Some(p) = bound.get(i).map(|&i| self.params[i].clone()).filter(|p| !p.readonly()) else { continue };
+                    let mut to = p.min + v * (p.max - p.min);
+                    if p.stepped {
+                        to = to.round();
+                    }
+                    if self.gestures.contains(&p.id) {
+                        self.set(&p, to);
+                    } else {
+                        self.set_once(&p, to);
+                    }
+                }
+                Event::Begin(i) => {
+                    if let Some(&i) = bound.get(i) {
+                        self.begin(self.params[i].id);
+                    }
+                }
+                Event::End(i) => {
+                    if let Some(id) = bound.get(i).map(|&i| self.params[i].id).filter(|id| self.gestures.contains(id)) {
+                        self.gestures.retain(|g| *g != id);
+                        self.out.push((Request::Gesture, "params.gesture", json!({"node": self.node, "param": id, "begin": false})));
+                    }
+                }
+                Event::Select(k) => {
+                    if let Some(c) = self.laid.tiles.iter().position(|t| t.stop == Some((w, k))) {
+                        self.end_gestures();
+                        self.edit = Edit::None;
+                        self.strip = None;
+                        self.cursor = Some(c);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The drawn widgets' inputs now: their bound parameters' values (0 to 1), texts, step counts and waiting controls,
+    /// and the stop the cursor is on.
+    #[cfg(feature = "widgets")]
+    fn feed_widgets(&self) {
+        let widgets = self.page_widgets();
+        for (w, live) in self.lives.iter().enumerate() {
+            let (Some(live), Some(widget)) = (live, widgets.get(w)) else { continue };
+            let ps: Vec<&Param> = widget.params.iter().map(|&i| &self.params[i]).collect();
+            let values: Vec<f64> = ps.iter().map(|p| p.norm(self.value(p))).collect();
+            let texts: Vec<String> = ps.iter().map(|p| self.value_text(p)).collect();
+            let steps: Vec<i32> = ps.iter().map(|p| if p.stepped { p.values() as i32 } else { 0 }).collect();
+            let waiting: Vec<f64> = ps.iter().map(|p| self.waiting.iter().find(|x| x.0 == self.node && x.1 == p.id).map_or(-1., |x| x.2)).collect();
+            let focused = self.cursor.and_then(|c| self.laid.tiles.get(c)?.stop).filter(|s| s.0 == w).map_or(-1, |s| s.1 as i32);
+            live.update(&values, &texts, &steps, &waiting, focused);
         }
     }
 
@@ -1422,6 +1663,10 @@ impl Screen {
 
     /// The value of a tile's part stepped `by`: a stepped value's step, else a hundredth of the range.
     fn dial(&mut self, tile: usize, part: usize, by: i32) {
+        if let Some((w, k)) = self.laid.tiles.get(tile).and_then(|t| t.stop).filter(|&(w, k)| self.stop(w, k).is_some_and(|s| s.adjust)) {
+            self.widget_call(w, k, Some(by));
+            return;
+        }
         let Some(p) = self.param_of(tile, part) else { return };
         let now = self.value(&p);
         let step = if p.stepped { 1. } else { (p.max - p.min) / 100. };
@@ -1459,6 +1704,14 @@ impl Screen {
     fn press(&mut self, k: usize) {
         let Some(t) = self.laid.tiles.get(k).cloned() else { return };
         let p = self.params[t.param].clone();
+        // A press on a widget's stop is the widget's `activate`; then the knobs change it, as a knob's tile.
+        if let Some((w, stop)) = t.stop {
+            self.widget_call(w, stop, None);
+            if self.stop(w, stop).is_some_and(|s| s.adjust) {
+                self.edit = Edit::Value(k, 0);
+                return;
+            }
+        }
         match t.control {
             Control::Value => {}
             Control::Switch | Control::Button => {
@@ -2006,6 +2259,8 @@ impl Screen {
                 self.end_gestures();
                 self.step(by);
             }
+            // The right knob on a widget's stop changes it, in a gesture that ends when the cursor leaves it (RFC 0051).
+            (Edit::None, Action::Move { pane: Some(1), by }) if self.strip.is_none() && self.cursor.and_then(|c| self.laid.tiles.get(c)).is_some_and(|t| t.stop.is_some()) => self.edit_row(by),
             (Edit::None, Action::Move { pane: Some(0), by }) => self.arrow(by, 0),
             (Edit::None, Action::Move { pane: Some(1), by }) => self.arrow(0, by),
             (Edit::None, Action::Move { by, .. }) => self.step(by),

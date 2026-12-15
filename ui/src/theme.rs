@@ -601,6 +601,9 @@ pub fn apply(window: &Shell, theme: &Loaded) {
         register_font(bold);
     }
     g.set_font_family(family.unwrap_or("Inter".into()).into());
+    // Plugins' widgets take the theme (their `Theme` is their own: RFC 0051, Theming).
+    #[cfg(feature = "widgets")]
+    crate::widgets::retheme(window);
     // A screen laid out in pixels (the grid's gap is the theme's) lays out again.
     window.global::<crate::GridState>().invoke_resized();
 }

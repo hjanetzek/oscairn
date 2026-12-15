@@ -1,0 +1,6 @@
+// A widget of more elements than a widget may have: a repeater of 2,000 rectangles.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+export component Many inherits OscairnWidget {
+    in property <[float]> values;
+    for i in 2000: Rectangle { x: mod(i, 100) * root.width / 100; y: floor(i / 100) * 4px; width: 2px; height: 2px; background: Theme.accent; }
+}

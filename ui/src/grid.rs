@@ -161,6 +161,8 @@ pub enum Control {
     /// A two-valued parameter as one button: its text, or an icon, lit while on; a press flips it (a layout file's
     /// `button`, #531: an action whose press sets it, or a toggle such as a part's power).
     Button = 10,
+    /// A widget's focus stop (RFC 0051): the widget draws it, the tile is its cursor and accessible node.
+    Stop = 11,
 }
 
 /// Off and On (or 0 and 1, a plugin without names for them): a switch, not two buttons.
@@ -234,6 +236,8 @@ pub struct Tile {
     /// The envelope stage the control moves, which names it and says how its value reads, where the tile is one of a
     /// master's Time or Level rows.
     pub stage: Option<Stage>,
+    /// A widget's focus stop: the widget's place on the page and the stop's in its list.
+    pub stop: Option<(usize, usize)>,
 }
 
 /// An envelope control of a master's detail: its name ("Hold", "Decay 1") and what it moves.
@@ -272,6 +276,8 @@ pub struct Laid {
     pub height: f32,
     /// The page's master and detail, when a view on it has an overview (ui/GRID.md "Master and detail").
     pub detail: Option<Detail>,
+    /// Each widget of the page's rectangle (`LayoutPage::widgets` order), where it or its fallback is drawn.
+    pub widgets: Vec<Rect>,
 }
 
 /// A master and detail block of a page: the view's overview on top (panel 0), under it the heading of the one
@@ -510,7 +516,7 @@ pub fn layout_with(params: &[Param], groups: &[(String, Vec<usize>)], width: f32
                     }
                     card = Some(card.map_or(cell, |c| c.union(&cell)));
                 }
-                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, line: false, stage: None });
+                out.tiles.push(Tile { param, rect: cell, control: control_of(param), linked: group, compact: false, line: false, stage: None, stop: None });
                 column += 1;
             }
             if let Some(c) = card {
@@ -650,7 +656,7 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
         for (param, k, stage, level) in stage_tiles {
             let rect = slot_rect(k, if level { time_y + sc + cg } else { time_y });
             let control = if params[param].readonly() { Control::Value } else { Control::Knob };
-            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, line: false, stage: Some(stage) });
+            out.tiles.push(Tile { param, rect, control, linked: false, compact: true, line: false, stage: Some(stage), stop: None });
         }
         next += stages_h(graph) + cg;
     }
@@ -659,7 +665,7 @@ fn master_block(out: &mut Laid, params: &[Param], members: &[usize], view: u64, 
     let shown: Vec<usize> = rest.iter().copied().skip(row * cols).take(per * cols).collect();
     for (k, &param) in shown.iter().enumerate() {
         let rect = Rect { x: (k % cols) as f32 * (tile_w + cg), y: next + (k / cols) as f32 * (sc + cg), w: tile_w, h: sc };
-        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, line: false, stage: None });
+        out.tiles.push(Tile { param, rect, control: compact_control(control_of(param)), linked: false, compact: true, line: false, stage: None, stop: None });
     }
     out.detail = Some(Detail { view, index, count, own, params: list, columns: cols, rows, row, per, tiles: out.tiles.len() - before, fixed });
     top + gap + detail_h(graph, per)
@@ -684,7 +690,7 @@ pub fn list_layout(params: &[Param], groups: &[(String, Vec<usize>)], width: f32
                 Control::Range => Control::Slider,
                 c => c,
             };
-            out.tiles.push(Tile { param, rect: Rect { x: 0., y, w: width, h: row }, control, linked: false, compact: false, line: false, stage: None });
+            out.tiles.push(Tile { param, rect: Rect { x: 0., y, w: width, h: row }, control, linked: false, compact: false, line: false, stage: None, stop: None });
             y += row + gap;
         }
     }
