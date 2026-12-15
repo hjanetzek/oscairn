@@ -359,13 +359,35 @@ pub(super) trait Drive {
 /// count, are the work, and a hostile document's controls may share many (#697).
 pub(super) const CONTROL_VISITS: usize = 4096;
 
+/// Session::controlPaths: the most controls one drive visits (each as often as paths reach it), counted up to
+/// CONTROL_VISITS + 1. Edits and documents past CONTROL_VISITS are refused, so a drive or a lane's flattening never
+/// stops short.
+pub(super) fn control_paths(macros: &[Macro]) -> usize {
+    fn count(macros: &[Macro], id: u32, paths: &mut BTreeMap<u32, usize>) -> usize {
+        if let Some(&n) = paths.get(&id) {
+            return n;
+        }
+        paths.insert(id, 0); // while being worked out: a loop adds none
+        let mut n = 1;
+        if let Some(m) = macros.iter().find(|m| m.id == id) {
+            for t in m.targets.iter().filter(|t| t.kind == TargetKind::Macro) {
+                n = (n + count(macros, t.macro_id, paths)).min(CONTROL_VISITS + 1);
+            }
+        }
+        paths.insert(id, n);
+        n
+    }
+    let mut paths = BTreeMap::new();
+    macros.iter().map(|m| count(macros, m.id, &mut paths)).max().unwrap_or(0)
+}
+
 /// Session::drive: control `id` to `value` and the controls it targets, by the summing rule.
 pub(super) fn drive(d: &mut dyn Drive, id: u32, value: f64) -> Result<(), String> {
     drive_visiting(d, id, value, &mut 0)
 }
 
-/// Each control a path reaches, as often as paths reach it, up to CONTROL_VISITS in all: many paths through the same
-/// controls (a hostile document's) stop there.
+/// Each control a path reaches, as often as paths reach it. Edits and documents with more than CONTROL_VISITS paths
+/// from a control are refused (control_paths), so the bound below is never reached; it stays as a guard.
 fn drive_visiting(d: &mut dyn Drive, id: u32, value: f64, visits: &mut usize) -> Result<(), String> {
     *visits += 1;
     if *visits > CONTROL_VISITS {
@@ -627,6 +649,15 @@ impl Session {
                     Some(base) => base,
                 };
                 self.controls.written.insert(t.destination(), now);
+            }
+        }
+        {
+            let mut next = self.controls.list.clone();
+            for m in next.iter_mut().filter(|m| m.id == id) {
+                m.targets.clone_from(&targets);
+            }
+            if control_paths(&next) > CONTROL_VISITS {
+                return Err("a control would reach other controls by more than 4096 paths".into());
             }
         }
         if self.find_macro(id)?.source_node != 0 || self.controls.list.iter().any(|m| m.source_node != 0) {

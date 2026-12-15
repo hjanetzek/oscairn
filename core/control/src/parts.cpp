@@ -705,8 +705,8 @@ namespace oscairn
         return busEntries(id, visits);
     }
 
-    // Each way through empty buses is an entry of its own: buses that share many ways (a hostile document's) stop
-    // after busVisits buses in all, and the ways past that take no sound.
+    // Each way through empty buses is an entry of its own. Edits and documents with more than busVisits ways from a
+    // bus are refused (busWays), so the bound below is never reached; it stays as a guard.
     std::vector<Session::BusEntry> Session::busEntries(uint32_t id, size_t& visits)
     {
         if(++visits > busVisits) return {};
@@ -1055,7 +1055,12 @@ namespace oscairn
     void Session::setPartOutput(uint32_t id, uint32_t bus, std::optional<uint32_t> port)
     {
         findPart(id);
-        if(bus) { findBus(bus); if(feeds(bus, id)) throw std::invalid_argument("that would loop the bus into itself"); }
+        if(bus)
+        {
+            findBus(bus); if(feeds(bus, id)) throw std::invalid_argument("that would loop the bus into itself");
+            auto next = parts_; for(auto& p : next) if(p.id == id) p.bus = bus;
+            if(busWays(next) > busVisits) throw std::invalid_argument("a bus would reach other buses by more than 256 ways");
+        }
         const auto layout = graph_.describe().audioLayout;
         const auto output = port.value_or(layout.outputs.front().id);
         if(!bus && !channelsOf(graph_, layout, graphOutput, output, true)) throw std::invalid_argument("no such graph output port");
@@ -1067,6 +1072,12 @@ namespace oscairn
         findPart(id); findBus(bus);
         if(level && (!std::isfinite(*level) || *level < 0)) throw std::invalid_argument("invalid send level");
         if(level && feeds(bus, id)) throw std::invalid_argument("that would loop the bus into itself");
+        if(level)
+        {
+            auto next = parts_;
+            for(auto& p : next) if(p.id == id && std::none_of(p.sends.begin(), p.sends.end(), [&](const Send& s) { return s.bus == bus; })) p.sends.push_back({bus, *level});
+            if(busWays(next) > busVisits) throw std::invalid_argument("a bus would reach other buses by more than 256 ways");
+        }
         const auto& sends = findPart(id).sends;
         if(level && liveSend(id, bus) && std::any_of(sends.begin(), sends.end(), [&](const Send& s) { return s.bus == bus; }))
         {
@@ -1083,6 +1094,27 @@ namespace oscairn
             else sends.push_back({bus, *level});
             buildParts();
         });
+    }
+
+    size_t Session::busWays(const std::vector<Part>& parts)
+    {
+        std::map<uint32_t, size_t> ways; // 0 while being worked out (a loop adds none)
+        std::function<size_t(uint32_t)> count = [&](uint32_t id) -> size_t {
+            if(const auto w = ways.find(id); w != ways.end()) return w->second;
+            ways[id] = 0;
+            size_t n = 1;
+            for(const auto& p : parts)
+                if(p.id == id)
+                {
+                    if(p.bus) n = std::min(busVisits + 1, n + count(p.bus));
+                    for(const auto& s : p.sends) n = std::min(busVisits + 1, n + count(s.bus));
+                    break;
+                }
+            return ways[id] = n;
+        };
+        size_t most = 0;
+        for(const auto& p : parts) if(p.input.kind == PartInput::Kind::Bus) most = std::max(most, count(p.id));
+        return most;
     }
 
     bool Session::heard(const Part& part)
@@ -1518,6 +1550,11 @@ namespace oscairn
                 written_[destination(t)] = now;
             }
         }
+        {
+            auto next = macros_;
+            for(auto& m : next) if(m.id == id) m.targets = targets;
+            if(controlPaths(next) > controlVisits) throw std::invalid_argument("a control would reach other controls by more than 4096 paths");
+        }
         if(findMacro(id).sourceNode || std::any_of(macros_.begin(), macros_.end(), [](const Macro& m) { return m.sourceNode != 0; }))
         {
             auto next = macros_;
@@ -1686,6 +1723,26 @@ namespace oscairn
 
     // A lane's events go to its parameters in the same block, after it: one that reaches its own
     // plugin, directly or through the graph's connections and other lanes, would loop.
+    size_t Session::controlPaths(const std::vector<Macro>& macros)
+    {
+        std::map<uint32_t, size_t> paths; // 0 while being worked out (a loop adds none)
+        std::function<size_t(uint32_t)> count = [&](uint32_t id) -> size_t {
+            if(const auto p = paths.find(id); p != paths.end()) return p->second;
+            paths[id] = 0;
+            size_t n = 1;
+            for(const auto& m : macros)
+                if(m.id == id)
+                {
+                    for(const auto& t : m.targets) if(t.kind == MacroTarget::Kind::Macro) n = std::min(controlVisits + 1, n + count(t.macro));
+                    break;
+                }
+            return paths[id] = n;
+        };
+        size_t most = 0;
+        for(const auto& m : macros) most = std::max(most, count(m.id));
+        return most;
+    }
+
     void Session::checkControlLoops(const std::vector<Macro>& macros) const
     {
         // Nor does it carry a table curve below it (flattenControls).
@@ -1788,8 +1845,8 @@ namespace oscairn
         drive(macros, written, mappingScene, id, value, current, apply, modulate, visits);
     }
 
-    // Each control a path reaches, as often as paths reach it, up to controlVisits in all: many paths through
-    // the same controls (a hostile document's) stop there.
+    // Each control a path reaches, as often as paths reach it. Edits and documents with more than controlVisits
+    // paths from a control are refused (controlPaths), so the bound below is never reached; it stays as a guard.
     void Session::drive(std::vector<Macro>& macros, std::map<Destination, double>& written, uint32_t mappingScene, uint32_t id, double value, const MacroCurrent& current, const MacroApply& apply, const MacroApply& modulate, size_t& visits)
     {
         if(++visits > controlVisits) return;
