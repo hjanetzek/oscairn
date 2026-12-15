@@ -117,6 +117,7 @@ namespace oscairn
         std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) override;
         std::string appStarted(const std::string& app, const std::string& version) override;
         std::string appFailed(const std::string& app, const std::string& version) override;
+        void removeAppData(const std::string& app) override;
         void onAppRunning(std::function<bool(const std::string&)>) override {} // the engine's own transport says it
         std::vector<Repository> repositories() override;
         void addRepository(const Repository& repository) override;

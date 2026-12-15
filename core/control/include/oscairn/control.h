@@ -731,6 +731,9 @@ namespace oscairn
         // the newest left is the app again and its package's record names it. Each returns the version kept.
         virtual std::string appStarted(const std::string& app, const std::string& version) = 0;
         virtual std::string appFailed(const std::string& app, const std::string& version) = 0;
+        // An app's data folder kept after its removal, removed with the record of whose it was (apps.removeData): refused
+        // while the app is installed or runs. Until then the data is its publisher's, and no other key's app of that ID installs.
+        virtual void removeAppData(const std::string& app) = 0;
         // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
         virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a

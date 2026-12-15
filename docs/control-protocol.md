@@ -743,7 +743,7 @@ Apps that run as processes ([RFC 0022](rfcs/0022-apps-and-requests.md) step 2) r
 engine on connections the local server makes for them, and ask each other for actions through
 it. The server relays; it never interprets an action. These methods exist only on the local
 transport (other transports answer "Method not found"), and are not in `session.hello`'s
-capabilities. `apps.started` and `apps.failed`, how an updated app's first start went, are on every
+capabilities. `apps.started` and `apps.failed`, how an updated app's first start went, and `apps.removeData` are on every
 transport ([Apps in packages](#libraries), below).
 
 - `apps.connect {app, permissions?}` makes a connection for the app named (its ID, by the
@@ -795,7 +795,7 @@ it is refused to apps whatever they were granted.
 | `play` or `edit` | reading what plays: `transport.get`, `graph.get`, `params.list`, `params.get`, `params.text`, `pads.get`, `assignments.get`, `harmony.get`, `parts.meters`, `wires.meters`, `sounds.get`, `effects.resources`, `state.info`, `window.info`, `presets.list`, `properties.list`, `properties.get`; the `transport`, `params.changed`, `graph.changed` and `controls.changed` topics |
 | `edit` | the rest of `graph`, `parts`, `wires`, `params`, `scenes`, `controls`, `pads`, `edit`, `sounds`, `properties` and `assignments`; `master.set`, `effects.create`, `instruments.share`, `harmony.set`, `state.save`, `window.show` |
 | `library` | `library.*`, `performance.*`, `budget.estimate`, `audition.*`, `assets.*`, `record.*`, `versions.*`; the `record` topic |
-| `system` | `packages.*`, `trust.*`, `keys.*`, `plugins.*`, `controllers.set`, `controllers.view`, `panel.lamps`, `system.rolandNextBoot`, `controllers.inputs`, `controllers.choose`, `controllers.ignore`, `midi.ignore`, `engine.attach`, `engine.release`, `budget.set`, `budget.forget`, `performance.reopen`, `memory.*`, `apps.front`, `apps.started`, `apps.failed`, `audio.set`, `engine.timing` |
+| `system` | `packages.*`, `trust.*`, `keys.*`, `plugins.*`, `controllers.set`, `controllers.view`, `panel.lamps`, `system.rolandNextBoot`, `controllers.inputs`, `controllers.choose`, `controllers.ignore`, `midi.ignore`, `engine.attach`, `engine.release`, `budget.set`, `budget.forget`, `performance.reopen`, `memory.*`, `apps.front`, `apps.started`, `apps.failed`, `apps.removeData`, `audio.set`, `engine.timing` |
 | `play`, `edit` or `system` | `controllers.get` and the `controllers` topic, which `RemoteControl` subscribes to |
 
 `controls`, `midi`, `audio`, `background`, `network` and `files` are accepted in a grant and
@@ -1945,26 +1945,43 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   or something uses it.
 - **Apps in packages** ([RFC 0022](rfcs/0022-apps-and-requests.md#packaging), #156). An `app` part
   installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
-  data folder, its files read-only and the program its `app.json` names for this platform made runnable
-  (a package keeps no file modes), with `Apps/<id>@<version>/installed.json` written last (`{listing,name,
-  installed,keys}`; a version folder without it is an install cut short, not an app) and the app's data
-  folder `AppData/<id>/` made. Nothing runs at install. Its build is judged as code against the keys
-  trusted for `apps` (a key trusted for plugins only is `unknown` for an app): unsigned or unknown
+  data folder, the program its `app.json` names for this platform made runnable and nothing else (a
+  package keeps no file modes), with `Apps/<id>@<version>/installed.json` written last (`{listing,name,
+  installed,key,permissions}`: the one key the install was judged by, empty when unsigned, and the
+  permissions granted); the whole version folder is then read-only, and one without `installed.json` is
+  an install cut short. The app's data folder `AppData/<id>/` is made and bound to that key
+  (`AppOwners/<id in lower case>`). Nothing runs at install. Its build is judged as code against the
+  keys trusted for `apps` (a key trusted for plugins only is `unknown` for an app): unsigned or unknown
   refuses the package, naming it with any such build, unless `acceptUnsignedCode`; a revoked key's
-  refuses it whatever the answer. Also refused, nothing installed: the same version here with another
-  listing ("one version has one set of files"), a version older than the newest here, an update signed
-  by no key that signed the newest here (one installed unsigned holds no one to a key), and an ID that
-  differs from an installed app's in case alone (they would share a data folder). The same version
-  as here is left as it is. An update goes in beside the versions here, which the running app keeps
-  using; the apps' host starts the newest at the app's next start, on trial, and says how that first
-  start went: `apps.started {app, version}` (`system`; it ran 5 s, or ended of itself with exit 0)
-  removes every other version, `apps.failed {app, version}` (it ended otherwise first) removes this
-  version and makes the newest left the app again, its package's record naming that version. Each
-  answers `{version}`, the version kept, and is refused (`-32005`) unless `version` is the newest
-  here, `apps.failed` also when it is the only one. The data folder is never rolled back. A failure at
-  any step of the install (the injected step `apps` included) removes the version it put in. Removing
-  the package (`packages.uninstall`) removes every version of its apps and keeps their data folders
-  unless `withData`.
+  refuses it whatever the answer. The permissions its `app.json` asks for (each one the permissions
+  below know, else refused) are recorded with its part in `packages.json` (`permissions`), and the
+  apps' host grants those, never what the folder's `app.json` says. Also refused, nothing installed:
+  the same version here with another listing ("one version has one set of files"); a version equal in
+  value to one here under another name (`2.0` beside `2.0.0`); a version older than the newest here; an
+  update not signed by the key that installed the newest version here, or signed by it while that key
+  is not trusted for `apps` now (co-signatures count for nothing; a version installed unsigned takes no
+  update); an update asking for a permission that version was not granted (until the install prompt can
+  ask, #710); an ID that differs from an installed app's, or from kept data's, in case alone; an ID
+  that names a Windows device (`nul`, `com1` ... before the first dot); a version whose `installed.json`
+  cannot be read; and a first install when `AppData/<id>/` holds data bound to another key, or data no
+  install recorded. `apps.removeData {app}` (`system`) removes such kept data and its binding, answering
+  `{removed}`; refused (`-32005`) while the app is installed or runs. The same version as here is left
+  as it is. An update goes in beside the versions here, which the running app keeps
+  using; the apps' host starts the version the record names at the app's next start, on trial while an
+  earlier version is kept, and says how that first start went: `apps.started {app, version}` (`system`;
+  it ran 5 s, or ended of itself with exit 0) removes every other version, `apps.failed {app, version}`
+  (it ended otherwise first) removes this version and makes the newest left the app again, its
+  package's record naming that version and its grants. Each answers `{version}`, the version kept, and
+  is refused (`-32005`) unless `version` is the newest here, `apps.failed` also when it is the only one
+  or the earlier version's record cannot be read. The data folder is never rolled back. A failure at
+  any step of the install (the injected step `apps` included) removes the version it put in. Before
+  each install, removal, list of installed packages and trial report, what was cut short is swept:
+  folders being removed, versions without `installed.json`, and versions `packages.json` names for no
+  package or that are newer than the version it names (an update whose record was never written);
+  nothing is swept while `packages.json` cannot be read. Removing the package (`packages.uninstall`)
+  removes every version of its apps and keeps their data folders, still bound to their publisher's key,
+  unless `withData`; a link at `AppData/<id>` is removed, never followed. The host stops an app whose
+  version folder is gone while it runs.
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
   `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when

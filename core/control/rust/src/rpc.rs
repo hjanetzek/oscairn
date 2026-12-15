@@ -311,6 +311,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("apps.front", SYSTEM),
     ("apps.started", SYSTEM),
     ("apps.failed", SYSTEM),
+    ("apps.removeData", SYSTEM),
     ("memory.lock", SYSTEM),
     ("memory.letGo", SYSTEM),
     ("memory.unlock", SYSTEM),
@@ -1779,6 +1780,37 @@ impl JsonRpc {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// GRANTS is the C++ `appGrants` entry for entry (json_rpc.cpp): a method opened to apps on one side, or a grant
+    /// changed, fails here (`apps.started` given to every app was such a change no test saw).
+    #[test]
+    fn grants_are_the_cpp_tables() {
+        let cpp = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/json_rpc.cpp")).unwrap();
+        let start = cpp.find("appGrants()").unwrap();
+        let table = &cpp[start..start + cpp[start..].find("return table;").unwrap()];
+        let bits = |names: &str| {
+            names.split('|').map(|n| match n.trim() {
+                "Any" => 0,
+                "Play" => PLAY,
+                "Edit" => EDIT,
+                "Library" => LIBRARY,
+                "System" => SYSTEM,
+                other => panic!("unknown grant {other}"),
+            }).fold(0, |a, b| a | b)
+        };
+        let mut found = Vec::new();
+        for entry in table.split("{\"").skip(1) {
+            let (name, rest) = entry.split_once("\",").unwrap();
+            found.push((name.to_string(), bits(&rest[..rest.find('}').unwrap()])));
+        }
+        let ours: Vec<(String, u32)> = GRANTS.iter().map(|(n, b)| (n.to_string(), *b)).collect();
+        let (mut a, mut b) = (found.clone(), ours);
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(grant("apps.started"), Some(SYSTEM));
+        assert_eq!(grant("apps.failed"), Some(SYSTEM));
+    }
 
     fn call(rpc: &mut JsonRpc, message: &str) -> Option<String> {
         rpc.dispatch(&mut Session::new(48000.0, 512).unwrap(), message.as_bytes())
