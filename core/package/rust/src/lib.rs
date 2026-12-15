@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod read;
 pub mod rules;
 pub mod signing;
+pub mod space;
 pub mod write;
 mod zip;
 

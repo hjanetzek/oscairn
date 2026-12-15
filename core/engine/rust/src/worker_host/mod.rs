@@ -121,6 +121,8 @@ fn f64_of(a: &AtomicU64) -> f64 {
 /// No socket: -1 on POSIX, INVALID_SOCKET on Windows.
 pub(crate) const NO_SOCKET: Socket = !0;
 const TIMEOUT: &str = "Plugin worker did not answer in time"; // worker/sys.rs's read_all, on SO_RCVTIMEO
+const MAX_ASKED: u32 = 1 << 16; // a worker's requests (memory, assets) while it serves one of the engine's: a load of a
+                                // large multisample resolves some thousands
 
 pub(crate) static REQUESTS: AtomicU64 = AtomicU64::new(0); // the requests made to any worker (workerRequests)
 pub(crate) static FAILURES: AtomicU64 = AtomicU64::new(0); // worker processes failed (workerFailures)
@@ -255,6 +257,7 @@ pub(crate) struct Process {
     spin_us: AtomicI64,          // OSCAIRN_WORKER_SPIN_US as read with the rate
     pub spin_ns: AtomicI64,      // the window it gives the engine's wait for a block; real time only
     reply_seconds: i64,          // how long a control request may take (a big preset load)
+    timeout_seconds: AtomicI64,  // the socket's receive timeout as last set: the whole reply's deadline too
     pub miss_limit: AtomicU32,   // the supervisor reads it too
     pub memory_limit: AtomicU64, // the policy's, or its plugins' declarations plus a margin (RFC 0025, fit_limit)
     pub memory: AtomicU64,       // the supervisor's latest reading of the worker
@@ -292,8 +295,9 @@ const MIB64: u64 = 64 << 20;
 
 impl Process {
     pub fn new(program: &str, rate: f64, frames: u32, offline: bool, memory_limit: u64) -> R<Arc<Process>> {
-        // Read here, on the creating thread: OSCAIRN_WORKER_REPLY_SECONDS shortens it for tests.
-        let reply_seconds = std::env::var("OSCAIRN_WORKER_REPLY_SECONDS").ok().map_or(30, |s| atol(&s).max(1));
+        // Read here, on the creating thread: OSCAIRN_WORKER_REPLY_SECONDS shortens it for tests; a day at most, so the
+        // deadlines' nanoseconds cannot overflow.
+        let reply_seconds = std::env::var("OSCAIRN_WORKER_REPLY_SECONDS").ok().map_or(30, |s| atol(&s).clamp(1, 86_400));
         let records = std::env::temp_dir().join(format!("oscairn-worker-{}-{}", os::pid(), COUNTER.fetch_add(1, SeqCst)));
         let (bell_fd, memory, bell_event) = os::doorbell(&format!("/osc-{}-bell-{}", os::pid(), COUNTER.fetch_add(1, SeqCst)), size_of::<Doorbell>())?;
         crate::worker::dirty_pages(memory, size_of::<Doorbell>()); // no first write faults on the audio thread (Worker.h)
@@ -327,6 +331,7 @@ impl Process {
             spin_us: AtomicI64::new(0),
             spin_ns: AtomicI64::new(0),
             reply_seconds,
+            timeout_seconds: AtomicI64::new(reply_seconds),
             miss_limit: AtomicU32::new(u32::MAX),
             memory_limit: AtomicU64::new(memory_limit),
             memory: AtomicU64::new(0),
@@ -431,7 +436,7 @@ impl Process {
         self.pid.store(pid, SeqCst);
         self.reaped.store(false, SeqCst);
         self.join_cgroup(); // before it loads anything, so the plugin is charged to its own cgroup
-        os::receive_timeout(socket, self.reply_seconds);
+        self.receive_timeout(socket, self.reply_seconds);
         self.broken.store(false, SeqCst);
         let bell = self.doorbell();
         bell.sleeping.store(0, SeqCst);
@@ -444,7 +449,7 @@ impl Process {
         Ok(())
     }
     pub fn started(&self) -> R<()> {
-        match wire::receive(self.socket()) {
+        match self.receive(self.socket()) {
             Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
             r => {
                 expect(r?)?;
@@ -458,10 +463,19 @@ impl Process {
     /// gets the full 30 s, whatever the requests' timeout. Under control.
     pub fn load(&self, path: &[u8], id: &[u8], memory_room: u64) -> R<Reader> {
         let socket = self.socket();
-        os::receive_timeout(socket, 30i64.max(self.reply_seconds));
+        self.receive_timeout(socket, 30i64.max(self.reply_seconds));
         let r = self.exchange(&Writer(Vec::new()).u8(wire::LOAD).str(path).str(id).u64(memory_room).0, false);
-        os::receive_timeout(socket, self.reply_seconds);
+        self.receive_timeout(socket, self.reply_seconds);
         r
+    }
+    /// The socket's receive timeout, which also bounds a whole reply (receive).
+    fn receive_timeout(&self, socket: Socket, seconds: i64) {
+        os::receive_timeout(socket, seconds);
+        self.timeout_seconds.store(seconds, SeqCst);
+    }
+    /// One reply, whole within the receive timeout however slowly its bytes come.
+    pub(super) fn receive(&self, socket: Socket) -> wire::Wire<Vec<u8>> {
+        wire::receive_by(socket, sys::steady_ns() + self.timeout_seconds.load(SeqCst) * 1_000_000_000)
     }
     /// The worker's index of the node a failure is put down to (u32::MAX: none known), from its doorbell: the thread that
     /// crashed (faulted), the audio thread that hung (rendering), the request not answered (serving); for blocks too slow,
@@ -501,12 +515,11 @@ impl Process {
     }
 
     /// Under a ReplyBound (an open), until the reply can be read, the worker failed (lost) once it has made no progress for
-    /// the bound: no CPU time used and, on Linux, its request thread neither running, runnable nor waiting on a disk. Under
-    /// control.
-    fn await_reply(&self, stall_ms: u64) -> R<()> {
+    /// the bound: no CPU time used and, on Linux, its request thread neither running, runnable nor waiting on a disk; or
+    /// once the exchange's `deadline` (sys::steady_ns) passed. Under control.
+    fn await_reply(&self, stall_ms: u64, deadline: i64) -> R<()> {
         let pid = self.pid.load(SeqCst);
-        let began = sys::steady_ns();
-        let mut still = began;
+        let mut still = sys::steady_ns();
         let mut cpu = os::usage(pid, 0).1;
         loop {
             match sys::poll_in(self.socket(), 20) {
@@ -533,7 +546,7 @@ impl Process {
             if moving {
                 still = now;
             }
-            if (now - still) as u64 >= stall_ms * 1_000_000 || now - began >= self.reply_seconds * 1_000_000_000 {
+            if (now - still) as u64 >= stall_ms * 1_000_000 || now >= deadline {
                 return Err(self.lost(TIMEOUT));
             }
         }
@@ -551,19 +564,36 @@ impl Process {
             Error::Runtime(e)
         };
         let socket = self.socket();
+        // The whole exchange, the worker's requests in between included, gets the receive timeout once, by the clock; and
+        // the worker's requests are capped. Past either, or a worker not reading what the engine sends, it is lost as a
+        // silent one. The time the engine spends answering asset requests (copying a big file) moves the deadline on, as it
+        // is not the worker's, up to the timeout once more: a worker asking again and again still cannot hold the thread.
+        let timeout = self.timeout_seconds.load(SeqCst) * 1_000_000_000;
+        let (deadline, mut credit) = (Cell::new(sys::steady_ns() + timeout), timeout);
+        let send = |m: &[u8]| match wire::send_by(socket, m, deadline.get()) {
+            Err(e) if e == TIMEOUT => Err(self.lost(&e)),
+            r => r.map_err(broke),
+        };
         record!(message(socket, message, false));
-        wire::send(socket, message).map_err(broke)?;
+        send(message)?;
+        let mut asked = 0u32;
         loop {
             let stall = REPLY_STALL.with(Cell::get);
             if bounded && stall != 0 {
-                self.await_reply(stall)?;
+                self.await_reply(stall, deadline.get())?;
             }
-            let reply = match wire::receive(socket) {
+            let reply = match wire::receive_by(socket, deadline.get()) {
                 Ok(r) => r,
                 Err(e) if e == TIMEOUT => return Err(self.lost(&e)),
                 Err(e) => return Err(broke(e)),
             };
             let kind = reply.first().copied();
+            if kind != Some(wire::DONE) {
+                asked += 1;
+                if asked > MAX_ASKED {
+                    return Err(self.lost("too many requests of its own during one of the engine's"));
+                }
+            }
             if kind == Some(wire::RESERVE) {
                 let mut r = Reader { data: reply, at: 1 };
                 let mut answer = vec![wire::DONE];
@@ -571,7 +601,7 @@ impl Process {
                     answer = [&[wire::FAILED][..], e.text().as_bytes()].concat();
                 }
                 record!(message(socket, &answer, true));
-                wire::send(socket, &answer)?;
+                send(&answer)?;
                 continue;
             }
             if !matches!(kind, Some(wire::RESOLVE_ASSET | wire::CREATE_ASSET | wire::LIBRARY_ROOT | wire::RESOLVE_SAMPLE)) {
@@ -579,6 +609,7 @@ impl Process {
             }
             // The store locks itself, so a restart may resolve from the supervisor thread.
             let resolver = self.assets.load(SeqCst);
+            let began = sys::steady_ns();
             let answer = match calls().and_then(|c| c.answer) {
                 Some(answer) if !resolver.is_null() => {
                     let mut out = Vec::new();
@@ -592,8 +623,11 @@ impl Process {
                 }
                 _ => [&[wire::FAILED][..], b"No sound asset store"].concat(),
             };
+            let spent = (sys::steady_ns() - began).min(credit);
+            credit -= spent;
+            deadline.set(deadline.get() + spent);
             record!(message(socket, &answer, true));
-            wire::send(socket, &answer)?;
+            send(&answer)?;
         }
     }
 
@@ -999,7 +1033,7 @@ impl Process {
                     let socket = self.socket();
                     record!(message(socket, &[0u8], true));
                     wire::send(socket, &[0])?;
-                    expect(wire::receive(socket)?)?;
+                    expect(self.receive(socket)?)?;
                     from
                 };
                 for n in list {
@@ -1091,7 +1125,7 @@ impl Drop for Process {
         let socket = self.socket();
         let asked = socket != NO_SOCKET && !self.failed.load(SeqCst);
         if asked {
-            os::receive_timeout(socket, 1);
+            self.receive_timeout(socket, 1);
             let _control = lock(&self.control);
             let _ = self.exchange(&[wire::SHUTDOWN], true);
         }

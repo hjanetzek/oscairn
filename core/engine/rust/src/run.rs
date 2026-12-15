@@ -9,6 +9,7 @@ use crate::bindings::{
     oscairn_curve as Curve, oscairn_lane_route as LaneRoute, oscairn_midi as Midi, oscairn_param as Param, oscairn_voice_budget_context_t as VoiceContext,
 };
 use crate::budget::F32;
+use crate::math;
 use crate::event::*;
 use crate::notes::{Key, Notes, Rendered, Timing};
 use crate::route::{self, Zones, UNTAGGED};
@@ -252,12 +253,12 @@ impl Curve {
     fn shape(&self, value: f64) -> f64 {
         let x = value.clamp(0.0, 1.0);
         match self.kind {
-            1 => ((4.0 * x).exp() - 1.0) / (4f64.exp() - 1.0),
-            2 => ((4f64.exp() - 1.0) * x).ln_1p() / 4.0,
+            1 => (math::exp(4.0 * x) - 1.0) / (math::exp(4.0) - 1.0),
+            2 => math::log1p((math::exp(4.0) - 1.0) * x) / 4.0,
             3 => x * x * (3.0 - 2.0 * x), // 2x is exact: fused or not, the same
-            4 if x > 0.0 => ((self.high - self.low).mul_add(x, self.low) / 20.0 * std::f64::consts::LN_10).exp(),
+            4 if x > 0.0 => math::exp((self.high - self.low).mul_add(x, self.low) / 20.0 * std::f64::consts::LN_10),
             4 => 0.0,
-            5 => x.powf(self.exponent),
+            5 => math::pow(x, self.exponent),
             _ => x,
         }
     }

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 
+extern "C" double rust_core_pow(double x, double y), rust_core_log(double x); // lib.rs: math.rs's, the same on every platform
+
 namespace oscairn
 {
     namespace
@@ -64,7 +66,7 @@ namespace oscairn
         const double d = ramp_.to - ramp_.from;
         switch( ramp_.curve )
         {
-            case TempoCurve::Exponential: return ramp_.from * std::pow( ramp_.to / ramp_.from, u );
+            case TempoCurve::Exponential: return ramp_.from * rust_core_pow( ramp_.to / ramp_.from, u );
             case TempoCurve::SCurve:      return ramp_.from + d * u * u * ( 3 - 2 * u );
             default:                      return ramp_.from + d * u;
         }
@@ -75,7 +77,7 @@ namespace oscairn
         const double d = ramp_.to - ramp_.from;
         switch( ramp_.curve )
         {
-            case TempoCurve::Exponential: return rampValue( u ) * std::log( ramp_.to / ramp_.from );
+            case TempoCurve::Exponential: return rampValue( u ) * rust_core_log( ramp_.to / ramp_.from );
             case TempoCurve::SCurve:      return d * 6 * u * ( 1 - u );
             default:                      return d;
         }

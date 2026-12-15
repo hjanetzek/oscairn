@@ -11,7 +11,7 @@
 
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
-use oscairn_control::session::SessionAudio;
+use oscairn_control::session::{EndpointKind, MidiEndpoint, SessionAudio};
 use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -81,6 +81,7 @@ struct Replay {
     clients: BTreeMap<u32, JsonRpc>,
     sockets: Option<Sockets>,
     live: bool,
+    inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
 }
 
 impl Replay {
@@ -117,11 +118,11 @@ impl Replay {
         let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
         let mut silent = true;
         for _ in 0..blocks {
-            session.service();
+            session.service()?;
             if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
                 return Err("render failed".into());
             }
-            session.service();
+            session.service()?;
             for x in left.iter().chain(&right) {
                 silent = silent && x.abs() <= 1e-6;
                 for b in x.to_bits().to_le_bytes() {
@@ -233,6 +234,69 @@ impl Replay {
                 mark(text);
                 self.render(blocks, length)?;
             }
+            "input" => {
+                // A MIDI input the host has (a USB one), its name to the end of the line (replay.cpp's input).
+                let source: u8 = words.next().and_then(|w| w.parse().ok()).filter(|s| (1..=63).contains(s)).ok_or("input SOURCE NAME, SOURCE 1 to 63")?;
+                let name = rest.split_once(' ').and_then(|(_, r)| r.trim_start().split_once(' ')).map_or("", |(_, n)| n.trim_start());
+                if name.is_empty() {
+                    return Err("input SOURCE NAME, SOURCE 1 to 63".into());
+                }
+                self.inputs.retain(|e| e.source != source);
+                self.inputs.push(MidiEndpoint { kind: EndpointKind::Usb, source, name: name.to_owned(), port: 0 });
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.set_midi_inputs(self.inputs.clone());
+                mark(text);
+            }
+            "midi" => {
+                // A message from that input to the controller input, as its MIDI thread hands it over; then taken, as the
+                // control thread does when the MIDI thread wakes it (replay.cpp's midi).
+                let source: Option<u8> = words.next().and_then(|w| w.parse().ok());
+                let hex = words.next().unwrap_or_default();
+                let bytes: Option<Vec<u8>> =
+                    (hex.len().is_multiple_of(2) && (2..=6).contains(&hex.len()) && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+                        .then(|| (0..hex.len() / 2).filter_map(|i| hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect());
+                let (Some(source), Some(bytes)) = (source, bytes) else { return Err("midi SOURCE HEX, 1 to 3 bytes in lowercase hex".into()) };
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.controller_midi_input().push(source, &bytes);
+                session.take_controller_midi();
+                mark(text);
+            }
+            "files" => {
+                // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let folder = PathBuf::from(line.get(6..).unwrap_or_default());
+                let mut files = Vec::new();
+                let mut folders = vec![folder.clone()];
+                while let Some(f) = folders.pop() {
+                    for e in std::fs::read_dir(&f).map_err(|e| e.to_string())? {
+                        let path = e.map_err(|e| e.to_string())?.path();
+                        if path.is_dir() {
+                            folders.push(path);
+                        } else if path.is_file() {
+                            files.push(path.strip_prefix(&folder).map_err(|e| e.to_string())?.to_path_buf());
+                        }
+                    }
+                }
+                files.sort();
+                let mut list = Vec::new();
+                for f in files {
+                    let mut text = std::fs::read(folder.join(&f)).map_err(|e| e.to_string())?;
+                    let json = f.extension().is_some_and(|e| e == "json");
+                    let mut hashed = text.clone();
+                    if let Some((from, to)) = oscairn_control::session::info_span(&text).filter(|_| json) {
+                        hashed.drain(from..to);
+                    }
+                    while json && text.last() == Some(&b'\n') {
+                        text.pop();
+                    }
+                    let inner = if json { format!(r#","json":{}"#, String::from_utf8_lossy(&text)) } else { String::new() };
+                    list.push(format!(r#"{{"path":"{}","sha256":"{}"{inner}}}"#, escaped(&generic(&f)), oscairn_package::sha256(&hashed)));
+                }
+                mark(format!("! {line}").as_bytes());
+                let reply = format!(r#"{{"files":[{}]}}"#, list.join(","));
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
+            }
             "env" | "unenv" => {
                 // A variable the control layer reads, set or removed (replay.cpp's env).
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
@@ -247,6 +311,56 @@ impl Replay {
                     None => std::env::remove_var(name),
                 }
                 mark(format!("! {line}").as_bytes());
+            }
+            "replace" | "remove" => {
+                // A saved file damaged, or gone (replay.cpp's replace and remove).
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let words: Vec<&str> = line.split_ascii_whitespace().collect();
+                match words[..] {
+                    ["remove", file] => std::fs::remove_file(file).map_err(|e| format!("no {file} to remove: {e}"))?,
+                    ["replace", file, from, to] => {
+                        let was = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                        let (from, to) = (from.as_bytes(), to.as_bytes());
+                        let (mut now, mut rest, mut found) = (Vec::new(), &was[..], false);
+                        while let Some(i) = rest.windows(from.len()).position(|w| w == from) {
+                            let (before, after) = rest.split_at(i);
+                            now.extend_from_slice(before);
+                            now.extend_from_slice(to);
+                            rest = after.get(from.len()..).unwrap_or_default();
+                            found = true;
+                        }
+                        now.extend_from_slice(rest);
+                        if !found {
+                            return Err(format!("no {} in {file}", String::from_utf8_lossy(from)));
+                        }
+                        std::fs::write(file, now).map_err(|e| format!("{file}: {e}"))?;
+                    }
+                    _ => return Err("replace FILE FROM TO, remove FILE".into()),
+                }
+                mark(format!("! {line}").as_bytes());
+            }
+            "asset-library" => {
+                // A library in the sound asset store's registry, as assets.register leaves one (replay.cpp's).
+                // As replay.cpp reads it: two words (`>>`, any run of C-locale white space between), then the rest.
+                let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
+                let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+                let word = |s: &str| -> (String, String) {
+                    let s = s.trim_start_matches(space);
+                    let end = s.find(space).unwrap_or(s.len());
+                    (s.get(..end).unwrap_or_default().to_owned(), s.get(end..).unwrap_or_default().to_owned())
+                };
+                let (_, rest) = word(&line);
+                let (id, rest) = word(&rest);
+                let (fingerprint, rest) = word(&rest);
+                let name = rest.trim_start_matches(space);
+                if id.is_empty() || fingerprint.is_empty() || name.is_empty() {
+                    return Err("asset-library ID FINGERPRINT NAME".into());
+                }
+                let root = std::path::Path::new(self.fixtures.get("data").ok_or("no data folder")?).join("assets");
+                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("libraries.tsv")).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, format!("{id}\t{fingerprint}\t\t{name}\n").as_bytes()).map_err(|e| e.to_string())?;
+                mark(text);
             }
             _ => return Err("unknown host line".into()),
         }

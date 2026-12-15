@@ -6,7 +6,10 @@
 // samplepack library, and appends a line per sample to the file OSCAIRN_SAMPLE_FIXTURE_REPORT
 // names, after "pid <its process>": "<sample id> <frames> <FNV-1a 64 of the block's first channel>", or "failed <ref> <reason>".
 // A new instance takes its references from OSCAIRN_SAMPLE_FIXTURE_REFS (comma-separated), resolving
-// none until a state is loaded, as the host's asset store is set after a plugin is activated.
+// none until a state is loaded, as the host's asset store is set after a plugin is activated. Each names
+// the library OSCAIRN_SAMPLE_FIXTURE_LIBRARY names when the instance is made, and is optional when
+// OSCAIRN_SAMPLE_FIXTURE_OPTIONAL is set then. With OSCAIRN_SAMPLE_FIXTURE_INPUT set it
+// has an audio input too (its sound unchanged), as an effect that uses assets (a convolution reverb) has.
 // Like a Sampler with no sound it is silent until content is loaded: once a state resolved and
 // decoded a sample, a held note sounds a tone; a state naming a sample the store lacks leaves it silent.
 #include <clap/clap.h>
@@ -51,6 +54,8 @@ namespace
         clap_plugin_t api{};
         const clap_host_t* host;
         std::vector<std::string> refs;
+        std::string library; // OSCAIRN_SAMPLE_FIXTURE_LIBRARY at init: the library each reference names
+        bool optional = false; // OSCAIRN_SAMPLE_FIXTURE_OPTIONAL set at init: each reference optional
         bool ready = false;      // a sample decoded and none failed: held notes sound
         int held = 0;            // note ons without their note off
         uint64_t phase = 0;
@@ -117,6 +122,8 @@ namespace
             api.desc = &descriptor; api.plugin_data = this;
             api.init = [](const clap_plugin_t* p) {
                 auto& self = get(p);
+                if(const char* library = std::getenv("OSCAIRN_SAMPLE_FIXTURE_LIBRARY")) self.library = library;
+                self.optional = std::getenv("OSCAIRN_SAMPLE_FIXTURE_OPTIONAL") != nullptr;
                 if(const char* list = std::getenv("OSCAIRN_SAMPLE_FIXTURE_REFS"); list && *list)
                 {
                     for(std::string rest = list; !rest.empty();) { const auto comma = rest.find(','); self.refs.push_back(rest.substr(0, comma)); rest = comma == std::string::npos ? "" : rest.substr(comma + 1); }
@@ -145,9 +152,9 @@ namespace
             };
             api.get_extension = [](const clap_plugin_t*, const char* id) -> const void* {
                 static const clap_plugin_audio_ports_t ports{
-                    [](const clap_plugin_t*, bool input) -> uint32_t { return input ? 0 : 1; },
+                    [](const clap_plugin_t*, bool input) -> uint32_t { return input ? uint32_t(std::getenv("OSCAIRN_SAMPLE_FIXTURE_INPUT") != nullptr) : 1; },
                     [](const clap_plugin_t*, uint32_t i, bool input, clap_audio_port_info_t* p) -> bool {
-                        if(input || i) return false;
+                        if((input && !std::getenv("OSCAIRN_SAMPLE_FIXTURE_INPUT")) || i) return false;
                         *p = {}; p->id = 1; std::strcpy(p->name, "Main"); p->flags = CLAP_AUDIO_PORT_IS_MAIN; p->channel_count = 2; p->port_type = CLAP_PORT_STEREO; p->in_place_pair = CLAP_INVALID_ID;
                         return true;
                     }};
@@ -179,9 +186,10 @@ namespace
                         *ref = {};
                         std::snprintf(ref->path, sizeof ref->path, "%s", refs[i].c_str());
                         std::snprintf(ref->sha256, sizeof ref->sha256, "%s", refs[i].substr(refs[i].find(':') + 1).c_str());
+                        std::snprintf(ref->library, sizeof ref->library, "%s", get(p).library.c_str());
                         return true;
                     },
-                    nullptr};
+                    [](const clap_plugin_t* p, uint32_t i) { return i < get(p).refs.size() && get(p).optional; }};
                 if(!std::strcmp(id, CLAP_EXT_AUDIO_PORTS)) return &ports;
                 if(!std::strcmp(id, CLAP_EXT_NOTE_PORTS)) return &notes;
                 if(!std::strcmp(id, CLAP_EXT_STATE)) return &state;

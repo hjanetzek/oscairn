@@ -212,7 +212,7 @@ unsafe extern "C" fn restore(n: *mut Notes, saved: *const Notes) {
     n.zones = s.zones.clone();
     n.listed();
 }
-unsafe extern "C" fn carry_over(n: *mut Notes, current: *const Notes, ids: *const u32, count: u32) {
+pub(crate) unsafe extern "C" fn carry_over(n: *mut Notes, current: *const Notes, ids: *const u32, count: u32) {
     // SAFETY: graph_edit.h's contract.
     let (n, current, ids) = unsafe { (&mut *n, &*current, copied(ids, count)) };
     for (&edge, ledger) in &current.edges {
@@ -226,7 +226,7 @@ unsafe extern "C" fn carry_over(n: *mut Notes, current: *const Notes, ids: *cons
     }
     n.listed();
 }
-unsafe extern "C" fn take_notes(n: *mut Notes, facts: *const Facts, current: *const Notes, from: u32, node: u32) {
+pub(crate) unsafe extern "C" fn take_notes(n: *mut Notes, facts: *const Facts, current: *const Notes, from: u32, node: u32) {
     // SAFETY: graph_edit.h's contract.
     let (n, f, current) = unsafe { (&mut *n, &*facts, &*current) };
     for (&edge, ledger) in &current.edges {

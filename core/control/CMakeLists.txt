@@ -5,6 +5,9 @@ add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
+# A scene glide's blend (parts.cpp blendScenes) is not fused into multiply-adds, so it is the same on every platform and the
+# Rust Session, which never fuses unless it says mul_add, matches it bit for bit (RFC 0049 step 4).
+set_source_files_properties(src/parts.cpp PROPERTIES COMPILE_OPTIONS $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
 target_include_directories(oscairn_control SYSTEM PRIVATE third_party)
 target_include_directories(oscairn_control PUBLIC include)
 target_compile_definitions(oscairn_control PRIVATE OSCAIRN_VERSION="${PROJECT_VERSION}") # what a package's requires.oscairn is checked against (RFC 0031)
@@ -44,6 +47,13 @@ target_link_libraries(oscairn-setlists-test PRIVATE oscairn_control)
 target_compile_options(oscairn-setlists-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-setlists COMMAND oscairn-setlists-test $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-setlists PROPERTIES TIMEOUT 60)
+
+# RFC 0049 step 2: the file readers' recorded vectors, which the Rust port replays (rust/tests/files_vectors.rs).
+add_executable(oscairn-files-vectors-test tests/files_vectors.cpp)
+target_include_directories(oscairn-files-vectors-test SYSTEM PRIVATE third_party)
+target_link_libraries(oscairn-files-vectors-test PRIVATE oscairn_control oscairn_local_transport) # writePrivateFile, on Windows
+target_compile_options(oscairn-files-vectors-test PRIVATE "${oscairn_warnings}")
+add_test(NAME control-files-vectors COMMAND oscairn-files-vectors-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
 
 add_executable(oscairn-installed-types-test tests/installed_types.cpp)
 target_link_libraries(oscairn-installed-types-test PRIVATE oscairn_control)
@@ -162,15 +172,41 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_order.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/key.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt")
+endif()
+# tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample fixture, core/CMakeLists.txt).
+set(control_posix_transcripts "")
+set(control_posix_fixtures "")
+if(OSCAIRN_POSIX_HOST)
+    set(control_posix_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/performance_save_assets.txt")
+    set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture>)
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+        list(APPEND control_rust_transcripts ${control_posix_transcripts})
+    endif()
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
-set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
+set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts" ${control_posix_transcripts})
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
+    # With the layout reader it shares with the UI (core/layout/rust), and the JSON reader in it.
     set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked
-        -p oscairn-control --target-dir "${control_cargo_dir}")
+        -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
         COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} build --release --locked
@@ -180,7 +216,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # A fixture plugin for tests/held_removed.rs; not under ThreadSanitizer, where the Rust cannot load it (above).
     set(control_rust_env "")
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
-        set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth>)
+        set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth> OSCAIRN_TEST_EFFECT=$<TARGET_FILE:oscairn_delay>)
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     set_tests_properties(control-rust PROPERTIES TIMEOUT 300)
@@ -195,22 +231,22 @@ if(Python3_Interpreter_FOUND)
     # Each transcript replayed twice: the first run against its recorded answers, the second against the first, audio too.
     add_test(NAME control-replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run
         --driver ${control_replay_driver} --driver ${control_replay_driver}
-        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_replay_transcripts})
+        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_replay_transcripts})
     if(NOT CMAKE_CROSSCOMPILING)
         # --messages: the Rust answers with the C++'s error messages, word for word (#599).
         add_test(NAME control-replay-rust COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_rust_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_transcripts})
         add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
         # The same over sockets: each client a connection of its own to the server of each layer (replay.py run --socket).
         add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> ${control_rust_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_transcripts})
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
-    set_tests_properties(control-replay PROPERTIES TIMEOUT 60)
+    set_tests_properties(control-replay PROPERTIES TIMEOUT 180) # every transcript in one run: 41 s under TSan on main before the controller-input transcripts
 endif()
 
 add_library(oscairn-control-fixture MODULE tests/control_fixture.cpp)
@@ -342,6 +378,18 @@ target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_SAMPLE_TYPES_DIR
 add_test(NAME control-plugin-check-note-effect COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect)
 # A note effect's edit is checked by the notes it sends (here transposed a fourth), as it makes no sound.
 add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect --param 1=5)
+# clap.render: a plugin that renders differently unless told offline (KICK_FIXTURE_RENDER_DRIFT) passes because the check tells it
+# offline, and says so; one with a hard real-time requirement is rendered in real time, and says so.
+add_test(NAME control-plugin-check-render-offline COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-render-offline PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_RENDER_DRIFT=1" PASS_REGULAR_EXPRESSION "render mode: clap.render offline.*render there differs by rms 0 \\(0: identical\\).*PASSED")
+add_test(NAME control-plugin-check-render-hard-realtime COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-render-hard-realtime PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_RENDER_DRIFT=1;KICK_FIXTURE_HARD_REALTIME=1" PASS_REGULAR_EXPRESSION "render mode: real time, as before \\(clap.render says it has a hard real-time requirement\\)")
+# A read-only parameter is an output: one that changes between instances does not fail "every parameter as saved", and is listed.
+add_test(NAME control-plugin-check-read-only COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-read-only PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_READONLY_DRIFT=1" PASS_REGULAR_EXPRESSION "read-only parameter 99 \\(Read only\\) opened again: .*PASSED")
 # RFC 0048's layout files (docs/layout-file.md): a valid FM-like layout passes, and a schema,
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
@@ -401,6 +449,11 @@ add_test(NAME control-plugin-check-state-from-added COMMAND oscairn-plugin-check
     --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
 add_test(NAME control-plugin-check-state-from-added-loud COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-v2_added_loud> org.kick.test.synth synth
     --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
+# A plugin whose notes are random from a seed set at state load: the moved state's first render after loading is compared
+# with the old build's first render after loading, so it passes; a second render would play other levels and fail.
+add_test(NAME control-plugin-check-state-from-note-random COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-v2> org.kick.test.synth synth
+    --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
+set_tests_properties(control-plugin-check-state-from-note-random PROPERTIES TIMEOUT 120 ENVIRONMENT KICK_FIXTURE_NOTE_RANDOM=1)
 set_tests_properties(control-plugin-check-state-from-added PROPERTIES PASS_REGULAR_EXPRESSION "note: the defaults: new parameter 45 \\(Added\\) at its default.*PASSED")
 set_tests_properties(control-plugin-check-state-from-added-loud PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: the defaults: renders the same as 1 within -60 dB")
 # The version is the plugin's own, not a package's: a version it does not have in that build is refused, naming the right one.
@@ -762,10 +815,12 @@ if(NOT OSCAIRN_POSIX_HOST)
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
-    # and the index left open when Python removes the folder (library); the mutation fixture (performance).
+    # and the index left open when Python removes the folder (library); the mutation fixture (performance); the library
+    # cases' scratch paths (files-vectors, #681).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
-        control-plugin-check-audio-effect control-plugin-check-state-from-state control-performance control-library control-recording PROPERTIES DISABLED TRUE)
+        control-plugin-check-audio-effect control-plugin-check-state-from-state control-plugin-check-render-offline control-plugin-check-read-only
+        control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
 endif()
 
 if(WIN32) # RFC 0041: the tests' setenv, unsetenv and popen (tests/win32/unistd.h, found for <unistd.h> and included first)

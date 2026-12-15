@@ -601,21 +601,10 @@ namespace oscairn
         paramTargets_.erase( { source, lane } );
     }
 
-    double Graph::ControlCurve::shape( double value ) const noexcept
-    {
-        const double x = std::clamp( value, 0.0, 1.0 );
-        switch( kind )
-        {
-        case Kind::Linear: break;
-        case Kind::Exponential: return ( std::exp( 4 * x ) - 1 ) / ( std::exp( 4.0 ) - 1 );
-        case Kind::Logarithmic: return std::log1p( ( std::exp( 4.0 ) - 1 ) * x ) / 4;
-        case Kind::SCurve: return x * x * ( 3 - 2 * x );
-        // exp, not pow( 10, y ): clang turns that into exp10 from -O1 up, which rounds differently from pow; the Rust run does the same sum.
-        case Kind::Db: return x > 0 ? std::exp( std::fma( high - low, x, low ) / 20 * std::numbers::ln10 ) : 0;
-        case Kind::Power: return std::pow( x, exponent );
-        }
-        return x;
-    }
+    extern "C" double rust_core_curve_shape( uint8_t kind, double low, double high, double exponent, double value ); // lib.rs
+
+    // The Rust core's: its exp, log1p and pow are its own, not the platform libm's, whose last bit differs (glibc's log1p and macOS's).
+    double Graph::ControlCurve::shape( double value ) const noexcept { return rust_core_curve_shape( uint8_t( kind ), low, high, exponent, value ); }
 
     void Graph::setControlTargets( ControlTargets targets )
     {
@@ -706,7 +695,7 @@ namespace oscairn
         }
     }
 
-    Graph::Plan* Graph::compile(bool ramped) const
+    Graph::Plan* Graph::compile() const
     {
         // What the planner plans over (graph_plan.h): the staged topology and what the plugins say of themselves, with
         // hosts, effect groups, lanes and note routes numbered by first appearance. Kept per thread across compiles, so
@@ -720,7 +709,7 @@ namespace oscairn
             ids.push_back( p );
             return uint32_t( ids.size() - 1 ); };
         auto hostAt = []( uint32_t n ) { return static_cast<const PluginHost*>( hostIds[n] ); };
-        in.ramped = ramped; in.maxFrames = maxFrames_; in.workerGroups = worker::workerGroups(); in.workerRest = uint8_t( worker::workerRest() );
+        in.ramped = false; in.maxFrames = maxFrames_; in.workerGroups = worker::workerGroups(); in.workerRest = uint8_t( worker::workerRest() );
         in.inputChannels = inputChannels_; in.outputChannels = outputChannels_;
         auto ports = []( std::vector<graph_plan::Port>& to, const std::vector<kick::clap::Port>& from ) { to.clear(); for( const auto& p : from ) to.push_back( { p.id, p.channels } ); };
         ports( in.layoutInputs, audioLayout_.inputs ); ports( in.layoutOutputs, audioLayout_.outputs );
@@ -748,7 +737,8 @@ namespace oscairn
                 for( const auto& p : engine->outputPorts() ) n->engineBuses.push_back( p.channels );
                 renders = engine.get();
             }
-            n->lane = id( laneIds, renders->lane() ); n->groupable = renders->groupable(); n->late = renders->oneBlockLate();
+            // A played change's ramp keeps only the nodes it reaches out of plugin groups (graph_edit.h's ramping).
+            n->lane = id( laneIds, renders->lane() ); n->groupable = renders->groupable() && !rust_graph_edits.ramping( routes_, nodeId ); n->late = renders->oneBlockLate();
             n->params.clear();
             if( const auto t = std::lower_bound( targets.begin(), targets.end(), std::pair<NodeId, clap_id>{ nodeId, 0 } ); t != targets.end() && t->first == nodeId )
                 for( const auto& p : node.host->parameters() )
@@ -758,7 +748,7 @@ namespace oscairn
         }
         in.routes.clear();
         const oscairn_graph_route* staged = nullptr;
-        const uint32_t stagedCount = rust_graph_edits.get( routes_, &staged );
+        const uint32_t stagedCount = rust_graph_edits.planned( routes_, &staged ); // with a played change's routes ending
         for( const auto& r : std::span( staged, stagedCount ) ) in.routes.push_back( { { r.from.node, r.from.port, r.from.channel }, { r.to.node, r.to.port, r.to.channel }, r.channels, r.gain, { r.live[0], r.live[1], r.live[2], r.live[3] } } );
         const auto edges = listed( rust_graph_note_edits.connections, notes_ );
         const uint32_t* drainingData = nullptr;
@@ -913,7 +903,23 @@ namespace oscairn
 
     void Graph::commit(bool rampGains)
     {
-        Plan* plan = compile(rampGains); // throws on a cycle, before anything changes
+        // A played change's routes taken out stay a ramp's length at gain 0, from wherever the audio thread is now to
+        // past the block that takes the plan up, so they fade as the gains of routes in both plans do (issue 477).
+        const uint64_t now = frames_.load( std::memory_order_relaxed ), until = now + 2 * uint64_t( maxFrames_ ) + rampFrames();
+        rampGains = rampGains || ( settleAt_ && now < settleAt_ ); // a commit during a played change's ramp carries it on
+        bool ending = rust_graph_edits.end_routes( routes_, rampGains, now, until );
+        Plan* plan = nullptr;
+        try { plan = compile(); } // throws on a cycle, before anything changes
+        catch( const std::runtime_error& )
+        {
+            if( !ending ) throw;
+            rust_graph_edits.end_routes( routes_, false, UINT64_MAX, 0 ); // a route ending closed a cycle: cut instead
+            ending = false;
+            plan = compile();
+        }
+        rust_graph_edits.committed( routes_ );
+        rampGains = rampGains || ending;
+        settleAt_ = rampGains ? until : 0;
         ++plansCompiled_;
         grouped_ = plan->grouped;
         plan->rampGains = rampGains;
@@ -978,7 +984,7 @@ namespace oscairn
                 const bool replacement=!current_?plan->replacementSerial!=0:current_->replacementSerial!=plan->replacementSerial;
                 if( current_ ) {
                     // Retired connections' releases, stranded plugins, taps gone, a played change's gains (the engine core).
-                    rust_core_run_adopt(plan->run.get(),current_->run.get(),plan->rampGains,std::max<uint32_t>(1,uint32_t(sampleRate_*.005)),
+                    rust_core_run_adopt(plan->run.get(),current_->run.get(),plan->rampGains,rampFrames(),
                                             reinterpret_cast<oscairn_midi*>(midiOut_.data()),&midiOutCount_,reinterpret_cast<uint64_t*>(&eventDrops_));
                     retired_.push( current_ );
                 }
@@ -1026,6 +1032,7 @@ namespace oscairn
         const AudioPause::Block block(pause_);
         if(!block){clear();return true;} // setSampleRate is reactivating the plugins
         if(adopt)beginBlock();
+        frames_.store(frames_.load(std::memory_order_relaxed)+frames,std::memory_order_relaxed); // this thread's alone
 
         const bool panicInput=std::exchange(panicInput_,false),panicNotes=std::exchange(panicNotes_,false);
         auto* const listener=listener_.load(std::memory_order_acquire);

@@ -1,0 +1,582 @@
+{
+ "format": "oscairn.layout",
+ "version": 1,
+ "screen": {
+  "mode": "full",
+  "min": {
+   "width": 960,
+   "height": 540
+  }
+ },
+ "pages": [
+  {
+   "id": "osc",
+   "title": "Oscillators",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Oscillator 1"
+    },
+    {
+     "element": "list",
+     "label": "Wave",
+     "parameter": {
+      "id": 40
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tune (cents)",
+     "parameter": {
+      "id": 35
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": {
+      "id": 16
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Pulse Width",
+     "parameter": {
+      "id": 31
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Sync Pitch",
+     "parameter": {
+      "id": 52
+     }
+    },
+    {
+     "element": "knob",
+     "label": "FM Level",
+     "parameter": {
+      "id": 61
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Ring Level",
+     "parameter": {
+      "id": 65
+     }
+    },
+    {
+     "element": "label",
+     "text": "Oscillator 2"
+    },
+    {
+     "element": "list",
+     "label": "Wave",
+     "parameter": {
+      "id": 41
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tune (cents)",
+     "parameter": {
+      "id": 36
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": {
+      "id": 17
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Pulse Width",
+     "parameter": {
+      "id": 32
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Sync Pitch",
+     "parameter": {
+      "id": 53
+     }
+    },
+    {
+     "element": "knob",
+     "label": "FM Level",
+     "parameter": {
+      "id": 62
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Ring Level",
+     "parameter": {
+      "id": 66
+     }
+    },
+    {
+     "element": "label",
+     "text": "Oscillator 3"
+    },
+    {
+     "element": "list",
+     "label": "Wave",
+     "parameter": {
+      "id": 42
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tune (cents)",
+     "parameter": {
+      "id": 37
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Sync Pitch",
+     "parameter": {
+      "id": 54
+     }
+    },
+    {
+     "element": "label",
+     "text": "Noise"
+    },
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": {
+      "id": 63
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Tone",
+     "parameter": {
+      "id": 64
+     }
+    }
+   ]
+  },
+  {
+   "id": "filter",
+   "title": "Filter",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Filter 1"
+    },
+    {
+     "element": "knob",
+     "label": "Cutoff",
+     "parameter": {
+      "id": 18
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Resonance",
+     "parameter": {
+      "id": 20
+     }
+    },
+    {
+     "element": "knob",
+     "label": "EG Depth",
+     "parameter": {
+      "id": 19
+     }
+    },
+    {
+     "element": "knob",
+     "label": "LFO Depth",
+     "parameter": {
+      "id": 33
+     }
+    },
+    {
+     "element": "label",
+     "text": "Filter 2"
+    },
+    {
+     "element": "knob",
+     "label": "Cutoff",
+     "parameter": {
+      "id": 28
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Resonance",
+     "parameter": {
+      "id": 30
+     }
+    },
+    {
+     "element": "knob",
+     "label": "EG Depth",
+     "parameter": {
+      "id": 29
+     }
+    }
+   ]
+  },
+  {
+   "id": "amp",
+   "title": "Amp",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": {
+      "id": 0
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Pan",
+     "parameter": {
+      "id": 1
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Balance",
+     "parameter": {
+      "id": 51
+     }
+    },
+    {
+     "element": "knob",
+     "label": "LFO Depth",
+     "parameter": {
+      "id": 47
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Output Bus",
+     "parameter": {
+      "id": 44
+     }
+    }
+   ]
+  },
+  {
+   "id": "envelopes",
+   "title": "Envelopes",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Filter envelope"
+    },
+    {
+     "element": "knob",
+     "label": "Attack",
+     "parameter": {
+      "id": 21
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay",
+     "parameter": {
+      "id": 22
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Release",
+     "parameter": {
+      "id": 23
+     }
+    },
+    {
+     "element": "label",
+     "text": "Amp envelope"
+    },
+    {
+     "element": "knob",
+     "label": "Attack",
+     "parameter": {
+      "id": 24
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay",
+     "parameter": {
+      "id": 25
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Release",
+     "parameter": {
+      "id": 26
+     }
+    },
+    {
+     "element": "label",
+     "text": "Sync EG depth"
+    },
+    {
+     "element": "knob",
+     "label": "Osc 1",
+     "parameter": {
+      "id": 55
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 2",
+     "parameter": {
+      "id": 56
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 3",
+     "parameter": {
+      "id": 57
+     }
+    }
+   ]
+  },
+  {
+   "id": "lfo",
+   "title": "LFOs",
+   "elements": [
+    {
+     "element": "label",
+     "text": "LFO"
+    },
+    {
+     "element": "knob",
+     "label": "Pitch LFO Speed",
+     "parameter": {
+      "id": 34
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Speed (all)",
+     "parameter": {
+      "id": 46
+     }
+    },
+    {
+     "element": "label",
+     "text": "Pitch depth"
+    },
+    {
+     "element": "knob",
+     "label": "Osc 1",
+     "parameter": {
+      "id": 14
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 2",
+     "parameter": {
+      "id": 15
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 3",
+     "parameter": {
+      "id": 27
+     }
+    },
+    {
+     "element": "label",
+     "text": "Sync LFO depth"
+    },
+    {
+     "element": "knob",
+     "label": "Osc 1",
+     "parameter": {
+      "id": 58
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 2",
+     "parameter": {
+      "id": 59
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Osc 3",
+     "parameter": {
+      "id": 60
+     }
+    }
+   ]
+  },
+  {
+   "id": "unison",
+   "title": "Unison and mod",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Voice"
+    },
+    {
+     "element": "switch",
+     "label": "Mono/Poly",
+     "parameter": {
+      "id": 50
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Portamento Time",
+     "parameter": {
+      "id": 43
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Polyphony Limit",
+     "parameter": {
+      "id": 2
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Pitch (cents)",
+     "parameter": {
+      "id": 45
+     }
+    },
+    {
+     "element": "label",
+     "text": "Unison"
+    },
+    {
+     "element": "stepper",
+     "label": "Detune",
+     "parameter": {
+      "id": 48
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Spread",
+     "parameter": {
+      "id": 49
+     }
+    },
+    {
+     "element": "label",
+     "text": "Knobs"
+    },
+    {
+     "element": "knob",
+     "label": "Knob 1",
+     "parameter": {
+      "id": 3
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 2",
+     "parameter": {
+      "id": 4
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 3",
+     "parameter": {
+      "id": 5
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 4",
+     "parameter": {
+      "id": 6
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 5",
+     "parameter": {
+      "id": 7
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 6",
+     "parameter": {
+      "id": 8
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 7",
+     "parameter": {
+      "id": 9
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 8",
+     "parameter": {
+      "id": 10
+     }
+    },
+    {
+     "element": "label",
+     "text": "Performance"
+    },
+    {
+     "element": "knob",
+     "label": "Ribbon",
+     "parameter": {
+      "id": 11
+     }
+    },
+    {
+     "element": "switch",
+     "label": "Switch 1",
+     "parameter": {
+      "id": 12
+     }
+    },
+    {
+     "element": "switch",
+     "label": "Switch 2",
+     "parameter": {
+      "id": 13
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Foot Controller 2",
+     "parameter": {
+      "id": 38
+     }
+    },
+    {
+     "element": "switch",
+     "label": "Foot Switch",
+     "parameter": {
+      "id": 39
+     }
+    }
+   ]
+  }
+ ]
+}

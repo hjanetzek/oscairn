@@ -3,7 +3,9 @@
 *RFC 0048, "Layout files: a plugin's screen as data". The format here and its schema are
 `docs/layout-file.schema.json`; the reference implementation of the validation is
 `core/control/src/layout.cpp` (`oscairn::layoutError`), called by `oscairn-plugin-check` at install
-(`core/control/tests/plugin_check.cpp`).*
+(`core/control/tests/plugin_check.cpp`). Its Rust port, `core/layout/rust` (`oscairn_layout::check`), refuses the
+same files with the same words, and the UI reads layouts through it (`oscairn_layout::read`), so the UI draws only
+what the check passes.*
 
 A plugin may ship a **layout file**: a declarative description of a screen, stored as data in its
 package, with no code. The Rust UI renders it with the shared components (Oscairn's elements and the
@@ -30,6 +32,44 @@ build folder itself when the build is a directory, or in the folder that holds a
 `oscairn-plugin-check` finds and checks every `*.json` there. A package carries them inside the
 plugin's build, and installs them with it.
 
+A bundle that holds several plugins (one CLAP file with a reverb and a delay, say) gives each plugin
+its own folder, `Layouts/<plugin id>/`, named by the plugin's CLAP id:
+
+```
+effects.clap/
+  Layouts/
+    org.example.reverb/reverb.json     the reverb's layouts only
+    org.example.delay/delay.json       the delay's layouts only
+    shared.json                        every plugin of the bundle without a folder of its own
+```
+
+When a plugin's folder exists, its `*.json` files are that plugin's layouts and apply to it alone;
+the plain `Layouts/*.json` files are not read for it. A plugin without a folder of its own reads the
+plain files, as a bundle of one plugin always does. A plugin id names a folder only when it is one
+safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, not ending in a dot
+(so not dots only), not a Windows device name (`con`, `nul`, `com1` and the like), and not
+`widgets` in any case. A plugin whose id is anything else reads the plain files. An empty folder of
+the plugin's own still counts: the plugin then has no layout and gets the generated editor.
+
+The folder's name must match the id exactly, case included, on every platform: macOS and Windows
+would open `ORG.EXAMPLE.REVERB/` for `org.example.reverb`, a device would not, so the host compares
+names as the folder lists them. A link is never followed: not `Layouts/`, not a plugin's folder,
+not a layout file. A linked one is skipped, so one plugin's folder cannot read another's files.
+
+`widgets` is reserved inside `Layouts/`: widget files ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#packaging))
+sit beside the layouts that use them, in `Layouts/widgets/` for the plain layouts and in
+`Layouts/<plugin id>/widgets/` for a plugin's own. A widget element's `source` is a path under its own
+layout folder's `widgets/` (`widgets/vowel.slint`), of plain names only (no `..`, `.`, empty part,
+`\`, `:`, a name ending in a dot or a space, or a Windows device name), so one plugin's layout cannot
+reach another plugin's widgets or anything outside its folder (`oscairn_layout::widget_file`,
+`oscairn::layoutWidgetFile`).
+
+`oscairn-plugin-check` checks the plugin's own folder (or the plain files). It refuses a link
+anywhere in `Layouts/`, a folder other than `widgets/` whose name cannot be a plugin id, a folder
+that is the plugin's id but for case, and a `widgets/` folder in any other case. It warns about a
+folder named for an id the bundle does not have, since its files are never read. The lookup is
+`oscairn_layout::folder` and `oscairn_layout::files` in Rust and `oscairn::layoutFolder` in C++.
+
 The host uses the same format for a page of its own: the PART page of Part Edit (#531) is
 `ui/layouts/part.json`, read against the part's settings as parameters (module `Part`, referred to
 by id, the key and velocity ranges by their fields of zone 1; `ui/src/part/page.rs`) and checked
@@ -41,7 +81,7 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
 ```json
 {
   "format": "oscairn.layout",              // required, exactly this
-  "version": 1,                             // required, exactly 1
+  "version": 2,                             // required: 1, or 2 for nested pages and `tabs`
   "screen": {
     "mode": "full",                         // required: a screen mode the RFC defines ("full" or "compact")
     "min": { "width": 960, "height": 560 }, // required: the smallest screen this file is for
@@ -49,7 +89,8 @@ flush to the pane's edges: joined cells sharing its width, the selected one fill
   },
   "logo": "ui/fm.png",                      // optional: a path to an image in the package
   "palette": { "accent": "#d2e026" },       // optional colors, within the theme's rules
-  "pages": [ /* at least one */ ]
+  "tabs": { "levels": [ /* at most three */ ] }, // optional, version 2: where each level of pages puts its tabs
+  "pages": [ /* one to 16 */ ]
 }
 ```
 
@@ -70,6 +111,46 @@ element's `source` are paths within the plugin's package.
 
 `id` and `title` name the page for the host (a page is a tab: one page shows at a time); `elements`
 is the page's contents. A page has no other field: a visibility rule belongs on an element.
+
+In a version 2 file (RFC 0051; a version 1 file has pages of elements only, and still reads) a
+page may hold `pages` in place of `elements`: a second level, the page's tabs, and those may hold
+`pages` too, a third (the tabs of a tab). At most three levels, and one to 16 pages in each list, so
+a page stays at most three presses away. A page has `elements` or `pages`, never both. Tables,
+details and their visibility rules are a page of elements' own, at whatever level it is.
+
+```json
+"pages": [
+  { "id": "osc", "title": "Oscillators", "pages": [
+      { "id": "osc1", "title": "Osc 1", "elements": [ /* ... */ ] },
+      { "id": "osc2", "title": "Osc 2", "elements": [ /* ... */ ] } ] },
+  { "id": "fx", "title": "Effects", "elements": [ /* ... */ ] }
+]
+```
+
+### Tabs
+
+```json
+"tabs": { "levels": [ { "placement": "left" }, { "placement": "bottom" } ] }
+```
+
+The `tabs` block is version 2's. Nothing in it is required: a file without it, or a level without a `placement`, gets the host's
+placement, which follows the person's Tab placement setting (Settings, Appearance) and otherwise the
+screen (along the bottom in Part Edit's pane; strips on top or rails at the left, whichever leaves the
+controls more room, elsewhere). `levels` names the levels in order, the first the pages: at most
+three, and no more than the file's pages have. A level's `placement` is `top`, `bottom`, `left`,
+`right` or `host`, and a layout that places a level itself takes it over the person's setting
+(RFC 0051). `host` means the screen's choice for the first level and, for a level under it, the
+side the level over it went to. Levels may be on different sides (pages at the left, their tabs
+along the bottom); two levels on one side stack, the first outermost. A placed level that does not
+fit the surface (a rail where a rail would be narrower than the theme's, or levels that would leave
+the controls less than half the screen across) is placed by the host instead, with no message. A file
+says where the tabs go, never how they look: the strips and rails are the host's one tab style,
+themed.
+
+Without touch every level is reached as the others are: the dial reads the rows on top and at the
+left before the controls and those along the bottom and at the right after them; an arrow off the
+controls' edge goes to the row on that side; a press opens the tab under the cursor; the page keys
+step through every page of elements in order.
 
 **How placed controls are drawn.** The rows of cells run down to the last one a page uses, each as high
 as the controls on it need, and share the height left: a row of drawbars or upright sliders all of its
@@ -216,11 +297,15 @@ and a `patch` page only.
 For each `Layouts/*.json`, `oscairn-plugin-check` refuses the plugin with a `FAIL:` naming the file,
 the JSON path and the problem, when:
 
-- the file is not JSON, its root is not an object, `format` is not `"oscairn.layout"`, or `version` is
-  not `1`;
+- the file is not JSON, its root is not an object, `format` is not `"oscairn.layout"`, `version` is
+  not `1` or `2`, or a version 1 file has a `tabs` block or nested pages;
 - `screen` is missing, `screen.mode` is not `full` or `compact`, or `screen.min` has a `width` or
   `height` below one;
-- `pages` is empty or missing, or a page has no `elements`;
+- `pages` is empty or missing or holds more than 16 pages, a page has no `elements`, a page has both
+  `elements` and `pages`, or a page of the third level has `pages` (a fourth level);
+- `tabs` has a field other than `levels`, a level has a field other than `placement`, a `placement` is
+  not `top`, `bottom`, `left`, `right` or `host`, or `levels` has more than three entries or more than
+  the file's pages have levels;
 - an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `button`, `range`,
   `label`, `image`, `table`, `detail`, `view`;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an

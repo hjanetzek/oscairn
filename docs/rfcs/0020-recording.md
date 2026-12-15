@@ -91,8 +91,8 @@ place for it:
   knowing the Session's wires and the part's level, pan, mute and solo, which live in the
   Session, not in any node. A recorder plugin would need a wire from every tapped point,
   and those wires would show in Routing and change the graph.
-- **Plugins run sandboxed** in workers ([RFC 0010](0010-plugin-worker-isolation.md#limits-and-sandboxing))
-  with only their own data folder writable, and ask the host for assets. A recorder must
+- **Plugins are to run sandboxed** in workers ([RFC 0010](0010-plugin-worker-isolation.md#limits-and-sandboxing);
+  not yet, [#648](https://github.com/oscairn/oscairn/issues/648)) with only their own data folder writable, and ask the host for assets. A recorder must
   write to the user's Recordings folder and to SD cards and USB drives.
 - **Retroactive capture should always be running** without being in the Performance.
 - **Apps are not plugins.** A groovebox screen or a recorder app talks to the engine
@@ -754,7 +754,7 @@ over the control socket, with no audio device:
 ## Ruled out
 
 - **Recording as a plugin node as the platform's path.** It would need wires from every tap,
-  could not see a part's fader, and runs sandboxed. Third-party recorder plugins remain
+  could not see a part's fader, and will run sandboxed. Third-party recorder plugins remain
   possible.
 - **File I/O, locks or allocation on the audio thread,** including opening files at record
   start.

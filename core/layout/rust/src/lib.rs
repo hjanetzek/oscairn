@@ -1,0 +1,1271 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The oscairn.layout file format (docs/layout-file.md, docs/layout-file.schema.json): a plugin's screen as versioned
+//! data, one file per screen mode (RFC 0048, "Layout files"). One reader for both workspaces: `check` is the plugin
+//! check's (a port of core/control/src/layout.cpp's `layoutError`, function by function, its refusals and messages the
+//! same), and `read` is what the UI draws (ui/src/plugin_layout.rs), built only from a file `check` passes.
+//!
+//! Drawn: pages; `label` (a heading over the controls after it, or at its cells with a `place`); `knob`, `slider`,
+//! `drawbar`, `switch`, `list`, `stepper`, `range` and `button` (the tile's control); `table` (a heading per row, its
+//! columns' parameters under it); `detail` (its controls bound to the selected row of its table); `view` (the
+//! parameters of a rich view: `fm`, `envelope`, `keymap`); `visible` rules by a parameter's value or a table's row;
+//! `widget` (format version 2, RFC 0051): a `.slint` file under its layout folder's `widgets/` that the UI's widget
+//! runtime draws (ui/src/widgets.rs), and its `fallback`, a control, label or view drawn in its place until then and
+//! wherever it cannot be. shortcut: layout.cpp does not know `widget` yet (step 5, #625): the plugin check refuses it.
+//! shortcut: `waveform`, `image`, `logo` and `palette` are not drawn yet, nor a detail's elements other than controls; #430 lists them.
+
+pub mod json;
+
+use json::Value;
+use std::collections::HashMap;
+
+/// A parameter as the reader needs it: what `params.list` gives (docs/control-protocol.md), its oscairn.ui `field` by
+/// name ("" for none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Param {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub field: String,
+    pub index: u64,
+    pub stepped: bool,
+    pub view: u64,
+}
+
+/// One layout file read against a plugin's parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// `full` or `compact`.
+    pub mode: String,
+    pub min: (f32, f32),
+    /// The cells `place` counts in: columns and rows (12 by 8 when the file gives none).
+    pub grid: (u32, u32),
+    pub pages: Vec<LayoutPage>,
+    /// The `tabs` block's placement of each level (format version 2, RFC 0051 step 3): -1 the host's, 0 top, 1 left,
+    /// 2 bottom, 3 right (the numbers the UI's TabPages draws by).
+    pub places: [i32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPage {
+    pub title: String,
+    /// The headings placed at their cells (`label` elements with a `place`), with the nested page they are on.
+    pub labels: Vec<(String, Place, Option<usize>)>,
+    /// The page's nested pages (version 2): the pages of elements under it in order, and, where there is a third level,
+    /// the second level's names with their range of those.
+    pub tabs: Vec<String>,
+    pub groups: Vec<(String, std::ops::Range<usize>)>,
+    /// In order: the heading it sits under, the parameter (an index into the editor's), the control the element
+    /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
+    /// must have).
+    pub items: Vec<Item>,
+    /// The `widget` elements (format version 2, RFC 0051), each with the fallback drawn in its place until it is ready,
+    /// or for good where it cannot be.
+    pub widgets: Vec<Widget>,
+}
+
+/// A `widget` element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget {
+    /// The file, relative to its layout folder (`widgets/...`, `widget_file`'s rule).
+    pub source: String,
+    pub component: String,
+    /// The widget API version it was written for.
+    pub api: u32,
+    /// Its bound parameters, in order: the widget's `values[0]`, `values[1]`...
+    pub params: Vec<usize>,
+    /// The `data` feeds it names.
+    pub data: Vec<String>,
+    pub place: Place,
+    /// The fallback's items and placed headings on the page (`items[...]`, `labels[...]`).
+    pub items: std::ops::Range<usize>,
+    pub labels: std::ops::Range<usize>,
+    /// The nested page it is on (an index into its page's `tabs`); None on a page of elements.
+    pub tab: Option<usize>,
+}
+
+/// The most parameters a widget binds (RFC 0051, the widget element).
+pub const WIDGET_PARAMS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub heading: String,
+    pub param: usize,
+    /// A `range`'s high end: the second parameter of its pair.
+    pub high: Option<usize>,
+    pub widget: &'static str,
+    pub visible: Option<(usize, f64)>,
+    /// A table's selection rule: shown only while the selected row of the table (its `id`) is one of these.
+    pub rows: Option<(String, Vec<u64>)>,
+    /// The table row a column's parameter is of: the cursor on it selects the row.
+    pub table: Option<(String, u64)>,
+    /// A `detail`'s control: shown only while this row of the table (its `id`) is the selected one.
+    pub detail: Option<(String, u64)>,
+    /// The element's own `label`: the tile's name in place of the parameter's.
+    pub label: Option<String>,
+    /// Its `place`, whole cells from the top left.
+    pub place: Option<Place>,
+    /// A `button`'s text, its `label` as given (empty: the icon alone); None, its value's text.
+    pub text: Option<String>,
+    /// A `button`'s icon (`ICONS`' place from 1; 0 none).
+    pub icon: i32,
+    /// The nested page it is on (an index into its page's `tabs`); None on a page of elements.
+    pub tab: Option<usize>,
+}
+
+/// The icons a `button` may name (docs/layout-file.md), in the order the widgets draw them from 1.
+pub const ICONS: [&str; 2] = ["power", "edit"];
+
+/// A `tabs` level's placements, and the numbers `Layout::places` gives them (-1 the host's).
+const PLACES: [(&str, i32); 5] = [("top", 0), ("bottom", 2), ("left", 1), ("right", 3), ("host", -1)];
+
+/// The most pages in one list of them, and the most levels.
+const MOST_PAGES: usize = 16;
+const LEVELS: usize = 3;
+
+/// The rich views a `view` may name.
+const VIEWS: [&str; 4] = ["fm", "envelope", "keymap", "waveform"];
+
+/// The most controls a layout draws: a table repeating one parameter over many rows, or many views of many
+/// parameters, is refused by `read` rather than drawn out of memory.
+pub const MAX_ITEMS: usize = 65536;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The layout a screen of `width` by `height` shows: the first mode whose `min` fits, full before compact (RFC 0048
+/// "The pick"); None (the generated editor) when none fits.
+pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
+    ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height))
+}
+
+/// The folder inside a layout folder that holds its layouts' widget files (RFC 0051): reserved, never a plugin id's.
+pub const WIDGETS: &str = "widgets";
+
+/// Whether a name is one path part every platform reads the same: not empty, no `\\`, `:` or NUL, not ending in a dot or
+/// a space (Windows drops them, so `.. ` would be `..`), and not a Windows device name (`con`, `nul.txt`, `COM1`).
+fn plain_name(p: &str) -> bool {
+    const DEVICES: [&str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+    let stem = p.split('.').next().unwrap_or_default().trim_end();
+    !p.is_empty() && !p.contains(['\\', ':', '\0']) && !p.ends_with(['.', ' ']) && !DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+}
+
+/// Whether a plugin id can name its own layout folder, `Layouts/<id>/`: ASCII letters, digits, `.`, `-` and `_`, 1 to 128
+/// bytes, a plain name (so not dots only, nor ending in a dot), and not `widgets` in any case, the plain layouts' widget
+/// folder (a plugin's id is outside input; no separator or `..` reaches the path). layout.cpp's `layoutFolderName` is the
+/// same rule.
+pub fn folder_name_ok(id: &str) -> bool {
+    !id.eq_ignore_ascii_case(WIDGETS) && (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && plain_name(id)
+}
+
+/// The `Layouts/` folder beside a build: in the build folder, or in the folder holding a build file.
+fn layouts(build: &std::path::Path) -> std::path::PathBuf {
+    if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts")
+}
+
+/// The folder a plugin's layout files are read from (docs/layout-file.md "Where the files live"): `Layouts/<id>/` beside
+/// the build when the bundle has a folder of exactly that name (compared as listed, so a case-insensitive file system
+/// matches as a device's does) that is not a link, else the plain `Layouts/`, the files every plugin of the bundle without
+/// its own folder shares. layout.cpp's `layoutFolder` is the same lookup.
+pub fn folder(build: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let layouts = layouts(build);
+    let own = folder_name_ok(id)
+        && std::fs::read_dir(&layouts).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name() == id && e.file_type().is_ok_and(|t| t.is_dir()))));
+    if own {
+        layouts.join(id)
+    } else {
+        layouts
+    }
+}
+
+/// A plugin's layout files, by name: the `*.json` files in `folder`'s answer. A link is never followed, neither as
+/// `Layouts/` nor as a file, so one plugin's folder cannot read another's (or anything else's) files.
+pub fn files(build: &std::path::Path, id: &str) -> Vec<std::path::PathBuf> {
+    if !std::fs::symlink_metadata(layouts(build)).is_ok_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let Ok(read) = std::fs::read_dir(folder(build, id)) else { return vec![] };
+    let mut paths: Vec<_> = read.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    paths.sort();
+    paths
+}
+
+/// The file a widget element's `source` names, within the folder of the layout that uses it (`folder`'s answer): a
+/// relative path under that folder's `widgets/`, of plain names only, so a layout reaches its own widgets and never
+/// another plugin's folder or anything outside. None: the source is refused. layout.cpp's `layoutWidgetFile` is the same.
+/// shortcut: links inside widgets/ are the widget loader's to refuse (#693), as `files` does for layouts.
+pub fn widget_file(folder: &std::path::Path, source: &str) -> Option<std::path::PathBuf> {
+    let mut parts = source.split('/');
+    (parts.next() == Some(WIDGETS) && source.split('/').all(plain_name) && parts.next().is_some()).then(|| folder.join(source))
+}
+
+impl Layout {
+    /// Whether a page's (and nested page's) parameter under a heading is shown: every element of it there whose rules hold
+    /// keeps it (`selected` is a table's selected row by its id).
+    pub fn shown(&self, page: usize, tab: Option<usize>, heading: &str, param: usize, value: &dyn Fn(usize) -> f64, selected: &dyn Fn(&str) -> u64) -> bool {
+        self.pages.get(page).is_none_or(|p| {
+            p.items.iter().filter(|i| i.param == param && i.heading == heading && i.tab == tab).any(|i| {
+                i.visible.is_none_or(|(q, v)| value(q) == v)
+                    && i.rows.as_ref().is_none_or(|(t, rows)| rows.contains(&selected(t)))
+                    && i.detail.as_ref().is_none_or(|(t, row)| selected(t) == *row)
+            })
+        })
+    }
+
+    /// Whether a parameter's value decides what a page shows.
+    pub fn watches(&self, param: usize) -> bool {
+        self.pages.iter().flat_map(|p| &p.items).any(|i| i.visible.is_some_and(|(q, _)| q == param))
+    }
+}
+
+/// oscairn.ui's view fields by name (control.h's fieldName), as a reference's `field` names them.
+fn is_field(name: &str) -> bool {
+    const NAMED: [&str; 24] = [
+        "delay",
+        "attack",
+        "hold",
+        "decay",
+        "sustain",
+        "release",
+        "keyLow",
+        "keyHigh",
+        "velocityLow",
+        "velocityHigh",
+        "breakpoint",
+        "leftDepth",
+        "rightDepth",
+        "leftCurve",
+        "rightCurve",
+        "velocityDepth",
+        "velocityCurve",
+        "algorithm",
+        "feedback",
+        "operatorLevel",
+        "ratio",
+        "fine",
+        "detune",
+        "fixed",
+    ];
+    let numbered = |prefix: &str, low: u8, high: u8| {
+        name.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes().first().is_some_and(|d| (b'0' + low..=b'0' + high).contains(d)))
+    };
+    NAMED.contains(&name) || numbered("level", 0, 8) || numbered("time", 1, 8) || numbered("rate", 1, 8)
+}
+
+/// A key or velocity map field (the keymap view's): ui/src/views.rs' is_map_field.
+pub fn is_map_field(field: &str) -> bool {
+    matches!(
+        field,
+        "keyLow"
+            | "keyHigh"
+            | "velocityLow"
+            | "velocityHigh"
+            | "breakpoint"
+            | "leftDepth"
+            | "rightDepth"
+            | "leftCurve"
+            | "rightCurve"
+            | "velocityDepth"
+            | "velocityCurve"
+    )
+}
+
+/// An envelope's field (the envelope view's): ui/src/grid.rs' is_envelope.
+pub fn is_envelope(field: &str) -> bool {
+    matches!(field, "delay" | "attack" | "hold" | "decay" | "sustain" | "release")
+        || ["level", "time", "rate"].iter().any(|k| field.strip_prefix(k).is_some_and(|n| n.parse::<u8>().is_ok()))
+}
+
+// ---- the check: layout.cpp, function by function
+
+type Check<T = ()> = Result<T, String>;
+
+fn problem(file: &str, path: &str, what: &str) -> String {
+    format!("{file}{path} {what}")
+}
+fn missing(file: &str, path: &str, key: &str) -> String {
+    problem(file, path, &format!("needs a \"{key}\""))
+}
+
+/// A JSON string member, or the problem with {file}{path}.
+fn string_member<'a>(obj: &'a Value, key: &str, file: &str, path: &str) -> Check<&'a str> {
+    let v = obj.member(key).ok_or_else(|| missing(file, path, key))?;
+    let Value::String(s) = v else { return Err(problem(file, path, &format!("\"{key}\" is not a string"))) };
+    if s.len() > 256 {
+        return Err(problem(file, path, &format!("\"{key}\" is too long")));
+    }
+    Ok(s)
+}
+
+/// strtod over a JSON number's text: Rust's parse is correctly rounded as strtod is.
+fn number(text: &str) -> f64 {
+    text.parse().unwrap_or(0.)
+}
+
+fn number_member(obj: &Value, key: &str, file: &str, path: &str) -> Check<f64> {
+    match obj.member(key) {
+        None => Err(missing(file, path, key)),
+        Some(Value::Number(n)) => Ok(number(n)),
+        Some(_) => Err(problem(file, path, &format!("\"{key}\" is not a number"))),
+    }
+}
+
+/// strtoll in base 10: leading white space, a sign, digits, saturating; with how much it took (none when no digits).
+fn strtoll(s: &str) -> (i64, usize) {
+    let b = s.as_bytes();
+    let mut at = b.iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')).count();
+    let negative = b.get(at) == Some(&b'-');
+    if matches!(b.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let digits = b.get(at..).unwrap_or_default().iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return (0, 0);
+    }
+    let mut n: i64 = 0;
+    let mut over = false;
+    for d in b.get(at..at + digits).unwrap_or_default() {
+        let d = i64::from(d - b'0');
+        match n.checked_mul(10).and_then(|n| if negative { n.checked_sub(d) } else { n.checked_add(d) }) {
+            Some(v) => n = v,
+            None => over = true,
+        }
+    }
+    if over {
+        n = if negative { i64::MIN } else { i64::MAX };
+    }
+    (n, at + digits)
+}
+
+/// The format is strict: a field it does not define is refused, so a typo is never silently ignored by the renderer.
+fn only_keys(obj: &Value, allowed: &[&str], file: &str, path: &str) -> Check {
+    if let Value::Object(members) = obj {
+        if let Some((name, _)) = members.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
+            return Err(problem(file, &format!("{path}/{name}"), "is a field the format does not define"));
+        }
+    }
+    Ok(())
+}
+
+/// The grid `place` is in cells of: screen.grid, 12 columns by 8 rows when a file gives none.
+#[derive(Clone, Copy)]
+struct Grid {
+    columns: i64,
+    rows: i64,
+}
+
+/// A whole-number member of obj, or the problem. The C++ casts the double to long long, which saturates on the arm64
+/// builds; Rust's cast saturates the same way.
+fn whole_member(obj: &Value, key: &str, file: &str, path: &str) -> Check<i64> {
+    let d = number_member(obj, key, file, path)?;
+    if d != (d as i64) as f64 {
+        return Err(problem(file, &format!("{path}/{key}"), "is not a whole number"));
+    }
+    Ok(d as i64)
+}
+
+/// An element's `place`: x, y, w, h in grid cells, inside the grid.
+fn place(v: Option<&Value>, file: &str, path: &str, grid: Grid) -> Check<Option<Place>> {
+    let Some(v) = v else { return Ok(None) };
+    if !matches!(v, Value::Object(_)) {
+        return Err(problem(file, path, "is not an object"));
+    }
+    only_keys(v, &["x", "y", "w", "h"], file, path)?;
+    let x = whole_member(v, "x", file, path)?;
+    let y = whole_member(v, "y", file, path)?;
+    let w = whole_member(v, "w", file, path)?;
+    let h = whole_member(v, "h", file, path)?;
+    if x < 0 || y < 0 || w < 1 || h < 1 {
+        return Err(problem(file, path, "needs x and y of zero or more, w and h of one or more"));
+    }
+    // The C++ adds without a check: a sum past the long long's range wraps and passes there; here it does not fit.
+    let past = |a: i64, b: i64, limit: i64| a.checked_add(b).is_none_or(|s| s > limit);
+    if past(x, w, grid.columns) || past(y, h, grid.rows) {
+        return Err(problem(file, path, &format!("does not fit the screen's grid ({} by {} cells)", grid.columns, grid.rows)));
+    }
+    // Inside a grid of at most 64 by 64 cells.
+    let cell = |n: i64| u32::try_from(n).unwrap_or(0);
+    Ok(Some(Place { x: cell(x), y: cell(y), w: cell(w), h: cell(h) }))
+}
+
+/// A parameter reference: module (a module path), field (an oscairn.ui field name or "" for a plain parameter) and
+/// index (an integer, or "{i}" in a table's column or a detail). Or {"id": N}, the plugin's CLAP parameter id alone:
+/// the way to tell apart plain parameters that share a module.
+#[derive(Clone, Default)]
+struct Ref {
+    module: String,
+    field: String,
+    index: String,
+    id: Option<u32>,
+}
+
+impl Ref {
+    /// Whether the row it is resolved for changes what it names.
+    fn by_row(&self) -> bool {
+        self.id.is_none() && [&self.module, &self.field, &self.index].iter().any(|s| s.contains("{i}"))
+    }
+}
+
+fn reference(v: Option<&Value>, file: &str, path: &str) -> Check<Ref> {
+    let Some(v @ Value::Object(_)) = v else { return Err(problem(file, path, "parameter reference is not an object")) };
+    let mut out = Ref::default();
+    if v.member("id").is_some() {
+        only_keys(v, &["id"], file, path)?;
+        let n = whole_member(v, "id", file, path)?;
+        out.id = Some(u32::try_from(n).map_err(|_| problem(file, path, "\"id\" is not a parameter id"))?);
+        return Ok(out);
+    }
+    only_keys(v, &["module", "field", "index"], file, path)?;
+    out.module = string_member(v, "module", file, path)?.to_owned();
+    out.index = match v.member("index") {
+        None => return Err(missing(file, path, "index")),
+        Some(Value::Number(n) | Value::String(n)) => n.clone(),
+        Some(_) => return Err(problem(file, path, "\"index\" is not a number or \"{i}\"")),
+    };
+    match v.member("field") {
+        Some(Value::String(f)) => out.field = f.clone(),
+        Some(_) => return Err(problem(file, path, "\"field\" is not a string")),
+        None => {}
+    }
+    Ok(out)
+}
+
+/// One reference, either concrete (`row` none) or the `row`-th of a table or detail: "{i}" in the reference is
+/// replaced by `row`, then it must resolve to the one parameter the plugin declares with the same module, field and
+/// index. The parameter's place in `ps` when it does.
+fn resolve(r: &Ref, row: Option<i64>, file: &str, path: &str, ps: &[Param]) -> Check<usize> {
+    if let Some(id) = r.id {
+        return ps.iter().position(|p| p.id == id).ok_or_else(|| problem(file, path, &format!("resolves to no parameter with id {id}")));
+    }
+    let own = |s: &str| -> Check<String> {
+        if !s.contains("{i}") {
+            return Ok(s.to_owned());
+        }
+        let row = row.ok_or_else(|| problem(file, path, "uses {i} where no table row or detail selection is bound"))?;
+        Ok(s.replace("{i}", &row.to_string()))
+    };
+    let (module, field, index) = (own(&r.module)?, own(&r.field)?, own(&r.index)?);
+    let (idx, took) = strtoll(&index);
+    if took != index.len() || idx < 0 {
+        return Err(problem(file, path, "\"index\" is not a whole number"));
+    }
+    if !field.is_empty() && !is_field(&field) {
+        return Err(problem(file, path, &format!("\"field\" \"{field}\" is not an oscairn.ui field")));
+    }
+    let found: Vec<usize> =
+        (0..ps.len()).filter(|&i| ps.get(i).is_some_and(|p| p.module == module && p.field == field && i64::try_from(p.index) == Ok(idx))).collect();
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(problem(file, path, &format!("resolves to no parameter \"{module}\"/{}/{idx}", if field.is_empty() { "plain" } else { &field }))),
+        many => {
+            let names: Vec<String> = many.iter().filter_map(|&i| ps.get(i)).map(|p| format!("\"{}\" (id {})", p.name, p.id)).collect();
+            Err(problem(file, path, &format!("matches {} parameters, {}; refer to one by {{\"id\": N}}", many.len(), names.join(", "))))
+        }
+    }
+}
+
+/// A range's ends are of one kind: a key's with a key's, a velocity's with a velocity's, and anything else with
+/// anything else (a key's 0 to 127 and a velocity's 1 to 127 look alike, but name different things).
+fn kind_of(p: &Param) -> u8 {
+    match p.field.as_str() {
+        "keyLow" | "keyHigh" => 1,
+        "velocityLow" | "velocityHigh" => 2,
+        _ => 0,
+    }
+}
+
+/// A page's tables: id, row count (as the C++'s first pass reads it).
+type Tables = Vec<(String, i64)>;
+
+/// A visibility rule, one of two forms: a parameter's value (`parameter`, `value`), or the selected row of one of the
+/// page's tables (`table`, `rows`: the row numbers it shows for).
+fn visible(v: Option<&Value>, file: &str, path: &str, ps: &[Param], tables: &Tables) -> Check {
+    let Some(v) = v else { return Ok(()) };
+    if !matches!(v, Value::Object(_)) {
+        return Err(problem(file, path, "visibility rule is not an object"));
+    }
+    if v.member("table").is_some() {
+        only_keys(v, &["table", "rows"], file, path)?;
+        let id = string_member(v, "table", file, path)?;
+        let (_, count) =
+            tables.iter().find(|t| t.0 == id).ok_or_else(|| problem(file, &format!("{path}/table"), &format!("points to no table on the page: \"{id}\"")))?;
+        let Some(Value::Array(rows)) = v.member("rows").filter(|r| matches!(r, Value::Array(a) if !a.is_empty())) else {
+            return Err(missing(file, path, "rows"));
+        };
+        for (n, r) in rows.iter().enumerate() {
+            let row = match r {
+                Value::Number(text) => Some(strtoll(text)).filter(|&(_, took)| took == text.len()).map(|(row, _)| row),
+                _ => None,
+            };
+            if !row.is_some_and(|row| (1..=*count).contains(&row)) {
+                return Err(problem(file, &format!("{path}/rows/{n}"), &format!("is not a row of table \"{id}\" (1 to {count})")));
+            }
+        }
+        return Ok(());
+    }
+    only_keys(v, &["parameter", "value"], file, path)?;
+    let r = reference(v.member("parameter"), file, &format!("{path}/parameter"))?;
+    resolve(&r, None, file, &format!("{path}/parameter"), ps)?;
+    if !matches!(v.member("value"), Some(Value::Number(_))) {
+        return Err(missing(file, path, "value"));
+    }
+    Ok(())
+}
+
+const CONTROLS: [&str; 7] = ["knob", "slider", "drawbar", "switch", "list", "stepper", "button"];
+
+/// The walk's state: the parameters, the page's tables, the grid, and each detail's answer once worked out (a detail
+/// inside a detail checks the same for every row of the outer one, so it is checked once).
+struct Walk<'a> {
+    /// A version 2 file: it may have widgets.
+    two: bool,
+    file: &'a str,
+    ps: &'a [Param],
+    tables: Tables,
+    grid: Grid,
+    details: HashMap<*const Value, Check>,
+}
+
+impl Walk<'_> {
+    /// A page's elements. `rows` is none for a page proper and set to a row while walking a table's or a detail's
+    /// children, so "{i}" expands to it.
+    fn elements(&mut self, list: &Value, path: &str, rows: Option<i64>) -> Check {
+        let file = self.file;
+        let Value::Array(raw) = list else { return Err(problem(file, path, "is not an array of elements")) };
+        // A page proper: learn every table's id and row count first, so a detail's {i} can spell its range wherever
+        // the detail comes.
+        if rows.is_none() {
+            for (i, e) in raw.iter().enumerate() {
+                let here = format!("{path}/{i}");
+                if string_member(e, "element", file, &here).ok() != Some("table") {
+                    continue;
+                }
+                let Ok(id) = string_member(e, "id", file, &here) else { continue }; // no detail can point to it
+                let Some(Value::Number(n)) = e.member("rows") else { return Err(missing(file, &here, "rows")) };
+                let count = strtoll(n).0;
+                if count < 1 {
+                    return Err(problem(file, &here, "\"rows\" is not a whole number of rows"));
+                }
+                if self.tables.iter().any(|t| t.0 == id) {
+                    return Err(problem(file, &here, &format!("uses id \"{id}\" twice")));
+                }
+                self.tables.push((id.to_owned(), count));
+            }
+        }
+        for (i, el) in raw.iter().enumerate() {
+            let here = format!("{path}/{i}");
+            let kind = string_member(el, "element", file, &here)?;
+            let mut allowed = vec!["element", "label", "id", "place", "visible"];
+            match kind {
+                "knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" => allowed.push("parameter"),
+                "button" => allowed.extend(["parameter", "icon"]),
+                "range" => allowed.extend(["parameter", "high"]),
+                "label" => allowed.push("text"),
+                "image" => allowed.push("source"),
+                "view" => allowed.push("name"),
+                "table" => allowed.extend(["rows", "columns"]),
+                "detail" => allowed.extend(["from", "elements"]),
+                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "data", "fallback"]),
+                "widget" => return Err(problem(file, &here, "is a widget, which needs format version 2")),
+                _ => return Err(problem(file, &here, &format!("has an element type the format does not know: \"{kind}\""))),
+            }
+            if let Value::Object(members) = el {
+                if let Some((name, _)) = members.iter().find(|(name, _)| !allowed.contains(&name.as_str())) {
+                    return Err(problem(file, &format!("{here}/{name}"), &format!("is a field the format does not define for a {kind}")));
+                }
+            }
+            place(el.member("place"), file, &format!("{here}/place"), self.grid)?;
+            visible(el.member("visible"), file, &format!("{here}/visible"), self.ps, &self.tables)?;
+            match kind {
+                "table" => {
+                    // A table's rows is a whole number of one or more, here as in the page's first pass: a table inside
+                    // a detail is checked the same way, and a missing "rows" is refused by name.
+                    let count = whole_member(el, "rows", file, &here)?;
+                    if count < 1 {
+                        return Err(problem(file, &here, "\"rows\" is not a whole number of rows"));
+                    }
+                    let Some(Value::Array(columns)) = el.member("columns") else { return Err(missing(file, &here, "columns")) };
+                    for (c, col) in columns.iter().enumerate() {
+                        let col_path = format!("{here}/columns/{c}");
+                        if !matches!(col, Value::Object(_)) {
+                            return Err(problem(file, &col_path, "is not an object"));
+                        }
+                        only_keys(col, &["label", "parameter"], file, &col_path)?;
+                        let at = format!("{col_path}/parameter");
+                        let r = reference(col.member("parameter"), file, &at)?;
+                        // Each row the C++ resolves: without {i} every row names the same parameter, so one does; with
+                        // it each row a different one, so past one more row than there are parameters a row fails.
+                        let last = if r.by_row() { count.min(i64::try_from(self.ps.len()).unwrap_or(i64::MAX).saturating_add(1)) } else { 1 };
+                        for k in 1..=last {
+                            resolve(&r, Some(k), file, &at, self.ps)?;
+                        }
+                    }
+                }
+                "detail" => {
+                    let key: *const Value = el;
+                    let answer = match self.details.get(&key) {
+                        Some(answer) => answer.clone(),
+                        None => {
+                            let answer = self.detail(el, &here);
+                            self.details.insert(key, answer.clone());
+                            answer
+                        }
+                    };
+                    answer?;
+                }
+                "knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" | "button" => {
+                    let at = format!("{here}/parameter");
+                    let r = reference(el.member("parameter"), file, &at)?;
+                    let p = resolve(&r, rows, file, &at, self.ps)?;
+                    if (kind == "stepper" || kind == "button") && !self.ps.get(p).is_some_and(|p| p.stepped) {
+                        return Err(problem(file, &here, &format!("a {kind} needs a whole-number parameter")));
+                    }
+                    if kind == "button" && el.member("icon").is_some() {
+                        // The icons the host draws for a button (ICONS).
+                        let name = string_member(el, "icon", file, &format!("{here}/icon"))?;
+                        if !ICONS.contains(&name) {
+                            return Err(problem(file, &here, &format!("names an icon the host does not draw: \"{name}\"")));
+                        }
+                    }
+                }
+                "range" => {
+                    let (lo_path, hi_path) = (format!("{here}/parameter"), format!("{here}/high"));
+                    let lo = reference(el.member("parameter"), file, &lo_path)?;
+                    let l = resolve(&lo, rows, file, &lo_path, self.ps)?;
+                    let Some(high) = el.member("high") else { return Err(missing(file, &here, "high")) };
+                    let hi = reference(Some(high), file, &hi_path)?;
+                    let h = resolve(&hi, rows, file, &hi_path, self.ps)?;
+                    if l == h {
+                        return Err(problem(file, &here, "a range's ends are the same parameter"));
+                    }
+                    if self.ps.get(l).map(kind_of) != self.ps.get(h).map(kind_of) {
+                        return Err(problem(file, &here, "a range's low and high ends are of different kinds"));
+                    }
+                }
+                "view" => {
+                    let name = string_member(el, "name", file, &format!("{here}/name"))?;
+                    if !VIEWS.contains(&name) {
+                        return Err(problem(file, &here, &format!("names a rich view oscairn.ui does not use: \"{name}\"")));
+                    }
+                }
+                "image" if !matches!(el.member("source"), Some(Value::String(s)) if !s.is_empty()) => return Err(missing(file, &here, "source")),
+                "widget" => self.widget(el, &here, rows)?,
+                _ => {} // a label, or an image with its source
+            }
+        }
+        Ok(())
+    }
+
+    /// A widget: its file under its layout folder's `widgets/` (`widget_file`), its component, API version, bound
+    /// parameters (at most `WIDGET_PARAMS`), data feeds, place and fallback (one control, label or view; required, so a
+    /// widget never leaves a hole).
+    fn widget(&mut self, el: &Value, here: &str, rows: Option<i64>) -> Check {
+        let file = self.file;
+        let source = string_member(el, "source", file, &format!("{here}/source"))?;
+        if !source.ends_with(".slint") || widget_file(std::path::Path::new(""), source).is_none() {
+            return Err(problem(file, &format!("{here}/source"), "is not a .slint file under its layout folder's widgets/"));
+        }
+        let component = string_member(el, "component", file, &format!("{here}/component"))?;
+        if component.is_empty() || !component.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(problem(file, &format!("{here}/component"), "is not a component name"));
+        }
+        let api = whole_member(el, "api", file, here)?;
+        if !(1..=i64::from(u32::MAX)).contains(&api) {
+            return Err(problem(file, &format!("{here}/api"), "is not a widget API version"));
+        }
+        if el.member("place").is_none() {
+            return Err(missing(file, here, "place"));
+        }
+        match el.member("parameters") {
+            None => {}
+            Some(Value::Array(list)) if list.len() <= WIDGET_PARAMS => {
+                for (k, r) in list.iter().enumerate() {
+                    let at = format!("{here}/parameters/{k}");
+                    resolve(&reference(Some(r), file, &at)?, rows, file, &at, self.ps)?;
+                }
+            }
+            Some(Value::Array(_)) => return Err(problem(file, &format!("{here}/parameters"), &format!("binds more than {WIDGET_PARAMS} parameters"))),
+            Some(_) => return Err(problem(file, &format!("{here}/parameters"), "is not an array of parameters")),
+        }
+        match el.member("data") {
+            None => {}
+            Some(Value::Array(list)) if list.iter().all(|d| matches!(d, Value::String(_))) => {}
+            Some(_) => return Err(problem(file, &format!("{here}/data"), "is not an array of feed names")),
+        }
+        let Some(fallback) = el.member("fallback") else { return Err(missing(file, here, "fallback")) };
+        let kind = fallback.member("element").and_then(as_str).unwrap_or_default();
+        if !(CONTROLS.contains(&kind) || ["range", "label", "view"].contains(&kind)) {
+            return Err(problem(file, &format!("{here}/fallback"), "is not a control, a label or a view"));
+        }
+        self.elements(&Value::Array(vec![fallback.clone()]), &format!("{here}/fallback"), rows)
+    }
+
+    /// A detail: its table on the page, of at most 64 rows, and its elements for each row.
+    fn detail(&mut self, el: &Value, here: &str) -> Check {
+        let file = self.file;
+        let from = string_member(el, "from", file, &format!("{here}/from"))?;
+        let (_, count) =
+            *self.tables.iter().find(|t| t.0 == from).ok_or_else(|| problem(file, here, &format!("points to no table on the page: \"{from}\"")))?;
+        if count > 64 {
+            return Err(problem(file, here, "its table has more than 64 rows"));
+        }
+        let kids = el.member("elements").filter(|k| matches!(k, Value::Array(_))).ok_or_else(|| missing(file, here, "elements"))?;
+        for k in 1..=count {
+            self.elements(kids, &format!("{here}/elements"), Some(k))?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates one layout file's text against the oscairn.layout schema and a plugin's parameters: the format and
+/// version, the screen (a mode the RFC defines, with a minimum size), every element, every rich view name, and every
+/// parameter reference (a binding, a table's rows, a detail's bindings and a visibility rule's condition) resolving to
+/// one parameter the plugin declares. The first problem, as "<file><path> <problem>", the plugin check's words.
+pub fn check(text: &[u8], file: &str, ps: &[Param]) -> Result<(), String> {
+    checked(text, file, ps).map(|_| ())
+}
+
+/// The document `check` passed, and its grid.
+fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
+    let fail = |path: &str, what: &str| problem(file, path, what);
+    if let Some(e) = json::preflight(text, 40) {
+        return Err(fail("", &format!("is not valid JSON: {e}")));
+    }
+    let root = json::parse(text).ok_or_else(|| fail("", "is not valid JSON"))?;
+    if !matches!(root, Value::Object(_)) {
+        return Err(fail("", "is not a JSON object"));
+    }
+    only_keys(&root, &["format", "version", "screen", "name", "logo", "palette", "tabs", "pages"], file, "")?;
+    if string_member(&root, "format", file, "")? != "oscairn.layout" {
+        return Err(fail("", "is not an oscairn.layout file (its \"format\" is not \"oscairn.layout\")"));
+    }
+    // Version 2 (RFC 0051) adds nested pages and the tabs block.
+    let two = match root.member("version") {
+        Some(Value::Number(n)) if n == "1" => false,
+        Some(Value::Number(n)) if n == "2" => true,
+        _ => return Err(fail("", "is not oscairn.layout version 1 or 2")),
+    };
+    // The screen: a mode the RFC defines and a minimum size.
+    let Some(screen @ Value::Object(_)) = root.member("screen") else { return Err(fail("/screen", "is missing")) };
+    let mut grid = Grid { columns: 12, rows: 8 };
+    only_keys(screen, &["mode", "min", "grid"], file, "/screen")?;
+    let mode = string_member(screen, "mode", file, "/screen")?;
+    if mode != "full" && mode != "compact" {
+        return Err(fail("/screen/mode", &format!("is a screen mode the RFC does not define: \"{mode}\"")));
+    }
+    let Some(min @ Value::Object(_)) = screen.member("min") else { return Err(fail("/screen/min", "is missing")) };
+    only_keys(min, &["width", "height"], file, "/screen/min")?;
+    if let Some(g) = screen.member("grid") {
+        if !matches!(g, Value::Object(_)) {
+            return Err(fail("/screen/grid", "is not an object"));
+        }
+        only_keys(g, &["columns", "rows"], file, "/screen/grid")?;
+        grid.columns = whole_member(g, "columns", file, "/screen/grid")?;
+        grid.rows = whole_member(g, "rows", file, "/screen/grid")?;
+        if !(1..=64).contains(&grid.columns) || !(1..=64).contains(&grid.rows) {
+            return Err(fail("/screen/grid", "needs columns and rows from 1 to 64"));
+        }
+    }
+    let w = number_member(min, "width", file, "/screen/min")?;
+    let h = number_member(min, "height", file, "/screen/min")?;
+    if w < 1. || h < 1. {
+        return Err(fail("/screen/min", "needs a width and height of at least one"));
+    }
+    let mut levels = 0;
+    if let Some(tabs) = root.member("tabs") {
+        if !two {
+            return Err(fail("/tabs", "needs format version 2"));
+        }
+        levels = tabs_block(tabs, file)?;
+    }
+    let mut depth = 0;
+    pages_of(root.member("pages"), file, "/pages", 1, &mut depth, ps, grid, two)?;
+    if levels > depth {
+        return Err(fail("/tabs/levels", &format!("has {levels} levels; the pages have {depth}")));
+    }
+    Ok((root, grid))
+}
+
+/// A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above the
+/// third level and in a version 2 file (`nesting`), of pages. `depth` is the deepest level found.
+#[allow(clippy::too_many_arguments)]
+fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: &mut usize, ps: &[Param], grid: Grid, nesting: bool) -> Check {
+    let Some(Value::Array(list)) = pages else { return Err(problem(file, path, "is missing")) };
+    if list.is_empty() {
+        return Err(problem(file, path, "needs at least one page"));
+    }
+    if list.len() > MOST_PAGES {
+        return Err(problem(file, path, "has more than 16 pages"));
+    }
+    *depth = (*depth).max(level);
+    for (n, page) in list.iter().enumerate() {
+        let here = format!("{path}/{n}");
+        if !matches!(page, Value::Object(_)) {
+            return Err(problem(file, &here, "is not a page object"));
+        }
+        only_keys(page, &["id", "title", "elements", "pages"], file, &here)?;
+        let (kids, elements) = (page.member("pages"), page.member("elements"));
+        if kids.is_some() && elements.is_some() {
+            return Err(problem(file, &here, "has both \"elements\" and \"pages\""));
+        }
+        if kids.is_some() {
+            if !nesting {
+                return Err(problem(file, &format!("{here}/pages"), "needs format version 2"));
+            }
+            if level == LEVELS {
+                return Err(problem(file, &format!("{here}/pages"), "is a fourth level of pages (three at most)"));
+            }
+            pages_of(kids, file, &format!("{here}/pages"), level + 1, depth, ps, grid, nesting)?;
+            continue;
+        }
+        let Some(elements @ Value::Array(_)) = elements else { return Err(problem(file, &format!("{here}/elements"), "is missing")) };
+        let mut walk = Walk { two: nesting, file, ps, tables: vec![], grid, details: HashMap::new() };
+        walk.elements(elements, &format!("{here}/elements"), None)?;
+    }
+    Ok(())
+}
+
+/// The `tabs` block: at most three levels, each with an optional placement of the five; its level count.
+fn tabs_block(tabs: &Value, file: &str) -> Check<usize> {
+    if !matches!(tabs, Value::Object(_)) {
+        return Err(problem(file, "/tabs", "is not an object"));
+    }
+    only_keys(tabs, &["levels"], file, "/tabs")?;
+    let Some(levels) = tabs.member("levels") else { return Ok(0) };
+    let Value::Array(levels) = levels else { return Err(problem(file, "/tabs/levels", "is not an array")) };
+    for (n, l) in levels.iter().enumerate() {
+        let here = format!("/tabs/levels/{n}");
+        if !matches!(l, Value::Object(_)) {
+            return Err(problem(file, &here, "is not an object"));
+        }
+        only_keys(l, &["placement"], file, &here)?;
+        if l.member("placement").is_none() {
+            continue;
+        }
+        let place = string_member(l, "placement", file, &here)?;
+        if !PLACES.iter().any(|p| p.0 == place) {
+            return Err(problem(file, &format!("{here}/placement"), &format!("is not top, bottom, left, right or host: \"{place}\"")));
+        }
+    }
+    if levels.len() > LEVELS {
+        return Err(problem(file, "/tabs/levels", "has more than three levels"));
+    }
+    Ok(levels.len())
+}
+
+// ---- what the UI draws: ui/src/plugin_layout.rs's parse, over a file the check passed
+
+/// A layout file read against the editor's parameters: what `check` refuses, with its words, else what the screen
+/// draws (`file` names it in the words).
+pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
+    let (doc, grid) = checked(text, file, ps)?;
+    let mut drawn = Drawn { ps, count: 0, file };
+    let screen = doc.member("screen");
+    let min = screen.and_then(|s| s.member("min"));
+    let size = |k: &str| min.and_then(|m| m.member(k)).and_then(as_number).unwrap_or(0.) as f32;
+    let mode = screen.and_then(|s| s.member("mode")).and_then(as_str).unwrap_or_default().to_owned();
+    let mut pages = Vec::new();
+    if let Some(Value::Array(list)) = doc.member("pages") {
+        for page in list {
+            pages.push(drawn.page(page, grid)?);
+        }
+    }
+    let mut places = [-1; LEVELS];
+    if let Some(Value::Array(levels)) = doc.member("tabs").and_then(|t| t.member("levels")) {
+        for (to, l) in places.iter_mut().zip(levels) {
+            let name = l.member("placement").and_then(as_str).unwrap_or("host");
+            *to = PLACES.iter().find(|p| p.0 == name).map_or(-1, |p| p.1);
+        }
+    }
+    let cells = |n: i64| u32::try_from(n).unwrap_or(0);
+    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places })
+}
+
+fn as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+fn as_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => Some(number(n)),
+        _ => None,
+    }
+}
+fn text_of<'a>(e: &'a Value, key: &str) -> Option<&'a str> {
+    e.member(key).and_then(as_str)
+}
+/// An element's own `label`, when it is not empty.
+fn label_of(e: &Value) -> Option<String> {
+    text_of(e, "label").filter(|l| !l.is_empty()).map(String::from)
+}
+
+fn widget(kind: &str) -> &'static str {
+    match kind {
+        "knob" => "knob",
+        "slider" => "slider",
+        "drawbar" => "drawbar",
+        "switch" => "switch",
+        "stepper" => "stepper",
+        "range" => "range",
+        "button" => "button",
+        _ => "list",
+    }
+}
+
+type Rules = (Option<(usize, f64)>, Option<(String, Vec<u64>)>);
+
+/// Building the drawn pages; the check has passed, so every reference resolves and every number is whole.
+struct Drawn<'a> {
+    ps: &'a [Param],
+    count: usize,
+    file: &'a str,
+}
+
+impl Drawn<'_> {
+    fn push(&mut self, items: &mut Vec<Item>, item: Item) -> Check {
+        self.count += 1;
+        if self.count > MAX_ITEMS {
+            return Err(problem(self.file, "", &format!("draws more than {MAX_ITEMS} controls")));
+        }
+        items.push(item);
+        Ok(())
+    }
+
+    /// The parameter a checked reference names for `row`.
+    fn param(&self, r: Option<&Value>, row: Option<i64>) -> Check<usize> {
+        resolve(&reference(r, "", "")?, row, "", "", self.ps)
+    }
+
+    /// An element's `visible` rule: by a parameter's value, or by the selected row of a table of the page.
+    fn rules(&self, e: &Value) -> Check<Rules> {
+        let Some(v) = e.member("visible") else { return Ok((None, None)) };
+        if let Some(t) = text_of(v, "table") {
+            let rows = match v.member("rows") {
+                Some(Value::Array(rows)) => rows.iter().filter_map(as_number).map(|r| r as u64).collect(),
+                _ => vec![],
+            };
+            return Ok((None, Some((t.to_owned(), rows))));
+        }
+        let value = v.member("value").and_then(as_number).unwrap_or(0.);
+        Ok((Some((self.param(v.member("parameter"), None)?, value)), None))
+    }
+
+    /// A first-level page: its elements, or its nested pages as its tabs (the second level's names its groups where a
+    /// third level is under it).
+    fn page(&mut self, page: &Value, grid: Grid) -> Check<LayoutPage> {
+        let title = |p: &Value| text_of(p, "title").unwrap_or_default().to_owned();
+
+        let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![], widgets: vec![] };
+        let Some(second) = nested(page) else {
+            self.leaf(page, None, &mut out, grid)?;
+            return Ok(out);
+        };
+        let mut third = false;
+        for entry in second {
+            let start = out.tabs.len();
+            match nested(entry) {
+                None => {
+                    out.tabs.push(title(entry));
+                    self.leaf(entry, Some(start), &mut out, grid)?;
+                }
+                Some(list) => {
+                    third = true;
+                    for p in list {
+                        out.tabs.push(title(p));
+                        self.leaf(p, Some(out.tabs.len() - 1), &mut out, grid)?;
+                    }
+                }
+            }
+            out.groups.push((title(entry), start..out.tabs.len()));
+        }
+        if !third {
+            out.groups.clear(); // no third level under this page: the tabs are the second
+        }
+        Ok(out)
+    }
+
+    /// A page of elements drawn into `out`, its items and placed headings on its nested page `tab`.
+    fn leaf(&mut self, page: &Value, tab: Option<usize>, out: &mut LayoutPage, grid: Grid) -> Check {
+        let (items, labels) = (out.items.len(), out.labels.len());
+        let given = match page.member("elements") {
+            Some(Value::Array(e)) => e.as_slice(),
+            _ => &[],
+        };
+        // A widget is followed by its fallback, at the widget's place unless it has its own: the elements after it
+        // until the next are the fallback's (`Widget::items`).
+        let mut expanded: Vec<Value> = Vec::with_capacity(given.len());
+        for e in given {
+            expanded.push(e.clone());
+            if text_of(e, "element") == Some("widget") {
+                let mut fallback = e.member("fallback").cloned().unwrap_or(Value::Null);
+                if let (Value::Object(members), Some(at)) = (&mut fallback, e.member("place")) {
+                    if !members.iter().any(|(k, _)| k == "place") {
+                        members.push(("place".into(), at.clone()));
+                    }
+                }
+                expanded.push(fallback);
+            }
+        }
+        let elements = expanded.as_slice();
+        // The page's tables wherever they are on it, as the check reads them: id, rows, name.
+        let tables: Vec<(String, i64, String)> = elements
+            .iter()
+            .filter(|e| text_of(e, "element") == Some("table"))
+            .filter_map(|e| {
+                Some((
+                    text_of(e, "id")?.to_owned(),
+                    strtoll(as_number_text(e.member("rows")?)?).0,
+                    text_of(e, "label").or(text_of(e, "id")).unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect();
+        let mut heading = String::new();
+        let mut fallback_of: Option<usize> = None; // the widget whose fallback comes next
+        for (k, e) in elements.iter().enumerate() {
+            let after_widget = k.checked_sub(1).and_then(|j| elements.get(j)).is_some_and(|p| text_of(p, "element") == Some("widget"));
+            if let Some(w) = fallback_of.filter(|_| !after_widget) {
+                close(out, w);
+                fallback_of = None;
+            }
+            let (visible, rows) = self.rules(e)?;
+            let kind = text_of(e, "element").unwrap_or_default();
+            let at = place(e.member("place"), "", "", grid)?;
+            match kind {
+                _ if CONTROLS.contains(&kind) => {
+                    let param = self.param(e.member("parameter"), None)?;
+                    let (text, icon) = if kind == "button" { (text_of(e, "label").map(String::from), icon(e)) } else { (None, 0) };
+                    let item = Item {
+                        heading: heading.clone(),
+                        param,
+                        high: None,
+                        widget: widget(kind),
+                        visible,
+                        rows,
+                        table: None,
+                        detail: None,
+                        label: label_of(e),
+                        place: at,
+                        text,
+                        icon,
+                        tab: None,
+                    };
+                    self.push(&mut out.items, item)?;
+                }
+                "range" => {
+                    let (param, high) = (self.param(e.member("parameter"), None)?, self.param(e.member("high"), None)?);
+                    let item = Item {
+                        heading: heading.clone(),
+                        param,
+                        high: Some(high),
+                        widget: "range",
+                        visible,
+                        rows,
+                        table: None,
+                        detail: None,
+                        label: label_of(e),
+                        place: at,
+                        text: None,
+                        icon: 0,
+                        tab: None,
+                    };
+                    self.push(&mut out.items, item)?;
+                }
+                "label" => {
+                    let text = text_of(e, "text").or(text_of(e, "label")).unwrap_or_default().to_owned();
+                    match at {
+                        Some(at) => out.labels.push((text, at, None)),
+                        None => heading = text,
+                    }
+                }
+                "table" => {
+                    let id = text_of(e, "id").unwrap_or_default().to_owned();
+                    let name = text_of(e, "label").or(text_of(e, "id")).unwrap_or_default();
+                    let columns = match e.member("columns") {
+                        Some(Value::Array(c)) => c.as_slice(),
+                        _ => &[],
+                    };
+                    // No columns, no controls, however many rows.
+                    let count = if columns.is_empty() { 0 } else { e.member("rows").and_then(as_number).unwrap_or(0.) as i64 };
+                    for row in 1..=count {
+                        for c in columns {
+                            let param = self.param(c.member("parameter"), Some(row))?;
+                            let item = Item {
+                                heading: format!("{name} {row}"),
+                                param,
+                                high: None,
+                                widget: "",
+                                visible,
+                                rows: rows.clone(),
+                                table: Some((id.clone(), row as u64)),
+                                detail: None,
+                                label: None,
+                                place: None,
+                                text: None,
+                                icon: 0,
+                                tab: None,
+                            };
+                            self.push(&mut out.items, item)?;
+                        }
+                    }
+                }
+                "detail" => {
+                    let from = text_of(e, "from").unwrap_or_default();
+                    let Some((_, count, name)) = tables.iter().find(|t| t.0 == from) else { continue };
+                    let kids = match e.member("elements") {
+                        Some(Value::Array(k)) => k.as_slice(),
+                        _ => &[],
+                    };
+                    for row in 1..=*count {
+                        let title = text_of(e, "label").map_or_else(|| format!("{name} {row} detail"), String::from);
+                        for c in kids {
+                            let kind = text_of(c, "element").unwrap_or_default();
+                            // The detail's own rules apply to what it holds, unless the control has its own.
+                            let (cv, cr) = self.rules(c)?;
+                            let (param, high) = match kind {
+                                "range" => (self.param(c.member("parameter"), Some(row))?, Some(self.param(c.member("high"), Some(row))?)),
+                                "knob" | "slider" | "drawbar" | "switch" | "list" | "stepper" => (self.param(c.member("parameter"), Some(row))?, None),
+                                _ => continue, // shortcut: a detail's other elements are not drawn yet
+                            };
+                            let item = Item {
+                                heading: title.clone(),
+                                param,
+                                high,
+                                widget: widget(kind),
+                                visible: cv.or(visible),
+                                rows: cr.or_else(|| rows.clone()),
+                                table: None,
+                                detail: Some((from.to_owned(), row as u64)),
+                                label: label_of(c),
+                                place: None,
+                                text: None,
+                                icon: 0,
+                                tab: None,
+                            };
+                            self.push(&mut out.items, item)?;
+                        }
+                    }
+                }
+                "view" => {
+                    let ps = self.ps;
+                    let family: Vec<usize> = match text_of(e, "name").unwrap_or_default() {
+                        "fm" => (0..ps.len()).filter(|&i| ps.get(i).is_some_and(|p| p.view != 0 && !is_map_field(&p.field))).collect(),
+                        "envelope" => (0..ps.len()).filter(|&i| ps.get(i).is_some_and(|p| p.view != 0 && is_envelope(&p.field))).collect(),
+                        "keymap" => (0..ps.len()).filter(|&i| ps.get(i).is_some_and(|p| p.view != 0 && is_map_field(&p.field))).collect(),
+                        _ => continue, // shortcut: `waveform` is not drawn yet
+                    };
+                    let title = text_of(e, "label").unwrap_or_default();
+                    for param in family {
+                        let item = Item {
+                            heading: title.to_owned(),
+                            param,
+                            high: None,
+                            widget: "",
+                            visible,
+                            rows: rows.clone(),
+                            table: None,
+                            detail: None,
+                            label: None,
+                            place: None,
+                            text: None,
+                            icon: 0,
+                            tab: None,
+                        };
+                        self.push(&mut out.items, item)?;
+                    }
+                }
+                "widget" => {
+                    let params = match e.member("parameters") {
+                        Some(Value::Array(list)) => list.iter().map(|r| self.param(Some(r), None)).collect::<Check<Vec<_>>>()?,
+                        _ => vec![],
+                    };
+                    let data = match e.member("data") {
+                        Some(Value::Array(list)) => list.iter().filter_map(as_str).map(String::from).collect(),
+                        _ => vec![],
+                    };
+                    let Some(at) = at else { continue }; // the check requires it
+                    out.widgets.push(Widget {
+                        source: text_of(e, "source").unwrap_or_default().to_owned(),
+                        component: text_of(e, "component").unwrap_or_default().to_owned(),
+                        api: e.member("api").and_then(as_number).unwrap_or(0.) as u32,
+                        params,
+                        data,
+                        place: at,
+                        items: out.items.len()..out.items.len(),
+                        labels: out.labels.len()..out.labels.len(),
+                        tab,
+                    });
+                    fallback_of = Some(out.widgets.len() - 1);
+                }
+                _ => {} // an image: not drawn yet
+            }
+        }
+        if let Some(w) = fallback_of {
+            close(out, w);
+        }
+        out.items.iter_mut().skip(items).for_each(|i| i.tab = tab);
+        out.labels.iter_mut().skip(labels).for_each(|l| l.2 = tab);
+        Ok(())
+    }
+}
+
+/// Widget `w`'s fallback ends here: its items and headings are those made since the widget.
+fn close(out: &mut LayoutPage, w: usize) {
+    let (items, labels) = (out.items.len(), out.labels.len());
+    if let Some(widget) = out.widgets.get_mut(w) {
+        widget.items.end = items;
+        widget.labels.end = labels;
+    }
+}
+
+/// A checked page's nested pages, if it has them.
+fn nested(p: &Value) -> Option<&[Value]> {
+    match p.member("pages") {
+        Some(Value::Array(list)) => Some(list.as_slice()),
+        _ => None,
+    }
+}
+
+fn as_number_text(v: &Value) -> Option<&str> {
+    match v {
+        Value::Number(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// A `button`'s `icon`: none, or its place in `ICONS` from 1.
+fn icon(e: &Value) -> i32 {
+    text_of(e, "icon").and_then(|n| ICONS.iter().position(|i| *i == n)).map_or(0, |k| k as i32 + 1)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strtoll_reads_as_the_c_library_does() {
+        assert_eq!(strtoll(""), (0, 0));
+        assert_eq!(strtoll(" +7"), (7, 3));
+        assert_eq!(strtoll("-0"), (0, 2));
+        assert_eq!(strtoll("12x"), (12, 2));
+        assert_eq!(strtoll("99999999999999999999"), (i64::MAX, 20));
+        assert_eq!(strtoll("-99999999999999999999"), (i64::MIN, 21));
+        assert_eq!(strtoll(" -"), (0, 0));
+    }
+
+    #[test]
+    fn fields_are_control_hs_names() {
+        for f in ["level0", "level8", "time1", "time8", "rate1", "rate8", "attack", "fixed", "velocityCurve"] {
+            assert!(is_field(f), "{f}");
+        }
+        for f in ["level9", "time0", "rate9", "level", "level10", "Attack", ""] {
+            assert!(!is_field(f), "{f}");
+        }
+    }
+}

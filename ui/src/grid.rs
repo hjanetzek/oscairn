@@ -818,9 +818,8 @@ pub struct Envelope {
     pub points: Vec<Point>,
 }
 
-pub fn is_envelope(field: &str) -> bool {
-    matches!(field, "delay" | "attack" | "hold" | "decay" | "sustain" | "release") || ["level", "time", "rate"].iter().any(|k| field.strip_prefix(k).is_some_and(|n| n.parse::<u8>().is_ok()))
-}
+/// An envelope's field, as the layout reader's `envelope` view takes it.
+pub use oscairn_layout::is_envelope;
 
 fn named(attack: Option<usize>, decay: Option<usize>, sustain: Option<usize>, release: Option<usize>, delay: Option<usize>, hold: Option<usize>) -> Envelope {
     let mut e = Envelope::default();

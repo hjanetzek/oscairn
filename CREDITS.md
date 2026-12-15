@@ -106,6 +106,11 @@ authoritative.
   `sqlite-amalgamation-3460100.zip` SHA-256
   `77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784`; `sqlite3.c` SHA3-256
   `186a1baa476b6d546de155160ca6d30ff7b7e6ee375f0bb6445e1a3d180a7dad`, as its release log gives it.
+- **SQLite, bundled in libsqlite3-sys:** the Rust port of the library (`core/control/rust`, RFC 0049
+  step 2) reads the same index through **rusqlite** with its `bundled` feature, which compiles the
+  SQLite amalgamation that **libsqlite3-sys** carries (public domain) at the version `core/Cargo.lock`
+  pins. It is built for the desktop tests only; the device image does not build the Rust control
+  layer yet.
 
 ## Signatures
 
@@ -129,7 +134,10 @@ authoritative.
   oscairn-ui-crates package with the UI's: **ed25519-dalek**, **curve25519-dalek** and **ed25519** (the dalek
   cryptography contributors, BSD-3-Clause), **sha2**, **digest** and the RustCrypto crates they use
   (the RustCrypto developers, MIT or Apache-2.0), **serde** and **serde_json** (MIT or Apache-2.0),
-  **miniz_oxide** (Frommi, oyvindln and Rich Geldreich, MIT, Zlib or Apache-2.0), and their
+  **miniz_oxide** (Frommi, oyvindln and Rich Geldreich, MIT, Zlib or Apache-2.0), for the Rust control
+  layer (`core/control/rust`) **rusqlite** and **libsqlite3-sys** (the rusqlite developers, MIT;
+  libsqlite3-sys bundles SQLite, public domain, above), **hashlink** and **hashbrown** (MIT or
+  Apache-2.0) and **foldhash** (Orson Peters, Zlib), and their
   dependencies as `core/Cargo.lock` pins them, each under permissive terms (MIT, Apache-2.0, BSD,
   Zlib, Unlicense or Unicode-3.0; each crate's own license files).
 

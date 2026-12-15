@@ -12,12 +12,14 @@
 // restricts it stays in process; a poll, which the server makes of every connection at its own
 // ticks, so a connection's poll lines are the server's (replay.py run --socket leaves polls out);
 // and a line past the message limit, which closes the connection unanswered, as the driver checks.
+#include "oscairn/assets.h"
 #include "oscairn/json_rpc.h"
 #include "oscairn/local_socket.h"
 #include "oscairn/session.h"
 #include "AllocationGuard.h"
 #include "local_transport.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -55,6 +58,7 @@ namespace
         std::string endpoint; // --socket's
         std::unique_ptr<oscairn::LocalServer> server;
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
+        std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
 
         bool overSocket( uint32_t n ) const { return server && !clients.contains(n); }
         // A message to client n over its connection, made at its first line; what the server answered.
@@ -213,6 +217,65 @@ namespace
                 mark(text);
                 render(blocks,length);
             }
+            else if( word == "input" ) // "input SOURCE NAME": a MIDI input the host has (a USB one), its name to the end of the line
+            {
+                unsigned source = 0;
+                std::string name;
+                words >> source;
+                std::getline(words >> std::ws,name);
+                if( !source || source > 63 || name.empty() ) throw std::runtime_error("input SOURCE NAME, SOURCE 1 to 63");
+                std::erase_if(inputs,[&]( const oscairn::MidiEndpoint& e ) { return e.source == source; });
+                inputs.push_back({oscairn::MidiEndpoint::Kind::Usb,uint8_t(source),name,0});
+                oscairn::Control::SessionStatus status;
+                status.midiInputs = inputs;
+                control().setHostStatus(status);
+                mark(text);
+            }
+            else if( word == "midi" ) // "midi SOURCE HEX": a message from that input to the controller input, as its MIDI thread hands it over
+            {
+                unsigned source = 0;
+                std::string hex;
+                words >> source >> hex;
+                if( source > 255 || hex.empty() || hex.size() % 2 || hex.size() > 6 || hex.find_first_not_of("0123456789abcdef") != std::string::npos )
+                    throw std::runtime_error("midi SOURCE HEX, 1 to 3 bytes in lowercase hex");
+                uint8_t bytes[3]{};
+                for( size_t i = 0; i < hex.size() / 2; ++i ) bytes[i] = uint8_t(std::stoul(hex.substr(i * 2,2),nullptr,16));
+                control().controllerMidi(uint8_t(source),bytes,hex.size() / 2);
+                mark(text);
+            }
+            else if( word == "files" ) // FOLDER's files: each one's SHA-256, a JSON file's without its info block, and parsed
+            {
+                const auto line = expand(rest,false);
+                const fs::path folder = line.substr(6);
+                std::vector<fs::path> files;
+                for( const auto& e : fs::recursive_directory_iterator(folder) ) if( e.is_regular_file() ) files.push_back(fs::relative(e.path(),folder));
+                std::sort(files.begin(),files.end());
+                std::string list;
+                for( const auto& f : files )
+                {
+                    std::ifstream in(folder / f,std::ios::binary);
+                    std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    const bool json = f.extension() == ".json";
+                    std::string hashed = text;
+                    if( const auto at = text.find(",\"info\":{"); json && at != std::string::npos ) // to its matching brace, outside strings
+                    {
+                        size_t end = at + 8, depth = 0;
+                        for( bool quoted = false, escape = false; end < text.size(); ++end )
+                        {
+                            const char c = text[end];
+                            if( quoted ) { if( escape ) escape = false; else if( c == '\\' ) escape = true; else if( c == '"' ) quoted = false; continue; }
+                            if( c == '"' ) quoted = true; else if( c == '{' ) ++depth; else if( c == '}' && --depth == 0 ) break;
+                        }
+                        hashed = text.substr(0,at + 8) + text.substr(std::min(end + 1,text.size()));
+                    }
+                    while( json && !text.empty() && text.back() == '\n' ) text.pop_back();
+                    list += ( list.empty() ? "" : "," ) + std::string("{\"path\":\"") + escaped(f.generic_string()) + "\",\"sha256\":\"" + oscairn::assets::sha256(hashed) + '"' + ( json ? ",\"json\":" + text : "" ) + '}';
+                }
+                mark("! " + line);
+                const std::string reply = "{\"files\":[" + list + "]}";
+                mark("< " + reply);
+                answer(reply);
+            }
             else if( word == "repeat" ) // its lines, answers included, written once
             {
                 uint32_t times = 0;
@@ -229,6 +292,37 @@ namespace
                 if( word == "env" ) ::setenv(name.c_str(),line.substr(space + 1).c_str(),1);
                 else ::unsetenv(name.c_str());
                 mark("! " + line);
+            }
+            else if( word == "replace" || word == "remove" ) // a saved file damaged, or gone
+            {
+                const auto line = expand(rest,false);
+                std::istringstream parts(line);
+                std::string verb, file, from, to, more;
+                parts >> verb >> file;
+                if( word == "replace" ) parts >> from >> to;
+                if( file.empty() || ( word == "replace" && ( from.empty() || to.empty() ) ) || ( parts >> more ) )
+                    throw std::runtime_error("replace FILE FROM TO, remove FILE");
+                if( word == "remove" ) { if( !fs::remove(file) ) throw std::runtime_error("no " + file + " to remove"); }
+                else
+                {
+                    std::ifstream in(file,std::ios::binary);
+                    std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    if( !in || text.find(from) == std::string::npos ) throw std::runtime_error("no " + from + " in " + file);
+                    for( size_t at = 0; ( at = text.find(from,at) ) != std::string::npos; at += to.size() ) text.replace(at,from.size(),to);
+                    std::ofstream(file,std::ios::binary | std::ios::trunc) << text;
+                }
+                mark("! " + line);
+            }
+            else if( word == "asset-library" ) // a library in the sound asset store's registry, as assets.register leaves one
+            {
+                std::string id, fingerprint, name;
+                words >> id >> fingerprint >> std::ws;
+                std::getline(words,name);
+                if( id.empty() || fingerprint.empty() || name.empty() ) throw std::runtime_error("asset-library ID FINGERPRINT NAME");
+                const auto root = fs::path(fixtures.at("data")) / "assets";
+                fs::create_directories(root);
+                std::ofstream(root / "libraries.tsv",std::ios::binary | std::ios::app) << id << '\t' << fingerprint << '\t' << '\t' << name << '\n';
+                mark(text);
             }
             else throw std::runtime_error("unknown host line (! end without ! repeat?)");
         }

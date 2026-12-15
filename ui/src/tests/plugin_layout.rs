@@ -180,13 +180,55 @@ fn a_layout_that_does_not_read_falls_back_to_the_generated_editor() {
     drop(p);
 }
 
+// A bundle of two plugins (#699): each draws the files of its own `Layouts/<id>/`, and a plugin of the bundle without a
+// folder of its own draws the plain `Layouts/` files, the fallback.
+#[test]
+fn each_plugin_of_a_bundle_draws_its_own_layouts() {
+    let root = std::env::temp_dir().join(format!("oscairn-ui-bundle-layouts-{}", std::process::id()));
+    let build = root.join("effects.clap");
+    for (folder, text) in [("Layouts/org.test.one", full()), ("Layouts/org.test.two", compact()), ("Layouts", full().replace("\"Patch\"", "\"Shared\""))] {
+        std::fs::create_dir_all(build.join(folder)).unwrap();
+        std::fs::write(build.join(folder).join("layout.json"), text).unwrap();
+    }
+    let build = build.to_str().unwrap();
+    let mut s = Screen::new();
+    let ui = &s.ui.clone_strong();
+    for (id, drawn) in [("org.test.one", &["Patch", "Operators"][..]), ("org.test.two", &["Quick"]), ("org.test.three", &["Shared", "Operators"])] {
+        let p = open(&mut s, crate::plugin_layout::files(build, id));
+        assert_eq!(pages(ui), drawn, "{id}");
+        drop(p);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// A page with no elements passes the check, so it is drawn: an empty page the page keys and the dial pass through.
+#[test]
+fn a_layout_page_with_no_elements_is_an_empty_page() {
+    let mut s = Screen::new();
+    let ui = &s.ui.clone_strong();
+    let mut doc: serde_json::Value = serde_json::from_str(&full()).unwrap();
+    doc["pages"].as_array_mut().unwrap().push(json!({"title": "Empty", "elements": []}));
+    let mut p = open(&mut s, vec![doc.to_string()]);
+    assert_eq!(pages(ui), ["Patch", "Operators", "Empty"]);
+    p.act(Action::Page(2)); // two pages on
+    s.frame();
+    assert!(names(ui).is_empty(), "no tiles: {:?}", names(ui));
+    p.act(Action::Move { pane: None, by: 1 });
+    p.act(Action::Confirm(None));
+    s.frame();
+    p.act(Action::Page(-2));
+    s.frame();
+    assert_eq!(names(ui), ["Volume", "Output", "Cutoff", "Mode"], "back on the first page");
+}
+
 #[test]
 fn reading_a_layout_names_what_is_wrong() {
     let params = crate::grid::parse(&list());
     let err = |text: String| crate::plugin_layout::parse(&text, &params).unwrap_err();
-    assert_eq!(err(full().replace("\"OP{i}\"", "\"OP9\"")), "no parameter OP9/operatorLevel/1");
-    assert_eq!(err(full().replace("\"knob\"", "\"dial\"")), "unknown element \"dial\"");
-    assert_eq!(err(full().replace("\"full\"", "\"huge\"")), "screen.mode is not full or compact");
+    // The plugin check's words (core/layout/rust): the file, the JSON path and the trouble.
+    assert_eq!(err(full().replace("\"OP{i}\"", "\"OP9\"")), "layout/pages/1/elements/0/columns/0/parameter resolves to no parameter \"OP9\"/operatorLevel/1");
+    assert_eq!(err(full().replace("\"knob\"", "\"dial\"")), "layout/pages/0/elements/1 has an element type the format does not know: \"dial\"");
+    assert_eq!(err(full().replace("\"full\"", "\"huge\"")), "layout/screen/mode is a screen mode the RFC does not define: \"huge\"");
     let l = crate::plugin_layout::parse(&full(), &params).unwrap();
     let c = crate::plugin_layout::parse(&compact(), &params).unwrap();
     let both = [c, l];
@@ -207,10 +249,10 @@ fn two_plain_parameters_in_one_module_are_told_apart_by_id() {
         .to_string();
         crate::plugin_layout::parse(&text, &params).map(|l| l.pages[0].items[0].param)
     };
-    assert_eq!(one(reference("Pair", "", json!(0))).unwrap_err(), "parameter Pair/plain/0 is ambiguous: refer to it by id");
+    assert_eq!(one(reference("Pair", "", json!(0))).unwrap_err(), "layout/pages/0/elements/0/parameter matches 2 parameters, \"Left\" (id 5), \"Right\" (id 6); refer to one by {\"id\": N}");
     assert_eq!(one(json!({"id": 6})), Ok(1));
     assert_eq!(one(json!({"id": 5})), Ok(0));
-    assert_eq!(one(json!({"id": 7})).unwrap_err(), "no parameter with id 7");
+    assert_eq!(one(json!({"id": 7})).unwrap_err(), "layout/pages/0/elements/0/parameter resolves to no parameter with id 7");
 }
 
 fn placed() -> String {
@@ -263,8 +305,8 @@ fn place_puts_controls_at_their_cells_and_a_label_names_the_tile() {
 fn a_place_must_fit_the_grid() {
     let params = crate::grid::parse(&list());
     let err = |text: String| crate::plugin_layout::parse(&text, &params).unwrap_err();
-    assert_eq!(err(placed_at(json!({"x": 3, "y": 0, "w": 2, "h": 1}))), "a place does not fit screen.grid");
-    assert_eq!(err(placed_at(json!({"x": 2, "y": 0, "w": 0, "h": 1}))), "place.w is not whole cells");
+    assert_eq!(err(placed_at(json!({"x": 3, "y": 0, "w": 2, "h": 1}))), "layout/pages/0/elements/1/place does not fit the screen's grid (4 by 2 cells)");
+    assert_eq!(err(placed_at(json!({"x": 2, "y": 0, "w": 0, "h": 1}))), "layout/pages/0/elements/1/place needs x and y of zero or more, w and h of one or more");
     assert_eq!(crate::plugin_layout::parse(&placed(), &params).unwrap().grid, (4, 2));
 }
 
@@ -373,7 +415,8 @@ fn envelope_list() -> serde_json::Value {
     l
 }
 
-// A `view` element draws the rich view of the plugin's parameters in its family; a plugin without any refuses it.
+// A `view` element draws the rich view of the plugin's parameters in its family; for a plugin without any it draws
+// nothing (the check passes it: a view names what oscairn.ui draws, not what the plugin has).
 #[test]
 fn a_view_element_draws_the_rich_view() {
     fit_to_window();
@@ -387,8 +430,8 @@ fn a_view_element_draws_the_rich_view() {
     assert_eq!(pages(ui), ["Envelope"]);
     assert_eq!(ui.global::<crate::GridState>().get_panels().iter().count(), 1, "the envelope's view");
     png(&s, "plugin-layout-view");
-    let err = crate::plugin_layout::parse(&text, &crate::grid::parse(&list())).unwrap_err();
-    assert_eq!(err, "the plugin has no parameters for the envelope view");
+    let none = crate::plugin_layout::parse(&text, &crate::grid::parse(&list())).unwrap();
+    assert_eq!(none.pages[0].items.len(), 1, "the knob alone");
 }
 
 // In a layout's `view fm` every operator has a color of its own: the theme's eight (src/palette.rs `operators`) in the
@@ -426,4 +469,43 @@ fn the_layouts_fm_view_gives_every_operator_its_own_color() {
     inks.sort();
     inks.dedup();
     assert_eq!(inks.len(), 8, "eight operators, eight inks: {inks:?}");
+}
+
+/// A file of nested pages (RFC 0051 step 3, format version 2): `pages` the first level, `tabs` the `tabs` block or none.
+fn nested(tabs: serde_json::Value, pages: serde_json::Value) -> String {
+    let mut doc = json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 300, "height": 200}}, "pages": pages});
+    if !tabs.is_null() {
+        doc["tabs"] = tabs;
+    }
+    doc.to_string()
+}
+
+fn leaf(title: &str, id: u32) -> serde_json::Value {
+    json!({"id": title, "title": title, "elements": [{"element": "knob", "parameter": {"id": id}}]})
+}
+
+// Nested pages read into the pages model: the first level the pages, the second their tabs, a third the tabs of a tab
+// (each nested page of elements one tab, a second-level entry of pages a group of them, named by it even when each
+// holds one page); the `tabs` block's placements by level, the host's where it says none. What the reader refuses is
+// the check's (oscairn-layout's tests/tabs.rs, the same as layout.cpp): here only that it reaches the UI in its words.
+#[test]
+fn nested_pages_and_the_tabs_block_read_into_the_model() {
+    let params = crate::grid::parse(&list());
+    let three = json!([leaf("Main", 1), {"id": "ops", "title": "Operators", "pages": [leaf("Cutoff", 3), {"id": "e", "title": "Envelopes", "pages": [leaf("One", 13), leaf("Two", 23)]}]}]);
+    let tabs = json!({"levels": [{"placement": "left"}, {"placement": "bottom"}, {}]});
+    let l = crate::plugin_layout::parse(&nested(tabs.clone(), three.clone()), &params).unwrap();
+    assert_eq!(l.places, [1, 2, -1]);
+    let m = crate::plugin_layout::model(&l);
+    assert_eq!(m.pages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Main", "Operators"]);
+    assert_eq!((m.pages[0].tabs.len(), m.pages[0].groups.len()), (0, 0), "a page of elements has no tabs");
+    assert_eq!(m.pages[1].tabs, ["Cutoff", "One", "Two"]);
+    assert_eq!(m.pages[1].groups, vec![("Cutoff".to_string(), 0..1), ("Envelopes".to_string(), 1..3)]);
+    assert_eq!(m.pages[1].second(), ["Cutoff", "Envelopes"]);
+    assert_eq!((m.pages[1].third(0), m.pages[1].third(2)), (0..0, 1..3), "a tab alone in its group has no third row");
+    assert_eq!(m.pages[1].params.iter().map(|x| (x.param, x.tab)).collect::<Vec<_>>(), [(2, Some(0)), (6, Some(1)), (9, Some(2))], "each control on its tab");
+    let ones = json!([{"id": "a", "title": "A", "pages": [{"id": "g1", "title": "Group One", "pages": [leaf("Only1", 1)]}, {"id": "g2", "title": "Group Two", "pages": [leaf("Only2", 2)]}]}]);
+    let m = crate::plugin_layout::model(&crate::plugin_layout::parse(&nested(json!(null), ones), &params).unwrap());
+    assert_eq!(m.pages[0].second(), ["Group One", "Group Two"]);
+    assert_eq!((m.pages[0].third(0), m.pages[0].third(1)), (0..0, 0..0));
+    assert_eq!(crate::plugin_layout::parse(&nested(json!({"levels": [{"placement": "middle"}]}), three), &params).unwrap_err(), "layout/tabs/levels/0/placement is not top, bottom, left, right or host: \"middle\"");
 }

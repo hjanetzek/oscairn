@@ -50,10 +50,29 @@ So the family has three users today: the parameter pages (two levels), and Play'
   below the top bar. The pages are a strip with the tabs a strip under it (`top`), or two rails at the left (`side`, below). A
   page with fewer than two tabs has no second row or rail; a plugin with one page has neither (no empty row). The content goes
   where `content-x`, `content-y`, `content-width` and `content-height` say.
-- The arrangement is the theme's `tabPlacement` (THEME.md): `top` two strips, `side` two rails, `auto` whichever of the two
-  leaves the content the larger area at the size at hand (two strips where they are equal: a plugin of one page). `TabPages`
-  publishes it as `mode` (0 strips, 1 rails), the Grid as `GridState.layout`. The old third arrangement (the pages a column
+- The arrangement (RFC 0051 step 2, #622): the person's Tab placement (Settings, Appearance: Automatic, Top, Side, Bottom;
+  `Theme.tab-placement-setting`) when it is not Automatic, else the theme's `tabPlacement` (THEME.md) when it is not `auto`,
+  else the screen's context (`TabPages.context`): **`bottom` in Part Edit's pane** (the shell's Grid is told so while the
+  chain column is beside it), `auto` elsewhere (a full page, a desktop window). `top` two strips, `side` two rails, `auto`
+  whichever of the two leaves the content the larger area at the size at hand (two strips where they are equal: a plugin of
+  one page; `auto` never picks `bottom`). `bottom` docks two strips flush along the bottom of the area, each the full width
+  and 0.77 of a touch target tall, the pages' lowest (nearest the screen knobs) and the tabs' over it, the joined docked
+  cells (HTabs `fill`). `TabPages` publishes it as `mode` (0 strips, 1 rails, 2 along the bottom), the Grid as
+  `GridState.layout` and the shell as `grid-layout`.
+- Along the bottom the cursor reads top to bottom: the rows over the tiles (an FM view's row), the tiles, then the tabs'
+  strip and the pages' strip; the first tile is the top (Up leaves for the top bar), the dial goes from the last tile onto
+  the tabs' strip (on the tab shown) and then the pages'; the arrows go down from the last row to the strips and up again;
+  the page keys step pages and tabs as everywhere (tests/tab_placement.rs). The old third arrangement (the pages a column
   beside the tiles, the tabs a strip over them, chosen on a window 560 or more tall) is gone: a rail does what it did, narrower.
+- A layout file's own placement (RFC 0051 step 3, #623; docs/layout-file.md "Tabs"): a third level (the tabs of a tab),
+  and each level on a side of its own (`top`, `bottom`, `left`, `right` or the host's), over the person's setting. Levels on
+  one side stack, the first outermost; a level left to the host goes where the level over it went. A rail at the right is
+  the left one mirrored (a folder's selected tab reaches left, to the page). A declared rail where a rail would not get the
+  theme's width, or levels that leave the content less than half the surface, fall back to the host's placement.
+  `TabPages` publishes each level's side (`page-side`, `tab-side`, `sub-side`: 0 top, 1 left, 2 bottom, 3 right), the
+  shell as `grid-page-side` and so on. The cursor reads the rows on top and at the left before the tiles (outermost first)
+  and those along the bottom and at the right after them (innermost first); an arrow off the tiles' edge goes to that
+  side's innermost row, across a row toward the tiles to the next row in, away from them to the row outside it.
 - A strip whose whole names do not fit (and whose names share a word) shows the shared word once at its start, in the dim
   color, and each tab only what differs: see "Shared words" below.
 
