@@ -175,6 +175,12 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/key.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt")
@@ -236,7 +242,7 @@ if(Python3_Interpreter_FOUND)
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
-    set_tests_properties(control-replay PROPERTIES TIMEOUT 60)
+    set_tests_properties(control-replay PROPERTIES TIMEOUT 180) # every transcript in one run: 41 s under TSan on main before the controller-input transcripts
 endif()
 
 add_library(oscairn-control-fixture MODULE tests/control_fixture.cpp)
