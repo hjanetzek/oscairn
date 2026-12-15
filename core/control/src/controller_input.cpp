@@ -569,14 +569,22 @@ namespace oscairn
                 if(w.owner == WireOwner::User)
                     for(const auto& m : s.wires) if(m.wire == WireRef::of(w) && !(Scene::WireMix{m.wire, w.level, w.pan, w.mute, w.solo} == m)) return false;
         // A control the scene moves drives its targets: each must play live too.
+        // Each control worked out once, so many paths through the same controls take no longer than their targets.
+        std::map<uint32_t, bool> known; // false while being worked out: a loop plays no control live
         std::function<bool(uint32_t)> live = [&](uint32_t id) {
+            if(const auto k = known.find(id); k != known.end()) return k->second;
+            known[id] = false;
+            bool all = true;
             for(const auto& m : x.macros_)
                 if(m.id == id)
-                    return std::all_of(m.targets.begin(), m.targets.end(), [&](const MacroTarget& t) {
+                {
+                    all = std::all_of(m.targets.begin(), m.targets.end(), [&](const MacroTarget& t) {
                         return t.kind == MacroTarget::Kind::Parameter || t.kind == MacroTarget::Kind::Morph ||
                                (t.kind == MacroTarget::Kind::Macro ? live(t.macro) : t.kind == MacroTarget::Kind::SendLevel ? x.liveSend(t.part, t.bus) : x.liveFader(t.part));
                     });
-            return true;
+                    break;
+                }
+            return known[id] = all;
         };
         if(has(Scene::Parameters))
             for(const auto& [id, value] : s.macros)
