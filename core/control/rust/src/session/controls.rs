@@ -260,9 +260,23 @@ fn modulation(macros: &[Macro], mapping_scene: u32, t: &MacroTarget) -> f64 {
 /// summing rule with every other control where it is is folded into the last curve's shift.
 fn flatten_controls(graph: &Graph, macros: &[Macro], mapping_scene: u32) -> ControlTargets {
     #[allow(clippy::too_many_arguments)]
-    fn walk(graph: &Graph, macros: &[Macro], scene: u32, m: &Macro, path: &mut Vec<ControlCurve>, depth: u32, origin: f64, out: &mut Vec<ControlTarget>) {
+    fn walk(
+        graph: &Graph,
+        macros: &[Macro],
+        scene: u32,
+        m: &Macro,
+        path: &mut Vec<ControlCurve>,
+        depth: u32,
+        origin: f64,
+        out: &mut Vec<ControlTarget>,
+        visits: &mut usize,
+    ) {
         if depth > 64 {
             return; // the tree has no loops (set_macro_targets); a bound all the same
+        }
+        *visits += 1;
+        if *visits > CONTROL_VISITS {
+            return; // and one on its paths
         }
         for t in &m.targets {
             // shortcut: Graph::ControlCurve carries no points, so edits refuse a table below a lane's control
@@ -273,7 +287,7 @@ fn flatten_controls(graph: &Graph, macros: &[Macro], mapping_scene: u32) -> Cont
             if t.kind == TargetKind::Macro {
                 let Some(next) = macros.iter().find(|x| x.id == t.macro_id) else { continue };
                 path.push(t.curve_of(if t.relative { t.base - 0.5 } else { 0.0 }));
-                walk(graph, macros, scene, next, path, depth + 1, origin, out);
+                walk(graph, macros, scene, next, path, depth + 1, origin, out, visits);
                 path.pop();
             } else if t.kind == TargetKind::Parameter && graph.contains(t.node) {
                 if parameter_info(graph, t.node, t.param).is_none() {
@@ -301,7 +315,7 @@ fn flatten_controls(graph: &Graph, macros: &[Macro], mapping_scene: u32) -> Cont
     let mut out = ControlTargets::new();
     for source in macros.iter().filter(|m| m.source_node != 0 && graph.contains(m.source_node)) {
         let targets = out.entry((source.source_node, source.source_lane)).or_default();
-        walk(graph, macros, mapping_scene, source, &mut Vec::new(), 0, source.value, targets);
+        walk(graph, macros, mapping_scene, source, &mut Vec::new(), 0, source.value, targets, &mut 0);
         if targets.is_empty() {
             out.remove(&(source.source_node, source.source_lane));
         }
@@ -341,8 +355,22 @@ pub(super) trait Drive {
     fn modulate(&mut self, _t: &MacroTarget, _amount: f64) {}
 }
 
+/// Session::controlVisits: the controls one drive, or one lane's flattening, visits at most. Their paths, not their
+/// count, are the work, and a hostile document's controls may share many (#697).
+pub(super) const CONTROL_VISITS: usize = 4096;
+
 /// Session::drive: control `id` to `value` and the controls it targets, by the summing rule.
 pub(super) fn drive(d: &mut dyn Drive, id: u32, value: f64) -> Result<(), String> {
+    drive_visiting(d, id, value, &mut 0)
+}
+
+/// Each control a path reaches, as often as paths reach it, up to CONTROL_VISITS in all: many paths through the same
+/// controls (a hostile document's) stop there.
+fn drive_visiting(d: &mut dyn Drive, id: u32, value: f64, visits: &mut usize) -> Result<(), String> {
+    *visits += 1;
+    if *visits > CONTROL_VISITS {
+        return Ok(());
+    }
     let (macros, _, scene) = d.controls();
     let at = macros.iter().position(|m| m.id == id).ok_or("unknown control")?;
     let was = macros.get(at).map_or(0.0, |m| m.value);
@@ -383,7 +411,7 @@ pub(super) fn drive(d: &mut dyn Drive, id: u32, value: f64) -> Result<(), String
         }
         let v = if t.sums() { v } else { t.map(value) };
         if t.kind == TargetKind::Macro {
-            drive(d, t.macro_id, v)?;
+            drive_visiting(d, t.macro_id, v, visits)?;
         } else {
             d.apply(t, v)?;
         }
@@ -739,17 +767,22 @@ impl Session {
     /// its own plugin, directly or through the graph's connections and other lanes, would loop. Nor does a lane's
     /// control carry a table curve below it.
     fn check_control_loops(&self, macros: &[Macro]) -> Result<(), String> {
-        fn table(macros: &[Macro], id: u32, depth: usize) -> bool {
-            if depth > macros.len() {
-                return false;
+        // Each control worked out once, so many paths through the same controls take no longer than their targets.
+        fn table(macros: &[Macro], id: u32, tabled: &mut BTreeMap<u32, bool>) -> bool {
+            if let Some(&known) = tabled.get(&id) {
+                return known;
             }
-            macros
+            tabled.insert(id, false); // while being worked out: a loop has none below
+            let any = macros
                 .iter()
                 .filter(|m| m.id == id)
                 .flat_map(|m| &m.targets)
-                .any(|t| t.curve == Curve::Table || (t.kind == TargetKind::Macro && table(macros, t.macro_id, depth + 1)))
+                .any(|t| t.curve == Curve::Table || (t.kind == TargetKind::Macro && table(macros, t.macro_id, tabled)));
+            tabled.insert(id, any);
+            any
         }
-        if macros.iter().any(|m| m.source_node != 0 && table(macros, m.id, 0)) {
+        let mut tabled = BTreeMap::new();
+        if macros.iter().any(|m| m.source_node != 0 && table(macros, m.id, &mut tabled)) {
             return Err("a control a plugin's lane drives cannot have a table curve below it".into());
         }
         let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();

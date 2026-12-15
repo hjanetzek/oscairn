@@ -701,6 +701,15 @@ namespace oscairn
     // Bus edits are refused if they would loop, so this ends.
     std::vector<Session::BusEntry> Session::busEntries(uint32_t id)
     {
+        size_t visits = 0;
+        return busEntries(id, visits);
+    }
+
+    // Each way through empty buses is an entry of its own: buses that share many ways (a hostile document's) stop
+    // after busVisits buses in all, and the ways past that take no sound.
+    std::vector<Session::BusEntry> Session::busEntries(uint32_t id, size_t& visits)
+    {
+        if(++visits > busVisits) return {};
         const auto layout = graph_.describe().audioLayout;
         const auto& bus = findPart(id);
         std::function<std::vector<BusEntry>(const std::vector<NodeId>&)> reach = [&](const std::vector<NodeId>& rest) -> std::vector<BusEntry> {
@@ -744,7 +753,7 @@ namespace oscairn
             // No box: the sound goes on, through the bus's own fader, pan and mute, and into
             // the buses it sends to, post-fader (its sends keep their own pan). Each way records
             // this bus, then the empty buses past it, for their meters.
-            auto out = bus.bus ? busEntries(bus.bus) : std::vector<BusEntry>{{graphOutput, bus.output}};
+            auto out = bus.bus ? busEntries(bus.bus, visits) : std::vector<BusEntry>{{graphOutput, bus.output}};
             const bool mute = bus.mute || !heard(bus);
             const WireVia here{id, bus.level, bus.pan, mute};
             for(auto& x : out)
@@ -755,7 +764,7 @@ namespace oscairn
                 x.via.insert(x.via.begin(), here);
             }
             for(const auto& send : bus.sends)
-                for(auto x : busEntries(send.bus))
+                for(auto x : busEntries(send.bus, visits))
                 {
                     x.level *= bus.level * send.level; x.mute = x.mute || mute; x.fader = true;
                     x.fixed *= send.level; x.fixedMute = x.fixedMute || !heard(bus); x.faders.insert(x.faders.begin(), id);
@@ -955,12 +964,22 @@ namespace oscairn
     }
 
     // Whether sound from part `from` can reach part `to` through outputs and sends.
+    // Each part looked at once, in the order a walk of every path would take, so many paths through the same buses
+    // take no longer than their sends.
     bool Session::feeds(uint32_t from, uint32_t to)
     {
-        if(from == to) return true;
-        const auto& p = findPart(from);
-        if(p.bus && feeds(p.bus, to)) return true;
-        return std::any_of(p.sends.begin(), p.sends.end(), [&](const Send& s) { return feeds(s.bus, to); });
+        std::vector<uint32_t> pending{from};
+        std::set<uint32_t> seen;
+        while(!pending.empty())
+        {
+            const auto at = pending.back(); pending.pop_back();
+            if(at == to) return true;
+            if(!seen.insert(at).second) continue;
+            const auto& p = findPart(at);
+            for(auto s = p.sends.rbegin(); s != p.sends.rend(); ++s) pending.push_back(s->bus);
+            if(p.bus) pending.push_back(p.bus);
+        }
+        return false;
     }
 
     namespace
@@ -1549,8 +1568,9 @@ namespace oscairn
         {
             if(!source.sourceNode || !graph.contains(source.sourceNode)) continue;
             auto& targets = out[{source.sourceNode, source.sourceLane}];
+            size_t visits = 0;
             std::function<void(const Macro&, std::vector<Graph::ControlCurve>&, int)> walk = [&](const Macro& m, std::vector<Graph::ControlCurve>& path, int depth) {
-                if(depth > 64) return; // the tree has no loops (setMacroTargets); a bound all the same
+                if(depth > 64 || ++visits > controlVisits) return; // the tree has no loops (setMacroTargets); a bound all the same, and on its paths
                 for(const auto& t : m.targets)
                 {
                     // shortcut: Graph::ControlCurve carries no points, so edits and Performances refuse a table below a lane's
@@ -1669,12 +1689,17 @@ namespace oscairn
     void Session::checkControlLoops(const std::vector<Macro>& macros) const
     {
         // Nor does it carry a table curve below it (flattenControls).
-        std::function<bool(uint32_t, size_t)> table = [&](uint32_t id, size_t depth) {
-            if(depth > macros.size()) return false;
-            for(const auto& m : macros) if(m.id == id) for(const auto& t : m.targets) if(t.curve == MacroTarget::Curve::Table || (t.kind == MacroTarget::Kind::Macro && table(t.macro, depth + 1))) return true;
-            return false;
+        // Each control worked out once, so many paths through the same controls take no longer than their targets.
+        std::map<uint32_t, int> tabled; // 0 being worked out (a loop: none below), 1 none, 2 a table at or below it
+        std::function<bool(uint32_t)> table = [&](uint32_t id) {
+            if(const auto known = tabled.find(id); known != tabled.end()) return known->second == 2;
+            tabled[id] = 0;
+            bool any = false;
+            for(const auto& m : macros) if(m.id == id) for(const auto& t : m.targets) if(!any && (t.curve == MacroTarget::Curve::Table || (t.kind == MacroTarget::Kind::Macro && table(t.macro)))) any = true;
+            tabled[id] = any ? 2 : 1;
+            return any;
         };
-        for(const auto& m : macros) if(m.sourceNode && table(m.id, 0)) throw std::invalid_argument("a control a plugin's lane drives cannot have a table curve below it");
+        for(const auto& m : macros) if(m.sourceNode && table(m.id)) throw std::invalid_argument("a control a plugin's lane drives cannot have a table curve below it");
         const auto d = graph_.describe();
         std::map<NodeId, std::set<NodeId>> edges;
         for(const auto& r : d.audioRoutes) edges[r.from.node].insert(r.to.node);
@@ -1759,6 +1784,15 @@ namespace oscairn
 
     void Session::drive(std::vector<Macro>& macros, std::map<Destination, double>& written, uint32_t mappingScene, uint32_t id, double value, const MacroCurrent& current, const MacroApply& apply, const MacroApply& modulate)
     {
+        size_t visits = 0;
+        drive(macros, written, mappingScene, id, value, current, apply, modulate, visits);
+    }
+
+    // Each control a path reaches, as often as paths reach it, up to controlVisits in all: many paths through
+    // the same controls (a hostile document's) stop there.
+    void Session::drive(std::vector<Macro>& macros, std::map<Destination, double>& written, uint32_t mappingScene, uint32_t id, double value, const MacroCurrent& current, const MacroApply& apply, const MacroApply& modulate, size_t& visits)
+    {
+        if(++visits > controlVisits) return;
         auto find = [&](uint32_t m) -> Macro& {
             const auto it = std::find_if(macros.begin(), macros.end(), [&](const Macro& x) { return x.id == m; });
             if(it == macros.end()) throw std::invalid_argument("unknown control");
@@ -1792,7 +1826,7 @@ namespace oscairn
                 continue;
             }
             const double v = t.sums() ? to[i] : t.map(value);
-            if(t.kind == MacroTarget::Kind::Macro) drive(macros, written, mappingScene, t.macro, v, current, apply, modulate);
+            if(t.kind == MacroTarget::Kind::Macro) drive(macros, written, mappingScene, t.macro, v, current, apply, modulate, visits);
             else apply(t, v);
             if(t.sums()) if(const auto now = current(t)) written[destination(t)] = *now;
         }
