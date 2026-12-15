@@ -323,8 +323,42 @@ pub fn input_zones(input: &PartInput, endpoints: &[MidiEndpoint], part: u32) -> 
     zones
 }
 
+/// parts.h's MusicalKey (RFC 0033): a root pitch class and a scale, the pitch classes above it it holds (bit 0: the
+/// root). C major by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MusicalKey {
+    pub root: u8,
+    pub scale: u16,
+}
+impl Default for MusicalKey {
+    fn default() -> Self {
+        MusicalKey { root: 0, scale: 0xAB5 }
+    }
+}
+impl MusicalKey {
+    pub fn valid(&self) -> bool {
+        self.root < 12 && self.scale < 4096 && self.scale & 1 != 0
+    }
+}
+/// padScales: named scales as semitone offsets from the root, major first.
+pub const PAD_SCALES: [(&str, &[u8]); 12] = [
+    ("Major", &[0, 2, 4, 5, 7, 9, 11]),
+    ("Minor", &[0, 2, 3, 5, 7, 8, 10]),
+    ("Dorian", &[0, 2, 3, 5, 7, 9, 10]),
+    ("Phrygian", &[0, 1, 3, 5, 7, 8, 10]),
+    ("Lydian", &[0, 2, 4, 6, 7, 9, 11]),
+    ("Mixolydian", &[0, 2, 4, 5, 7, 9, 10]),
+    ("Locrian", &[0, 1, 3, 5, 6, 8, 10]),
+    ("Harmonic minor", &[0, 2, 3, 5, 7, 8, 11]),
+    ("Melodic minor", &[0, 2, 3, 5, 7, 9, 11]),
+    ("Major pentatonic", &[0, 2, 4, 7, 9]),
+    ("Minor pentatonic", &[0, 3, 5, 7, 10]),
+    ("Blues", &[0, 3, 5, 6, 7, 10]),
+];
+const INVALID_KEY: &str = "a key's root is 0 to 11, and its scale holds its root";
+
 /// parts.h's Part: an input, the chain of nodes it reaches in order, and the graph output port it plays to.
-// shortcut: no splits, buses, sends, MIDI out, key or library source yet; graph.get writes them empty until parts.addSplit,
+// shortcut: no splits, buses, sends, MIDI out or library source yet; graph.get writes them empty until parts.addSplit,
 // parts.output, parts.send, parts.midiOut and the library bring them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -337,6 +371,7 @@ pub struct Part {
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
 }
 
 /// checkInput.
@@ -386,6 +421,34 @@ impl Session {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
+    /// The Performance's key (RFC 0033).
+    pub fn key(&self) -> MusicalKey {
+        self.key
+    }
+    /// Session::setKey. shortcut: the Rust graph has no harmonies yet (Graph::setHarmonies), so the key reaches no
+    /// plugin; it is staged, as the C++'s is.
+    pub fn set_key(&mut self, key: MusicalKey) -> Result<(), String> {
+        if !key.valid() {
+            return Err(INVALID_KEY.to_owned());
+        }
+        self.key = key;
+        self.staged = true;
+        Ok(())
+    }
+    /// Session::setPartKey: a part's own key, or none for the Performance's.
+    pub fn set_part_key(&mut self, id: u32, key: Option<MusicalKey>) -> Result<(), String> {
+        self.find_part(id)?;
+        if key.is_some_and(|k| !k.valid()) {
+            return Err(INVALID_KEY.to_owned());
+        }
+        self.edit_wires(|s| {
+            for p in s.parts.iter_mut().filter(|p| p.id == id) {
+                p.key = key;
+            }
+            Ok(())
+        })
+    }
+
     /// Session::addPart: a part playing to `output` (the first graph output when none), its chain empty.
     pub fn add_part(&mut self, name: &str, input: PartInput, output: Option<u32>) -> Result<u32, String> {
         let first = self.graph.output_ports().first().map(|p| p.id).ok_or("the graph has no audio outputs")?;
@@ -400,6 +463,7 @@ impl Session {
             pan: 0.0,
             mute: false,
             solo: false,
+            key: None,
         };
         if channels_of(&self.graph, GRAPH_OUTPUT, part.output, true).is_none() {
             return Err("no such graph output port".into());
@@ -527,13 +591,12 @@ impl Session {
             }
             s.wires.push(w);
         };
-        // inputFor and inputZones' endpoints. shortcut: no assignments or MIDI inputs yet; they come with controller input.
         let input = End {
             node: GRAPH_INPUT,
             audio: part.input.kind == InputKind::Audio,
             notes: part.input.kind == InputKind::Notes,
             port: part.input.port,
-            zones: input_zones(&part.input, &[], part.id),
+            zones: input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, part.id),
             zoned: true,
         };
         let mut ends = vec![input];

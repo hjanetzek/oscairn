@@ -887,6 +887,7 @@ impl Session {
                 pan,
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
+                key: None, // refused above unless none: the Performance's
             });
             next_part = next_part.max(id + 1);
         }
@@ -1198,10 +1199,16 @@ impl Session {
         self.nodes = std::mem::take(&mut p.names);
         self.off_modes = std::mem::take(&mut p.off_modes);
         // What the document can hold only as the defaults (read refuses anything else): the last Performance's go, as the
-        // C++ open swaps in the read scenes, controls and master.
+        // C++ open swaps in the read scenes, controls, master, key, roles, assignments, unlinked and momentary controls and
+        // input settings (the controller input compiles its snapshot again at the new revision).
         self.scenes = Default::default();
         self.controls = Default::default();
         (self.master_level, self.master_pan) = (1.0, 0.0);
+        self.key = Default::default();
+        self.roles.clear();
+        self.physical = Default::default();
+        self.set_poly_aftertouch(true);
+        self.set_input_controls(true);
         self.observed = observed;
         self.parts = std::mem::take(&mut p.parts);
         self.wires = std::mem::take(&mut p.wires);
