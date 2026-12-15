@@ -303,6 +303,10 @@ add_executable(oscairn-sequencer-params-test engine/tests/sequencer_params.cpp)
 target_link_libraries(oscairn-sequencer-params-test PRIVATE oscairn_engine)
 add_test(NAME sequencer-params COMMAND oscairn-sequencer-params-test $<TARGET_FILE:oscairn_step_sequencer>)
 
+add_executable(oscairn-basic-synth-value-text-test engine/tests/basic_synth_value_text.cpp)
+target_link_libraries(oscairn-basic-synth-value-text-test PRIVATE oscairn_engine ${CMAKE_DL_LIBS})
+add_test(NAME basic-synth-value-text COMMAND oscairn-basic-synth-value-text-test $<TARGET_FILE:oscairn_basic_synth>)
+
 add_executable(oscairn-transport-tempo-test engine/tests/transport_tempo.cpp)
 target_link_libraries(oscairn-transport-tempo-test PRIVATE oscairn_engine)
 add_test(NAME transport-tempo COMMAND oscairn-transport-tempo-test)

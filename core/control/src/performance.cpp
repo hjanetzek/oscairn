@@ -391,7 +391,11 @@ bool memoryRefusal(const std::exception& e){return std::string(e.what()).find(" 
 bool stateRefusal(const std::exception& e){return std::string(e.what()).find("CLAP state restore failed")!=std::string::npos;}
 // A saved state FILE the plugin never saw: a state file (or the node's state folder) is gone, so it could not even be read
 // (the hosts' canonical and state_files::read throw a filesystem error for it). Same stand-in as a refusal (oscairn#331).
-bool stateFileMissing(const std::exception& e){const std::string what=e.what();return what.find("No such file")!=std::string::npos && what.find("filesystem error")!=std::string::npos;}
+// By its error code where the exception is the filesystem's own: its words are the standard library's (MSVC's say "The system
+// cannot find the file specified"); the words where it came across as text (a worker's).
+bool stateFileMissing(const std::exception& e){
+    if(const auto* f=dynamic_cast<const fs::filesystem_error*>(&e))return f->code()==std::errc::no_such_file_or_directory;
+    const std::string what=e.what();return what.find("No such file")!=std::string::npos && what.find("filesystem error")!=std::string::npos;}
 // Two saved snapshots alike, file for file and byte for byte.
 bool sameTree(const fs::path& a,const fs::path& b){
     std::error_code e;std::map<fs::path,uintmax_t> files;size_t count=0;
@@ -1987,18 +1991,31 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             }
             nextMacro=std::max(nextMacro,macro.id+1);macros.push_back(std::move(macro));
         }
-        // The controls must not loop.
-        std::function<bool(uint32_t,uint32_t,size_t)> reaches=[&](uint32_t from,uint32_t to,size_t depth){
-            if(depth>macros.size())return true;
-            for(const auto& m:macros)if(m.id==from)for(const auto& t:m.targets)if(t.kind==MacroTarget::Kind::Macro && (t.macro==to || reaches(t.macro,to,depth+1)))return true;
-            return false;};
-        for(const auto& m:macros)if(reaches(m.id,m.id,0))bad("controls loop");
-        // A lane's control carries no table curve below it (Session::flattenControls).
-        std::function<bool(uint32_t,size_t)> table=[&](uint32_t id,size_t depth){
-            if(depth>macros.size())return false;
-            for(const auto& m:macros)if(m.id==id)for(const auto& t:m.targets)if(t.curve==MacroTarget::Curve::Table || (t.kind==MacroTarget::Kind::Macro && table(t.macro,depth+1)))return true;
-            return false;};
-        for(const auto& m:macros)if(m.sourceNode && table(m.id,0))bad("a control a plugin's lane drives has a table curve below it");
+        // The controls must not loop, and a lane's control carries no table curve below it (Session::flattenControls): one
+        // depth-first walk over the controls each targets, each control and target once, so a hostile document's many
+        // paths through the same controls take no longer than its targets (a walk of every path is exponential).
+        {
+            std::map<uint32_t,size_t> at;for(size_t i=0;i<macros.size();++i)at[macros[i].id]=i;
+            std::vector<std::vector<size_t>> below(macros.size());std::vector<char> tabled(macros.size(),0);
+            for(size_t i=0;i<macros.size();++i)for(const auto& t:macros[i].targets){
+                if(t.curve==MacroTarget::Curve::Table)tabled[i]=1;
+                if(t.kind==MacroTarget::Kind::Macro)below[i].push_back(at.at(t.macro));}
+            std::vector<char> state(macros.size(),0); // 0 not reached, 1 on the walk's path, 2 done
+            std::vector<std::pair<size_t,size_t>> path;
+            for(size_t r=0;r<macros.size();++r){
+                if(state[r])continue;
+                state[r]=1;path.push_back({r,0});
+                while(!path.empty()){
+                    const size_t i=path.back().first;
+                    if(path.back().second<below[i].size()){
+                        const size_t j=below[i][path.back().second++];
+                        if(state[j]==1)bad("controls loop");
+                        if(!state[j]){state[j]=1;path.push_back({j,0});}
+                        continue;}
+                    for(const auto j:below[i])if(tabled[j])tabled[i]=1; // every control below is done: no loop
+                    state[i]=2;path.pop_back();}}
+            for(size_t i=0;i<macros.size();++i)if(macros[i].sourceNode && tabled[i])bad("a control a plugin's lane drives has a table curve below it");
+        }
         for(const auto& s:scenes)for(const auto& [m,v]:s.macros)if(!macroIds.count(m))bad("a scene value for an unknown control");
     }
     // Physical controls' overrides (RFC 0011), by the control's logical identity.

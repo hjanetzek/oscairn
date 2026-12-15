@@ -1,0 +1,6 @@
+// A widget whose stop reaches past its right edge.
+import { OscairnWidget, Stop } from "@oscairn/widget-1.slint";
+export component Bounds inherits OscairnWidget {
+    in property <[float]> values;
+    out property <[Stop]> stops: [{ x: 0.9, y: 0, w: 0.5, h: 1, label: "Past", kind: "value", index: 0 }];
+}

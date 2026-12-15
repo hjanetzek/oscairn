@@ -48,7 +48,7 @@ namespace
         "https://github.com/oscairn/oscairn",
         "",
         "",
-        "0.3.0",
+        "0.3.1",
         "A small polyphonic subtractive synth for tests and demos",
         features,
     };
@@ -371,6 +371,7 @@ namespace
         value=std::clamp(value,0.0,parameters[id-1].maximum);
         if(id==4)std::snprintf(text,size,"%s",oscillators[static_cast<size_t>(std::round(value))]);
         else if(id==10)std::snprintf(text,size,"%s",wheelTargets[static_cast<size_t>(std::round(value))]);
+        else if(id==8){const int bus=static_cast<int>(std::round(value));if(bus==0)std::snprintf(text,size,"Main");else std::snprintf(text,size,"Bus %d",bus);}
         else if(id<=3 || id==13)std::snprintf(text,size,"%.0f%%",value*100);
         else if(id>=11)std::snprintf(text,size,"%.3f s",value);
         else std::snprintf(text,size,"%.1f %s",value,parameters[id-1].unit);
@@ -382,6 +383,7 @@ namespace
         if(id<1 || id>parameters.size())return false;
         if(id==4)for(size_t i=0;i<oscillators.size();++i)if(std::strcmp(text,oscillators[i])==0){*value=i;return true;}
         if(id==10)for(size_t i=0;i<wheelTargets.size();++i)if(std::strcmp(text,wheelTargets[i])==0){*value=i;return true;}
+        if(id==8){if(std::strcmp(text,"Main")==0){*value=0;return true;}unsigned bus=0;int used=0;if(std::sscanf(text,"Bus %u%n",&bus,&used)==1 && text[used]==0 && bus>=1 && bus<=8){*value=bus;return true;}}
         char* end=nullptr;double parsed=std::strtod(text,&end);
         if(end==text || !std::isfinite(parsed))return false;
         while(*end==' ')++end;

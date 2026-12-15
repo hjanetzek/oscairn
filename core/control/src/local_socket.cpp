@@ -304,20 +304,21 @@ namespace oscairn
             std::function<void()> wake;
             std::mutex mutex;std::condition_variable armedOrStopping;
             std::vector<pollfd> watched;bool armed=false,stopping=false;
+            int wakeInMs=-1; // an app's deferred request waits for its yield to end: one wake then, none before
             local::Socket pipe[2]{local::none,local::none};
             ServiceThread thread; // off the audio path, its stack unlocked (RFC 0025)
             void run()
             {
                 for(;;)
                 {
-                    std::vector<pollfd> fds;
+                    std::vector<pollfd> fds;int timeout;
                     {
                         std::unique_lock lock(mutex);armedOrStopping.wait(lock,[&]{return armed || stopping;});
                         if(stopping)return;
-                        fds=watched;
+                        fds=watched;timeout=wakeInMs;
                     }
                     fds.push_back({pipe[0],POLLIN,0});
-                    if(local::poll(fds.data(),fds.size(),-1)<0)continue; // EINTR
+                    if(local::poll(fds.data(),fds.size(),timeout)<0)continue; // EINTR
                     if(fds.back().revents){char drain[64];while(::recv(pipe[0],drain,int(sizeof drain),0)>0){}continue;} // the set changed: look again
                     {std::lock_guard lock(mutex);armed=false;}
                     wake();
@@ -340,6 +341,7 @@ namespace oscairn
         std::atomic<uint64_t> started{0};std::atomic<bool> running{false},stopping{false};
         Peer* runner=nullptr;const std::string* runLine=nullptr;Clock::time_point runSince; // under transport
         std::string runMethod;bool served=false;std::set<uint64_t> refused;                 // what the helper did
+        Clock::time_point yieldAppCostlyUntil{};                                           // after an app's slow request refused another client, let retries land first
         uint64_t hostNow=0;Clock::time_point hostAt;                                       // poll()'s clock, carried on:
         uint64_t clock()const{return hostNow+uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-hostAt).count());}
         std::thread helper;
@@ -378,13 +380,14 @@ namespace oscairn
                         if(p->silentSince)p->silentSince=clock(); // now, not when poll() began
                         p->held=false;
                     }
+                if(!peer.app.empty() && !refused.empty())yieldAppCostlyUntil=Clock::now()+takeover;
                 refused.clear();served=false;
             }
             return reply;
         }
         // An app's line against its budget (both threads, under transport). True: refused, and `reply` is what to say (none for
         // notifications, which are dropped). An app refused continually has every connection closed and this throws, which closes the peer.
-        bool overBudget(Peer& peer,const std::string& line,std::optional<std::string>& reply)
+        bool overBudget(Peer& peer,const std::string& line,std::optional<std::string>& reply,bool* expensive=nullptr,bool deferExpensive=false,bool* deferred=nullptr)
         {
             double cheap=1,dear=0;std::vector<const json_value_s*> asked;
             Document doc(nullptr,&std::free);
@@ -396,11 +399,16 @@ namespace oscairn
                 for(auto* e=static_cast<const json_array_s*>(doc->payload)->start;e;e=e->next)count(e->value);
                 cheap=std::max<double>(1,double(asked.size()));
             }
+            if(expensive)*expensive=dear>0;
             const auto now=clock();
             auto& b=budgets[peer.app];
             const double dt=now>b.at&&b.at?double(now-b.at)/1e9:0;b.at=now;
             b.all=std::min(appBurst,b.all+dt*appRate);b.costly=std::min(costlyBurst,b.costly+dt*costlyRate);
-            if(b.all>=cheap && b.costly>=dear){b.all-=cheap;b.costly-=dear;return false;}
+            if(b.all>=cheap && b.costly>=dear)
+            {
+                if(deferExpensive && dear>0){if(deferred)*deferred=true;return false;}
+                b.all-=cheap;b.costly-=dear;return false;
+            }
             const auto wait=std::max(std::max(cheap-b.all,0.)/appRate,std::max(dear-b.costly,0.)/costlyRate);
             b.floodSince=b.floodLast && now-b.floodLast<appFloodGap?b.floodSince:now;b.floodLast=now;
             if(now-b.floodSince>=appFlood)
@@ -656,7 +664,10 @@ namespace oscairn
         std::unique_lock lock(s.transport);
         s.hostNow=now;s.hostAt=Clock::now();
         s.accept(s.peers);
-        for(auto& peer:s.peers)
+        // Trusted clients run before apps, and an app (all its connections together) runs at most one expensive request per tick
+        // (yielding briefly after one that refused another client as busy), so an app's expensive burst cannot starve trusted controls.
+        std::set<std::string> ranExpensive;
+        auto pollPeer=[&](std::unique_ptr<Impl::Peer>& peer)
         {
             auto& stream=peer->stream;
             try
@@ -668,19 +679,30 @@ namespace oscairn
                     if(stream.line(line))
                     {
                         if(line.size()>JsonRpc::maxMessageBytes)throw std::runtime_error("Request too large");
-                        if(!peer->app.empty()){std::optional<std::string> over;if(s.overBudget(*peer,line,over)){s.answer(*peer,over);++requests;peer->spoke=true;continue;}}
+                        bool expensive=false,deferred=false;
+                        if(!peer->app.empty())
+                        {
+                            const bool defer=(s.yieldAppCostlyUntil!=Clock::time_point{} && Clock::now()<s.yieldAppCostlyUntil) || ranExpensive.contains(peer->app);
+                            std::optional<std::string> over;
+                            if(s.overBudget(*peer,line,over,&expensive,defer,&deferred)){s.answer(*peer,over);++requests;peer->spoke=true;continue;}
+                            if(deferred){stream.input.insert(0,line+'\n');break;}
+                        }
                         const bool wasAttached=peer->rpc.attached(),wasReleased=peer->rpc.released();
                         s.answer(*peer,s.run(*peer,line,lock));
+                        if(peer->app.empty())s.yieldAppCostlyUntil={};
                         if(!wasAttached && peer->rpc.attached()){s.everAttached=true;s.abandoned=false;} // a UI back after a crash keeps it again
                         // The last window quitting normally: the user quit the app, whatever crashed before.
                         if(!wasReleased && peer->rpc.released() && std::none_of(s.peers.begin(),s.peers.end(),[&](const auto& p){return p!=peer && p->rpc.attached() && !p->rpc.released();}))s.abandoned=false;
                         ++requests;peer->spoke=true;
+                        if(expensive){if(!peer->app.empty())ranExpensive.insert(peer->app);break;}
                     }
                     else if(reads++>=16 || !stream.read(JsonRpc::maxMessageBytes+1))break;
                 }
             }
             catch(const std::exception&){stream.close();} // failure isolates this client
-        }
+        };
+        for(auto& peer:s.peers)if(peer->app.empty())pollPeer(peer);
+        for(auto& peer:s.peers)if(!peer->app.empty())pollPeer(peer);
         for(auto& peer:s.joining)s.peers.push_back(std::move(peer));
         s.joining.clear();
         // A handed connection that spoke was received; one never used lets its copy go after 5 s,
@@ -708,7 +730,8 @@ namespace oscairn
                 stream.flush();
                 const bool lines=stream.input.find('\n')!=std::string::npos;
                 if(stream.eof && !lines && stream.output.empty())stream.close();
-                more=more || lines; // over this poll's share: the rest at once, not at the next timer
+                const bool yielding=!peer->app.empty() && s.yieldAppCostlyUntil!=Clock::time_point{} && Clock::now()<s.yieldAppCostlyUntil;
+                more=more || (lines && !yielding); // over this poll's share: the rest at once, not at the next timer
             }
             catch(const std::exception&){stream.close();} // failure isolates this client
         }
@@ -751,18 +774,24 @@ namespace oscairn
         {
             // What the watcher looks at next: new requests, and room for replies held back.
             std::vector<pollfd> fds{{s.listener,POLLIN,0}};
+            const auto left=s.yieldAppCostlyUntil-Clock::now();
+            const bool yield=s.yieldAppCostlyUntil!=Clock::time_point{} && left>Clock::duration::zero();
+            int wakeIn=-1;
             for(const auto& peer:s.peers)
             {
                 const auto& stream=peer->stream;
-                const short events=short((stream.eof?0:POLLIN)|(stream.output.empty()?0:POLLOUT));
+                // An app with a request deferred by the yield is not watched for input: more bytes would wake it to defer again.
+                const bool deferred=yield && !peer->app.empty() && stream.input.find('\n')!=std::string::npos;
+                if(deferred)wakeIn=int(std::chrono::ceil<std::chrono::milliseconds>(left).count());
+                const short events=short((stream.eof||deferred?0:POLLIN)|(stream.output.empty()?0:POLLOUT));
                 if(events)fds.push_back({stream.fd,events,0});
             }
             const auto same=[](const pollfd& a,const pollfd& b){return a.fd==b.fd && a.events==b.events;};
             bool changed;
             {
                 std::lock_guard lock(w->mutex);
-                changed=!std::equal(fds.begin(),fds.end(),w->watched.begin(),w->watched.end(),same);
-                w->watched=std::move(fds);w->armed=true;
+                changed=wakeIn>=0 || w->wakeInMs>=0 || !std::equal(fds.begin(),fds.end(),w->watched.begin(),w->watched.end(),same);
+                w->watched=std::move(fds);w->wakeInMs=wakeIn;w->armed=true;
             }
             w->armedOrStopping.notify_one();
             if(changed)w->signal();

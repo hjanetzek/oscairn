@@ -12,6 +12,12 @@ default = ["desktop"]
 desktop = ["slint/backend-winit"]
 # Straight to a device's display (DRM dumb buffers, else /dev/fb), touch and keys through libinput: no X server.
 kms = ["slint/backend-linuxkms-noseat"]
+# Widgets a plugin ships as .slint files, compiled at run time and drawn in the shell's own tree (RFC 0051: the
+# runtime, src/widgets.rs). Off, a widget's place shows its fallback.
+widgets = ["dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler"]
+# RFC 0051 step 1's probe (src/widgets.rs `probe`): a `widget-probe` file in the config folder or OSCAIRN_WIDGET_PROBE
+# runs its measurements over the live shell. For measurement builds only, never a product's.
+widget-probe = ["widgets"]
 
 [dependencies]
 # Slint under the GPLv3 (it offers GPL-3.0-only, which an AGPL-3.0-or-later program may combine with).
@@ -23,6 +29,15 @@ libc = "0.2"
 regex = "1.13.1"
 # The layout reader the plugin check shares (core/layout/rust, RFC 0049 step 2): what a layout file draws.
 oscairn-layout = { path = "../core/layout/rust" }
+# The `widgets` feature: Slint's run-time compiler, at the UI's Slint version. `internal` for create_embedded, which a
+# ComponentContainer's factory needs (hidden API in 1.18.1; tested by src/widgets.rs's tests at every upgrade).
+slint-interpreter = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "internal"], optional = true }
+# The `widgets` feature: the item tree of a widget's trial instance, to count its elements (the limit of about 1,000);
+# already in Cargo.lock (slint's own core) at this version.
+i-slint-core = { version = "=1.18.1", default-features = false, optional = true }
+# The `widgets` feature: what a widget compiled to, read before it is drawn (no fonts, timers, popups or images from
+# outside its folder; repeaters over a written count); already in Cargo.lock (slint-interpreter's compiler).
+i-slint-compiler = { version = "=1.18.1", default-features = false, optional = true }
 
 # macOS: the winit event loop's activation policy, for the child of the desktop app (main.rs, no Dock icon of its own).
 [target.'cfg(target_os = "macos")'.dependencies]

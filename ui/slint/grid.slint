@@ -8,13 +8,15 @@
 
 import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, TabPlacement, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
 import { Row, ScrollBar } from "part.slint";
+import { WidgetLayer } from "@oscairn-widgets/slot.slint";
 
 export struct GridTile {
     x: length,
     y: length,
     w: length,
     h: length,
-    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button
+    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button,
+              // 11 a widget's focus stop (the widget draws it: the tile is its cursor and its accessible node)
     name: string,
     value: string,
     norm: float, // the value from 0 to 1 (a range's low end)
@@ -186,6 +188,7 @@ export global GridState {
     callback show-sub(int);
     callback scrolled(length);
     callback resized(); // the tiles' area changed size: laid out again
+    callback widget-input(); // a widget asked something of the page (src/widgets.rs `Event`)
 }
 
 // A waveform drawn as a path (a saw, square, sine, triangle, noise, pulse, saw down, sample and hold), in the text's color.
@@ -433,6 +436,14 @@ component Tile inherits Rectangle {
     in property <GridTile> data;
     in property <int> index;
     in property <bool> live: true; // the screen it is on is shown
+    // A widget's focus stop is an accessible node of its own: the widget's drawing has none (RFC 0051, Accessibility).
+    if data.kind == 11: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        accessible-role: slider;
+        accessible-label: data.name;
+        accessible-value: data.value;
+    }
     // What a touch does, said to whoever shows the tile: a page of the grid (`Grid`) or a row of tiles (`TileRow`).
     callback grab(int, int);
     callback drag(int, int, float);
@@ -465,7 +476,8 @@ component Tile inherits Rectangle {
     value-measure := Text {
         visible: false;
         text: data.value;
-        font-size: Theme.small;
+        font-size: data.kind == 6 ? Theme.body : Theme.small;
+        font-weight: data.kind == 6 ? 700 : 400;
     }
     property <length> knob-max: compact ? Theme.touch : 76px;
     property <length> drag-span: 150px;
@@ -478,8 +490,16 @@ component Tile inherits Rectangle {
     // An upright slider or a drawbar: its name across the top over the column, its value under it (the foot).
     property <bool> upright: data.kind == 7 || data.kind == 8;
     property <length> foot: root.upright ? Theme.small * 1.5 + Theme.pad-narrow : 0px;
+    // A knob whose name and the room kept for a value (`value-room`) do not fit side by side (a narrow tile, twelve to a
+    // row): the name across the top and the value under the knob, shrunk to 70% before it is cut. Decided by the name and
+    // the tile, never the value, so turning a knob does not move its tile's text.
+    property <length> value-room: Theme.small * 4.5;
+    property <bool> stacked: data.kind == 1 && !root.compact && !root.line && !root.cell && name-measure.preferred-width + root.value-room + 2 * root.pad + Theme.pad-narrow > self.width;
+    // The value beside the name: all the name leaves, and at least the value room (at most 45% of the tile), whatever
+    // the value says.
+    property <length> beside-w: max(self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow, min(root.value-room, (self.width - 2 * root.pad) * 0.45));
     // A tile alone is a section; one in a run is drawn by its card.
-    if !data.linked && data.kind != 10: Section {
+    if !data.linked && data.kind != 10 && data.kind != 11: Section {
         width: parent.width;
         height: parent.height;
     }
@@ -507,10 +527,10 @@ component Tile inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if !root.compact && !root.line && data.kind != 10: Text {
+    if !root.compact && !root.line && data.kind != 10 && data.kind != 11: Text {
         x: root.pad;
         y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
+        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || root.stacked || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width - 2 * root.pad - root.beside-w;
         text: data.name;
         color: Theme.muted;
         font-size: Theme.small;
@@ -531,10 +551,10 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10) || root.says) && !(root.compact && data.kind == 1) && !root.line && !root.upright: Text {
-        x: parent.width * 0.55;
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !(root.compact && data.kind == 1) && !root.line && !root.upright && !root.stacked: Text {
+        x: parent.width - root.pad - root.beside-w;
         y: root.name-y;
-        width: parent.width * 0.45 - root.pad;
+        width: root.beside-w;
         text: data.value;
         color: data.editing ? Theme.accent : Theme.text;
         font-size: data.kind == 6 ? Theme.body : Theme.small;
@@ -588,7 +608,7 @@ component Tile inherits Rectangle {
         lit: root.lit;
         ghost: data.ghost;
     }
-    property <length> knob-side: min(min(self.height - self.control-y - (self.compact ? Theme.pad-tight : Theme.margin), self.width - 2 * self.pad), self.knob-max);
+    property <length> knob-side: min(min(self.height - self.control-y - (self.compact ? Theme.pad-tight : Theme.margin) - (self.stacked ? Theme.small * 1.5 : 0px), self.width - 2 * self.pad), self.knob-max);
     property <length> knob-x: self.compact ? self.pad : (self.width - self.knob-side) / 2;
     // A compact knob under 28 px is a value cell instead: the value and a thin bar of where it stands (the operator table's
     // level bar); the whole tile stays the touch target.
@@ -637,6 +657,15 @@ component Tile inherits Rectangle {
         norm: data.norm;
         lit: root.lit;
         ghost: data.ghost;
+    }
+    if root.stacked: FitText {
+        x: Theme.pad-tight;
+        y: root.control-y + root.knob-side;
+        width: parent.width - 2 * Theme.pad-tight;
+        height: Theme.small * 1.5;
+        text: data.value;
+        ink: data.editing ? Theme.accent : Theme.text;
+        size: Theme.small;
     }
     // A compact knob's value beside it, shrunk to 70% before it is cut.
     if data.kind == 1 && root.compact && !root.cell: FitText {
@@ -775,7 +804,7 @@ component Tile inherits Rectangle {
     }
     // Touch: drag on knobs and sliders (a range takes the nearer end), tap on switches and dropdowns; a stepper's
     // minus and plus take their own taps.
-    if data.kind != 2 && data.kind != 6 && data.kind != 9: TouchArea {
+    if data.kind != 2 && data.kind != 6 && data.kind != 9 && data.kind != 11: TouchArea {
         property <float> start;
         property <int> end;
         property <float> across: (self.mouse-x - root.cx - root.reach) / max(1px, root.cw - 2 * root.reach);
@@ -1092,6 +1121,12 @@ export component Grid inherits Rectangle {
             y: c.y - GridState.scroll;
             width: c.w;
             height: c.h;
+        }
+        // The page's widgets (RFC 0051), under their stops' tiles.
+        if !GridState.list-rows: WidgetLayer {
+            width: parent.width;
+            height: parent.height;
+            scroll: GridState.scroll;
         }
         if !GridState.list-rows: Rectangle {
             for t[i] in GridState.tiles: Tile {
