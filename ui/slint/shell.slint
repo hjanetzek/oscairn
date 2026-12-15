@@ -23,7 +23,8 @@ import { Settings, SettingsState } from "settings.slint";
 import { Notice, NoticeState } from "notice.slint";
 import { ControlPopup, ControlPopupState } from "popup.slint";
 import { EditColumn, EditState, EditTile } from "partedit.slint";
-export { Theme, ButtonStyle, EdgeStyle, DepthStyle, SliderStyle, TabStyle, TabPlacement, TabLabel, MarkStyle, SectionStyle, RowStyle, Bar, BarAction, HomeState, TileData, SetlistState, SlotData, BarStop, PlayState, SceneData, StripData, KnobButton, PlayLayout, PartState, SettingData, InfoLine, PartsState, PartRowData, ChipData, SendData, ToolData, MixerState, MixStrip, ControlsState, ControlRowData, TableRowData, TableCellData, ControlToolData, MenuState, MenuRow, RoutingState, RoutingBox, RoutingWire, RoutingLink, PanelCellData, PanelRowData, KeyboardState, KeyData, StripState, StripKey, PianoState, PianoKey, PianoBand, PianoControl, GridState, GridTile, GridCard, GridHeading, GridPanel, GridPoint, LibraryState, SideGeo, NoticeState, SettingsState, KnobEdge, ScreenKnobs, ControlPopupState, EditState, EditTile }
+import { WidgetProbe, WidgetSlot, WidgetState } from "@oscairn-widgets/slot.slint";
+export { Theme, ButtonStyle, EdgeStyle, DepthStyle, SliderStyle, TabStyle, TabPlacement, TabLabel, MarkStyle, SectionStyle, RowStyle, Bar, BarAction, HomeState, TileData, SetlistState, SlotData, BarStop, PlayState, SceneData, StripData, KnobButton, PlayLayout, PartState, SettingData, InfoLine, PartsState, PartRowData, ChipData, SendData, ToolData, MixerState, MixStrip, ControlsState, ControlRowData, TableRowData, TableCellData, ControlToolData, MenuState, MenuRow, RoutingState, RoutingBox, RoutingWire, RoutingLink, PanelCellData, PanelRowData, KeyboardState, KeyData, StripState, StripKey, PianoState, PianoKey, PianoBand, PianoControl, GridState, GridTile, GridCard, GridHeading, GridPanel, GridPoint, LibraryState, SideGeo, NoticeState, SettingsState, KnobEdge, ScreenKnobs, ControlPopupState, EditState, EditTile, WidgetProbe, WidgetState }
 
 export component Shell inherits Window {
     // A computer's window: its title and least size (windows.rs); a device's screen is its size, with neither set.
@@ -234,6 +235,14 @@ export component Shell inherits Window {
         width: pane.width;
         height: root.content-bottom - root.content-top - root.edit-note-h;
         visible: root.screen == 7;
+    }
+    // RFC 0051 step 1 (#621): a widget compiled at run time, at Part Edit's pane or over the whole page (src/widgets.rs).
+    if WidgetProbe.place > 0: WidgetSlot {
+        x: WidgetProbe.place == 1 ? max(160px, min(260px, root.content-right / 5)) : 0px;
+        y: root.content-top;
+        width: root.content-right - self.x;
+        height: root.content-bottom - root.content-top;
+        background: Theme.background;
     }
     // The bar of what the screen's knobs do, on the edge the device's knobs are on (the profile's
     // screenKnobs): over the screen's own edge, under the overlays.

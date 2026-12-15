@@ -1,0 +1,9 @@
+// The same through a component of its own: a repeater of 100 cells, each a repeater of 100.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+component Cell inherits Rectangle {
+    for j in 100: Rectangle { x: j * 1px; width: 1px; height: 1px; background: Theme.accent; }
+}
+export component NestedCell inherits OscairnWidget {
+    in property <[float]> values;
+    for i in 100: Cell { y: i * 1px; }
+}

@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// `@oscairn/widget-1.slint`: the library a plugin's widget imports (RFC 0051, the contract, widget API version 1), served
+// from memory by the host's file loader (src/widgets.rs). The host keeps `Theme` current with its own theme.
+
+// A focus stop: a rectangle in fractions of the widget's width and height (0 to 1), its label (the top bar's and the
+// screen reader's), what a knob does on it ("value": the host steps bound parameter `index`; "adjust": the host calls
+// the widget's `adjust(stop, delta)`), and the bound parameter it names.
+export struct Stop { x: float, y: float, w: float, h: float, label: string, kind: string, index: int }
+
+export global Theme {
+    in property <color> background: #111317;
+    in property <color> surface: #1D2127;
+    in property <color> raised: #2D333B;
+    in property <color> border: #4A535E;
+    in property <color> ink: #F6F8FA;
+    in property <color> muted: #B4BDC8;
+    in property <color> accent: #FF9A45;
+    in property <color> on-accent: #000000;
+    in property <color> focus: #FF9A45;
+    in property <color> positive: #5AD9A4;
+    in property <color> danger: #FF6B63;
+    in property <[color]> operators: [#FF9A45, #FF9A45, #FF9A45, #FF9A45, #FF9A45, #FF9A45, #FF9A45, #FF9A45];
+    in property <length> stroke: 2px;
+    in property <length> hair: 1px;
+    in property <length> radius: 6px;
+    in property <length> small: 13px;
+    in property <length> body: 16px;
+    in property <length> title: 20px;
+    in property <length> gap: 4px;
+    in property <length> pad: 10px;
+    in property <float> font-scale: 1;
+    in property <float> spacing: 1;
+    in property <bool> dark: true;
+}
+
+// slint-interpreter 1.18.1 makes public only the properties and callbacks the exported component declares itself, not
+// those it inherits (measured in step 1): so each widget declares the contract's names it uses, and this is its root.
+// A Window, so the compiler does not wrap the widget in one of its own, whose background is the style's opaque one
+// (measured: a white page behind the widget); drawn inside the shell's tree it is a transparent rectangle.
+export component OscairnWidget inherits Window {
+    background: transparent;
+}

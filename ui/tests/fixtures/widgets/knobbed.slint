@@ -1,0 +1,19 @@
+// A widget with an `adjust` stop and one whose press it takes: a point that moves two parameters, and a reset.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Knobbed inherits OscairnWidget {
+    in property <[float]> values;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.5, h: 1, label: "Both", kind: "adjust", index: 0 },
+        { x: 0.5, y: 0, w: 0.5, h: 1, label: "Second", kind: "value", index: 1 },
+    ];
+    callback set(int, float);
+    callback adjust(int, int);
+    callback activate(int);
+    adjust(stop, delta) => {
+        root.set(0, max(0, min(1, root.values[0] + delta / 100)));
+        root.set(1, max(0, min(1, root.values[1] - delta / 100)));
+    }
+    activate(stop) => { root.set(1, 0.5); }
+    Rectangle { width: root.width * root.values[0]; background: Theme.accent; }
+}
