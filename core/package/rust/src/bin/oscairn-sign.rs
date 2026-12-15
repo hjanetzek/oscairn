@@ -10,6 +10,7 @@ use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manife
 use oscairn_package::read::{read, PartState, Selection};
 use oscairn_package::rules::{known_platform, PLATFORMS};
 use oscairn_package::signing::{app_message, build_message, key_id, verify, Key, Signature};
+use oscairn_package::space;
 use oscairn_package::write::{bundle_digest, files, write};
 use oscairn_package::{Error, Result};
 use std::fs;
@@ -471,7 +472,7 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
     write(out, &m, &folders, spec.key.as_ref())?;
     // Read back whole, every part, as a device and the repository read it.
     let optional = spec.libraries.iter().filter(|l| l.4).map(|l| l.0.clone()).collect();
-    let back = Container::open(out).and_then(|c| read(&c, &scratch.0.join("read"), &Selection { platform: None, optional, skip: Vec::new() }));
+    let back = Container::open(out).and_then(|c| read(&c, &scratch.0.join("read"), &Selection { optional, ..Selection::default() }));
     let p = match back {
         Ok(p) => p,
         Err(e) => {
@@ -524,7 +525,9 @@ fn verify_command(args: &[String]) -> Result<Option<()>> {
     for s in stores {
         c = c.with_store(s);
     }
-    let p = read(&c, &into, &Selection { platform, optional: Vec::new(), skip: Vec::new() })?;
+    // The room free where it stages, as the installers check it: the folder's parent, as the staging folder is new.
+    let parent = into.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let p = read(&c, &into, &Selection { platform, room: space::available(parent), ..Selection::default() })?;
     let mut lines = vec![format!("archive {} {}", p.manifest.id, p.signer())];
     let mut outside = Vec::new();
     for (part, state) in p.manifest.parts.iter().zip(&p.parts) {
