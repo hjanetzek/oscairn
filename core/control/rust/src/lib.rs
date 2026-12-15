@@ -3,7 +3,8 @@
 //! checked against it on the control transcripts (core/control/tests/replay.py).
 
 pub mod files;
-pub mod json;
+/// JSON as the C++ reads it, shared with the layout reader (core/layout/rust).
+pub use oscairn_layout::json;
 pub mod local_socket;
 pub mod local_transport;
 pub mod rpc;

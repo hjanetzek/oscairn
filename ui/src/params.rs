@@ -524,7 +524,7 @@ impl Screen {
             }
         }
         self.model = match pick {
-            Some(k) => self.layouts[k].model(),
+            Some(k) => plugin_layout::model(&self.layouts[k]),
             None => Model::build(&self.params, self.declared.as_ref()),
         };
         self.entries = self.model.entries();

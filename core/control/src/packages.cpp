@@ -7,6 +7,7 @@
 #include "oscairn/repository.h"
 #include "oscairn/library.h"
 #include "oscairn/signing.h"
+#include "FileHalves.h"
 #include "JsonInput.h"
 #include "sheredom/json.h"
 #include <algorithm>
@@ -25,15 +26,6 @@ namespace {
 namespace fs=std::filesystem;
 fs::path knownFile(){return dataHome()/"repositories.json";}
 std::mutex knownMutex; // repositories.json: written by job threads (serials seen) and the control thread (the list)
-
-// repositories.json: the highest serial seen of each repository, by its root key and the ID its
-// root gives, so an older root (from a stale or hostile mirror) is refused and a root claiming
-// another repository's ID has serials of its own; the repositories the user added; and which are
-// turned on or off, by address: {"format":"oscairn.repositories","version":2,
-// "seen":{"<root key>":{"<repository>":<serial>}},"added":[{"address","name","key"}],"enabled":{"<address>":true|false}}.
-// Version 1 kept serials by the repository ID alone ("seen":{"<repository>":<serial>}); those are
-// read as `unkeyed` and kept until the next root read (see()).
-struct Known { std::map<std::string,std::map<std::string,uint64_t>> seen; std::map<std::string,uint64_t> unkeyed; std::vector<Control::Repository> added; std::map<std::string,bool> enabled; };
 std::string str(const json_value_s* v){if(!v || v->type!=json_type_string)return {};const auto* s=static_cast<const json_string_s*>(v->payload);return {s->string,s->string_size};}
 bool serial(const json_value_s* v,uint64_t& out){
     if(v->type!=json_type_number)return false;
@@ -41,6 +33,16 @@ bool serial(const json_value_s* v,uint64_t& out){
     try{out=std::stoull(std::string(n->number,n->number_size));return true;}catch(const std::exception&){return false;}
 }
 std::string name(const json_object_element_s* m){return {m->name->string,m->name->string_size};}
+}
+
+namespace files {
+// repositories.json: the highest serial seen of each repository, by its root key and the ID its
+// root gives, so an older root (from a stale or hostile mirror) is refused and a root claiming
+// another repository's ID has serials of its own; the repositories the user added; and which are
+// turned on or off, by address: {"format":"oscairn.repositories","version":2,
+// "seen":{"<root key>":{"<repository>":<serial>}},"added":[{"address","name","key"}],"enabled":{"<address>":true|false}}.
+// Version 1 kept serials by the repository ID alone ("seen":{"<repository>":<serial>}); those are
+// read as `unkeyed` and kept until the next root read (see()).
 Known readKnown(){
     Known out;
     std::error_code e;
@@ -122,6 +124,8 @@ Control::Repository checked(const Control::Repository& in,const std::string& ori
     if(r.name.empty())r.name="Repository "+signing::keyId(r.key);
     return r;
 }
+}
+namespace {
 // A repository on the web (https:// or http://), or in a folder.
 std::unique_ptr<repository::Source> sourceFor(const std::string& source,const std::atomic<bool>* cancel){
     if(source.empty() || source.size()>4096)throw std::invalid_argument("a repository is a folder holding repository.json, or its https:// address");
@@ -129,6 +133,9 @@ std::unique_ptr<repository::Source> sourceFor(const std::string& source,const st
     return repository::folder(source);
 }
 fs::path scratch(const char* suffix){return stagingFolder("install")+=suffix;}
+}
+
+namespace files {
 // The repository this device knows a source as: by its address, else, for a folder (a copy on a
 // drive), by its verified root key; null when it knows none.
 const Control::Repository* knownAs(const std::vector<Control::Repository>& known,const std::string& source,const std::string& rootKey){
@@ -176,9 +183,8 @@ std::vector<repository::Revocations> keptRevocations(const std::string& rootKey)
 // and the official repository's, for a key or a build, as the official list speaks for every
 // repository. Another repository's list speaks only for its own packages, so one the user added
 // cannot withdraw what the official one or another lists.
-struct Lists { std::vector<repository::Revocations> own, official; std::string ownName, officialName; };
 // Why a release is withdrawn by them, or an empty reason: signers are key IDs, builds digests.
-Control::Withdrawal withdrawal(const Lists& l,const std::string& id,const std::string& version,const std::vector<std::string>& signers,const std::vector<std::string>& builds={}){
+Control::Withdrawal withdrawal(const Lists& l,const std::string& id,const std::string& version,const std::vector<std::string>& signers,const std::vector<std::string>& builds){
     auto by=[&](const std::vector<repository::Revocations>& lists,const std::string& name,bool versions)->std::optional<Control::Withdrawal>{
         for(const auto& r:lists){
             if(versions)for(const auto& v:r.versions)if(v.id==id && v.version==version)return Control::Withdrawal{name,v.reason,v.date};
@@ -192,6 +198,10 @@ Control::Withdrawal withdrawal(const Lists& l,const std::string& id,const std::s
     return {};
 }
 std::string withdrawnSaying(const std::string& id,const std::string& version,const Control::Withdrawal& w){return id+" "+version+" was withdrawn by "+w.repository+": "+w.reason;}
+}
+using namespace files;
+
+namespace {
 // A file removed when it goes out of scope, unless kept.
 struct Gone{fs::path p;~Gone(){std::error_code e;if(!p.empty())fs::remove(p,e);}};
 // A blob as a file, the size and SHA-256 the signed index's chain gives: read in place from a
@@ -349,11 +359,10 @@ std::vector<Control::Repository> Session::shipped() const{
     return out;
 }
 
-std::vector<Control::Repository> Session::repositories(){
+std::vector<Control::Repository> files::listed(std::vector<Control::Repository> out,bool hideOfficial){
     Known known;
     {std::lock_guard lock(knownMutex);known=readKnown();}
-    auto out=shipped();
-    out.front().enabled=!hideOfficial_;
+    out.front().enabled=!hideOfficial;
     out.insert(out.end(),known.added.begin(),known.added.end());
     for(auto& r:out)if(const auto e=known.enabled.find(r.address);e!=known.enabled.end())r.enabled=e->second;
     // Names as everything shows them: one read like an earlier one's (a repository the user added
@@ -365,6 +374,8 @@ std::vector<Control::Repository> Session::repositories(){
     }
     return out;
 }
+
+std::vector<Control::Repository> Session::repositories(){return listed(shipped(),hideOfficial_);}
 
 void Session::addRepository(const Repository& in){
     auto r=checked(in,"user");
