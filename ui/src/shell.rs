@@ -2597,8 +2597,11 @@ impl App {
         self.params.open(node, name);
         let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
         self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
-        // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
-        self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
+        // Its layout files, beside its build on this machine (RFC 0048 tier 2), its id's own in a bundle of several; none:
+        // the generated editor.
+        let plugin = found.map(|n| &n["plugin"]);
+        let id = plugin.and_then(|p| p["id"].as_str()).unwrap_or_default();
+        self.params.set_layouts(plugin.and_then(|p| p["path"].as_str()).map(|b| crate::plugin_layout::files(b, id)).unwrap_or_default());
         self.go(Screen::Params);
     }
 

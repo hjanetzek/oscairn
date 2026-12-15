@@ -208,6 +208,7 @@ namespace
     // every Session of the check tells it offline, so a plugin that waits for its streams does (the host sets the mode, as it does for
     // any offline render). Asked of an instance of the plugin made here, as the host does; otherwise the check renders as it always has.
     ProcessingMode mode = ProcessingMode::Realtime;
+    std::vector<std::string> bundleIds; // every plugin id the bundle's factory lists (chooseMode), for its Layouts/ folders
     void chooseMode(const std::string& plugin, const std::string& id)
     {
         std::string why = "no clap.render extension";
@@ -225,6 +226,9 @@ namespace
         }(); // stays loaded: the Sessions load it again
         if(entry && entry->init(plugin.c_str()))
         {
+            const auto* ids = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+            for(uint32_t k = 0; ids && k < ids->get_plugin_count(ids); ++k)
+                if(const auto* d = ids->get_plugin_descriptor(ids, k); d && d->id) bundleIds.push_back(d->id);
             static const clap_host_t host{CLAP_VERSION, nullptr, "oscairn-plugin-check", "Oscairn", "", "1", [](const clap_host_t*, const char*) -> const void* { return nullptr; }, [](const clap_host_t*) {}, [](const clap_host_t*) {}, [](const clap_host_t*) {}};
             const auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
             if(const auto* p = factory ? factory->create_plugin(factory, &host, id.c_str()) : nullptr)
@@ -248,14 +252,43 @@ namespace
     // host that draws it. Each *.json there must match the schema, name a rich view oscairn.ui draws
     // and a screen mode the RFC defines, and bind only parameters the plugin really declares (by
     // module path, oscairn.ui field and index); a problem is refused, naming the file, the JSON path
-    // and the trouble. A plugin with no Layouts/ folder carries no layout and is not touched.
-    void layoutCheck(Session& s, NodeId node, const fs::path& build)
+    // and the trouble. A plugin with no Layouts/ folder carries no layout and is not touched. In a
+    // bundle of several plugins, Layouts/<plugin id>/ holds one plugin's files (#699), checked for
+    // that plugin; a folder there whose name cannot be a plugin id is refused, but for widgets/,
+    // and so is a link, and a folder that is the id but for case.
+    void layoutCheck(Session& s, NodeId node, const fs::path& build, const std::string& id)
     {
-        const fs::path layouts = (fs::is_directory(build) ? build : build.parent_path()) / "Layouts";
+        const fs::path layouts = layoutFolder(build, ""); // no id: the plain folder
+        if(fs::is_symlink(layouts)) { check(false, "layout folder " + layouts.string() + " is a link: a layout folder is never one"); return; }
         if(!fs::is_directory(layouts)) return; // no layout files in this plugin
+        const fs::path own = layoutFolder(build, id);
+        // A link anywhere is refused (one plugin's folder must not read another's files); a folder's name is compared
+        // as listed, so one a case-insensitive file system (macOS, Windows) would match, but a device would not, is refused.
+        const auto folders = [&](const fs::path& in, bool top) {
+            for(const auto& e : fs::directory_iterator(in))
+            {
+                const std::string name = e.path().filename().string(), at = e.path().string();
+                if(e.is_symlink()) { check(false, "layout entry " + at + " is a link: links are never followed"); continue; }
+                if(!e.is_directory()) continue;
+                if(name == "widgets") continue; // RFC 0051's widget files beside these layouts
+                if(layoutNamesAlike(name, "widgets")) { check(false, "layout folder " + at + ": write widgets/ in lower case"); continue; }
+                if(!top) continue;
+                if(!layoutFolderName(name)) { check(false, "layout folder " + at + ": not a plugin id (letters, digits, '.', '-' and '_', at most 128, not ending in a dot)"); continue; }
+                if(name != id && layoutNamesAlike(name, id)) { check(false, "layout folder " + at + ": not " + id + ", which differs only in case; a device reads names exactly"); continue; }
+                if(name == id) check(true, "layout folder " + at + " is " + id + "'s");
+                else if(!bundleIds.empty() && std::find(bundleIds.begin(), bundleIds.end(), name) == bundleIds.end())
+                    std::printf("warning: layout folder %s names no plugin of this bundle; its files are never read\n", at.c_str());
+            }
+        };
+        folders(layouts, true);
+        if(own != layouts) folders(own, false);
         std::vector<std::string> files;
-        for(const auto& e : fs::directory_iterator(layouts))
-            if(e.is_regular_file() && e.path().extension() == ".json") files.push_back(e.path().string());
+        for(const auto& e : fs::directory_iterator(own))
+            if(e.path().extension() == ".json")
+            {
+                if(e.is_symlink()) continue; // refused above
+                if(e.is_regular_file()) files.push_back(e.path().string());
+            }
         std::sort(files.begin(), files.end());
         const auto parameters = s.parameters(node);
         for(const auto& file : files)
@@ -416,9 +449,6 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
                              ", " + (c.before ? std::to_string(*c.before) : "nothing (new)") + " in " + oldVersion + (c.after && !c.before ? " (new, and not at its default)" : ""));
         }
         if(addedOnly) check(true, what + ": opens in " + version + " with every parameter as " + oldVersion + " reads it");
-        // The old render came after a first one on the same instance (the parameters set above), so a plugin whose sound runs on
-        // (a random source, an LFO phase) is compared from the same point: this one is played once first, the same as that.
-        render(s, synth);
         const auto after = render(s, notes);
         if(noteEffect)
         {
@@ -554,7 +584,7 @@ int main(int argc, char** argv)
             if(noteEffect) a.setPartMidiOut(part, {{{DeviceRule::Kind::All}}, 0});
             a.commit();
             check(a.sessionStatus().failures.empty(), "loads in a part");
-            layoutCheck(a, node, fs::path(plugin)); // its Layouts/ files, checked at install (RFC 0048)
+            layoutCheck(a, node, fs::path(plugin), id); // its Layouts/ files, checked at install (RFC 0048)
             if(!stateFile.empty())
             {
                 // The state, put in the saved Performance's snapshot and opened: the path a saved sound's state takes to the plugin.

@@ -73,3 +73,54 @@ fn picture(name: &str, params: &serde_json::Value, file: &str, page: i32, text: 
     s.frame();
     png(&s, &format!("plugin-pages-{name}-fantom"));
 }
+
+/// A page of knobs, one to a column of `names.len()`, every value saying `text`, at the FANTOM's size in Part Edit.
+fn knobs(names: &[&str], text: &'static str) -> Screen {
+    let params: Vec<serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| json!({"id": k + 1, "name": n, "module": format!("M{k}"), "field": "", "index": 0, "minimum": 0.0, "maximum": 1.0, "defaultValue": 0.5, "stepped": false, "flags": 0, "widget": "auto", "priority": 0, "group": 0}))
+        .collect();
+    let elements: Vec<serde_json::Value> =
+        (0..names.len()).map(|k| json!({"element": "knob", "parameter": {"module": format!("M{k}"), "field": "", "index": 0}, "place": {"x": k, "y": 0, "w": 1, "h": 2}})).collect();
+    let layout = json!({"format": "oscairn.layout", "version": 1, "screen": {"mode": "full", "min": {"width": 640, "height": 360}, "grid": {"columns": names.len(), "rows": 8}},
+        "pages": [{"id": "main", "title": "Main", "elements": elements}]})
+    .to_string();
+    open_with(&json!({ "parameters": params }), vec![layout], FANTOM, true, &move |_, _| text.into()).0
+}
+
+/// The pixels that differ between two pictures in each of `n` equal columns of the page's area.
+fn differ_by_column(a: &Screen, b: &Screen, n: usize) -> Vec<usize> {
+    let k = a.scale;
+    let (x0, x1) = ((a.ui.get_grid_x() * k) as usize, ((a.ui.get_grid_x() + a.ui.get_grid_width()) * k) as usize);
+    let w = (x1.min(a.w) - x0) / n;
+    (0..n).map(|c| (0..a.h).flat_map(|y| (x0 + c * w..x0 + (c + 1) * w).map(move |x| y * a.w + x)).filter(|&i| a.pixels[i] != b.pixels[i]).count()).collect()
+}
+
+// A knob too narrow for its name and value side by side (twelve to a row at the FANTOM's size, as oscairn/effects' pages
+// can be) says its value under the knob: "0.80" is read, not cut to "0..." or "0.8...". The page drawn with every value
+// "0.80" and then "0.81" differs in every knob's column; a value cut before its last digit would draw the same.
+#[test]
+fn a_knobs_value_beside_a_short_name_is_not_cut() {
+    let names = ["Mix", "Time", "Fdbk", "Tone", "Size", "Damp", "Rate", "Depth", "Wet", "Dry", "Lo", "Hi"];
+    let (a, b) = (knobs(&names, "0.80"), knobs(&names, "0.81"));
+    png(&a, "plugin-pages-knob-values-fantom");
+    let d = differ_by_column(&a, &b, names.len());
+    assert!(d.iter().all(|&n| n > 0), "every knob's value is drawn whole: {d:?} pixels differ by column");
+}
+
+// A knob's tile is laid out by its name and its width, not its value (#702 review): turning a knob from "1" to
+// "-12.5 dB" does not cut its name. Six knobs with long names to a row: the names drawn and then with their last
+// letter changed differ in every column, with either value.
+#[test]
+fn a_knobs_name_stays_whole_whatever_its_value_says() {
+    let names = ["Feedback", "Modulation", "Resonance", "Brightness", "Character", "Spread"];
+    let other: Vec<String> = names.iter().map(|n| format!("{}x", &n[..n.len() - 1])).collect();
+    let other: Vec<&str> = other.iter().map(|n| n.as_str()).collect();
+    for value in ["1", "-12.5 dB"] {
+        let (a, b) = (knobs(&names, value), knobs(&other, value));
+        png(&a, &format!("plugin-pages-knob-names-{}-fantom", if value == "1" { "short" } else { "long" }));
+        let d = differ_by_column(&a, &b, names.len());
+        assert!(d.iter().all(|&n| n > 0), "every name is drawn whole with the value {value:?}: {d:?} pixels differ by column");
+    }
+}
