@@ -736,7 +736,7 @@ endif()
 # profile's workerExtraBlock, the Sampler there, the Basic Synth here).
 foreach(variant IN ITEMS "" "-workers" "-hosts" "-chain")
     add_test(NAME control-performance-switch-steps${variant} COMMAND oscairn-performance-switch-test
-        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-sampler> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:kick-clap-fixture-normal>)
+        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-sampler> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-slow>)
     set(steps_env "OSCAIRN_SWITCH_STEPS=1")
     if(variant)
         string(APPEND steps_env ";OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")
