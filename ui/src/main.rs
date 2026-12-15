@@ -104,10 +104,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if std::env::var_os("SLINT_SCALE_FACTOR").is_none() && profile.scale > 1. {
         std::env::set_var("SLINT_SCALE_FACTOR", profile.scale.to_string());
     }
-    // RFC 0051 step 1 (#621): the widget probe, with the backend's frame statistics for its draws.
-    #[cfg(feature = "widgets")]
+    // RFC 0051 step 1 (#621): the widget probe, with the backend's frame statistics for its draws (a measurement build's
+    // `widget-probe` feature only, never a product's).
+    #[cfg(feature = "widget-probe")]
     let probe = widgets::asked();
-    #[cfg(feature = "widgets")]
+    #[cfg(feature = "widget-probe")]
     if probe.is_some() && std::env::var_os("SLINT_KMS_FRAME_STATS").is_none() {
         std::env::set_var("SLINT_KMS_FRAME_STATS", "1");
     }
@@ -184,7 +185,7 @@ fn main() -> Result<(), slint::PlatformError> {
         windows::set_up(socket.clone(), &profile, &ui);
     }
     shell::start(0, &ui, socket, &profile, post).map_err(|e| slint::PlatformError::Other(e.to_string()))?;
-    #[cfg(feature = "widgets")]
+    #[cfg(feature = "widget-probe")]
     let _probe = probe.map(|set| widgets::probe(&ui, &set));
     let result = ui.run();
     #[cfg(unix)]

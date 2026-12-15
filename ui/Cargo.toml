@@ -15,6 +15,9 @@ kms = ["slint/backend-linuxkms-noseat"]
 # Widgets a plugin ships as .slint files, compiled at run time and drawn in the shell's own tree (RFC 0051: the
 # runtime, src/widgets.rs). Off, a widget's place shows its fallback.
 widgets = ["dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler"]
+# RFC 0051 step 1's probe (src/widgets.rs `probe`): a `widget-probe` file in the config folder or OSCAIRN_WIDGET_PROBE
+# runs its measurements over the live shell. For measurement builds only, never a product's.
+widget-probe = ["widgets"]
 
 [dependencies]
 # Slint under the GPLv3 (it offers GPL-3.0-only, which an AGPL-3.0-or-later program may combine with).
