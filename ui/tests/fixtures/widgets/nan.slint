@@ -1,0 +1,11 @@
+// A widget that answers a press with values that are not numbers.
+import { OscairnWidget, Stop } from "@oscairn/widget-1.slint";
+export component NotANumber inherits OscairnWidget {
+    in property <[float]> values;
+    out property <[Stop]> stops: [{ x: 0, y: 0, w: 1, h: 1, label: "Both", kind: "adjust", index: 0 }];
+    callback set(int, float);
+    callback adjust(int, int);
+    callback activate(int);
+    adjust(stop, delta) => { root.set(0, 1 / 0); }
+    activate(stop) => { root.set(0, sqrt(-1)); root.set(1, -1 / 0); }
+}

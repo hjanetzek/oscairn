@@ -1,0 +1,9 @@
+// A widget whose every frame is slow: 400 translucent layers over its whole rectangle, each a gradient that follows a value.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+export component Slow inherits OscairnWidget {
+    in property <[float]> values;
+    for i in 400: Rectangle {
+        opacity: 0.99;
+        background: @linear-gradient(root.values[0] * 360deg + i * 1deg, Theme.accent, Theme.surface);
+    }
+}

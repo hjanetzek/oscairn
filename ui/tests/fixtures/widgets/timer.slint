@@ -1,0 +1,7 @@
+// A widget that would change a parameter on its own, on a timer.
+import { OscairnWidget } from "@oscairn/widget-1.slint";
+export component Ticks inherits OscairnWidget {
+    in property <[float]> values;
+    callback set(int, float);
+    Timer { interval: 5ms; running: true; triggered => { root.set(0, 0.99); } }
+}

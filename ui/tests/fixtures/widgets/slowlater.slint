@@ -1,0 +1,12 @@
+// A widget whose frames are fast in its trial (its values there stay under 0.96) and slow once a value goes above
+// 0.97: then 400 translucent layers over its whole rectangle.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+export component SlowLater inherits OscairnWidget {
+    in property <[float]> values;
+    if root.values.length > 0 && root.values[0] > 0.97: Rectangle {
+        for i in 400: Rectangle {
+            opacity: 0.99;
+            background: @linear-gradient(i * 1deg, Theme.accent, Theme.surface);
+        }
+    }
+}

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Without the `widgets` cargo feature (build.rs): the same names, and no runtime widget (each draws its fallback).
+
+export global WidgetProbe {
+    in property <int> place;
+}
+
+export component WidgetSlot inherits Rectangle {}
+
+export global WidgetState {}
+
+export component WidgetLayer inherits Rectangle {
+    in property <length> scroll;
+}

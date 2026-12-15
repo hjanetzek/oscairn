@@ -1,0 +1,1497 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Widgets a plugin ships as `.slint` files (RFC 0051), compiled at run time by slint-interpreter and drawn inside the
+//! shell's own compiled tree, through Slint's experimental ComponentContainer (slint/widgets/on/slot.slint) fed by a
+//! ComponentFactory whose instances the interpreter makes with `create_embedded` (step 1, #621).
+//!
+//! The runtime (step 4, #624): the contract of widget API version 1 (`@oscairn/widget-1.slint`; in: values, texts,
+//! steps, waiting, data, focused, the size; out: set, begin, end, select; adjust and activate for stops), the host's
+//! own file loader (the widget's folder and the library only), the cache of compiled definitions, the limits (the
+//! owner's, 2026-12-15) and the fallback. A widget is compiled when the shell is idle, never when its page opens: the
+//! page draws the fallback until it is ready. The parameter page (src/params.rs) makes each focus stop a tile, so the
+//! cursor, the dial, the screen knobs and the accessible nodes are the grid's own.
+//!
+//! The probe (built only with the `widget-probe` feature, never in a product) runs when OSCAIRN_WIDGET_PROBE names a
+//! set, or a file `widget-probe` in the config folder holds one (a device's start script passes no environment of its
+//! own): `all` measures, in order, the memory, the compile
+//! times, 32 cached definitions, the draws (bursts the KMS backend's frame statistics report, SLINT_KMS_FRAME_STATS,
+//! which the probe turns on) and the repeaters. Every line it writes starts with "widget-probe:".
+
+use crate::plugin_layout::Stop;
+use crate::Shell;
+#[cfg(any(test, feature = "widget-probe"))]
+use crate::WidgetProbe;
+use slint::{ComponentFactory, ComponentHandle, Model, ModelRc, VecModel};
+use slint_interpreter::{Compiler, ComponentDefinition, ComponentInstance, DiagnosticLevel, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// `@oscairn/widget-1.slint`, served from memory: the contract's names with fixed tokens.
+const LIBRARY: &str = include_str!("../slint/widgets/widget-1.slint");
+const LIBRARY_DIR: &str = "/oscairn-library";
+/// The sample widget: RFC 0051's ADSR sketch (a path, four handles, a text).
+#[cfg(any(test, feature = "widget-probe"))]
+pub const ADSR: &str = include_str!("../tests/fixtures/widgets/adsr.slint");
+
+/// Runs a future that never waits (the loader below answers at once) to its end.
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(v) = future.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+/// The widget API versions this host draws; a widget written for another shows its fallback.
+pub const API: std::ops::RangeInclusive<u32> = 1..=1;
+/// The largest widget file, and any file it imports (the owner, 2026-12-15: a 64 KiB widget took 0.73 s to compile on
+/// the FANTOM).
+pub const MOST_BYTES: u64 = 16 * 1024;
+/// The slowest frame a widget may take at the size it is drawn (Part Edit's pane): the 30-a-second cap.
+pub const MOST_FRAME: Duration = Duration::from_millis(33);
+/// The most elements a widget's instance may have, repeated ones counted (about 2.6 KiB each).
+pub const MOST_ELEMENTS: usize = 1_000;
+/// Compiled definitions kept (about 1.3 MB each on the FANTOM), and so the most widgets a page draws.
+pub const CACHED: usize = 8;
+/// The most focus stops a widget lists (as many as it may bind parameters).
+pub const MOST_STOPS: usize = oscairn_layout::WIDGET_PARAMS;
+/// The largest image file a widget may draw (RFC 0051: 2 MiB of images a plugin).
+pub const MOST_IMAGE: u64 = 2 * 1024 * 1024;
+/// The most pixels an image may decode to (a 2048 by 2048 picture: 16 MiB as RGBA), read from its header first.
+pub const MOST_PIXELS: u64 = 2048 * 2048;
+/// How often the idle queue compiles its next widget.
+const IDLE: Duration = Duration::from_millis(100);
+/// How often the drawn widgets are watched: one whose inputs changed has its elements counted and a frame timed (one
+/// widget a tick, in turn, so the watch costs at most one widget's frame each `WATCH`).
+const WATCH: Duration = Duration::from_millis(250);
+/// A widget whose inputs have not changed for this long lets its shadow go (its memory), and makes one again on the
+/// next change.
+const QUIET: Duration = Duration::from_secs(2);
+/// The value text the trial gives each parameter: as long as a plugin's might be.
+const TRIAL_TEXT: &str = "-123.456 dB (a long value text, as a plugin may write one) ...";
+
+/// Runs widget code (the interpreter's compile, an instance's properties, its callbacks): a panic in it is the
+/// widget's fault, which shows its fallback. A build that aborts on a panic cannot catch one, so it runs no widget.
+fn guard<T>(at: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if cfg!(panic = "abort") {
+        return Err("this build cannot contain a widget's fault (it aborts on a panic)".into());
+    }
+    #[cfg(test)]
+    if FAULT.with(|x| x.get()) == Some(at) {
+        return std::panic::catch_unwind(|| -> Result<T, String> { panic!("a fault planted in {at}") }).unwrap_or_else(|_| Err(format!("the widget failed in {at}")));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(format!("the widget failed in {at}")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where the tests plant a panic (`guard`'s `at`).
+    pub static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reads a file the loader may serve: at most `MOST_BYTES`.
+fn read_limited(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(MOST_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MOST_BYTES {
+        return Err(std::io::Error::other(format!("larger than {MOST_BYTES} bytes")));
+    }
+    Ok(text)
+}
+
+/// `path` as a regular file in `folder` (canonical): no symbolic link out of it, no device or pipe.
+fn confined(folder: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder");
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(refused());
+    }
+    let p = path.canonicalize()?;
+    if !p.starts_with(folder) || !std::fs::metadata(&p)?.is_file() {
+        return Err(refused());
+    }
+    Ok(p)
+}
+
+/// A compiler whose imports reach only the host's library and, when given, the widget's own folder (canonical): the
+/// default loader reads any path (RFC 0051, Security).
+fn compiler(folder: Option<PathBuf>) -> Compiler {
+    let mut compiler = Compiler::default();
+    compiler.set_library_paths(HashMap::from([("oscairn".to_string(), PathBuf::from(LIBRARY_DIR))]));
+    compiler.set_file_loader(move |path| {
+        let found = if path == Path::new(LIBRARY_DIR).join("widget-1.slint") {
+            Ok(LIBRARY.to_string())
+        } else {
+            match &folder {
+                Some(folder) => confined(folder, path).and_then(|p| read_limited(&p)),
+                None => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder")),
+            }
+        };
+        Box::pin(std::future::ready(Some(found)))
+    });
+    compiler
+}
+
+fn definition(result: slint_interpreter::CompilationResult, name: Option<&str>) -> Result<ComponentDefinition, String> {
+    let errors: Vec<String> = result.diagnostics().filter(|d| d.level() == DiagnosticLevel::Error).map(|d| d.to_string()).collect();
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    match name {
+        Some(name) => result.component(name).ok_or_else(|| format!("no exported component {name}")),
+        None => result.components().next().ok_or_else(|| "no exported component".into()),
+    }
+}
+
+/// Compiles a widget's source (the step 1 probe's way: its first component, no Theme of the host's).
+#[cfg(any(test, feature = "widget-probe"))]
+pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinition, String> {
+    definition(block_on(compiler(folder).build_from_source(source.to_string(), PathBuf::from("widget.slint"))), None)
+}
+
+/// Compiles `component` of the widget file `file` in `folder`: through a host file of its own that exports the
+/// component and the library's `Theme`, so the host can keep each instance's `Theme` current (an instance's globals
+/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`).
+pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<ComponentDefinition, String> {
+    let folder = folder.canonicalize().map_err(|e| format!("the widget's folder: {e}"))?;
+    let quoted = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
+    if !quoted(file) || !component.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return Err("a widget's file or component name has characters it may not".into());
+    }
+    if Path::new(file).is_absolute() || Path::new(file).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err("a widget's file is not a path in its folder".into());
+    }
+    let host = format!("export {{ Theme }} from \"@oscairn/widget-1.slint\";\nexport {{ {component} }} from \"{file}\";\n");
+    // The diagnostics name files from the widget's folder, not the place it is installed in.
+    let local = |e: String| e.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), "");
+    guard("compile", || {
+        let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
+        let d = definition(result, Some(component))?;
+        audit(&d, &folder)?;
+        Ok(d)
+    })
+    .map_err(local)
+}
+
+/// What a widget may not do, read from what it compiled to (RFC 0051, Security; until step 5's check refuses it at
+/// install): register a font (that is the whole process's, the host's text too), draw an image from outside its folder
+/// or a URL, run a timer, open a popup, a menu or a URL, take the keyboard's focus or text, or repeat an element over
+/// a count that is not a whole number of at most `MOST_ELEMENTS` written in the file (an array it repeats over is
+/// counted when it is drawn).
+fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
+    use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
+    use i_slint_compiler::langtype::ElementType;
+    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component};
+    const ELEMENTS: [&str; 13] = ["Timer", "TextInput", "PopupWindow", "PopupMenu", "ContextMenuArea", "ContextMenuInternal", "MenuBar", "MenuItem", "SystemTrayIcon", "Dialog", "FocusScope", "DragArea", "DropArea"];
+    const CALLS: [&str; 19] = [
+        "ArrayPush",
+        "ArrayInsert",
+        "RegisterCustomFontByPath",
+        "RegisterCustomFontByMemory",
+        "RegisterBitmapFont",
+        "OpenUrl",
+        "StartTimer",
+        "StopTimer",
+        "RestartTimer",
+        "ShowPopupWindow",
+        "ClosePopupWindow",
+        "ShowPopupMenu",
+        "ShowPopupMenuInternal",
+        "SetupMenuBar",
+        "SetupSystemTrayIcon",
+        "MacosBringAllWindowsToFront",
+        "SetFocusItem",
+        "SetTextInputFocused",
+        "SetSelectionOffsets",
+    ];
+    let root = definition.root_component();
+    let mut elements = vec![];
+    recurse_elem_including_sub_components(&root, &(), &mut |e, _| elements.push(e.clone()));
+    let mut components: Vec<Rc<Component>> = vec![root.clone()];
+    for e in &elements {
+        let c = e.borrow().enclosing_component.upgrade();
+        if let Some(c) = c.filter(|c| !components.iter().any(|x| Rc::ptr_eq(x, c))) {
+            components.push(c);
+        }
+    }
+    let mut refused: Option<String> = None;
+    let mut check = |x: &Expression| {
+        if refused.is_some() {
+            return;
+        }
+        match x {
+            Expression::FunctionCall { function: Callable::Builtin(b), .. } => {
+                let name = format!("{b:?}");
+                if let Some(c) = CALLS.iter().find(|c| name == **c || name.starts_with(&format!("{c}(")) || name.starts_with(&format!("{c} "))) {
+                    refused = Some(format!("a widget may not call {c}"));
+                }
+            }
+            Expression::ImageReference { resource_ref, .. } => match resource_ref {
+                ImageReference::Path(p) => {
+                    let file = confined(folder, Path::new(p.as_str())).ok().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MOST_IMAGE));
+                    match file.map(|f| pixels(&f)) {
+                        None => refused = Some(format!("an image that is not a file of at most {MOST_IMAGE} bytes in the widget's folder")),
+                        Some(Err(why)) => refused = Some(why),
+                        Some(Ok(_)) => {}
+                    }
+                }
+                ImageReference::Url(_) => refused = Some("an image from a URL".into()),
+                _ => {}
+            },
+            _ => {}
+        }
+    };
+    for c in &components {
+        if !c.timers.borrow().is_empty() {
+            return Err("a widget may not run a timer".into());
+        }
+        if !c.popup_windows.borrow().is_empty() {
+            return Err("a widget may not open a popup".into());
+        }
+        if !c.init_code.borrow().font_registration_code.is_empty() {
+            return Err("a widget may not register a font".into());
+        }
+        for x in c.init_code.borrow().iter() {
+            x.visit_recursive(&mut check);
+        }
+    }
+    // The elements it can make, repeated ones counted through every level of nesting (a repeater in a repeater makes
+    // the product of their counts), before one is made.
+    let longest = elements.iter().fold(0usize, |most, e| {
+        let mut most = most;
+        visit_element_expressions(e, |x, _, _| {
+            x.visit_recursive(&mut |y| {
+                if let Expression::Array { values, .. } = y {
+                    most = most.max(values.len());
+                }
+            })
+        });
+        most
+    });
+    let made = weight(&root.root_element, 1., longest);
+    if made > MOST_ELEMENTS as f64 {
+        return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
+    }
+    for e in &elements {
+        let builtin = e.borrow().builtin_type().map(|b| b.name.to_string());
+        if let Some(name) = builtin.filter(|n| ELEMENTS.contains(&n.as_str())) {
+            return Err(format!("a widget may not have a {name}"));
+        }
+        if let ElementType::Builtin(b) = &e.borrow().base_type {
+            if ELEMENTS.contains(&b.name.as_str()) {
+                return Err(format!("a widget may not have a {}", b.name));
+            }
+        }
+        visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
+    }
+    refused.map_or(Ok(()), Err)
+}
+
+/// How many times a repeater makes its element, at most: a count written in the file, an array's length, the
+/// contract's arrays' (64 parameters, 4,096 numbers a feed), or for any other array the longest the file writes (an
+/// array cannot grow: `ArrayPush` and `ArrayInsert` are refused).
+fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize) -> f64 {
+    use i_slint_compiler::expression_tree::Expression;
+    let mut model = model;
+    while let Expression::Cast { from, .. } = model {
+        model = from;
+    }
+    match model {
+        Expression::NumberLiteral(n, _) => n.max(0.),
+        Expression::Array { values, .. } => values.len() as f64,
+        // A count that is not written in the file: unbounded.
+        _ if matches!(model.ty(), i_slint_compiler::langtype::Type::Int32 | i_slint_compiler::langtype::Type::Float32) => f64::INFINITY,
+        _ => {
+            let mut most = 0usize;
+            model.visit_recursive(&mut |x| match x {
+                Expression::Array { values, .. } => most = most.max(values.len()),
+                Expression::PropertyReference(r) => {
+                    most = most.max(match r.name().as_str() {
+                        "values" | "texts" | "steps" | "waiting" => oscairn_layout::WIDGET_PARAMS,
+                        "data" => 4096,
+                        _ => longest,
+                    })
+                }
+                _ => {}
+            });
+            (if most == 0 { longest } else { most }) as f64
+        }
+    }
+}
+
+/// The elements `e` and what it holds can make, `times` over (its repeaters' counts multiplied through the levels).
+fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize) -> f64 {
+    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest) });
+    let mut made = times;
+    for c in held(e) {
+        made += weight(&c, times, longest);
+        if made > MOST_ELEMENTS as f64 {
+            break;
+        }
+    }
+    made
+}
+
+/// What an element holds: its own children, and those of the component it is (a repeated element's body, a component
+/// of the widget's own), through every level of components.
+fn held(e: &i_slint_compiler::object_tree::ElementRc) -> Vec<i_slint_compiler::object_tree::ElementRc> {
+    use i_slint_compiler::langtype::ElementType;
+    let e = e.borrow();
+    let mut all = e.children.clone();
+    if let ElementType::Component(c) = &e.base_type {
+        all.extend(held(&c.root_element));
+    }
+    all
+}
+
+/// An image's size in pixels from its header, before anything decodes it: PNG or JPEG, at most `MOST_PIXELS`.
+fn pixels(path: &Path) -> Result<u64, String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut head)).map_err(|e| format!("an image: {e}"))?;
+    let be = |b: &[u8]| b.iter().fold(0u64, |n, x| n << 8 | *x as u64);
+    let size = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.len() >= 24 && &head[12..16] == b"IHDR" {
+        Some(be(&head[16..20]) * be(&head[20..24]))
+    } else if head.starts_with(&[0xff, 0xd8]) {
+        // The frame header (SOF0 to SOF15, not DHT, JPG or DAC) gives the height and the width.
+        let mut at = 2;
+        let mut found = None;
+        while at + 9 <= head.len() && head[at] == 0xff {
+            let marker = head[at + 1];
+            let length = be(&head[at + 2..at + 4]) as usize;
+            if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+                found = Some(be(&head[at + 5..at + 7]) * be(&head[at + 7..at + 9]));
+                break;
+            }
+            at += 2 + length;
+        }
+        found
+    } else {
+        None
+    };
+    match size {
+        None => Err("an image that is not a PNG or a JPEG whose size is in its first 64 KiB".into()),
+        Some(n) if n == 0 || n > MOST_PIXELS => Err(format!("an image of {n} pixels, more than {MOST_PIXELS}")),
+        Some(n) => Ok(n),
+    }
+}
+
+/// A widget file read for a page: what identifies its compiled definition, and where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub plugin: String,
+    pub version: String,
+    /// The file (relative to its layout folder's `widgets/`, which its loader serves) and a digest of its contents (SipHash: the plugin, its
+    /// version and the file name are in the key too, so a collision could only swap a plugin's own files).
+    pub file: String,
+    pub digest: u64,
+    pub component: String,
+    /// The host's own build: its version and its commit.
+    pub build: (&'static str, &'static str),
+}
+
+/// A compiled widget that kept within the limits, and its stops.
+pub struct Ready {
+    pub key: Key,
+    pub definition: ComponentDefinition,
+    pub stops: Vec<Stop>,
+}
+
+/// What a page draws for a widget now.
+pub enum Look {
+    Ready(Rc<Ready>),
+    /// Not compiled yet: its fallback is drawn, and `want` queues it.
+    Waiting(Key, PathBuf),
+    /// Its fallback, and why.
+    Fallback(String),
+}
+
+struct Job {
+    key: Key,
+    folder: PathBuf,
+    /// The size it is drawn at, in physical pixels, and the window's scale.
+    size: (u32, u32),
+    scale: f32,
+    params: usize,
+}
+
+#[derive(Default)]
+struct Runtime {
+    /// The compiled definitions, the most recently used last. A page's widgets hold theirs (`Live`): those are not
+    /// dropped while it is shown.
+    cache: Vec<(Key, Rc<Ready>)>,
+    /// Refused for the session, and why.
+    failed: HashMap<Key, String>,
+    /// Compiled since the page opened: each at most once a page, so a page never compiles again what the cache let go.
+    compiled: std::collections::HashSet<Key>,
+    queue: std::collections::VecDeque<Job>,
+    /// Counts what the runtime finished (a compile, a refusal): a page whose widgets were waiting lays out again.
+    epoch: u64,
+    ui: Option<slint::Weak<Shell>>,
+    /// The instances drawn, whose `Theme` follows the host's.
+    lives: Vec<std::rc::Weak<RefCell<Option<ComponentInstance>>>>,
+    /// The drawn widgets the watch looks at, and whose turn is next.
+    watched: Vec<std::rc::Weak<Inner>>,
+    turn: usize,
+}
+
+thread_local! {
+    // The compiler's definitions cannot leave the UI thread: the runtime is the UI thread's.
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+    static TIMER: slint::Timer = slint::Timer::default();
+    static WATCHER: slint::Timer = slint::Timer::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The shadow frames the watch has drawn, and the shadows it holds now (the tests' look at its cost).
+    pub static SHADOW_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The watch's tick: drawn widgets whose inputs have been quiet let their shadows go; the next one in turn whose inputs
+/// changed is checked (`Inner::watch`); a widget past a limit is its fallback.
+fn watch_tick() {
+    let watched: Vec<Rc<Inner>> = RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.watched.retain(|w| w.strong_count() > 0);
+        r.watched.iter().filter_map(|w| w.upgrade()).collect()
+    });
+    if watched.is_empty() {
+        WATCHER.with(|t| t.stop());
+        return;
+    }
+    for w in &watched {
+        if w.drawn.get() && w.changed.get().elapsed() >= QUIET {
+            w.shadow.borrow_mut().take();
+        }
+    }
+    let start = RUNTIME.with(|r| r.borrow().turn);
+    let next = (0..watched.len()).map(|k| (start + k) % watched.len()).find(|&k| !watched[k].drawn.get());
+    if let Some(k) = next {
+        RUNTIME.with(|r| r.borrow_mut().turn = k + 1);
+        if let Err(why) = watched[k].watch() {
+            refuse(&watched[k].ready.key, why);
+        }
+    }
+}
+
+/// The shadows the watch holds now.
+#[cfg(test)]
+pub fn shadows() -> usize {
+    RUNTIME.with(|r| r.borrow().watched.iter().filter_map(|w| w.upgrade()).filter(|w| w.shadow.borrow().is_some()).count())
+}
+
+const BUILD: (&str, &str) = (env!("CARGO_PKG_VERSION"), match option_env!("OSCAIRN_SOURCE_COMMIT") {
+    Some(c) => c,
+    None => "",
+});
+
+/// A plugin's page opened: what it compiles, it compiles once.
+pub fn page_opened() {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.compiled.clear();
+        r.queue.clear();
+    });
+}
+
+/// What `widget` of a plugin's layout draws now. Reads the file (a regular file in the folder, at most `MOST_BYTES`);
+/// compiles nothing.
+pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate::plugin_layout::Widget) -> Look {
+    if !API.contains(&widget.api) {
+        return Look::Fallback(format!("widget API version {} is not supported", widget.api));
+    }
+    let Some(layouts) = layouts else { return Look::Fallback("the plugin's folder is not known".into()) };
+    // The source names a file under its own layout folder's widgets/ (`Layouts/widgets/` or `Layouts/<id>/widgets/`),
+    // and that folder is all the widget's loader serves: no other plugin's widgets, nothing else.
+    let (Some(_), Some(file)) = (oscairn_layout::widget_file(layouts, &widget.source), widget.source.strip_prefix("widgets/")) else {
+        return Look::Fallback(format!("{} is not under its layout folder's widgets/", widget.source));
+    };
+    let Some(folder) = layouts.join(oscairn_layout::WIDGETS).canonicalize().ok() else { return Look::Fallback(format!("{}: no widgets folder", widget.source)) };
+    let text = match confined(&folder, &folder.join(file)).and_then(|p| read_limited(&p)) {
+        Ok(t) => t,
+        Err(e) => return Look::Fallback(format!("{}: {e}", widget.source)),
+    };
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    let key = Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(why) = r.failed.get(&key) {
+            return Look::Fallback(why.clone());
+        }
+        match r.cache.iter().position(|(k, _)| *k == key) {
+            Some(at) => {
+                let hit = r.cache.remove(at);
+                let ready = hit.1.clone();
+                r.cache.push(hit);
+                Look::Ready(ready)
+            }
+            None if r.compiled.contains(&key) => Look::Fallback("compiled once for this page already".into()),
+            None => Look::Waiting(key, folder),
+        }
+    })
+}
+
+/// Queues a waiting widget for the idle compile, at the size it will be drawn (logical pixels; the window's scale
+/// makes them physical) with `params` bound parameters.
+pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usize) {
+    let scale = ui.window().scale_factor();
+    let size = (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1));
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.ui = Some(ui.as_weak());
+        if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
+            r.queue.push_back(Job { key, folder, size, scale, params });
+        }
+    });
+    TIMER.with(|t| {
+        if !t.running() {
+            t.start(slint::TimerMode::Repeated, IDLE, || {
+                if !idle() {
+                    TIMER.with(|t| t.stop());
+                }
+            });
+        }
+    });
+}
+
+/// What the runtime has finished so far (see `Runtime::epoch`).
+pub fn epoch() -> u64 {
+    RUNTIME.with(|r| r.borrow().epoch)
+}
+
+/// The idle step: compiles the next queued widget and tries it at its size; a page showing it lays out again.
+/// Whether there was one.
+pub fn idle() -> bool {
+    let Some(job) = RUNTIME.with(|r| r.borrow_mut().queue.pop_front()) else { return false };
+    let done = RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        let done = r.cache.iter().any(|(k, _)| *k == job.key) || r.failed.contains_key(&job.key) || r.compiled.contains(&job.key);
+        r.compiled.insert(job.key.clone());
+        done
+    });
+    if !done {
+        let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
+            let stops = guard("trial", || trial(&definition, &job))?;
+            Ok(Rc::new(Ready { key: job.key.clone(), definition, stops }))
+        });
+        RUNTIME.with(|r| {
+            let mut r = r.borrow_mut();
+            match outcome {
+                Ok(ready) => {
+                    r.cache.push((job.key, ready));
+                    // The least recently used that no page holds goes; a page holds at most `CACHED`.
+                    if r.cache.len() > CACHED {
+                        if let Some(at) = r.cache.iter().position(|(_, ready)| Rc::strong_count(ready) == 1) {
+                            r.cache.remove(at);
+                            trim();
+                        }
+                    }
+                }
+                Err(why) => {
+                    r.failed.insert(job.key, why);
+                }
+            }
+            r.epoch += 1;
+        });
+    }
+    relayout();
+    true
+}
+
+/// The page showing widgets lays out again (what the runtime finished or refused changed what it draws).
+fn relayout() {
+    if let Some(ui) = RUNTIME.with(|r| r.borrow().ui.clone()).and_then(|w| w.upgrade()) {
+        ui.global::<crate::GridState>().invoke_resized();
+    }
+}
+
+/// A drawn widget broke a limit: its fallback, for the rest of the session.
+fn refuse(key: &Key, why: String) {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.failed.insert(key.clone(), why);
+        r.cache.retain(|(k, _)| k != key);
+        r.epoch += 1;
+    });
+    trim();
+    relayout();
+}
+
+/// A definition dropped from the cache frees its memory (measured, RFC 0051 Device cost); glibc keeps the freed pages
+/// in its heap until asked to return them.
+fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// A widget drawn alone in a window of its own (the trial, and a drawn widget's shadow, whose frames are timed).
+struct Alone {
+    window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    instance: ComponentInstance,
+    contract: Contract,
+    size: (u32, u32),
+    buffer: Vec<slint::platform::software_renderer::Rgb565Pixel>,
+}
+
+impl Alone {
+    fn new(definition: &ComponentDefinition, params: usize, size: (u32, u32), scale: f32) -> Result<Alone, String> {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+        use slint::platform::WindowAdapter;
+        // Repainting only what changed, as the shell's own window does: a frame costs what the shell's would.
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        window.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        window.set_size(slint::PhysicalSize::new(size.0, size.1));
+        let instance = definition.create_with_existing_window(window.window()).map_err(|e| format!("no instance: {e}"))?;
+        let contract = Contract::new(definition, params);
+        contract.bind(&instance, None);
+        instance.show().map_err(|e| format!("not shown: {e}"))?;
+        Ok(Alone { window, instance, contract, size, buffer: vec![Rgb565Pixel::default(); size.0 as usize * size.1 as usize] })
+    }
+
+    /// A frame of what changed, and how long it took.
+    fn frame(&mut self) -> Duration {
+        let t = Instant::now();
+        let (buffer, w) = (&mut self.buffer, self.size.0 as usize);
+        self.window.draw_if_needed(|r| {
+            r.render(buffer, w);
+        });
+        t.elapsed()
+    }
+
+    /// A frame within the limits, or why not.
+    fn checked_frame(&mut self) -> Result<(), String> {
+        let took = self.frame();
+        if took > MOST_FRAME {
+            return Err(format!("a frame took {:.1} ms at {}x{}, more than {} ms", ms(took), self.size.0, self.size.1, MOST_FRAME.as_millis()));
+        }
+        let n = elements_of(slint::platform::WindowAdapter::window(&*self.window));
+        if n > MOST_ELEMENTS {
+            return Err(format!("{n} elements, more than {MOST_ELEMENTS}"));
+        }
+        Ok(())
+    }
+}
+
+/// The widget tried in a window of its own at its size, with every input the host gives it: each value changing, the
+/// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each. Its elements
+/// counted and its frames timed after each change. Its stops, or why it shows its fallback.
+fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
+    let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    alone.checked_frame()?;
+    let texts = vec![TRIAL_TEXT.to_string(); job.params];
+    let steps = vec![128; job.params];
+    let waiting = vec![0.25; job.params];
+    let values = |f: usize| -> Vec<f64> { (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect() };
+    for f in 0..4 {
+        alone.contract.update(&alone.instance, &values(f), &texts, &steps, &waiting, -1);
+        alone.checked_frame()?;
+    }
+    let stops = stops(&alone.instance, job.params)?;
+    for (k, _) in stops.iter().enumerate() {
+        alone.contract.update(&alone.instance, &values(k + 4), &texts, &steps, &waiting, k as i32);
+        alone.checked_frame()?;
+    }
+    let _ = alone.instance.hide();
+    Ok(stops)
+}
+
+/// The elements under `root`, `root` counted: past `MOST_ELEMENTS` the count stops. Its repeaters are made as it goes.
+fn count(root: i_slint_core::item_tree::ItemRc) -> usize {
+    let mut stack: Vec<_> = root.first_child().into_iter().collect();
+    let mut n = 1;
+    while let Some(item) = stack.pop() {
+        n += 1;
+        if n > MOST_ELEMENTS {
+            break;
+        }
+        stack.extend(item.first_child());
+        stack.extend(item.next_sibling());
+    }
+    n
+}
+
+/// The elements of a window's item tree.
+fn elements_of(window: &slint::Window) -> usize {
+    i_slint_core::window::WindowInner::from_pub(window).try_component().map_or(0, |root| count(i_slint_core::item_tree::ItemRc::new_root(root)))
+}
+
+/// Whether a touch holds one of the widget's touch areas now (`pressed` is the touch's, not the widget's to set).
+fn touched(root: i_slint_core::item_tree::ItemRc) -> bool {
+    let mut stack: Vec<_> = vec![root.clone()];
+    let mut n = 0;
+    while let Some(item) = stack.pop() {
+        n += 1;
+        if n > MOST_ELEMENTS + 1 {
+            break;
+        }
+        if item.downcast::<i_slint_core::items::TouchArea>().is_some_and(|t| t.as_pin_ref().pressed()) {
+            return true;
+        }
+        stack.extend(item.first_child());
+        if n > 1 {
+            stack.extend(item.next_sibling());
+        }
+    }
+    false
+}
+
+/// The widget's `stops`, checked: at most `MOST_STOPS`, each inside the widget, labeled, naming a bound parameter.
+/// None listed: the whole widget is one stop on its first parameter (RFC 0051, Focus stops); none with no parameters.
+fn stops(instance: &ComponentInstance, params: usize) -> Result<Vec<Stop>, String> {
+    let listed = match instance.get_property("stops") {
+        Ok(Value::Model(m)) => m.iter().take(MOST_STOPS + 1).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    if listed.len() > MOST_STOPS {
+        return Err(format!("more than {MOST_STOPS} stops"));
+    }
+    if listed.is_empty() {
+        return Ok(if params > 0 { vec![Stop { x: 0., y: 0., w: 1., h: 1., label: String::new(), adjust: false, index: 0 }] } else { vec![] });
+    }
+    listed
+        .iter()
+        .enumerate()
+        .map(|(k, v)| {
+            let Value::Struct(s) = v else { return Err(format!("stop {k} is not a Stop")) };
+            let num = |f: &str| match s.get_field(f) {
+                Some(Value::Number(n)) if n.is_finite() => Ok(*n as f32),
+                _ => Err(format!("stop {k} has no {f}")),
+            };
+            let text = |f: &str| match s.get_field(f) {
+                Some(Value::String(t)) => t.to_string(),
+                _ => String::new(),
+            };
+            let index = num("index")?;
+            let stop = Stop { x: num("x")?, y: num("y")?, w: num("w")?, h: num("h")?, label: text("label"), adjust: text("kind") == "adjust", index: index.max(0.) as usize };
+            if stop.x < 0. || stop.y < 0. || stop.w <= 0. || stop.h <= 0. || stop.x + stop.w > 1.001 || stop.y + stop.h > 1.001 {
+                return Err(format!("stop {k} is not inside the widget"));
+            }
+            if stop.label.is_empty() {
+                return Err(format!("stop {k} has no label"));
+            }
+            if index < 0. || stop.index >= params {
+                return Err(format!("stop {k} names no bound parameter"));
+            }
+            if !stop.adjust && text("kind") != "value" {
+                return Err(format!("stop {k}'s kind is not value or adjust"));
+            }
+            Ok(stop)
+        })
+        .collect()
+}
+
+/// What a widget asks of the host (its `set`, `begin`, `end` and `select`), by bound parameter or stop.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Set(usize, f64),
+    Begin(usize),
+    End(usize),
+    Select(usize),
+}
+
+/// The contract's inputs as models the host changes in place, and the names the widget declares (only those are set).
+struct Contract {
+    declared: Vec<String>,
+    values: Rc<VecModel<Value>>,
+    texts: Rc<VecModel<Value>>,
+    steps: Rc<VecModel<Value>>,
+    waiting: Rc<VecModel<Value>>,
+    data: Rc<VecModel<Value>>,
+}
+
+fn model(m: &Rc<VecModel<Value>>) -> Value {
+    Value::Model(ModelRc::from(m.clone() as Rc<dyn Model<Data = Value>>))
+}
+
+/// A model's rows made `to`, each changed only where it differs (a row that is the same costs no repaint).
+fn put(m: &VecModel<Value>, to: Vec<Value>) {
+    if m.row_count() != to.len() {
+        m.set_vec(to);
+        return;
+    }
+    for (i, v) in to.into_iter().enumerate() {
+        if m.row_data(i).as_ref() != Some(&v) {
+            m.set_row_data(i, v);
+        }
+    }
+}
+
+impl Contract {
+    fn new(definition: &ComponentDefinition, params: usize) -> Contract {
+        let declared = definition.properties().map(|(n, _)| n).chain(definition.callbacks()).map(|n| n.replace('_', "-")).collect();
+        let filled = |v: Value| Rc::new(VecModel::from(vec![v; params]));
+        Contract {
+            declared,
+            values: filled(Value::Number(0.)),
+            texts: filled(Value::String("".into())),
+            steps: filled(Value::Number(0.)),
+            waiting: filled(Value::Number(-1.)),
+            data: Rc::new(VecModel::default()),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.declared.iter().any(|d| d == name)
+    }
+
+    /// The inputs bound to a new instance, its `Theme` the host's (the library's own without a window).
+    fn bind(&self, instance: &ComponentInstance, ui: Option<&Shell>) {
+        for (name, m) in [("values", &self.values), ("texts", &self.texts), ("steps", &self.steps), ("waiting", &self.waiting), ("data", &self.data)] {
+            if self.has(name) {
+                let _ = instance.set_property(name, model(m));
+            }
+        }
+        if self.has("focused") {
+            let _ = instance.set_property("focused", Value::Number(-1.));
+        }
+        if let Some(ui) = ui {
+            theme(instance, ui);
+        }
+    }
+
+    fn update(&self, instance: &ComponentInstance, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32) {
+        put(&self.values, values.iter().map(|v| Value::Number(*v)).collect());
+        if !texts.is_empty() {
+            put(&self.texts, texts.iter().map(|t| Value::String(t.as_str().into())).collect());
+        }
+        if !steps.is_empty() {
+            put(&self.steps, steps.iter().map(|s| Value::Number(*s as f64)).collect());
+        }
+        if !waiting.is_empty() {
+            put(&self.waiting, waiting.iter().map(|w| Value::Number(*w)).collect());
+        }
+        if self.has("focused") && instance.get_property("focused").ok() != Some(Value::Number(focused as f64)) {
+            let _ = instance.set_property("focused", Value::Number(focused as f64));
+        }
+    }
+}
+
+/// The host's theme into an instance's `Theme` (the library's names; RFC 0051, Theming).
+fn theme(instance: &ComponentInstance, ui: &Shell) {
+    let t = ui.global::<crate::Theme>();
+    let color = |c: slint::Color| Value::Brush(slint::Brush::SolidColor(c));
+    let length = |l: f32| Value::Number(l as f64);
+    let operators: Vec<Value> = t.get_operators().iter().map(color).collect();
+    let set: [(&str, Value); 23] = [
+        ("background", color(t.get_background())),
+        ("surface", color(t.get_surface())),
+        ("raised", color(t.get_raised())),
+        ("border", color(t.get_border())),
+        ("ink", color(t.get_text())),
+        ("muted", color(t.get_muted())),
+        ("accent", color(t.get_accent())),
+        ("on-accent", color(t.get_on_accent())),
+        ("focus", color(t.get_focus())),
+        ("positive", color(t.get_positive())),
+        ("danger", color(t.get_danger())),
+        ("operators", Value::Model(ModelRc::new(VecModel::from(operators)))),
+        ("stroke", length(t.get_cursor_width())),
+        ("hair", length(t.get_hair())),
+        ("radius", length(t.get_radius())),
+        ("small", length(t.get_small())),
+        ("body", length(t.get_body())),
+        ("title", length(t.get_title())),
+        ("gap", length(t.get_gap())),
+        ("pad", length(t.get_pad())),
+        ("font-scale", Value::Number(t.get_font_scale() as f64)),
+        ("spacing", Value::Number(t.get_spacing() as f64)),
+        ("dark", Value::Bool(t.get_dark())),
+    ];
+    for (name, value) in set {
+        if instance.get_global_property("Theme", name).ok().as_ref() != Some(&value) {
+            let _ = instance.set_global_property("Theme", name, value);
+        }
+    }
+}
+
+/// The host's theme changed: every widget drawn takes it.
+pub fn retheme(ui: &Shell) {
+    let lives: Vec<_> = RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.lives.retain(|l| l.strong_count() > 0);
+        r.lives.iter().filter_map(|l| l.upgrade()).collect()
+    });
+    for live in lives {
+        if let Some(instance) = live.borrow().as_ref() {
+            let _ = guard("theme", || {
+                theme(instance, ui);
+                Ok(())
+            });
+        }
+    }
+}
+
+/// A widget's inputs: values, texts, step counts, waiting controls and the stop the cursor is on.
+type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, i32);
+
+/// A drawn widget's state, shared with its factory, its callbacks and its watch.
+struct Inner {
+    ready: Rc<Ready>,
+    params: usize,
+    contract: Contract,
+    instance: Rc<RefCell<Option<ComponentInstance>>>,
+    /// Where the shell's tree embeds it: the ComponentContainer's tree and index.
+    at: RefCell<Option<(i_slint_core::item_tree::ItemTreeWeak, u32)>>,
+    events: RefCell<Vec<Event>>,
+    /// The host is calling it (`adjust`, `activate`): what it asks meanwhile answers the person's input.
+    calling: std::cell::Cell<bool>,
+    /// The inputs last given, whether the watch has checked them, and when they last changed.
+    inputs: RefCell<Inputs>,
+    drawn: std::cell::Cell<bool>,
+    changed: std::cell::Cell<Instant>,
+    /// The widget drawn again alone with the same inputs, at the same size: its frames are timed (the shell's software
+    /// renderer reports no frame times of its own).
+    shadow: RefCell<Option<Alone>>,
+    ui: slint::Weak<Shell>,
+}
+
+impl Inner {
+    /// The widget's own tree in the shell's, once embedded.
+    fn tree(&self) -> Option<i_slint_core::item_tree::ItemRc> {
+        let at = self.at.borrow();
+        let (parent, index) = at.as_ref()?;
+        // `index` is the container's dynamic node: the container is its parent.
+        let item = i_slint_core::item_tree::ItemRc::new(parent.upgrade()?, *index).parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups)?;
+        let container = item.downcast::<i_slint_core::items::ComponentContainer>()?;
+        let sub = container.as_pin_ref().subtree_component().upgrade()?;
+        Some(i_slint_core::item_tree::ItemRc::new_root(sub))
+    }
+
+    /// Whether what the widget asks now answers the person: the host calling it, or a touch on it.
+    fn answering(&self) -> bool {
+        self.calling.get() || self.tree().is_some_and(touched)
+    }
+
+    /// The limits again after its inputs changed: its elements in the shell's tree, and a frame of its shadow (the
+    /// widget alone, given the same inputs, repainting what they changed). Why it broke one.
+    fn watch(&self) -> Result<(), String> {
+        guard("watch", || {
+            let Some(tree) = self.tree() else { return Ok(()) };
+            self.drawn.set(true);
+            let n = count(tree.clone());
+            if n > MOST_ELEMENTS {
+                return Err(format!("{n} elements, more than {MOST_ELEMENTS}"));
+            }
+            if self.shadow.borrow().is_none() {
+                let size = tree.geometry().size;
+                let scale = self.ui.upgrade().map_or(1., |ui| ui.window().scale_factor());
+                let physical = (((size.width * scale).round() as u32).max(1), ((size.height * scale).round() as u32).max(1));
+                *self.shadow.borrow_mut() = Some(Alone::new(&self.ready.definition, self.params, physical, scale)?);
+            }
+            if let Some(shadow) = self.shadow.borrow_mut().as_mut() {
+                let (v, t, s, w, f) = self.inputs.borrow().clone();
+                shadow.contract.update(&shadow.instance, &v, &t, &s, &w, f);
+                #[cfg(test)]
+                SHADOW_FRAMES.with(|n| n.set(n.get() + 1));
+                shadow.checked_frame()?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A widget drawn on a page: the factory its place in the grid makes it with, its inputs, and what it asked.
+pub struct Live {
+    pub key: Key,
+    pub factory: ComponentFactory,
+    inner: Rc<Inner>,
+}
+
+impl Live {
+    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize) -> Live {
+        let key = ready.key.clone();
+        let contract = Contract::new(&ready.definition, params);
+        let instance: Rc<RefCell<Option<ComponentInstance>>> = Rc::new(RefCell::new(None));
+        RUNTIME.with(|r| {
+            let mut r = r.borrow_mut();
+            r.lives.retain(|l| l.strong_count() > 0);
+            r.lives.push(Rc::downgrade(&instance));
+        });
+        let inner = Rc::new(Inner {
+            ready,
+            params,
+            contract,
+            instance,
+            at: RefCell::new(None),
+            events: RefCell::default(),
+            calling: Default::default(),
+            inputs: RefCell::default(),
+            drawn: std::cell::Cell::new(true),
+            changed: std::cell::Cell::new(Instant::now()),
+            shadow: RefCell::new(None),
+            ui: ui.as_weak(),
+        });
+        let made = Rc::downgrade(&inner);
+        let factory = ComponentFactory::new(move |ctx| {
+            let inner = made.upgrade()?;
+            let ui = inner.ui.upgrade()?;
+            let at = (ctx.parent_item_tree.clone(), ctx.parent_item_tree_index);
+            let widget = guard("instance", || {
+                let widget = inner.ready.definition.create_embedded(ctx).map_err(|e| e.to_string())?;
+                inner.contract.bind(&widget, Some(&ui));
+                Ok(widget)
+            });
+            let widget = match widget {
+                Ok(w) => w,
+                Err(why) => {
+                    let key = inner.ready.key.clone();
+                    slint::Timer::single_shot(Duration::ZERO, move || refuse(&key, why));
+                    return None;
+                }
+            };
+            *inner.at.borrow_mut() = Some(at);
+            for name in ["set", "begin", "end", "select"] {
+                if !inner.contract.has(name) {
+                    continue;
+                }
+                let asked = Rc::downgrade(&inner);
+                let _ = widget.set_callback(name, move |args| {
+                    let Some(inner) = asked.upgrade() else { return Value::Void };
+                    let index = |v: Option<&Value>| match v {
+                        Some(Value::Number(n)) if n.is_finite() && *n >= 0. => Some(*n as usize),
+                        _ => None,
+                    };
+                    // A widget changes a parameter only in answer to the person: a touch on it or the host's call. A
+                    // gesture it began is always let end; a value that is not a number is never sent.
+                    let answering = name == "end" || inner.answering();
+                    let event = match (name, index(args.first()), args.get(1)) {
+                        ("set", Some(i), Some(Value::Number(v))) if v.is_finite() && answering => Some(Event::Set(i, v.clamp(0., 1.))),
+                        ("begin", Some(i), _) if answering => Some(Event::Begin(i)),
+                        ("end", Some(i), _) => Some(Event::End(i)),
+                        ("select", Some(i), _) if answering => Some(Event::Select(i)),
+                        _ => None,
+                    };
+                    if let Some(e) = event {
+                        inner.events.borrow_mut().push(e);
+                        // What it asked is handed to the page after the event that caused it (the page may be the one
+                        // calling the widget, in `adjust` or `activate`).
+                        let ui = inner.ui.clone();
+                        slint::Timer::single_shot(Duration::ZERO, move || {
+                            if let Some(ui) = ui.upgrade() {
+                                ui.global::<crate::GridState>().invoke_widget_input();
+                            }
+                        });
+                    }
+                    Value::Void
+                });
+            }
+            *inner.instance.borrow_mut() = Some(widget.clone_strong());
+            Some(widget)
+        });
+        RUNTIME.with(|r| r.borrow_mut().watched.push(Rc::downgrade(&inner)));
+        WATCHER.with(|t| {
+            if !t.running() {
+                t.start(slint::TimerMode::Repeated, WATCH, watch_tick);
+            }
+        });
+        Live { key, factory, inner }
+    }
+
+    /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), and the
+    /// stop the cursor is on (-1 none).
+    pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32) {
+        let inputs = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused);
+        if *self.inner.inputs.borrow() != inputs {
+            *self.inner.inputs.borrow_mut() = inputs;
+            self.inner.drawn.set(false);
+            self.inner.changed.set(Instant::now());
+        }
+        let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
+        let done = guard("update", || {
+            match &instance {
+                Some(i) => self.inner.contract.update(i, values, texts, steps, waiting, focused),
+                None => put(&self.inner.contract.values, values.iter().map(|v| Value::Number(*v)).collect()),
+            }
+            Ok(())
+        });
+        if let Err(why) = done {
+            refuse(&self.key, why);
+        }
+    }
+
+    /// A knob turned `delta` on an `adjust` stop: the widget decides.
+    pub fn adjust(&self, stop: usize, delta: i32) {
+        self.call("adjust", &[Value::Number(stop as f64), Value::Number(delta as f64)]);
+    }
+
+    /// A press on a stop.
+    pub fn activate(&self, stop: usize) {
+        self.call("activate", &[Value::Number(stop as f64)]);
+    }
+
+    fn call(&self, name: &str, args: &[Value]) {
+        let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
+        if let (true, Some(instance)) = (self.inner.contract.has(name), instance) {
+            self.inner.calling.set(true);
+            let done = guard(name, || instance.invoke(name, args).map(|_| ()).map_err(|e| e.to_string()));
+            self.inner.calling.set(false);
+            if let Err(why) = done {
+                refuse(&self.key, why);
+            }
+        }
+    }
+
+    /// What the widget asked since the last time.
+    pub fn take(&self) -> Vec<Event> {
+        std::mem::take(&mut self.inner.events.borrow_mut())
+    }
+
+    #[cfg(test)]
+    pub fn instance(&self) -> Option<ComponentInstance> {
+        self.inner.instance.borrow().as_ref().map(|i| i.clone_strong())
+    }
+}
+
+#[cfg(test)]
+pub fn reset() {
+    RUNTIME.with(|r| *r.borrow_mut() = Runtime::default());
+    TIMER.with(|t| t.stop());
+    WATCHER.with(|t| t.stop());
+}
+
+#[cfg(test)]
+pub fn cached() -> Vec<Key> {
+    RUNTIME.with(|r| r.borrow().cache.iter().map(|(k, _)| k.clone()).collect())
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+/// A widget shown in the shell's slot: its bound values, which the host changes, and the instance while it is shown.
+pub struct Shown {
+    pub values: Rc<VecModel<Value>>,
+    #[cfg_attr(not(test), allow(dead_code))] // the tests ask whether the slot made one
+    pub instance: Rc<RefCell<Option<ComponentInstance>>>,
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+/// Shows `definition` in the shell's slot at `place` (1 Part Edit's pane, 2 the whole page), with `count` values.
+pub fn show(ui: &Shell, definition: ComponentDefinition, place: i32, count: usize) -> Shown {
+    let values = Rc::new(VecModel::from(vec![Value::Number(0.5); count]));
+    let instance = Rc::new(RefCell::new(None));
+    let (model, made) = (values.clone(), instance.clone());
+    let factory = ComponentFactory::new(move |ctx| {
+        let t = Instant::now();
+        let widget = definition.create_embedded(ctx).map_err(|e| eprintln!("widget-probe: no instance: {e}")).ok()?;
+        let _ = widget.set_property("values", Value::Model(ModelRc::from(model.clone() as Rc<dyn Model<Data = Value>>)));
+        let texts: Vec<Value> = ["12 ms", "340 ms", "-6.0 dB", "1.2 s"].iter().map(|t| Value::String((*t).into())).collect();
+        let _ = widget.set_property("texts", Value::Model(ModelRc::new(VecModel::from(texts))));
+        let _ = widget.set_property("focused", Value::Number(1.));
+        eprintln!("widget-probe: instance ms={:.3}", ms(t.elapsed()));
+        *made.borrow_mut() = Some(widget.clone_strong());
+        Some(widget)
+    });
+    let probe = ui.global::<WidgetProbe>();
+    probe.set_place(0); // a new factory in a slot that stays would not be asked for an instance
+    probe.set_factory(factory);
+    probe.set_place(place);
+    Shown { values, instance }
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+/// The resident size in KiB, from /proc on Linux and proc_pid_rusage on macOS (0 elsewhere): a measurement only.
+fn resident_kib() -> u64 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        return status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        if unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V2, &mut info as *mut _ as *mut libc::rusage_info_t) } == 0 {
+            return info.ri_resident_size / 1024;
+        }
+    }
+    0
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+/// A widget of at least `bytes` of source: rows of a rectangle, a path and a text, each bound to a value.
+pub fn stress(bytes: usize) -> String {
+    let mut s = String::from("import { OscairnWidget, Theme } from \"@oscairn/widget-1.slint\";\nexport component Stress inherits OscairnWidget {\n    in property <[float]> values;\n");
+    let mut i = 0;
+    while s.len() < bytes {
+        let (x, y) = (i % 16, (i / 16) % 16);
+        s += &format!(
+            "    Rectangle {{ x: parent.width * {x} / 16; y: parent.height * {y} / 16; width: parent.width / 16; height: parent.height / 16; border-width: 1px; border-color: Theme.muted;\n        \
+             Rectangle {{ y: parent.height * (1 - root.values[{v}]); height: parent.height * root.values[{v}]; background: Theme.accent.with-alpha(0.3); }}\n        \
+             Path {{ stroke: Theme.accent; stroke-width: 1px; viewbox-width: 100; viewbox-height: 100; MoveTo {{ x: 0; y: 100; }} LineTo {{ x: 50; y: 100 - root.values[{v}] * 100; }} LineTo {{ x: 100; y: 100; }} }}\n        \
+             Text {{ text: \"{i}\"; color: Theme.ink; font-size: Theme.small; }}\n    }}\n",
+            v = i % 4
+        );
+        i += 1;
+    }
+    s + "}\n"
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+/// A widget whose repeater makes `n` rectangles.
+pub fn repeater(n: usize) -> String {
+    format!(
+        "import {{ OscairnWidget, Theme }} from \"@oscairn/widget-1.slint\";\nexport component Many inherits OscairnWidget {{\n    \
+         for i in {n}: Rectangle {{ x: mod(i, 100) * parent.width / 100; y: floor(i / 100) * 2px; width: 2px; height: 2px; background: Theme.accent; }}\n}}\n"
+    )
+}
+
+#[cfg(feature = "widget-probe")]
+/// The set asked for: the environment's, else the config folder's `widget-probe` file.
+pub fn asked() -> Option<String> {
+    std::env::var("OSCAIRN_WIDGET_PROBE")
+        .ok()
+        .or_else(|| std::fs::read_to_string(crate::settings::config_dir()?.join("widget-probe")).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+fn timed(source: &str) -> (Result<ComponentDefinition, String>, f64) {
+    let t = Instant::now();
+    let d = compile(source, None);
+    (d, ms(t.elapsed()))
+}
+
+#[cfg(any(test, feature = "widget-probe"))]
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+#[cfg(feature = "widget-probe")]
+/// The probe's steps, each run after the one before ends, on the UI thread (the compiler's definitions cannot leave it).
+pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
+    eprintln!("widget-probe: set {set}, resident KiB before any widget={}", resident_kib());
+    let ui = ui.as_weak();
+    let step = Rc::new(std::cell::Cell::new(0usize));
+    type State = (Vec<ComponentDefinition>, Option<Shown>, Instant);
+    let state: Rc<RefCell<State>> = Rc::new(RefCell::new((Vec::new(), None, Instant::now())));
+    let timer = slint::Timer::default();
+    // One step per tick; a draw step keeps ticking until its burst is done.
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(33), move || {
+        let Some(ui) = ui.upgrade() else { return };
+        let mut s = state.borrow_mut();
+        let n = step.get();
+        // Steps: 0 wait for the shell to settle; 1 compiles; 2-7 draw bursts (pane, page; sample then stress); 8+ repeaters.
+        let draws: [(&str, i32); 4] = [("adsr", 1), ("adsr", 2), ("stress", 1), ("stress", 2)];
+        let repeats = [100usize, 1_000, 10_000]; // 2.6 KiB each on the Mac: no more on the unit
+        match n {
+            0 => {
+                if s.2.elapsed() < Duration::from_secs(10) {
+                    return;
+                }
+                eprintln!("widget-probe: resident KiB after the shell settled={}", resident_kib());
+            }
+            1 => {
+                let (first, cold) = timed(ADSR);
+                let first = first.unwrap_or_else(|e| panic!("the sample widget: {e}"));
+                eprintln!("widget-probe: sample {} bytes compile cold ms={cold:.2}, resident KiB={}", ADSR.len(), resident_kib());
+                let warm: Vec<f64> = (0..30).map(|_| timed(ADSR).1).collect();
+                eprintln!("widget-probe: sample compile warm ms median={:.2} min={:.2} max={:.2}", median(warm.clone()), warm.iter().cloned().fold(f64::MAX, f64::min), warm.iter().cloned().fold(0., f64::max));
+                s.0.push(first);
+                // 32 cached: distinct sources, as 32 plugins' widgets would be.
+                for i in 1..32 {
+                    s.0.push(compile(&ADSR.replace("Adsr inherits", &format!("Adsr{i} inherits")), None).unwrap());
+                }
+                eprintln!("widget-probe: 32 sample definitions cached, resident KiB={}", resident_kib());
+                let big = stress(64 * 1024);
+                let (d, cold) = timed(&big);
+                let d = d.unwrap_or_else(|e| panic!("the stress widget: {e}"));
+                let warm: Vec<f64> = (0..5).map(|_| timed(&big).1).collect();
+                eprintln!("widget-probe: stress {} bytes compile first ms={cold:.2} warm median ms={:.2}, resident KiB={}", big.len(), median(warm), resident_kib());
+                s.0.push(d);
+            }
+            2..=9 => {
+                // Even steps show a widget and animate it for 5 s; odd steps leave 3 s still, so the frame statistics end a burst.
+                let (name, place) = draws[(n - 2) / 2];
+                if n.is_multiple_of(2) {
+                    if s.1.is_none() {
+                        let definition = if name == "adsr" { s.0[0].clone() } else { s.0[32].clone() };
+                        eprintln!("widget-probe: draw {name} at {} start", if place == 1 { "pane" } else { "page" });
+                        s.1 = Some(show(&ui, definition, place, 4));
+                        s.2 = Instant::now();
+                    }
+                    let t = s.2.elapsed().as_secs_f32();
+                    if t < 5. {
+                        let shown = s.1.as_ref().unwrap();
+                        for i in 0..4 {
+                            shown.values.set_row_data(i, Value::Number((0.5 + 0.45 * (t * 2. + i as f32).sin()) as f64));
+                        }
+                        return;
+                    }
+                    eprintln!("widget-probe: draw {name} at {} end", if place == 1 { "pane" } else { "page" });
+                    s.2 = Instant::now();
+                } else {
+                    if s.2.elapsed() < Duration::from_secs(3) {
+                        return;
+                    }
+                    s.1 = None;
+                    ui.global::<WidgetProbe>().set_place(0);
+                }
+            }
+            _ if n - 10 < repeats.len() * 2 => {
+                let r = repeats[(n - 10) / 2];
+                if n.is_multiple_of(2) {
+                    let before = resident_kib();
+                    let (d, c) = timed(&repeater(r));
+                    match d {
+                        Ok(d) => {
+                            eprintln!("widget-probe: repeater {r} compile ms={c:.2}");
+                            s.1 = Some(show(&ui, d, 2, 0));
+                            s.2 = Instant::now();
+                            eprintln!("widget-probe: repeater {r} shown, resident KiB before={before}");
+                        }
+                        Err(e) => eprintln!("widget-probe: repeater {r} refused: {e}"),
+                    }
+                } else {
+                    if s.2.elapsed() < Duration::from_secs(3) {
+                        return;
+                    }
+                    eprintln!("widget-probe: repeater {r} resident KiB after its frames={}", resident_kib());
+                    s.1 = None;
+                    ui.global::<WidgetProbe>().set_place(0);
+                }
+            }
+            _ => {
+                if n == 10 + repeats.len() * 2 {
+                    s.0.clear();
+                    eprintln!("widget-probe: done; definitions dropped, resident KiB={}", resident_kib());
+                }
+                step.set(n + 1);
+                return;
+            }
+        }
+        step.set(n + 1);
+    });
+    timer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Screen;
+
+    /// The embedding works at this Slint version: a widget compiled here is drawn inside the shell's compiled tree.
+    /// It fails when a Slint upgrade changes ComponentContainer, ComponentFactory or create_embedded.
+    #[test]
+    fn a_runtime_widget_draws_in_the_shell() {
+        let mut s = Screen::new();
+        s.frame();
+        let before = s.pixels.clone();
+        let shown = show(&s.ui, compile(ADSR, None).unwrap(), 2, 4);
+        s.frame();
+        assert!(shown.instance.borrow().is_some(), "the slot asked the factory for an instance");
+        assert_ne!(before, s.pixels, "the widget drew");
+        let drawn = s.pixels.clone();
+        shown.values.set_row_data(2, Value::Number(0.9));
+        assert!(s.frame().is_some(), "a value the host changes redraws the widget");
+        assert_ne!(drawn, s.pixels);
+    }
+
+    /// Imports reach the host's library only: no other path is read (the default loader reads any).
+    #[test]
+    fn a_widget_reads_no_file_outside_its_folder() {
+        let e = compile("import { X } from \"/etc/passwd\";\nexport component W inherits Rectangle {}\n", None).err().expect("refused");
+        assert!(e.contains("outside the widget's folder"), "{e}");
+    }
+
+    /// Whether dropping compiled definitions frees their memory: resident size and the allocator's bytes in use, before,
+    /// with 32 cached and after dropping them, over cycles (#624). `cargo test --release --features widgets
+    /// drop_frees -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn drop_frees() {
+        #[cfg(target_os = "macos")]
+        fn in_use() -> u64 {
+            let mut s: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut s) };
+            s.size_in_use as u64 / 1024
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        fn in_use() -> u64 {
+            (unsafe { libc::mallinfo2() }.uordblks / 1024) as u64
+        }
+        let _s = Screen::new();
+        compile(ADSR, None).unwrap();
+        println!("start: resident {} KiB, in use {} KiB", resident_kib(), in_use());
+        for cycle in 0..6 {
+            let cached: Vec<ComponentDefinition> = (0..32).map(|i| compile(&ADSR.replace("Adsr inherits", &format!("Adsr{cycle}x{i} inherits")), None).unwrap()).collect();
+            let (r, u) = (resident_kib(), in_use());
+            drop(cached);
+            println!("cycle {cycle}: 32 cached resident {r} KiB in use {u} KiB; dropped resident {} KiB in use {} KiB", resident_kib(), in_use());
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            unsafe { libc::malloc_trim(0) };
+            println!("after malloc_trim: resident {} KiB, in use {} KiB", resident_kib(), in_use());
+        }
+    }
+
+    /// The numbers of RFC 0051's Device cost on this computer: `cargo test --release --features widgets measure -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure() {
+        let mut s = Screen::new();
+        s.set_scale(1.55);
+        s.frame();
+        let before = resident_kib();
+        let first = compile(ADSR, None).unwrap();
+        let one = resident_kib();
+        let cached: Vec<ComponentDefinition> = (1..32).map(|i| compile(&ADSR.replace("Adsr inherits", &format!("Adsr{i} inherits")), None).unwrap()).collect();
+        println!("resident KiB: before a widget {before}, after a compile {one}, with 32 cached {}", resident_kib());
+        drop((first, cached));
+        let big = stress(64 * 1024);
+        for (name, source) in [("sample", ADSR.to_string()), ("stress", big)] {
+            let (d, cold) = timed(&source);
+            let d = d.unwrap();
+            let warm = median((0..10).map(|_| timed(&source).1).collect());
+            for place in [1, 2] {
+                let shown = show(&s.ui, d.clone(), place, 4);
+                let t = Instant::now();
+                s.frame();
+                let first = ms(t.elapsed());
+                let mut frames: Vec<f64> = (0..200)
+                    .map(|f| {
+                        for i in 0..4 {
+                            shown.values.set_row_data(i, Value::Number(0.5 + 0.45 * ((f + i) as f64 * 0.1).sin()));
+                        }
+                        let t = Instant::now();
+                        s.frame();
+                        ms(t.elapsed())
+                    })
+                    .collect();
+                frames.sort_by(f64::total_cmp);
+                println!(
+                    "{name} {} bytes: compile cold {cold:.2} ms warm {warm:.2} ms; at {}: first frame {first:.2} ms, frames p50 {:.3} p90 {:.3} max {:.3} ms, painted {} px",
+                    source.len(),
+                    if place == 1 { "pane" } else { "page" },
+                    frames[100],
+                    frames[180],
+                    frames[199],
+                    s.painted
+                );
+                s.ui.global::<WidgetProbe>().set_place(0);
+                s.frame();
+            }
+        }
+        for n in [100, 1_000, 10_000, 50_000, 200_000] {
+            let rss = resident_kib();
+            let (d, c) = timed(&repeater(n));
+            let t = Instant::now();
+            let shown = show(&s.ui, d.unwrap(), 2, 0);
+            s.frame();
+            println!("repeater {n}: compile {c:.2} ms, instance and first frame {:.1} ms, resident +{} KiB", ms(t.elapsed()), resident_kib().saturating_sub(rss));
+            drop(shown);
+            s.ui.global::<WidgetProbe>().set_place(0);
+            s.frame();
+        }
+    }
+}

@@ -1810,6 +1810,7 @@ mod row;
 mod scene;
 mod part;
 mod part_edit;
+mod widget_runtime;
 mod part_page;
 mod keyboard;
 mod pages;
