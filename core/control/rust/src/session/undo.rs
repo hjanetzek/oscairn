@@ -6,11 +6,13 @@
 //! their own.
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
-//! controls, pads, the master, parameter mappings, nodes, off modes). Assignments, unlinked and momentary controls, off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
-//! (controls, Sounds) and markEdited (parts from Sounds).
+//! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
+//! `input.controls`, parameter mappings, node roles, the key, nodes, off modes). Off plugins join it with their section, as
+//! do Together (controls, Sounds) and markEdited (parts from Sounds).
 
+use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
-use super::{OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use super::{MusicalKey, OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -33,6 +35,13 @@ pub(super) struct Model {
     pads: PadMap,
     mappings: Vec<Mapping>,
     master: (f64, f64),
+    key: MusicalKey,
+    roles: BTreeMap<u32, String>,
+    assignments: Vec<AssignmentOverride>,
+    unlinked: Vec<String>,
+    momentary: Vec<String>,
+    poly_aftertouch: bool,
+    controls: bool,
     nodes: BTreeMap<u32, (String, Hosted)>,
     off_modes: BTreeMap<u32, OffMode>,
 }
@@ -127,6 +136,13 @@ impl Session {
             pads: self.pads,
             mappings: self.graph.mappings(),
             master: (self.master_level, self.master_pan),
+            key: self.key,
+            roles: self.roles.clone(),
+            assignments: self.physical.assignments.clone(),
+            unlinked: self.physical.unlinked.clone(),
+            momentary: self.physical.momentary.clone(),
+            poly_aftertouch: self.poly_aftertouch(),
+            controls: self.input_controls(),
             nodes,
             off_modes: self.off_modes.clone(),
         }
@@ -148,6 +164,10 @@ impl Session {
             && b.pads == now.pads
             && b.mappings == now.mappings
             && b.master == now.master
+            && b.key == now.key
+            && b.roles == now.roles
+            && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
+            && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
             && same_nodes(&b.nodes, &now.nodes)
             && b.off_modes == now.off_modes;
         if !same {
@@ -414,6 +434,7 @@ impl Session {
                 field(&mut n.pan, &f.pan, &t.pan);
                 field(&mut n.mute, &f.mute, &t.mute);
                 field(&mut n.solo, &f.solo, &t.solo);
+                field(&mut n.key, &f.key, &t.key);
             },
         );
         // User wires by ID; a part's own wires are rebuilt from it, keeping a changed Mix.
@@ -446,6 +467,25 @@ impl Session {
         if from.master != to.master {
             (self.master_level, self.master_pan) = to.master;
         }
+        if from.key != to.key {
+            self.key = to.key;
+        }
+        if from.roles != to.roles {
+            self.roles = to.roles.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, r)| (n, r.clone())).collect();
+        }
+        if from.assignments != to.assignments {
+            self.physical.assignments.clone_from(&to.assignments);
+        }
+        if from.unlinked != to.unlinked {
+            self.physical.unlinked.clone_from(&to.unlinked);
+            self.controller.set_unlinked();
+        }
+        if from.momentary != to.momentary {
+            self.physical.momentary.clone_from(&to.momentary);
+            self.controller.invalidate();
+        }
+        self.set_poly_aftertouch(to.poly_aftertouch);
+        self.set_input_controls(to.controls);
         if from.mappings != to.mappings {
             for m in self.graph.mappings() {
                 self.graph.unmap_param_target(m.source, m.lane);
@@ -575,11 +615,26 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     if a.pads != b.pads {
         return ("Pads".to_owned(), "pads".to_owned());
     }
+    if a.key != b.key {
+        return plain("Key".to_owned());
+    }
     if a.master != b.master {
         return ("Master".to_owned(), "master".to_owned());
     }
+    if a.roles != b.roles {
+        return plain("Node role".to_owned());
+    }
     if a.off_modes != b.off_modes {
         return plain("Node off mode".to_owned());
+    }
+    if (&a.assignments, &a.unlinked, &a.momentary) != (&b.assignments, &b.unlinked, &b.momentary) {
+        return plain("Physical controls".to_owned());
+    }
+    if a.poly_aftertouch != b.poly_aftertouch {
+        return plain("Aftertouch".to_owned());
+    }
+    if a.controls != b.controls {
+        return plain(if a.controls { "Controls off" } else { "Controls on" }.to_owned());
     }
     plain("Parameter mapping".to_owned())
 }

@@ -206,8 +206,8 @@ struct Exchange {
     tail: AtomicUsize, // the control thread's pops
     live_target: [AtomicU32; LIVE_GAINS],
     live_jump: [AtomicBool; LIVE_GAINS],
-    // Graph::queued_: parameter modulation for the next block, one producer (the control thread), one consumer.
-    queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param, amount's bits
+    // Graph::queued_: parameter values and modulation for the next block, one producer (the control thread), one consumer.
+    queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param (bit 32: a modulation), the value's or amount's bits
     queue_head: AtomicUsize,
     queue_tail: AtomicUsize,
 }
@@ -270,7 +270,7 @@ pub struct GraphAudio {
     drops: u64,
     midi: [oscairn_midi; MAX_MIDI_OUT],
     midi_count: u32,
-    params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued modulation (Graph::blockParameters_)
+    params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued values and modulation (Graph::blockParameters_)
     deadlines: bool,
     low_slack: f32,
     worker_budget_us: f32,
@@ -577,8 +577,15 @@ impl Graph {
     pub fn control_targets(&self) -> &ControlTargets {
         &self.control_targets
     }
+    /// Graph::queueParameter: a parameter's plain value at the next block, without a plan. False: the queue is full.
+    pub fn queue_parameter(&self, node: u32, param: u32, value: f64) -> bool {
+        self.queue(node, param, value, false)
+    }
     /// Graph::queueModulation: a parameter's CLAP modulation, plain, at the next block. False: the queue is full.
     pub fn queue_modulation(&self, node: u32, param: u32, amount: f64) -> bool {
+        self.queue(node, param, amount, true)
+    }
+    fn queue(&self, node: u32, param: u32, value: f64, modulation: bool) -> bool {
         let x = &*self.exchange;
         let head = x.queue_head.load(Relaxed);
         if head - x.queue_tail.load(Acquire) == QUEUED_PARAMETERS {
@@ -586,8 +593,8 @@ impl Graph {
         }
         if let Some(slot) = x.queued.get(head % QUEUED_PARAMETERS) {
             slot[0].store(u64::from(node), Relaxed);
-            slot[1].store(u64::from(param), Relaxed);
-            slot[2].store(amount.to_bits(), Relaxed);
+            slot[1].store(u64::from(param) | u64::from(modulation) << 32, Relaxed);
+            slot[2].store(value.to_bits(), Relaxed);
         }
         x.queue_head.store(head + 1, Release);
         true
@@ -1186,14 +1193,17 @@ impl GraphAudio {
                 *was = to;
             }
         }
-        // Parameter modulation queued since the last block (queueModulation), for their nodes' steps.
+        // Parameter values and modulation queued since the last block (queueParameter, queueModulation), for their nodes'
+        // steps.
         let x = &*self.exchange;
         let mut param_count = 0;
         let (mut tail, head) = (x.queue_tail.load(Relaxed), x.queue_head.load(Acquire));
         while tail != head {
             if let (Some(q), Some(p)) = (x.queued.get(tail % QUEUED_PARAMETERS), self.params.get_mut(param_count)) {
-                let mut m = Event::header(crate::event::PARAM_SIZE, 0, crate::event::CORE_SPACE, crate::event::PARAM_MOD, 1); // CLAP_EVENT_IS_LIVE
-                m.set_u32(16, q[1].load(Relaxed) as u32);
+                let param = q[1].load(Relaxed);
+                let kind = if param >> 32 != 0 { crate::event::PARAM_MOD } else { crate::event::PARAM_VALUE }; // the same layout, value or amount at 48
+                let mut m = Event::header(crate::event::PARAM_SIZE, 0, crate::event::CORE_SPACE, kind, 1); // CLAP_EVENT_IS_LIVE
+                m.set_u32(16, param as u32);
                 m.set_address(crate::event::PARAM_NOTE, -1, -1, -1, -1);
                 m.set_f64(48, f64::from_bits(q[2].load(Relaxed)));
                 *p = oscairn_param { node: q[0].load(Relaxed) as u32, event: m };

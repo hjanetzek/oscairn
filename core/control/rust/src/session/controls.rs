@@ -100,7 +100,7 @@ impl Default for MacroTarget {
 }
 
 /// The summing rule's key for a destination (Session::Destination).
-type Destination = (TargetKind, u32, u32, u32, u32);
+pub(super) type Destination = (TargetKind, u32, u32, u32, u32);
 
 impl MacroTarget {
     /// curveOf: the graph's curve, so a lane through the controls follows the same curves.
@@ -206,7 +206,7 @@ pub(super) struct SentModulation {
 pub(super) struct Controls {
     pub(super) list: Vec<Macro>,
     pub(super) next: u32,
-    written: BTreeMap<Destination, f64>,
+    pub(super) written: BTreeMap<Destination, f64>,
     modulation: Vec<SentModulation>,
 }
 impl Default for Controls {
@@ -335,7 +335,7 @@ pub(super) trait Drive {
 }
 
 /// Session::drive: control `id` to `value` and the controls it targets, by the summing rule.
-fn drive(d: &mut dyn Drive, id: u32, value: f64) -> Result<(), String> {
+pub(super) fn drive(d: &mut dyn Drive, id: u32, value: f64) -> Result<(), String> {
     let (macros, _, scene) = d.controls();
     let at = macros.iter().position(|m| m.id == id).ok_or("unknown control")?;
     let was = macros.get(at).map_or(0.0, |m| m.value);
@@ -447,7 +447,7 @@ impl Session {
         self.controls.list.iter_mut().find(|m| m.id == id).ok_or_else(|| "unknown control".to_owned())
     }
     /// Session::nodesOf: a part's plugins.
-    fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
+    pub(super) fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
         let mut out: BTreeSet<u32> = self.find_part(part)?.chain.iter().copied().collect();
         out.remove(&0);
         Ok(out)
