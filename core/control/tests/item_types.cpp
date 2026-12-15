@@ -63,6 +63,7 @@ int main()
         check(refused(manifest(R"("folder":"Patterns")", R"("folder":"a/b")")), "a folder path is refused");
         check(refused(manifest(R"("folder":"Patterns")", R"("folder":".Patterns")")), "a hidden folder is refused");
         check(refused(manifest(R"("folder":"Patterns")", R"("folder":"Plugins")")), "a folder Oscairn keeps for itself is refused");
+        check(refused(manifest(R"("folder":"Patterns")", R"("folder":"signer")")), "the name a library's owner is kept under is refused");
         check(refused(manifest(R"("folder":".opattern")", R"("folder":"opattern")")), "a folder suffix without its dot is refused");
         check(refused(manifest(R"("document":"pattern.json")", R"("document":"../pattern.json")")), "a document path is refused");
         check(refused(manifest(R"("storage":"managed")", R"("storage":"cloud")")), "an unknown storage is refused");

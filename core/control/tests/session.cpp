@@ -459,6 +459,26 @@ namespace
             check( notice.find( "not an installed plugin build" ) != std::string::npos && nodes( session ).empty(), ( "a build a document names outside the installed ones is not loaded, saying why: " + notice ).c_str() );
         }
         fs::remove_all( outside );
+        // Where a pathHint points tells nothing of what is there: a path outside the installed builds that does not exist
+        // reads the same, and so does the store's own folder, which holds builds but is none.
+        fs::create_directories( home / "Plugins" );
+        auto pointed = ( home / "gone.clap" ).string();
+        for( const auto& at : { home / "Plugins", outside / "none.clap" } )
+        {
+            edit( missing / "performance.json", pointed, at.string() ); pointed = at.string();
+            write( last, "{\"performance\":\"" + missing.string() + "\"}\n" );
+            oscairn::Session session( rate, block );
+            const auto notice = session.reopenPerformance();
+            check( notice.find( "not an installed plugin build" ) != std::string::npos && nodes( session ).empty(), ( "a pathHint at " + at.string() + " is passed over, saying why: " + notice ).c_str() );
+        }
+        {
+            // A stand-in keeps its build's name, not where the document said it was: saved again, the path goes.
+            oscairn::Session session( rate, block );
+            session.loadPerformance( missing.string() );
+            session.savePerformance( ( home / "Resaved" ).string() );
+            const auto resaved = read( home / "Resaved" / "performance.json" );
+            check( resaved.find( "\"pathHint\":\"none.clap\"" ) != std::string::npos && resaved.find( outside.string() ) == std::string::npos, "a stand-in saved again keeps only its build's name" );
+        }
         {
             oscairn::Session session( rate, block );
             session.reopenPerformance();

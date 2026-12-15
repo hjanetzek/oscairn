@@ -6,11 +6,11 @@
 //! their own.
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
-//! controls, pads, the master, parameter mappings, nodes). Assignments, unlinked and momentary controls, off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
+//! controls, pads, the master, parameter mappings, nodes, off modes). Assignments, unlinked and momentary controls, off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
 //! (controls, Sounds) and markEdited (parts from Sounds).
 
 use super::controls::{same_macros, Macro};
-use super::{PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use super::{OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -34,6 +34,7 @@ pub(super) struct Model {
     mappings: Vec<Mapping>,
     master: (f64, f64),
     nodes: BTreeMap<u32, (String, Hosted)>,
+    off_modes: BTreeMap<u32, OffMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +128,7 @@ impl Session {
             mappings: self.graph.mappings(),
             master: (self.master_level, self.master_pan),
             nodes,
+            off_modes: self.off_modes.clone(),
         }
     }
 
@@ -146,7 +148,8 @@ impl Session {
             && b.pads == now.pads
             && b.mappings == now.mappings
             && b.master == now.master
-            && same_nodes(&b.nodes, &now.nodes);
+            && same_nodes(&b.nodes, &now.nodes)
+            && b.off_modes == now.off_modes;
         if !same {
             let (label, key) = summarize(&b, &now);
             let mut step = Step::new(label, key);
@@ -382,6 +385,9 @@ impl Session {
             self.nodes.insert(id, t.0.clone());
         }
         // shortcut: no off plugins yet (disabled_, enable); they come with graph.enable.
+        if from.off_modes != to.off_modes {
+            self.off_modes = to.off_modes.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, &m)| (n, m)).collect();
+        }
 
         // A part changes only in what the step changed: undoing a rename keeps a level a scene set since.
         patch(
@@ -571,6 +577,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.master != b.master {
         return ("Master".to_owned(), "master".to_owned());
+    }
+    if a.off_modes != b.off_modes {
+        return plain("Node off mode".to_owned());
     }
     plain("Parameter mapping".to_owned())
 }
