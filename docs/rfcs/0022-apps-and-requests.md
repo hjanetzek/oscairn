@@ -37,8 +37,10 @@ request that no choice settles is canceled, not yet shown as a chooser over it. 
 an app travels in a package of format 4 as an `app` part per platform, signed over `oscairn-app-1`
 ([library-archive.md](../library-archive.md#version-4)), packed and signed by `oscairn-sign` and read and checked by
 the Rust reader. The installer puts this device's build into `Apps/<id>@<version>/<platform>/`, read-only, judged
-against keys trusted for `apps` (unsigned or unknown asks, a revoked key's never; an update only from a key that
-signed the version here, never older); an update goes in beside the version here and the host starts it at the app's
+against keys trusted for `apps` (unsigned or unknown asks, a revoked key's never; an update only from the key that
+installed the version here, still trusted, never older or equal in value, never asking for more permissions); the
+permissions it asked for are recorded at install and are all the host grants; its data folder is bound to its
+publisher's key and handed to no other; an update goes in beside the version here and the host starts it at the app's
 next start, keeping it once it has run 5 s (`apps.started`) and going back to the version before it when it fails
 first (`apps.failed`); removal is refused while the app runs and keeps `AppData/<id>/` unless asked
 ([control protocol](../control-protocol.md#libraries), "Apps in packages"). Checked by `control-app-install` and, end

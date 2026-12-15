@@ -121,6 +121,8 @@ enum Pending {
     Connect(String),
     Request(To),
     Fire,
+    /// An update's first start told the engine: a refusal is said on stderr, never lost.
+    Told(String),
 }
 
 /// The host; dropping it stops the apps it started.
@@ -162,6 +164,7 @@ impl Host {
                     starting: HashMap::new(),
                     children: HashMap::new(),
                     crashes: HashMap::new(),
+                    rolled_back: HashMap::new(),
                     watcher: None,
                     cgroups: std::env::var_os("OSCAIRN_CGROUP").filter(|c| !c.is_empty()).map(PathBuf::from),
                 }
@@ -211,6 +214,8 @@ struct Worker {
     children: HashMap<String, Proc>,
     /// When each app crashed, within the last minute.
     crashes: HashMap<String, VecDeque<Instant>>,
+    /// The updates rolled back, by app: the version, and how many times.
+    rolled_back: HashMap<String, (String, u32)>,
     /// The watcher's stdin (see WATCHER), and the watcher.
     watcher: Option<(ChildStdin, Child)>,
     /// OSCAIRN_CGROUP: the delegated cgroup v2 subtree apps' cgroups are made in (Linux).
@@ -235,6 +240,8 @@ struct Proc {
     cgroup: Option<PathBuf>,
     /// An update on trial: its version, and when it started.
     trial: Option<(String, Instant)>,
+    /// Its folder: when the folder goes (its package removed while it held no connection), the app is stopped.
+    folder: PathBuf,
 }
 
 impl Worker {
@@ -370,6 +377,11 @@ impl Worker {
         let error = doc["error"]["message"].as_str().map(String::from).or_else(|| doc.get("error").map(|e| e.to_string()));
         match pending {
             Pending::Fire => {}
+            Pending::Told(what) => {
+                if let Some(e) = error {
+                    eprintln!("oscairn-ui: the engine refused {what}: {e}");
+                }
+            }
             Pending::Request(to) => match (error, doc["result"]["request"].as_u64()) {
                 (None, Some(n)) => {
                     self.out.insert(n, to);
@@ -512,7 +524,7 @@ impl Worker {
             })
             .map_err(|e| e.to_string())?;
         let trial = app.trial.then(|| (app.version.clone(), Instant::now()));
-        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup, trial })
+        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup, trial, folder: app.folder.clone() })
     }
 
     /// The watcher, started with the first app (see WATCHER): no app may run without it.
@@ -543,7 +555,11 @@ impl Worker {
             .filter_map(|(id, p)| p.trial.take().map(|t| (id.clone(), t.0)))
             .collect();
         for (app, version) in clean {
-            let _ = self.send("apps.started", json!({"app": app, "version": version}), Pending::Fire);
+            let _ = self.send("apps.started", json!({"app": &app, "version": &version}), Pending::Told(format!("{app} {version} as started")));
+        }
+        for p in self.children.values_mut().filter(|p| p.why.is_none() && !p.folder.join("app.json").is_file()) {
+            p.why = Some("was removed while it ran and was stopped".into());
+            kill_group(&p.child, libc::SIGKILL);
         }
         let now = Instant::now();
         for p in self.children.values_mut() {
@@ -605,9 +621,17 @@ impl Worker {
         }
         let Some(status) = status else { return };
         let crashed = p.why.is_some() || status.code() != Some(0);
-        let rolled_back = p.trial.take().is_some_and(|(version, _)| {
+        let rolled_back = p.trial.take().and_then(|(version, _)| {
             let method = if crashed { "apps.failed" } else { "apps.started" };
-            self.send(method, json!({"app": id, "version": version}), Pending::Fire).is_ok() && crashed
+            let told = self.send(method, json!({"app": id, "version": &version}), Pending::Told(format!("{id} {version} as {}", if crashed { "failed" } else { "started" }))).is_ok();
+            (told && crashed).then(|| {
+                let entry = self.rolled_back.entry(id.into()).or_insert_with(|| (version.clone(), 0));
+                if entry.0 != version {
+                    *entry = (version, 0);
+                }
+                entry.1 += 1;
+                entry.1
+            })
         });
         let why = match (&p.why, status.code(), status.signal()) {
             (Some(why), ..) => why.clone(),
@@ -618,8 +642,10 @@ impl Worker {
         let _ = p.read_all.recv_timeout(Duration::from_millis(500)); // its last words, for the report
         self.crashes.entry(id.into()).or_default().push_back(Instant::now());
         let mut text = if self.gave_up(id) { format!("{} {why} again and stays closed.", p.name) } else { format!("{} {why}.", p.name) };
-        if rolled_back {
-            text += " Its update did not start, so the version before it is back.";
+        match rolled_back {
+            Some(1) => text += " Its update did not start, so the version before it is back.",
+            Some(_) => text += " Its update failed to start again, so the version before it stays.",
+            None => {}
         }
         let details = String::from_utf8_lossy(&p.tail.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
         eprintln!("oscairn-ui: {text}");

@@ -665,7 +665,7 @@ namespace oscairn
                 {"controllers.get",Play|Edit|System},{"controllers",Play|Edit|System},{"controllers.set",System},{"controllers.view",System},{"panel.lamps",System},{"system.rolandNextBoot",System},{"midi.ignore",System},
                 {"controllers.inputs",System},{"controllers.choose",System},{"controllers.ignore",System},
                 {"engine.attach",System},{"engine.release",System},{"budget.set",System},{"budget.forget",System},{"performance.reopen",System},{"audio.set",System},
-                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"apps.started",System},{"apps.failed",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
+                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"apps.started",System},{"apps.failed",System},{"apps.removeData",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
                 {"settings.keepTempo",Edit}};
             return table;
         }
@@ -739,9 +739,9 @@ namespace oscairn
                 return R"({"accepted":true})";
             }
             // An updated app's first start, as its host saw it (RFC 0022, "Packaging"): the earlier versions go, or this one does.
-            if( method == "apps.started" || method == "apps.failed" )
+            if( method == "apps.started" || method == "apps.failed" || method == "apps.removeData" )
             {
-                fields(p,{"app","version"});
+                if( method == "apps.removeData" ) fields(p,{"app"}); else fields(p,{"app","version"});
                 auto plain = [&]( const char* field ) {
                     const std::string v( string(member(p,field)) );
                     if( v.empty() || v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' ||
@@ -749,7 +749,9 @@ namespace oscairn
                         invalid("An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
                     return v;
                 };
-                const auto app = plain("app"), version = plain("version");
+                const auto app = plain("app");
+                if( method == "apps.removeData" ) { try{ c.removeAppData(app); return R"({"removed":true})"; } catch( const std::exception& e ) { throw Failure{-32005,e.what()}; } }
+                const auto version = plain("version");
                 try{ return "{\"version\":" + quote(method == "apps.started" ? c.appStarted(app,version) : c.appFailed(app,version)) + '}'; }
                 catch( const std::exception& e ) { throw Failure{-32005,e.what()}; }
             }

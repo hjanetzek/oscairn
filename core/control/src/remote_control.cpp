@@ -804,6 +804,7 @@ namespace oscairn
     std::string RemoteControl::appStarted(const std::string& app,const std::string& version) {
         auto d=impl_->call("apps.started","{\"app\":"+quote(app)+",\"version\":"+quote(version)+'}',30000);return string(field(field(d.get(),"result"),"version"));
     }
+    void RemoteControl::removeAppData(const std::string& app) { impl_->call("apps.removeData","{\"app\":"+quote(app)+'}',30000); }
     std::string RemoteControl::appFailed(const std::string& app,const std::string& version) {
         auto d=impl_->call("apps.failed","{\"app\":"+quote(app)+",\"version\":"+quote(version)+'}',30000);return string(field(field(d.get(),"result"),"version"));
     }

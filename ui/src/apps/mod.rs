@@ -85,7 +85,14 @@ fn named(s: &str) -> bool {
 /// a dot, so never `.`, `..` or a hidden name.
 fn app_id(s: &str) -> bool {
     let b = s.as_bytes();
-    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s)
+    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s) && !device_name(s)
+}
+
+/// Windows' device names (CON, NUL, COM1 ...), which name no folder there whatever follows the first dot: never an
+/// app's ID, which names its data folder and log (the engine refuses them at install too).
+fn device_name(s: &str) -> bool {
+    let first = s.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(first.as_str(), "con" | "prn" | "aux" | "nul") || (first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && matches!(first.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// This build's platform, as package builds are named (core/package/rust/src/rules.rs).
@@ -171,57 +178,37 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     out
 }
 
-/// Whether version `a` is older than `b`, as the engine compares them (core/plugin-host/src/assets.cpp's `older`): by
-/// the parts between dots, hyphens and pluses, numbers by value and before words, a missing part as 0.
-pub fn older(a: &str, b: &str) -> bool {
-    let (x, y): (Vec<&str>, Vec<&str>) = (a.split(['.', '-', '+']).collect(), b.split(['.', '-', '+']).collect());
-    for i in 0..x.len().max(y.len()) {
-        let (p, q) = (x.get(i).copied().unwrap_or("0"), y.get(i).copied().unwrap_or("0"));
-        let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-        match (number(p), number(q)) {
-            (true, true) => {
-                let (p, q) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
-                if p.len() != q.len() {
-                    return p.len() < q.len();
-                }
-                if p != q {
-                    return p < q;
-                }
-            }
-            (pn, qn) if pn != qn => return pn,
-            _ if p != q => return p < q,
-            _ => {}
-        }
-    }
-    false
-}
-
-/// The apps installed from packages in `store` (`Apps/` in the data folder, RFC 0022 "Packaging"): each version in
-/// `<id>@<version>/`, this platform's build in `<platform>/` under it, complete once the engine has written its
-/// `installed.json`. The newest version of each ID is the app, a trial when an earlier one is still kept. A folder whose
-/// app.json names another ID or version than its folder is left out and said on stderr.
-pub fn installed(store: &Path) -> Vec<Manifest> {
-    let Ok(entries) = std::fs::read_dir(store) else { return vec![] };
-    let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for e in entries.filter_map(Result::ok).take(4096) {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some((id, version)) = name.rsplit_once('@') else { continue };
-        if app_id(id) && app_id(version) && e.path().join("installed.json").is_file() {
-            versions.entry(id.into()).or_default().push(version.into());
-        }
-    }
+/// The apps the engine installed from packages, as its package records name them (`packages.json` in the data folder
+/// `data`, RFC 0022 "Packaging"): each app part for this platform names a version, whose build is
+/// `Apps/<id>@<version>/<platform>/`, complete once the engine has written its `installed.json`. Its grants are the
+/// record's, never what its app.json asks (an update asking for more is refused at install until the person confirms);
+/// it is on trial while an earlier complete version is kept. A version no record names is not an app; one whose
+/// app.json names another ID or version than its record is left out and said on stderr.
+pub fn installed(data: &Path) -> Vec<Manifest> {
+    let file = data.join("packages.json");
+    let doc = std::fs::metadata(&file).ok().filter(|m| m.len() <= 16 << 20).and_then(|_| std::fs::read_to_string(&file).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let mut out: Vec<Manifest> = Vec::new();
-    for (id, mut list) in versions {
-        list.sort_by(|a, b| if older(a, b) { std::cmp::Ordering::Less } else if older(b, a) { std::cmp::Ordering::Greater } else { a.cmp(b) });
-        let newest = list.last().expect("listed").clone();
-        let folder = store.join(format!("{id}@{newest}")).join(platform());
+    let parts = doc.iter().flat_map(|d| d["packages"].as_array().into_iter().flatten()).flat_map(|r| r["parts"].as_array().into_iter().flatten());
+    for q in parts.filter(|q| q["kind"] == "app" && q["platform"].as_str() == Some(platform().as_str())).take(4096) {
+        let (Some(id), Some(version)) = (q["id"].as_str().filter(|i| app_id(i)), q["version"].as_str().filter(|v| app_id(v))) else { continue };
+        let store = data.join("Apps");
+        if !store.join(format!("{id}@{version}")).join("installed.json").is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(id)) {
+            continue;
+        }
+        let folder = store.join(format!("{id}@{version}")).join(platform());
+        let granted: Vec<String> = q["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| named(p)).take(MAX_LIST).map(String::from).collect();
+        // Another complete version of it kept: this one has not started once yet.
+        let trial = std::fs::read_dir(&store).into_iter().flatten().filter_map(Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.rsplit_once('@').is_some_and(|(i, v)| i == id && v != version) && e.path().join("installed.json").is_file()
+        });
         match read(&folder) {
-            Ok(m) if m.id != id || m.version != newest => eprintln!("oscairn-ui: the app in {} is not {id} {newest}", folder.display()),
-            Ok(_) if out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) => eprintln!("oscairn-ui: the app {id} in {} is there already", folder.display()),
-            Ok(m) => out.push(Manifest { trial: list.len() > 1, ..m }),
+            Ok(m) if m.id != id || m.version != version => eprintln!("oscairn-ui: the app in {} is not {id} {version}", folder.display()),
+            Ok(m) => out.push(Manifest { trial, permissions: granted, ..m }),
             Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", folder.display()),
         }
     }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -282,10 +269,10 @@ impl Registry {
         Registry { apps: apps.map(find).unwrap_or_default(), defaults, file }
     }
 
-    /// With the apps installed in `store` (see `installed`): one installed under an ID found in the folder too (an
-    /// update of a built-in app) is the one kept.
-    pub fn with_installed(mut self, store: Option<&Path>) -> Registry {
-        let mut apps = store.map(installed).unwrap_or_default();
+    /// With the apps installed in the data folder `data` (see `installed`): one installed under an ID found in the
+    /// folder too (an update of a built-in app) is the one kept.
+    pub fn with_installed(mut self, data: Option<&Path>) -> Registry {
+        let mut apps = data.map(installed).unwrap_or_default();
         apps.extend(self.apps.into_iter().filter(|m| !apps.iter().any(|i| i.id.eq_ignore_ascii_case(&m.id))).collect::<Vec<_>>());
         apps.sort_by(|a, b| a.id.cmp(&b.id));
         self.apps = apps;
@@ -294,8 +281,7 @@ impl Registry {
 
     /// As `load`, from where the shell finds them, with the apps installed in the data folder.
     pub fn found() -> Registry {
-        let store = crate::settings::data_dir().map(|d| d.join("Apps"));
-        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref()).with_installed(store.as_deref())
+        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref()).with_installed(crate::settings::data_dir().as_deref())
     }
 
     pub fn app(&self, id: &str) -> Option<&Manifest> {
@@ -385,45 +371,50 @@ mod tests {
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
     }
 
+    /// The apps the engine installed, as its package records name them (`packages.json`), each from its version's
+    /// folder in the store (`Apps/<id>@<version>/<platform>/`, complete once `installed.json` is there): its grants are
+    /// the record's, never its app.json's; on trial while an earlier version is kept; it takes the place of a built-in
+    /// app of its ID. A version no record names, one cut short, or one whose app.json names another app is not an app.
     #[test]
-    fn versions_compare_as_the_engine_compares_them() {
-        for (a, b) in [("1.0.0", "1.0.1"), ("1.9", "1.10"), ("1.0", "1.0.1"), ("1.0.1", "1.0-beta"), ("1.0.a", "1.0.b"), ("01.2", "1.10")] {
-            assert!(older(a, b) && !older(b, a), "{a} < {b}");
-        }
-        assert!(!older("1.0", "1.0.0") && !older("1.0.0", "1.0"), "a missing part is 0");
-    }
-
-    /// The app store the engine fills (`Apps/<id>@<version>/<platform>/`, complete once `installed.json` is there): the
-    /// newest version is the app, a trial while an earlier one is kept; it takes the place of a built-in app of its ID.
-    /// Folders cut short, misnamed or naming another app are not apps.
-    #[test]
-    fn installed_apps_are_read_from_the_store_newest_first_and_take_a_built_in_apps_place() {
+    fn installed_apps_are_the_records_with_the_records_grants_and_take_a_built_in_apps_place() {
         let root = temp("installed");
         let store = root.join("Apps");
         let version = |id: &str, v: &str, complete: bool| {
             let mut m = setlist_app(id, "Gig");
             m["appVersion"] = json!(v);
+            m["permissions"] = json!(["play", "library", "system"]);
             let dir = app(&store.join(format!("{id}@{v}")), &platform(), m);
             if complete {
                 std::fs::write(dir.parent().unwrap().join("installed.json"), "{}").unwrap();
             }
         };
+        let record = |apps: &[(&str, &str)]| {
+            let parts: Vec<Value> = apps.iter().map(|(id, v)| json!({"kind": "app", "id": id, "version": v, "platform": platform(), "permissions": ["library"]})).collect();
+            let doc = json!({"format": "oscairn.packages", "version": 2, "packages": [{"id": "p", "kind": "package", "parts": parts}]});
+            std::fs::write(root.join("packages.json"), doc.to_string()).unwrap();
+        };
         version("com.example.gig", "1.9.0", true);
-        assert!(!installed(&store)[0].trial, "one version: not on trial");
+        assert!(installed(&root).is_empty(), "no record names it");
+        record(&[("com.example.gig", "1.9.0")]);
+        assert_eq!(installed(&root).iter().map(|m| (m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("1.9.0", false)]);
         version("com.example.gig", "1.10.0", true);
         version("com.example.gig", "2.0.0", false); // cut short: no installed.json
+        version("com.example.unrecorded", "1.0.0", true);
         app(&store.join("com.example.liar@1.0.0"), &platform(), setlist_app("com.example.other", "Liar"));
         std::fs::write(store.join("com.example.liar@1.0.0/installed.json"), "{}").unwrap();
-        app(&store.join("..@1.0.0"), &platform(), setlist_app("com.example.dots", "Dots"));
-        std::fs::write(store.join("..@1.0.0/installed.json"), "{}").unwrap();
-        let found = installed(&store);
+        record(&[("com.example.gig", "1.10.0"), ("com.example.liar", "1.0.0")]);
+        let found = installed(&root);
         assert_eq!(found.iter().map(|m| (m.id.as_str(), m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("com.example.gig", "1.10.0", true)]);
         assert_eq!(found[0].folder, store.join("com.example.gig@1.10.0").join(platform()));
+        assert_eq!(found[0].permissions, ["library"], "the record's grants, not what its app.json asks");
+        record(&[("com.example.gig", "2.0.0")]);
+        assert!(installed(&root).is_empty(), "a record naming a version cut short names no app");
+        record(&[("com.example.gig", "1.10.0")]);
         // Beside the built-in folder: the installed one is the app of its ID.
         let builtin = root.join("builtin");
         app(&builtin, "gig", setlist_app("com.example.gig", "Built-in Gig"));
         app(&builtin, "other", setlist_app("com.example.second", "Second"));
-        let r = Registry::load(Some(&builtin), None).with_installed(Some(&store));
+        let r = Registry::load(Some(&builtin), None).with_installed(Some(&root));
         assert_eq!(r.apps.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [("com.example.gig", "Gig"), ("com.example.second", "Second")]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -578,6 +569,8 @@ mod tests {
             ("id", json!("..")),
             ("id", json!(".")),
             ("id", json!(".hidden")),
+            ("id", json!("nul.example")), // a device name on Windows
+            ("id", json!("COM1")),
             ("id", json!("com.example.")),
             ("id", json!("x".repeat(65))),
             ("id", json!(7)),

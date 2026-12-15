@@ -58,16 +58,18 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').stdout.split()
         keys[name] = (key_id, public)
 
-    def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n'):
-        """A package of the app, its builds for this platform and another, the app signed by `key` (or not)."""
+    def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n', permissions=('library',), cosigner=None):
+        """A package of the app, its builds for this platform and another, the app signed by `key` (or not), and by
+        `cosigner` too when given."""
         for platform in (here, other):
             folder = temp / 'src' / name / platform
             put(folder / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': app_id, 'appVersion': version, 'name': 'Gig',
-                                                 'builds': {platform: 'bin/gig'}, 'permissions': ['library']}))
+                                                 'builds': {platform: 'bin/gig'}, 'permissions': list(permissions)}))
             put(folder / 'bin' / 'gig', program)
+            put(folder / 'notes.txt', 'not a program')
             (folder / 'bin' / 'gig').chmod(0o755)
-            if signed:
-                run(tool, 'app', temp / f'{key}.key', platform, folder)
+            for signer in ([key] if signed else []) + ([cosigner] if cosigner else []):
+                run(tool, 'app', temp / f'{signer}.key', platform, folder)
         out = temp / f'{name}.olib'
         run(tool, 'package', '--key', temp / f'{key}.key', '--id', 'com.example.gig-package', '--name', 'Gig', '--release', version, '--license', 'MIT',
             '--app', f'{here}={temp / "src" / name / here}', '--app', f'{other}={temp / "src" / name / other}', out)
@@ -80,6 +82,12 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     by_revoked = app_package('revoked', '3.0.0', key='revoked')
     unsigned = app_package('unsigned', signed=False)
     twin = app_package('twin', '3.0.0', app_id='com.example.GIG')
+    v2_cosigned = app_package('v2-cosigned', '2.0.0', cosigner='other')
+    v2_wider = app_package('v2-wider', '2.0.0', permissions=('library', 'system'))
+    v2_unknown_permission = app_package('v2-unknown-permission', '2.0.0', permissions=('library', 'flying'))
+    v2_short = app_package('v2-short', '2.0')
+    v1_theirs = app_package('v1-theirs', key='other')
+    device_name = app_package('device-name', app_id='nul.example')
 
     p = None
     home = None
@@ -112,7 +120,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         return rpc('library.install', {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept})
 
     def refused(olib, needle, what, accept=False):
-        error = rpc('library.install', {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept}, expect_error=True)
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'library.install', 'params': {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept}}) + '\n')
+        p.stdin.flush()
+        error = json.loads(p.stdout.readline()).get('error') or {'message': 'installed, not refused'}
         check(needle in error['message'], what + ': ' + error['message'])
         return error
 
@@ -135,11 +145,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
               'this platform\'s build alone, in Apps/<id>@<version>/<platform>/')
         check(not os.access(build / 'bin' / 'gig', os.W_OK) and not os.access(build / 'bin', os.W_OK) and os.access(build / 'bin' / 'gig', os.X_OK),
               'read-only to the app, still runnable')
+        check(all(not os.access(f, os.X_OK) for f in build.rglob('*') if f.is_file() and f != build / 'bin' / 'gig'), 'no file but its program is runnable')
+        check(not os.access(build.parent / 'installed.json', os.W_OK) and not os.access(build.parent, os.W_OK), 'its record and version folder are read-only too')
+        record = json.loads((home / 'packages.json').read_text())
+        granted = [q.get('permissions') for r in record['packages'] for q in r.get('parts', []) if q['kind'] == 'app']
+        check(granted == [['library']], 'the permissions granted are in its package record: ' + json.dumps(granted))
         check((home / 'AppData' / 'com.example.gig').is_dir(), 'its data folder is made')
         check([(q['id'], q['version'], q['platform']) for q in app_part()] == [('com.example.gig', '1.0.0', here)], 'recorded with its app part: ' + json.dumps(app_part()))
         again = install(v1)
         check(versions() == ['com.example.gig@1.0.0'] and again['code'] == [], 'the same version again is left as it is')
         refused(v1_other_files, 'one version has one set of files', 'the same version with other files is refused')
+        refused(v2_wider, 'more permissions', 'an update asking for more permissions is refused until the person confirms')
+        refused(v2_unknown_permission, 'unknown permission', 'an app asking for an unknown permission is refused')
+        rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['plugins']})
+        refused(v2, 'not trusted for apps', 'an update whose publisher key is no longer trusted for apps is refused', accept=True)
+        rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['apps']})
+        check(versions() == ['com.example.gig@1.0.0'], 'those refusals changed nothing')
+        error = rpc('apps.removeData', {'app': 'com.example.gig'}, expect_error=True)
+        check('installed' in error['message'], 'an installed app\'s data is not removed alone: ' + error['message'])
 
         # Updated: beside the earlier version, which comes back when the update fails its first start; its data stays.
         put(home / 'AppData' / 'com.example.gig' / 'state.txt', 'mine')
@@ -161,7 +184,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
 
         # Refused, nothing changed: older, another publisher's, a case twin, a revoked key's.
         refused(v1, 'is newer than this package', 'an older version is refused')
-        refused(v3_theirs, 'not signed by a key that signed the 2.0.0', 'another publisher\'s update is refused')
+        refused(v3_theirs, 'not signed by the key that installed it', 'another publisher\'s update is refused')
+        refused(v2_short, 'the same version as', 'a version equal in value to one here under another name is refused')
         refused(twin, 'in case alone', 'an ID differing in case alone is refused')
         refused(by_revoked, 'revoked', 'a revoked key\'s app is refused', accept=True)
         check(versions() == ['com.example.gig@2.0.0'] and [q['version'] for q in app_part()] == ['2.0.0'], 'each refusal changed nothing')
@@ -173,6 +197,55 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         install(v2)
         rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
         check(versions() == [] and not (home / 'AppData' / 'com.example.gig').exists(), 'Remove its data too takes its data folder')
+
+        # A copy co-signed by another publisher pins only the key it was judged by: that publisher's later update is refused.
+        start()
+        install(v1)
+        install(v2_cosigned)
+        refused(v3_theirs, 'not signed by the key that installed it', 'a co-signer of an installed copy cannot update it')
+        # Kept data belongs to the publisher that installed it: another key naming the ID, or a case twin, is refused it.
+        rpc('packages.uninstall', {'id': 'com.example.gig-package'})
+        refused(v1_theirs, 'kept data', 'another publisher does not get the data an app left')
+        refused(twin, 'kept data', 'nor does an ID differing in case alone')
+        check(rpc('apps.removeData', {'app': 'com.example.gig'}) == {'removed': True} and not (home / 'AppData' / 'com.example.gig').exists(), 'the kept data can be removed alone')
+        install(v1_theirs)
+        check(versions() == ['com.example.gig@1.0.0'], 'then another publisher\'s app of that ID installs, with empty data')
+        rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
+        start()
+        put(home / 'AppData' / 'com.example.gig' / 'state.txt', 'someone else\'s')
+        refused(v1, 'kept data', 'data no install recorded is handed to no one')
+        # A link at the data folder is removed, never followed.
+        start()
+        install(v1)
+        outside = temp / 'outside'
+        put(outside / 'keep' / 'file', 'outside')
+        (outside / 'keep' / 'file').chmod(0o444)
+        (outside / 'keep').chmod(0o555)
+        os.rename(home / 'AppData' / 'com.example.gig', temp / 'moved-data')
+        os.symlink(outside, home / 'AppData' / 'com.example.gig')
+        rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
+        check(not os.path.lexists(home / 'AppData' / 'com.example.gig') and (outside / 'keep' / 'file').is_file()
+              and not os.access(outside / 'keep' / 'file', os.W_OK) and not os.access(outside / 'keep', os.W_OK), 'a link at the data folder goes, what it points at untouched')
+        (outside / 'keep').chmod(0o755)
+        # An installed version whose record cannot be read holds every update back.
+        start()
+        install(v1)
+        record = home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json'
+        record.chmod(0o644)
+        record.write_text('not json')
+        refused(v2, 'cannot be read', 'an unreadable record refuses the update')
+        # Cut short: a version being removed, one without its record and one no package record names are swept.
+        start()
+        install(v1)
+        put(home / 'Apps' / '.com.example.gig@0.9.0.removing' / 'x', 'x')
+        put(home / 'Apps' / 'com.example.gig@1.5.0' / here / 'app.json', '{}')
+        put(home / 'Apps' / 'com.example.gig@3.0.0' / 'installed.json', '{}')
+        put(home / 'Apps' / 'com.example.other@1.0.0' / 'installed.json', '{}')
+        start(same_home=True)
+        rpc('packages.installed')
+        check(sorted(f.name for f in (home / 'Apps').iterdir()) == ['com.example.gig@1.0.0'], 'the store keeps only what its records name: ' + json.dumps(sorted(f.name for f in (home / 'Apps').iterdir())))
+        # An ID that is a device name on Windows is refused.
+        refused(device_name, 'Windows', 'an app ID that names a Windows device is refused')
 
         # Asks: a key trusted for plugins only is unknown for apps, as no signature is; with the user's yes it goes in.
         for olib, status in ((by_plugins_key, 'unknown'), (unsigned, 'unsigned')):

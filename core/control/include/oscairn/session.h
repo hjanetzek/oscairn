@@ -134,6 +134,7 @@ namespace oscairn
         std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) override;
         std::string appStarted(const std::string& app, const std::string& version) override;
         std::string appFailed(const std::string& app, const std::string& version) override;
+        void removeAppData(const std::string& app) override;
         void onAppRunning(std::function<bool(const std::string& app)> running) override { appRunning_ = std::move(running); }
         Preinstall preinstalled() override;
         /// From the host at start, on the control thread: installs the packages the repository
@@ -1057,7 +1058,8 @@ namespace oscairn
         Installed installParts(const Package4& package, StagedParts& staged, bool asLibrary, const std::vector<std::string>& items, const std::vector<std::string>& optional,
                                bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt);
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
-        void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild);
+        void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild, const std::map<std::string, std::vector<std::string>>& appGrants = {}); // appGrants: each app's permissions granted, by ID
+        void settleApps(); // the app store as packages.json records it: what an install or removal cut short is swept
         // The listings of the parts recorded as installed that are still here as recorded (a library part's library, an asset
         // part's library at its version, a build part's plugins in the store), which a repository install neither fetches nor installs again.
         std::vector<std::string> heldListings();

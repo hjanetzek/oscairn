@@ -189,7 +189,7 @@ fn an_app_from_a_package_is_installed_started_updated_and_removed() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     };
-    let registry = { let store = store.clone(); move || Registry::default().with_installed(Some(&store)) };
+    let registry = { let data = data.clone(); move || Registry::default().with_installed(Some(&data)) };
     let gig = |r: &Registry| r.app("com.example.gig").expect("installed").clone();
     let start_host = || {
         let (tx, rx) = mpsc::channel();
@@ -538,9 +538,27 @@ fn an_update_that_crashes_at_its_first_start_is_rolled_back_and_one_that_ends_we
     assert_eq!(report(&reports).text, "gig stopped (exit 3). Its update did not start, so the version before it is back.");
     assert_eq!(engine.called("apps.failed"), Some(json!({"app": "com.example.gig", "version": "2.0.0"})));
     assert!(engine.calls.lock().unwrap().iter().all(|c| c.0 != "apps.started"), "not kept");
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 2);
+    assert_eq!(report(&reports).text, "gig stopped (exit 3). Its update failed to start again, so the version before it stays.", "the second time, said plainly");
     std::fs::write(gig.executable.as_ref().unwrap(), "#!/bin/sh\nexit 0\n").unwrap();
-    host.ask(gig, SEND_PERFORMANCE, "p", 2);
+    host.ask(gig, SEND_PERFORMANCE, "p", 3);
     assert_eq!(engine.called("apps.started"), Some(json!({"app": "com.example.gig", "version": "2.0.0"})));
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An app whose files are taken away while it runs (its package removed while it held no connection of its own) is
+/// stopped, not left running from a folder that is gone.
+#[test]
+fn an_app_whose_folder_is_removed_is_stopped() {
+    reap_orphans();
+    let (root, gig) = supervised("removed", SLEEPER);
+    let (host, _engine, _answers, reports) = supervising(&root);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    std::fs::remove_dir_all(&gig.folder).unwrap();
+    assert_eq!(report(&reports).text, "gig was removed while it ran and was stopped.");
+    assert!(gone(pid, std::time::Duration::from_secs(5)));
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
 }
