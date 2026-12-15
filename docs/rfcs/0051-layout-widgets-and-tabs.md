@@ -213,7 +213,7 @@ Layout format version 2 adds one element (version 1 files still read, unchanged)
 
 ```json
 { "element": "widget",
-  "source": "widgets/vowel.slint",          // a file in the plugin's Layouts/ folder
+  "source": "widgets/vowel.slint",          // a file in the widgets/ folder beside this layout
   "component": "VowelSpace",                 // the exported component to draw
   "api": 1,                                  // the widget contract it was written for
   "parameters": [                            // bound in this order: the widget's values[0], values[1], ...
@@ -417,8 +417,11 @@ required.
 
 ### Packaging
 
-Widget files live in `Layouts/widgets/` (images in `Layouts/widgets/images/`) beside the build, as layout files
-do, so they are inside the `build` part of an [RFC 0050](0050-packages-with-multiple-part-types.md) package,
+Widget files live in a `widgets/` folder beside the layouts that use them (images in its `images/`):
+`Layouts/widgets/` for the plain layouts, `Layouts/<plugin id>/widgets/` for a plugin's own folder in a bundle of
+several plugins (#699; `widgets` is reserved and never a plugin id's folder). A widget's `source` resolves within its
+own layout's folder only, so one plugin's layout cannot reach another plugin's widgets. They are beside the build, as
+layout files are, so they are inside the `build` part of an [RFC 0050](0050-packages-with-multiple-part-types.md) package,
 covered by its digest and the publisher's signature, and installed with each plugin version. Identical files
 across the platforms' build parts are one blob (parts are stored by hash), so shipping them in every build costs
 nothing. No new part kind. RFC 0050's limits and path rules apply, and the widget check adds its own above.
@@ -428,7 +431,7 @@ nothing. No new part kind. RFC 0050's limits and path rules apply, and the widge
 `core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2 (the `tabs`
 block and nested pages came first, in step 3, #623; step 5 adds the rest): the
 `widget` element (its fields, its parameter references, a required `fallback` checked as an element, `source`
-inside `Layouts/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
+under its own layout folder's `widgets/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
 not compile Slint: `oscairn-plugin-check` runs the Rust widget checker for each `widget` element and reports
 its `FAIL:` lines under the layout file's name and JSON path, as it does now. The widget checker is Rust (new
 components are), lives in `ui/` beside the runtime that shares its loader, allow list and limits, and is built

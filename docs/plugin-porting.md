@@ -539,7 +539,9 @@ drawn only on a layout file's pages.
 ### Layout files
 
 A plugin can lay out its own pages as data: a JSON file per screen mode in `Layouts/` beside its
-build ([layout-file.md](layout-file.md)), checked at install. The Rust UI draws the first mode whose
+build ([layout-file.md](layout-file.md)), checked at install. A bundle of several plugins gives each
+its own files in `Layouts/<plugin id>/`; a plugin without a folder of its own reads the plain
+`Layouts/` files. The Rust UI draws the first mode whose
 `min` fits the screen (full before compact) in place of the generated editor, and the generated
 editor where no file fits or a file does not read against the plugin's parameters. Drawn today:
 pages, `label` as a heading, `knob`, `slider`, `drawbar` (a vertical organ drawbar, pulled down for

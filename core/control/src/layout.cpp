@@ -3,7 +3,9 @@
 #include "sheredom/json.h"
 #include "JsonInput.h"
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -483,5 +485,53 @@ namespace oscairn
         if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid, two); e) return *e;
         if(levels > std::size_t(depth)) return fail("/tabs/levels", "has " + std::to_string(levels) + " levels; the pages have " + std::to_string(depth));
         return {};
+    }
+
+    namespace
+    {
+        // One path part every platform reads the same: not empty, no '\\', ':' or NUL, not ending
+        // in a dot or a space (Windows drops them), not a Windows device name (con, nul.txt, COM1).
+        // oscairn_layout's plain_name.
+        bool plainName(const std::string& p)
+        {
+            static const char* const devices[] = {"con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+                                                  "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+            std::string stem = p.substr(0, p.find('.'));
+            while(!stem.empty() && stem.back() == ' ') stem.pop_back();
+            for(auto& c : stem) if(c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            return !p.empty() && p.find_first_of(std::string("\\:\0", 3)) == std::string::npos && p.back() != '.' && p.back() != ' ' &&
+                   std::none_of(std::begin(devices), std::end(devices), [&](const char* d) { return stem == d; });
+        }
+        bool sameIgnoringCase(const std::string& a, const std::string& b)
+        {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return std::tolower((unsigned char)x) == std::tolower((unsigned char)y); });
+        }
+    }
+
+    bool layoutNamesAlike(const std::string& a, const std::string& b) { return sameIgnoringCase(a, b); }
+
+    bool layoutFolderName(const std::string& id)
+    {
+        const auto allowed = [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'; };
+        return !sameIgnoringCase(id, "widgets") && !id.empty() && id.size() <= 128 && std::all_of(id.begin(), id.end(), allowed) && plainName(id);
+    }
+
+    std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id)
+    {
+        std::error_code e;
+        const auto layouts = (std::filesystem::is_directory(build, e) ? build : build.parent_path()) / "Layouts";
+        if(!layoutFolderName(id)) return layouts;
+        // By the name as listed, so a case-insensitive file system matches as a device's does, and never through a link.
+        for(std::filesystem::directory_iterator it(layouts, e), end; !e && it != end; it.increment(e))
+            if(it->path().filename().string() == id && it->symlink_status(e).type() == std::filesystem::file_type::directory) return layouts / id;
+        return layouts;
+    }
+
+    std::filesystem::path layoutWidgetFile(const std::filesystem::path& folder, const std::string& source)
+    {
+        std::vector<std::string> parts{""};
+        for(const char c : source) if(c == '/') parts.emplace_back(); else parts.back() += c;
+        if(parts.size() < 2 || parts.front() != "widgets" || !std::all_of(parts.begin(), parts.end(), plainName)) return {};
+        return folder / std::filesystem::path(source);
     }
 }
