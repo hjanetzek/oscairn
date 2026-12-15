@@ -14,6 +14,7 @@
 //! or in a scene) is refused, never opened with it lost. Each comes with its section.
 
 use super::super::assignments::{press_control, valid_physical_control};
+use super::super::{functions_from, pedals_from, DeviceRule, InputKind, NoteZone, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS};
 use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene, SceneCurve,
     Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
@@ -204,6 +205,126 @@ fn empty(v: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.parse::<f64>().is_ok_and(|n| n == 0.0),
         _ => false,
     }
+}
+/// zonesFrom: RFC 0011 note zones as the document writes them, every field there.
+fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
+    let mut zones = Vec::new();
+    for z in array(v, 8)? {
+        // NoteZones::capacity
+        fields(z, &["keys", "velocities", "channels", "transpose", "curve", "fixedVelocity"])?;
+        let (keys, velocities) = (array(field(z, "keys")?, 2)?, array(field(z, "velocities")?, 2)?);
+        let ([low_key, high_key], [low_velocity, high_velocity]) = (keys, velocities) else { return Err(bad("invalid zone range")) };
+        let mut zone = NoteZone::default();
+        (zone.low_key, zone.high_key) = (integer(low_key, 127)? as u8, integer(high_key, 127)? as u8);
+        (zone.low_velocity, zone.high_velocity) = (number(low_velocity)?, number(high_velocity)?);
+        zone.channels = integer(field(z, "channels")?, 0xFFFF)? as u16;
+        let t = number(field(z, "transpose")?)?;
+        if !(-127.0..=127.0).contains(&t) || t != t.floor() {
+            return Err(bad("invalid zone transpose"));
+        }
+        zone.transpose = t as i8;
+        (zone.curve, zone.fixed_velocity) = (number(field(z, "curve")?)?, number(field(z, "fixedVelocity")?)?);
+        if !zone.valid() {
+            return Err(bad("invalid zone"));
+        }
+        zones.push(zone);
+    }
+    Ok(zones)
+}
+/// devicesFrom: RFC 0012 device selectors on a part's input, every field there.
+fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
+    let named = |names: &[&str], v: &Value, error: &str| -> Result<usize, String> {
+        let name = text(Some(v))?;
+        names.iter().position(|n| *n == name).ok_or_else(|| bad(error))
+    };
+    let mut rules = Vec::new();
+    for r in array(v, 16)? {
+        fields(r, &["kind", "port", "pattern", "match"])?;
+        let mut rule = DeviceRule::default();
+        rule.kind = named(&DEVICE_RULE_KINDS, field(r, "kind")?, "invalid device rule kind")?;
+        rule.port = integer(field(r, "port")?, u32::MAX)?;
+        rule.pattern = text(Some(field(r, "pattern")?))?.to_owned();
+        rule.matching = named(&DEVICE_MATCHES, field(r, "match")?, "invalid device rule match")?;
+        if !rule.valid() {
+            return Err(bad("invalid device rule"));
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+/// A part's input as read reads it: every field there but `receive` (pedalsIn, functionsIn: absent, every device's).
+fn input_from(v: &Value) -> Result<PartInput, String> {
+    fields(v, &["kind", "port", "zones", "devices", "maxNotes", "reserve", "priority", "receive"])?;
+    let kind = match text(Some(field(v, "kind")?))? {
+        "notes" => InputKind::Notes,
+        "audio" => InputKind::Audio,
+        "none" => InputKind::None,
+        "bus" => InputKind::Bus,
+        _ => return Err(bad("invalid part input")),
+    };
+    let mut input = PartInput { kind, ..PartInput::default() };
+    input.port = integer(field(v, "port")?, u32::MAX)?;
+    input.zones = zones_from(field(v, "zones")?)?;
+    input.devices = devices_from(field(v, "devices")?)?;
+    input.max_notes = integer(field(v, "maxNotes")?, 128)? as u16;
+    input.reserve = integer(field(v, "reserve")?, 128)? as u16;
+    input.priority = integer(field(v, "priority")?, 10)? as u8;
+    if let Some(receive) = v.member("receive") {
+        let Value::Object(members) = receive else { return Err(bad("a part's receive is an object")) };
+        let mut classes = Vec::with_capacity(members.len());
+        for (name, value) in members {
+            classes.push((name.clone(), text(Some(value))?.to_owned()));
+        }
+        // pedalsIn reads the classes once for the pedals, functionsIn once more for the functions.
+        input.pedals = pedals_from(&classes).map_err(bad)?;
+        input.functions = functions_from(&classes).map_err(bad)?;
+    }
+    Ok(input)
+}
+/// read's checks of the controls' targets, linear in them: a loop ("controls loop"), else a lane's control with a table
+/// curve at or below it.
+fn control_graph(macros: &[Macro]) -> Option<&'static str> {
+    let at: BTreeMap<u32, usize> = macros.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+    let below: Vec<Vec<usize>> =
+        macros.iter().map(|m| m.targets.iter().filter(|t| t.kind == TargetKind::Macro).filter_map(|t| at.get(&t.macro_id).copied()).collect()).collect();
+    let mut tabled: Vec<bool> = macros.iter().map(|m| m.targets.iter().any(|t| t.curve == Curve::Table)).collect();
+    let mut state = vec![0u8; macros.len()]; // 0 not reached, 1 on the walk's path, 2 done
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for root in 0..macros.len() {
+        if state.get(root) != Some(&0) {
+            continue;
+        }
+        if let Some(s) = state.get_mut(root) {
+            *s = 1;
+        }
+        path.push((root, 0));
+        while let Some(&mut (i, ref mut k)) = path.last_mut() {
+            if let Some(&j) = below.get(i).and_then(|b| b.get(*k)) {
+                *k += 1;
+                match state.get(j) {
+                    Some(1) => return Some("controls loop"),
+                    Some(0) => {
+                        if let Some(s) = state.get_mut(j) {
+                            *s = 1;
+                        }
+                        path.push((j, 0));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            // Every control below is done: no loop through it.
+            let any = below.get(i).is_some_and(|b| b.iter().any(|&j| tabled.get(j) == Some(&true)));
+            if let Some(t) = tabled.get_mut(i) {
+                *t |= any;
+            }
+            if let Some(s) = state.get_mut(i) {
+                *s = 2;
+            }
+            path.pop();
+        }
+    }
+    macros.iter().zip(&tabled).any(|(m, &t)| m.source_node != 0 && t).then_some("a control a plugin's lane drives has a table curve below it")
 }
 /// newId: a part, scene or control ID; the next one is the largest plus one.
 fn new_id(v: &Value) -> Result<u32, String> {
@@ -1032,7 +1153,7 @@ impl Session {
             if json::parse(br#"{"devices":[],"channel":0}"#).as_ref() != p.member("midiOut") {
                 return Err(unheld("a part's MIDI out"));
             }
-            let input = rpc::input_from(field(p, "input")?).map_err(|f| bad(f.message))?;
+            let input = input_from(field(p, "input")?)?;
             let key = match field(p, "key")? {
                 Value::Null => None,
                 k => Some(key_from(k)?),
@@ -1108,7 +1229,7 @@ impl Session {
             if w.level < 0.0 || !(-1.0..=1.0).contains(&w.pan) {
                 return Err(bad("invalid wire level or pan"));
             }
-            w.zones = rpc::zones_from(Some(field(c, "zones")?)).map_err(|f| bad(f.message))?;
+            w.zones = zones_from(field(c, "zones")?)?;
             if w.kind == WireKind::Audio && !w.zones.is_empty() {
                 return Err(bad("audio wires have no zones"));
             }
@@ -1278,7 +1399,7 @@ impl Session {
                         sends_or_lanes = true;
                     }
                     if p.member("zones").is_some() {
-                        st.zones = Some(rpc::zones_from(Some(field(p, "zones")?)).map_err(|f| bad(f.message))?);
+                        st.zones = Some(zones_from(field(p, "zones")?)?);
                     }
                     scene.parts.push(st);
                 }
@@ -1436,34 +1557,11 @@ impl Session {
             out.next_macro = out.next_macro.max(mc.id + 1);
             out.macros.push(mc);
         }
-        // The controls must not loop.
-        let macros = &out.macros;
-        fn reaches(macros: &[Macro], from: u32, to: u32, depth: usize) -> bool {
-            if depth > macros.len() {
-                return true;
-            }
-            macros
-                .iter()
-                .filter(|m| m.id == from)
-                .flat_map(|m| &m.targets)
-                .any(|t| t.kind == TargetKind::Macro && (t.macro_id == to || reaches(macros, t.macro_id, to, depth + 1)))
-        }
-        if macros.iter().any(|m| reaches(macros, m.id, m.id, 0)) {
-            return Err(bad("controls loop"));
-        }
-        // A lane's control carries no table curve below it (Session::flattenControls).
-        fn table(macros: &[Macro], id: u32, depth: usize) -> bool {
-            if depth > macros.len() {
-                return false;
-            }
-            macros
-                .iter()
-                .filter(|m| m.id == id)
-                .flat_map(|m| &m.targets)
-                .any(|t| t.curve == Curve::Table || (t.kind == TargetKind::Macro && table(macros, t.macro_id, depth + 1)))
-        }
-        if macros.iter().any(|m| m.source_node != 0 && table(macros, m.id, 0)) {
-            return Err(bad("a control a plugin's lane drives has a table curve below it"));
+        // The controls must not loop, and a lane's control carries no table curve below it (Session::flattenControls): one
+        // depth-first walk over the controls each targets, each control and target once, so a hostile document's many
+        // paths through the same controls take no longer than its targets (a walk of every path is exponential).
+        if let Some(refused) = control_graph(&out.macros) {
+            return Err(bad(refused));
         }
         if out.scenes.iter().flat_map(|s| &s.macros).any(|(m, _)| !macro_ids.contains(m)) {
             return Err(bad("a scene value for an unknown control"));
@@ -2035,6 +2133,41 @@ mod tests {
         session.note(false, 60, 0.0, 0)?;
         render(&mut session, 48000 * 4 / 256)?;
         assert_eq!(session.unfed(BTreeSet::from([b])), BTreeSet::from([b]), "a silent feeder takes nothing");
+        Ok(())
+    }
+
+    // open's inputFor: a part's input wire hears what its input chooses with the controllers a Sound's own assignment
+    // replaces turned off. No transcript reaches it: the replay's controllers have no functions, and graph.get does not
+    // show a zone's classes.
+    #[test]
+    fn a_sound_s_assignment_turns_its_controller_off_at_open() -> Result<(), String> {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let folder = TemporaryDirectory::new()?;
+        let mut session = Session::new(48000.0, 256)?;
+        let wheels = super::super::super::ControlGroup {
+            kind: "wheels".into(),
+            count: 2,
+            functions: vec!["pitchBend".into(), "modulation".into()],
+            ..Default::default()
+        };
+        session.set_controllers(vec![wheels], Vec::new())?;
+        let a = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
+        session.insert_into_part(part, 0, a, 0)?;
+        let control = session.add_macro("Tone", part)?;
+        session.commit()?;
+        let target = super::super::super::Assignment { kind: AssignmentKind::Control, id: control, ..Default::default() };
+        session.assign("wheel:1", target, part, false)?;
+        session.commit()?;
+        let saved = folder.path.join("p").to_string_lossy().into_owned();
+        session.save_performance(&saved)?;
+        session.load_performance(&saved, true)?;
+        let input = session.wires().iter().find(|w| w.owner == WireOwner::Part && w.kind == WireKind::Notes && w.from == GRAPH_INPUT).ok_or("no input wire")?;
+        // Pitch bend's two bits (the first class) at 1: receive none.
+        assert_eq!(input.zones.iter().map(|z| z.functions & 3).collect::<Vec<_>>(), vec![1], "{:?}", input.zones);
         Ok(())
     }
 
