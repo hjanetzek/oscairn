@@ -276,6 +276,7 @@ add_test(NAME control-not-blocked-taken COMMAND oscairn-local-socket-test $<TARG
 add_test(NAME control-not-blocked-failing COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy-failing)
 add_test(NAME control-not-blocked-app COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy-app)
 set_tests_properties(control-not-blocked control-not-blocked-taken control-not-blocked-failing control-not-blocked-app PROPERTIES TIMEOUT 60)
+set_tests_properties(control-not-blocked-app PROPERTIES SKIP_RETURN_CODE 77) # Windows: no app connections yet
 add_test(NAME control-native-sounds COMMAND oscairn-local-socket-test $<TARGET_FILE:oscairn_basic_synth> --sounds)
 set_tests_properties(control-native-sounds PROPERTIES TIMEOUT 30)
 

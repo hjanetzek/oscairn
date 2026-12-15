@@ -1658,7 +1658,11 @@ int main(int argc,char** argv)
 #endif
         }
         if(argc==3 && std::string_view(argv[2])=="--properties"){run("propertyClient",[&]{propertyClient(argv[1]);});return 0;}
+#ifndef _WIN32
         if(argc==3 && std::string_view(argv[2])=="--busy-app"){run("appYieldsAfterRefusing",[&]{appYieldsAfterRefusing(argv[1]);});return 0;} // with the fixture whose state load can take 6 s
+#else
+        if(argc==3 && std::string_view(argv[2])=="--busy-app"){std::cout<<"skipped: app connections are handed over as descriptors, which Windows does not yet\n";return 77;}
+#endif
         if(argc==3 && std::string_view(argv[2])=="--instances"){run("instanceClient",[&]{instanceClient(argv[1]);});return 0;}
         // The calls' latency is a worst case, and a stall of the machine only lengthens it: on a CI runner or in a sanitizer build up to three runs, and the first within the limit stands; elsewhere one.
         for(const auto& [flag,mode]:{std::pair{"--busy",Load::fresh},std::pair{"--busy-taken",Load::takeOver},std::pair{"--busy-failing",Load::fail}})
