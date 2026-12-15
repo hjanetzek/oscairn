@@ -1,0 +1,16 @@
+[package]
+name = "oscairn-midi-effects"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oscairn-plugin = { path = "../../../sdk/rust/oscairn-plugin" }
+
+[features]
+default = []
+delay = []
