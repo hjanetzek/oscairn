@@ -614,6 +614,21 @@ namespace
             check(answered == 1, "at most one expensive app request runs per poll tick: got " + std::to_string(answered));
             closeFd(burstFd);
         }
+        // The limit is per app: two connections of one app, two saves queued on each, still run one in a tick.
+        {
+            LocalClient first, second;
+            clientWhileRendering(f, [&] {
+                host.call("apps.connect", R"({"app":"com.example.twin","permissions":["library"]})");
+                first.adopt(host.takeDescriptor());
+                first.call("apps.connect", "{}");
+                second.adopt(first.takeDescriptor());
+            });
+            for(int i = 0; i < 2; ++i) { first.send("library.save", "{\"name\":\"twin a\",\"new\":true}"); second.send("library.save", "{\"name\":\"twin b\",\"new\":true}"); }
+            f.tick();
+            size_t answered = 0;
+            for(auto* c : {&first, &second}) { c->poll(); for(const auto& n : c->takeNotifications()) answered += has(n, "\"result\""); }
+            check(answered == 1, "an app's two connections run one expensive request per poll tick between them: got " + std::to_string(answered));
+        }
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
     }
     // After an app's long request made a trusted client wait (-32009), the app's next expensive request waits out
@@ -625,7 +640,9 @@ namespace
         const char* kept_ = std::getenv("OSCAIRN_DATA_HOME"); const std::string was_ = kept_ ? kept_ : "";
         TemporaryDirectory directory;
         const auto saved = directory.child("slow"), marker = directory.child("slow-once");
+        std::atomic<int> wakes{0}; // before the fixture: its watcher thread calls into it until the server is gone
         Fixture f(plugin); f.session.addMacro("m"); f.session.savePerformance(saved); // the open Performance, which performance.reload loads again
+        f.server.watch([&] { ++wakes; });
         std::ofstream(marker) << 'x'; ::setenv("KICK_FIXTURE_SLOW_LOAD_ONCE", marker.c_str(), 1); // its next load takes 6 s
         auto hostPair = pair(), uiPair = pair(); f.server.adopt(hostPair[0]); f.server.adopt(uiPair[0]);
         LocalClient host, ui; int appFd = -1;
@@ -646,6 +663,21 @@ namespace
         const auto ended = std::chrono::steady_clock::now();
         f.tick();
         const auto gap = std::chrono::steady_clock::now() - ended;
+        // During the yield the watcher does not wake for the app's deferred request's socket: more bytes from it change nothing
+        // until the yield ends, when it wakes once. (Checked only if this all happened within 20 ms of the long request's end.)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        wakes = 0;
+        const std::string more = "{\"jsonrpc\""; // the start of another line: bytes to read, no request yet
+        send(appFd, more);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        const int duringYield = wakes;
+        const bool inYield = std::chrono::steady_clock::now() - ended < std::chrono::milliseconds(20);
+        // Unwinding past a running watcher aborts, so these two report and exit themselves.
+        auto watcherCheck = [](bool ok, const std::string& what) { if(!ok) { std::cerr << "FAIL [appYieldsAfterRefusing]: " << what << std::endl; std::_Exit(1); } };
+        if(inYield) watcherCheck(duringYield == 0, "the watcher sleeps through the yield: " + std::to_string(duringYield) + " wakes");
+        bool woke = false;
+        for(int i = 0; i < 200 && !woke; ++i) { woke = wakes >= 1; if(!woke) std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        watcherCheck(woke, "and wakes when it ends");
         asking.join();
         check(refused.find("-32009") != std::string::npos, "the trusted client was refused as busy during the app's load: " + refused);
         const auto early = read(appFd);
