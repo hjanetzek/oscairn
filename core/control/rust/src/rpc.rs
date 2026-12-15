@@ -6,14 +6,16 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, Change, ChangeKind, DeviceRule, InputKind, NoteZone, OffMode, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
-    DEVICE_RULE_KINDS, PADS, PAD_BANKS, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, MusicalKey, NoteZone, OffMode, PadMap, Part, PartInput,
+    Session, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod assignments;
+mod controllers;
 mod controls;
 mod scenes;
 
@@ -461,11 +463,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status, record and controllers come with their sections; not found until then.
-            if topics
-                .iter()
-                .any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed"].contains(&s.as_str())))
-            {
+            // shortcut: status and record come with their sections; not found until then.
+            if topics.iter().any(
+                |t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers"].contains(&s.as_str())),
+            ) {
                 return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
@@ -562,6 +563,72 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             controls::controls(session, method, p)
         }
         "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
+        "harmony.get" => {
+            fields(p, &[])?;
+            let parts: Vec<String> = session
+                .parts()
+                .iter()
+                .map(|part| format!(r#"{{"part":{},"key":{}}}"#, part.id, part.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))))
+                .collect();
+            let scales: Vec<String> = PAD_SCALES.iter().map(|s| json::quote(s.0)).collect();
+            Ok(format!(r#"{{"key":{},"parts":{},"scales":{}}}"#, key_json(&session.key()), join(&parts), join(&scales)))
+        }
+        "harmony.set" => {
+            fields(p, &["part", "key"])?;
+            let key = p.member("key");
+            let refused = |e: String| Failure::new(-32003, &e);
+            if p.member("part").is_none() {
+                session.set_key(key_from(key)?).map_err(refused)?;
+            } else {
+                let part = integer(p.member("part"), u32::MAX)?;
+                let key = if matches!(key, Some(Value::Null)) { None } else { Some(key_from(key)?) };
+                session.set_part_key(part, key).map_err(refused)?;
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "graph.role" => {
+            fields(p, &["node", "role"])?;
+            let n = node(session, p.member("node"))?;
+            let role = match p.member("role") {
+                Some(Value::Null) => "",
+                r => string(r)?,
+            };
+            session.set_node_role(n, role).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "assignments.get"
+        | "assignments.set"
+        | "assignments.link"
+        | "assignments.latch"
+        | "assignments.reset"
+        | "assignments.takeUp"
+        | "assignments.controls" => assignments::assignments(session, method, p),
+        "controllers.set" => assignments::controllers_set(session, p),
+        "controllers.view" => controllers::view(session, p),
+        "controllers.get" => {
+            fields(p, &[])?;
+            Ok(controllers::state(session))
+        }
+        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(method, p),
+        "input.get" => {
+            fields(p, &[])?;
+            let aftertouch = if session.poly_aftertouch() { "poly" } else { "channel" };
+            Ok(format!(r#"{{"aftertouch":"{aftertouch}","controls":{}}}"#, session.input_controls()))
+        }
+        "input.set" => {
+            fields(p, &["aftertouch", "controls"])?;
+            if p.member("aftertouch").is_some() {
+                let mode = string(p.member("aftertouch"))?;
+                if mode != "channel" && mode != "poly" {
+                    return Err(invalid("aftertouch is channel or poly"));
+                }
+                session.set_poly_aftertouch(mode == "poly");
+            }
+            if p.member("controls").is_some() {
+                session.set_input_controls(boolean(p.member("controls"))?);
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
@@ -669,6 +736,37 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
 /// The topics a client may subscribe to (some answered by sections still to come).
 const TOPICS: [&str; 7] = ["params.changed", "transport", "graph.changed", "status", "record", "controllers", "controls.changed"];
 
+/// keyJson: a key's root, its scale's pitch classes, and the scale's name when it has one.
+fn key_json(k: &MusicalKey) -> String {
+    let steps: Vec<u8> = (0..12u8).filter(|i| k.scale >> i & 1 != 0).collect();
+    let text: Vec<String> = steps.iter().map(u8::to_string).collect();
+    let name = PAD_SCALES.iter().find(|s| s.1 == steps.as_slice()).map_or_else(|| "null".to_owned(), |s| json::quote(s.0));
+    format!(r#"{{"root":{},"scale":{},"name":{name}}}"#, k.root, join(&text))
+}
+/// keyFrom: a scale is a name from padScales, or pitch classes above the root (0 included).
+fn key_from(v: Option<&Value>) -> Result<MusicalKey> {
+    let v = v.ok_or_else(|| invalid("Expected named parameters"))?;
+    fields(v, &["root", "scale"])?;
+    let mut k = MusicalKey { root: integer(v.member("root"), 11)? as u8, scale: 0 };
+    match v.member("scale") {
+        Some(Value::String(name)) => {
+            let found = PAD_SCALES.iter().find(|s| s.0 == name).ok_or_else(|| invalid("Unknown scale"))?;
+            for &i in found.1 {
+                k.scale |= 1 << i;
+            }
+        }
+        scale => {
+            for s in array(scale, 12, 0)? {
+                k.scale |= 1 << integer(Some(s), 11)?;
+            }
+        }
+    }
+    if !k.valid() {
+        return Err(invalid("A scale holds its root, 0"));
+    }
+    Ok(k)
+}
+
 /// A node by its name or ID (json_rpc.cpp's node): -32001 when there is none.
 fn node(session: &Session, v: Option<&Value>) -> Result<u32> {
     lookup(session, v, false)
@@ -696,50 +794,9 @@ fn parameter(session: &Session, node: u32, v: Option<&Value>) -> Result<u32> {
     Ok(id)
 }
 
-/// oscairn.ui's widgets, roles and view fields by name (control.h's widgetName, roleName, fieldName).
+/// oscairn.ui's widgets and view fields by name (control.h's widgetName, fieldName); roles are the Session's (role_name).
 fn widget_name(widget: u32) -> &'static str {
     ["auto", "slider", "knob", "buttons", "switch", "list", "range"].get(widget as usize).copied().unwrap_or("auto")
-}
-fn role_name(role: u32) -> &'static str {
-    const NAMES: [&str; 36] = [
-        "",
-        "cutoff",
-        "resonance",
-        "filterEnvelope",
-        "keyTracking",
-        "filterAttack",
-        "filterDecay",
-        "filterSustain",
-        "filterRelease",
-        "attack",
-        "decay",
-        "sustain",
-        "release",
-        "hold",
-        "velocity",
-        "ampKeyTracking",
-        "level",
-        "lowGain",
-        "midGain",
-        "highGain",
-        "midFrequency",
-        "lowFrequency",
-        "highFrequency",
-        "midQ",
-        "eqOutput",
-        "level1",
-        "level2",
-        "level3",
-        "level4",
-        "level5",
-        "level6",
-        "level7",
-        "level8",
-        "mix",
-        "pan",
-        "outputBus",
-    ];
-    NAMES.get(role as usize).copied().unwrap_or("")
 }
 fn field_name(field: u32) -> String {
     const STAGES: [&str; 6] = ["delay", "attack", "hold", "decay", "sustain", "release"];
@@ -870,7 +927,7 @@ fn graph_json(session: &mut Session) -> String {
             (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":null,"offMode":{},"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
@@ -879,6 +936,7 @@ fn graph_json(session: &mut Session) -> String {
             h.ports(false, ports),
             h.note_input_ports(),
             h.note_output_ports(),
+            session.node_role(id).map_or_else(|| "null".to_owned(), json::quote),
             json::quote(session.off_mode(id).name()),
             revisions.get(&id).copied().unwrap_or(0),
         ));
@@ -1147,7 +1205,7 @@ pub(crate) fn input_from(v: &Value) -> Result<PartInput> {
     Ok(input)
 }
 /// partJson: a part as graph.get writes it.
-// shortcut: no splits, buses, sends, MIDI out, key or library source yet; written as a part without them.
+// shortcut: no splits, buses, sends, MIDI out or library source yet; written as a part without them.
 fn part_json(p: &Part) -> String {
     let chain: Vec<String> = p.chain.iter().map(|&n| if n & SPLIT_MARK != 0 { format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK) } else { n.to_string() }).collect();
     let kind = match p.input.kind {
@@ -1158,7 +1216,7 @@ fn part_json(p: &Part) -> String {
     };
     let i = &p.input;
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":null,"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1173,7 +1231,8 @@ fn part_json(p: &Part) -> String {
         encode(p.level),
         encode(p.pan),
         p.mute,
-        p.solo
+        p.solo,
+        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
     )
 }
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
@@ -1494,6 +1553,9 @@ pub struct JsonRpc {
     values: bool,
     last_values: Option<u64>,
     values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
+    controllers: bool,
+    last_controllers: Option<u64>,
+    last_controllers_value: String,
 }
 
 impl JsonRpc {
@@ -1570,6 +1632,13 @@ impl JsonRpc {
                     self.values_sent = None;
                 }
                 self.values = enabled;
+            }
+            "controllers" => {
+                if enabled && !self.controllers {
+                    self.last_controllers = None;
+                    self.last_controllers_value.clear();
+                }
+                self.controllers = enabled;
             }
             _ => {} // refused before (invoke)
         }
@@ -1664,6 +1733,15 @@ impl JsonRpc {
             }
             self.values_sent = Some(v);
         }
+        // Controllers (RFC 0011's instant controls): positions and the control moved last, for learn.
+        if self.controllers && due(self.last_controllers) {
+            let state = controllers::state(session);
+            if state != self.last_controllers_value {
+                send("controllers", &state);
+                self.last_controllers_value = state;
+                self.last_controllers = Some(now);
+            }
+        }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);
             if changes.lost || changes.events.iter().any(|c| c.kind == ChangeKind::Graph) {
@@ -1755,7 +1833,7 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["record"]}}"#)
             .unwrap()
             .contains("record needs the library permission"));
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"controllers.get"}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"sounds.get"}"#).unwrap().contains("-32601"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x"}}"#).unwrap().contains("-32601"));

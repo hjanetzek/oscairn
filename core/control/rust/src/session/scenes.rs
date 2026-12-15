@@ -16,11 +16,11 @@ use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 pub const SCENE_KINDS: [&str; 6] = ["enabled", "mutes", "mix", "parameters", "mappings", "zones"];
 pub const SCENE_CURVES: [&str; 3] = ["linear", "ease", "equal-power"];
 pub const SCENE_LAUNCHES: [&str; 3] = ["now", "beat", "bar"];
-const ENABLED: u32 = 1;
-const MUTES: u32 = 2;
-const MIX: u32 = 4;
-const PARAMETERS: u32 = 8;
-const MAPPINGS: u32 = 16;
+pub(super) const ENABLED: u32 = 1;
+pub(super) const MUTES: u32 = 2;
+pub(super) const MIX: u32 = 4;
+pub(super) const PARAMETERS: u32 = 8;
+pub(super) const MAPPINGS: u32 = 16;
 const ZONES: u32 = 32;
 pub const EVERYTHING: u32 = 63;
 /// A Performance's scenes and their names, as its document holds them (#645).

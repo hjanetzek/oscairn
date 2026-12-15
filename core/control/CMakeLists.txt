@@ -175,10 +175,17 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/input.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controllers.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/node_roles.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/key.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample fixture, core/CMakeLists.txt).

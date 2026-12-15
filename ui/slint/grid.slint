@@ -124,9 +124,19 @@ export global GridState {
     in property <string> page-heading;
     in property <[TabLabel]> tab-labels;
     in property <string> tab-heading;
-    // The cursor on a page, or a tab (-1: not on one).
+    // A third level (a layout file's nested pages, RFC 0051 step 3): the tabs under the tab shown, as the tabs are.
+    in property <[string]> subs;
+    in property <int> sub;
+    in property <[TabLabel]> sub-labels;
+    in property <string> sub-heading;
+    // A layout file's own placement of each level (TabPages `page-place`): -1 the host's, 0 top, 1 left, 2 bottom, 3 right.
+    in property <int> page-place: -1;
+    in property <int> tab-place: -1;
+    in property <int> sub-place: -1;
+    // The cursor on a page, a tab or a third level's tab (-1: not on one).
     in property <int> page-cursor: -1;
     in property <int> tab-cursor: -1;
+    in property <int> sub-cursor: -1;
     // The tabs' placement the screen has: 0 two strips, 1 two rails at the left, 2 two strips along the bottom (set by the screen).
     in-out property <int> layout;
     // A rail's width, and how much of the small type each rail's labels got (1, or down to 0.7), for the tests of the side
@@ -173,6 +183,7 @@ export global GridState {
     callback view-up(int, length, length);
     callback show-page(int);
     callback show-tab(int);
+    callback show-sub(int);
     callback scrolled(length);
     callback resized(); // the tiles' area changed size: laid out again
 }
@@ -963,6 +974,10 @@ export component Grid inherits Rectangle {
     // The tabs' placement: the person's or the theme's choice, else the context's, else the one that leaves the content the
     // larger area (TabPages).
     out property <int> layout: tabs.mode;
+    // Each level's side as drawn (TabPages): 0 top, 1 left, 2 bottom, 3 right.
+    out property <int> page-side: tabs.page-side;
+    out property <int> tab-side: tabs.tab-side;
+    out property <int> sub-side: tabs.sub-side;
     property <length> top: Theme.margin;
     property <length> footer: GridState.message == "" ? 0 : Theme.touch;
     property <length> area-width: tabs.content-width;
@@ -1012,8 +1027,17 @@ export component Grid inherits Rectangle {
         tab-heading: GridState.tab-heading;
         tab: GridState.tab;
         tab-cursor: GridState.tab-cursor;
+        subs: GridState.subs;
+        sub-labels: GridState.sub-labels;
+        sub-heading: GridState.sub-heading;
+        sub: GridState.sub;
+        sub-cursor: GridState.sub-cursor;
+        page-place: GridState.page-place;
+        tab-place: GridState.tab-place;
+        sub-place: GridState.sub-place;
         page-picked(i) => { GridState.show-page(i); }
         tab-picked(i) => { GridState.show-tab(i); }
+        sub-picked(i) => { GridState.show-sub(i); }
     }
     area := Rectangle {
         x: tabs.x + tabs.content-x;

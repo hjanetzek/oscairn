@@ -1,0 +1,953 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Physical controls (RFC 0011, physical_controls.cpp): the default layers, the banks the knobs page through, and the
+//! Performance's overrides (assignments.*). What every knob, fader and button plays resolves in layers, each filling
+//! only what the layers above it left empty: the Performance's overrides, the selected part's Sound's own, role banks
+//! from its plugins' roles, the Performance's conventions (faders play part levels, buttons part mutes) and the
+//! effects bank. The device's control groups come from controllers.set (controller_input.rs).
+//!
+//! shortcut: no splits yet, so a part's plugins are its chain (flatten), and no editor page (controllers.view), so the
+//! screen knobs play Play's banks; both come with their sections.
+
+use super::controller_input::{BankKind, ControlGroup, GroupRole};
+use super::parts::{FUNCTION_NAMES, PEDAL_NAMES};
+use super::{InputKind, Macro, Part, PartInput, Session, SPLIT_MARK};
+use clap_sys::ext::params::CLAP_PARAM_IS_STEPPED;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Assignment::Kind. Panic: all notes off, on every press of a button or footswitch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssignmentKind {
+    #[default]
+    None,
+    Parameter,
+    Control,
+    PartLevel,
+    PartMute,
+    Scene,
+    Panic,
+}
+/// assignmentKinds, in AssignmentKind's order.
+pub const ASSIGNMENT_KINDS: [&str; 7] = ["none", "parameter", "control", "partLevel", "partMute", "scene", "panic"];
+const KINDS: [AssignmentKind; 7] = [
+    AssignmentKind::None,
+    AssignmentKind::Parameter,
+    AssignmentKind::Control,
+    AssignmentKind::PartLevel,
+    AssignmentKind::PartMute,
+    AssignmentKind::Scene,
+    AssignmentKind::Panic,
+];
+impl AssignmentKind {
+    pub fn named(name: &str) -> Option<AssignmentKind> {
+        ASSIGNMENT_KINDS.iter().position(|k| *k == name).and_then(|i| KINDS.get(i).copied())
+    }
+    pub fn name(self) -> &'static str {
+        ASSIGNMENT_KINDS.get(self as usize).copied().unwrap_or("none")
+    }
+}
+
+/// What a control plays (parts.h's Assignment): a parameter, or a control, part or scene by `id`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Assignment {
+    pub kind: AssignmentKind,
+    pub node: u32,
+    pub param: u32,
+    pub id: u32,
+}
+
+/// AssignmentOverride. part: a part's Sound's own; 0 the Performance's. passes: the control's own function (pitch bend,
+/// CC 1...) also reaches that part's instruments, else this assignment replaces it for the part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssignmentOverride {
+    pub control: String,
+    pub target: Assignment,
+    pub part: u32,
+    pub passes: bool,
+}
+
+/// pressControl: what Panic may be assigned to, and what latches or not.
+pub fn press_control(control: &str) -> bool {
+    control.starts_with("button:") || control.starts_with("footswitch:")
+}
+
+/// validPhysicalControl: a kind, a colon and 1 to 999.
+pub fn valid_physical_control(control: &str) -> bool {
+    const KINDS: [&str; 13] =
+        ["knob", "fader", "button", "wheel", "strip", "jog", "pedal", "footswitch", "aftertouch", "breath", "lever", "joystick", "ribbon"];
+    let Some((kind, number)) = control.split_once(':') else { return false };
+    KINDS.contains(&kind) && !number.is_empty() && number.len() <= 3 && !number.starts_with('0') && number.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// AssignmentLayer: where a control's target came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layer {
+    #[default]
+    None,
+    Override,
+    Sound,
+    Role,
+    Convention,
+    Effects,
+    Editor,
+}
+/// layerName.
+fn layer_name(l: Layer) -> &'static str {
+    match l {
+        Layer::Override => "override",
+        Layer::Sound => "sound",
+        Layer::Role => "role",
+        Layer::Convention => "convention",
+        Layer::Effects => "effects",
+        Layer::Editor => "editor",
+        Layer::None => "",
+    }
+}
+
+/// A parameter as resolution sees it: its role (empty: none declared) and oscairn.ui priority (1 first; 0 none, after
+/// the numbered ones).
+pub(super) struct AssignableParam {
+    pub(super) id: u32,
+    name: String,
+    role: String,
+    priority: u32,
+    stepped: bool,
+}
+/// effect: audio in and out; instrument: audio out only.
+pub(super) struct AssignableNode {
+    node: u32,
+    name: String,
+    effect: bool,
+    instrument: bool,
+    pub(super) params: Vec<AssignableParam>,
+}
+
+/// ScreenPage: a generated editor's page on screen, its parameters by priority, and for a range's low end the high
+/// end's parameter id (0: none), by the same place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenPage {
+    pub name: String,
+    pub params: Vec<Assignment>,
+    pub highs: Vec<u32>,
+}
+
+/// AssignmentSource: what resolution reads.
+#[derive(Default)]
+pub struct AssignmentSource {
+    parts: Vec<Part>,
+    pub(super) controls: Vec<Macro>,
+    pub(super) scenes: Vec<(u32, String)>,
+    pub(super) nodes: BTreeMap<u32, AssignableNode>,
+    overrides: Vec<AssignmentOverride>,
+    pub(super) momentary: Vec<String>,
+    pub(super) screen: ScreenPage,
+}
+
+/// The role banks, the same on every instrument (roleBanks).
+const ROLE_BANKS: [(BankKind, &str, [&str; 8]); 4] = [
+    (BankKind::Filter, "Filter", ["cutoff", "resonance", "filterEnvelope", "keyTracking", "filterAttack", "filterDecay", "filterSustain", "filterRelease"]),
+    (BankKind::AmpEG, "Amp EG", ["attack", "decay", "sustain", "release", "hold", "velocity", "ampKeyTracking", "level"]),
+    (BankKind::EQ, "EQ", ["lowGain", "midGain", "highGain", "midFrequency", "lowFrequency", "highFrequency", "midQ", "eqOutput"]),
+    (BankKind::Levels, "Levels", ["level1", "level2", "level3", "level4", "level5", "level6", "level7", "level8"]),
+];
+const MIX_ROLE: &str = "mix";
+/// Switches are button:1 up on every device; the other buttons count on from here.
+const FIRST_CONVENTION_BUTTON: u32 = 101;
+
+#[derive(Clone)]
+struct Bank {
+    name: String,
+    kind: BankKind,
+    layer: Layer,
+    slots: Vec<Item>, // as many as the group is wide, each what it plays and its name; None: blank
+}
+impl Bank {
+    fn set(&mut self, k: usize, item: Item) {
+        if let Some(slot) = self.slots.get_mut(k) {
+            *slot = item;
+        }
+    }
+    fn kind_at(&self, k: usize) -> AssignmentKind {
+        self.slots.get(k).map_or(AssignmentKind::None, |s| s.0.kind)
+    }
+}
+
+/// ResolvedControl: a control of the device with what it plays now, and which group's control it is.
+#[derive(Clone, Debug)]
+pub struct ResolvedControl {
+    pub control: String,
+    pub group: usize,
+    pub index: u32,
+    pub target: Assignment,
+    pub layer: Layer,
+    pub label: String,
+    pub bank: String,
+    pub function: String,
+    pub passes: bool,
+    pub momentary: bool,
+    pub parts: Vec<(u32, Assignment)>,
+    pub also: Vec<Assignment>,
+    pub follows: String,
+    pub rest: f64,
+}
+
+/// oscairn.ui's roles by number (control.h's roleName).
+pub fn role_name(role: u32) -> &'static str {
+    const NAMES: [&str; 36] = [
+        "",
+        "cutoff",
+        "resonance",
+        "filterEnvelope",
+        "keyTracking",
+        "filterAttack",
+        "filterDecay",
+        "filterSustain",
+        "filterRelease",
+        "attack",
+        "decay",
+        "sustain",
+        "release",
+        "hold",
+        "velocity",
+        "ampKeyTracking",
+        "level",
+        "lowGain",
+        "midGain",
+        "highGain",
+        "midFrequency",
+        "lowFrequency",
+        "highFrequency",
+        "midQ",
+        "eqOutput",
+        "level1",
+        "level2",
+        "level3",
+        "level4",
+        "level5",
+        "level6",
+        "level7",
+        "level8",
+        "mix",
+        "pan",
+        "outputBus",
+    ];
+    NAMES.get(role as usize).copied().unwrap_or("")
+}
+
+/// roleFromName: the role a parameter's name suggests, for plugins that declare none.
+// shortcut: exact names only, and a filter's envelope only by its module; per-oscillator levels and other spellings fall
+// to priority until plugins declare roles.
+fn role_from_name(name: &str, module: &str) -> String {
+    const NAMES: [(&str, &str); 42] = [
+        ("cutoff", "cutoff"),
+        ("filter cutoff", "cutoff"),
+        ("cutoff frequency", "cutoff"),
+        ("filter frequency", "cutoff"),
+        ("resonance", "resonance"),
+        ("filter resonance", "resonance"),
+        ("reso", "resonance"),
+        ("filter envelope", "filterEnvelope"),
+        ("filter env", "filterEnvelope"),
+        ("filter env amount", "filterEnvelope"),
+        ("env amount", "filterEnvelope"),
+        ("envelope amount", "filterEnvelope"),
+        ("key tracking", "keyTracking"),
+        ("filter key tracking", "keyTracking"),
+        ("key track", "keyTracking"),
+        ("filter attack", "filterAttack"),
+        ("filter decay", "filterDecay"),
+        ("filter sustain", "filterSustain"),
+        ("filter release", "filterRelease"),
+        ("attack", "attack"),
+        ("decay", "decay"),
+        ("sustain", "sustain"),
+        ("release", "release"),
+        ("hold", "hold"),
+        ("amp attack", "attack"),
+        ("amp decay", "decay"),
+        ("amp sustain", "sustain"),
+        ("amp release", "release"),
+        ("velocity", "velocity"),
+        ("level", "level"),
+        ("volume", "level"),
+        ("low gain", "lowGain"),
+        ("mid gain", "midGain"),
+        ("high gain", "highGain"),
+        ("low frequency", "lowFrequency"),
+        ("mid frequency", "midFrequency"),
+        ("high frequency", "highFrequency"),
+        ("mid q", "midQ"),
+        ("mix", "mix"),
+        ("dry/wet", "mix"),
+        ("wet", "mix"),
+        ("pan", "pan"),
+    ];
+    // std::tolower in the C locale: ASCII only.
+    let mut key = name.to_ascii_lowercase();
+    let last = module.rsplit_once('/').map_or(module, |(_, m)| m);
+    if last.to_ascii_lowercase().contains("filter") && ["attack", "decay", "sustain", "release"].contains(&key.as_str()) {
+        key = format!("filter {key}");
+    }
+    NAMES.iter().find(|(n, _)| *n == key).map_or(String::new(), |(_, r)| (*r).to_owned())
+}
+
+fn part_of(s: &AssignmentSource, id: u32) -> Option<&Part> {
+    s.parts.iter().find(|p| p.id == id)
+}
+/// A chain's nodes in order. shortcut: no splits yet, so a split's entry has no lanes to take.
+fn flatten(p: &Part) -> Vec<u32> {
+    p.chain.iter().copied().filter(|&e| e & SPLIT_MARK == 0).collect()
+}
+fn nodes_of<'a>(s: &'a AssignmentSource, p: &Part) -> Vec<&'a AssignableNode> {
+    flatten(p).iter().filter_map(|id| s.nodes.get(id)).collect()
+}
+/// The order knobs take a node's parameters in: by oscairn.ui priority, then the plugin's order.
+fn by_priority(n: &AssignableNode) -> Vec<&AssignableParam> {
+    let mut out: Vec<&AssignableParam> = n.params.iter().collect();
+    out.sort_by_key(|p| if p.priority != 0 { p.priority } else { u32::MAX }); // stable
+    out
+}
+type Item = (Assignment, String);
+fn numbered(name: &str, from: usize, to: usize) -> String {
+    format!("{name} {from}\u{2013}{to}")
+}
+fn blank(name: &str, kind: BankKind, width: u32) -> Bank {
+    Bank { name: name.to_owned(), kind, layer: Layer::None, slots: vec![(Assignment::default(), String::new()); width as usize] }
+}
+/// Items in banks as wide as the group: "Assign 1–6", "Assign 7–12".
+fn chunk(banks: &mut Vec<Bank>, name: &str, kind: BankKind, layer: Layer, items: &[Item], width: u32) {
+    for (i, row) in items.chunks(width as usize).enumerate() {
+        let from = i * width as usize;
+        let mut b = blank(&numbered(name, from + 1, from + width as usize), kind, width);
+        b.layer = layer;
+        for (k, item) in row.iter().enumerate() {
+            b.set(k, item.clone());
+        }
+        banks.push(b);
+    }
+}
+fn parameter(n: &AssignableNode, p: &AssignableParam) -> Item {
+    (Assignment { kind: AssignmentKind::Parameter, node: n.node, param: p.id, id: 0 }, format!("{}: {}", n.name, p.name))
+}
+fn of(kind: AssignmentKind, id: u32, label: String) -> Item {
+    (Assignment { kind, id, ..Assignment::default() }, label)
+}
+/// Parts first, then buses: what faders and buttons take in turn.
+fn fader_order(s: &AssignmentSource) -> Vec<&Part> {
+    [false, true].iter().flat_map(|&bus| s.parts.iter().filter(move |p| (p.input.kind == InputKind::Bus) == bus)).collect()
+}
+
+/// A part's banks by kind, `width` wide.
+#[derive(Default)]
+struct PartBanks {
+    assign: Vec<Bank>,
+    roles: Vec<Bank>,
+    effects: Vec<Bank>,
+}
+fn banks_of(s: &AssignmentSource, part_id: u32, width: u32) -> PartBanks {
+    let mut out = PartBanks::default();
+    let width = width.max(1);
+    let Some(part) = part_of(s, part_id) else {
+        // No part selected: the Performance's own controls (Super Knobs and the others).
+        let items: Vec<Item> = s.controls.iter().filter(|m| m.part == 0).map(|m| of(AssignmentKind::Control, m.id, m.name.clone())).collect();
+        chunk(&mut out.assign, "Controls", BankKind::Assign, Layer::Convention, &items, width);
+        return out;
+    };
+    let nodes = nodes_of(s, part);
+    // 2. The sound's own assignments: its controls.
+    let own: Vec<Item> = s.controls.iter().filter(|m| m.part == part_id).map(|m| of(AssignmentKind::Control, m.id, m.name.clone())).collect();
+    chunk(&mut out.assign, "Assign", BankKind::Assign, Layer::Sound, &own, width);
+    // 3. The role banks, from its instruments' roles, each taking as many roles as the group is wide; a role none has
+    // is blank, and a bank with none of its roles left out.
+    for (kind, name, roles) in &ROLE_BANKS {
+        let mut b = blank(name, *kind, width);
+        b.layer = Layer::Role;
+        let mut any = false;
+        for (k, role) in roles.iter().enumerate().take(width as usize) {
+            for n in &nodes {
+                if n.effect || b.kind_at(k) != AssignmentKind::None {
+                    continue;
+                }
+                if let Some(p) = n.params.iter().find(|p| p.role == *role) {
+                    b.set(k, parameter(n, p));
+                    any = true;
+                }
+            }
+        }
+        if any {
+            out.roles.push(b);
+        }
+    }
+    if out.roles.is_empty() && own.is_empty() {
+        // No role bank filled (none declared, or none within the width) and nothing assigned: two Assign banks from
+        // its instrument's first parameters.
+        let first = nodes
+            .iter()
+            .find(|n| n.instrument && !n.params.is_empty())
+            .or_else(|| nodes.iter().find(|n| !n.effect && !n.params.is_empty()))
+            .or_else(|| nodes.iter().find(|n| !n.params.is_empty()));
+        let items: Vec<Item> = first.map_or(Vec::new(), |f| by_priority(f).into_iter().take(2 * width as usize).map(|p| parameter(f, p)).collect());
+        chunk(&mut out.assign, "Assign", BankKind::Assign, Layer::Role, &items, width);
+    }
+    // 5. The effects bank: each effect's main control, in chain order: its mix role, else its first continuous
+    // parameter by priority (not a stepped one such as an EQ's Mode), else its first.
+    let mut effects = Vec::new();
+    for n in nodes.iter().filter(|n| n.effect && !n.params.is_empty()) {
+        let ordered = by_priority(n);
+        let main = n.params.iter().find(|p| p.role == MIX_ROLE).or_else(|| ordered.iter().find(|p| !p.stepped).copied()).or(ordered.first().copied());
+        if let Some(main) = main {
+            effects.push(parameter(n, main));
+        }
+    }
+    chunk(&mut out.effects, "Effects", BankKind::Effects, Layer::Effects, &effects, width);
+    out
+}
+/// A group's controls' identity: "knob" for knobs and encoders, and so on; empty for notes.
+fn identity(kind: &str) -> &'static str {
+    match kind {
+        "knobs" | "encoders" => "knob",
+        "faders" => "fader",
+        "buttons" => "button",
+        "wheels" => "wheel",
+        "touchstrip" => "strip",
+        "jog" => "jog",
+        "pedal" | "expression" => "pedal",
+        "footswitches" => "footswitch",
+        "aftertouch" => "aftertouch",
+        "breath" => "breath",
+        "lever" => "lever",
+        "joystick" => "joystick",
+        "ribbon" => "ribbon",
+        _ => "",
+    }
+}
+fn bank_name(kind: BankKind) -> &'static str {
+    ROLE_BANKS.iter().find(|r| r.0 == kind).map_or(if kind == BankKind::Effects { "Effects" } else { "Assign" }, |r| r.1)
+}
+
+/// assignmentName: a target's name as the views show it ("Piano level", "Basic Synth: Cutoff"); empty when it is gone.
+fn assignment_name(s: &AssignmentSource, a: &Assignment) -> String {
+    match a.kind {
+        AssignmentKind::None => String::new(),
+        AssignmentKind::Parameter => {
+            s.nodes.get(&a.node).and_then(|n| n.params.iter().find(|p| p.id == a.param).map(|p| format!("{}: {}", n.name, p.name))).unwrap_or_default()
+        }
+        AssignmentKind::Control => s.controls.iter().find(|m| m.id == a.id).map_or(String::new(), |m| m.name.clone()),
+        AssignmentKind::PartLevel => part_of(s, a.id).map_or(String::new(), |p| format!("{} level", p.name)),
+        AssignmentKind::PartMute => part_of(s, a.id).map_or(String::new(), |p| format!("{} mute", p.name)),
+        AssignmentKind::Scene if a.id == 0 => "Scene by value".to_owned(),
+        AssignmentKind::Scene => s.scenes.iter().find(|(id, _)| *id == a.id).map_or(String::new(), |(_, n)| n.clone()),
+        AssignmentKind::Panic => "Panic".to_owned(),
+    }
+}
+
+/// knobBanks: the banks a group `width` wide pages through.
+fn knob_banks(s: &AssignmentSource, part: u32, width: u32) -> Vec<Bank> {
+    let b = banks_of(s, part, width);
+    b.assign.into_iter().chain(b.roles).chain(b.effects).collect()
+}
+/// bankOf: the bank of one kind (the `index`th Assign or Effects bank), blank and named for its kind when there is none.
+fn bank_of(s: &AssignmentSource, part: u32, width: u32, kind: BankKind, index: u32) -> Bank {
+    let b = banks_of(s, part, width);
+    let list = match kind {
+        BankKind::Assign => b.assign,
+        BankKind::Effects => b.effects,
+        _ => b.roles,
+    };
+    list.into_iter().filter(|bank| bank.kind == kind).nth(index as usize).unwrap_or_else(|| blank(bank_name(kind), kind, width.max(1)))
+}
+
+/// resolveControls: every assignable control of the device (screen and assign groups) with what it plays now.
+pub fn resolve_controls(s: &AssignmentSource, groups: &[ControlGroup], part: u32, positions: &[u32]) -> Vec<ResolvedControl> {
+    let mut out = Vec::new();
+    // 1. Overrides, where what they name is still there; 2. the selected part's Sound's own, or for a control with a
+    // function, each part's.
+    let overridden = |r: &mut ResolvedControl| {
+        for layer in [Layer::Override, Layer::Sound] {
+            for o in &s.overrides {
+                if layer == Layer::Sound && r.layer == Layer::Override {
+                    return; // the Performance's replaces the Sounds'
+                }
+                if o.control != r.control || (layer == Layer::Override) != (o.part == 0) || (o.part != 0 && part_of(s, o.part).is_none()) {
+                    continue;
+                }
+                let name = assignment_name(s, &o.target);
+                if name.is_empty() {
+                    continue;
+                }
+                if layer == Layer::Override && r.layer == Layer::Override {
+                    r.also.push(o.target); // stacked
+                    continue;
+                }
+                if layer == Layer::Sound && !r.function.is_empty() {
+                    r.parts.push((o.part, o.target));
+                    continue;
+                }
+                if layer == Layer::Sound && o.part != part {
+                    continue;
+                }
+                (r.target, r.layer, r.label, r.passes) = (o.target, layer, name, o.passes && layer == Layer::Override);
+                r.bank.clear();
+                if layer == Layer::Sound {
+                    return;
+                }
+            }
+        }
+    };
+    let mut numbers: BTreeMap<&str, u32> = BTreeMap::new(); // per identity, across groups
+    let order = fader_order(s);
+    for (g, group) in groups.iter().enumerate() {
+        let screen = group.role == GroupRole::Screen;
+        let name = if screen { "screen" } else { identity(&group.kind) };
+        if (!screen && group.role != GroupRole::Assign) || name.is_empty() {
+            continue;
+        }
+        let at = positions.get(g).copied().unwrap_or(0);
+        // What the group plays now, a slot per control.
+        let mut b = blank("", BankKind::Assign, group.count.max(1));
+        let levels = |b: &mut Bank, parts: &[&Part], kind: AssignmentKind, suffix: &str| {
+            for (i, p) in parts.iter().enumerate().take(group.count as usize) {
+                b.set(i, of(kind, p.id, format!("{}{suffix}", p.name)));
+            }
+            b.layer = Layer::Convention;
+        };
+        let kind = group.kind.as_str();
+        if screen && !s.screen.params.is_empty() {
+            // An editor page shown: its top parameters by priority.
+            for (i, a) in s.screen.params.iter().enumerate().take(group.count as usize) {
+                b.set(i, (*a, assignment_name(s, a)));
+            }
+            b.name.clone_from(&s.screen.name);
+            b.layer = Layer::Editor;
+        } else if kind == "faders" {
+            // 4. Faders by their mode: part levels, the part's Levels bank, or the audio parts' levels.
+            let mode = group.modes.get(at as usize % group.modes.len().max(1)).map_or("part", String::as_str).to_owned();
+            if mode == "element" {
+                b = bank_of(s, part, group.count, BankKind::Levels, 0);
+            } else if mode == "audio" {
+                let audio: Vec<&Part> = order.iter().copied().filter(|p| p.input.kind == InputKind::Audio).collect();
+                levels(&mut b, &audio, AssignmentKind::PartLevel, " level");
+            } else {
+                levels(&mut b, &order, AssignmentKind::PartLevel, " level");
+            }
+            b.name = mode;
+        } else if kind == "buttons" && group.scenes {
+            for (i, (id, n)) in s.scenes.iter().enumerate().take(group.count as usize) {
+                b.set(i, of(AssignmentKind::Scene, *id, n.clone()));
+            }
+            b.layer = Layer::Convention;
+        } else if kind == "buttons" && group.switches {
+            // assignable switches: nothing until assigned
+        } else if kind == "buttons" && group.panic {
+            for i in 0..group.count as usize {
+                b.set(i, of(AssignmentKind::Panic, 0, "Panic".to_owned()));
+            }
+            b.layer = Layer::Convention;
+        } else if kind == "buttons" {
+            levels(&mut b, &order, AssignmentKind::PartMute, " mute");
+        } else if !group.functions.is_empty() || (group.rows.is_empty() && !group.paged && kind != "knobs" && kind != "encoders") {
+            // passed through, or nothing until assigned
+        } else if let Some(row) = group.rows.get(at as usize % group.rows.len().max(1)) {
+            // A hardware row: its bank, the Nth of its kind for the Nth row naming that kind.
+            let place = at as usize % group.rows.len();
+            let index = group.rows.iter().take(place).filter(|r| r.bank == row.bank).count() as u32;
+            b = bank_of(s, part, group.count, row.bank, index);
+            b.name.clone_from(&row.name);
+        } else {
+            let banks = knob_banks(s, part, group.count);
+            if let Some(bank) = banks.get(at as usize % banks.len().max(1)) {
+                b = bank.clone();
+            }
+        }
+        for i in 0..group.count {
+            // Switches are button:1 up on every device; the other buttons count on from 101, so a switch's number never
+            // depends on them.
+            let convention = name == "button" && !group.switches;
+            let number = if convention {
+                let n = numbers.entry("button>").or_default();
+                *n += 1;
+                FIRST_CONVENTION_BUTTON - 1 + *n
+            } else {
+                let n = numbers.entry(name).or_default();
+                *n += 1;
+                *n
+            };
+            let at = i as usize;
+            let mut r = ResolvedControl {
+                control: format!("{name}:{number}"),
+                group: g,
+                index: i,
+                target: b.slots.get(at).map_or(Assignment::default(), |s| s.0),
+                layer: Layer::None,
+                label: b.slots.get(at).map_or(String::new(), |s| s.1.clone()),
+                bank: b.name.clone(),
+                function: String::new(),
+                passes: false,
+                momentary: false,
+                parts: Vec::new(),
+                also: Vec::new(),
+                follows: String::new(),
+                rest: f64::NAN,
+            };
+            if let Some(f) = group.functions.get(at) {
+                (r.label, r.function) = (f.clone(), f.clone());
+            }
+            if let Some(f) = group.follows.get(at) {
+                r.follows.clone_from(f);
+            }
+            r.momentary = s.momentary.binary_search(&r.control).is_ok();
+            if let Some(&rest) = group.rest.get(at) {
+                r.rest = rest;
+            }
+            if r.target.kind != AssignmentKind::None {
+                r.layer = b.layer;
+            }
+            if !screen {
+                overridden(&mut r); // screen knobs play what the screen shows
+            }
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Control::ControlState: what assignments.controls shows of a control.
+pub struct ControlState {
+    pub control: String,
+    pub function: String,
+    pub follows: String,
+    pub status: &'static str,
+    pub default_target: Assignment,
+    pub default_label: String,
+    pub default_layer: &'static str,
+    pub target: Assignment,
+    pub label: String,
+    pub layer: &'static str,
+    pub also: Vec<Assignment>,
+    pub parts: Vec<(u32, Assignment)>,
+    pub passes: bool,
+    pub unlinked: bool,
+    pub momentary: bool,
+}
+
+/// The Session's physical controls: the Performance's overrides, the extra inputs it has unlinked from the controls
+/// they follow (sorted), and its switches set not to latch (sorted).
+#[derive(Default)]
+pub(super) struct Physical {
+    pub(super) assignments: Vec<AssignmentOverride>,
+    pub(super) unlinked: Vec<String>,
+    pub(super) momentary: Vec<String>,
+}
+
+const NOT_A_CONTROL: &str =
+    "a physical control is knob:N, fader:N, button:N, wheel:N, strip:N, jog:N, pedal:N, footswitch:N, aftertouch:N, breath:N, lever:N, joystick:N or ribbon:N";
+
+impl Session {
+    /// assignmentSource, from the graph state as it is now (Session::graphState) and the overrides given.
+    pub(super) fn assignment_source(&self, overrides: Vec<AssignmentOverride>) -> AssignmentSource {
+        let mut s = AssignmentSource {
+            parts: self.parts.clone(),
+            controls: self.controls.list.clone(),
+            scenes: self.scenes.list.iter().map(|x| (x.id, x.name.clone())).collect(),
+            overrides,
+            ..AssignmentSource::default()
+        };
+        for p in &self.parts {
+            for id in flatten(p) {
+                if s.nodes.contains_key(&id) {
+                    continue;
+                }
+                let mut n = AssignableNode {
+                    node: id,
+                    name: self.nodes.get(&id).cloned().unwrap_or_else(|| "Plugin".to_owned()),
+                    effect: false,
+                    instrument: false,
+                    params: Vec::new(),
+                };
+                // An effect takes audio in and gives audio out; an instrument only gives it.
+                if let Some(node) = self.graph.node(id) {
+                    let channels = |input| node.host.ports(input, |ps| ps.iter().map(|p| p.channels).sum::<u32>());
+                    let (inputs, outputs) = (channels(true), channels(false));
+                    (n.effect, n.instrument) = (inputs != 0 && outputs != 0, outputs != 0 && inputs == 0);
+                }
+                // Declared roles; a plugin declaring none, the roles its names suggest.
+                let params = self.parameters(id).unwrap_or_default();
+                let declared = params.iter().any(|p| p.role != 0);
+                for p in &params {
+                    let (name, module) = (p.name.to_string_lossy(), p.module.to_string_lossy());
+                    let role = if declared { role_name(p.role).to_owned() } else { role_from_name(&name, &module) };
+                    n.params.push(AssignableParam {
+                        id: p.id,
+                        name: name.into_owned(),
+                        role,
+                        priority: p.priority,
+                        stepped: p.flags & CLAP_PARAM_IS_STEPPED != 0,
+                    });
+                }
+                s.nodes.insert(id, n);
+            }
+        }
+        s
+    }
+
+    /// ControllerInput::resolved: what the controls resolve to for `part` at the groups' positions; defaults: with only
+    /// the Sounds' own assignments, not the Performance's, and no editor page.
+    fn resolved(&self, part: u32, defaults: bool) -> Vec<ResolvedControl> {
+        let mut overrides = self.physical.assignments.clone();
+        if defaults {
+            overrides.retain(|o| o.part != 0);
+        }
+        let mut source = self.assignment_source(overrides);
+        if !defaults {
+            source.screen.clone_from(&self.controller.screen);
+        }
+        source.momentary.clone_from(&self.physical.momentary);
+        resolve_controls(&source, &self.controller.groups, part, &self.controller.positions)
+    }
+
+    /// ControllerInput::functions: each control with a function and the function's name ("modulation").
+    fn functions(&self) -> BTreeMap<String, String> {
+        resolve_controls(&AssignmentSource::default(), &self.controller.groups, 0, &[])
+            .into_iter()
+            .filter(|r| !r.function.is_empty())
+            .map(|r| (r.control, r.function))
+            .collect()
+    }
+
+    pub fn assignments(&self) -> &[AssignmentOverride] {
+        &self.physical.assignments
+    }
+    pub fn unlinked(&self) -> &[String] {
+        &self.physical.unlinked
+    }
+    pub fn momentary(&self) -> &[String] {
+        &self.physical.momentary
+    }
+
+    /// Session::link: an extra input follows the control it drives by default, or not.
+    pub fn link(&mut self, control: &str, linked: bool) -> Result<(), String> {
+        if !valid_physical_control(control) {
+            return Err(NOT_A_CONTROL.to_owned());
+        }
+        let at = self.physical.unlinked.iter().position(|c| c == control);
+        match at {
+            Some(i) if linked => {
+                self.physical.unlinked.remove(i);
+            }
+            None if !linked => {
+                self.physical.unlinked.push(control.to_owned());
+                self.physical.unlinked.sort();
+            }
+            _ => return Ok(()),
+        }
+        self.controller.set_unlinked();
+        Ok(())
+    }
+
+    /// Session::latch: a button or footswitch toggles (latches), or is on only while held.
+    pub fn latch(&mut self, control: &str, latch: bool) -> Result<(), String> {
+        if !valid_physical_control(control) || !press_control(control) {
+            return Err("only a button:N or footswitch:N latches or not".to_owned());
+        }
+        let m = &mut self.physical.momentary;
+        match (m.binary_search_by(|c| c.as_str().cmp(control)), latch) {
+            (Ok(i), true) => {
+                m.remove(i);
+            }
+            (Err(i), false) => m.insert(i, control.to_owned()),
+            _ => return Ok(()),
+        }
+        self.controller.invalidate();
+        Ok(())
+    }
+
+    /// Session::inputFor: a part's input with the controllers a Sound's own assignment replaces turned off.
+    pub(super) fn input_for(&self, part: &Part, assignments: &[AssignmentOverride]) -> PartInput {
+        let mut input = part.input.clone();
+        if !assignments.iter().any(|o| o.part == part.id && !o.passes) {
+            return input;
+        }
+        let functions = self.functions();
+        for o in assignments.iter().filter(|o| o.part == part.id && !o.passes) {
+            let Some(f) = functions.get(&o.control) else { continue };
+            // A class's two bits set to 1: receive none (PedalReceive::None).
+            if let Some(k) = FUNCTION_NAMES.iter().position(|n| n == f) {
+                input.functions = (input.functions & !(3 << (2 * k))) | 1 << (2 * k);
+            } else if let Some(k) = PEDAL_NAMES.iter().position(|n| n == f) {
+                input.pedals = (input.pedals & !(3 << (2 * k))) | 1 << (2 * k);
+            }
+        }
+        input
+    }
+
+    /// Session::assign: what a control plays, the Performance's (part 0) or a part's Sound's own.
+    pub fn assign(&mut self, control: &str, target: Assignment, part: u32, passes: bool) -> Result<(), String> {
+        self.assign_to(control, target, part, passes, false)
+    }
+    /// Session::addAssignment: one more target stacked on the Performance's assignment of a control.
+    pub fn add_assignment(&mut self, control: &str, target: Assignment) -> Result<(), String> {
+        self.assign_to(control, target, 0, false, target.kind != AssignmentKind::None)
+    }
+
+    fn assign_to(&mut self, control: &str, target: Assignment, part: u32, passes: bool, stack: bool) -> Result<(), String> {
+        if !valid_physical_control(control) {
+            return Err("a physical control is knob:N, fader:N, button:N, wheel:N, strip:N, jog:N, pedal:N, footswitch:N, aftertouch:N or breath:N, lever:N, joystick:N or ribbon:N".to_owned());
+        }
+        if part != 0 {
+            // A Sound's own assignment plays only its own plugins and controls.
+            let own_nodes = self.nodes_of(part)?;
+            let own = match target.kind {
+                AssignmentKind::None => true,
+                AssignmentKind::Parameter => own_nodes.contains(&target.node),
+                AssignmentKind::Control => self.controls.list.iter().any(|m| m.id == target.id && m.part == part),
+                _ => false,
+            };
+            if !own {
+                return Err("a Sound's assignment plays its own plugins and controls".to_owned());
+            }
+        }
+        match target.kind {
+            AssignmentKind::None => {}
+            AssignmentKind::Parameter => {
+                if !self.nodes.contains_key(&target.node) {
+                    return Err("unknown node".to_owned());
+                }
+                if !self.has_parameter(target.node, target.param) {
+                    return Err("unknown parameter".to_owned());
+                }
+            }
+            AssignmentKind::Control => {
+                self.controls.list.iter().find(|m| m.id == target.id).ok_or("unknown control")?;
+            }
+            AssignmentKind::PartLevel | AssignmentKind::PartMute => {
+                self.find_part(target.id)?;
+            }
+            AssignmentKind::Scene => {
+                if target.id != 0 && !self.scenes.list.iter().any(|s| s.id == target.id) {
+                    return Err("unknown scene".to_owned());
+                }
+            }
+            AssignmentKind::Panic => {
+                if !press_control(control) {
+                    return Err("panic is a button's or footswitch's".to_owned());
+                }
+            }
+        }
+        let before = if part != 0 { Some(self.input_for(self.find_part(part)?, &self.physical.assignments)) } else { None };
+        self.physical.assignments.retain(|o| !(o.control == control && o.part == part && (!stack || o.target == target)));
+        if target.kind != AssignmentKind::None {
+            self.physical.assignments.push(AssignmentOverride { control: control.to_owned(), target, part, passes });
+        }
+        self.controller.invalidate();
+        if let Some(before) = before {
+            // The part's zones follow which controllers a Sound's assignment replaces.
+            if self.input_for(self.find_part(part)?, &self.physical.assignments) != before {
+                self.build_parts()?;
+                self.sync_wires()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Session::resetControl: a control back to its defaults: no overrides, linked, latching.
+    pub fn reset_control(&mut self, control: &str) -> Result<(), String> {
+        if !valid_physical_control(control) {
+            return Err("not a physical control".to_owned());
+        }
+        let mut before = Vec::new();
+        for o in self.physical.assignments.iter().filter(|o| o.control == control && o.part != 0 && !o.passes) {
+            before.push((o.part, self.input_for(self.find_part(o.part)?, &self.physical.assignments)));
+        }
+        self.physical.assignments.retain(|o| o.control != control);
+        if let Some(at) = self.physical.unlinked.iter().position(|c| c == control) {
+            self.physical.unlinked.remove(at);
+            self.controller.set_unlinked();
+        }
+        if press_control(control) {
+            self.latch(control, true)?;
+        }
+        self.controller.invalidate();
+        let mut changed = false;
+        for (part, input) in &before {
+            changed = changed || self.input_for(self.find_part(*part)?, &self.physical.assignments) != *input;
+        }
+        if changed {
+            // the part's zones follow which controllers a Sound's assignment replaces, as in assign()
+            self.build_parts()?;
+            self.sync_wires()?;
+        }
+        Ok(())
+    }
+
+    /// Session::controlStates: each control with its default and what it plays now.
+    pub fn control_states(&self, part: u32) -> Vec<ControlState> {
+        let (now, built) = (self.resolved(part, false), self.resolved(part, true));
+        let unlinked: BTreeSet<&str> = self.physical.unlinked.iter().map(String::as_str).collect();
+        now.into_iter()
+            .zip(built)
+            .map(|(r, d)| ControlState {
+                unlinked: unlinked.contains(r.control.as_str()),
+                status: if r.layer != Layer::Override {
+                    "default"
+                } else if d.target.kind == AssignmentKind::None {
+                    "custom"
+                } else {
+                    "replaced"
+                },
+                control: r.control,
+                function: r.function,
+                follows: r.follows,
+                default_target: d.target,
+                default_label: d.label,
+                default_layer: layer_name(d.layer),
+                target: r.target,
+                label: r.label,
+                layer: layer_name(r.layer),
+                also: r.also,
+                parts: r.parts,
+                passes: r.passes,
+                momentary: r.momentary,
+            })
+            .collect()
+    }
+
+    /// Session::takeUp: what a part's plugins' parameters are by default, made the Performance's own (stacked)
+    /// assignments; the number added.
+    pub fn take_up(&mut self, part: u32) -> Result<u32, String> {
+        let own = self.nodes_of(part)?;
+        let mut added = 0;
+        for r in self.resolved(part, true) {
+            if r.control.starts_with("screen:") || !r.function.is_empty() || r.target.kind != AssignmentKind::Parameter || !own.contains(&r.target.node) {
+                continue;
+            }
+            if self.physical.assignments.iter().any(|o| o.control == r.control && o.part == 0 && o.target == r.target) {
+                continue;
+            }
+            self.assign_to(&r.control, r.target, 0, false, true)?;
+            added += 1;
+        }
+        Ok(added)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_controls_are_named_strictly() {
+        for good in ["knob:1", "button:999", "ribbon:10"] {
+            assert!(valid_physical_control(good), "{good}");
+        }
+        for bad in ["knob:0", "knob:01", "knob:1000", "knob:", "slider:1", "knob1", "knob:-1", "knob:1:2", "knob:\u{661}"] {
+            assert!(!valid_physical_control(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_filter_module_s_envelope_takes_the_filter_roles() {
+        assert_eq!(role_from_name("Attack", "Voice/Filter Env"), "filterAttack");
+        assert_eq!(role_from_name("Attack", "Amp"), "attack");
+        assert_eq!(role_from_name("CUTOFF", ""), "cutoff");
+        assert_eq!(role_from_name("", ""), "");
+    }
+}

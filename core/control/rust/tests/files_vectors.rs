@@ -1587,6 +1587,10 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
     for (n, (set, input)) in cases.iter().enumerate() {
         let old = drawn(n);
         let new = oscairn_layout::read(input, "layout.json", &sets[set]);
+        if old == "version 2" {
+            // Format version 2's cases (#623), recorded after the old reader was gone: the check's answer is files.txt's.
+            continue;
+        }
         if old == "unread" {
             // Not UTF-8: the UI reads files as text, so neither reader ever sees it; the check refuses it.
             assert!(new.is_err(), "case {n}: text that is not UTF-8 was read");
@@ -1597,7 +1601,8 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
             (true, Ok(_)) => drawn_now += 1,
             (false, Err(_)) => refused_now += 1,
             (false, Ok(l)) => {
-                let new = format!("{l:?}");
+                // What version 2 added is empty in every file the old reader drew (no nested pages, no tabs block).
+                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", places: [-1, -1, -1]", "").replace(" }, None)", " })");
                 if new == old {
                     continue;
                 }
@@ -1705,8 +1710,9 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     // The listed differences of what the UI draws (each kind in the pull request, #23): the check refuses what the old
     // reader drew (a field the format does not define, a value of the wrong type, a row a table lacks); the check passes
     // what it refused (an empty page, a detail before its table, 1.0, 1e0, -0, "", " 0" read as whole numbers, a key
-    // twice whose last value named nothing); a key twice where both draw, the first value counting now.
-    assert_eq!((twice, refused_now, drawn_now), (24, 742, 21), "the layouts drawn otherwise, by kind");
+    // twice whose last value named nothing, a version 2 file since version 2 came in, #623); a key twice where both draw,
+    // the first value counting now.
+    assert_eq!((twice, refused_now, drawn_now), (24, 742, 22), "the layouts drawn otherwise, by kind");
     assert_eq!(split, 4, "the names the C++ splits");
     assert_eq!(small_order, 6, "the signatures by a small-order key the C++ takes");
     assert_eq!(not_utf8_rows, 1, "the index rows not UTF-8 the C++ takes");

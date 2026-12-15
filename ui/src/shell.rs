@@ -579,6 +579,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     grid.on_choose(move |k| with_app(id, |a| a.on_params(|p| p.choose(k))));
     grid.on_show_page(move |k| with_app(id, |a| a.on_params(|p| p.show_page(k))));
     grid.on_show_tab(move |k| with_app(id, |a| a.on_params(|p| p.show_tab(k))));
+    grid.on_show_sub(move |k| with_app(id, |a| a.on_params(|p| p.show_sub(k))));
     grid.on_scrolled(move |by| with_app(id, |a| a.on_params(|p| p.scrolled(by))));
     grid.on_list_scrolled(move |first| with_app(id, |a| a.on_params(|p| p.list_scroll_to(first))));
     grid.on_scroll_tiles(move |first| with_app(id, |a| a.on_params(|p| p.scroll_tiles(first))));
