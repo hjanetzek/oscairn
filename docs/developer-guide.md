@@ -167,12 +167,15 @@ draining sources; `engine-run.vec` and `engine-audio.vec` replay unchanged. `eng
 `b6fa3f2b`: a held key whose voice its plugin ended no longer counts as a sounding note in the budget (with or without
 the importance report), a listed held or pedaled voice goes for a new note only past the lane's limit, and a listing
 plugin's over-limit count and its mismatch check read the voices it keeps; `engine-run.vec` and `engine-audio.vec`
-replay unchanged.
+replay unchanged. `engine-audio.vec` and `engine-run.vec` again at `7097200e` (issue 477): a played change's route
+new into a step in both plans ramps in from 0, where it started at its gain; `engine-core.vec` replays unchanged, and
+with that ramp taken out the other two did as well.
 
 The conditions record and replay share: the core is always built `cargo --release`; the tests and `vectors_math.c`
 are built `-ffp-contract=off`; and the test executables define `exp`, `log1p` and `pow` themselves
 (`vectors_math.c`, IEEE arithmetic alone), which the core calls in place of the platform's libm, whose last bit
-differs between macOS and glibc. A test fails if the core never reached them. So the vectors do not depend on the
+differs between macOS and glibc. A control curve's shape, a zone's velocity curve and a tempo ramp use the core's
+own copy, `math.rs`, the same arithmetic, in the product too, so the diff tests no longer reach the libm's. So the vectors do not depend on the
 build type, the compiler or the libm. The generators draw each random number in its own statement (a call's
 arguments and an operator's operands are evaluated in an unspecified order: GCC on x86_64 goes right to left), and
 samples are digested with every NaN as one pattern (a NaN made from infinities has the CPU's sign: x86's is set).

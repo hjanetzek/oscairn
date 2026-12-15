@@ -228,6 +228,8 @@ pub struct Screen {
     strip: Option<(Strip, usize)>,
     /// The pages and the tabs are rails at the left (the side placement), not strips over the tiles.
     side: bool,
+    /// The pages and the tabs are strips under the tiles (the bottom placement: Part Edit's pane, RFC 0051).
+    bottom: bool,
     values: HashMap<u32, f64>,
     /// The plugin's text for a parameter's value, by value's bits.
     texts: HashMap<(u32, u64), String>,
@@ -392,6 +394,7 @@ impl Screen {
             entry: 0,
             strip: None,
             side: false,
+            bottom: false,
             values: HashMap::new(),
             texts: HashMap::new(),
             laid: Laid::default(),
@@ -521,7 +524,7 @@ impl Screen {
             }
         }
         self.model = match pick {
-            Some(k) => self.layouts[k].model(),
+            Some(k) => plugin_layout::model(&self.layouts[k]),
             None => Model::build(&self.params, self.declared.as_ref()),
         };
         self.entries = self.model.entries();
@@ -1317,7 +1320,7 @@ impl Screen {
         self.follow_row();
         self.follow(g.get_view_height());
         g.set_name(self.name.as_str().into());
-        self.side = g.get_layout() == 1;
+        self.placed();
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
         let searching = !self.search.is_empty();
         let pages: Vec<slint::SharedString> = self.model.pages.iter().map(|p| p.name.as_str().into()).collect();
@@ -1362,7 +1365,6 @@ impl Screen {
             g.set_panels(m);
         }
         g.set_list_rows(self.lists());
-        g.set_pages_bottom(self.local);
         g.set_scroll(self.scroll);
         g.set_content(self.laid.height);
         let message = if self.params.is_empty() && self.entries.is_empty() && self.message.is_empty() {
@@ -1513,6 +1515,29 @@ impl Screen {
         out
     }
 
+    /// The placement drawn now (the screen's `grid-layout`, evaluated at once: the context may have changed since the last
+    /// frame), as the cursor needs it.
+    fn placed(&mut self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let layout = ui.get_grid_layout();
+        (self.side, self.bottom) = (layout == 1, layout == 2);
+    }
+
+    /// The rows under the tiles, top to bottom: in the bottom placement the tabs' and then the pages' (nearest the knobs).
+    fn below(&self) -> Vec<Stop> {
+        if !self.bottom {
+            return vec![];
+        }
+        let bars = self.bars();
+        [Stop::Row(Strip::Tabs), Stop::Row(Strip::Pages)].into_iter().filter(|s| bars.contains(s)).collect()
+    }
+
+    /// The rows over the tiles, top to bottom.
+    fn above(&self) -> Vec<Stop> {
+        let below = self.below();
+        self.bars().into_iter().filter(|s| !below.contains(s)).collect()
+    }
+
     fn tab_names(&self) -> &[String] {
         match (self.entries.get(self.entry), self.search.is_empty()) {
             (Some(e), true) => &self.model.pages[e.page].tabs,
@@ -1631,10 +1656,11 @@ impl Screen {
         }
     }
 
-    /// The cursor moved by `by` in reading order: the search, the pages, the tabs, then the tiles. Nothing is
-    /// chosen by it: a page or tab opens on a press, and the tiles stop at either end. Moving past a row's end
-    /// goes to the next row's selected entry.
+    /// The cursor moved by `by` in reading order: the rows over the tiles (the pages, the tabs), the tiles, then the rows
+    /// under them (the bottom placement's tabs and pages). Nothing is chosen by it: a page or tab opens on a press, and the
+    /// tiles stop at either end. Moving past a row's end goes to the next row's selected entry.
     fn step(&mut self, by: i32) {
+        self.placed();
         let n = self.laid.tiles.len();
         let Some(mut at) = self.at() else {
             if n > 0 {
@@ -1642,7 +1668,9 @@ impl Screen {
             }
             return;
         };
-        let bars = self.bars();
+        let (above, below) = (self.above(), self.below());
+        // Reading order, the tiles (None) among the rows.
+        let order: Vec<Option<Stop>> = above.iter().copied().map(Some).chain([None]).chain(below.iter().copied().map(Some)).collect();
         for _ in 0..by.abs() {
             let forward = by > 0;
             at = match at {
@@ -1652,9 +1680,9 @@ impl Screen {
                         // Past the last tile of the rows in view the rows go on: a row on, the cursor at its start.
                         self.page_rows(1);
                         At::Tile((fixed + (per - 1) * columns).min(self.laid.tiles.len().saturating_sub(1)))
-                    } else if forward && self.local && t + 1 >= n {
-                        // The host page's tabs are along the bottom: after the last tile.
-                        bars.first().map_or(At::Tile(t), |&stop| self.selected(stop))
+                    } else if forward && t + 1 >= n && !below.is_empty() {
+                        // Tabs along the bottom: after the last tile.
+                        self.selected(below[0])
                     } else if forward {
                         At::Tile((t + 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t == fixed && self.can_page(t, -1) {
@@ -1662,10 +1690,8 @@ impl Screen {
                         At::Tile((fixed + columns - 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t > 0 {
                         At::Tile(t - 1)
-                    } else if self.local {
-                        At::Tile(0)
                     } else {
-                        match bars.last() {
+                        match above.last() {
                             Some(&stop) => self.selected(stop),
                             None => At::Tile(0),
                         }
@@ -1675,23 +1701,18 @@ impl Screen {
                     let len = match stop {
                         Stop::Row(row) => self.row_len(row),
                     };
-                    let place = bars.iter().position(|s| *s == stop).unwrap_or(0);
+                    let place = order.iter().position(|s| *s == Some(stop)).unwrap_or(0);
                     if forward && i + 1 < len {
                         At::Bar(stop, i + 1)
                     } else if !forward && i > 0 {
                         At::Bar(stop, i - 1)
-                    } else if forward {
-                        match bars.get(place + 1) {
-                            Some(&next) => self.selected(next),
-                            None if n > 0 && !self.local => At::Tile(0),
-                            None => at,
-                        }
-                    } else if place > 0 {
-                        self.selected(bars[place - 1])
-                    } else if self.local && n > 0 {
-                        At::Tile(n - 1)
                     } else {
-                        at
+                        let next = if forward { order.get(place + 1) } else { place.checked_sub(1).and_then(|p| order.get(p)) };
+                        match next {
+                            Some(&Some(next)) => self.selected(next),
+                            Some(None) if n > 0 => At::Tile(if forward { 0 } else { n - 1 }),
+                            _ => at,
+                        }
                     }
                 }
             };
@@ -1702,6 +1723,7 @@ impl Screen {
     /// The cursor across (dx) or up and down (dy): over the tiles by rows and columns, from the first row up
     /// to the tabs, the pages and the search, along a row of tabs, and in a column of pages up and down.
     fn arrow(&mut self, dx: i32, dy: i32) {
+        self.placed();
         let Some(mut at) = self.at() else {
             self.cursor = (!self.laid.tiles.is_empty()).then_some(0);
             return;
@@ -1709,13 +1731,16 @@ impl Screen {
         let bars = self.bars();
         let pages = Stop::Row(Strip::Pages);
         let tabs = Stop::Row(Strip::Tabs);
-        let side = self.side;
+        let (side, bottom) = (self.side, self.bottom);
+        // The strips under the tiles (the bottom placement), top to bottom.
+        let below = self.below();
         // The row above `from` (above the tiles when None) that is over the content: the rails are beside the
-        // tiles, not over them.
+        // tiles, and the bottom placement's strips under them, not over them.
         let above = |from: Option<Stop>| -> Option<Stop> {
             let place = from.and_then(|f| bars.iter().position(|s| *s == f)).unwrap_or(bars.len());
-            bars[..place].iter().rev().copied().find(|s| !side || *s != pages && *s != tabs)
+            bars[..place].iter().rev().copied().find(|s| !below.contains(s) && (!side || *s != pages && *s != tabs))
         };
+        let last_tile = self.laid.tiles.len().checked_sub(1).map(At::Tile);
         let no_tiles = self.laid.tiles.is_empty();
         let first_tile = |me: At| if no_tiles { me } else { At::Tile(0) };
         let (mut dx, mut dy) = (dx, dy);
@@ -1734,10 +1759,22 @@ impl Screen {
                 At::Tile(t) => match grid::arrow(&self.laid.tiles, t, sx, sy) {
                     Some(to) => At::Tile(to),
                     None if sy < 0 => above(None).map_or(at, |stop| self.selected(stop)),
+                    None if sy > 0 && !below.is_empty() => self.selected(below[0]),
                     None if sx < 0 && side && bars.contains(&tabs) => self.selected(tabs),
                     None if sx < 0 && side && bars.contains(&pages) => self.selected(pages),
                     None => at,
                 },
+                // A strip under the tiles: along it, up to the strip over it (or the last tile), down to the one under it.
+                At::Bar(stop @ Stop::Row(row @ (Strip::Pages | Strip::Tabs)), i) if bottom => {
+                    let place = below.iter().position(|s| *s == stop).unwrap_or(0);
+                    if sx != 0 {
+                        At::Bar(stop, (i as i32 + sx).clamp(0, self.row_len(row) as i32 - 1) as usize)
+                    } else if sy < 0 {
+                        place.checked_sub(1).map(|p| self.selected(below[p])).or(last_tile).unwrap_or(at)
+                    } else {
+                        below.get(place + 1).map_or(at, |&s| self.selected(s))
+                    }
+                }
                 // The pages' rail beside the tabs' and the tiles: up and down along it, right to the tabs (or the tiles).
                 At::Bar(stop @ Stop::Row(Strip::Pages), i) if side => {
                     let len = self.row_len(Strip::Pages);
@@ -2098,13 +2135,11 @@ impl Screen {
 
     /// The cursor is on the first stop, whichever it is: moving up leaves for the top bar.
     pub fn at_top(&self) -> bool {
-        if self.local {
-            // The host page's tabs are along the bottom: its first tile is its top.
-            return self.at() == Some(At::Tile(0)) && self.edit == Edit::None;
-        }
+        // Tabs along the bottom are not over the tiles: with no row over them the first tile is the top.
+        let above = self.above();
         match self.at() {
-            Some(At::Bar(Stop::Row(row), _)) => self.bars().first() == Some(&Stop::Row(row)) && self.edit == Edit::None,
-            Some(At::Tile(0)) => self.bars().is_empty() && self.edit == Edit::None,
+            Some(At::Bar(Stop::Row(row), _)) => above.first() == Some(&Stop::Row(row)) && self.edit == Edit::None,
+            Some(At::Tile(0)) => above.is_empty() && self.edit == Edit::None,
             _ => false,
         }
     }

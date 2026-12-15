@@ -47,7 +47,8 @@ plugins list goes in once, by its hash, whatever [asset library](#asset-packages
 library's files are kept out; every sample and waveform of the sample pack types they list goes
 in by its id, a waveform with the samples it names ([below](#samples-and-waveforms)). The license texts of each asset
 library whose files go in go with them, under `Licenses/<library ID>/`. Each plugin they use goes in with every build there is:
-this device's from its `pathHint` while that build still has the document's locked digest, else
+this device's from its `pathHint` while that build still has the document's locked digest (the exported
+documents give each `pathHint` as the build's name alone), else
 from the plugin store, and the store's builds for other platforms (installed from archives, or
 added with `plugins.addBuild`). Only CLAP plugins go in: LV2 plugins are installed on each device (many need libraries
 outside their bundles), so an LV2 plugin, like one not on this device, is left out, and
@@ -198,10 +199,10 @@ or `readelf`, so a macOS build is checked on Linux too:
 verify` lists each as an `outside` line, the package repository's checks refuse it, and
 `oscairn-plugin-check` reports it.
 
-Apps are to be packaged the same way ([RFC 0022](rfcs/0022-apps-and-requests.md) step 2): a
-kind of their own, `app`, with an `apps` list beside `plugins`, each app signed as
-[RFC 0006](rfcs/0006-packages-and-portability.md#signatures) describes. Not built: a reader
-refuses the kind until then.
+Apps are packaged in version 4 ([below](#version-4)): an `app` part per platform, each the folder
+its `app.json` is in, signed as [RFC 0006](rfcs/0006-packages-and-portability.md#signatures)
+describes. The reader reads them; the installer refuses a package carrying one until apps install
+(#156).
 
 ## Asset packages
 
@@ -690,8 +691,9 @@ bytes its files take, which must be the sum of its listing's sizes):
 | `assets` | `id`, `version`, `name`, `license`, `source?` (its own, else the manifest's) |
 | `library` | `id`, `version`, `name`, `license?` (its own, or none) and `source?` (its own, else the manifest's), `items`: each `{kind, id, name, path, signatures?}`, `path` being `<type folder>/<folder>` holding at least one of the part's files |
 | `licenses` | none |
+| `app` | `platform` (one of the five), `id`, `version` (plain, as part versions are), `name`, `sha256`, `signatures?`, `license?` and `source?` (its own, else the manifest's). One platform's build of an app ([RFC 0022](rfcs/0022-apps-and-requests.md#packaging)): the part's files are the app's folder, `app.json` at its root. `sha256` is the digest of the whole part as one folder (a folder bundle's `bundleDigest`: each file's path and SHA-256, one per line, in path order), which the reader computes from the listing and compares; each signature is over `oscairn-app-1\0` and the app's ID, version, platform and digest, each NUL-terminated (the platform signed as a plugin build's is: the digest says what the files are, not which platform they are for) |
 
-A kind this reader does not know refuses the whole package, naming it (`app` is reserved). A
+A kind this reader does not know refuses the whole package, naming it. A
 field the format does not define is refused, as is a missing one or one of the wrong type; numbers
 that are sizes are whole numbers written as such.
 
@@ -700,12 +702,12 @@ Rules across the manifest: IDs, releases and part versions are plain (1 to 64 AS
 and versions (at most 128) hold no character of Unicode's Cc, Cf or White_Space (#505, #507); each
 plugin appears once and has a build; each build names a plugin; a plugin has at most one build per
 platform; one part per (kind, ID) for assets and library parts, one licenses part, one build part
-per (platform, path); no two parts share a listing; package and part names at most 128 characters; at most 4,096
+per (platform, path); one app part per (app ID, platform), and one version per app; no two parts share a listing; package and part names at most 128 characters; at most 4,096
 parts, 1,024 plugins, 256 package dependencies, 256 asset libraries per plugin and 256 GiB
-installed. A package with build parts names its license, or each build part names its own. A build
-part's `license` is its own, else the manifest's; an assets or library part's is its own (a library
+installed. A package with build or app parts names its license, or each such part names its own. A
+build or app part's `license` is its own, else the manifest's; an assets or library part's is its own (a library
 part may name none). A part's `source` is its own, else the manifest's. A build under the GPL, LGPL
-or AGPL, and an assets or library part under one of them, needs a source and a licenses part; a
+or AGPL, and an app, assets or library part under one of them, needs a source and a licenses part; a
 `LicenseRef-` license needs a licenses part.
 
 **A part listing**, format `oscairn.part`, version 1 ([schema](package-part.schema.json)): `files`,
@@ -728,10 +730,10 @@ stored zips of their files in path order dated 1980-01-01, so the same files mak
 
 **Reading.** The manifest and its signature first, then every listing the read needs (each checked
 against the manifest's size and hash, and against its part: installed bytes, a build part's digest,
-a library part's items), then every blob, each checked against its size and SHA-256 as it is read,
+a library part's items, an app part's digest and its `app.json`), then every blob, each checked against its size and SHA-256 as it is read,
 and the parts staged into a new folder, one folder per part named by its listing's hash. The build
-parts of the reading device's platform and the optional parts chosen must be there; any other
-build or optional part may be absent, but a part whose listing is there is read whole. Every other
+and app parts of the reading device's platform and the optional parts chosen must be there; any other
+build, app or optional part may be absent, but a part whose listing is there is read whole. Every other
 part must be there. The first break refuses the package, and nothing staged is kept.
 
 Not yet read by the Rust reader: each item type's own rules (the item's document in its folder, item
@@ -745,5 +747,6 @@ reader through one C call into the engine's Rust library (`core/engine/rust/src/
 file (`library.install`) or a repository whose index is version 2 (`packages.install`), and installs
 each part by its kind's rule: an `assets` part as an asset library (shared, the first signer's, never
 downgraded), the build parts into the plugin store with the licenses part beside them, each `library`
-part as a locked library. The rules, as clients see them, are in the
+part as a locked library. A package carrying an `app` part is refused whole for now: apps are read and
+checked but not installed yet (#156). The rules, as clients see them, are in the
 [control protocol](control-protocol.md) under "Packages with parts".

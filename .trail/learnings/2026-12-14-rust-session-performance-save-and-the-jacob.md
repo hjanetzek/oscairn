@@ -23,5 +23,5 @@ touches:
 ## Watch out
 - `replay.py bless` keeps an old answer when the new one compares equal line by line; with fresh IDs that mixes IDs of two runs in one transcript. Strip the `<` lines before blessing a transcript with saves.
 - std::to_chars writes 0.0001 as `1e-04` and 100000 as `1e+05` (shortest form, fixed on a tie); performance.rs's numeric does the same, checked against libc++'s output.
-- A node with sound assets is refused by the Rust save (the asset store's library names are not ported); the C++ saves it.
+- A node with sound assets was refused by the Rust save at first; it saves them now, with their libraries (#667 items 7 and 8).
 - Not ported yet: performance.load/reload and the switch. The Rust graph has no replacement plan (prepareReplacement, carryOver, takeNotes, publishReplacement, silent); those come first, in core/engine/rust/src/graph.rs over edit.rs's existing carry_over and ring_out.

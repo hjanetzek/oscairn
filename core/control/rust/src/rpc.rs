@@ -6,13 +6,16 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, Change, ChangeKind, DeviceRule, InputKind, NoteZone, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
+    functions_from, pedals_from, pedals_json, Change, ChangeKind, DeviceRule, InputKind, NoteZone, OffMode, PadMap, Part, PartInput, Session, DEVICE_MATCHES,
     DEVICE_RULE_KINDS, PADS, PAD_BANKS, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
+
+mod controls;
+mod scenes;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -139,6 +142,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("graph.unmap", EDIT),
     ("graph.commit", EDIT),
     ("graph.enable", EDIT),
+    ("graph.offMode", EDIT),
     ("graph.role", EDIT),
     ("master.set", EDIT),
     ("effects.create", EDIT),
@@ -335,6 +339,8 @@ const PATHS: &[(&str, &str)] = &[
     ("library.export", "file"),
     ("library.exportLibrary", "file"),
     ("library.addFolder", "folder"),
+    ("library.removeFolder", "folder"),
+    ("record.export", "folder"),
     ("library.contents", "file"),
     ("library.install", "file"),
     ("plugins.addBuild", "path"),
@@ -390,14 +396,29 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     let web = method.starts_with("packages.") && (text.starts_with("https://") || text.starts_with("http://"));
     let preset = method == "sounds.prepare" && p.member("preset").is_some(); // a preset's URI may name a file
     let path_type = method == "properties.set" && matches!(p.member("value").and_then(|v| v.member("type")), Some(Value::String(t)) if t == "path");
+    // packages.setDeviceRepositories names its repositories in a list: each address a web one, never a folder's path.
+    let folder_repository = method == "packages.setDeviceRepositories"
+        && matches!(p.member("repositories"), Some(Value::Array(list)) if list.iter().any(|r| match r.member("address") {
+            Some(Value::String(a)) => !(a.starts_with("https://") || a.starts_with("http://")),
+            Some(_) => true,
+            None => false,
+        }));
     let in_library = if let Some(Value::Array(_)) = v { listed.iter().all(|m| session.in_library(m)) } else { reads && session.in_library(text) };
-    if (v.is_some() && !web && !in_library) || preset || path_type {
+    if (v.is_some() && !web && !in_library) || preset || folder_repository || path_type {
         return Err(Failure::with_data(-32008, format!("{method} takes no file path from an app"), r#"{"permissions":[]}"#));
+    }
+    // Replacing what is installed (an older version, an unsigned library) is the user's own choice, never an app's.
+    if method == "packages.install" && matches!(p.member("replace"), Some(Value::Bool(true))) {
+        return Err(Failure::with_data(
+            -32008,
+            "packages.install takes no replace from an app: replacing what is installed is the user's choice".to_string(),
+            r#"{"permissions":[]}"#,
+        ));
     }
     Ok(())
 }
 
-const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
+const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
 fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
@@ -440,8 +461,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status, record, controllers and controls.changed come with their sections; not found until then.
-            if topics.iter().any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed"].contains(&s.as_str()))) {
+            // shortcut: status, record and controllers come with their sections; not found until then.
+            if topics
+                .iter()
+                .any(|t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed"].contains(&s.as_str())))
+            {
                 return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
@@ -523,7 +547,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "graph.connect" | "graph.disconnect" => graph_connect(session, p, method == "graph.connect"),
+        "graph.offMode" => {
+            fields(p, &["node", "mode"])?;
+            let mode = OffMode::named(string(p.member("mode"))?).ok_or_else(|| invalid("Invalid off mode"))?;
+            let n = node(session, p.member("node"))?;
+            session.set_node_off_mode(n, mode).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
+        "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
+        | "scenes.untouched" => scenes::scenes(session, method, p),
+        "master.set" => scenes::master_set(session, p),
+        "controls.add" | "controls.remove" | "controls.name" | "controls.targets" | "controls.source" | "controls.set" => {
+            controls::controls(session, method, p)
+        }
+        "graph.map" | "graph.unmap" => controls::graph_map(session, p, method == "graph.map"),
         "graph.commit" => {
             fields(p, &[])?;
             session.commit().map_err(|e| Failure::new(-32003, &e))?;
@@ -810,8 +848,7 @@ fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -
 }
 
 /// graph.get: the graph as the views read it.
-// shortcut: no parts, mappings, scenes, controls, roles, disabled or shared nodes yet: those lists are empty and the
-// master at unity, as a Session without those sections has them.
+// shortcut: no roles, disabled or shared nodes yet: those are empty, as a Session without those sections has them.
 fn graph_json(session: &mut Session) -> String {
     let revisions = session.parameter_revisions();
     let ports = |list: &[oscairn_clap_host::Port]| {
@@ -833,7 +870,7 @@ fn graph_json(session: &mut Session) -> String {
             (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":null,"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":null,"offMode":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
@@ -842,6 +879,7 @@ fn graph_json(session: &mut Session) -> String {
             h.ports(false, ports),
             h.note_input_ports(),
             h.note_output_ports(),
+            json::quote(session.off_mode(id).name()),
             revisions.get(&id).copied().unwrap_or(0),
         ));
     }
@@ -866,8 +904,10 @@ fn graph_json(session: &mut Session) -> String {
     }
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
     let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+    let mappings: Vec<String> =
+        graph.mappings().iter().map(|m| format!(r#"{{"from":{},"lane":{},"to":{},"param":{}}}"#, m.source, m.lane, m.target, m.param)).collect();
     format!(
-        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":[],"parts":{},"wires":{},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"master":{{"level":1,"pan":0}}}}"#,
+        r#"{{"revision":{},"staged":{},"input":{},"output":{},"audioInputs":[],"audioOutputs":{},"nodes":{},"connections":{},"mappings":{},"parts":{},"wires":{}{}}}"#,
         session.revision(),
         session.staged(),
         crate::session::GRAPH_INPUT,
@@ -875,8 +915,10 @@ fn graph_json(session: &mut Session) -> String {
         join(&outputs),
         join(&nodes),
         join(&connections),
+        join(&mappings),
         join(&session.parts().iter().map(part_json).collect::<Vec<_>>()),
-        join(&wires)
+        join(&wires),
+        scenes::scenes_json(session)
     )
 }
 /// graph.connect and graph.disconnect: a user wire between two nodes' main ports, or on explicit channel pairs.
@@ -1449,6 +1491,9 @@ pub struct JsonRpc {
     last_transport_value: String,
     graph: bool,
     graph_cursor: u64,
+    values: bool,
+    last_values: Option<u64>,
+    values_sent: Option<crate::session::LiveValues>, // Session::liveValues as controls.changed last sent them
 }
 
 impl JsonRpc {
@@ -1519,6 +1564,13 @@ impl JsonRpc {
                 }
                 self.graph = enabled;
             }
+            "controls.changed" => {
+                if enabled && !self.values {
+                    self.last_values = None;
+                    self.values_sent = None;
+                }
+                self.values = enabled;
+            }
             _ => {} // refused before (invoke)
         }
     }
@@ -1587,6 +1639,30 @@ impl JsonRpc {
                 self.last_transport_value = state;
             }
             self.last_transport = Some(now);
+        }
+        // Values controls and faders play (RFC 0011's instant controls), only those that changed, at most 60 times a
+        // second: what the views show and devices get back, with no graph read.
+        if self.values && due(self.last_values) {
+            let v = session.live_values();
+            let was = self.values_sent.as_ref();
+            let controls: Vec<String> =
+                v.0.iter()
+                    .filter(|c| was.is_none_or(|w| !w.0.contains(c)))
+                    .map(|(id, value)| format!(r#"{{"control":{id},"value":{}}}"#, encode(*value)))
+                    .collect();
+            let parts: Vec<String> =
+                v.1.iter()
+                    .filter(|f| was.is_none_or(|w| !w.1.contains(f)))
+                    .map(|(part, level, mute, pan)| format!(r#"{{"part":{part},"level":{},"mute":{mute},"pan":{}}}"#, encode(*level), encode(*pan)))
+                    .collect();
+            let master = was.is_none_or(|w| w.2 != v.2 || w.3 != v.3);
+            // The interval runs from the last one sent, so a move after a pause goes at the next poll.
+            if !controls.is_empty() || !parts.is_empty() || master {
+                let master = if master { format!(r#","master":{{"level":{},"pan":{}}}"#, encode(v.2), encode(v.3)) } else { String::new() };
+                send("controls.changed", &format!(r#"{{"controls":{},"parts":{}{master}}}"#, join(&controls), join(&parts)));
+                self.last_values = Some(now);
+            }
+            self.values_sent = Some(v);
         }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);

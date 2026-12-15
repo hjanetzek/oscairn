@@ -126,6 +126,45 @@ mod unix {
         let n = unsafe { libc::send(raw(socket), bytes.as_ptr().cast(), bytes.len(), flags) };
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }
+
+    /// kill(pid, 0) failing with ESRCH: no process has that ID (removeStaleStaging's check).
+    /// Ends the process at once, as C's _Exit: no atexit handlers, no static destructors.
+    pub fn exit_now(code: i32) -> ! {
+        // SAFETY: _exit takes any status and does not return.
+        unsafe { libc::_exit(code) }
+    }
+
+    pub fn process_gone(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+        // SAFETY: signal 0 only checks the process is there.
+        unsafe { libc::kill(pid, 0) != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    }
+
+    /// plugin_host.cpp's residentBytes(pid): its resident memory (macOS: the task's resident size; Linux: statm's
+    /// resident pages), 0 when it cannot be read.
+    pub fn resident_bytes(pid: u32) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            const PROC_PIDTASKINFO: libc::c_int = 4;
+            extern "C" {
+                fn proc_pidinfo(pid: libc::c_int, flavor: libc::c_int, arg: u64, buffer: *mut libc::c_void, size: libc::c_int) -> libc::c_int;
+            }
+            let mut info = [0u64; 12]; // proc_taskinfo: pti_virtual_size, pti_resident_size, ... (96 bytes)
+            let size = std::mem::size_of_val(&info) as libc::c_int;
+            // SAFETY: a buffer of proc_taskinfo's size for PROC_PIDTASKINFO.
+            if unsafe { proc_pidinfo(pid as libc::c_int, PROC_PIDTASKINFO, 0, info.as_mut_ptr().cast(), size) } != size {
+                return 0;
+            }
+            info[1]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+            let resident: u64 = statm.split_whitespace().nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
+            // SAFETY: sysconf has no preconditions.
+            resident * u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -438,5 +477,68 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(pid)
+    }
+
+    /// signing.cpp's check of a key file (local::privateFile): owned by this user, only it and SYSTEM allowed.
+    pub fn private_file(path: &Path) -> bool {
+        private_to_user(path)
+    }
+
+    /// local_transport.cpp's writePrivateFile: a new file whose DACL allows only this user and SYSTEM, `bytes` in it and
+    /// flushed. None when it cannot be made (it may exist), else whether everything was written.
+    pub fn write_private_file(path: &Path, bytes: &[u8]) -> Option<bool> {
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+        let user = user_sddl().ok()?;
+        let sd = descriptor(&format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)")).ok()?;
+        let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+        // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns; the handle is closed by Handle.
+        let file = Handle(unsafe { CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) });
+        if file.0 == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let length = u32::try_from(bytes.len()).ok()?;
+        let mut written = 0u32;
+        // SAFETY: an open handle, and `length` readable bytes.
+        let wrote = unsafe { WriteFile(file.0, bytes.as_ptr(), length, &mut written, std::ptr::null_mut()) } != 0 && written == length;
+        // SAFETY: an open handle.
+        Some(wrote && unsafe { FlushFileBuffers(file.0) } != 0)
+    }
+
+    /// posix_win32.h's kill(pid, 0) failing with ESRCH: no process has that ID, or it has ended.
+    /// Ends the process at once, as the C runtime's _Exit does on Windows.
+    pub fn exit_now(code: i32) -> ! {
+        // SAFETY: TerminateProcess on the current process's pseudo-handle ends it; it does not return.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+        std::process::abort()
+    }
+
+    pub fn process_gone(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        // SAFETY: a handle opened here and closed by Handle.
+        let process = Handle(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) });
+        if process.0.is_null() {
+            // SAFETY: no preconditions.
+            return unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
+        }
+        // SAFETY: an open handle.
+        unsafe { WaitForSingleObject(process.0, 0) != WAIT_TIMEOUT }
+    }
+
+    /// Extractors do not run on Windows (isolated.rs): nothing to measure.
+    pub fn resident_bytes(_pid: u32) -> u64 {
+        0
+    }
+
+    /// Bytes from the system's random number generator, for a key's seed (signing.cpp's BCryptGenRandom).
+    pub fn random(bytes: &mut [u8]) -> io::Result<()> {
+        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        let length = u32::try_from(bytes.len()).map_err(|_| io::Error::other("too many bytes"))?;
+        // SAFETY: no algorithm handle (the system's preferred generator), and `length` writable bytes.
+        if unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 {
+            return Err(io::Error::other("BCryptGenRandom failed"));
+        }
+        Ok(())
     }
 }

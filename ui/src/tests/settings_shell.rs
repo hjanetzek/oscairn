@@ -1163,8 +1163,10 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
     nav(&mut s, "move", 1);
     assert_eq!(rows(&ui).iter().position(|r| r.cursor), Some(0), "the list's first row has the cursor");
     // Appearance: every theme the page's own rows show is reached by the dial, and a press on each writes
-    // appearance.txt with its id and shows the theme at once. The count is the screen's own.
-    let n = rows(&ui).len();
+    // appearance.txt with its id and shows the theme at once. The count is the screen's own, less the Tab placement row
+    // after the themes (tests/settings.rs `the_tab_placement_is_chosen_and_kept`).
+    assert_eq!(rows(&ui).last().map(|r| r.label.to_string()).as_deref(), Some("Tab placement"));
+    let n = rows(&ui).len() - 1;
     assert!(n >= 5, "the built-in themes and the player's own are listed: {n}");
     for i in 0..n {
         assert_eq!(rows(&ui).iter().position(|r| r.cursor), Some(i), "the dial reached the theme row {i}");
@@ -1179,6 +1181,25 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
             s.serve();
         }
     }
+    // The Tab placement row after the themes: a press opens its choices, Bottom chosen by the dial is kept and every screen
+    // follows it at once (the shell's Theme.tab-placement-setting).
+    nav(&mut s, "move", 1);
+    s.serve();
+    assert_eq!(rows(&ui).iter().position(|r| r.cursor), Some(n), "the dial reached Tab placement");
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    let menu = |ui: &Shell| -> Vec<(String, bool)> { ui.global::<MenuState>().get_rows().iter().map(|r| (r.label.to_string(), r.cursor)).collect() };
+    assert!(ui.global::<MenuState>().get_open(), "a press on Tab placement opens its choices");
+    for _ in 0..8 {
+        if menu(&ui).iter().any(|r| r.1 && r.0 == "Bottom") {
+            break;
+        }
+        nav(&mut s, "move", 1);
+    }
+    nav(&mut s, "confirm", 1);
+    s.serve();
+    assert_eq!(std::fs::read_to_string(s.config.join("tab-placement.txt")).unwrap(), "bottom\n");
+    assert_eq!(ui.global::<crate::Theme>().get_tab_placement_setting(), crate::TabPlacement::Bottom, "shown at once");
     // The rail to the Top bar page.
     to_page(&mut s, &mut nav, "Top bar");
     assert_eq!(title(&ui), "Settings › Top bar");

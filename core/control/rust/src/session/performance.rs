@@ -3,14 +3,16 @@
 //! helpers they call; library.cpp's contentHash, infoJson and infoSpan; package.cpp's bundleDigest; assets.cpp's
 //! Store::addRoot), ported function by function.
 //!
-//! shortcut: the document holds the sections the Rust Session has so far (nodes, wires, parts with chains, pads,
-//! the transport). Its other sections are written as the C++ writes them empty or at their defaults (mappings,
-//! scenes, the untouched list, controls, assignments, unlinked and momentary controls, the key, the master, input,
-//! splits, buses, sends, MIDI out, a part's key and Sound); each section writes its own when it is ported. A node
-//! with sound assets is refused: the asset store's libraries, which the document names, are not in the Rust layer yet.
+//! shortcut: the document holds the sections the Rust Session has so far (nodes, wires, parts with chains, mappings,
+//! pads, the transport, the master, scenes, the untouched list and controls). Its other sections are written as the C++
+//! writes them empty or at their defaults (assignments, unlinked and momentary controls, the key, input, splits, buses,
+//! sends, MIDI out, a part's key and Sound); each section writes its own when it is ported.
 
-use super::{Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
+use super::{Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
+use super::{CURVE_KINDS, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+use super::{GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
 use crate::json;
+use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{fs_error, Bundle};
 use oscairn_clap_host::Port;
 use std::collections::BTreeMap;
@@ -527,11 +529,12 @@ impl Session {
         if self.staged {
             return Err(bad("commit staged graph edits before saving"));
         }
-        self.service();
+        self.service()?; // as the C++ throws out of it
         if !self.pending.is_empty() {
             return Err(bad("parameter edits are still pending; retry after processing"));
         }
-        if self.graph.nodes().count() > 256 || self.graph.note_connections().len() > 4096 {
+        let mapped = self.graph.mappings();
+        if self.graph.nodes().count() > 256 || self.graph.note_connections().len() > 4096 || mapped.len() > 4096 {
             return Err(bad("graph exceeds Performance limits"));
         }
         if directory.contains('\0') {
@@ -548,6 +551,7 @@ impl Session {
         }
         let key = |keys: &BTreeMap<u32, String>, n: u32| keys.get(&n).cloned().ok_or_else(|| "map::at:  key not found".to_owned());
         let (mut nodes, mut lock, mut assets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut libraries = std::collections::BTreeSet::new();
         for &id in &ids {
             let Some(host) = self.graph.node(id).map(|n| n.host.clone()) else { continue };
             let k = key(&keys, id)?;
@@ -560,9 +564,6 @@ impl Session {
             }
             // Sound assets are dependencies (RFC 0009): references, never the files. Asked after saving.
             let dependencies = host.asset_dependencies().map_err(|f| f.message)?;
-            if !dependencies.is_empty() {
-                return Err(bad(format!("{name} uses sound assets, which the Rust control layer does not save yet")));
-            }
             let mut listed = Vec::new();
             for (library, path, sha256, optional) in dependencies {
                 listed.push(format!(
@@ -572,12 +573,13 @@ impl Session {
                     quote(&sha256)?,
                     if optional { r#","optional":true"# } else { "" }
                 ));
+                libraries.insert(library.clone());
                 assets.push(AssetRef { library, path, sha256 });
             }
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true,"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{},"sound":null}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
@@ -589,7 +591,9 @@ impl Session {
                 host.ports(false, ports),
                 host.note_input_ports(),
                 host.note_output_ports(),
-                join(&listed)
+                join(&listed),
+                // Only a mode set on the node is stored; absent, it is the default where it sits (issue 477).
+                self.off_modes.get(&id).map_or(String::new(), |m| format!(r#","offMode":"{}""#, m.name()))
             ));
         }
         // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
@@ -603,6 +607,45 @@ impl Session {
         let mut parts = Vec::new();
         for p in &self.parts {
             parts.push(part_text(p, &keys)?);
+        }
+        let mut mappings = Vec::new();
+        for m in &mapped {
+            mappings.push(format!(
+                r#"{{"from":{},"lane":{},"to":{},"param":{}}}"#,
+                quote(&key(&keys, m.source)?)?,
+                m.lane,
+                quote(&key(&keys, m.target)?)?,
+                m.param
+            ));
+        }
+        // The control tree: each control's value and targets, parameters by node key.
+        let mut controls = Vec::new();
+        for m in self.macros() {
+            let mut targets = Vec::new();
+            for t in &m.targets {
+                if t.kind == TargetKind::Parameter && !keys.contains_key(&t.node) {
+                    continue; // a plugin moved out of the part since
+                }
+                targets.push(target_text(t, &keys)?);
+            }
+            let source = match keys.get(&m.source_node) {
+                Some(k) if m.source_node != 0 => format!(r#","source":{{"node":{},"lane":{}}}"#, quote(k)?, m.source_lane), // a plugin's lane drives it
+                _ => String::new(),
+            };
+            controls.push(format!(
+                r#"{{"id":{},"part":{},"name":{},"value":{},"targets":{}{source}}}"#,
+                m.id,
+                m.part,
+                quote(&m.name)?,
+                numeric(m.value)?,
+                join(&targets)
+            ));
+        }
+        let mut named = Vec::new();
+        for (id, (name, fingerprint)) in asset_libraries()? {
+            if libraries.contains(&id) {
+                named.push(format!(r#"{{"id":{},"name":{},"fingerprint":{}}}"#, quote(&id)?, quote(&name)?, quote(&fingerprint)?));
+            }
         }
         // RFC 0021: the library's info; the ID is made at the first save and kept by every later one.
         if info.id.is_empty() {
@@ -642,18 +685,37 @@ impl Session {
         let source = if self.clock_source() == crate::transport::ClockSource::Internal { "internal" } else { "midi" };
         // shortcut: the default audio layout only (no audio.set layouts in the Rust layer yet), whose outputs have no flags.
         let outputs: Vec<String> = self.graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+        // Scenes: all each holds, its scope; the parameters scenes leave alone; and the scene last selected.
+        let mut scenes = Vec::new();
+        for sc in self.scenes() {
+            scenes.push(scene_text(sc, &keys)?);
+        }
+        let mut untouched = Vec::new();
+        for &(node, param) in self.scene_untouched() {
+            if let Some(k) = keys.get(&node) {
+                untouched.push(format!(r#"{{"node":{},"param":{param}}}"#, quote(k)?));
+            }
+        }
+        let (master_level, master_pan) = self.master();
         let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
-        // shortcut: the sections the Rust Session does not hold yet, as the C++ writes them empty or at their defaults.
+        // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
         let tail = format!(
-            r#","libraries":[],"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":[],"pads":{{"bank":{},"banks":{}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{{"level":1,"pan":0}},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{{"plugins":{}}}}}"#,
+            r#","libraries":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":[],"lock":{{"plugins":{}}}}}"#,
+            join(&named),
             numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
             json::quote(source),
             join(&outputs),
             join(&nodes),
             join(&wires),
             join(&parts),
+            join(&mappings),
             pads.bank,
             join(&banks),
+            master_text(master_level, master_pan)?,
+            join(&scenes),
+            join(&untouched),
+            self.selected_scene(),
+            join(&controls),
             join(&locked)
         ) + "\n";
         info.hash = content_hash(&format!("{head}{tail}"), &nodes_folder)?;
@@ -714,6 +776,172 @@ fn zones_text(zones: &[super::NoteZone]) -> Result<String, String> {
         ));
     }
     Ok(join(&out))
+}
+
+/// masterText.
+fn master_text(level: f64, pan: f64) -> Result<String, String> {
+    Ok(format!(r#"{{"level":{},"pan":{}}}"#, numeric(level)?, numeric(pan)?))
+}
+
+/// A key's entry, or map::at's throw.
+fn key_text(keys: &BTreeMap<u32, String>, n: u32) -> Result<String, String> {
+    quote(keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned())?)
+}
+
+/// A control target's entry (writeDocument's), its curve as detail::curveJson writes it with numeric.
+fn target_text(t: &MacroTarget, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    let kind = match t.kind {
+        TargetKind::Parameter => "parameter",
+        TargetKind::PartLevel => "partLevel",
+        TargetKind::PartMute => "partMute",
+        TargetKind::Morph => "morph",
+        TargetKind::SendLevel => "sendLevel",
+        TargetKind::Macro => "control",
+    };
+    let curve = match t.curve {
+        Curve::Db => format!(r#"{{"kind":"db","min":{},"max":{}}}"#, numeric(t.low)?, numeric(t.high)?),
+        Curve::Power => format!(r#"{{"kind":"power","exponent":{}}}"#, numeric(t.exponent)?),
+        Curve::Table => {
+            let mut points = Vec::new();
+            for &p in &t.points {
+                points.push(numeric(p)?);
+            }
+            format!(r#"{{"kind":"table","points":[{}]}}"#, points.join(","))
+        }
+        c => format!(r#""{}""#, CURVE_KINDS.get(c as usize).copied().unwrap_or("linear")),
+    };
+    let at = match t.kind {
+        TargetKind::Parameter => format!(r#","node":{},"param":{}"#, key_text(keys, t.node)?, t.param),
+        TargetKind::Macro => format!(r#","control":{}"#, t.macro_id),
+        TargetKind::Morph => format!(r#","from":{},"to":{}"#, t.scene_from, t.scene_to),
+        TargetKind::SendLevel => format!(r#","part":{},"bus":{}"#, t.part, t.bus),
+        TargetKind::PartLevel | TargetKind::PartMute => format!(r#","part":{}"#, t.part),
+    };
+    let off_in: Vec<String> = t.off_in.iter().map(u32::to_string).collect();
+    Ok(format!(
+        r#"{{"kind":"{kind}"{at},"start":{},"end":{},"curve":{curve},"relative":{},"base":{},"offIn":{}}}"#,
+        numeric(t.start)?,
+        numeric(t.end)?,
+        t.relative,
+        numeric(t.base)?,
+        join(&off_in)
+    ))
+}
+
+/// writeDocument's ref: a wire a scene names, by its ends' keys.
+fn wire_ref_text(r: &WireRef, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    Ok(format!(
+        r#""kind":{},"part":{},"from":{},"to":{},"fromPort":{},"toPort":{},"send":{},"split":{},"lane":{},"fader":{}"#,
+        if r.kind == WireKind::Audio { r#""audio""# } else { r#""notes""# },
+        r.part,
+        key_text(keys, r.from)?,
+        key_text(keys, r.to)?,
+        r.from_port,
+        r.to_port,
+        r.send,
+        r.split,
+        r.lane,
+        r.fader
+    ))
+}
+
+/// A scene's entry (writeDocument's): all it holds, by node key; a plugin removed since leaves its entries behind.
+fn scene_text(s: &Scene, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    let here = |r: &WireRef| keys.contains_key(&r.from) && keys.contains_key(&r.to);
+    let scope: Vec<String> = SCENE_KINDS.iter().enumerate().filter(|(k, _)| s.scope & (1 << k) != 0).map(|(_, n)| json::quote(n)).collect();
+    let mut off = Vec::new();
+    for n in &s.off {
+        if let Some(k) = keys.get(n) {
+            off.push(quote(k)?);
+        }
+    }
+    let mut off_wires = Vec::new();
+    for r in s.off_wires.iter().filter(|r| here(r)) {
+        off_wires.push(format!("{{{}}}", wire_ref_text(r, keys)?));
+    }
+    // shortcut: no sends or splits in a scene's parts yet (scenes.rs), so their sends and lanes are empty.
+    let mut parts = Vec::new();
+    for p in &s.parts {
+        let zones = match &p.zones {
+            Some(z) => format!(r#","zones":{}"#, zones_text(z)?),
+            None => String::new(),
+        };
+        parts.push(format!(
+            r#"{{"part":{},"level":{},"pan":{},"mute":{},"solo":{},"sends":[],"lanes":[]{zones}}}"#,
+            p.part,
+            numeric(p.level)?,
+            numeric(p.pan)?,
+            p.mute,
+            p.solo
+        ));
+    }
+    let mut mixes = Vec::new();
+    for m in s.wires.iter().filter(|m| here(&m.wire)) {
+        mixes.push(format!(
+            r#"{{{},"level":{},"pan":{},"mute":{},"solo":{}}}"#,
+            wire_ref_text(&m.wire, keys)?,
+            numeric(m.level)?,
+            numeric(m.pan)?,
+            m.mute,
+            m.solo
+        ));
+    }
+    let mut values = Vec::new();
+    for &((node, param), value) in &s.values {
+        if let Some(k) = keys.get(&node) {
+            values.push(format!(r#"{{"node":{},"param":{param},"value":{}}}"#, quote(k)?, numeric(value)?));
+        }
+    }
+    let mut controls = Vec::new();
+    for &(m, v) in &s.macros {
+        controls.push(format!(r#"{{"control":{m},"value":{}}}"#, numeric(v)?));
+    }
+    let tempo = match s.tempo {
+        Some(t) if s.tempo_length != 0.0 => {
+            let curve = match s.tempo_curve {
+                TempoCurve::Linear => "linear",
+                TempoCurve::Exponential => "exponential",
+                TempoCurve::SCurve => "s-curve",
+            };
+            format!(r#","tempo":{},"tempoLength":{},"tempoCurve":"{curve}""#, numeric(t)?, numeric(s.tempo_length)?)
+        }
+        Some(t) => format!(r#","tempo":{}"#, numeric(t)?),
+        None => String::new(),
+    };
+    Ok(format!(
+        r#"{{"id":{},"name":{},"scope":{},"glide":{},"curve":"{}","launch":"{}","off":{},"offWires":{},"parts":{},"wires":{},"values":{},"controls":{},"master":{}{tempo}}}"#,
+        s.id,
+        quote(&s.name)?,
+        join(&scope),
+        s.glide,
+        SCENE_CURVES.get(s.curve as usize).copied().unwrap_or("linear"),
+        SCENE_LAUNCHES.get(s.launch as usize).copied().unwrap_or("now"),
+        join(&off),
+        join(&off_wires),
+        join(&parts),
+        join(&mixes),
+        join(&values),
+        join(&controls),
+        master_text(s.master_level, s.master_pan)?
+    ))
+}
+
+/// assets.cpp's Store::libraries (load): libraries.tsv's "id<TAB>fingerprint<TAB>path<TAB>name" lines, by ID, each
+/// line std::getline reads whole (its name not empty), a later line for an ID replacing an earlier one. Name and
+/// fingerprint by ID.
+/// shortcut: read as UTF-8, lossily; the C++ keeps the bytes. Only a hand-edited registry can differ.
+fn asset_libraries() -> Result<BTreeMap<String, (String, String)>, String> {
+    let mut out = BTreeMap::new();
+    let Ok(bytes) = std::fs::read(assets_root()?.join("libraries.tsv")) else { return Ok(out) };
+    for line in String::from_utf8_lossy(&bytes).split('\n') {
+        let mut fields = line.splitn(4, '\t');
+        if let (Some(id), Some(fingerprint), Some(_path), Some(name)) = (fields.next(), fields.next(), fields.next(), fields.next()) {
+            if !name.is_empty() {
+                out.insert(id.to_owned(), (name.to_owned(), fingerprint.to_owned()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A part's entry (writeDocument's), its chain by node key.
@@ -815,9 +1043,36 @@ mod tests {
         let changed = std::fs::write(build.join("b"), b"other").map(|()| bundle_digest(&build));
         let _ = std::fs::remove_dir_all(&build);
         // sha256("Contents/plugin\n" + sha256("code") + "\nb\n" + sha256("data") + "\n"), in std::filesystem::path's order
-        assert!(before.as_ref().is_ok_and(|d| d.len() == 64));
+        assert_eq!(before.as_deref(), Ok("aa1556492cc10bcf123288151f85b76ba3418f6636ac0fa2d4dc1b6fb8586b37"));
         assert_eq!(with_hidden.ok(), Some(before.clone()));
         assert!(changed.is_ok_and(|c| c != before));
+    }
+
+    #[test]
+    fn digests_are_the_ones_the_cpp_writes() {
+        // Pinned: the replays mask a files answer's hashes, so these values are what holds a lock's digests and a saved
+        // Performance's hash to package.cpp's bundleDigest and library.cpp's contentHash.
+        let root = std::env::temp_dir().join(format!("oscairn-hashes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nodes = root.join("nodes");
+        let written = std::fs::create_dir_all(nodes.join("a"))
+            .and_then(|()| std::fs::write(nodes.join("a/s.bin"), b"state"))
+            .and_then(|()| std::fs::write(nodes.join("a-b"), b"last"))
+            .and_then(|()| std::fs::write(root.join("build.so"), b"code"));
+        assert!(written.is_ok());
+        let (file, hash, none) = (
+            bundle_digest(&root.join("build.so")),
+            content_hash(r#"{"format":"x"}"#, &nodes),
+            content_hash(r#"{"format":"x"}"#, &root.join("missing")),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        // A build that is one file: its own SHA-256.
+        assert_eq!(file.as_deref(), Ok("5694d08a2e53ffcae0c3103e5ad6f6076abd960eb1f8a56577040bc1028f702b"));
+        // sha256(document + "\n" + "a/s.bin " + sha256("state") + "\n" + "a-b " + sha256("last") + "\n"): a folder's
+        // files before a name that sorts after it by bytes ('/' > '-'), as std::filesystem::path compares.
+        assert_eq!(hash.as_deref(), Ok("2b19be36274adebd24f10c4cd0ce06980696c556823e2baf30cc78bdba0e5ea9"));
+        // No nodes folder: the document alone.
+        assert_eq!(none.as_deref(), Ok("0bf6bb0b452cdbdb5cfe64da844842a73cfaf6bc6b888edf2af22318f0b1e66e"));
     }
 
     #[test]
@@ -825,6 +1080,14 @@ mod tests {
         let tags = |n: usize| PerformanceInfo { tags: (0..n).map(|i| i.to_string()).collect(), ..Default::default() };
         assert!(check_info(&tags(32)).is_ok());
         assert!(check_info(&tags(33)).is_err());
+        // A tag holds 64 bytes (UTF-8, as std::string::size counts), none empty and no NUL.
+        let tag = |t: &str| PerformanceInfo { tags: vec![t.to_owned()], ..Default::default() };
+        assert!(check_info(&tag(&"t".repeat(64))).is_ok());
+        assert!(check_info(&tag(&"t".repeat(65))).is_err());
+        assert!(check_info(&tag(&"\u{e9}".repeat(32))).is_ok());
+        assert!(check_info(&tag(&format!("{}t", "\u{e9}".repeat(32)))).is_err());
+        assert!(check_info(&tag("")).is_err());
+        assert!(check_info(&tag("a\0b")).is_err());
         assert!(check_info(&PerformanceInfo { name: "x".repeat(256), color: "#a0B1c2".into(), ..Default::default() }).is_ok());
         assert!(check_info(&PerformanceInfo { name: "x".repeat(257), ..Default::default() }).is_err());
         assert!(check_info(&PerformanceInfo { color: "#a0b1cg".into(), ..Default::default() }).is_err());

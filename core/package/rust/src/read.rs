@@ -16,18 +16,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MAX_CHUNKS: u64 = 262_144;
+/// The free room a package's files need beyond their bytes, as #645's install check has it: a block for each, and
+/// 64 MiB the system keeps to work in. `Selection::room` is compared against the bytes plus both.
+const ROOM_PER_FILE: u64 = 4096;
+const ROOM_MARGIN: u64 = 64 << 20;
 
-/// Which parts must be there: the build parts of one platform and the optional parts chosen.
+/// Which parts must be there: the build and app parts of one platform and the optional parts chosen.
 /// Every other part may be absent (an archive made for one device, a drive prepared for one, an
 /// export without examples); when its listing is there, it is read and checked whole all the same.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
-    /// The platform whose build parts must be there; None for none.
+    /// The platform whose build and app parts must be there; None for none.
     pub platform: Option<String>,
     /// The IDs of the optional library parts that must be there.
     pub optional: Vec<String>,
     /// Parts not needed, by listing SHA-256: those the device has already (RFC 0050, "Download behavior").
     pub skip: Vec<String>,
+    /// The bytes free where they are staged; None when not known. Refused before anything is staged when the
+    /// parts take more than this, their files' blocks and the margin included (the installers' free space check).
+    pub room: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -85,7 +92,7 @@ fn needed(part: &Part, s: &Selection) -> bool {
         return false;
     }
     match part.kind {
-        Kind::Build => s.platform.as_deref() == Some(part.platform.as_str()),
+        Kind::Build | Kind::App => s.platform.as_deref() == Some(part.platform.as_str()),
         Kind::Library if part.optional => s.optional.contains(&part.id),
         _ => true,
     }
@@ -97,6 +104,7 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         return Err(refused(format!("no optional part {id}")));
     }
     let mut chunks = 0u64;
+    let (mut files, mut installed, mut largest) = (0usize, 0u64, 0u64);
     let mut parts = Vec::new();
     // Every listing first, small, so that a malformed or oversized part is refused before any blob is fetched.
     let mut listings = Vec::new();
@@ -112,6 +120,10 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
                     part.platform,
                     part.builds.first().map(|b| b.path.as_str()).unwrap_or_default()
                 )),
+                Kind::App => refused(format!(
+                    "it has no {} part of the app {} though its manifest lists one: it may be the archive made for another device",
+                    part.platform, part.id
+                )),
                 _ => refused(format!("it does not have the {} part {}", part.kind.name(), describe(part))),
             });
         }
@@ -121,7 +133,17 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         if chunks > MAX_CHUNKS {
             return Err(refused("it has more than 262,144 chunks"));
         }
+        files += listing.files.len();
+        installed = installed.saturating_add(listing.installed());
+        largest = listing.packs.iter().map(|p| p.size).fold(largest, u64::max);
         listings.push(Some(listing));
+    }
+    // Before anything is staged: what it takes, each pack's scratch copy included, against the room free. Room for
+    // its bytes alone is not enough: each file rounds up to a block, and the system keeps some room to work in.
+    let need = installed.saturating_add(largest);
+    let need_room = need.saturating_add((files as u64).saturating_mul(ROOM_PER_FILE)).saturating_add(ROOM_MARGIN);
+    if let Some(room) = selection.room.filter(|r| need_room > *r) {
+        return Err(refused(format!("there is not room for it on this device: it needs {} MiB, {} MiB are free", need_room.div_ceil(1 << 20), room >> 20)));
     }
     for (part, listing) in manifest.parts.iter().zip(listings) {
         let Some(listing) = listing else {
@@ -131,6 +153,9 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
         let root = into.join(&part.listing);
         fs::create_dir(&root).map_err(|e| Error::io(e, &root))?;
         stage(c, &listing, &root, into)?;
+        if part.kind == Kind::App {
+            check_app_manifest(part, &root)?;
+        }
         parts.push(PartState::Read { listing, root });
     }
     let manifest_sha256 = crate::sha256(c.manifest());
@@ -207,7 +232,29 @@ fn check_part(part: &Part, listing: &Listing) -> Result<()> {
                 }
             }
         }
+        Kind::App => {
+            // The app's folder, its manifest at the root, whose digest is what the app's signatures are over.
+            if !listing.files.iter().any(|f| f.path == "app.json") {
+                return Err(refused(format!("a {} part of the app {} has no app.json at its root", part.platform, part.id)));
+            }
+            if listing.tree_digest() != part.sha256 {
+                return Err(refused(format!("a {} part of the app {} that is not what the manifest says", part.platform, part.id)));
+            }
+        }
         Kind::Assets | Kind::Licenses => {}
+    }
+    Ok(())
+}
+
+/// An app part's `app.json` names the ID and version the part is signed under: the shell runs an app under its
+/// app.json's ID (its data folder, the musician's choices), so a part signed as one app that says it is another is refused.
+fn check_app_manifest(part: &Part, root: &Path) -> Result<()> {
+    let file = root.join("app.json");
+    let small = fs::metadata(&file).map_err(|e| Error::io(e, &file))?.len() <= 256 * 1024;
+    let doc = if small { crate::json::parse(&fs::read(&file).map_err(|e| Error::io(e, &file))?, 64).ok() } else { None };
+    let field = |key: &str| doc.as_ref().and_then(|d| d.get(key)).and_then(crate::json::Value::as_str);
+    if field("id") != Some(part.id.as_str()) || field("appVersion") != Some(part.version.as_str()) {
+        return Err(refused(format!("the app {} {}'s app.json does not name that ID and version", part.id, part.version)));
     }
     Ok(())
 }

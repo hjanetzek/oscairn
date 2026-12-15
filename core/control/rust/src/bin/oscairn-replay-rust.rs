@@ -117,11 +117,11 @@ impl Replay {
         let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
         let mut silent = true;
         for _ in 0..blocks {
-            session.service();
+            session.service()?;
             if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
                 return Err("render failed".into());
             }
-            session.service();
+            session.service()?;
             for x in left.iter().chain(&right) {
                 silent = silent && x.abs() <= 1e-6;
                 for b in x.to_bits().to_le_bytes() {
@@ -310,6 +310,29 @@ impl Replay {
                     _ => return Err("replace FILE FROM TO, remove FILE".into()),
                 }
                 mark(format!("! {line}").as_bytes());
+            }
+            "asset-library" => {
+                // A library in the sound asset store's registry, as assets.register leaves one (replay.cpp's).
+                // As replay.cpp reads it: two words (`>>`, any run of C-locale white space between), then the rest.
+                let line = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
+                let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r');
+                let word = |s: &str| -> (String, String) {
+                    let s = s.trim_start_matches(space);
+                    let end = s.find(space).unwrap_or(s.len());
+                    (s.get(..end).unwrap_or_default().to_owned(), s.get(end..).unwrap_or_default().to_owned())
+                };
+                let (_, rest) = word(&line);
+                let (id, rest) = word(&rest);
+                let (fingerprint, rest) = word(&rest);
+                let name = rest.trim_start_matches(space);
+                if id.is_empty() || fingerprint.is_empty() || name.is_empty() {
+                    return Err("asset-library ID FINGERPRINT NAME".into());
+                }
+                let root = std::path::Path::new(self.fixtures.get("data").ok_or("no data folder")?).join("assets");
+                std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(root.join("libraries.tsv")).map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut file, format!("{id}\t{fingerprint}\t\t{name}\n").as_bytes()).map_err(|e| e.to_string())?;
+                mark(text);
             }
             _ => return Err("unknown host line".into()),
         }
