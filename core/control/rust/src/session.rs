@@ -1108,9 +1108,6 @@ impl Session {
         TransportState { playing: s.status_playing.load(SeqCst), tempo: s.status_tempo.load(SeqCst), beat: s.status_beat.load(SeqCst) }
     }
 
-    /// Session::note: a note from the built-in keys into the queue. False: the queue was full, and an emergency release
-    /// is on its way.
-    // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
     /// Session::controller: a MIDI control change from the built-in source, queued for the audio thread.
     // shortcut: no named MIDI inputs yet (`input`); they come with controller input.
     pub fn controller(&mut self, controller: i32, value: i32, channel: i32) -> Result<bool, String> {
@@ -1119,6 +1116,9 @@ impl Session {
         }
         Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), BUILT_IN_SOURCE))
     }
+    /// Session::note: a note from the built-in keys into the queue. False: the queue was full, and an emergency release
+    /// is on its way.
+    // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
     pub fn note(&mut self, on: bool, key: i32, velocity: f64, channel: i32) -> Result<bool, String> {
         if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("invalid note key, channel or velocity".into());
