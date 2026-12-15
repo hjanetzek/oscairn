@@ -324,7 +324,10 @@ fn control_graph(macros: &[Macro]) -> Option<&'static str> {
             path.pop();
         }
     }
-    macros.iter().zip(&tabled).any(|(m, &t)| m.source_node != 0 && t).then_some("a control a plugin's lane drives has a table curve below it")
+    if macros.iter().zip(&tabled).any(|(m, &t)| m.source_node != 0 && t) {
+        return Some("a control a plugin's lane drives has a table curve below it");
+    }
+    (super::super::controls::control_paths(macros) > super::super::controls::CONTROL_VISITS).then_some("a control reaches other controls by more than 4096 paths")
 }
 /// newId: a part, scene or control ID; the next one is the largest plus one.
 fn new_id(v: &Value) -> Result<u32, String> {

@@ -8,7 +8,7 @@ use super::repository::{self, Index, Revocations};
 use super::{data_home, write_atomically};
 use crate::json::{self, quote, Value};
 use oscairn_package::signing::key_id;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -119,6 +119,9 @@ fn read_small(file: &Path, limit: u64, depth: usize) -> Option<Value> {
     json::parse(&bytes)
 }
 
+/// files::maxAdded: the repositories a user may add, and repositories.json's that are read.
+pub const MAX_ADDED: usize = 256;
+
 /// repositories.json as it is; nothing known when it is missing, too large or damaged.
 pub fn read_known() -> Result<Known, String> {
     let mut out = Known::default();
@@ -136,8 +139,12 @@ pub fn read_known() -> Result<Known, String> {
     }
     for a in elements(doc.member("added")) {
         let r = Repository { address: str(a.member("address")), name: str(a.member("name")), key: str(a.member("key")), origin: "user".into(), enabled: true };
-        if !r.address.is_empty() && !key_id(&r.key).is_empty() {
+        // As addRepository takes them: a name of at most 256 bytes, and at most MAX_ADDED (listed's work stays bounded).
+        if !r.address.is_empty() && !key_id(&r.key).is_empty() && r.name.len() <= 256 {
             out.added.push(r);
+        }
+        if out.added.len() == MAX_ADDED {
+            break;
         }
     }
     for (address, v) in members(doc.member("enabled")) {
@@ -354,7 +361,8 @@ pub fn listed(mut out: Vec<Repository>, hide_official: bool) -> Result<Vec<Repos
     if let Some(first) = out.first_mut() {
         first.enabled = !hide_official;
     }
-    out.extend(known.added);
+    let mut addresses: HashSet<String> = out.iter().map(|r| r.address.clone()).collect();
+    out.extend(known.added.into_iter().filter(|r| addresses.insert(r.address.clone()))); // an address listed already is left out
     for r in &mut out {
         if let Some(&on) = known.enabled.get(&r.address) {
             r.enabled = on;
@@ -363,22 +371,19 @@ pub fn listed(mut out: Vec<Repository>, hide_official: bool) -> Result<Vec<Repos
     // C's isspace and tolower: ASCII only, \v included.
     let plain =
         |s: &str| -> Vec<u8> { s.bytes().filter(|c| !matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')).map(|c| c.to_ascii_lowercase()).collect() };
-    let mut i = 0;
-    while i < out.len() {
-        let mut j = 0;
-        while j < i {
-            let (Some(a), Some(b)) = (out.get(j), out.get(i)) else { break };
-            if plain(&a.name) == plain(&b.name) {
-                let tell = if a.key == b.key { b.address.clone() } else { format!("key {}", key_id(&b.key)) };
-                if let Some(b) = out.get_mut(i) {
-                    b.name += &format!(" ({tell})");
-                }
-                j = 0; // compared again from the first, as the new name may read like another's
-                continue;
-            }
-            j += 1;
+    // Again while the new name reads like an earlier one's. Each name looked up, not compared with every earlier one;
+    // names are at most 256 bytes, so a name grows only until it is longer than every other.
+    let mut first: HashMap<Vec<u8>, usize> = HashMap::new(); // the first repository by each name as it reads
+    for i in 0..out.len() {
+        let Some(mut b) = out.get(i).cloned() else { break };
+        while let Some(a) = first.get(&plain(&b.name)).and_then(|&j| out.get(j)) {
+            let tell = if a.key == b.key { b.address.clone() } else { format!("key {}", key_id(&b.key)) };
+            b.name += &format!(" ({tell})");
         }
-        i += 1;
+        first.insert(plain(&b.name), i);
+        if let Some(x) = out.get_mut(i) {
+            x.name = b.name;
+        }
     }
     Ok(out)
 }

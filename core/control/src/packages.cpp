@@ -60,7 +60,9 @@ Known readKnown(){
     const auto* added=detail::member(doc.get(),"added");
     if(added && added->type==json_type_array)for(auto* a=static_cast<const json_array_s*>(added->payload)->start;a;a=a->next){
         Control::Repository r{str(detail::member(a->value,"address")),str(detail::member(a->value,"name")),str(detail::member(a->value,"key")),"user"};
-        if(!r.address.empty() && !signing::keyId(r.key).empty())out.added.push_back(std::move(r));
+        // As addRepository takes them: a name of at most 256 bytes, and at most maxAdded (listed's work stays bounded).
+        if(!r.address.empty() && !signing::keyId(r.key).empty() && r.name.size()<=256)out.added.push_back(std::move(r));
+        if(out.added.size()==maxAdded)break;
     }
     const auto* enabled=detail::member(doc.get(),"enabled");
     if(enabled && enabled->type==json_type_object)for(auto* m=static_cast<const json_object_s*>(enabled->payload)->start;m;m=m->next)
@@ -363,14 +365,19 @@ std::vector<Control::Repository> files::listed(std::vector<Control::Repository> 
     Known known;
     {std::lock_guard lock(knownMutex);known=readKnown();}
     out.front().enabled=!hideOfficial;
-    out.insert(out.end(),known.added.begin(),known.added.end());
+    std::set<std::string> addresses;for(const auto& r:out)addresses.insert(r.address);
+    for(const auto& r:known.added)if(addresses.insert(r.address).second)out.push_back(r); // an address listed already is left out
     for(auto& r:out)if(const auto e=known.enabled.find(r.address);e!=known.enabled.end())r.enabled=e->second;
     // Names as everything shows them: one read like an earlier one's (a repository the user added
-    // calling itself "Oscairn", say) is told apart by its key, or by its address where the key is the same.
+    // calling itself "Oscairn", say) is told apart by its key, or by its address where the key is the same,
+    // again while the new name reads like an earlier one's. Each name looked up, not compared with every
+    // earlier one; names are at most 256 bytes, so a name grows only until it is longer than every other.
     auto plain=[](const std::string& s){std::string o;for(const char c:s)if(!std::isspace(static_cast<unsigned char>(c)))o+=char(std::tolower(static_cast<unsigned char>(c)));return o;};
-    for(size_t i=0;i<out.size();++i)for(size_t j=0;j<i;++j)if(plain(out[j].name)==plain(out[i].name)){
-        out[i].name+=" ("+(out[j].key==out[i].key?out[i].address:"key "+signing::keyId(out[i].key))+")";
-        j=size_t(-1); // compared again from the first, as the new name may read like another's
+    std::map<std::string,size_t> first; // the first repository by each name as it reads
+    for(size_t i=0;i<out.size();++i){
+        for(auto j=first.find(plain(out[i].name));j!=first.end();j=first.find(plain(out[i].name)))
+            out[i].name+=" ("+(out[j->second].key==out[i].key?out[i].address:"key "+signing::keyId(out[i].key))+")";
+        first.emplace(plain(out[i].name),i);
     }
     return out;
 }
@@ -393,6 +400,7 @@ void Session::addRepository(const Repository& in){
     std::lock_guard lock(knownMutex);
     auto known=readKnown();
     std::erase_if(known.added,[&](const auto& a){return a.address==r.address;});
+    if(known.added.size()>=maxAdded)throw std::invalid_argument("at most "+std::to_string(maxAdded)+" repositories can be added");
     known.added.push_back(r);
     known.enabled.erase(r.address);
     writeKnown(known);

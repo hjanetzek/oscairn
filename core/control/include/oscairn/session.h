@@ -501,6 +501,11 @@ namespace oscairn
         PartInput inputFor( const Part& part, const std::vector<AssignmentOverride>& assignments ) const;
         struct BusEntry { NodeId node = 0; uint32_t port = 0; double level = 1, pan = 0; bool mute = false; uint32_t split = 0, lane = 0; bool fader = false; std::vector<WireVia> via{}; double fixed = 1; bool fixedMute = false; std::vector<uint32_t> faders{}; }; // fader: passes an empty bus's fader; via: the empty buses on the way; fixed, fixedMute, faders: as Wire's
         std::vector<BusEntry> busEntries(uint32_t bus);
+        std::vector<BusEntry> busEntries(uint32_t bus, size_t& visits);
+        static constexpr size_t busVisits = 256; // the buses one busEntries visits at most, over all its ways (#697)
+        // The most buses one busEntries visits from a bus (each as often as ways reach it), counted up to busVisits + 1:
+        // edits and documents past busVisits are refused, so busEntries never stops short.
+        static size_t busWays(const std::vector<Part>& parts);
         bool splitNode(NodeId node, bool modes = false) const; // a split's Split or Join node, or a ports split's plugin; modes: only those its kind sets the modes of
         bool heard(const Part& part);            // not silenced by another part's solo
         void meter();                            // service(): updates the meters from the graph's peaks
@@ -753,6 +758,13 @@ namespace oscairn
         using MacroCurrent = std::function<std::optional<double>(const MacroTarget&)>;
         using MacroApply = std::function<void(const MacroTarget&, double)>;
         static void drive(std::vector<Macro>& macros, std::map<Destination, double>& written, uint32_t mappingScene, uint32_t id, double value, const MacroCurrent& current, const MacroApply& apply, const MacroApply& modulate = {});
+        static void drive(std::vector<Macro>& macros, std::map<Destination, double>& written, uint32_t mappingScene, uint32_t id, double value, const MacroCurrent& current, const MacroApply& apply, const MacroApply& modulate, size_t& visits);
+        // The controls one drive, or one lane's flattening, visits at most: their paths, not their count, are the
+        // work, and a hostile document's controls may share many (#697).
+        static constexpr size_t controlVisits = 4096;
+        // The most controls one drive visits (each as often as paths reach it), counted up to controlVisits + 1: edits and
+        // documents past controlVisits are refused, so a drive or a lane's flattening never stops short.
+        static size_t controlPaths(const std::vector<Macro>& macros);
         static Sum contributions(const std::vector<Macro>& macros, uint32_t mappingScene, const MacroTarget& t, uint32_t macro, double value);
         static void setBase(std::vector<Macro>& macros, const MacroTarget& t, double base);
         // Played by the controller input: a control, and a part's fader; live: write the live

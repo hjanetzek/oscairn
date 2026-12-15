@@ -1276,20 +1276,28 @@ impl Session {
             }
         }
         // A control the scene moves drives its targets: each must play live too.
-        fn live(s: &Session, id: u32, depth: u32) -> bool {
-            s.controls.list.iter().find(|m| m.id == id).is_none_or(|m| {
+        // Each control worked out once, so many paths through the same controls take no longer than their targets.
+        fn live(s: &Session, id: u32, known: &mut BTreeMap<u32, bool>) -> bool {
+            if let Some(&k) = known.get(&id) {
+                return k;
+            }
+            known.insert(id, false); // while being worked out: a loop plays no control live
+            let all = s.controls.list.iter().find(|m| m.id == id).is_none_or(|m| {
                 m.targets.iter().all(|t| match t.kind {
                     TargetKind::Parameter | TargetKind::Morph => true,
-                    TargetKind::Macro => depth < 64 && live(s, t.macro_id, depth + 1),
+                    TargetKind::Macro => live(s, t.macro_id, known),
                     TargetKind::SendLevel => false, // shortcut: no sends yet (liveSend)
                     _ => s.fader_slots.contains_key(&t.part),
                 })
-            })
+            });
+            known.insert(id, all);
+            all
         }
+        let mut known = BTreeMap::new();
         if has(PARAMETERS) {
             for &(id, value) in &s.macros {
                 for m in self.controls.list.iter().filter(|m| m.id == id) {
-                    if m.value != value && !m.targets.iter().any(|t| t.kind == TargetKind::Morph) && !live(self, id, 0) {
+                    if m.value != value && !m.targets.iter().any(|t| t.kind == TargetKind::Morph) && !live(self, id, &mut known) {
                         return false;
                     }
                 }
