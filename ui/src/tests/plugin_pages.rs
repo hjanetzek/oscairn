@@ -73,3 +73,29 @@ fn picture(name: &str, params: &serde_json::Value, file: &str, page: i32, text: 
     s.frame();
     png(&s, &format!("plugin-pages-{name}-fantom"));
 }
+
+// A knob too narrow for its name and value side by side (twelve to a row at the FANTOM's size, as oscairn/effects' pages
+// can be) says its value under the knob: "0.80" is read, not cut to "0...". The page drawn with every value "0.80" and
+// then "0.90" differs in each tile; values cut after their first digit would draw the same.
+#[test]
+fn a_knobs_value_beside_a_short_name_is_not_cut() {
+    let names = ["Mix", "Time", "Fdbk", "Tone", "Size", "Damp", "Rate", "Depth", "Wet", "Dry", "Lo", "Hi"];
+    let params: Vec<serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| json!({"id": k + 1, "name": n, "module": n, "field": "", "index": 0, "minimum": 0.0, "maximum": 1.0, "defaultValue": 0.5, "stepped": false, "flags": 0, "widget": "auto", "priority": 0, "group": 0}))
+        .collect();
+    let elements: Vec<serde_json::Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| json!({"element": "knob", "parameter": {"module": n, "field": "", "index": 0}, "place": {"x": k, "y": 0, "w": 1, "h": 2}}))
+        .collect();
+    let layout = json!({"format": "oscairn.layout", "version": 1, "screen": {"mode": "full", "min": {"width": 640, "height": 360}, "grid": {"columns": 12, "rows": 8}},
+        "pages": [{"id": "main", "title": "Main", "elements": elements}]})
+    .to_string();
+    let list = json!({ "parameters": params });
+    let shown = |text: &'static str| open_with(&list, vec![layout.clone()], FANTOM, true, &move |_, _| text.into()).0;
+    let (a, b) = (shown("0.80"), shown("0.90"));
+    png(&a, "plugin-pages-knob-values-fantom");
+    assert!(differ(&a, &b) >= 12 * 8, "every knob's value is drawn whole: {} pixels differ", differ(&a, &b));
+}
