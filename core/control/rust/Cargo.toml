@@ -13,9 +13,16 @@ oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
 # DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
 regex = { version = "1", default-features = false, features = ["std"] }
-# The package crate's platform name, and SHA-256 as it hashes files (a saved Performance's content hash and its builds' digests).
+# JSON as the C++ reads it (src/json.rs moved there) and the layout reader, shared with the UI workspace.
+oscairn-layout = { path = "../../layout/rust" }
+# Ed25519, key IDs and signed messages as the package reader has them (src/files/signing.rs).
 oscairn-package = { path = "../../package/rust" }
+# SHA-256 of a document and its nodes for an item's content hash (src/files/info.rs), as the package reader has it.
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
+# Raw inflate for a repository's gzip index (src/files/repository.rs), at the version the package reader has.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+# The library's index, index.sqlite (src/files/library.rs): SQLite built inside the crate (RFC 0049, "Replacements").
+rusqlite = { version = "0.38", features = ["bundled"] }
 
 # The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
 [target.'cfg(unix)'.dependencies]
@@ -24,7 +31,7 @@ libc = "0.2"
 # Windows: AF_UNIX sockets as std's Unix ones, and the endpoint's DACL, at the versions the UI's lock has (ui/Cargo.toml).
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [lints.rust]
 unsafe_code = "deny"

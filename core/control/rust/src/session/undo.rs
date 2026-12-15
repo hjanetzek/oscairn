@@ -5,13 +5,13 @@
 //! held by the steps, so it comes back with its state. Parameter values set through the control interface are steps of
 //! their own.
 //!
-//! shortcut: the model has only the sections the Rust Session has so far (parts, wires, pads, nodes). Scenes, the
-//! untouched list, controls (macros), assignments, unlinked and momentary controls, parameter mappings, off plugins,
-//! the key, the master, node roles, poly aftertouch and `input.controls` join it with their sections, as do Quiet and
-//! Together (scenes, controls, Sounds) and markEdited (parts from Sounds).
+//! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
+//! controls, pads, the master, parameter mappings, nodes, off modes). Assignments, unlinked and momentary controls, off plugins, the key, node roles, poly aftertouch and `input.controls` join it with their sections, as do Together
+//! (controls, Sounds) and markEdited (parts from Sounds).
 
-use super::{Part, PadMap, Session, Wire, WireKind, WireOwner};
-use oscairn_engine_core::graph::Hosted;
+use super::controls::{same_macros, Macro};
+use super::{OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,8 +27,14 @@ const MERGE_WINDOW: Duration = Duration::from_millis(1500);
 pub(super) struct Model {
     parts: Vec<Part>,
     wires: Vec<Wire>,
+    scenes: Vec<Scene>,
+    untouched: Vec<(u32, u32)>,
+    macros: Vec<Macro>,
     pads: PadMap,
+    mappings: Vec<Mapping>,
+    master: (f64, f64),
     nodes: BTreeMap<u32, (String, Hosted)>,
+    off_modes: BTreeMap<u32, OffMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +83,7 @@ fn same_nodes(a: &BTreeMap<u32, (String, Hosted)>, b: &BTreeMap<u32, (String, Ho
 
 /// The change from `from` to `to` applied onto `now`, entity by entity (by ID), keeping `to`'s order for an entity put
 /// back. `assign(now, from, to)` changes an entity that is there now (from: its version before, none if the step added it).
-fn patch<T: Clone, K: Ord + Copy>(
+pub(super) fn patch<T: Clone, K: Ord + Copy>(
     now: &mut Vec<T>,
     from: &[T],
     to: &[T],
@@ -112,7 +118,18 @@ impl Session {
     /// Session::model: what an edit can change now.
     pub(super) fn model(&self) -> Model {
         let nodes = self.nodes.iter().filter_map(|(&id, name)| Some((id, (name.clone(), self.graph.node(id)?.clone())))).collect();
-        Model { parts: self.parts.clone(), wires: self.wires.clone(), pads: self.pads, nodes }
+        Model {
+            parts: self.parts.clone(),
+            wires: self.wires.clone(),
+            scenes: self.scenes.list.clone(),
+            untouched: self.scenes.untouched.clone(),
+            macros: self.controls.list.clone(),
+            pads: self.pads,
+            mappings: self.graph.mappings(),
+            master: (self.master_level, self.master_pan),
+            nodes,
+            off_modes: self.off_modes.clone(),
+        }
     }
 
     /// Session::record: a step for what changed since the baseline.
@@ -125,8 +142,14 @@ impl Session {
         let same = b.parts == now.parts
             && user_wires(&b.wires) == user_wires(&now.wires)
             && part_wires(&b.wires) == part_wires(&now.wires)
+            && b.scenes == now.scenes
+            && b.untouched == now.untouched
+            && same_macros(&b.macros, &now.macros)
             && b.pads == now.pads
-            && same_nodes(&b.nodes, &now.nodes);
+            && b.mappings == now.mappings
+            && b.master == now.master
+            && same_nodes(&b.nodes, &now.nodes)
+            && b.off_modes == now.off_modes;
         if !same {
             let (label, key) = summarize(&b, &now);
             let mut step = Step::new(label, key);
@@ -362,27 +385,37 @@ impl Session {
             self.nodes.insert(id, t.0.clone());
         }
         // shortcut: no off plugins yet (disabled_, enable); they come with graph.enable.
+        if from.off_modes != to.off_modes {
+            self.off_modes = to.off_modes.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, &m)| (n, m)).collect();
+        }
 
         // A part changes only in what the step changed: undoing a rename keeps a level a scene set since.
-        patch(&mut self.parts, &from.parts, &to.parts, |p| p.id, |a, b| a == b, |n, f, t| {
-            let Some(f) = f else {
-                *n = t.clone();
-                return;
-            };
-            fn field<T: PartialEq + Clone>(now: &mut T, before: &T, after: &T) {
-                if before != after {
-                    *now = after.clone();
+        patch(
+            &mut self.parts,
+            &from.parts,
+            &to.parts,
+            |p| p.id,
+            |a, b| a == b,
+            |n, f, t| {
+                let Some(f) = f else {
+                    *n = t.clone();
+                    return;
+                };
+                fn field<T: PartialEq + Clone>(now: &mut T, before: &T, after: &T) {
+                    if before != after {
+                        *now = after.clone();
+                    }
                 }
-            }
-            field(&mut n.name, &f.name, &t.name);
-            field(&mut n.input, &f.input, &t.input);
-            field(&mut n.chain, &f.chain, &t.chain);
-            field(&mut n.output, &f.output, &t.output);
-            field(&mut n.level, &f.level, &t.level);
-            field(&mut n.pan, &f.pan, &t.pan);
-            field(&mut n.mute, &f.mute, &t.mute);
-            field(&mut n.solo, &f.solo, &t.solo);
-        });
+                field(&mut n.name, &f.name, &t.name);
+                field(&mut n.input, &f.input, &t.input);
+                field(&mut n.chain, &f.chain, &t.chain);
+                field(&mut n.output, &f.output, &t.output);
+                field(&mut n.level, &f.level, &t.level);
+                field(&mut n.pan, &f.pan, &t.pan);
+                field(&mut n.mute, &f.mute, &t.mute);
+                field(&mut n.solo, &f.solo, &t.solo);
+            },
+        );
         // User wires by ID; a part's own wires are rebuilt from it, keeping a changed Mix.
         let mut rebuilt = user_wires(&self.wires);
         patch(&mut rebuilt, &user_wires(&from.wires), &user_wires(&to.wires), |w| w.id, |a, b| a == b, |n, _, t| *n = t.clone());
@@ -401,8 +434,28 @@ impl Session {
         self.wires = rebuilt;
         self.next_wire = self.wires.iter().map(|w| w.id + 1).fold(self.next_wire, u32::max);
 
+        patch(&mut self.scenes.list, &from.scenes, &to.scenes, |s| s.id, |a, b| a == b, |n, _, t| n.clone_from(t));
+        self.scenes.forget_gone(); // a scene the step took away is not the selected one, as when it is removed
+        if from.untouched != to.untouched {
+            self.scenes.untouched.clone_from(&to.untouched);
+        }
+        self.patch_controls(&from.macros, &to.macros);
         if from.pads != to.pads {
             self.pads = to.pads; // shortcut: no pads.play yet, so no held pads to forget (heldPads_)
+        }
+        if from.master != to.master {
+            (self.master_level, self.master_pan) = to.master;
+        }
+        if from.mappings != to.mappings {
+            for m in self.graph.mappings() {
+                self.graph.unmap_param_target(m.source, m.lane);
+            }
+            for m in &to.mappings {
+                if !(self.graph.contains(m.source) && self.graph.contains(m.target)) {
+                    continue;
+                }
+                self.graph.map_param_target(m.source, m.lane, m.target, m.param).map_err(|r| r.0.to_owned())?;
+            }
         }
         self.next_part = self.parts.iter().map(|p| p.id + 1).fold(self.next_part, u32::max);
 
@@ -494,8 +547,39 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
         }
         return plain("Mix".to_owned());
     }
+    if a.scenes != b.scenes {
+        if a.scenes.len() < b.scenes.len() {
+            return plain(format!("Add scene {}", b.scenes.last().map_or("", |s| s.name.as_str())));
+        }
+        if a.scenes.len() > b.scenes.len() {
+            return plain("Remove a scene".to_owned());
+        }
+        if let Some((_, s)) = a.scenes.iter().zip(&b.scenes).find(|(x, y)| x != y) {
+            return plain(format!("Scene {}", s.name));
+        }
+    }
+    if a.untouched != b.untouched {
+        return plain("What scenes leave alone".to_owned());
+    }
+    if !same_macros(&a.macros, &b.macros) {
+        if a.macros.len() < b.macros.len() {
+            return plain(format!("Add control {}", b.macros.last().map_or("", |m| m.name.as_str())));
+        }
+        if a.macros.len() > b.macros.len() {
+            return plain("Remove a control".to_owned());
+        }
+        if let Some((_, m)) = a.macros.iter().zip(&b.macros).find(|(x, y)| !super::controls::same_macro(x, y)) {
+            return (format!("Control {}", m.name), format!("macro:{}", m.id));
+        }
+    }
     if a.pads != b.pads {
         return ("Pads".to_owned(), "pads".to_owned());
+    }
+    if a.master != b.master {
+        return ("Master".to_owned(), "master".to_owned());
+    }
+    if a.off_modes != b.off_modes {
+        return plain("Node off mode".to_owned());
     }
     plain("Parameter mapping".to_owned())
 }

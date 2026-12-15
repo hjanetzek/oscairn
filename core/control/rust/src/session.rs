@@ -20,11 +20,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
+mod controls;
 mod parts;
 mod performance;
+mod scenes;
 mod undo;
+pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
 pub use parts::{functions_from, pedals_from, pedals_json, DeviceRule, InputKind, NoteZone, Part, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS, SPLIT_MARK};
+pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
@@ -282,6 +286,8 @@ pub struct Session {
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
+    // Each node's stored mode when off (graph.offMode, issue 477); absent: the default where it is placed (off_mode).
+    off_modes: BTreeMap<u32, OffMode>,
     // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
@@ -291,12 +297,44 @@ pub struct Session {
     grouping: u32,
     grouped: Vec<undo::ParameterChange>,
     group_label: String,
+    // Scenes (scenes.rs), the master's level and pan, and edits since the last commit that live gains already play.
+    scenes: scenes::Scenes,
+    master_level: f64,
+    master_pan: f64,
+    live_edit: bool,
+    live_mute: bool,
+    // Until the wires first compile, the master is baked into routes (staticMaster_): moving it compiles them.
+    static_master: bool,
+    // Controls (controls.rs), and whether the next commit is played (a control moved): its gains ramp.
+    controls: controls::Controls,
+    ramp_gains: bool,
     // The save state (Session::serial_, floor_, saved_): each step's serial, the state with no step left to undo, and
     // the state last saved (u64::MAX: none, since its info changed).
     serial: u64,
     floor: u64,
     saved: u64,
     performance: performance::State,
+}
+
+/// What an off plugin does (parts.h's OffMode, issue 477).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffMode {
+    BypassTrails,
+    BypassNoTrails,
+    Silent,
+}
+
+impl OffMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            OffMode::BypassTrails => "bypassTrails",
+            OffMode::BypassNoTrails => "bypassNoTrails",
+            OffMode::Silent => "silent",
+        }
+    }
+    pub fn named(name: &str) -> Option<OffMode> {
+        [OffMode::BypassTrails, OffMode::BypassNoTrails, OffMode::Silent].into_iter().find(|m| m.name() == name)
+    }
 }
 
 /// The audio thread's Session.
@@ -440,6 +478,7 @@ impl Session {
             info_revision: 0,
             info_reserved: 0,
             pads: PadMap::default(),
+            off_modes: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
@@ -448,6 +487,14 @@ impl Session {
             grouping: 0,
             grouped: Vec::new(),
             group_label: String::new(),
+            static_master: true,
+            controls: controls::Controls::default(),
+            ramp_gains: false,
+            scenes: scenes::Scenes::default(),
+            master_level: 1.0,
+            master_pan: 0.0,
+            live_edit: false,
+            live_mute: false,
             serial: 0,
             floor: 0,
             saved: 0,
@@ -507,6 +554,7 @@ impl Session {
     fn drop_node(&mut self, node: u32) {
         self.graph.remove(node);
         self.nodes.remove(&node);
+        self.off_modes.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);
@@ -514,6 +562,7 @@ impl Session {
         self.command_count -= gone;
         self.pending.retain(|(n, _), _| *n != node);
         self.observed.retain(|(n, _), _| *n != node);
+        self.scenes.untouched.retain(|at| at.0 != node);
     }
 
     /// Session::editWires: an edit of the parts and wires compiled into the graph; one that fails leaves them as they were.
@@ -631,7 +680,7 @@ impl Session {
 
     /// Session::remove: a node and its wires, and out of every part's chain; with `reconnect`, each user wire into it
     /// joined to each user wire of the same kind out.
-    // shortcut: no splits, macros or scenes yet to take the node out of; they come with their sections.
+    // shortcut: no splits yet to take the node out of; they come with their section.
     pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
         if !self.graph.contains(node) {
             return Err("unknown node".into());
@@ -656,6 +705,37 @@ impl Session {
             for p in &mut s.parts {
                 p.chain.retain(|&n| n != node);
             }
+            s.build_parts()?;
+            s.forget_node_controls(node)?;
+            s.scenes.forget_node(node);
+            Ok(())
+        })
+    }
+
+    /// Session::offMode: the mode a node is off with, its own or the default where it is placed (issue 477): Silent in no
+    /// part (a user wire branch), BypassTrails in a part's chain.
+    // shortcut: no split lanes or buses yet, whose plugins default to Silent; they come with their sections.
+    pub fn off_mode(&self, node: u32) -> OffMode {
+        if let Some(&mode) = self.off_modes.get(&node) {
+            return mode;
+        }
+        if self.parts.iter().any(|p| p.chain.contains(&node)) {
+            OffMode::BypassTrails
+        } else {
+            OffMode::Silent
+        }
+    }
+
+    /// Session::setNodeOffMode: an edit, staged; scenes leave it alone.
+    pub fn set_node_off_mode(&mut self, node: u32, mode: OffMode) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        if self.off_modes.contains_key(&node) && self.off_mode(node) == mode {
+            return Ok(());
+        }
+        self.edit_wires(|s| {
+            s.off_modes.insert(node, mode);
             s.build_parts()
         })
     }
@@ -697,12 +777,22 @@ impl Session {
     }
 
     /// Session::commit: the staged graph compiled and handed to the audio thread; clients read the graph again.
-    // shortcut: no controls, live-only edits or modulation yet; they come with their sections.
+    /// Only levels and mutes changed since the last commit: their live gains have them already.
+    /// A control driven by a lane follows the tree as it is now (RFC 0011's flattening).
     pub fn commit(&mut self) -> Result<(), String> {
-        self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+        let controls = self.stage_controls();
+        let live = std::mem::take(&mut self.live_edit) && !self.staged && !controls;
+        let mute = std::mem::take(&mut self.live_mute);
+        if !live {
+            self.graph.commit(std::mem::take(&mut self.ramp_gains)).map_err(|r| r.0.to_owned())?;
+        }
         self.staged = false;
-        self.revision += 1;
-        self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        self.sync_modulation(); // after the plan, so a new plugin has it from its first block
+                                // Levels moved live reach clients as values, with no graph to read again; a mute changes what the views show.
+        if !live || mute {
+            self.revision += 1;
+            self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        }
         self.record(); // the edits up to a commit are one step
         Ok(())
     }
@@ -717,15 +807,18 @@ impl Session {
 
     /// Session::service, the control tick: plans let go freed, each plugin's main-thread work, what the plugins said of
     /// their parameters published, and the values waiting sent.
-    // shortcut: no controllers, recorder, residents, scenes, fades, retiring sounds, meters, measurements or worker
-    // failures yet; each comes with its section.
-    pub fn service(&mut self) {
+    /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
+    /// once and goes on (AudioEngine::contained), and the next tick starts again.
+    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters, measurements or worker failures
+    // yet; each comes with its section.
+    pub fn service(&mut self) -> Result<(), String> {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         if !self.staged {
-            self.record(); // changes that need no commit (pads) are steps too
+            self.record(); // changes that need no commit (scenes, pads) are steps too
         }
+        self.advance_scenes()?;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
@@ -778,6 +871,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        Ok(())
     }
 
     /// The parameter values and gestures waiting, to their plugins: what each takes now (Session::sendParameters).
@@ -871,6 +965,10 @@ impl Session {
     /// Session::applyParameter: clamped to its range and stepped, then queued; not an edit. False: the queue is full.
     /// Also the value applied.
     fn apply_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<(bool, f64), String> {
+        self.apply_value(node, param, value, true)
+    }
+    /// applyParameter with `bounded`: false takes a value past the pending commands' limit.
+    fn apply_value(&mut self, node: u32, param: u32, value: f64, bounded: bool) -> Result<(bool, f64), String> {
         let p = self.find_parameter(node, param)?;
         if !value.is_finite() || p.flags & CLAP_PARAM_IS_READONLY != 0 {
             return Err("parameter value must be finite and parameter writable".into());
@@ -879,7 +977,7 @@ impl Session {
         if p.flags & CLAP_PARAM_IS_STEPPED != 0 {
             value = value.trunc();
         }
-        Ok((self.queue(node, param, ChangeKind::Value, value, true), value))
+        Ok((self.queue(node, param, ChangeKind::Value, value, bounded), value))
     }
     /// Session::parameterGesture: a gesture's start or end, queued with the values.
     pub fn parameter_gesture(&mut self, node: u32, param: u32, begin: bool) -> Result<bool, String> {

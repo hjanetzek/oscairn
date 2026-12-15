@@ -21,9 +21,9 @@ fn kept_instance_and_ring_out() -> Result<(), String> {
     let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
     let mut render = |session: &mut Session, blocks: u32| {
         for _ in 0..blocks {
-            session.service();
+            assert!(session.service().is_ok());
             audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
-            session.service();
+            assert!(session.service().is_ok());
         }
     };
     let node = session.add("synth", &path, "")?;

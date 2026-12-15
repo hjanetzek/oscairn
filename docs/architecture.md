@@ -938,8 +938,9 @@ neither has to move with the other:
   alone suffice only when the destination already has those exact assets. When a plugin
   cannot enumerate its dependencies, include its complete permitted library or report the
   gap; the host cannot infer hidden file references from an opaque preset.
-- **The host gives plugins their samples.** Plugins run sandboxed, so a sampler does not read
-  arbitrary files: it asks the host for an asset by ID and gets it read-only, memory-mapped
+- **The host gives plugins their samples.** Once plugins run sandboxed (not yet, see
+  [#648](https://github.com/oscairn/oscairn/issues/648)), a sampler cannot read arbitrary
+  files: it asks the host for an asset by ID and gets it read-only, memory-mapped
   from the store. Cooperating instances can share immutable mappings and stream large
   samples; private decoded/processed buffers remain separately budgeted. Complete asset
   declarations let the host collect what a Sound needs for export/sync. This planned
@@ -1000,9 +1001,13 @@ share them, and not be able to break each other or the host.
   audio thread, meeting deadlines, state that saves and loads) before a plugin is installed
   or published.
 - **Isolation:** each plugin has its own data folder; versions install side by side; plugins
-  run in sandboxed worker processes with no network unless granted, memory and CPU limits,
-  and a deadline watchdog, so a plugin that crashes or hangs is recovered on its own and cannot take down
-  the host or other plugins (see engine recovery).
+  run in worker processes with memory and CPU limits and a deadline watchdog, so a plugin
+  that crashes or hangs is recovered on its own and does not take down the host or other
+  plugins (see engine recovery). The engine treats what a worker sends it as untrusted.
+  Workers are not sandboxed yet: they run as the engine's user (root on the devices) with
+  its file and network access, and LV2 plugins run inside the engine. Running them
+  unprivileged and sandboxed, with no network unless granted, is
+  [#648](https://github.com/oscairn/oscairn/issues/648).
 - **Distribution:** a package carries available target builds, licenses/notices and exact
   source/build provenance where available. First-party packages ship source/build recipes;
   third-party redistributions preserve their applicable source and notice requirements.

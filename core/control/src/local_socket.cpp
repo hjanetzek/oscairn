@@ -93,11 +93,27 @@ namespace oscairn
         constexpr double appRate=500,appBurst=500;           // requests a second, and what it may spend at once
         constexpr double costlyRate=4,costlyBurst=16;        // expensive requests (below)
         constexpr uint64_t appFlood=3000000000,appFloodGap=1000000000; // ns: refused this long, a refusal each within a gap of the last
-        const std::set<std::string> costly{"graph.commit","graph.add","graph.replace","sounds.prepare","parts.loadSound","parts.fromSound","state.save",
-            "library.install","library.uninstall","library.save","library.load","library.delete","library.copy","library.edit","library.rescan","library.export","library.exportLibrary",
-            "library.addFolder","library.removeFolder","setlists.save","performance.save","performance.load","performance.reload","performance.prepare","performance.import","performance.export",
-            "assets.import","assets.register","assets.uninstall","plugins.addBuild","record.export","versions.move","packages.install","packages.uninstall",
-            "parts.saveSound","parts.useVersion"};
+        // What an app may ask at the full rate: reading what is in memory, playing, values, meters and the apps relay (bounded
+        // apart, below). Every other method is expensive (plugins loaded or opened, files read or written on every call, the
+        // graph built again, a snapshot taken), so a method added later is held until it is listed here.
+        const std::set<std::string,std::less<>> cheapMethods{
+            "session.hello","session.status","subscribe","unsubscribe","hardware.capabilities",
+            "apps.connect","apps.request","apps.answer","apps.pong","apps.front","memory.reserve","memory.unreserve",
+            "notes.send","notes.controller","notes.panic","transport.set","transport.get","scenes.select","controls.set","pads.play","pads.pressure",
+            "graph.get","params.list","params.get","params.text","params.set","params.gesture","pads.get","pads.set","input.get","input.set",
+            "assignments.get","assignments.controls","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp",
+            "harmony.get","harmony.set","parts.meters","wires.meters","sounds.get","sounds.discard","effects.resources","state.info","window.info",
+            "properties.list","properties.get","properties.request","edit.history","settings.keepTempo",
+            "graph.remove","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.enable","graph.role","master.set", // staged until graph.commit, or a value
+            "parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","parts.midiOut","parts.lane",
+            "wires.enable","wires.mix","wires.zones",
+            "scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched",
+            "controls.add","controls.remove","controls.name","controls.targets","controls.source",
+            "library.types","library.folders","library.libraries","performance.info",
+            "audition.get","record.get","record.takes","record.storage","record.exportJob","record.exportCancel","assets.libraries","versions.job",
+            "controllers.get","controllers.view","controllers.inputs","panel.lamps",
+            "packages.job","packages.preinstalled",
+            "memory.state","memory.lock","memory.unlock","engine.timing"};
         const std::set<std::string> duringLoad{"session.status","parts.meters","wires.meters","notes.send","notes.panic","subscribe","unsubscribe"};
     }
 
@@ -117,13 +133,30 @@ namespace oscairn
             Stream stream; JsonRpc rpc; uint64_t id;
             std::string app; bool main=false; uint64_t host=0;
             uint32_t pings=0,answered=0; uint64_t silentSince=0; // a ping unanswered since then, or 0
-            std::vector<std::string> notices; // relayed to it, sent with its notifications
+            std::vector<std::pair<std::string,std::string>> notices; // relayed to it, sent with its notifications, each with the app it came from (empty: none)
+            struct Relayed{uint64_t end;std::string app;size_t bytes;};
+            std::deque<Relayed> relayed; // apps' lines queued on its stream, by where they end, until written
             // apps.connect's: a copy of the other end, held until this connection speaks (see connect).
             local::Socket kept=local::none; uint64_t keptSince=0; bool spoke=false;
             bool held=false; // a line the helper may not answer waits, with the rest after it, for the control thread
             Peer(local::Socket fd,Control& c,uint64_t n):stream(fd),rpc(c),id(n){}
             ~Peer(){local::closeSocket(kept);}
-            void notice(std::string_view method,const std::string& params){notices.push_back("{\"jsonrpc\":\"2.0\",\"method\":"+quote(method)+",\"params\":"+params+'}');}
+            void notice(std::string_view method,const std::string& params,const std::string& from={}){notices.emplace_back("{\"jsonrpc\":\"2.0\",\"method\":"+quote(method)+",\"params\":"+params+'}',from);}
+            void queueNotices()
+            {
+                if(!stream.eof)for(const auto& [n,from]:notices){stream.queue(n);if(!from.empty())relayed.push_back({stream.total,from,n.size()+1});}
+                notices.clear();
+            }
+            // What an app's relayed lines hold of this connection's queue, not yet written.
+            size_t relayedFor(const std::string& app)
+            {
+                const auto written=stream.total-(stream.output.size()-stream.sent);
+                while(!relayed.empty() && relayed.front().end<=written)relayed.pop_front();
+                size_t n=0;
+                for(const auto& r:relayed)n+=r.app==app?r.bytes:0;
+                for(const auto& [text,from]:notices)n+=from==app?text.size()+1:0;
+                return n;
+            }
         };
         struct Budget{double all=appBurst,costly=costlyBurst;uint64_t at=0,floodSince=0,floodLast=0;};
         std::map<std::string,Budget> budgets; // by app id, under transport; an entry per app that ever spoke (apps.connect names are checked and few)
@@ -151,6 +184,20 @@ namespace oscairn
                 for(auto* list:{&s.peers,&s.joining})for(auto& p:*list)if(&p->rpc==&rpc)return *p;
                 throw std::logic_error("apps: an adapter without its connection");
             }
+            // What an app relays to its host (requests, answers) waits in the host's queue only to the app's share: half the queue
+            // split among the host's apps, or one line when it has none waiting, and never past three quarters of the queue in all.
+            // So relaying never fills the host's queue (a full queue closes a connection, and the host's stops all its apps), and one
+            // app's lines never get another app refused; the app is refused instead, and what it sent did not go.
+            void room(Peer& to,const std::string& app,size_t bytes)
+            {
+                std::set<std::string> apps{app};
+                for(auto* list:{&s.peers,&s.joining})for(auto& p:*list)if(p->main && p->host==to.id && p->stream.open())apps.insert(p->app);
+                size_t queued=to.stream.output.size()-to.stream.sent+bytes;
+                for(const auto& n:to.notices)queued+=n.first.size()+1;
+                const auto held=to.relayedFor(app);
+                if((held && held+bytes>maxQueuedBytes/2/apps.size()) || queued>maxQueuedBytes/4*3)
+                    throw std::invalid_argument("The app's host is not reading; this did not run");
+            }
             Peer* find(const std::function<bool(const Peer&)>& match)
             {
                 Peer* found=nullptr; // the newest: an app restarted replaces its last connection
@@ -172,9 +219,10 @@ namespace oscairn
                 if(!from.app.empty() && app!=from.app)throw std::invalid_argument("An app asks for connections for itself only");
                 if(!from.app.empty() && permissions)throw std::invalid_argument("An app's connections keep its own permissions");
                 if(s.passing!=local::none)throw std::invalid_argument("One connection per request");
-                size_t apps=0;
-                for(auto* list:{&s.peers,&s.joining})for(auto& p:*list)apps+=!p->app.empty();
+                size_t apps=0,its=0;
+                for(auto* list:{&s.peers,&s.joining})for(auto& p:*list){apps+=!p->app.empty();its+=p->app==app && p->stream.open() && !p->stream.eof;}
                 if(apps>=maxAppClients)throw std::invalid_argument("Too many app connections");
+                if(its>=maxConnectionsPerApp)throw std::invalid_argument("Too many connections for this app"); // one app never takes every app's
                 int fds[2];
                 if(::socketpair(AF_UNIX,SOCK_STREAM,0,fds)<0)throw std::invalid_argument(std::string("Cannot make a connection: ")+std::strerror(errno));
                 if(const int flags=::fcntl(fds[1],F_GETFD);flags>=0)::fcntl(fds[1],F_SETFD,flags|FD_CLOEXEC);
@@ -188,8 +236,9 @@ namespace oscairn
                 peer->kept=::fcntl(fds[1],F_DUPFD_CLOEXEC,0);
                 peer->rpc.relayApps(this);
                 peer->rpc.restrict(from.app.empty()?permissions.value_or(0):from.rpc.permissions().value_or(0)); // the host's grant; none when it gives none
+                const auto connection=peer->id;
                 s.joining.push_back(std::move(peer));s.passing=fds[1];
-                return "{\"app\":"+quote(app)+'}';
+                return "{\"app\":"+quote(app)+",\"connection\":"+std::to_string(connection)+'}';
 #endif
             }
             std::string request(JsonRpc& rpc,const std::string& app,const std::string& action,const std::string& argument) override
@@ -209,9 +258,19 @@ namespace oscairn
                     to=find([&](const Peer& p){return p.main && p.app==app && p.host==from.id;});
                     if(!to)throw std::invalid_argument(app+" is not connected");
                 }
+                // What an app asks costs the app, never its host's connection: so many waiting for an answer, and only its share
+                // of the host's queue (room()).
+                if(!from.app.empty())
+                {
+                    size_t waiting=0;
+                    for(const auto& [n,r]:s.requests)if(const auto* asker=find([&](const Peer& p){return p.id==r.asker;}))waiting+=asker->app==from.app;
+                    if(waiting>=maxRequestsPerApp)throw std::invalid_argument("This app has "+std::to_string(maxRequestsPerApp)+" requests waiting for an answer");
+                }
                 const auto n=s.nextRequest++;
+                const auto params="{\"request\":"+std::to_string(n)+",\"app\":"+quote(from.app)+",\"action\":"+quote(action)+",\"argument\":"+quote(argument)+'}';
+                if(!from.app.empty())room(*to,from.app,params.size()+64); // with its envelope
                 s.requests[n]={from.id,to->id};
-                to->notice("apps.requested","{\"request\":"+std::to_string(n)+",\"app\":"+quote(from.app)+",\"action\":"+quote(action)+",\"argument\":"+quote(argument)+'}');
+                to->notice("apps.requested",params,from.app);
                 return "{\"request\":"+std::to_string(n)+'}';
             }
             std::string answer(JsonRpc& rpc,uint64_t request,const std::string& result) override
@@ -220,9 +279,12 @@ namespace oscairn
                 auto& from=of(rpc);
                 const auto it=s.requests.find(uint32_t(request));
                 if(it==s.requests.end() || it->second.answerer!=from.id)throw std::invalid_argument("No such request for this connection");
-                const auto asker=it->second.asker;s.requests.erase(it);
-                if(auto* to=find([&](const Peer& p){return p.id==asker;}))
-                    to->notice("apps.answered","{\"request\":"+std::to_string(request)+",\"result\":"+quote(result)+'}');
+                const auto params="{\"request\":"+std::to_string(request)+",\"result\":"+quote(result)+'}';
+                auto* to=find([&](const Peer& p){return p.id==it->second.asker;});
+                // An app's answer to its host costs the app as its requests do: refused, the request stays open to answer again.
+                if(to && !from.app.empty() && to->app.empty())room(*to,from.app,params.size()+64);
+                s.requests.erase(it);
+                if(to)to->notice("apps.answered",params,from.app);
                 return R"({"answered":true})";
             }
             std::string pong(JsonRpc& rpc,uint64_t ping) override
@@ -327,7 +389,7 @@ namespace oscairn
             double cheap=1,dear=0;std::vector<const json_value_s*> asked;
             Document doc(nullptr,&std::free);
             if(detail::jsonPreflight(line,JsonRpc::maxDepth).empty())doc.reset(json_parse(line.data(),line.size()));
-            auto count=[&](const json_value_s* r){asked.push_back(r);dear+=r->type==json_type_object && costly.count(methodOf(r));};
+            auto count=[&](const json_value_s* r){asked.push_back(r);dear+=r->type==json_type_object && !cheapMethods.contains(methodOf(r));};
             if(doc && doc->type==json_type_object)count(doc.get());
             else if(doc && doc->type==json_type_array)
             {
@@ -420,7 +482,7 @@ namespace oscairn
             for(auto* list:{&peers,&joining})
                 for(const auto& p:*list)
                     if(p->main && p->stream.open())
-                        status[p->host].push_back("{\"app\":"+quote(p->app)+",\"silent\":"+std::to_string(p->silentSince && !served && now>p->silentSince?(now-p->silentSince)/1000000:0)+'}');
+                        status[p->host].push_back("{\"app\":"+quote(p->app)+",\"connection\":"+std::to_string(p->id)+",\"silent\":"+std::to_string(p->silentSince && !served && now>p->silentSince?(now-p->silentSince)/1000000:0)+'}');
             for(auto* list:{&peers,&joining})
                 for(auto& p:*list)
                     if(const auto it=status.find(p->id);it!=status.end())
@@ -476,7 +538,7 @@ namespace oscairn
                 {
                     auto& stream=peer->stream;
                     if(!stream.open() || peer.get()==runner)continue;
-                    try{if(!stream.eof)for(const auto& n:peer->notices)stream.queue(n);peer->notices.clear();stream.flush();
+                    try{peer->queueNotices();stream.flush();
                         if(stream.eof && stream.input.find('\n')==std::string::npos && stream.output.empty())stream.close();} // gone: its place free for a client connecting meanwhile
                     catch(const std::exception&){stream.close();}
                 }
@@ -641,12 +703,8 @@ namespace oscairn
             try
             {
                 // End of a write-half: finish queued complete requests/responses first.
-                if(!stream.eof)
-                {
-                    for(const auto& notice:peer->notices)stream.queue(notice);
-                    for(auto& notice:peer->rpc.notifications(now))stream.queue(notice);
-                }
-                peer->notices.clear();
+                peer->queueNotices();
+                if(!stream.eof)for(auto& notice:peer->rpc.notifications(now))stream.queue(notice);
                 stream.flush();
                 const bool lines=stream.input.find('\n')!=std::string::npos;
                 if(stream.eof && !lines && stream.output.empty())stream.close();
