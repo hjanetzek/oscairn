@@ -43,6 +43,9 @@ namespace fs = std::filesystem;
 namespace
 {
     int failures = 0;
+    // Issue 350: sample checks made and skipped because the machine lost or missed blocks in their window; most skipped fails.
+    int sampleChecks = 0, sampleChecksSkipped = 0;
+    const char* slowFixture = nullptr; // kick-clap-fixture-slow (2 ms a block), when given
     void check(bool ok, const std::string& what) { if(!ok) { std::fprintf(stderr, "FAIL: %s\n", what.c_str()); ++failures; } }
     constexpr uint32_t frames = 128;
     
@@ -483,15 +486,20 @@ namespace
                 });
             }
             ~Live() { done = true; audio.join(); }
-            void serve(size_t n) { const auto until = block.load() + n; while(block.load(std::memory_order_acquire) < until) { s.service(); std::this_thread::sleep_for(std::chrono::milliseconds(3)); } }
+            std::map<size_t, uint64_t> missesAt; // the session's missed deadlines, by the block they were read at (serve)
+            void serve(size_t n) { const auto until = block.load() + n; while(block.load(std::memory_order_acquire) < until) { s.service(); missesAt[block.load()] = s.sessionStatus().deadlineMisses; std::this_thread::sleep_for(std::chrono::milliseconds(3)); } }
             float at(size_t b, size_t f = 0) const { return left[b * frames + f]; }
             // A block the machine lost (process() false) or missed a worker deadline on (lateBlocks still returns true,
             // and repeated late blocks can restart a worker under heavy load) is no fault of the engine: a claim about
             // the samples is checked only when none was lost or missed (developer guide, Timing tests).
+            // Misses are read between blocks (serve), so the window is widened to the reads around it, never the whole session.
             bool intact(size_t from, size_t to, const char* what) const
             {
-                for(size_t b = from; b < to; ++b) if(lost[b]) { std::printf("%s: the machine lost block %zu: not checked\n", what, b); return false; }
-                if(const auto m = s.sessionStatus().deadlineMisses; m > 0) { std::printf("%s: the machine missed %llu deadlines: not checked\n", what, (unsigned long long)m); return false; }
+                ++sampleChecks;
+                for(size_t b = from; b < to; ++b) if(lost[b]) { std::printf("%s: the machine lost block %zu: not checked\n", what, b); ++sampleChecksSkipped; return false; }
+                const auto before = missesAt.upper_bound(from), after = missesAt.lower_bound(to);
+                const uint64_t base = before == missesAt.begin() ? 0 : std::prev(before)->second, end = after == missesAt.end() ? s.sessionStatus().deadlineMisses : after->second;
+                if(end > base) { std::printf("%s: the machine missed %llu deadlines in blocks %zu..%zu: not checked\n", what, (unsigned long long)(end - base), from, to); ++sampleChecksSkipped; return false; }
                 return true;
             }
             bool said(const std::string& text) { for(const auto& n : s.sessionStatus().notices) if(n.find(text) != std::string::npos) return true; return false; }
@@ -500,6 +508,8 @@ namespace
         };
         // From the first block at or after `from` whose first sample is not `was`, to the first after it at `now` throughout:
         // how many samples lay between the two, the largest step from one sample to the next, and whether it reached `now`.
+        // A whole 150 ms linear fade has 96 % of its samples inside the 2 %..98 % band: a fade one block short has not.
+        auto whole = [](size_t between, double rate) { return between + frames / 2 >= size_t(.96 * .15 * rate); };
         struct Transition { size_t between = 0; float step = 0; size_t stepAt = 0; float end = 0; bool reached = false; };
         auto transition = [](const Live& l, size_t from, size_t to, float was, float now) {
             Transition t; const float span = std::abs(was - now), lo = std::min(was, now) + .02f * span, hi = std::max(was, now) - .02f * span;
@@ -603,7 +613,8 @@ namespace
             check(e.fits && !e.seamless && e.fades, "steps, CPU alone: beside all four it does not fit, the memory is there");
             load(t, incoming);
             { Audio x; bool rang = true; float bad = 0; for(int i = 0; i < 20; ++i) { x.run(t); if(x.l[0] != .2f) { rang = false; bad = x.l[0]; } }
-              if(x.lost || t.sessionStatus().deadlineMisses > missesBefore) std::printf("steps, CPU alone: the held note rings on, not faded: the machine lost blocks (%zu): not checked\n", x.lost);
+              ++sampleChecks;
+              if(x.lost || t.sessionStatus().deadlineMisses > missesBefore) { ++sampleChecksSkipped; std::printf("steps, CPU alone: the held note rings on, not faded: the machine lost blocks (%zu): not checked\n", x.lost); }
               else check(rang, "steps, CPU alone: the held note rings on, not faded: sample " + std::to_string(bad)); }
             const auto r = t.sessionStatus().ringOut;
             check(r.releasedSilent == 0 && r.faded == 0 && r.cut == 0, "steps, CPU alone: nothing silent let go, no fade: " + std::to_string(r.releasedSilent) + " let go");
@@ -719,7 +730,8 @@ namespace
             size_t differ = 0; for(size_t i = 0; i < plain.size(); ++i) differ += plain[i] != reloaded[i];
             check(w.loaded == 0 && w.reused == 5 && leaving == 0, "steps, silent effects: the silent part's insert kept with the rest, nothing loaded, nothing ringing out beside: " +
                   std::to_string(w.reused) + " reused, " + std::to_string(w.loaded) + " loaded, " + std::to_string(leaving) + " ringing out");
-            if(lostPlain || lostReloaded) std::printf("steps, silent effects: every sample as with no reload: the machine lost %zu/%zu blocks: not checked\n", lostPlain, lostReloaded);
+            ++sampleChecks;
+            if(lostPlain || lostReloaded) { ++sampleChecksSkipped; std::printf("steps, silent effects: every sample as with no reload: the machine lost %zu/%zu blocks: not checked\n", lostPlain, lostReloaded); }
             else check(differ == 0, "steps, silent effects: every sample as with no reload: " + std::to_string(differ) + " of " + std::to_string(plain.size()) + " differ");
             Session t(48000, frames);
             load(t, tso); quiet(t);
@@ -753,7 +765,8 @@ namespace
             size_t differ = 0; for(size_t i = 0; i < plain.size(); ++i) differ += plain[i] != reloaded[i];
             check(w.kept == 2 && w.loaded == 0 && leaving == 0, "steps, kept effects: the synth and its Delay kept as they are, nothing loaded, nothing ringing out beside: " +
                   std::to_string(w.kept) + " kept, " + std::to_string(w.loaded) + " loaded, " + std::to_string(leaving) + " ringing out");
-            if(lostPlain || lostReloaded) std::printf("steps, kept effects: every sample as with no reload: the machine lost %zu/%zu blocks: not checked\n", lostPlain, lostReloaded);
+            ++sampleChecks;
+            if(lostPlain || lostReloaded) { ++sampleChecksSkipped; std::printf("steps, kept effects: every sample as with no reload: the machine lost %zu/%zu blocks: not checked\n", lostPlain, lostReloaded); }
             else check(differ == 0, "steps, kept effects: every sample as with no reload: " + std::to_string(differ) + " of " + std::to_string(plain.size()) + " differ");
             run(2, &again, &leavingAgain, nullptr);
             check(again.kept == 0 && leavingAgain >= 1, "steps, kept effects: the file saved again keeps nothing unseen (as before): what sounded rings out beside new instances: " +
@@ -877,7 +890,7 @@ namespace
             {
                 check(std::abs(both - .41f) < 1e-5f, "steps, partly: both held before the change: " + std::to_string(both));
                 check(t.reached, "steps, partly: the first, with more notes held, rings on at its level (end=" + std::to_string(t.end) + " stepAt=" + std::to_string(t.stepAt / frames) + "+" + std::to_string(t.stepAt % frames) + " from=" + std::to_string(from) + " endB=" + std::to_string(endBlock) + " misses=" + std::to_string(l.s.sessionStatus().deadlineMisses) + ")");
-                check(t.between >= 20 * frames && t.step <= .05f * .21f, "steps, partly: the second faded out, not cut: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
+                check(whole(t.between, 48000) && t.step <= .05f * .21f, "steps, partly: the second faded out, not cut: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
             }
             const auto r = l.s.sessionStatus().ringOut;
             check(l.said("faded out in 150 ms") && l.said("instrument 1") && r.releasedFaded == 1 && r.cut == 0, "steps, partly: the notice names the one faded out, counted: " + std::to_string(r.releasedFaded));
@@ -900,7 +913,7 @@ namespace
             const auto t = transition(l, from, l.block.load() - 1, .2f, 0);
             std::printf("steps, a cut: %zu samples between, the largest step %.5f\n", t.between, t.step);
             if(l.intact(from, l.block.load() - 1, "steps, a cut: faded out, not cut"))
-                check(t.reached && t.between >= 20 * frames && t.step <= .05f * .2f, "steps, a cut: faded out, not cut: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
+                check(t.reached && whole(t.between, 48000) && t.step <= .05f * .2f, "steps, a cut: faded out, not cut: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
             check(l.said("could not ring out") && l.said("faded out in 150 ms") && l.s.sessionStatus().ringOut.cut == 1, "steps, a cut: said, and counted as a cut");
             l.s.note(false, 1, 0); l.s.setBudget({});
         }
@@ -924,16 +937,56 @@ namespace
             const auto t = transition(l, from, l.block.load() - 1, .2f, 0);
             std::printf("steps, slow fade (%.0f Hz): %zu samples between, the largest step %.5f\n", rate, t.between, t.step);
             if(l.intact(from, l.block.load() - 1, "steps, slow fade: full fade despite slow audio thread"))
-                check(t.reached && t.between >= size_t(.13 * rate) && t.step <= .05f * .2f, "steps, slow fade (" + std::to_string(int(rate)) + " Hz): full fade despite slow audio thread: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
+                check(t.reached && whole(t.between, rate) && t.step <= .05f * .2f, "steps, slow fade (" + std::to_string(int(rate)) + " Hz): full fade despite slow audio thread: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
             l.s.note(false, 1, 0); l.s.setBudget({});
         }
+        // Issue 350: audio that crawls (100 ms a block: the whole fade would hold the load near 6 s) holds it at most 13 x
+        // fadeSeconds; past 10 x what is left of the fade ramps out in one block, heard before the instance goes: no step.
+        {
+            const auto lone = tempPath / "steps-lone-crawl"; many(lone, 0, argv[4], 1);
+            Live l; l.serve(4);
+            load(l.s, lone); l.serve(20);
+            l.s.note(true, 1, .8); l.serve(10);
+            l.s.setBudget({64}); l.s.forgetMeasurements();
+            const auto one = l.memoryOf(0), next = l.s.estimate(incoming.string()).memory;
+            allow(l.s, next + one / 2); l.s.forgetMeasurements();
+            const auto from = l.block.load();
+            l.paceUs.store(100000, std::memory_order_relaxed);
+            const auto w = load(l.s, incoming);
+            l.paceUs.store(1000, std::memory_order_relaxed);
+            l.serve(20);
+            const auto t = transition(l, from, l.block.load() - 1, .2f, 0);
+            std::printf("steps, crawling audio: the load took %.0f ms, %zu samples between, the largest step %.5f\n", w.ms, t.between, t.step);
+            check(w.ms < 4000, "steps, crawling audio: the fade's wait is capped: " + std::to_string(w.ms) + " ms");
+            if(l.intact(from, l.block.load() - 1, "steps, crawling audio: cut short as a ramp, not a step"))
+                check(t.reached && t.step <= .05f * .2f, "steps, crawling audio: cut short as a ramp, not a step: a step of " + std::to_string(t.step));
+            l.s.note(false, 1, 0); l.s.setBudget({});
+        }
+        // Issue 350: a node ringing out still renders, so its missed deadlines are the session's. The slow fixture takes 2 ms a
+        // block, over 128 frames' 1.33 ms at 96 kHz: in the engine every block it renders misses, held or ringing out.
+        if(slowFixture && placementPolicy().worker.empty())
+        {
+            const auto slow = tempPath / "steps-slow"; single(slow, slowFixture, .3);
+            Session t(96000, frames);
+            load(t, slow); blocks(t, 4);
+            t.note(true, 60, .8); blocks(t, 10);
+            const auto before = t.sessionStatus().deadlineMisses;
+            load(t, incoming); blocks(t, 10);
+            const auto after = t.sessionStatus().deadlineMisses;
+            check(t.leaving() >= 1 && after >= before + 10, "steps, leaving misses: a node ringing out counts its missed deadlines: " + std::to_string(before) + " before, " +
+                  std::to_string(after) + " after ten blocks, " + std::to_string(t.leaving()) + " ringing out");
+            t.note(false, 60, 0);
+        }
     }
+    std::printf("steps: %d of %d sample checks skipped for blocks the machine lost or missed\n", sampleChecksSkipped, sampleChecks);
+    check(sampleChecksSkipped * 2 <= sampleChecks, "steps: most sample checks skipped, nothing shown: " + std::to_string(sampleChecksSkipped) + " of " + std::to_string(sampleChecks));
     }
 }
 
 int main(int argc, char** argv)
 {
-    if(argc != 5) { std::fprintf(stderr, "usage: %s SYNTH.clap SAMPLER.clap DELAY.clap INSTRUMENT.clap\n", argv[0]); return 2; }
+    if(argc != 5 && argc != 6) { std::fprintf(stderr, "usage: %s SYNTH.clap SAMPLER.clap DELAY.clap INSTRUMENT.clap [SLOW.clap]\n", argv[0]); return 2; }
+    if(argc == 6) slowFixture = argv[5];
     try
     {
         state_files::TemporaryDirectory home; // a budget's measurements, not the user's
