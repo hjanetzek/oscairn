@@ -3,7 +3,7 @@
 //! openPerformance, readTaking, read, open, holding, unfed, busyNodes, freeInstances, keepWarm, letGo, retireSounds;
 //! parts.cpp's ringOut), ported function by function.
 //!
-//! What the Rust Session holds so far is read: nodes with an instance of their own, wires, parts with plain chains, pads
+//! What the Rust Session holds so far is read: nodes with an instance of their own (and their off modes), wires, parts with plain chains, pads
 //! and the transport. shortcut: there is no budget yet (budget.cpp), so every change is seamless and nothing is let go
 //! or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
 //! prepared Performances and no auditions. A plugin that is not here, or refuses its saved state, stands in its place
@@ -11,7 +11,7 @@
 //! sound assets, splits, buses, sends, scenes, controls, assignments, mappings, roles, plugins off, a key or master
 //! other than the defaults) is refused, never opened with it lost. Each comes with its section.
 
-use super::super::{ChangeKind, Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
+use super::super::{ChangeKind, OffMode, Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
 use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
@@ -97,6 +97,7 @@ struct Prepared {
     origins: BTreeMap<u32, Loaded>,
     beside: Vec<Beside>,
     held: Vec<(u32, u32)>,
+    off_modes: BTreeMap<u32, OffMode>,
 }
 
 /// state_files::TemporaryDirectory: a folder of its own, removed with everything in it when dropped.
@@ -601,7 +602,10 @@ impl Session {
         let nodes = array(field(d, "nodes")?, 256)?;
         let mut definitions: BTreeMap<String, &Value> = BTreeMap::new();
         for node in nodes {
-            fields(node, &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "role", "sound"])?;
+            fields(
+                node,
+                &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+            )?;
             let key = text(node.member("key"))?;
             let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
             if key.len() < 6 || key.len() > 12 || !key.starts_with("node-") || !digits || definitions.insert(key.to_owned(), node).is_some() {
@@ -644,6 +648,7 @@ impl Session {
         let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
+        let mut off_modes = BTreeMap::new();
         let mut holders = BTreeSet::new();
         for node in nodes {
             let key = text(node.member("key"))?;
@@ -797,25 +802,17 @@ impl Session {
                     self.restore_or_stand_in(&mut next, &mut n, node, root, false, |s, next, n| s.restore(next, n, node, root))?;
                     Ok(n)
                 })();
-                let runtime = one.map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
+                // Its stored mode when off (issue 477), read as part of the node.
+                let runtime = one
+                    .and_then(|n| {
+                        if let Some(m) = node.member("offMode") {
+                            off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
+                        }
+                        Ok(n)
+                    })
+                    .map_err(|e| bad(format!("cannot restore {name} ({id}): {e}")))?;
                 ids.insert(key, runtime);
                 names.insert(runtime, name);
-            }
-            // Last: the playing instances taken over get their state. One that refuses it, or whose state file is gone,
-            // stands in its place silent, in place: the node keeps its ID (#331).
-            for (runtime, key, f) in later.clone() {
-                let node = definitions.get(&key).copied().ok_or("map::at:  key not found")?;
-                let plugin = field(node, "plugin")?;
-                let from = source(&key);
-                let restoring =
-                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved);
-                let mut n = runtime;
-                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, true, restoring).map_err(|e| {
-                    bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
-                })?;
-                if stood {
-                    origins.remove(&n);
-                }
             }
             Ok(())
         })();
@@ -829,9 +826,6 @@ impl Session {
                 put_back(s);
             }
             return Err(e);
-        }
-        for s in saved.iter().filter(|s| !taken.contains(&s.node)) {
-            put_back(s); // let go for a fresh one: it plays on
         }
         let node_of = |v: &Value| -> Result<u32, String> {
             let key = text(Some(v))?;
@@ -948,6 +942,35 @@ impl Session {
             w.id = next_wire;
             next_wire += 1;
         }
+        // Last, once the whole document has been read: the playing instances taken over get their state, so a document
+        // refused gives none of them another. One that refuses it, or whose state file is gone, stands in its place
+        // silent, in place: the node keeps its ID (#331).
+        let given = (|| -> Result<(), String> {
+            for (runtime, key, f) in later {
+                let node = definitions.get(&key).copied().ok_or("map::at:  key not found")?;
+                let plugin = field(node, "plugin")?;
+                let from = source(&key);
+                let restoring =
+                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved);
+                let mut n = runtime;
+                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, true, restoring).map_err(|e| {
+                    bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
+                })?;
+                if stood {
+                    origins.remove(&n);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = given {
+            for s in &saved {
+                put_back(s);
+            }
+            return Err(e);
+        }
+        for s in saved.iter().filter(|s| !taken.contains(&s.node)) {
+            put_back(s); // let go for a fresh one: it plays on
+        }
         Ok(Prepared {
             next,
             pads,
@@ -964,6 +987,7 @@ impl Session {
             origins,
             beside,
             held,
+            off_modes,
         })
     }
 
@@ -1168,6 +1192,12 @@ impl Session {
         self.publish(ChangeKind::Resync, 0, 0, 0.0, false);
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         self.nodes = std::mem::take(&mut p.names);
+        self.off_modes = std::mem::take(&mut p.off_modes);
+        // What the document can hold only as the defaults (read refuses anything else): the last Performance's go, as the
+        // C++ open swaps in the read scenes, controls and master.
+        self.scenes = Default::default();
+        self.controls = Default::default();
+        (self.master_level, self.master_pan) = (1.0, 0.0);
         self.observed = observed;
         self.parts = std::mem::take(&mut p.parts);
         self.wires = std::mem::take(&mut p.wires);
@@ -1354,6 +1384,43 @@ mod tests {
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
         format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank; 8].join(","))
+    }
+
+    // unfed (performance.cpp): a node kept as it is loses its place when a node that is not kept, and sounds, plays into
+    // it (its tail would go on without what feeds it); a silent feeder takes nothing. No transcript reaches it: a node
+    // sounds and is not kept only when its plugin's own editor changed it.
+    #[test]
+    fn unfed_drops_kept_nodes_a_sounding_one_feeds() -> Result<(), String> {
+        // ctest's control-rust passes the fixtures; a bare cargo test has none to load.
+        let env = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+        let (Some(synth), Some(effect)) = (env("OSCAIRN_TEST_PLUGIN"), env("OSCAIRN_TEST_EFFECT")) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN or OSCAIRN_TEST_EFFECT not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
+        let mut render = |session: &mut Session, blocks: u32| -> Result<(), String> {
+            for _ in 0..blocks {
+                session.service()?;
+                audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+            }
+            Ok(())
+        };
+        let a = session.add("synth", &synth, "")?;
+        let b = session.add("echo", &effect, "")?;
+        let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
+        session.insert_into_part(part, 0, a, 0)?;
+        session.insert_into_part(part, 1, b, 0)?;
+        session.commit()?;
+        session.note(true, 60, 0.8, 0)?;
+        render(&mut session, 8)?;
+        assert_eq!(session.unfed(BTreeSet::from([b])), BTreeSet::new(), "the sounding synth not kept feeds the delay");
+        assert_eq!(session.unfed(BTreeSet::from([a, b])), BTreeSet::from([a, b]), "kept together, the chain stays whole");
+        session.note(false, 60, 0.0, 0)?;
+        render(&mut session, 48000 * 4 / 256)?;
+        assert_eq!(session.unfed(BTreeSet::from([b])), BTreeSet::from([b]), "a silent feeder takes nothing");
+        Ok(())
     }
 
     // A Performance file is input from outside: whatever it holds, a load answers with an error or opens it, never panics.
