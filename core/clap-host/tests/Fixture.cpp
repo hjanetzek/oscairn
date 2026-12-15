@@ -116,6 +116,7 @@ struct Plugin {
     // (a plugin that sheds voices when its streams are late), KICK_FIXTURE_READONLY_DRIFT reports it as the read-only parameter's value.
     double drift = 1 + std::random_device{}() % 1000 / 1000.;
     std::atomic<bool> offlineRender{false};
+    const bool renderDrift = std::getenv("KICK_FIXTURE_RENDER_DRIFT") != nullptr; // read once: getenv on the audio thread is slow on Windows
     double modulation = 0; // audio thread: the gain's CLAP modulation, added to it in the output
     double shownMode = 0; // main thread: the mode the parameters' info last described
     clap_id timerId = CLAP_INVALID_ID;
@@ -283,7 +284,7 @@ struct Plugin {
                 if (s.kind == 2 && wheels) value = c == 0 ? s.bend / 16383.f : s.wheel / 127.f;
                 if (s.kind == 1) value = b->audio_inputs[0].data32[c][i] * static_cast<float>(s.gain);
                 if (s.kind == 3) value = std::numeric_limits<float>::quiet_NaN();
-                if (std::getenv("KICK_FIXTURE_RENDER_DRIFT") && !s.offlineRender) value *= static_cast<float>(s.drift) / 2;
+                if (s.renderDrift && !s.offlineRender) value *= static_cast<float>(s.drift) / 2;
 #ifdef FIXTURE_v2_sound
                 value *= .9f;
 #endif
