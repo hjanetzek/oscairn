@@ -425,12 +425,24 @@ namespace oscairn
         /// every slot starts at 1. Any thread; never waits. The table belongs to this graph and
         /// stays across publishReplacement().
         static constexpr uint32_t liveGains = 256;
+        static constexpr uint32_t liveRampUnchanged = UINT32_MAX;
         /// ramp false: the next block starts at the new gain (a slot just given to a part).
         void setLiveGain( uint32_t slot, float gain, bool ramp = true ) noexcept
         {
             if( !slot || slot >= liveGains ) return;
             liveTarget_[slot].store( gain, std::memory_order_relaxed );
             if( !ramp ) liveJump_[slot].store( true, std::memory_order_release );
+            liveRamp_[slot].store( 0, std::memory_order_release );
+        }
+        /// Ramp a slot linearly from `from` to `to` over `frames` audio samples on the audio thread
+        /// (independent of control-thread scheduling). Any thread; never waits.
+        void rampLiveGain( uint32_t slot, float from, float to, uint32_t frames ) noexcept
+        {
+            if( !slot || slot >= liveGains ) return;
+            liveRampFrom_[slot].store( from, std::memory_order_relaxed );
+            liveTarget_[slot].store( to, std::memory_order_relaxed );
+            liveJump_[slot].store( false, std::memory_order_relaxed );
+            liveRamp_[slot].store( std::min( frames, liveRampUnchanged - 1 ), std::memory_order_release );
         }
         float liveGain( uint32_t slot ) const noexcept { return slot < liveGains ? liveTarget_[slot].load( std::memory_order_relaxed ) : 1.f; }
         /// Audio thread, during or after process(): a slot's gain at this block's start and end, as
@@ -671,7 +683,10 @@ namespace oscairn
         void notePlanned() { planned_.clear(); for( const auto& [id, node] : hosts_ ) planned_[id] = node.host.get(); }
         std::array<std::atomic<float>, liveGains> liveTarget_; // see setLiveGain; set to 1 by the constructor
         std::array<std::atomic<bool>, liveGains> liveJump_{};  // see setLiveGain's ramp
+        std::array<std::atomic<uint32_t>, liveGains> liveRamp_{};    // liveRampUnchanged: none; 0: cancel multi-block ramp; >0: ramp over N frames
+        std::array<std::atomic<float>, liveGains> liveRampFrom_{};   // starting gain for rampLiveGain
         std::array<float, liveGains> liveFrom_{}, liveTo_{};    // audio thread: each slot at the last block's start and this one's
+        std::array<uint32_t, liveGains> liveRemaining_{};            // audio thread: frames left in an active multi-block ramp
         struct QueuedParameter { NodeId node = 0; uint32_t param = 0; double value = 0; bool modulation = false; }; // see queueParameter, queueModulation
         bool queue( const QueuedParameter& q ) noexcept;
         std::mutex queueLock_; // the senders'
