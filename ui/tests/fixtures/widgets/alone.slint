@@ -1,0 +1,6 @@
+// A widget with an `adjust` stop and no bound parameters to adjust.
+import { OscairnWidget, Stop } from "@oscairn/widget-1.slint";
+export component Alone inherits OscairnWidget {
+    out property <[Stop]> stops: [{ x: 0, y: 0, w: 1, h: 1, label: "Nothing", kind: "adjust", index: 0 }];
+    callback adjust(int, int);
+}

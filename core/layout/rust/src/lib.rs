@@ -7,7 +7,10 @@
 //! Drawn: pages; `label` (a heading over the controls after it, or at its cells with a `place`); `knob`, `slider`,
 //! `drawbar`, `switch`, `list`, `stepper`, `range` and `button` (the tile's control); `table` (a heading per row, its
 //! columns' parameters under it); `detail` (its controls bound to the selected row of its table); `view` (the
-//! parameters of a rich view: `fm`, `envelope`, `keymap`); `visible` rules by a parameter's value or a table's row.
+//! parameters of a rich view: `fm`, `envelope`, `keymap`); `visible` rules by a parameter's value or a table's row;
+//! `widget` (format version 2, RFC 0051): a `.slint` file under its layout folder's `widgets/` that the UI's widget
+//! runtime draws (ui/src/widgets.rs), and its `fallback`, a control, label or view drawn in its place until then and
+//! wherever it cannot be. shortcut: layout.cpp does not know `widget` yet (step 5, #625): the plugin check refuses it.
 //! shortcut: `waveform`, `image`, `logo` and `palette` are not drawn yet, nor a detail's elements other than controls; #430 lists them.
 
 pub mod json;
@@ -55,7 +58,33 @@ pub struct LayoutPage {
     /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
     /// must have).
     pub items: Vec<Item>,
+    /// The `widget` elements (format version 2, RFC 0051), each with the fallback drawn in its place until it is ready,
+    /// or for good where it cannot be.
+    pub widgets: Vec<Widget>,
 }
+
+/// A `widget` element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Widget {
+    /// The file, relative to its layout folder (`widgets/...`, `widget_file`'s rule).
+    pub source: String,
+    pub component: String,
+    /// The widget API version it was written for.
+    pub api: u32,
+    /// Its bound parameters, in order: the widget's `values[0]`, `values[1]`...
+    pub params: Vec<usize>,
+    /// The `data` feeds it names.
+    pub data: Vec<String>,
+    pub place: Place,
+    /// The fallback's items and placed headings on the page (`items[...]`, `labels[...]`).
+    pub items: std::ops::Range<usize>,
+    pub labels: std::ops::Range<usize>,
+    /// The nested page it is on (an index into its page's `tabs`); None on a page of elements.
+    pub tab: Option<usize>,
+}
+
+/// The most parameters a widget binds (RFC 0051, the widget element).
+pub const WIDGET_PARAMS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -112,6 +141,66 @@ pub struct Place {
 /// "The pick"); None (the generated editor) when none fits.
 pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
     ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height))
+}
+
+/// The folder inside a layout folder that holds its layouts' widget files (RFC 0051): reserved, never a plugin id's.
+pub const WIDGETS: &str = "widgets";
+
+/// Whether a name is one path part every platform reads the same: not empty, no `\\`, `:` or NUL, not ending in a dot or
+/// a space (Windows drops them, so `.. ` would be `..`), and not a Windows device name (`con`, `nul.txt`, `COM1`).
+fn plain_name(p: &str) -> bool {
+    const DEVICES: [&str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+    let stem = p.split('.').next().unwrap_or_default().trim_end();
+    !p.is_empty() && !p.contains(['\\', ':', '\0']) && !p.ends_with(['.', ' ']) && !DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+}
+
+/// Whether a plugin id can name its own layout folder, `Layouts/<id>/`: ASCII letters, digits, `.`, `-` and `_`, 1 to 128
+/// bytes, a plain name (so not dots only, nor ending in a dot), and not `widgets` in any case, the plain layouts' widget
+/// folder (a plugin's id is outside input; no separator or `..` reaches the path). layout.cpp's `layoutFolderName` is the
+/// same rule.
+pub fn folder_name_ok(id: &str) -> bool {
+    !id.eq_ignore_ascii_case(WIDGETS) && (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && plain_name(id)
+}
+
+/// The `Layouts/` folder beside a build: in the build folder, or in the folder holding a build file.
+fn layouts(build: &std::path::Path) -> std::path::PathBuf {
+    if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts")
+}
+
+/// The folder a plugin's layout files are read from (docs/layout-file.md "Where the files live"): `Layouts/<id>/` beside
+/// the build when the bundle has a folder of exactly that name (compared as listed, so a case-insensitive file system
+/// matches as a device's does) that is not a link, else the plain `Layouts/`, the files every plugin of the bundle without
+/// its own folder shares. layout.cpp's `layoutFolder` is the same lookup.
+pub fn folder(build: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let layouts = layouts(build);
+    let own = folder_name_ok(id)
+        && std::fs::read_dir(&layouts).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name() == id && e.file_type().is_ok_and(|t| t.is_dir()))));
+    if own {
+        layouts.join(id)
+    } else {
+        layouts
+    }
+}
+
+/// A plugin's layout files, by name: the `*.json` files in `folder`'s answer. A link is never followed, neither as
+/// `Layouts/` nor as a file, so one plugin's folder cannot read another's (or anything else's) files.
+pub fn files(build: &std::path::Path, id: &str) -> Vec<std::path::PathBuf> {
+    if !std::fs::symlink_metadata(layouts(build)).is_ok_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let Ok(read) = std::fs::read_dir(folder(build, id)) else { return vec![] };
+    let mut paths: Vec<_> = read.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    paths.sort();
+    paths
+}
+
+/// The file a widget element's `source` names, within the folder of the layout that uses it (`folder`'s answer): a
+/// relative path under that folder's `widgets/`, of plain names only, so a layout reaches its own widgets and never
+/// another plugin's folder or anything outside. None: the source is refused. layout.cpp's `layoutWidgetFile` is the same.
+/// shortcut: links inside widgets/ are the widget loader's to refuse (#693), as `files` does for layouts.
+pub fn widget_file(folder: &std::path::Path, source: &str) -> Option<std::path::PathBuf> {
+    let mut parts = source.split('/');
+    (parts.next() == Some(WIDGETS) && source.split('/').all(plain_name) && parts.next().is_some()).then(|| folder.join(source))
 }
 
 impl Layout {
@@ -432,6 +521,8 @@ const CONTROLS: [&str; 7] = ["knob", "slider", "drawbar", "switch", "list", "ste
 /// The walk's state: the parameters, the page's tables, the grid, and each detail's answer once worked out (a detail
 /// inside a detail checks the same for every row of the outer one, so it is checked once).
 struct Walk<'a> {
+    /// A version 2 file: it may have widgets.
+    two: bool,
     file: &'a str,
     ps: &'a [Param],
     tables: Tables,
@@ -478,6 +569,8 @@ impl Walk<'_> {
                 "view" => allowed.push("name"),
                 "table" => allowed.extend(["rows", "columns"]),
                 "detail" => allowed.extend(["from", "elements"]),
+                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "data", "fallback"]),
+                "widget" => return Err(problem(file, &here, "is a widget, which needs format version 2")),
                 _ => return Err(problem(file, &here, &format!("has an element type the format does not know: \"{kind}\""))),
             }
             if let Value::Object(members) = el {
@@ -560,10 +653,55 @@ impl Walk<'_> {
                     }
                 }
                 "image" if !matches!(el.member("source"), Some(Value::String(s)) if !s.is_empty()) => return Err(missing(file, &here, "source")),
+                "widget" => self.widget(el, &here, rows)?,
                 _ => {} // a label, or an image with its source
             }
         }
         Ok(())
+    }
+
+    /// A widget: its file under its layout folder's `widgets/` (`widget_file`), its component, API version, bound
+    /// parameters (at most `WIDGET_PARAMS`), data feeds, place and fallback (one control, label or view; required, so a
+    /// widget never leaves a hole).
+    fn widget(&mut self, el: &Value, here: &str, rows: Option<i64>) -> Check {
+        let file = self.file;
+        let source = string_member(el, "source", file, &format!("{here}/source"))?;
+        if !source.ends_with(".slint") || widget_file(std::path::Path::new(""), source).is_none() {
+            return Err(problem(file, &format!("{here}/source"), "is not a .slint file under its layout folder's widgets/"));
+        }
+        let component = string_member(el, "component", file, &format!("{here}/component"))?;
+        if component.is_empty() || !component.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(problem(file, &format!("{here}/component"), "is not a component name"));
+        }
+        let api = whole_member(el, "api", file, here)?;
+        if !(1..=i64::from(u32::MAX)).contains(&api) {
+            return Err(problem(file, &format!("{here}/api"), "is not a widget API version"));
+        }
+        if el.member("place").is_none() {
+            return Err(missing(file, here, "place"));
+        }
+        match el.member("parameters") {
+            None => {}
+            Some(Value::Array(list)) if list.len() <= WIDGET_PARAMS => {
+                for (k, r) in list.iter().enumerate() {
+                    let at = format!("{here}/parameters/{k}");
+                    resolve(&reference(Some(r), file, &at)?, rows, file, &at, self.ps)?;
+                }
+            }
+            Some(Value::Array(_)) => return Err(problem(file, &format!("{here}/parameters"), &format!("binds more than {WIDGET_PARAMS} parameters"))),
+            Some(_) => return Err(problem(file, &format!("{here}/parameters"), "is not an array of parameters")),
+        }
+        match el.member("data") {
+            None => {}
+            Some(Value::Array(list)) if list.iter().all(|d| matches!(d, Value::String(_))) => {}
+            Some(_) => return Err(problem(file, &format!("{here}/data"), "is not an array of feed names")),
+        }
+        let Some(fallback) = el.member("fallback") else { return Err(missing(file, here, "fallback")) };
+        let kind = fallback.member("element").and_then(as_str).unwrap_or_default();
+        if !(CONTROLS.contains(&kind) || ["range", "label", "view"].contains(&kind)) {
+            return Err(problem(file, &format!("{here}/fallback"), "is not a control, a label or a view"));
+        }
+        self.elements(&Value::Array(vec![fallback.clone()]), &format!("{here}/fallback"), rows)
     }
 
     /// A detail: its table on the page, of at most 64 rows, and its elements for each row.
@@ -685,7 +823,7 @@ fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: 
             continue;
         }
         let Some(elements @ Value::Array(_)) = elements else { return Err(problem(file, &format!("{here}/elements"), "is missing")) };
-        let mut walk = Walk { file, ps, tables: vec![], grid, details: HashMap::new() };
+        let mut walk = Walk { two: nesting, file, ps, tables: vec![], grid, details: HashMap::new() };
         walk.elements(elements, &format!("{here}/elements"), None)?;
     }
     Ok(())
@@ -823,7 +961,7 @@ impl Drawn<'_> {
     fn page(&mut self, page: &Value, grid: Grid) -> Check<LayoutPage> {
         let title = |p: &Value| text_of(p, "title").unwrap_or_default().to_owned();
 
-        let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![] };
+        let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![], widgets: vec![] };
         let Some(second) = nested(page) else {
             self.leaf(page, None, &mut out, grid)?;
             return Ok(out);
@@ -855,10 +993,26 @@ impl Drawn<'_> {
     /// A page of elements drawn into `out`, its items and placed headings on its nested page `tab`.
     fn leaf(&mut self, page: &Value, tab: Option<usize>, out: &mut LayoutPage, grid: Grid) -> Check {
         let (items, labels) = (out.items.len(), out.labels.len());
-        let elements = match page.member("elements") {
+        let given = match page.member("elements") {
             Some(Value::Array(e)) => e.as_slice(),
             _ => &[],
         };
+        // A widget is followed by its fallback, at the widget's place unless it has its own: the elements after it
+        // until the next are the fallback's (`Widget::items`).
+        let mut expanded: Vec<Value> = Vec::with_capacity(given.len());
+        for e in given {
+            expanded.push(e.clone());
+            if text_of(e, "element") == Some("widget") {
+                let mut fallback = e.member("fallback").cloned().unwrap_or(Value::Null);
+                if let (Value::Object(members), Some(at)) = (&mut fallback, e.member("place")) {
+                    if !members.iter().any(|(k, _)| k == "place") {
+                        members.push(("place".into(), at.clone()));
+                    }
+                }
+                expanded.push(fallback);
+            }
+        }
+        let elements = expanded.as_slice();
         // The page's tables wherever they are on it, as the check reads them: id, rows, name.
         let tables: Vec<(String, i64, String)> = elements
             .iter()
@@ -872,7 +1026,13 @@ impl Drawn<'_> {
             })
             .collect();
         let mut heading = String::new();
-        for e in elements {
+        let mut fallback_of: Option<usize> = None; // the widget whose fallback comes next
+        for (k, e) in elements.iter().enumerate() {
+            let after_widget = k.checked_sub(1).and_then(|j| elements.get(j)).is_some_and(|p| text_of(p, "element") == Some("widget"));
+            if let Some(w) = fallback_of.filter(|_| !after_widget) {
+                close(out, w);
+                fallback_of = None;
+            }
             let (visible, rows) = self.rules(e)?;
             let kind = text_of(e, "element").unwrap_or_default();
             let at = place(e.member("place"), "", "", grid)?;
@@ -1019,12 +1179,47 @@ impl Drawn<'_> {
                         self.push(&mut out.items, item)?;
                     }
                 }
+                "widget" => {
+                    let params = match e.member("parameters") {
+                        Some(Value::Array(list)) => list.iter().map(|r| self.param(Some(r), None)).collect::<Check<Vec<_>>>()?,
+                        _ => vec![],
+                    };
+                    let data = match e.member("data") {
+                        Some(Value::Array(list)) => list.iter().filter_map(as_str).map(String::from).collect(),
+                        _ => vec![],
+                    };
+                    let Some(at) = at else { continue }; // the check requires it
+                    out.widgets.push(Widget {
+                        source: text_of(e, "source").unwrap_or_default().to_owned(),
+                        component: text_of(e, "component").unwrap_or_default().to_owned(),
+                        api: e.member("api").and_then(as_number).unwrap_or(0.) as u32,
+                        params,
+                        data,
+                        place: at,
+                        items: out.items.len()..out.items.len(),
+                        labels: out.labels.len()..out.labels.len(),
+                        tab,
+                    });
+                    fallback_of = Some(out.widgets.len() - 1);
+                }
                 _ => {} // an image: not drawn yet
             }
+        }
+        if let Some(w) = fallback_of {
+            close(out, w);
         }
         out.items.iter_mut().skip(items).for_each(|i| i.tab = tab);
         out.labels.iter_mut().skip(labels).for_each(|l| l.2 = tab);
         Ok(())
+    }
+}
+
+/// Widget `w`'s fallback ends here: its items and headings are those made since the widget.
+fn close(out: &mut LayoutPage, w: usize) {
+    let (items, labels) = (out.items.len(), out.labels.len());
+    if let Some(widget) = out.widgets.get_mut(w) {
+        widget.items.end = items;
+        widget.labels.end = labels;
     }
 }
 

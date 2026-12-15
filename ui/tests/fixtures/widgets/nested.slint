@@ -1,0 +1,8 @@
+// Repeaters that each count 100, nested: together they make 10,000 elements.
+import { OscairnWidget, Theme } from "@oscairn/widget-1.slint";
+export component Nested inherits OscairnWidget {
+    in property <[float]> values;
+    for i in 100: Rectangle {
+        for j in 100: Rectangle { x: j * 1px; y: i * 1px; width: 1px; height: 1px; background: Theme.accent; }
+    }
+}

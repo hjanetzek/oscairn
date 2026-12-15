@@ -1,0 +1,223 @@
+{
+  "format": "oscairn.layout",
+  "version": 1,
+  "screen": {
+    "mode": "full",
+    "min": {
+      "width": 640,
+      "height": 340
+    },
+    "grid": {
+      "columns": 8,
+      "rows": 3
+    }
+  },
+  "pages": [
+    {
+      "id": "sound",
+      "title": "Oscillator",
+      "elements": [
+        {
+          "element": "list",
+          "label": "Oscillator",
+          "parameter": {
+            "id": 4
+          },
+          "place": {
+            "x": 0,
+            "y": 0,
+            "w": 4,
+            "h": 1
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Detune",
+          "parameter": {
+            "id": 5
+          },
+          "place": {
+            "x": 0,
+            "y": 1,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "list",
+          "label": "Output bus",
+          "parameter": {
+            "id": 8
+          },
+          "place": {
+            "x": 4,
+            "y": 0,
+            "w": 4,
+            "h": 1
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Level",
+          "parameter": {
+            "id": 2
+          },
+          "place": {
+            "x": 2,
+            "y": 1,
+            "w": 2,
+            "h": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "filter",
+      "title": "Filter",
+      "elements": [
+        {
+          "element": "knob",
+          "label": "Brightness",
+          "parameter": {
+            "id": 1
+          },
+          "place": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Pressure",
+          "parameter": {
+            "id": 3
+          },
+          "place": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "envelope",
+      "title": "Amp envelope",
+      "elements": [
+        {
+          "element": "knob",
+          "label": "Attack",
+          "parameter": {
+            "id": 11
+          },
+          "place": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Decay",
+          "parameter": {
+            "id": 12
+          },
+          "place": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Sustain",
+          "parameter": {
+            "id": 13
+          },
+          "place": {
+            "x": 4,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Release",
+          "parameter": {
+            "id": 14
+          },
+          "place": {
+            "x": 6,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "pitch",
+      "title": "Pitch",
+      "elements": [
+        {
+          "element": "knob",
+          "label": "LFO rate",
+          "parameter": {
+            "id": 6
+          },
+          "place": {
+            "x": 0,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "LFO depth",
+          "parameter": {
+            "id": 7
+          },
+          "place": {
+            "x": 2,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "knob",
+          "label": "Bend range",
+          "parameter": {
+            "id": 9
+          },
+          "place": {
+            "x": 4,
+            "y": 0,
+            "w": 2,
+            "h": 2
+          }
+        },
+        {
+          "element": "switch",
+          "label": "Mod wheel",
+          "parameter": {
+            "id": 10
+          },
+          "place": {
+            "x": 6,
+            "y": 0,
+            "w": 2,
+            "h": 1
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -3,12 +3,13 @@
 //! helpers they call; library.cpp's contentHash, infoJson and infoSpan; package.cpp's bundleDigest; assets.cpp's
 //! Store::addRoot), ported function by function.
 //!
-//! shortcut: the document holds the sections the Rust Session has so far (nodes, wires, parts with chains, mappings,
-//! pads, the transport, the master, scenes, the untouched list and controls). Its other sections are written as the C++
-//! writes them empty or at their defaults (assignments, unlinked and momentary controls, the key, input, splits, buses,
-//! sends, MIDI out, a part's key and Sound); each section writes its own when it is ported.
+//! shortcut: the document holds the sections the Rust Session has so far (nodes and their roles, wires, parts with
+//! chains and keys, mappings, pads, the transport, the key, the master, scenes, the untouched list, controls,
+//! assignments, unlinked and momentary controls and the input settings). Its other sections are written as the C++
+//! writes them empty or at their defaults (splits, buses, sends, MIDI out and a part's Sound); each section writes its
+//! own when it is ported.
 
-use super::{Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
+use super::{AssignmentKind, Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
 use super::{CURVE_KINDS, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
 use crate::json;
@@ -92,6 +93,17 @@ pub(super) struct State {
     /// What the documents loaded said of the builds of their plugins (lock_).
     lock: Vec<LockEntry>,
     digests: BTreeMap<String, Digest>,
+    /// Keep the tempo playing when switching Performances (keepTempo_, issue #471).
+    pub(in crate::session) keep_tempo: bool,
+}
+
+/// The keep-tempo setting the last engine saved (issue #471), beside the other persistent settings: an integer read as
+/// an istream reads it, on when not 0.
+pub(super) fn saved_keep_tempo() -> bool {
+    let Ok(text) = crate::files::data_home().and_then(|h| std::fs::read_to_string(h.join("keep-tempo")).map_err(|e| e.to_string())) else { return false };
+    let t = text.trim_start();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    digits.bytes().take_while(u8::is_ascii_digit).any(|c| c != b'0')
 }
 
 fn bad(why: impl std::fmt::Display) -> String {
@@ -454,6 +466,16 @@ impl Session {
     }
 
     /// Session::setPerformanceInfo: its name, description, tags and color; the ID, revisions and origin stay.
+    /// Session::setKeepTempo: a Settings-level option (issue #471), kept in the engine's data folder so an engine restart
+    /// keeps it.
+    pub fn set_keep_tempo(&mut self, keep: bool) -> Result<(), String> {
+        self.performance.keep_tempo = keep;
+        crate::files::write_atomically(&crate::files::data_home()?.join("keep-tempo"), if keep { "1\n" } else { "0\n" })
+    }
+    pub fn keep_tempo(&self) -> bool {
+        self.performance.keep_tempo
+    }
+
     pub fn set_performance_info(&mut self, info: &PerformanceInfo) -> Result<(), String> {
         check_info(info)?;
         let now = &self.performance.info;
@@ -579,7 +601,7 @@ impl Session {
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{},"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{}{},"sound":null}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
@@ -593,7 +615,11 @@ impl Session {
                 host.note_output_ports(),
                 join(&listed),
                 // Only a mode set on the node is stored; absent, it is the default where it sits (issue 477).
-                self.off_modes.get(&id).map_or(String::new(), |m| format!(r#","offMode":"{}""#, m.name()))
+                self.off_modes.get(&id).map_or(String::new(), |m| format!(r#","offMode":"{}""#, m.name())),
+                match self.roles.get(&id) {
+                    Some(r) => format!(r#","role":{}"#, quote(r)?),
+                    None => String::new(),
+                }
             ));
         }
         // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
@@ -696,11 +722,59 @@ impl Session {
                 untouched.push(format!(r#"{{"node":{},"param":{param}}}"#, quote(k)?));
             }
         }
+        // Physical controls' overrides, while what they name is here.
+        let mut assigned = Vec::new();
+        for o in self.assignments() {
+            let t = &o.target;
+            if o.part != 0 && !self.parts.iter().any(|p| p.id == o.part) {
+                continue;
+            }
+            let passes = if o.passes { r#","passes":true"# } else { "" };
+            if t.kind == AssignmentKind::Parameter {
+                if let Some(k) = keys.get(&t.node) {
+                    assigned.push(format!(
+                        r#"{{"control":{},"kind":"parameter","node":{},"param":{},"part":{}{passes}}}"#,
+                        quote(&o.control)?,
+                        quote(k)?,
+                        t.param,
+                        o.part
+                    ));
+                }
+                continue;
+            }
+            let here = match t.kind {
+                AssignmentKind::Control => self.macros().iter().any(|m| m.id == t.id),
+                AssignmentKind::Scene => t.id == 0 || self.scenes().iter().any(|x| x.id == t.id),
+                AssignmentKind::Panic => true,
+                _ => self.parts.iter().any(|p| p.id == t.id),
+            };
+            if here {
+                assigned.push(format!(r#"{{"control":{},"kind":{},"id":{},"part":{}{passes}}}"#, quote(&o.control)?, quote(t.kind.name())?, t.id, o.part));
+            }
+        }
+        let mut unlinked = Vec::new();
+        for c in self.unlinked() {
+            unlinked.push(quote(c)?);
+        }
+        let unlinked = if unlinked.is_empty() { String::new() } else { format!(r#","unlinked":{}"#, join(&unlinked)) };
+        let mut momentary = Vec::new();
+        for c in self.momentary() {
+            momentary.push(format!(r#"{}:{{"latch":false}}"#, quote(c)?));
+        }
+        let momentary = if momentary.is_empty() { String::new() } else { format!(r#","physicalControls":{{{}}}"#, momentary.join(",")) };
+        let mut input = Vec::new();
+        if !self.poly_aftertouch() {
+            input.push(r#""aftertouch":"channel""#);
+        }
+        if !self.input_controls() {
+            input.push(r#""controls":false"#);
+        }
+        let input = if input.is_empty() { String::new() } else { format!(r#","input":{{{}}}"#, input.join(",")) };
         let (master_level, master_pan) = self.master();
         let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
         // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
         let tail = format!(
-            r#","libraries":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{{"root":0,"scale":[0,2,4,5,7,9,11]}},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":[],"lock":{{"plugins":{}}}}}"#,
+            r#","libraries":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
             join(&named),
             numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
             json::quote(source),
@@ -711,11 +785,13 @@ impl Session {
             join(&mappings),
             pads.bank,
             join(&banks),
+            musical_key_text(&self.key()),
             master_text(master_level, master_pan)?,
             join(&scenes),
             join(&untouched),
             self.selected_scene(),
             join(&controls),
+            join(&assigned),
             join(&locked)
         ) + "\n";
         info.hash = content_hash(&format!("{head}{tail}"), &nodes_folder)?;
@@ -972,9 +1048,9 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
             name(&super::DEVICE_MATCHES, r.matching)
         ));
     }
-    // shortcut: no splits, buses, sends, MIDI out, part keys or Sounds yet: written as the C++ writes them unset.
+    // shortcut: no splits, buses, sends, MIDI out or Sounds yet: written as the C++ writes them unset.
     Ok(format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":null,"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
         p.id,
         quote(&p.name)?,
         i.port,
@@ -989,8 +1065,15 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         numeric(p.level)?,
         numeric(p.pan)?,
         p.mute,
-        p.solo
+        p.solo,
+        p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text)
     ))
+}
+
+/// keyText: a key, its root and its scale's pitch classes.
+fn musical_key_text(k: &super::MusicalKey) -> String {
+    let steps: Vec<String> = (0..12).filter(|i| k.scale >> i & 1 != 0).map(|i: u32| i.to_string()).collect();
+    format!(r#"{{"root":{},"scale":{}}}"#, k.root, join(&steps))
 }
 
 #[cfg(test)]

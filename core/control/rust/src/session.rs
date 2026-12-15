@@ -534,6 +534,7 @@ impl Session {
             saved: 0,
             performance: performance::State::default(),
         };
+        session.performance.keep_tempo = performance::saved_keep_tempo();
         session.baseline = Some(Arc::new(session.model()));
         Ok(session)
     }

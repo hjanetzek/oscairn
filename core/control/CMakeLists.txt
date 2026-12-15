@@ -186,6 +186,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample fixture, core/CMakeLists.txt).
@@ -274,7 +275,9 @@ set_tests_properties(control-prepared-instances PROPERTIES TIMEOUT 30)
 add_test(NAME control-not-blocked COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy)
 add_test(NAME control-not-blocked-taken COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy-taken)
 add_test(NAME control-not-blocked-failing COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy-failing)
-set_tests_properties(control-not-blocked control-not-blocked-taken control-not-blocked-failing PROPERTIES TIMEOUT 60)
+add_test(NAME control-not-blocked-app COMMAND oscairn-local-socket-test $<TARGET_FILE:kick-clap-fixture-normal> --busy-app)
+set_tests_properties(control-not-blocked control-not-blocked-taken control-not-blocked-failing control-not-blocked-app PROPERTIES TIMEOUT 60)
+set_tests_properties(control-not-blocked-app PROPERTIES SKIP_RETURN_CODE 77) # Windows: no app connections yet
 add_test(NAME control-native-sounds COMMAND oscairn-local-socket-test $<TARGET_FILE:oscairn_basic_synth> --sounds)
 set_tests_properties(control-native-sounds PROPERTIES TIMEOUT 30)
 

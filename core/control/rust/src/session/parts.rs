@@ -695,7 +695,14 @@ impl Session {
     // shortcut: no off or rung-out plugins, sends, empty buses or static faders yet (disabled_, rungOut_, sendSlots_,
     // staticFaders_), so every note connection is live and none drains; they come with their sections.
     pub(super) fn compile_wires(&mut self) -> Result<(), String> {
-        self.assign_slots();
+        self.compile(true)
+    }
+    /// compileWires on a graph without live gains (`live` false), as open compiles the read wires into the replacement:
+    /// no slots, the master baked into the routes into the main output, no live gain written.
+    pub(super) fn compile(&mut self, live: bool) -> Result<(), String> {
+        if live {
+            self.assign_slots();
+        }
         let outputs = self.graph.output_ports();
         let main_out = |w: &Wire| w.to == GRAPH_OUTPUT && outputs.first().is_some_and(|p| p.id == w.to_port);
         let stereo_out = outputs.first().is_some_and(|p| p.channels == 2);
@@ -725,7 +732,7 @@ impl Session {
             // With live gains a wire's own faders do not silence it: their slots do; one slot is kept for the master.
             let mut slots = [0u8; 4];
             let mut used = 0;
-            let mut live_wire = w.live && !w.faders.is_empty();
+            let mut live_wire = live && w.live && !w.faders.is_empty();
             if live_wire {
                 for part in &w.faders {
                     match (self.fader_slots.get(part), slots.get_mut(used)) {
@@ -760,8 +767,19 @@ impl Session {
             if silent {
                 continue;
             }
-            // The Session always has live gains, so whatever plays into the main output takes the master's slot.
-            let live_master = main_out(w);
+            // With live gains whatever plays into the main output takes the master's slot; without, the master is baked.
+            let live_master = live && main_out(w);
+            let (level, pan) = (self.master_level, self.master_pan);
+            let balance = |to: u32| {
+                if !stereo_out {
+                    1.0
+                } else if to != 0 {
+                    (1.0 + pan).min(1.0)
+                } else {
+                    (1.0 - pan).min(1.0)
+                }
+            };
+            let master = |to: u32| if live_master || !main_out(w) { 1.0 } else { level * balance(to) };
             for (&(from, to, _), &(_, _, gain)) in compiled.iter().zip(&unpanned) {
                 let (mut s, mut next) = (slots, used);
                 if let (Some(pan), Some(at)) = (pan_slots, s.get_mut(next)) {
@@ -772,7 +790,7 @@ impl Session {
                     *at = (if stereo_out && to != 0 { MASTER_SLOTS[1] } else { MASTER_SLOTS[0] }) as u8;
                 }
                 let factor = if live_wire { w.fixed } else { w.level };
-                *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), s)).or_insert(0.0) += factor * gain;
+                *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), s)).or_insert(0.0) += factor * gain * master(to);
             }
         }
         let mut existing = BTreeMap::new();
@@ -816,6 +834,9 @@ impl Session {
             if !present.contains(&(from, to)) || self.graph.note_zones(from, to) != zones {
                 self.graph.connect_notes(from, to, &zones).map_err(|r| r.0.to_owned())?;
             }
+        }
+        if !live {
+            return Ok(());
         }
         self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once

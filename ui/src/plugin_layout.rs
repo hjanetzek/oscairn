@@ -7,17 +7,32 @@
 
 use crate::grid::Param;
 use crate::tabs::{Model, Page, Placed};
-pub use oscairn_layout::{pick, Layout, Place};
+pub use oscairn_layout::{pick, Layout, Place, Widget};
 
-/// The layout files beside a plugin's build: `Layouts/*.json` in the build folder, or in the folder holding a build
-/// file (docs/layout-file.md "Where the files live"), by name. None readable: none.
-pub fn files(build: &str) -> Vec<String> {
-    let build = std::path::Path::new(build);
-    let folder = if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts");
-    let Ok(read) = std::fs::read_dir(folder) else { return vec![] };
-    let mut paths: Vec<_> = read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-    paths.sort();
-    paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
+/// The layout files beside a plugin's build: `*.json` in `Layouts/<id>/` when the bundle has a folder for the plugin's
+/// id, else in `Layouts/`, in the build folder or in the folder holding a build file (docs/layout-file.md "Where the
+/// files live"; oscairn_layout::files, which follows no link), by name. None readable: none.
+pub fn files(build: &str, id: &str) -> Vec<String> {
+    oscairn_layout::files(std::path::Path::new(build), id).iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
+}
+
+/// The folder a plugin's layouts (and their `widgets/`) are read from: `Layouts/<id>/` or `Layouts/`
+/// (oscairn_layout::folder).
+pub fn folder(build: &str, id: &str) -> std::path::PathBuf {
+    oscairn_layout::folder(std::path::Path::new(build), id)
+}
+
+/// A focus stop the widget lists (`out property <[Stop]> stops`): its rectangle in fractions of the widget's size, its
+/// label, whether a knob on it is the host's step of bound parameter `index` (`value`) or the widget's `adjust`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stop {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub label: String,
+    pub adjust: bool,
+    pub index: usize,
 }
 
 /// A layout file read against the editor's parameters, or the check's words for why it cannot be drawn.

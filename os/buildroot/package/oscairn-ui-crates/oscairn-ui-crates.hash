@@ -155,6 +155,7 @@ sha256  d231dfb89cfffdbc30e7fc41579ed6066ad03abda9e567ccafae602b97ec5024  hermit
 sha256  e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284  hermit-abi-0.5.3.crate
 sha256  7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70  hex-0.4.3.crate
 sha256  48ce8546b993eaf241d69ded33b1be6d205dd9857ec879d9d18bd05d3676e144  htmlparser-0.2.1.crate
+sha256  a32cd6edc5422d1525fbe4ed29635b642fdbb26ae7036abc20eee063faa45d4a  i-slint-backend-qt-1.18.1.crate
 sha256  fb974705d61ba56034f6129ff61f3e6282a2c0c07752f25e6cb417d81c0f0958  i-slint-backend-selector-1.18.1.crate
 sha256  01943d6c5ea5bc913d497bdaa423c309e7627afff47a6794bfd13be5c564209f  i-slint-backend-testing-1.18.1.crate
 sha256  dae4fcf1b19e9cb109984d2af87d2b9485388c619265bff71dd523133888bee2  i-slint-backend-winit-1.18.1.crate
@@ -362,6 +363,7 @@ sha256  819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68  skrifa
 sha256  0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5  slab-0.4.12.crate
 sha256  15e477d5ff6fec20909100ff8f7062432ebfbda7a62a0f37d0252aa126f38c83  slint-1.18.1.crate
 sha256  3ea28d4e1ad47d829b91e227f17037fac07a8001668a93fee47ac04f88718ebc  slint-build-1.18.1.crate
+sha256  645cf39fcf871b5b49f7319973e8dee7af03ee51c5a2c8e1e7466d72acc8b217  slint-interpreter-1.18.1.crate
 sha256  35e74b13d20884dc480ce37d0fabbf02cb4bc0df2a595434feac96ca7c2a0f15  slint-macros-1.18.1.crate
 sha256  bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038  slotmap-1.1.1.crate
 sha256  149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46  smallvec-1.16.5.crate

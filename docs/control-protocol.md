@@ -835,6 +835,11 @@ which its shell treats as a crash. The figures are proposals, to be tuned on a d
 requests a second with a burst of 500, and 4 expensive ones a second with a burst of 16
 (`appRate`, `appBurst`, `costlyRate`, `costlyBurst`, `appFlood` in `local_socket.cpp`).
 
+In each server poll, trusted clients are read before apps, and an app (all its connections together) runs at most one
+expensive request; its others wait for the next poll. After an app's long request made another client wait
+(`-32009`), the app's expensive requests wait up to 25 ms, or until a trusted client's request has run, so that
+client's retries land first.
+
 `LocalClient::call` waits for its matching response while retaining interleaved
 notifications. The default deadline is 1 second. Timeout, malformed response, mismatched
 ID or disconnection closes the connection. A mutation may already have applied when
