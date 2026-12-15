@@ -1911,6 +1911,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                         if(!state[j]){state[j]=1;path.push_back({j,0});}
                         continue;}
                     state[path.back().first]=2;path.pop_back();}}
+            if(busWays(parts)>busVisits)bad("a bus reaches other buses by more than 256 ways");
         }
         for(auto c:array(field(d,"wires"),Graph::maxAudioConnections)){
             Wire w;const auto kind=text(field(c,"kind")),owner=text(field(c,"owner"));
@@ -2025,6 +2026,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                     for(const auto j:below[i])if(tabled[j])tabled[i]=1; // every control below is done: no loop
                     state[i]=2;path.pop_back();}}
             for(size_t i=0;i<macros.size();++i)if(macros[i].sourceNode && tabled[i])bad("a control a plugin's lane drives has a table curve below it");
+            if(controlPaths(macros)>controlVisits)bad("a control reaches other controls by more than 4096 paths");
         }
         for(const auto& s:scenes)for(const auto& [m,v]:s.macros)if(!macroIds.count(m))bad("a scene value for an unknown control");
     }
@@ -2447,6 +2449,20 @@ std::vector<std::string> Session::loadSoundInto(uint32_t partId,const fs::path& 
         auto& part=findPart(partId);
         const auto old=nodesOf(part);
         std::set<uint32_t> oldControls;for(const auto& m:macros_)if(m.part==partId)oldControls.insert(m.id);
+        {
+            // The controls as they will be (below: the part's old ones go, a target on one moves to the Sound's by its
+            // name), checked as an edit is.
+            std::vector<Macro> next;
+            for(auto m:macros_){
+                if(oldControls.count(m.id))continue;
+                for(auto& t:m.targets)if(t.kind==MacroTarget::Kind::Macro && oldControls.count(t.macro)){
+                    const auto name=findMacro(t.macro).name;
+                    const auto same=std::find_if(arriving.begin(),arriving.end(),[&](const Macro& a){return a.name==name;});
+                    t.macro=same==arriving.end()?0:same->id;}
+                next.push_back(std::move(m));}
+            next.insert(next.end(),arriving.begin(),arriving.end());
+            if(controlPaths(next)>controlVisits)bad("a control reaches other controls by more than 4096 paths");
+        }
         // As editWires: if the new wiring does not compile, the parts and wires return to how they were.
         auto partsBefore=parts_;auto wiresBefore=wires_;
         try{
@@ -2732,6 +2748,9 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
             }
             macros.push_back(std::move(macro));
         }
+        // What comes targets only what comes, so it is checked alone as a read is.
+        if(controlPaths(macros)>controlVisits)bad("a control reaches other controls by more than 4096 paths");
+        if(busWays(parts)>busVisits)bad("a bus reaches other buses by more than 256 ways");
         // Scenes: all with all of it, else those chosen, each under a name free here, holding
         // only what comes.
         {
