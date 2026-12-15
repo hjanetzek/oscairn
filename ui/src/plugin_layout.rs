@@ -29,12 +29,18 @@ pub fn parse(text: &str, params: &[Param]) -> Result<Layout, String> {
     oscairn_layout::read(text.as_bytes(), "layout", &params)
 }
 
-/// The pages model the grid draws: one page per layout page, no tabs (a layout page is a tab of the one row).
+/// The pages model the grid draws: one page per layout page, its nested pages its tabs (and their groups: a third level).
 pub fn model(layout: &Layout) -> Model {
     let pages = layout
         .pages
         .iter()
-        .map(|p| Page { name: p.title.clone(), tabs: vec![], params: p.items.iter().map(|i| Placed { param: i.param, tab: None, heading: i.heading.clone() }).collect(), indexed: None })
+        .map(|p| Page {
+            name: p.title.clone(),
+            tabs: p.tabs.clone(),
+            params: p.items.iter().map(|i| Placed { param: i.param, tab: i.tab, heading: i.heading.clone() }).collect(),
+            indexed: None,
+            groups: p.groups.clone(),
+        })
         .collect();
     Model { pages }
 }

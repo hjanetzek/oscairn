@@ -37,13 +37,20 @@ pub struct Layout {
     /// The cells `place` counts in: columns and rows (12 by 8 when the file gives none).
     pub grid: (u32, u32),
     pub pages: Vec<LayoutPage>,
+    /// The `tabs` block's placement of each level (format version 2, RFC 0051 step 3): -1 the host's, 0 top, 1 left,
+    /// 2 bottom, 3 right (the numbers the UI's TabPages draws by).
+    pub places: [i32; 3],
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutPage {
     pub title: String,
-    /// The headings placed at their cells (`label` elements with a `place`).
-    pub labels: Vec<(String, Place)>,
+    /// The headings placed at their cells (`label` elements with a `place`), with the nested page they are on.
+    pub labels: Vec<(String, Place, Option<usize>)>,
+    /// The page's nested pages (version 2): the pages of elements under it in order, and, where there is a third level,
+    /// the second level's names with their range of those.
+    pub tabs: Vec<String>,
+    pub groups: Vec<(String, std::ops::Range<usize>)>,
     /// In order: the heading it sits under, the parameter (an index into the editor's), the control the element
     /// names ("" for a table's column: the host's choice), and its visibility rule (a parameter and the value it
     /// must have).
@@ -72,10 +79,19 @@ pub struct Item {
     pub text: Option<String>,
     /// A `button`'s icon (`ICONS`' place from 1; 0 none).
     pub icon: i32,
+    /// The nested page it is on (an index into its page's `tabs`); None on a page of elements.
+    pub tab: Option<usize>,
 }
 
 /// The icons a `button` may name (docs/layout-file.md), in the order the widgets draw them from 1.
 pub const ICONS: [&str; 2] = ["power", "edit"];
+
+/// A `tabs` level's placements, and the numbers `Layout::places` gives them (-1 the host's).
+const PLACES: [(&str, i32); 5] = [("top", 0), ("bottom", 2), ("left", 1), ("right", 3), ("host", -1)];
+
+/// The most pages in one list of them, and the most levels.
+const MOST_PAGES: usize = 16;
+const LEVELS: usize = 3;
 
 /// The rich views a `view` may name.
 const VIEWS: [&str; 4] = ["fm", "envelope", "keymap", "waveform"];
@@ -99,11 +115,11 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
 }
 
 impl Layout {
-    /// Whether a page's parameter under a heading is shown: every element of it there whose rules hold keeps it (`selected` is a
-    /// table's selected row by its id).
-    pub fn shown(&self, page: usize, heading: &str, param: usize, value: &dyn Fn(usize) -> f64, selected: &dyn Fn(&str) -> u64) -> bool {
+    /// Whether a page's (and nested page's) parameter under a heading is shown: every element of it there whose rules hold
+    /// keeps it (`selected` is a table's selected row by its id).
+    pub fn shown(&self, page: usize, tab: Option<usize>, heading: &str, param: usize, value: &dyn Fn(usize) -> f64, selected: &dyn Fn(&str) -> u64) -> bool {
         self.pages.get(page).is_none_or(|p| {
-            p.items.iter().filter(|i| i.param == param && i.heading == heading).any(|i| {
+            p.items.iter().filter(|i| i.param == param && i.heading == heading && i.tab == tab).any(|i| {
                 i.visible.is_none_or(|(q, v)| value(q) == v)
                     && i.rows.as_ref().is_none_or(|(t, rows)| rows.contains(&selected(t)))
                     && i.detail.as_ref().is_none_or(|(t, row)| selected(t) == *row)
@@ -585,13 +601,16 @@ fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
     if !matches!(root, Value::Object(_)) {
         return Err(fail("", "is not a JSON object"));
     }
-    only_keys(&root, &["format", "version", "screen", "name", "logo", "palette", "pages"], file, "")?;
+    only_keys(&root, &["format", "version", "screen", "name", "logo", "palette", "tabs", "pages"], file, "")?;
     if string_member(&root, "format", file, "")? != "oscairn.layout" {
         return Err(fail("", "is not an oscairn.layout file (its \"format\" is not \"oscairn.layout\")"));
     }
-    if !matches!(root.member("version"), Some(Value::Number(n)) if n == "1") {
-        return Err(fail("", "is not oscairn.layout version 1"));
-    }
+    // Version 2 (RFC 0051) adds nested pages and the tabs block.
+    let two = match root.member("version") {
+        Some(Value::Number(n)) if n == "1" => false,
+        Some(Value::Number(n)) if n == "2" => true,
+        _ => return Err(fail("", "is not oscairn.layout version 1 or 2")),
+    };
     // The screen: a mode the RFC defines and a minimum size.
     let Some(screen @ Value::Object(_)) = root.member("screen") else { return Err(fail("/screen", "is missing")) };
     let mut grid = Grid { columns: 12, rows: 8 };
@@ -618,21 +637,86 @@ fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
     if w < 1. || h < 1. {
         return Err(fail("/screen/min", "needs a width and height of at least one"));
     }
-    let Some(Value::Array(pages)) = root.member("pages") else { return Err(fail("/pages", "is missing")) };
-    if pages.is_empty() {
-        return Err(fail("/pages", "needs at least one page"));
-    }
-    for (n, page) in pages.iter().enumerate() {
-        let path = format!("/pages/{n}");
-        if !matches!(page, Value::Object(_)) {
-            return Err(fail(&path, "is not a page object"));
+    let mut levels = 0;
+    if let Some(tabs) = root.member("tabs") {
+        if !two {
+            return Err(fail("/tabs", "needs format version 2"));
         }
-        only_keys(page, &["id", "title", "elements"], file, &path)?;
-        let Some(elements @ Value::Array(_)) = page.member("elements") else { return Err(fail(&format!("{path}/elements"), "is missing")) };
-        let mut walk = Walk { file, ps, tables: vec![], grid, details: HashMap::new() };
-        walk.elements(elements, &format!("{path}/elements"), None)?;
+        levels = tabs_block(tabs, file)?;
+    }
+    let mut depth = 0;
+    pages_of(root.member("pages"), file, "/pages", 1, &mut depth, ps, grid, two)?;
+    if levels > depth {
+        return Err(fail("/tabs/levels", &format!("has {levels} levels; the pages have {depth}")));
     }
     Ok((root, grid))
+}
+
+/// A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above the
+/// third level and in a version 2 file (`nesting`), of pages. `depth` is the deepest level found.
+#[allow(clippy::too_many_arguments)]
+fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: &mut usize, ps: &[Param], grid: Grid, nesting: bool) -> Check {
+    let Some(Value::Array(list)) = pages else { return Err(problem(file, path, "is missing")) };
+    if list.is_empty() {
+        return Err(problem(file, path, "needs at least one page"));
+    }
+    if list.len() > MOST_PAGES {
+        return Err(problem(file, path, "has more than 16 pages"));
+    }
+    *depth = (*depth).max(level);
+    for (n, page) in list.iter().enumerate() {
+        let here = format!("{path}/{n}");
+        if !matches!(page, Value::Object(_)) {
+            return Err(problem(file, &here, "is not a page object"));
+        }
+        only_keys(page, &["id", "title", "elements", "pages"], file, &here)?;
+        let (kids, elements) = (page.member("pages"), page.member("elements"));
+        if kids.is_some() && elements.is_some() {
+            return Err(problem(file, &here, "has both \"elements\" and \"pages\""));
+        }
+        if kids.is_some() {
+            if !nesting {
+                return Err(problem(file, &format!("{here}/pages"), "needs format version 2"));
+            }
+            if level == LEVELS {
+                return Err(problem(file, &format!("{here}/pages"), "is a fourth level of pages (three at most)"));
+            }
+            pages_of(kids, file, &format!("{here}/pages"), level + 1, depth, ps, grid, nesting)?;
+            continue;
+        }
+        let Some(elements @ Value::Array(_)) = elements else { return Err(problem(file, &format!("{here}/elements"), "is missing")) };
+        let mut walk = Walk { file, ps, tables: vec![], grid, details: HashMap::new() };
+        walk.elements(elements, &format!("{here}/elements"), None)?;
+    }
+    Ok(())
+}
+
+/// The `tabs` block: at most three levels, each with an optional placement of the five; its level count.
+fn tabs_block(tabs: &Value, file: &str) -> Check<usize> {
+    if !matches!(tabs, Value::Object(_)) {
+        return Err(problem(file, "/tabs", "is not an object"));
+    }
+    only_keys(tabs, &["levels"], file, "/tabs")?;
+    let Some(levels) = tabs.member("levels") else { return Ok(0) };
+    let Value::Array(levels) = levels else { return Err(problem(file, "/tabs/levels", "is not an array")) };
+    for (n, l) in levels.iter().enumerate() {
+        let here = format!("/tabs/levels/{n}");
+        if !matches!(l, Value::Object(_)) {
+            return Err(problem(file, &here, "is not an object"));
+        }
+        only_keys(l, &["placement"], file, &here)?;
+        if l.member("placement").is_none() {
+            continue;
+        }
+        let place = string_member(l, "placement", file, &here)?;
+        if !PLACES.iter().any(|p| p.0 == place) {
+            return Err(problem(file, &format!("{here}/placement"), &format!("is not top, bottom, left, right or host: \"{place}\"")));
+        }
+    }
+    if levels.len() > LEVELS {
+        return Err(problem(file, "/tabs/levels", "has more than three levels"));
+    }
+    Ok(levels.len())
 }
 
 // ---- what the UI draws: ui/src/plugin_layout.rs's parse, over a file the check passed
@@ -652,8 +736,15 @@ pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
             pages.push(drawn.page(page, grid)?);
         }
     }
+    let mut places = [-1; LEVELS];
+    if let Some(Value::Array(levels)) = doc.member("tabs").and_then(|t| t.member("levels")) {
+        for (to, l) in places.iter_mut().zip(levels) {
+            let name = l.member("placement").and_then(as_str).unwrap_or("host");
+            *to = PLACES.iter().find(|p| p.0 == name).map_or(-1, |p| p.1);
+        }
+    }
     let cells = |n: i64| u32::try_from(n).unwrap_or(0);
-    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages })
+    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places })
 }
 
 fn as_str(v: &Value) -> Option<&str> {
@@ -727,8 +818,43 @@ impl Drawn<'_> {
         Ok((Some((self.param(v.member("parameter"), None)?, value)), None))
     }
 
+    /// A first-level page: its elements, or its nested pages as its tabs (the second level's names its groups where a
+    /// third level is under it).
     fn page(&mut self, page: &Value, grid: Grid) -> Check<LayoutPage> {
-        let mut out = LayoutPage { title: text_of(page, "title").unwrap_or_default().to_owned(), labels: vec![], items: vec![] };
+        let title = |p: &Value| text_of(p, "title").unwrap_or_default().to_owned();
+
+        let mut out = LayoutPage { title: title(page), labels: vec![], items: vec![], tabs: vec![], groups: vec![] };
+        let Some(second) = nested(page) else {
+            self.leaf(page, None, &mut out, grid)?;
+            return Ok(out);
+        };
+        let mut third = false;
+        for entry in second {
+            let start = out.tabs.len();
+            match nested(entry) {
+                None => {
+                    out.tabs.push(title(entry));
+                    self.leaf(entry, Some(start), &mut out, grid)?;
+                }
+                Some(list) => {
+                    third = true;
+                    for p in list {
+                        out.tabs.push(title(p));
+                        self.leaf(p, Some(out.tabs.len() - 1), &mut out, grid)?;
+                    }
+                }
+            }
+            out.groups.push((title(entry), start..out.tabs.len()));
+        }
+        if !third {
+            out.groups.clear(); // no third level under this page: the tabs are the second
+        }
+        Ok(out)
+    }
+
+    /// A page of elements drawn into `out`, its items and placed headings on its nested page `tab`.
+    fn leaf(&mut self, page: &Value, tab: Option<usize>, out: &mut LayoutPage, grid: Grid) -> Check {
+        let (items, labels) = (out.items.len(), out.labels.len());
         let elements = match page.member("elements") {
             Some(Value::Array(e)) => e.as_slice(),
             _ => &[],
@@ -767,6 +893,7 @@ impl Drawn<'_> {
                         place: at,
                         text,
                         icon,
+                        tab: None,
                     };
                     self.push(&mut out.items, item)?;
                 }
@@ -785,13 +912,14 @@ impl Drawn<'_> {
                         place: at,
                         text: None,
                         icon: 0,
+                        tab: None,
                     };
                     self.push(&mut out.items, item)?;
                 }
                 "label" => {
                     let text = text_of(e, "text").or(text_of(e, "label")).unwrap_or_default().to_owned();
                     match at {
-                        Some(at) => out.labels.push((text, at)),
+                        Some(at) => out.labels.push((text, at, None)),
                         None => heading = text,
                     }
                 }
@@ -820,6 +948,7 @@ impl Drawn<'_> {
                                 place: None,
                                 text: None,
                                 icon: 0,
+                                tab: None,
                             };
                             self.push(&mut out.items, item)?;
                         }
@@ -856,6 +985,7 @@ impl Drawn<'_> {
                                 place: None,
                                 text: None,
                                 icon: 0,
+                                tab: None,
                             };
                             self.push(&mut out.items, item)?;
                         }
@@ -884,6 +1014,7 @@ impl Drawn<'_> {
                             place: None,
                             text: None,
                             icon: 0,
+                            tab: None,
                         };
                         self.push(&mut out.items, item)?;
                     }
@@ -891,7 +1022,17 @@ impl Drawn<'_> {
                 _ => {} // an image: not drawn yet
             }
         }
-        Ok(out)
+        out.items.iter_mut().skip(items).for_each(|i| i.tab = tab);
+        out.labels.iter_mut().skip(labels).for_each(|l| l.2 = tab);
+        Ok(())
+    }
+}
+
+/// A checked page's nested pages, if it has them.
+fn nested(p: &Value) -> Option<&[Value]> {
+    match p.member("pages") {
+        Some(Value::Array(list)) => Some(list.as_slice()),
+        _ => None,
     }
 }
 

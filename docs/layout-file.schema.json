@@ -16,7 +16,11 @@
       "const": "oscairn.layout"
     },
     "version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ],
+      "description": "1, or 2 for nested pages and the tabs block (RFC 0051)."
     },
     "screen": {
       "type": "object",
@@ -84,29 +88,54 @@
         "type": "string"
       }
     },
+    "tabs": {
+      "description": "Where each level of pages puts its tabs (RFC 0051 step 3); a level without a placement, or a file without the block, gets the host's. No more levels than the pages have (the check counts them).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "levels": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "placement": {
+                "enum": [
+                  "top",
+                  "bottom",
+                  "left",
+                  "right",
+                  "host"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
     "pages": {
       "type": "array",
       "minItems": 1,
+      "maxItems": 16,
       "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "elements"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "title": {
-            "type": "string"
-          },
-          "elements": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-              "$ref": "#/$defs/element"
-            }
-          }
+        "$ref": "#/$defs/page"
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "version": {
+        "const": 1
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "tabs": false,
+      "pages": {
+        "items": {
+          "$ref": "#/$defs/page3"
         }
       }
     }
@@ -375,6 +404,109 @@
           "minimum": 1
         }
       }
+    },
+    "page": {
+      "description": "A first-level page: elements, or pages of its own (docs/layout-file.md \"Pages\").",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "elements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/element"
+          }
+        },
+        "pages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/page2"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "elements"
+          ]
+        },
+        {
+          "required": [
+            "pages"
+          ]
+        }
+      ]
+    },
+    "page2": {
+      "description": "A second-level page: elements, or pages of its own.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "elements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/element"
+          }
+        },
+        "pages": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/page3"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "elements"
+          ]
+        },
+        {
+          "required": [
+            "pages"
+          ]
+        }
+      ]
+    },
+    "page3": {
+      "description": "A page of elements only: a third-level page (three levels at most), or any page of a version 1 file.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "elements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/element"
+          }
+        }
+      },
+      "required": [
+        "elements"
+      ]
     }
   }
 }
