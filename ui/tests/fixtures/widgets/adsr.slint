@@ -12,30 +12,58 @@ export component Adsr inherits OscairnWidget {
         { x: 0.5, y: 0, w: 0.25, h: 1, label: "Sustain", kind: "value", index: 2 },
         { x: 0.75, y: 0, w: 0.25, h: 1, label: "Release", kind: "value", index: 3 },
     ];
-    property <length> seg: root.width / 4;
+    // A handle touched takes the cursor; a drag sets its value in a gesture.
+    callback select(int);
+    callback begin(int);
+    callback set(int, float);
+    callback end(int);
+    // Drawn on a card, inset by the theme's padding so the handles are whole.
+    property <length> inner-w: root.width - 2 * Theme.pad;
+    property <length> inner-h: root.height - 2 * Theme.pad;
+    property <length> seg: root.inner-w / 4;
     property <length> ax: root.values[0] * root.seg;
     property <length> dx: root.ax + root.values[1] * root.seg;
-    property <length> sy: (1 - root.values[2]) * root.height;
+    property <length> sy: (1 - root.values[2]) * root.inner-h;
     property <length> rx: root.dx + root.seg + root.values[3] * root.seg;
+    Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    curve := Rectangle {
+    x: Theme.pad;
+    y: Theme.pad;
+    width: root.inner-w;
+    height: root.inner-h;
     Path {
         stroke: Theme.accent;
         stroke-width: Theme.stroke;
-        viewbox-width: root.width / 1px;
-        viewbox-height: root.height / 1px;
-        MoveTo { x: 0; y: root.height / 1px; }
+        viewbox-width: root.inner-w / 1px;
+        viewbox-height: root.inner-h / 1px;
+        MoveTo { x: 0; y: root.inner-h / 1px; }
         LineTo { x: root.ax / 1px; y: 0; }
         LineTo { x: root.dx / 1px; y: root.sy / 1px; }
         LineTo { x: (root.dx + root.seg) / 1px; y: root.sy / 1px; }
-        LineTo { x: root.rx / 1px; y: root.height / 1px; }
+        LineTo { x: root.rx / 1px; y: root.inner-h / 1px; }
     }
-    for p[i] in [{ x: root.ax, y: 0px }, { x: root.dx, y: root.sy }, { x: root.dx + root.seg, y: root.sy }, { x: root.rx, y: root.height }]: Rectangle {
+    for p[i] in [{ x: root.ax, y: 0px }, { x: root.dx, y: root.sy }, { x: root.dx + root.seg, y: root.sy }, { x: root.rx, y: root.inner-h }]: Rectangle {
         x: p.x - 6px;
         y: p.y - 6px;
         width: 12px;
         height: 12px;
         border-radius: 6px;
         background: i == root.focused ? Theme.accent : Theme.muted;
+        TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.select(i);
+                    root.begin(i);
+                } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.end(i);
+                }
+            }
+            moved => {
+                root.set(i, max(0, min(1, root.values[i] + (self.mouse-x - self.pressed-x) / root.seg)));
+            }
+        }
     }
-    Text { x: 4px; y: 4px; color: Theme.ink; font-size: Theme.small;
-           text: root.focused >= 0 ? root.texts[root.focused] : ""; }
+    }
+    Text { x: Theme.pad; y: Theme.pad; color: Theme.ink; font-size: Theme.small;
+           text: root.focused >= 0 && root.focused < root.texts.length ? root.texts[root.focused] : ""; }
 }

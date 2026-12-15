@@ -8,13 +8,15 @@
 
 import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
 import { Row, ScrollBar } from "part.slint";
+import { WidgetLayer } from "@oscairn-widgets/slot.slint";
 
 export struct GridTile {
     x: length,
     y: length,
     w: length,
     h: length,
-    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button
+    kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button,
+              // 11 a widget's focus stop (the widget draws it: the tile is its cursor and its accessible node)
     name: string,
     value: string,
     norm: float, // the value from 0 to 1 (a range's low end)
@@ -177,6 +179,7 @@ export global GridState {
     callback show-tab(int);
     callback scrolled(length);
     callback resized(); // the tiles' area changed size: laid out again
+    callback widget-input(); // a widget asked something of the page (src/widgets.rs `Event`)
 }
 
 // A waveform drawn as a path (a saw, square, sine, triangle, noise, pulse, saw down, sample and hold), in the text's color.
@@ -424,6 +427,14 @@ component Tile inherits Rectangle {
     in property <GridTile> data;
     in property <int> index;
     in property <bool> live: true; // the screen it is on is shown
+    // A widget's focus stop is an accessible node of its own: the widget's drawing has none (RFC 0051, Accessibility).
+    if data.kind == 11: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        accessible-role: slider;
+        accessible-label: data.name;
+        accessible-value: data.value;
+    }
     // What a touch does, said to whoever shows the tile: a page of the grid (`Grid`) or a row of tiles (`TileRow`).
     callback grab(int, int);
     callback drag(int, int, float);
@@ -470,7 +481,7 @@ component Tile inherits Rectangle {
     property <bool> upright: data.kind == 7 || data.kind == 8;
     property <length> foot: root.upright ? Theme.small * 1.5 + Theme.pad-narrow : 0px;
     // A tile alone is a section; one in a run is drawn by its card.
-    if !data.linked && data.kind != 10: Section {
+    if !data.linked && data.kind != 10 && data.kind != 11: Section {
         width: parent.width;
         height: parent.height;
     }
@@ -498,7 +509,7 @@ component Tile inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if !root.compact && !root.line && data.kind != 10: Text {
+    if !root.compact && !root.line && data.kind != 10 && data.kind != 11: Text {
         x: root.pad;
         y: root.name-y;
         width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
@@ -522,7 +533,7 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10) || root.says) && !(root.compact && data.kind == 1) && !root.line: Text {
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !(root.compact && data.kind == 1) && !root.line: Text {
         x: root.upright ? root.pad : parent.width * 0.55;
         y: root.upright ? parent.height - root.foot : root.name-y;
         width: root.upright ? parent.width - 2 * root.pad : parent.width * 0.45 - root.pad;
@@ -755,7 +766,7 @@ component Tile inherits Rectangle {
     }
     // Touch: drag on knobs and sliders (a range takes the nearer end), tap on switches and dropdowns; a stepper's
     // minus and plus take their own taps.
-    if data.kind != 2 && data.kind != 6 && data.kind != 9: TouchArea {
+    if data.kind != 2 && data.kind != 6 && data.kind != 9 && data.kind != 11: TouchArea {
         property <float> start;
         property <int> end;
         property <float> across: (self.mouse-x - root.cx - root.reach) / max(1px, root.cw - 2 * root.reach);
@@ -1056,6 +1067,12 @@ export component Grid inherits Rectangle {
             y: c.y - GridState.scroll;
             width: c.w;
             height: c.h;
+        }
+        // The page's widgets (RFC 0051), under their stops' tiles.
+        if !GridState.list-rows: WidgetLayer {
+            width: parent.width;
+            height: parent.height;
+            scroll: GridState.scroll;
         }
         if !GridState.list-rows: Rectangle {
             for t[i] in GridState.tiles: Tile {

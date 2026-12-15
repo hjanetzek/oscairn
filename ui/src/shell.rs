@@ -590,6 +590,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     grid.on_view_move(move |v, x, y| with_app(id, |a| a.on_params(|p| p.view_move(v, x, y))));
     grid.on_view_up(move |v, x, y| with_app(id, |a| a.on_params(|p| p.view_up(v, x, y))));
         grid.on_resized(move || with_app(id, |a| a.on_params(crate::params::Screen::shown)));
+        grid.on_widget_input(move || with_app(id, |a| a.on_params(crate::params::Screen::widget_input)));
     let keys = ui.global::<KeyboardState>();
     keys.on_pressed(move |i| with_app(id, |a| a.keyboard_press(i)));
     crate::keystrip::install(ui);
@@ -2598,6 +2599,10 @@ impl App {
         self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
         // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
         self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
+        // Its widgets' files are in the same folder, compiled once per plugin version (RFC 0051).
+        let plugin = found.map(|n| &n["plugin"]);
+        let text = |k: &str| plugin.and_then(|p| p[k].as_str()).unwrap_or_default().to_string();
+        self.params.set_plugin(&text("id"), &text("version"), plugin.and_then(|p| p["path"].as_str()).map(crate::plugin_layout::folder));
         self.go(Screen::Params);
     }
 

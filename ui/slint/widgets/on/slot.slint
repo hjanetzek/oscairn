@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// RFC 0051 step 1 (#621): a widget compiled at run time by slint-interpreter, drawn inside the shell's own tree through
-// Slint's experimental ComponentContainer (src/widgets.rs). build.rs picks this file with the `widgets` cargo feature.
+// Widgets compiled at run time by slint-interpreter, drawn inside the shell's own tree through Slint's experimental
+// ComponentContainer (src/widgets.rs). build.rs picks this file with the `widgets` cargo feature.
 
 export global WidgetProbe {
     in property <component-factory> factory;
@@ -8,10 +8,36 @@ export global WidgetProbe {
     in property <int> place;
 }
 
+// RFC 0051 step 1 (#621): the probe's slot.
 export component WidgetSlot inherits Rectangle {
     ComponentContainer {
         width: parent.width;
         height: parent.height;
         component-factory: WidgetProbe.factory;
+    }
+}
+
+// A widget a layout places (#624): its rectangle in the grid's area, before the scroll, and the factory that makes it.
+export struct WidgetPlace {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    factory: component-factory,
+}
+
+export global WidgetState {
+    in property <[WidgetPlace]> places;
+}
+
+// The page's widgets, over the tiles they stand for (the grid draws each stop's cursor and accessible node over them).
+export component WidgetLayer inherits Rectangle {
+    in property <length> scroll;
+    for p in WidgetState.places: ComponentContainer {
+        x: p.x;
+        y: p.y - root.scroll;
+        width: p.w;
+        height: p.h;
+        component-factory: p.factory;
     }
 }

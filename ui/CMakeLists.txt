@@ -71,11 +71,12 @@ if(WIN32)
 else()
     set_tests_properties(ui-rust PROPERTIES TIMEOUT 900)
 endif()
-# The run-time widget's embedding (src/widgets.rs) rests on Slint's experimental ComponentContainer: its tests run here at
-# every Slint upgrade, also where the feature is off. Not on Windows, where a second build of the tests costs too long.
+# The run-time widgets (src/widgets.rs, src/tests/widget_runtime.rs) rest on Slint's experimental ComponentContainer and
+# hidden interpreter API: their tests run here at every Slint upgrade, also where the feature is off. Not on Windows,
+# where a second build of the tests costs too long.
 if(NOT OSCAIRN_UI_WIDGETS AND NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME ui-widgets COMMAND ${CMAKE_COMMAND} -E env ${ui_env}
-        ${SAMPLEPACK_CARGO} test --release --locked ${ui_options} ${ui_features} --features widgets --target-dir "${ui_dir}" widgets::tests
+        ${SAMPLEPACK_CARGO} test --release --locked ${ui_options} ${ui_features} --features widgets --target-dir "${ui_dir}" widget
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(ui-widgets PROPERTIES TIMEOUT 900)
 endif()
