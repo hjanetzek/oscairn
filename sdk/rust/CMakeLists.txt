@@ -30,3 +30,17 @@ add_test(NAME control-plugin-check-rust-instrument COMMAND oscairn-plugin-check 
 set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-instrument PROPERTIES TIMEOUT 60)
 set_tests_properties(control-plugin-check-rust-effect PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*gain.json is valid")
 set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-instrument PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
+# Layouts per plugin id (#699): the gain example in a bundle with its layout in Layouts/org.oscairn.example.gain/ is
+# checked against that file and not the plain Layouts/ one (which is not a layout); a folder there whose name cannot be
+# a plugin id is refused.
+foreach(kind own hostile)
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/layout-bundle-${kind}")
+    add_test(NAME control-plugin-check-layouts-${kind}-setup COMMAND ${CMAKE_COMMAND} -DBUILD=${sdk_example_gain}
+        -DLAYOUT=${sdk_dir}/examples/gain/Layouts/gain.json -DOUT=${out} -DHOSTILE=$<STREQUAL:${kind},hostile> -P "${sdk_dir}/layout_bundle.cmake")
+    add_test(NAME control-plugin-check-layouts-${kind} COMMAND oscairn-plugin-check "${out}/oscairn-example-gain.clap" org.oscairn.example.gain effect)
+    set_tests_properties(control-plugin-check-layouts-${kind}-setup PROPERTIES FIXTURES_SETUP layout-bundle-${kind})
+    set_tests_properties(control-plugin-check-layouts-${kind} PROPERTIES FIXTURES_REQUIRED layout-bundle-${kind} TIMEOUT 60)
+endforeach()
+set_tests_properties(control-plugin-check-layouts-own PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*Layouts.org.oscairn.example.gain.gain.json is valid"
+    FAIL_REGULAR_EXPRESSION "FAIL")
+set_tests_properties(control-plugin-check-layouts-hostile PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout folder .*Layouts.org example: not a plugin id")

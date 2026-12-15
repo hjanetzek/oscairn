@@ -114,6 +114,26 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
     ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height))
 }
 
+/// Whether a plugin id can name its own layout folder, `Layouts/<id>/`: ASCII letters, digits, `.`, `-` and `_`, 1 to 128
+/// bytes, not dots only (a plugin's id is outside input; no separator or `..` reaches the path). layout.cpp's
+/// `layoutFolderName` is the same rule.
+pub fn folder_name_ok(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !id.bytes().all(|b| b == b'.')
+}
+
+/// The folder a plugin's layout files are read from (docs/layout-file.md "Where the files live"): `Layouts/<id>/` beside
+/// the build when the bundle has one for that id, else the plain `Layouts/`, the files every plugin of the bundle without
+/// its own folder shares. layout.cpp's `layoutFolder` is the same lookup.
+pub fn folder(build: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let layouts = if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts");
+    let own = layouts.join(id);
+    if folder_name_ok(id) && own.is_dir() {
+        own
+    } else {
+        layouts
+    }
+}
+
 impl Layout {
     /// Whether a page's (and nested page's) parameter under a heading is shown: every element of it there whose rules hold
     /// keeps it (`selected` is a table's selected row by its id).

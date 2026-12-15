@@ -32,6 +32,25 @@ build folder itself when the build is a directory, or in the folder that holds a
 `oscairn-plugin-check` finds and checks every `*.json` there. A package carries them inside the
 plugin's build, and installs them with it.
 
+A bundle that holds several plugins (one CLAP file with a reverb and a delay, say) gives each plugin
+its own folder, `Layouts/<plugin id>/`, named by the plugin's CLAP id:
+
+```
+effects.clap/
+  Layouts/
+    org.example.reverb/reverb.json     the reverb's layouts only
+    org.example.delay/delay.json       the delay's layouts only
+    shared.json                        every plugin of the bundle without a folder of its own
+```
+
+When a plugin's folder exists, its `*.json` files are that plugin's layouts and apply to it alone;
+the plain `Layouts/*.json` files are not read for it. A plugin without a folder of its own reads the
+plain files, as a bundle of one plugin always does. A plugin id names a folder only when it is one
+safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, and not dots only.
+A plugin whose id is anything else reads the plain files. `oscairn-plugin-check` checks the plugin's
+own folder (or the plain files), and refuses a folder in `Layouts/` whose name cannot be a plugin id.
+The lookup is `oscairn_layout::folder` in Rust and `oscairn::layoutFolder` in C++.
+
 The host uses the same format for a page of its own: the PART page of Part Edit (#531) is
 `ui/layouts/part.json`, read against the part's settings as parameters (module `Part`, referred to
 by id, the key and velocity ranges by their fields of zone 1; `ui/src/part/page.rs`) and checked

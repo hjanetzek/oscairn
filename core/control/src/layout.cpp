@@ -4,6 +4,7 @@
 #include "JsonInput.h"
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -483,5 +484,19 @@ namespace oscairn
         if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid, two); e) return *e;
         if(levels > std::size_t(depth)) return fail("/tabs/levels", "has " + std::to_string(levels) + " levels; the pages have " + std::to_string(depth));
         return {};
+    }
+
+    bool layoutFolderName(const std::string& id)
+    {
+        const auto allowed = [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'; };
+        return !id.empty() && id.size() <= 128 && std::all_of(id.begin(), id.end(), allowed) && id.find_first_not_of('.') != std::string::npos;
+    }
+
+    std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id)
+    {
+        std::error_code e;
+        const auto layouts = (std::filesystem::is_directory(build, e) ? build : build.parent_path()) / "Layouts";
+        if(layoutFolderName(id) && std::filesystem::is_directory(layouts / id, e)) return layouts / id;
+        return layouts;
     }
 }
