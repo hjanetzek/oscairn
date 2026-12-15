@@ -351,8 +351,14 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   (a font is the whole process's, so it would reach the host's own text: refused, not only confined), draw an image
   that is not a regular file of at most 2 MiB in its own folder (no absolute path, no `..`, no symbolic link out; Slint
   loads `@image-url` itself, not through the loader) or from a URL, run a timer, open a popup, a menu or a URL, have
-  a `TextInput`, a `FocusScope` or drag and drop, or take the keyboard's focus; and a repeater over a count must count
-  a whole number of at most 1,000 written in the file (a repeater over an array is counted when drawn, below).
+  a `TextInput`, a `FocusScope` or drag and drop, take the keyboard's focus, or grow an array (`ArrayPush`,
+  `ArrayInsert`). An image must be a PNG or a JPEG whose header (read before anything decodes it) gives at most
+  2048 by 2048 pixels. The elements it can make are counted before any is made: each repeater by the count written
+  in the file, an array's length, the contract's (64 parameters, 4,096 numbers a feed) or, for any other array, the
+  longest the file writes, multiplied through every level of nesting and of its own components; more than 1,000
+  and it is refused. A count not written in the file is unbounded and refused. This list is a deny list over
+  Slint's built-in names: a Slint upgrade that adds a built-in that reaches out passes it until it is added here, so
+  the list is part of an upgrade's work, and step 5's allow list replaces it.
 - The loader and the source read serve only regular files whose canonical path is in the widget's folder: a
   symbolic link out of it, a device or a pipe is refused.
 - A widget changes a parameter only in answer to the person: its `set`, `begin` and `select` are taken while the host
@@ -361,18 +367,31 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   finite number is dropped, and a read-only parameter is never set.
 - The trial gives the widget every input the host does: each value changing, value texts of 64 characters, step
   counts, a waiting control, the cursor on no stop and then on each; at most 64 stops.
-- While drawn, a widget is watched four times a second: its elements counted in the shell's own tree, and, when its
-  inputs changed, a frame of a shadow copy (the same widget alone, at the same size, given the same inputs) timed.
-  Past either limit it is its fallback for the session. The shell's software renderer reports no frame times of its
-  own, so the shell's real frames are not what is timed, and what only the widget's own state changes (a hover, a
-  press) is not mirrored in the shadow; its elements are.
+- While drawn, a widget is watched: four times a second the watch takes the next drawn widget, in turn, whose inputs
+  changed since it was last checked, counts its elements in the shell's own tree and times a frame of its shadow (the
+  same widget alone, at the same size, given the same inputs, repainting only what they changed, as the shell
+  does). So the watch costs at most one widget's partial frame each quarter second, whatever the page draws, and
+  nothing while nothing changes; a widget whose inputs stay unchanged for 2 s lets its shadow go (its memory) and
+  makes it again on the next change. Past either limit it is its fallback for the session. The shell's software
+  renderer reports no frame times of its own (Slint 1.18.1's software renderer refuses a rendering notifier), so
+  the shell's real frames are not what is timed, and what only the widget's own state changes (a hover, a press)
+  is not mirrored in the shadow. Not measured on the FANTOM.
 - A page draws at most 8 widgets (the cache's size), and the least recently used definition no page holds is the one
   dropped, so a page's widgets never push each other out; each widget is compiled at most once while its page is
   shown, so no widget is compiled again and again.
 - A panic in the widget's code where the host calls it (its compile, trial, instance, inputs, `adjust`, `activate`,
   theme, watch) shows its fallback. A panic cannot be caught in a build that aborts on one (the release profile's
   `panic = "abort"`): such a build draws every widget's fallback, and CMake builds the widgets feature with
-  `CARGO_PROFILE_RELEASE_PANIC=unwind`. A panic while Slint itself lays out or draws the widget is not caught.
+  `CARGO_PROFILE_RELEASE_PANIC=unwind`.
+- **Known limit of the widgets feature:** a panic inside Slint itself while it lays out or draws a widget's elements,
+  or dispatches a touch to them, is not caught: those run from Slint's event loop, not from a call of the host's, and
+  the shell has no boundary there short of the whole loop, after which its state could not be trusted. Such a panic
+  ends the shell (the engine, a process apart, keeps playing). The audit and the limits keep known causes out, and
+  step 5's check runs every widget in a child process before it is installed. A product turns widgets off by building
+  without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, off by default and in the device build): then no
+  widget code is in the shell and every widget is its fallback.
+- The step 1 probe is built only with the `widget-probe` cargo feature, for measurement builds; a widgets build
+  without it does not read the `widget-probe` file.
 
 ### Data from the plugin
 

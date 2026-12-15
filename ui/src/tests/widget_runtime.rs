@@ -339,12 +339,20 @@ fn a_widget_that_cannot_be_drawn_keeps_its_fallback() {
         text += "// padding, as a long widget's would be\n";
     }
     std::fs::write(big.join("adsr.slint"), text).unwrap();
-    let cases: [(&Path, &str, &str, u32, &str); 5] = [
-        (&fixtures(), "broken.slint", "Broken", 1, "nothing"),
+    let fixtures = fixtures();
+    let fixtures = &fixtures;
+    let cases: Vec<(&Path, &str, &str, u32, &str)> = vec![
+        (fixtures, "broken.slint", "Broken", 1, "nothing"),
         (&big, "adsr.slint", "Adsr", 1, "larger than 16384 bytes"),
-        (&fixtures(), "many.slint", "Many", 1, "a repeater's count is not a whole number of at most 1000"),
-        (&fixtures(), "slow.slint", "Slow", 1, "a frame took"),
-        (&fixtures(), "adsr.slint", "Adsr", 2, "widget API version 2 is not supported"),
+        (fixtures, "many.slint", "Many", 1, "it can make about 2001 elements"),
+        (fixtures, "slow.slint", "Slow", 1, "a frame took"),
+        // Slow only once its values change, as they do in the trial.
+        (fixtures, "slowtrial.slint", "SlowTrial", 1, "a frame took"),
+        // Repeaters within the limit each, over it together: refused before one element is made.
+        (fixtures, "nested.slint", "Nested", 1, "it can make about"),
+        (fixtures, "nestedcell.slint", "NestedCell", 1, "it can make about"),
+        (fixtures, "grows.slint", "Grows", 1, "it can make about"),
+        (fixtures, "adsr.slint", "Adsr", 2, "widget API version 2 is not supported"),
     ];
     for (folder, file, component, api, why) in cases {
         let mut s = Screen::sized(1280, 720);
@@ -499,27 +507,12 @@ fn more_widgets_than_the_cache_holds_compile_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A widget that breaks a limit after its trial, while it is drawn: more elements once touched, slow frames once a
-/// value is high. Its watch finds it and the page draws its fallback.
+/// A widget that breaks a limit after its trial, while it is drawn: slow frames once a value is high. Its watch finds it
+/// and the page draws its fallback. (More elements than its audit allows it cannot make: `grows.slint` is refused.)
 #[test]
 #[cfg(feature = "widgets")]
 fn a_widget_that_breaks_a_limit_while_drawn_shows_its_fallback() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("grows.slint", "Grows", 1), false);
-    idle(&mut s);
-    assert_eq!(stops(&s.ui).len(), 1, "it passed its trial and is drawn");
-    let (_, _, (x, y, w, h)) = sliders(&s.ui).into_iter().next().unwrap();
-    touch(&s, "down", x + w / 2., y + h / 2.);
-    s.frame();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    s.frame();
-    s.frame();
-    touch(&s, "up", x + w / 2., y + h / 2.);
-    assert!(stops(&s.ui).is_empty(), "grown past the limit, it is its fallback");
-    let message = s.ui.global::<crate::GridState>().get_message().to_string();
-    assert!(message.contains("more than 1000"), "{message}");
-    drop(p);
-
     let p = open(&mut s, &fixtures(), "1.0", layout("slowlater.slint", "SlowLater", 1), false);
     idle(&mut s);
     assert_eq!(stops(&s.ui).len(), 1, "it passed its trial and is drawn");
@@ -613,6 +606,18 @@ fn a_widgets_resources_stay_in_its_folder() {
         let e = widgets::compile_widget(&dir, &format!("case{k}.slint"), "W").err().unwrap_or_else(|| panic!("case {k} compiled:\n{text}"));
         assert!(e.contains(why), "case {k}: {e}");
     }
+    // A small file of a huge picture: its header says 3,000 by 3,000, refused before it is decoded (PNG and JPEG); a file
+    // of neither kind is refused.
+    let mut wide = png.to_vec();
+    wide[16..24].copy_from_slice(&[0, 0, 0x0b, 0xb8, 0, 0, 0x0b, 0xb8]);
+    std::fs::write(dir.join("wide.png"), wide).unwrap();
+    std::fs::write(dir.join("wide.jpg"), [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0x0b, 0xb8, 0x0b, 0xb8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]).unwrap();
+    std::fs::write(dir.join("vector.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>").unwrap();
+    for (k, (file, why)) in [("wide.png", "9000000 pixels"), ("wide.jpg", "9000000 pixels"), ("vector.svg", "not a PNG or a JPEG")].iter().enumerate() {
+        std::fs::write(dir.join(format!("pixels{k}.slint")), image(file)).unwrap();
+        let e = widgets::compile_widget(&dir, &format!("pixels{k}.slint"), "W").err().unwrap_or_else(|| panic!("{file} compiled"));
+        assert!(e.contains(why), "{file}: {e}");
+    }
     std::fs::write(dir.join("fine.slint"), image("in.png")).unwrap();
     assert!(widgets::compile_widget(&dir, "fine.slint", "W").is_ok(), "an image in the folder");
     #[cfg(unix)]
@@ -686,4 +691,36 @@ fn a_widget_source_outside_its_folder_is_refused() {
         assert!(e.contains("not a .slint file in the Layouts folder"), "{source}: {e}");
     }
     assert!(crate::plugin_layout::parse(&layout("widgets/x.slint", "X", 1), &params).is_ok());
+}
+
+/// The watch costs at most one widget's frame a tick, whatever the page draws, only for a widget whose inputs changed;
+/// a widget left alone lets its shadow go.
+#[test]
+#[cfg(feature = "widgets")]
+fn the_watch_draws_one_shadow_a_tick() {
+    let dir = scratch("watch");
+    let widgets: Vec<(String, String)> = (0..widgets::CACHED)
+        .map(|k| {
+            std::fs::write(dir.join(format!("w{k}.slint")), crate::widgets::ADSR.replace("component Adsr", &format!("component W{k}"))).unwrap();
+            (format!("w{k}.slint"), format!("W{k}"))
+        })
+        .collect();
+    let mut s = Screen::sized(1280, 720);
+    let p = open(&mut s, &dir, "1.0", many_widgets(&widgets), false);
+    idle(&mut s);
+    assert_eq!(stops(&s.ui).len(), 4 * widgets::CACHED);
+    let frames = || widgets::SHADOW_FRAMES.with(|n| n.get());
+    p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 0.9}]}));
+    s.frame();
+    let before = frames();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    s.frame();
+    assert_eq!(frames() - before, 1, "one shadow frame in a tick, though all 8 widgets' inputs changed");
+    std::thread::sleep(std::time::Duration::from_millis(2_300));
+    s.frame();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    s.frame();
+    assert!(widgets::shadows() <= 1, "quiet widgets let their shadows go: {} held", widgets::shadows());
+    drop(p);
+    std::fs::remove_dir_all(dir).unwrap();
 }
