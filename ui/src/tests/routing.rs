@@ -498,7 +498,7 @@ fn a_plugin_is_added_outside_the_parts() {
     assert_eq!((sent[0].1, sent[0].2.clone()), ("graph.add", json!({"name": "Hall 2", "path": "/p/Hall.clap", "pluginId": "fx.hall"})), "Hall is taken: Hall 2");
     assert!(!r.reply(Request::Add, Ok(json!({"node": 12}))));
     assert_eq!(std::mem::take(&mut r.out).iter().map(|o| o.1).collect::<Vec<_>>(), ["graph.commit"]);
-    assert!(r.reply(Request::Add, Err(crate::client::Error { code: -32000, message: "no".into() })));
+    assert!(r.reply(Request::Add, Err(crate::client::Error { code: -32000, message: "no".into(), data: Default::default() })));
 }
 
 // Parts collapsed is kept beside the theme choice as the JUCE app keeps it; expanded, each part is a frame holding
@@ -631,7 +631,7 @@ fn a_refused_params_list_is_asked_again_the_next_time_the_lane_menu_opens() {
     let asked: Vec<_> = std::mem::take(&mut r.out).iter().filter(|o| matches!(o.0, Request::List(_))).map(|o| o.0.clone()).collect();
     assert_eq!(asked, [Request::List(1), Request::List(2), Request::List(3), Request::List(8)], "{asked:?}");
     // Chorus's answer is refused while the engine is busy; the rest answer.
-    r.reply(Request::List(2), Err(crate::client::Error { code: -32009, message: "busy".into() }));
+    r.reply(Request::List(2), Err(crate::client::Error { code: -32009, message: "busy".into(), data: Default::default() }));
     for n in [1, 3, 8] {
         r.reply(Request::List(n), Ok(json!({"parameters": [{"id": 1, "name": "Level", "flags": 32}]})));
     }

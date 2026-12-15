@@ -184,7 +184,7 @@ fn favorites_are_toggled_and_the_empty_library_is_said() {
     assert_eq!(labels(ui)[4], "Add to favorites");
     press_row(&mut c, ui, "Add to favorites");
     assert_eq!(sent(&mut c.out), [("library.favorite", json!({"id": "s4", "favorite": true}))]);
-    assert!(c.reply(Request::Do("favorite"), Err(Error { code: -32001, message: "no such item".into() })));
+    assert!(c.reply(Request::Do("favorite"), Err(Error { code: -32001, message: "no such item".into(), data: Default::default() })));
     assert_eq!(ui.global::<crate::PartState>().get_message().as_str(), "The engine refused: no such item");
     // The panel's lines: the count, and the empty library's words (not when a filter is on).
     let lines = |ui: &Shell| ui.global::<crate::PartState>().get_info().iter().map(|l| l.text.to_string()).collect::<Vec<_>>();

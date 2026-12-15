@@ -7,6 +7,7 @@
 
 #[cfg(unix)]
 pub mod host;
+pub mod prompt;
 
 /// Held around every process this program starts (`spawn`) and, where recvmsg cannot mark a received descriptor
 /// close-on-exec itself (macOS), from an app's descriptor received to its mark (host.rs): no process started meanwhile

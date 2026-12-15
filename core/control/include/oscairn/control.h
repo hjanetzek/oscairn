@@ -518,7 +518,12 @@ namespace oscairn
         // (by a key trusted for it), "unknown" (signed, by no key trusted for it), "unsigned" or
         // "revoked"; key: the ID of the key that decided it (empty when unsigned), keyName
         // its name in the trust store and publicKey the key itself (hex), to trust.
-        struct Signer { std::string kind, name, version, platform, status, key, keyName, publicKey; };
+        // An app's (#710) also carries its ID, the permissions it asks for, and those the newest version here was granted
+        // (nullopt for a first install): what the install prompt shows.
+        struct Signer { std::string kind, name, version, platform, status, key, keyName, publicKey; std::string id = {}; std::vector<std::string> permissions = {}; std::optional<std::vector<std::string>> granted = {}; };
+        // An install refused for its code, with the signers judged: code from an unknown source, or an app whose permissions
+        // the person has not confirmed (the message says which).
+        struct CodeRefused : std::runtime_error { std::vector<Signer> code; CodeRefused(const std::string& why, std::vector<Signer> signers) : std::runtime_error(why), code(std::move(signers)) {} };
         // code: each plugin build's signer (each app's, when archives carry apps); signer: the
         // whole archive's. Signatures that do not verify refuse the archive. license: its SPDX
         // expression; sourceUrl and sourceRevision: where its source is, the commit or tag (empty
@@ -734,6 +739,9 @@ namespace oscairn
         // An app's data folder kept after its removal, removed with the record of whose it was (apps.removeData): refused
         // while the app is installed or runs. Until then the data is its publisher's, and no other key's app of that ID installs.
         virtual void removeAppData(const std::string& app) = 0;
+        // What the person confirmed in the install prompt (#710) for the installs that follow (library.install and
+        // packages.install `grant`), by app ID: the transport sets it from the trusted client alone and clears it after.
+        virtual void confirmApps(std::map<std::string, std::vector<std::string>>) {}
         // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
         virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a

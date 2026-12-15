@@ -84,6 +84,14 @@ impl Screen {
         let r = match result {
             Ok(r) => r,
             Err(e) => {
+                // An app waiting for the person's yes: the install prompt, then the same install with it (#710).
+                if kind == Kind::Install && e.message.contains(crate::apps::prompt::WAITS) {
+                    if let Some(p) = crate::apps::prompt::Prompt::from_code(&e.data["code"]) {
+                        self.say("");
+                        self.ask_apps(AppsAfter::Archive(job.params), p);
+                        return false;
+                    }
+                }
                 // The reason, as the engine words it (the JUCE pane shows `soundMessage`).
                 self.say(e.message);
                 self.refresh_after_job();

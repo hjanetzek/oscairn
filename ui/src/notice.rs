@@ -36,6 +36,7 @@ impl Notice {
         let state = ui.global::<NoticeState>();
         state.set_title(title.into());
         state.set_message(message.into());
+        state.set_warning("".into());
         state.set_choices(ModelRc::new(VecModel::from(choices.iter().map(|c| SharedString::from(*c)).collect::<Vec<_>>())));
         state.set_total(choices.len() as i32);
         state.set_first(0);
@@ -43,6 +44,11 @@ impl Notice {
         state.set_cursor(-1);
         state.set_open(true);
         Notice { ui: ui.as_weak(), choices: choices.len(), scroll: Cursor::new(choices.len(), 1), at: None, lead: 0, follow: true }
+    }
+
+    /// A warning said apart from the message, marked (an unknown publisher, #710): set after `open`, which clears it.
+    pub fn warn(ui: &Shell, warning: &str) {
+        ui.global::<NoticeState>().set_warning(warning.into());
     }
 
     /// The message's rows as the panel measures them now (0 if unset); the cursor keeps its place when they change

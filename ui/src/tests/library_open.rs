@@ -232,7 +232,7 @@ fn a_refused_audition_is_said() {
     r.tool("Audition");
     assert_eq!(footer(r.ui()).0, "Not auditioned: It would not fit");
     assert_eq!(value_of(r.ui(), "Brass Corner"), "brass  ·  warm");
-    let _ = Error { code: 0, message: String::new() };
+    let _ = Error { code: 0, message: String::new(), data: Default::default() };
 }
 
 // Issue 333 (the owner, 2026-11-27): the same Performance pressed again within a couple of seconds asks for a fresh load, keeping

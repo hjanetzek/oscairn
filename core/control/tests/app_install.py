@@ -11,7 +11,9 @@ the earlier version, which stays until the update has started once (apps.started
 when it does not (apps.failed), its record with it and the data folder untouched. Refused: the
 same version with other files, an older version, another publisher's update, an ID differing in
 case alone, an ID that is a path. A failure at the apps step or after undoes the app it put in.
-Removed: every version, its data kept unless withData.
+Removed: every version, its data kept unless withData. Confirmed (#710): a first install, and an
+update asking for more, wait for the person's yes (`grant`), which carries what it may do; the time
+of the yes is recorded with the grant.
 """
 import json
 import os
@@ -88,6 +90,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     v2_short = app_package('v2-short', '2.0')
     v1_theirs = app_package('v1-theirs', key='other')
     device_name = app_package('device-name', app_id='nul.example')
+    with_system = app_package('with-system', permissions=('library', 'system'))
 
     p = None
     home = None
@@ -116,11 +119,17 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         assert ('error' in response) == expect_error, (method, response)
         return response.get('error') if expect_error else response.get('result')
 
-    def install(olib, accept=False):
-        return rpc('library.install', {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept})
+    # The person's yes from the install prompt, as the trusted client sends it: what the test apps ask for.
+    yes = {'com.example.gig': ['library']}
 
-    def refused(olib, needle, what, accept=False):
-        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'library.install', 'params': {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept}}) + '\n')
+    def params(olib, accept, grant):
+        return {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept, **({'grant': grant} if grant is not None else {})}
+
+    def install(olib, accept=False, grant=yes):
+        return rpc('library.install', params(olib, accept, grant))
+
+    def refused(olib, needle, what, accept=False, grant=yes):
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'library.install', 'params': params(olib, accept, grant)}) + '\n')
         p.stdin.flush()
         error = json.loads(p.stdout.readline()).get('error') or {'message': 'installed, not refused'}
         check(needle in error['message'], what + ': ' + error['message'])
@@ -155,7 +164,10 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         again = install(v1)
         check(versions() == ['com.example.gig@1.0.0'] and again['code'] == [], 'the same version again is left as it is')
         refused(v1_other_files, 'one version has one set of files', 'the same version with other files is refused')
-        refused(v2_wider, 'more permissions', 'an update asking for more permissions is refused until the person confirms')
+        error = refused(v2_wider, 'confirm what it may do', 'an update asking for more permissions waits for the person\'s yes to them all')
+        apps = [c for c in error.get('data', {}).get('code', []) if c['kind'] == 'app']
+        check([(a['id'], a['permissions'], a['granted']) for a in apps] == [('com.example.gig', ['library', 'system'], ['library'])],
+              'the refusal says what it asks for and what the version here was granted: ' + json.dumps(apps))
         refused(v2_unknown_permission, 'unknown permission', 'an app asking for an unknown permission is refused')
         rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['plugins']})
         refused(v2, 'not trusted for apps', 'an update whose publisher key is no longer trusted for apps is refused', accept=True)
@@ -165,8 +177,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check('installed' in error['message'], 'an installed app\'s data is not removed alone: ' + error['message'])
 
         # Updated: beside the earlier version, which comes back when the update fails its first start; its data stays.
+        # An update asking for nothing new needs no yes.
         put(home / 'AppData' / 'com.example.gig' / 'state.txt', 'mine')
-        install(v2)
+        install(v2, grant=None)
         check(versions() == ['com.example.gig@1.0.0', 'com.example.gig@2.0.0'], 'an update goes in beside the earlier version')
         check([q['version'] for q in app_part()] == ['2.0.0'], 'its record names the update')
         check(rpc('apps.failed', {'app': 'com.example.gig', 'version': '2.0.0'}) == {'version': '1.0.0'}, 'a failed first start rolls it back')
@@ -258,14 +271,50 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         # A failure at the apps step or after undoes what it put in: a first install, and an update.
         for fault in ('apps', 'record'):
             start(fault)
-            rpc('library.install', {'file': str(v1), 'asLibrary': True}, expect_error=True)
-            check(versions() == [] and app_part() is None, f'a failure after the {fault} step undoes a first install')
+            error = rpc('library.install', params(v1, False, yes), expect_error=True)
+            check('injected' in error['message'] and versions() == [] and app_part() is None, f'a failure after the {fault} step undoes a first install')
         start()
         install(v1)
         for fault in ('apps', 'record'):
             start(fault, same_home=True)
-            rpc('library.install', {'file': str(v2), 'asLibrary': True}, expect_error=True)
-            check(versions() == ['com.example.gig@1.0.0'] and [q['version'] for q in app_part()] == ['1.0.0'], f'a failure after the {fault} step leaves the earlier version as it was')
+            error = rpc('library.install', params(v2, False, yes), expect_error=True)
+            check('injected' in error['message'] and versions() == ['com.example.gig@1.0.0'] and [q['version'] for q in app_part()] == ['1.0.0'], f'a failure after the {fault} step leaves the earlier version as it was')
+
+        # Confirmed (#710): a first install waits for the person's yes to every permission it asks for, and says what they are.
+        start()
+        error = refused(v1, 'confirm what it may do', 'a first install without the person\'s yes is refused', grant=None)
+        apps = [c for c in error.get('data', {}).get('code', []) if c['kind'] == 'app']
+        check([(a['id'], a['name'], a['status'], a['keyName'], a['permissions'], a['granted']) for a in apps] == [('com.example.gig', 'Gig', 'trusted', 'Example', ['library'], None)],
+              'its refusal names the app, its publisher and what it asks for, granted nothing yet: ' + json.dumps(apps))
+        refused(with_system, 'confirm what it may do', 'a yes to some of what it asks for is no yes', grant={'com.example.gig': ['library']})
+        refused(with_system, 'confirm what it may do', 'nor is a yes for another app', grant={'com.example.other': ['library', 'system']})
+        error = rpc('library.install', params(with_system, False, {'com.example.gig': ['library', 'flying']}), expect_error=True)
+        check(error['code'] == -32602 and 'unknown permission' in error['message'], 'a yes naming an unknown permission is refused: ' + error['message'])
+        check(versions() == [] and app_part() is None, 'nothing installed without the yes')
+        install(with_system, grant={'com.example.gig': ['library', 'system']})
+        record = json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())
+        check(record['permissions'] == ['library', 'system'] and record['confirmed'] > 1700000000, 'with it, system goes in from a first install, the yes recorded with the grant: ' + json.dumps(record))
+        # A widening update goes in with the yes, and an update asking nothing new keeps the earlier yes.
+        start()
+        install(v1)
+        confirmed = json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())['confirmed']
+        install(v2_wider, grant={'com.example.gig': ['library', 'system']})
+        record = json.loads((home / 'Apps' / 'com.example.gig@2.0.0' / 'installed.json').read_text())
+        check(record['permissions'] == ['library', 'system'] and record['confirmed'] >= confirmed and [q.get('permissions') for r in json.loads((home / 'packages.json').read_text())['packages'] for q in r.get('parts', []) if q['kind'] == 'app'] == [['library', 'system']],
+              'a widening update with the yes goes in, granted what it asked: ' + json.dumps(record))
+        start()
+        install(v1)
+        install(v2, grant=None)
+        check(versions() == ['com.example.gig@1.0.0', 'com.example.gig@2.0.0'], 'an update asking nothing new installs without a yes')
+        check(json.loads((home / 'Apps' / 'com.example.gig@2.0.0' / 'installed.json').read_text())['confirmed'] ==
+              json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())['confirmed'], 'and carries the earlier yes')
+        # An app of an unknown publisher asks for the yes first; the yes with acceptUnsignedCode installs it.
+        start()
+        error = refused(by_plugins_key, 'confirm what it may do', 'an unknown publisher\'s app asks for the person\'s yes first', grant=None)
+        check([c['status'] for c in error['data']['code'] if c['kind'] == 'app'] == ['unknown'], 'marked unknown in the refusal')
+        refused(by_plugins_key, 'unknown source', 'with the yes its code still asks to be accepted')
+        install(by_plugins_key, accept=True)
+        check(versions() == ['com.example.gig@1.0.0'], 'the yes and the acceptance install it')
 
         # Hostile: an app part whose ID is a path is refused whole by the reader, nothing written outside the store.
         start()

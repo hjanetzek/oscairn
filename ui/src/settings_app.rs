@@ -110,6 +110,8 @@ pub struct Ctx {
     pub out: Vec<Send>,
     pub menu: Option<(String, Vec<menu::Item>)>,
     pub notice: Option<(String, String, Vec<String>)>,
+    /// The notice's warning, said apart and marked (notice.rs `warn`): an app of an unknown publisher.
+    pub notice_warning: String,
     pub prompt: Option<(String, String)>,
     pub message: Option<String>,
     /// The theme chosen, to show now.
@@ -584,6 +586,11 @@ impl Screen {
 
     pub fn take_notice(&mut self) -> Option<(String, String, Vec<String>)> {
         self.ctx.notice.take()
+    }
+
+    /// The warning for the notice just taken (empty: none).
+    pub fn take_notice_warning(&mut self) -> String {
+        std::mem::take(&mut self.ctx.notice_warning)
     }
 
     pub fn chosen(&mut self, id: usize) {

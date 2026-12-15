@@ -1947,8 +1947,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
   data folder, the program its `app.json` names for this platform made runnable and nothing else (a
   package keeps no file modes), with `Apps/<id>@<version>/installed.json` written last (`{listing,name,
-  installed,key,permissions}`: the one key the install was judged by, empty when unsigned, and the
-  permissions granted); the whole version folder is then read-only, and one without `installed.json` is
+  installed,key,permissions,confirmed}`: the one key the install was judged by, empty when unsigned, the
+  permissions granted, and when the person confirmed them, in seconds since 1970); the whole version folder is then read-only, and one without `installed.json` is
   an install cut short. The app's data folder `AppData/<id>/` is made and bound to that key
   (`AppOwners/<id in lower case>`). Nothing runs at install. Its build is judged as code against the
   keys trusted for `apps` (a key trusted for plugins only is `unknown` for an app): unsigned or unknown
@@ -1960,8 +1960,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   value to one here under another name (`2.0` beside `2.0.0`); a version older than the newest here; an
   update not signed by the key that installed the newest version here, or signed by it while that key
   is not trusted for `apps` now (co-signatures count for nothing; a version installed unsigned takes no
-  update); an update asking for a permission that version was not granted (until the install prompt can
-  ask, #710); an ID that differs from an installed app's, or from kept data's, in case alone; an ID
+  update); an ID that differs from an installed app's, or from kept data's, in case alone; an ID
   that names a Windows device (`nul`, `com1` ... before the first dot); a version whose `installed.json`
   cannot be read; and a first install when `AppData/<id>/` holds data bound to another key, or data no
   install recorded. `apps.removeData {app}` (`system`) removes such kept data and its binding, answering
@@ -1982,6 +1981,35 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   removes every version of its apps and keeps their data folders, still bound to their publisher's key,
   unless `withData`; a link at `AppData/<id>` is removed, never followed. The host stops an app whose
   version folder is gone while it runs.
+
+  What an app may do is the person's to confirm (#710). A first install of an app, and an update asking
+  for a permission the newest version here was not granted, go in only when the install's `grant`
+  (`library.install` and `packages.install`: `{<app ID>: [permission, ...]}`) holds every permission the
+  app asks for; otherwise the install is refused, nothing installed: "the app <name> <version> waits for
+  you to confirm what it may do; install it from the install prompt" (`-32005` from `library.install`
+  with `data` `{code}`; a `packages.job` failed with `installed.code`), unless code of an unknown source
+  other than the app's waits for its own yes first. `code` then lists each app as `kind` `app` with `id`,
+  `permissions` (what it asks for) and `granted` (what the newest version here was granted; `null` for a
+  first install). Only the trusted client gives a `grant`: from an app's connection it is refused
+  (`-32008`), so no app consents for itself or another. The Rust UI asks before such an install with
+  the app's name, its publisher and whether its key is trusted (an unknown or unsigned publisher marked),
+  and each permission in the words below; `system`, `network` and `background` are then asked one by one,
+  and declining any page installs nothing. The person's yes to an app of an unknown publisher is also the
+  yes to its code (`acceptUnsignedCode`). The words are `PERMISSIONS` in `ui/src/apps/prompt.rs`, which a
+  test holds to this table and to the engine's permission lists:
+
+  | Permission | Heading | In the install prompt, it may |
+  | --- | --- | --- |
+  | `play` | Play | play notes, start and stop the transport, change scenes and move the Performance's controls |
+  | `edit` | Edit | change the open Performance: its parts, sounds, routing and parameters |
+  | `library` | Library | read and change your library: Sounds, Performances, setlists and samples |
+  | `system` | System | change the device itself: install and remove software, trust keys, and set up audio and controllers |
+  | `controls` | Controls | use the knobs, buttons and pads while it is in front |
+  | `midi` | MIDI | receive MIDI from the device's inputs and send MIDI to its outputs |
+  | `audio` | Audio | add its own sound to what you hear |
+  | `background` | Background | keep its controls, MIDI and sound while another app is in front |
+  | `network` | Network | connect to your network and the internet |
+  | `files` | Files | read your library's files, and drives and folders you choose |
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
   `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
