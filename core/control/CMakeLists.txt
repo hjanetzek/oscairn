@@ -45,6 +45,13 @@ target_compile_options(oscairn-setlists-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-setlists COMMAND oscairn-setlists-test $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(control-setlists PROPERTIES TIMEOUT 60)
 
+# RFC 0049 step 2: the file readers' recorded vectors, which the Rust port replays (rust/tests/files_vectors.rs).
+add_executable(oscairn-files-vectors-test tests/files_vectors.cpp)
+target_include_directories(oscairn-files-vectors-test SYSTEM PRIVATE third_party)
+target_link_libraries(oscairn-files-vectors-test PRIVATE oscairn_control oscairn_local_transport) # writePrivateFile, on Windows
+target_compile_options(oscairn-files-vectors-test PRIVATE "${oscairn_warnings}")
+add_test(NAME control-files-vectors COMMAND oscairn-files-vectors-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+
 add_executable(oscairn-installed-types-test tests/installed_types.cpp)
 target_link_libraries(oscairn-installed-types-test PRIVATE oscairn_control)
 target_compile_options(oscairn-installed-types-test PRIVATE "${oscairn_warnings}")
@@ -170,8 +177,9 @@ set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts")
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
+    # With the layout reader it shares with the UI (core/layout/rust), and the JSON reader in it.
     set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked
-        -p oscairn-control --target-dir "${control_cargo_dir}")
+        -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
         COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} build --release --locked
@@ -775,11 +783,12 @@ if(NOT OSCAIRN_POSIX_HOST)
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
-    # and the index left open when Python removes the folder (library); the mutation fixture (performance).
+    # and the index left open when Python removes the folder (library); the mutation fixture (performance); the library
+    # cases' scratch paths (files-vectors, #681).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
         control-plugin-check-audio-effect control-plugin-check-state-from-state control-plugin-check-render-offline control-plugin-check-read-only
-        control-performance control-library control-recording PROPERTIES DISABLED TRUE)
+        control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
 endif()
 
 if(WIN32) # RFC 0041: the tests' setenv, unsetenv and popen (tests/win32/unistd.h, found for <unistd.h> and included first)
