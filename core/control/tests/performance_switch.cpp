@@ -919,7 +919,9 @@ namespace
         }
         // Issue 350: fadeOut ramps on the audio thread over fadeSeconds * sampleRate samples, so a slow audio thread
         // (10 ms/block, as under heavy CI load) still renders the full fade at any sample rate (44.1 kHz, 96 kHz),
-        // rather than shortening it by wall clock.
+        // rather than shortening it by wall clock. The fade has 10 x fadeSeconds (1.5 s) before what is left of it ramps
+        // out in one block: a machine whose 10 ms sleeps run three times over (GitHub's macOS runners, E-cores under load)
+        // renders the fade's 52 or 113 blocks in more than that, and then only the ramp's smoothness is claimed.
         for(const double rate : {44100.0, 96000.0})
         {
             const auto lone = tempPath / ("steps-lone-" + std::to_string(int(rate))); many(lone, 0, argv[4], 1);
@@ -931,17 +933,20 @@ namespace
             allow(l.s, next + one / 2); l.s.forgetMeasurements();
             const auto from = l.block.load();
             l.paceUs.store(10000, std::memory_order_relaxed); // 10 ms/block: in 150 ms wall time only ~15 blocks would render
-            load(l.s, incoming);
+            const auto w = load(l.s, incoming);
             l.paceUs.store(1000, std::memory_order_relaxed);
             l.serve(20);
             const auto t = transition(l, from, l.block.load() - 1, .2f, 0);
-            std::printf("steps, slow fade (%.0f Hz): %zu samples between, the largest step %.5f\n", rate, t.between, t.step);
+            const bool capped = w.ms >= 1500;
+            std::printf("steps, slow fade (%.0f Hz): the load took %.0f ms%s, %zu samples between, the largest step %.5f\n", rate, w.ms, capped ? " (the fade cut short by its cap)" : "", t.between, t.step);
             if(l.intact(from, l.block.load() - 1, "steps, slow fade: full fade despite slow audio thread"))
-                check(t.reached && whole(t.between, rate) && t.step <= .05f * .2f, "steps, slow fade (" + std::to_string(int(rate)) + " Hz): full fade despite slow audio thread: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
+                check(t.reached && (capped || whole(t.between, rate)) && t.step <= .05f * .2f, "steps, slow fade (" + std::to_string(int(rate)) + " Hz): full fade despite slow audio thread: " + std::to_string(t.between) + " samples between, a step of " + std::to_string(t.step));
             l.s.note(false, 1, 0); l.s.setBudget({});
         }
-        // Issue 350: audio that crawls (100 ms a block: the whole fade would hold the load near 6 s) holds it at most 13 x
-        // fadeSeconds; past 10 x what is left of the fade ramps out in one block, heard before the instance goes: no step.
+        // Issue 350: audio that crawls (50 ms a block or more: the whole fade's 57 blocks would hold the load 2.9 s or more)
+        // holds it at most 13 x fadeSeconds; past 10 x what is left of the fade ramps out in one block, heard before the
+        // instance goes: no step, and the fade shorter than whole. Blocks stay well under the 150 ms that means audio has
+        // stopped (then nothing waits, and the instance goes as it is).
         {
             const auto lone = tempPath / "steps-lone-crawl"; many(lone, 0, argv[4], 1);
             Live l; l.serve(4);
@@ -951,13 +956,14 @@ namespace
             const auto one = l.memoryOf(0), next = l.s.estimate(incoming.string()).memory;
             allow(l.s, next + one / 2); l.s.forgetMeasurements();
             const auto from = l.block.load();
-            l.paceUs.store(100000, std::memory_order_relaxed);
+            l.paceUs.store(50000, std::memory_order_relaxed);
             const auto w = load(l.s, incoming);
             l.paceUs.store(1000, std::memory_order_relaxed);
             l.serve(20);
             const auto t = transition(l, from, l.block.load() - 1, .2f, 0);
             std::printf("steps, crawling audio: the load took %.0f ms, %zu samples between, the largest step %.5f\n", w.ms, t.between, t.step);
             check(w.ms < 4000, "steps, crawling audio: the fade's wait is capped: " + std::to_string(w.ms) + " ms");
+            check(!whole(t.between, 48000), "steps, crawling audio: the fade cut short by its cap: " + std::to_string(t.between) + " samples between");
             if(l.intact(from, l.block.load() - 1, "steps, crawling audio: cut short as a ramp, not a step"))
                 check(t.reached && t.step <= .05f * .2f, "steps, crawling audio: cut short as a ramp, not a step: a step of " + std::to_string(t.step));
             l.s.note(false, 1, 0); l.s.setBudget({});
