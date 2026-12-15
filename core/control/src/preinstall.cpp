@@ -6,6 +6,7 @@
 #include "oscairn/session.h"
 #include "oscairn/library.h"
 #include "oscairn/repository.h"
+#include "FileHalves.h"
 #include "JsonInput.h"
 #include "sheredom/json.h"
 #include <algorithm>
@@ -15,13 +16,15 @@ namespace oscairn {
 namespace {
 namespace fs=std::filesystem;
 fs::path recordFile(){return dataHome()/"preinstalled.json";}
+std::string str(const json_value_s* v){if(!v || v->type!=json_type_string)return {};const auto* s=static_cast<const json_string_s*>(v->payload);return {s->string,s->string_size};}
+}
+
+namespace files {
 
 // preinstalled.json: each release that ran its preinstall, and each package any of them
 // installed or found installed, with the release: {"format":"oscairn.preinstalled","version":1,
 // "releases":["<release>"],"packages":[{"id","version","release"}]}. A package listed here is
 // never preinstalled again, so one the user removed stays removed.
-struct Record { std::vector<std::string> releases; std::vector<Control::PreinstalledPackage> packages; };
-std::string str(const json_value_s* v){if(!v || v->type!=json_type_string)return {};const auto* s=static_cast<const json_string_s*>(v->payload);return {s->string,s->string_size};}
 Record readRecord(){
     Record out;
     std::error_code e;
@@ -48,6 +51,7 @@ void rememberPreinstalled(const Control::PreinstalledPackage& p,const std::strin
     writeRecord(r);
 }
 }
+using namespace files;
 
 void Session::preinstall(const fs::path& folder){
     std::error_code e;

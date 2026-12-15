@@ -32,7 +32,9 @@ typedef struct oscairn_asset_ref {
  * converted waveform), given as a finished file at `file`, an absolute path. It fills ref with the
  * file's library, path and SHA-256 and returns true: a file already in a registered or installed
  * library is referenced where it is, and must stay there; any other is copied, and the plugin may
- * delete it once create returns. The copy goes into the user library (`user`, `<first 16 hex
+ * delete it once create returns. A host may accept less from a plugin it runs in another process:
+ * Oscairn takes from a worker only a plain file (no link, folder or FIFO) in the temporary folder,
+ * always copied, never referenced in place, read once and refused if it changes meanwhile. The copy goes into the user library (`user`, `<first 16 hex
  * digits of the SHA-256>/<name>`). The plugin then keeps ref in its state and lists it in oscairn.asset-dependencies. On failure it returns
  * false with a NUL-terminated reason in message. From an indexer, create is NULL. A host answers
  * drafts 1 and 2 with the same table.
