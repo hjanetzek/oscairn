@@ -18,11 +18,11 @@ Checked when built and tested; the sections below say how.
       on the FANTOM (binary size, memory, parse and draw time) (#621)
 - [x] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
-- [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
-      side) (#623)
+- [x] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
+      side), the first part of layout format version 2 (#623)
 - [ ] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
       limits, fallback, focus stops, theme tokens, accessibility (#624)
-- [ ] 5. The widget check and layout format version 2: the `widget` element in the schema, `layout.cpp` and
+- [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
@@ -425,7 +425,8 @@ nothing. No new part kind. RFC 0050's limits and path rules apply, and the widge
 
 ### The layout check
 
-`core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2: the
+`core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2 (the `tabs`
+block and nested pages came first, in step 3, #623; step 5 adds the rest): the
 `widget` element (its fields, its parameter references, a required `fallback` checked as an element, `source`
 inside `Layouts/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
 not compile Slint: `oscairn-plugin-check` runs the Rust widget checker for each `widget` element and reports

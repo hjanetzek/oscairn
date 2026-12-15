@@ -727,6 +727,52 @@ namespace
         }
         return out;
     }
+    // Format version 2 (RFC 0051 step 3, #623): three levels of nested pages with their own placements, against the
+    // set "check" (Master and OP1..OP8).
+    std::string nestedLayout()
+    {
+        const auto leaf = [](const std::string& id, const std::string& module, const std::string& field, int index) {
+            return R"({"id":")" + id + R"(","title":")" + id + R"(","elements":[{"element":"knob","label":"K","parameter":{"module":")" + module
+                   + R"(","field":")" + field + R"(","index":)" + std::to_string(index) + "}}]}";
+        };
+        return R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},)"
+               R"("tabs":{"levels":[{"placement":"left"},{"placement":"bottom"},{"placement":"right"}]},"pages":[)"
+               + leaf("main", "Master", "", 0) + R"(,{"id":"ops","title":"Operators","pages":[)" + leaf("one", "OP1", "operatorLevel", 1)
+               + R"(,{"id":"more","title":"More","pages":[)" + leaf("two", "OP2", "operatorLevel", 2) + "," + leaf("three", "OP3", "operatorLevel", 3) + "]}]}]}";
+    }
+    // Each rule of version 2 broken, and its edges.
+    std::vector<std::string> nestedCases()
+    {
+        const std::string v2 = R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},)";
+        const std::string v1 = R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},)";
+        const std::string leaf = R"({"id":"x","elements":[{"element":"knob","parameter":{"id":1}}]})";
+        std::string many = "[";
+        for(int i = 0; i < 17; ++i) many += (i ? "," : "") + leaf;
+        many += "]";
+        std::string sixteen = "[" + leaf;
+        for(int i = 1; i < 16; ++i) sixteen += "," + leaf;
+        sixteen += "]";
+        const std::string three = R"([{"id":"a","pages":[{"id":"b","pages":[)" + leaf + "]}]}]";
+        std::vector<std::string> out;
+        for(const std::string& tabs : {std::string(R"({"levels":[{"placement":"middle"}]})"), std::string(R"({"levels":[{"placement":"Left"}]})"),
+                                       std::string(R"({"levels":[{},{},{},{}]})"), std::string(R"({"levels":[{},{},{}]})"), std::string(R"({"levels":[{"look":1}]})"),
+                                       std::string(R"({"style":1})"), std::string("5"), std::string("null"), std::string("[]"), std::string(R"({"levels":5})"),
+                                       std::string(R"({"levels":null})"), std::string(R"({"levels":[3]})"), std::string(R"({"levels":[{"placement":5}]})"),
+                                       std::string(R"({"levels":[{"placement":null}]})"), std::string(R"({"levels":[]})"), std::string("{}"),
+                                       std::string(R"({"levels":[{"placement":"host"},{"placement":"top"},{"placement":"right"}]})")})
+            out.push_back(v2 + R"("tabs":)" + tabs + R"(,"pages":)" + three + "}");
+        out.push_back(v2 + R"("tabs":{"levels":[{},{}]},"pages":[)" + leaf + "]}");
+        for(const std::string& pages : {R"([{"id":"a","elements":[],"pages":[)" + leaf + "]}]", R"([{"id":"a","pages":[{"id":"b","pages":[{"id":"c","pages":[)" + leaf + "]}]}]}]",
+                                        R"([{"id":"a","pages":)" + many + "}]", many, R"([{"id":"a","pages":)" + sixteen + "}]", sixteen, std::string(R"([{"id":"a","pages":[]}])"),
+                                        std::string(R"([{"id":"a","pages":null}])"), std::string(R"([{"id":"a","pages":[5]}])"), std::string(R"([{"id":"a","pages":{}}])"),
+                                        std::string(R"([{"id":"a","pages":[{"id":"b","pages":[]}]}])"), std::string(R"([{"id":"a","pages":[{"id":"b"}]}])"),
+                                        std::string(R"([{"id":"a","pages":[{"id":"b","elements":[{"element":"knob","parameter":{"id":999}}]}]}])")})
+            out.push_back(v2 + R"("pages":)" + pages + "}");
+        out.push_back(v1 + R"("tabs":{},"pages":[)" + leaf + "]}");
+        out.push_back(v1 + R"("pages":[{"id":"a","pages":[)" + leaf + "]}]}");
+        out.push_back(v1 + R"("pages":[{"id":"a","elements":[],"pages":[)" + leaf + "]}]}");
+        return out;
+    }
     int64_t stampOf(const fs::path& f)
     {
         std::error_code e;
@@ -2043,6 +2089,9 @@ namespace
             for(auto& h : hostile(text)) out.push_back({"layout", set, std::move(h)});
         }
         for(auto& [set, text] : layoutCases()) out.push_back({"layout", set, std::move(text)});
+        // Format version 2 (#623), after the cases above (layouts-drawn.txt has the old UI reader's drawing of those).
+        all("layout", "check", "layout-nested", nestedLayout());
+        for(auto& text : nestedCases()) out.push_back({"layout", "check", std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());
