@@ -556,6 +556,15 @@ namespace
             NoteZone c; c.highKey = 40;
             check(intersectZones({a}, {c}).empty(), "no overlap: no zone");
         }
+        { // A velocity curve where macOS's libm and glibc's round apart: the Rust core's pow, the same bits everywhere.
+            const auto bits = [](double d) { uint64_t u; std::memcpy(&u, &d, 8); return u; };
+            NoteZone a; a.curve = 1.5;
+            check(bits(a.shape(37.0 / 127)) == 0x3fc420d7e5a4af40, "curve 1.5 at velocity 37: macOS's pow is one ulp below");
+            NoteZone half; half.curve = .5;
+            NoteZone b; b.lowVelocity = 119.0 / 127;
+            const auto z = intersectZones({half}, {b});
+            check(z.size() == 1 && bits(z[0].lowVelocity) == 0x3fec187163c99737, "velocity 119 after a curve of .5: macOS's pow(x, 2) is one ulp below");
+        }
     }
 
     // Splits that divide the sound with Split and Join nodes (plugins/splitters): left/right,
