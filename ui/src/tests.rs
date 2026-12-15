@@ -1851,6 +1851,7 @@ mod fm_cost;
 mod fm_dots;
 mod fm_lines;
 mod grid;
+mod tab_placement;
 mod tabs;
 mod tabs_model;
 mod vertical_tabs;

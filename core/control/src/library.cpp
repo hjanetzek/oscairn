@@ -498,7 +498,11 @@ namespace oscairn
 
     std::string contentHash(const fs::path& file)
     {
-        const auto text = slurp(file);
+        return contentHashOf(slurp(file), file);
+    }
+
+    std::string contentHashOf(const std::string& text, const fs::path& file)
+    {
         const auto [from, to] = infoSpan(text, file);
         return contentHash(text.substr(0, from) + text.substr(to), file.parent_path() / "nodes");
     }

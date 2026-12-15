@@ -19,11 +19,7 @@ use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use uds_windows::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -225,7 +221,7 @@ fn private_file(path: &Path, append: bool) -> Result<File, String> {
 }
 
 fn reachable(socket: &Path) -> bool {
-    UnixStream::connect(socket).is_ok()
+    crate::apps::connect(socket).is_ok()
 }
 
 /// The engine beside this program.
@@ -262,7 +258,7 @@ fn spawn(engine: &Path, socket: &Path, log: &Path, args: &[String]) -> Result<Ch
     // Its own process group (no console Ctrl-C reaches it), and no console window of its own.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, windows::DETACHED);
-    command.spawn().map_err(|e| format!("the engine did not start: {e}"))
+    crate::apps::spawn(&mut command).map_err(|e| format!("the engine did not start: {e}"))
 }
 
 /// Starts the engine (or finds the one running) and, when this instance started it, the thread that keeps it running.

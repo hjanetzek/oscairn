@@ -407,9 +407,14 @@ namespace oscairn
 
         /// Compiles the current nodes and connections and hands them to the audio thread.
         /// Throws std::runtime_error if the connections form a cycle (nothing changes then).
-        /// rampGains: a route in both plans ramps to its new gain over 5 ms instead of stepping,
-        /// for changes that are played (a control swept) rather than edited.
+        /// rampGains: a route in both plans ramps to its new gain over 5 ms instead of stepping, a new
+        /// one ramps in from 0 and one taken out ramps to 0, for changes that are played (a control
+        /// swept, a plugin switched off) rather than edited.
         void commit(bool rampGains = false);
+        /// A played change's routes taken out go at a later commit, and until then the nodes its ramps
+        /// reach form no plugin group (the rest keep theirs). settled: false once that ramp is over,
+        /// until a commit settles it.
+        bool settled() const noexcept { return !settleAt_ || frames_.load( std::memory_order_relaxed ) < settleAt_; }
 
         /// Plans compiled so far (commit() and publishReplacement()), for tests.
         uint64_t plansCompiled() const noexcept { return plansCompiled_; }
@@ -595,7 +600,7 @@ namespace oscairn
             std::atomic<size_t>   head_{ 0 }, tail_{ 0 };
         };
 
-        Plan* compile(bool ramped = false) const; // ramped: for commit(true), whose gains ramp (no plugin groups)
+        Plan* compile() const; // a node a played change's ramp reaches forms no plugin group (graph_edit.h's ramping)
         // The staged audio routes and the edits' checks (graph_edit.h, RFC 0049). Facts answers them for this graph.
         oscairn_graph_routes* routes_ = nullptr;
         // The staged note side likewise (graph_edit.h's note edits): connections with their ledgers and zones, draining
@@ -658,6 +663,9 @@ namespace oscairn
         Plan*              current_ = nullptr; // audio thread only
         Retired            retired_;
         uint64_t plansCompiled_ = 0; // control thread
+        uint64_t settleAt_ = 0; // control thread: the frame a played change's ramp is over by, or 0 (see settled)
+        std::atomic<uint64_t> frames_{ 0 }; // the frames processed, written by the audio thread alone
+        uint32_t rampFrames() const noexcept { return std::max<uint32_t>( 1, uint32_t( sampleRate_ * .005 ) ); } // a played change's ramp, 5 ms
         std::map<NodeId, const PluginHost*> planned_; // control thread: see planned()
         std::vector<NodeId> grouped_; // control thread: see grouped()
         void notePlanned() { planned_.clear(); for( const auto& [id, node] : hosts_ ) planned_[id] = node.host.get(); }

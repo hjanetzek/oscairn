@@ -221,7 +221,10 @@ pages: pages, then a page's tabs) puts them. `top`: two strips, the pages over t
 and then the tabs beside them, each from just under the top bar to the bottom of the screen with its tabs sharing that height; a rail's
 width is fixed by the theme's type and spacing (`Theme.rail-width`: five of the small type's size and one and a half tight paddings, 71
 logical px at the touch scale), at most `Theme.side-share` (12%) of the width (ui/TABS.md "Rails"). `auto` (the default, and what a theme
-that leaves it out has): whichever of the two leaves the content the larger area at the size at hand. Optional in the format: absent is `auto`, a value that is not
+that leaves it out has): the screen's context, which is `bottom` (two strips docked along the bottom, the pages' lowest) in
+Part Edit's pane and elsewhere whichever of the two leaves the content the larger area at the size at hand (ui/TABS.md). The
+person's Tab placement in Settings, Appearance (`tab-placement.txt`: Automatic, Top, Side or Bottom) goes over the theme's
+choice when it is not Automatic (RFC 0051). Optional in the format: absent is `auto`, a value that is not
 one of the three refuses the theme, in both readers (src/theme.rs; hosts/standalone/Theme.cpp, tested by `desktop-theme`). The JUCE
 app's own layouts (its parameter grid lists pages as buttons down the left) do not follow it: it parses, validates and keeps the choice
 and draws as before. The two odd test themes differ (`odd`: `side`, `odd-joined`: `top`), so every render over all themes covers both.

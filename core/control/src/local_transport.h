@@ -88,6 +88,7 @@ namespace oscairn::local
         Socket fd = none;
         std::string input, output;
         size_t sent = 0;
+        uint64_t total = 0; // bytes ever queued: total - (output.size() - sent) have been written
         bool eof = false;
         bool takesDescriptors = false; // a client's: a server's stream closes any sent to it
         std::deque<std::pair<size_t, Socket>> descriptors; // to send, each with output's byte at that offset (not on Windows)

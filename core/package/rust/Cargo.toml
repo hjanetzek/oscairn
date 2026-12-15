@@ -22,6 +22,11 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false, features = ["std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
 
+# The free room where a package is staged (std has no statvfs): src/space.rs, a safe wrapper, so the crate keeps
+# forbidding unsafe code. In Cargo.lock already (tempfile's), so a device's offline crates package has it.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 
