@@ -7,12 +7,12 @@
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
 //! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
-//! `input.controls`, parameter mappings, node roles, the key, nodes). Off plugins join it with their section, as do Together
-//! (controls, Sounds), markEdited (parts from Sounds) and the save state (serials, markSaved, unsaved).
+//! `input.controls`, parameter mappings, node roles, the key, nodes, off modes). Off plugins join it with their section, as
+//! do Together (controls, Sounds) and markEdited (parts from Sounds).
 
 use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
-use super::{MusicalKey, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use super::{MusicalKey, OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -43,6 +43,7 @@ pub(super) struct Model {
     poly_aftertouch: bool,
     controls: bool,
     nodes: BTreeMap<u32, (String, Hosted)>,
+    off_modes: BTreeMap<u32, OffMode>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,11 +66,12 @@ pub(super) struct Step {
     from: f64,
     to: f64,
     changes: Vec<ParameterChange>, // undone last to first
+    serial: u64,                   // the state it leaves (Session::state)
 }
 
 impl Step {
     fn new(label: String, key: String) -> Step {
-        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new() }
+        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new(), serial: 0 }
     }
 }
 
@@ -142,6 +144,7 @@ impl Session {
             poly_aftertouch: self.poly_aftertouch(),
             controls: self.input_controls(),
             nodes,
+            off_modes: self.off_modes.clone(),
         }
     }
 
@@ -165,7 +168,8 @@ impl Session {
             && b.roles == now.roles
             && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
             && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
-            && same_nodes(&b.nodes, &now.nodes);
+            && same_nodes(&b.nodes, &now.nodes)
+            && b.off_modes == now.off_modes;
         if !same {
             let (label, key) = summarize(&b, &now);
             let mut step = Step::new(label, key);
@@ -186,7 +190,28 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.mergeable = false;
+        self.serial += 1;
+        (self.floor, self.saved) = (self.serial, self.serial);
         self.baseline = Some(Arc::new(self.model()));
+    }
+
+    /// Session::state: the serial of what is there now, the last step's, or the floor with none left to undo.
+    fn state(&self) -> u64 {
+        self.undo.last().map_or(self.floor, |s| s.serial)
+    }
+
+    /// Session::markSaved: a save or an open. What is there now is saved, and the next edit is a step of its own, so
+    /// undoing it comes back to here.
+    pub(super) fn mark_saved(&mut self) {
+        self.record();
+        self.saved = self.state();
+        self.mergeable = false;
+    }
+
+    /// Session::unsaved: whether what is there now is not what was last saved.
+    // shortcut: no audition yet, whose own history it would read.
+    pub fn unsaved(&self) -> bool {
+        self.state() != self.saved
     }
 
     /// Session::push: a step, merged into the last when they change the same thing within the merge window.
@@ -205,21 +230,25 @@ impl Session {
                         last.to = step.to;
                     }
                     last.when = step.when;
+                    self.serial += 1;
+                    last.serial = self.serial;
                     self.redo.clear();
                     return;
                 }
             }
         }
+        self.serial += 1;
+        step.serial = self.serial;
         self.undo.push(step);
         if self.undo.len() > HISTORY_DEPTH {
-            self.undo.remove(0); // its held nodes go with it
+            self.floor = self.undo.remove(0).serial; // its held nodes go with it
         }
         self.redo.clear();
         self.mergeable = true;
         // Every step before a removal still holds the removed plugin, so count the plugins the whole history holds
         // that the graph no longer has, and drop the oldest steps past the limit.
         while self.undo.len() > 1 && self.held() > MAX_HELD_PLUGINS {
-            self.undo.remove(0);
+            self.floor = self.undo.remove(0).serial;
         }
     }
     fn held(&self) -> usize {
@@ -376,6 +405,9 @@ impl Session {
             self.nodes.insert(id, t.0.clone());
         }
         // shortcut: no off plugins yet (disabled_, enable); they come with graph.enable.
+        if from.off_modes != to.off_modes {
+            self.off_modes = to.off_modes.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, &m)| (n, m)).collect();
+        }
 
         // A part changes only in what the step changed: undoing a rename keeps a level a scene set since.
         patch(
@@ -591,6 +623,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.roles != b.roles {
         return plain("Node role".to_owned());
+    }
+    if a.off_modes != b.off_modes {
+        return plain("Node off mode".to_owned());
     }
     if (&a.assignments, &a.unlinked, &a.momentary) != (&b.assignments, &b.unlinked, &b.momentary) {
         return plain("Physical controls".to_owned());

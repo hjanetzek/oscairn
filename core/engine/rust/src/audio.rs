@@ -153,7 +153,8 @@ impl Audio {
         }
     }
 
-    /// A played change: each connection in both plans ramps from the gain it has in `was` to its own.
+    /// A played change: each connection in both plans ramps from the gain it has in `was` to its own, and one new
+    /// into a step in both from 0 (one taken out is in this plan at gain 0 a while, graph_edit.h's end_routes).
     pub fn carry(&mut self, was: &Audio, ramp: u32) {
         let host = |a: &Audio, s: i32| if s < 0 { 0 } else { a.steps[s as usize].host };
         let carry = |now: Range<u32>, then: Range<u32>, steps: &[Step], routes: &mut [Route]| {
@@ -164,10 +165,12 @@ impl Audio {
                     .find(|o| o.c.from == r.c.from && o.c.to == r.c.to && host(was, o.c.source) == source && (o.c.source < 0) == (rs < 0))
                 {
                     r.now = if o.left != 0 { o.now } else { o.c.gain };
-                    if r.now != r.c.gain {
-                        r.left = ramp;
-                        r.delta = (r.c.gain - r.now) / ramp as f32;
-                    }
+                } else {
+                    r.now = 0.0;
+                }
+                if r.now != r.c.gain {
+                    r.left = ramp;
+                    r.delta = (r.c.gain - r.now) / ramp as f32;
                 }
             }
         };

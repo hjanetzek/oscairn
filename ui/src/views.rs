@@ -428,9 +428,8 @@ impl MapShape {
     }
 }
 
-pub fn is_map_field(field: &str) -> bool {
-    matches!(field, "keyLow" | "keyHigh" | "velocityLow" | "velocityHigh" | "breakpoint" | "leftDepth" | "rightDepth" | "leftCurve" | "rightCurve" | "velocityDepth" | "velocityCurve")
-}
+/// A key or velocity map field, as the layout reader's `keymap` view takes it.
+pub use oscairn_layout::is_map_field;
 
 /// The map of `view` as `index` sees it: every index's zone, and that index's scaling.
 pub fn map_of(params: &[Param], view: u64, index: u64) -> MapShape {

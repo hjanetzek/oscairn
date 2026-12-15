@@ -40,6 +40,7 @@ fn selection(r: &Value) -> Selection {
         platform: r["platform"].as_str().map(str::to_owned),
         optional: r["optional"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
         skip: r["skip"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+        ..Selection::default()
     }
 }
 

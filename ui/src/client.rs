@@ -95,7 +95,7 @@ impl<R: Send + 'static> Client<R> {
 
     fn run(&self, path: PathBuf, on_event: impl Fn(Event<R>)) {
         loop {
-            match UnixStream::connect(&path).and_then(|s| s.try_clone().map(|w| (s, w))) {
+            match crate::apps::connect(&path).and_then(|s| s.try_clone().map(|w| (s, w))) {
                 Ok((read, mut write)) => {
                     let (queue, docs) = sync_channel::<String>(QUEUE);
                     // A write that blocks (the engine not reading) just waits: a request cut part way would break the frame, and the

@@ -10,6 +10,7 @@
 #include <clap/ext/preset-load.h>
 #include <clap/ext/gui.h>
 #include <clap/ext/render.h>
+#include <random>
 #include <clap/factory/preset-discovery.h>
 #include <oscairn-clap/ui.h>
 #include <oscairn-clap/memory.h>
@@ -111,6 +112,11 @@ struct Plugin {
     }; // parameter 45 (v2_added, v2_added_loud): v2_added's does nothing, v2_added_loud's is the output's level
     std::atomic<bool> selfWoken{false}; // KICK_FIXTURE_SELF_WAKE: asked for a block by itself (request_process), sounded on it
     int bend = 8192, wheel = 0; // audio thread: the last pitch bend and CC 1 heard (KICK_FIXTURE_WHEELS plays them: the MIDI instrument's left channel is bend/16383, its right wheel/127)
+    // A different number for each instance: KICK_FIXTURE_RENDER_DRIFT scales the output by it unless the host set clap.render offline
+    // (a plugin that sheds voices when its streams are late), KICK_FIXTURE_READONLY_DRIFT reports it as the read-only parameter's value.
+    double drift = 1 + std::random_device{}() % 1000 / 1000.;
+    std::atomic<bool> offlineRender{false};
+    const bool renderDrift = std::getenv("KICK_FIXTURE_RENDER_DRIFT") != nullptr; // read once: getenv on the audio thread is slow on Windows
     double modulation = 0; // audio thread: the gain's CLAP modulation, added to it in the output
     double shownMode = 0; // main thread: the mode the parameters' info last described
     clap_id timerId = CLAP_INVALID_ID;
@@ -278,6 +284,7 @@ struct Plugin {
                 if (s.kind == 2 && wheels) value = c == 0 ? s.bend / 16383.f : s.wheel / 127.f;
                 if (s.kind == 1) value = b->audio_inputs[0].data32[c][i] * static_cast<float>(s.gain);
                 if (s.kind == 3) value = std::numeric_limits<float>::quiet_NaN();
+                if (s.renderDrift && !s.offlineRender) value *= static_cast<float>(s.drift) / 2;
 #ifdef FIXTURE_v2_sound
                 value *= .9f;
 #endif
@@ -356,7 +363,7 @@ struct Plugin {
                 out->flags = index ? CLAP_PARAM_IS_READONLY : CLAP_PARAM_IS_AUTOMATABLE | (get(p).kind == 1 ? 0 : CLAP_PARAM_IS_MODULATABLE);
                 return true;
             },
-            [](const clap_plugin_t* p, clap_id id, double* value) { get(p).main(); if (id == 8) *value = get(p).toggle; else if (id == 9) *value = get(p).mode; else if (id == 7 || id == 99) *value = get(p).gain; else if (id == 45 && FIXTURE_ADDED) *value = get(p).added; else return false; return true; },
+            [](const clap_plugin_t* p, clap_id id, double* value) { get(p).main(); if (id == 8) *value = get(p).toggle; else if (id == 9) *value = get(p).mode; else if (id == 99 && std::getenv("KICK_FIXTURE_READONLY_DRIFT")) *value = get(p).drift - 1; else if (id == 7 || id == 99) *value = get(p).gain; else if (id == 45 && FIXTURE_ADDED) *value = get(p).added; else return false; return true; },
             [](const clap_plugin_t* p, clap_id id, double value, char* out, uint32_t size) {
                 if (id == 8 && get(p).kind == 8) std::snprintf(out, size, "%s", value > .5 ? "1.5 s" : "250 ms"); // its stage's time, with units
                 else std::snprintf(out, size, "%.2f", value);
@@ -520,6 +527,7 @@ struct Plugin {
             [](const clap_plugin_t* p) { get(p).main(); return std::getenv("KICK_FIXTURE_HARD_REALTIME") != nullptr; },
             [](const clap_plugin_t* p, clap_plugin_render_mode mode) {
                 auto& s = get(p); s.main(); if (s.processing) ++threadErrors;
+                s.offlineRender = mode == CLAP_RENDER_OFFLINE;
                 if (const char* log = std::getenv("KICK_FIXTURE_RENDER_LOG"))
                     std::ofstream(log, std::ios::app) << (mode == CLAP_RENDER_OFFLINE ? "offline" : "realtime") << '\n';
                 return true;

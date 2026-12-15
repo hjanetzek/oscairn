@@ -67,7 +67,12 @@ const SCM_RIGHTS: c_int = 1;
 const MSG_NOSIGNAL: c_int = 0x4000;
 #[cfg(target_os = "macos")]
 const MSG_NOSIGNAL: c_int = 0; // SO_NOSIGPIPE is set on the socket, and SIGPIPE ignored
+#[cfg(target_os = "linux")]
+const MSG_DONTWAIT: c_int = 0x40;
+#[cfg(target_os = "macos")]
+const MSG_DONTWAIT: c_int = 0x80;
 const EINTR: i32 = 4;
+const POLLOUT: i16 = 4;
 #[cfg(target_os = "linux")]
 const EAGAIN: i32 = 11;
 #[cfg(target_os = "macos")]
@@ -138,8 +143,40 @@ pub fn write_all(socket: Socket, mut data: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+/// As write_all, never blocking past `deadline` (steady_ns): a peer that stops reading is "did not answer in time".
+pub fn write_by(socket: Socket, mut data: &[u8], deadline: i64) -> Result<(), String> {
+    while !data.is_empty() {
+        // SAFETY: the bytes are ours to read.
+        let n = unsafe { send(socket, data.as_ptr().cast(), data.len(), MSG_NOSIGNAL | MSG_DONTWAIT) };
+        if n < 0 && errno() == EINTR {
+            continue;
+        }
+        if n < 0 && errno() == EAGAIN {
+            let left = (deadline - steady_ns() + 999_999) / 1_000_000;
+            let mut p = PollFd { fd: socket, events: POLLOUT, revents: 0 };
+            // SAFETY: one pollfd, ours.
+            if left <= 0 || unsafe { poll(&mut p, 1, left.min(i64::from(i32::MAX)) as c_int) } == 0 {
+                return Err("Plugin worker did not answer in time".into());
+            }
+            continue;
+        }
+        if n <= 0 {
+            return Err("Plugin worker connection lost".into());
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
 pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
     while !data.is_empty() {
+        let n = read_some(socket, data)?;
+        data = &mut data[n..];
+    }
+    Ok(())
+}
+/// One receive: at least a byte, at most data's length; errors as read_all's.
+pub fn read_some(socket: Socket, data: &mut [u8]) -> Result<usize, String> {
+    loop {
         // SAFETY: the bytes are ours to write.
         let n = unsafe { recv(socket, data.as_mut_ptr().cast(), data.len(), 0) };
         if n < 0 && errno() == EINTR {
@@ -151,9 +188,8 @@ pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
         if n <= 0 {
             return Err(if n == 0 { "Plugin worker connection closed" } else { "Plugin worker connection lost" }.into());
         }
-        data = &mut data[n as usize..];
+        return Ok(n as usize);
     }
-    Ok(())
 }
 /// A descriptor passed over the socket (SCM_RIGHTS), with one byte (the replay's, as the engine passes one).
 pub fn send_descriptor(socket: Socket, fd: c_int) -> Result<(), String> {
