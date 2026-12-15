@@ -21,16 +21,21 @@ pub(super) fn in_part_edit(s: &mut Screen, on: bool) {
     s.frame();
 }
 
-fn fixture(name: &str) -> String {
+pub(super) fn fixture(name: &str) -> String {
     std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// Answers the texts asked for with the value's number.
-fn answer(p: &mut crate::params::Screen) {
+/// The value's number, as a text.
+fn number(_: u32, v: f64) -> String {
+    format!("{}", (v * 100.).round() / 100.)
+}
+
+/// Answers the texts asked for with `text` of the parameter and value.
+fn answer(p: &mut crate::params::Screen, text: &dyn Fn(u32, f64) -> String) {
     for _ in 0..40 {
         for (r, _, _) in std::mem::take(&mut p.out) {
             if let Request::Text(id, bits) = r {
-                p.reply(Request::Text(id, bits), Ok(json!({"text": format!("{}", (f64::from_bits(bits) * 100.).round() / 100.)})));
+                p.reply(Request::Text(id, bits), Ok(json!({"text": text(id, f64::from_bits(bits))})));
             }
         }
     }
@@ -38,7 +43,12 @@ fn answer(p: &mut crate::params::Screen) {
 
 /// A plugin's page (`layouts` none: the generated list) at `w` x `h` and `scale` in the keyboard's theme, in Part Edit's pane
 /// or not, every parameter at its default.
-fn open(list: &serde_json::Value, layouts: Vec<String>, (w, h, scale): (usize, usize, f32), pane: bool) -> (Screen, crate::params::Screen) {
+pub(super) fn open(list: &serde_json::Value, layouts: Vec<String>, size: (usize, usize, f32), pane: bool) -> (Screen, crate::params::Screen) {
+    open_with(list, layouts, size, pane, &number)
+}
+
+/// The same with the plugin's value texts as `text` gives them.
+pub(super) fn open_with(list: &serde_json::Value, layouts: Vec<String>, (w, h, scale): (usize, usize, f32), pane: bool, text: &dyn Fn(u32, f64) -> String) -> (Screen, crate::params::Screen) {
     fit_to_window();
     let mut s = Screen::sized(w, h);
     theme::apply(&s.ui, &theme::chosen(&theme::Places::default(), "oscairn-block", ""));
@@ -54,16 +64,16 @@ fn open(list: &serde_json::Value, layouts: Vec<String>, (w, h, scale): (usize, u
     p.reply(Request::List, Ok(list.clone()));
     let values: Vec<serde_json::Value> = list["parameters"].as_array().unwrap().iter().map(|q| json!({"node": 2, "param": q["id"], "value": q["defaultValue"]})).collect();
     p.reply(Request::Values, Ok(json!({ "values": values })));
-    answer(&mut p);
+    answer(&mut p, text);
     s.frame();
     p.shown();
-    answer(&mut p);
+    answer(&mut p, text);
     s.frame();
     (s, p)
 }
 
-const FANTOM: (usize, usize, f32) = (1280, 720, 1.55);
-const DESKTOP: (usize, usize, f32) = (1600, 1000, 1.);
+pub(super) const FANTOM: (usize, usize, f32) = (1280, 720, 1.55);
+pub(super) const DESKTOP: (usize, usize, f32) = (1600, 1000, 1.);
 
 #[derive(Debug, PartialEq)]
 enum On {
