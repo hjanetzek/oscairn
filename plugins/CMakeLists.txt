@@ -29,6 +29,50 @@ oscairn_add_plugin(oscairn_transpose oscairn-transpose midi-effects/midi_effect.
 oscairn_add_plugin(oscairn_midi_delay oscairn-midi-delay midi-effects/midi_effect.cpp)
 target_compile_definitions(oscairn_midi_delay PRIVATE OSCAIRN_MIDI_DELAY=1)
 
+# The Rust port of midi-effects (plugins/midi-effects/rust, #452), beside the C++ plugins until the cutover: both
+# modes are built with cargo and the differential test compares every output against the C++ CLAP modules.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    set(midi_effects_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/midi-effects/rust")
+    set(midi_effects_rust_target "${CMAKE_BINARY_DIR}/midi-effects-rust-cargo")
+    set(midi_effects_rust_env ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION})
+    set(midi_effects_rust_dir_out "${CMAKE_CURRENT_BINARY_DIR}/midi-effects-rust")
+    set(midi_effects_rust_transpose "${midi_effects_rust_dir_out}/oscairn-transpose-rust.clap")
+    set(midi_effects_rust_delay "${midi_effects_rust_dir_out}/oscairn-midi-delay-rust.clap")
+    set(midi_effects_rust_lib "${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_midi_effects${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(midi_effects_rust_sources
+        "${midi_effects_rust_dir}/Cargo.toml"
+        "${midi_effects_rust_dir}/Cargo.lock"
+        "${midi_effects_rust_dir}/rust-toolchain.toml"
+        "${midi_effects_rust_dir}/src/lib.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/lib.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/ffi.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/state.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/testing.rs")
+    add_custom_command(
+        OUTPUT "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}"
+        COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${midi_effects_rust_target}/transpose"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${midi_effects_rust_dir_out}"
+        COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/transpose/release/${midi_effects_rust_lib}" "${midi_effects_rust_transpose}"
+        COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --features delay --target-dir "${midi_effects_rust_target}/delay"
+        COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/delay/release/${midi_effects_rust_lib}" "${midi_effects_rust_delay}"
+        DEPENDS ${midi_effects_rust_sources}
+        WORKING_DIRECTORY "${midi_effects_rust_dir}" COMMENT "cargo build the Rust midi-effects plugins" VERBATIM)
+    add_custom_target(oscairn_midi_effects_rust ALL DEPENDS "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}")
+    add_test(NAME rust-midi-effects-cargo COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline
+        --target-dir "${midi_effects_rust_target}/test" WORKING_DIRECTORY "${midi_effects_rust_dir}")
+    add_test(NAME rust-midi-effects-cargo-delay COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline
+        --features delay --target-dir "${midi_effects_rust_target}/test-delay" WORKING_DIRECTORY "${midi_effects_rust_dir}")
+    set_tests_properties(rust-midi-effects-cargo rust-midi-effects-cargo-delay PROPERTIES TIMEOUT 300)
+    add_executable(oscairn-midi-effects-differential midi-effects/rust/tests/differential.cpp)
+    target_link_libraries(oscairn-midi-effects-differential PRIVATE oscairn_clap_headers ${CMAKE_DL_LIBS})
+    target_compile_options(oscairn-midi-effects-differential PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+    add_dependencies(oscairn-midi-effects-differential oscairn_transpose oscairn_midi_delay oscairn_midi_effects_rust)
+    add_test(NAME rust-midi-effects-differential COMMAND oscairn-midi-effects-differential
+        $<TARGET_FILE:oscairn_transpose> $<TARGET_FILE:oscairn_midi_delay> "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}")
+    set_tests_properties(rust-midi-effects-differential PROPERTIES TIMEOUT 300)
+endif()
+
 # The sampler the host's tests use (a stand-in for org.oscairn.sampler, which has its own repository): a sound's SFZ-shaped
 # patch names a WAV resolved through the asset store, held in memory and played by a note. Beside the other plugins so the
 # app's plugin list finds it; not installed.
