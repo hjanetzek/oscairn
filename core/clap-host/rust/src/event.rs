@@ -250,14 +250,16 @@ impl SysexPool {
             return false;
         }
         let mut x: clap_event_midi_sysex = e.get();
-        let (size, used) = (x.size as usize, self.used as usize);
-        if x.buffer.is_null() || x.size > MAX_SYSEX || size > SYSEX_BLOCK - used {
+        // Read once: a pool in shared memory may have its count written by the other process at any time.
+        // SAFETY: our own field; volatile so it is fetched exactly once.
+        let (size, used) = (x.size as usize, unsafe { std::ptr::read_volatile(&raw const self.used) } as usize);
+        if x.buffer.is_null() || x.size > MAX_SYSEX || used > SYSEX_BLOCK || size > SYSEX_BLOCK - used {
             return false;
         }
         // SAFETY: the event's buffer holds its size (its sender's word); the copy fits the pool.
         unsafe { std::ptr::copy_nonoverlapping(x.buffer, self.bytes.as_mut_ptr().add(used), size) };
         x.buffer = self.bytes[used..].as_ptr();
-        self.used += x.size;
+        self.used = (used + size) as u32;
         *e = Event::from(&x);
         true
     }
@@ -293,4 +295,34 @@ pub extern "C" fn rust_clap_sysex_hold(pool: &mut SysexPool, e: &mut Event) -> b
 pub unsafe extern "C" fn rust_clap_transport_changed(watch: &mut crate::host::TransportWatch, current: *const clap_event_transport, frames: u32, rate: f64) -> bool {
     // SAFETY: the caller's.
     watch.changed(unsafe { current.as_ref() }, frames, rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sysex_pool_refuses_a_count_past_its_bytes() {
+        // A pool in shared memory: the other process may write any count into it.
+        // SAFETY: zeros are a valid pool.
+        let mut pool: Box<SysexPool> = unsafe { Box::new(std::mem::zeroed()) };
+        let message = [0xf0u8, 1, 2, 0xf7];
+        // SAFETY: plain old data, all zeros valid.
+        let mut x: clap_event_midi_sysex = unsafe { std::mem::zeroed() };
+        x.header = clap_event_header {
+            size: size_of::<clap_event_midi_sysex>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_MIDI_SYSEX,
+            flags: 0,
+        };
+        x.buffer = message.as_ptr();
+        x.size = message.len() as u32;
+        for used in [SYSEX_BLOCK as u32 + 1, u32::MAX, SYSEX_BLOCK as u32 - 3] {
+            pool.used = used;
+            assert!(!pool.hold(&mut Event::from(&x)), "count {used}");
+        }
+        pool.used = SYSEX_BLOCK as u32 - 4;
+        assert!(pool.hold(&mut Event::from(&x)));
+        assert_eq!(pool.used, SYSEX_BLOCK as u32);
+    }
 }
