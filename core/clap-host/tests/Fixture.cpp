@@ -117,6 +117,10 @@ struct Plugin {
     double drift = 1 + std::random_device{}() % 1000 / 1000.;
     std::atomic<bool> offlineRender{false};
     const bool renderDrift = std::getenv("KICK_FIXTURE_RENDER_DRIFT") != nullptr; // read once: getenv on the audio thread is slow on Windows
+    // KICK_FIXTURE_NOTE_RANDOM: each note plays at a random level from a generator seeded when a state loads, as a synth's
+    // oscillator phase and drift: a render right after loading repeats, a second one plays other levels.
+    const bool noteRandom = std::getenv("KICK_FIXTURE_NOTE_RANDOM") != nullptr;
+    uint32_t noteSeed = 1; float noteLevel = 1;
     double modulation = 0; // audio thread: the gain's CLAP modulation, added to it in the output
     double shownMode = 0; // main thread: the mode the parameters' info last described
     clap_id timerId = CLAP_INVALID_ID;
@@ -199,6 +203,7 @@ struct Plugin {
         if (e->type == CLAP_EVENT_NOTE_ON && reinterpret_cast<const clap_event_note_t*>(e)->key == 0) std::abort();
 #endif
         if (e->type == CLAP_EVENT_NOTE_ON) { if (kind == 2) ++threadErrors; gate = true; }
+        if (noteRandom && e->type == CLAP_EVENT_NOTE_ON) { noteSeed = noteSeed * 1664525u + 1013904223u; noteLevel = .5f + float(noteSeed >> 8) / float(1u << 25); }
         // KICK_FIXTURE_STUCK: a voice that never ends, deaf to releases and chokes; only a reset stops it.
         if (e->type == CLAP_EVENT_NOTE_OFF || e->type == CLAP_EVENT_NOTE_CHOKE) { if (kind == 2) ++threadErrors; else if (!std::getenv("KICK_FIXTURE_STUCK")) gate = false; }
         if (e->type == CLAP_EVENT_MIDI) {
@@ -285,6 +290,7 @@ struct Plugin {
                 if (s.kind == 1) value = b->audio_inputs[0].data32[c][i] * static_cast<float>(s.gain);
                 if (s.kind == 3) value = std::numeric_limits<float>::quiet_NaN();
                 if (s.renderDrift && !s.offlineRender) value *= static_cast<float>(s.drift) / 2;
+                if (s.noteRandom) value *= s.noteLevel;
 #ifdef FIXTURE_v2_sound
                 value *= .9f;
 #endif
@@ -414,6 +420,7 @@ struct Plugin {
                 }
                 double value = 0;
                 if (in->read(in, &value, sizeof(value)) != sizeof(value) || !std::isfinite(value)) return false;
+                s.noteSeed = 1; // loaded inactive (checked above), so the audio thread is not running
 #ifdef FIXTURE_v2_changed
                 value *= .5;
 #endif

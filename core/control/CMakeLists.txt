@@ -448,6 +448,11 @@ add_test(NAME control-plugin-check-state-from-added COMMAND oscairn-plugin-check
     --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
 add_test(NAME control-plugin-check-state-from-added-loud COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-v2_added_loud> org.kick.test.synth synth
     --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
+# A plugin whose notes are random from a seed set at state load: the moved state's first render after loading is compared
+# with the old build's first render after loading, so it passes; a second render would play other levels and fail.
+add_test(NAME control-plugin-check-state-from-note-random COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-v2> org.kick.test.synth synth
+    --state-from $<TARGET_FILE:kick-clap-fixture-normal> 1 --param 7=0.8)
+set_tests_properties(control-plugin-check-state-from-note-random PROPERTIES TIMEOUT 120 ENVIRONMENT KICK_FIXTURE_NOTE_RANDOM=1)
 set_tests_properties(control-plugin-check-state-from-added PROPERTIES PASS_REGULAR_EXPRESSION "note: the defaults: new parameter 45 \\(Added\\) at its default.*PASSED")
 set_tests_properties(control-plugin-check-state-from-added-loud PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: the defaults: renders the same as 1 within -60 dB")
 # The version is the plugin's own, not a package's: a version it does not have in that build is refused, naming the right one.
