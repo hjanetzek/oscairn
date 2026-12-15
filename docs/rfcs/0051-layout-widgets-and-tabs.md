@@ -15,7 +15,8 @@ parts of [RFC 0050](0050-packages-with-multiple-part-types.md).
 Checked when built and tested; the sections below say how.
 
 - [ ] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
-      on the FANTOM (binary size, memory, parse and draw time) (#621)
+      on the FANTOM (binary size, memory, parse and draw time) (#621): the container chosen and measured
+      ([Device cost](#device-cost)); the gates wait for the owner
 - [ ] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
 - [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
@@ -172,6 +173,20 @@ with the UI's own profile: opt-level 3, fat LTO, `panic = "abort"`, stripped; th
   default backend selector does not offer. **Step 1 is a spike that settles this**: offscreen through a
   platform wrapper, or the experimental container with Slint pinned (as it is) and a test that fails when an
   upgrade breaks it.
+
+  **Step 1 chose the container** (#621): the shell's slot is a `ComponentContainer` (`ui/slint/widgets/on/slot.slint`)
+  whose `ComponentFactory` makes each instance with the interpreter's `create_embedded` (`ui/src/widgets.rs`). The
+  widget is then an ordinary part of the shell's item tree: the same software renderer pass, partial repaint,
+  clipping, scale factor and focus chain, no pixel copy and no second window. The offscreen way needs unstable API too:
+  the interpreter's `create_with_existing_window` is behind the same `internal` feature, and a platform wrapper would
+  have to wrap Slint's own winit and KMS backends, which are internal crates. What it costs: the `widgets` cargo
+  feature turns on Slint's experimental elements for the shell's build (`SLINT_ENABLE_EXPERIMENTAL_FEATURES` in
+  `ui/build.rs`, only with the feature) and the interpreter's `internal` feature; Slint stays pinned at `=1.18.1`; the
+  ctest `ui-widgets` (all but Windows, also where the feature is off) draws a compiled widget in the headless shell and
+  fails when an upgrade breaks the container, the factory or `create_embedded`. Found on the way: the interpreter makes
+  public only the properties and callbacks the exported component declares itself, not those it inherits, so the
+  contract's `values`, `texts`, `focused` and `stops` must be declared by each widget (the library can only give the
+  root to inherit and the types); and inside a component's own bindings `values[0]` must be written `root.values[0]`.
 - **What a `.slint` file can do, as data.** It has no loops but repeaters over models, and recursion is
   refused when compiled (a recursive function is reported as a binding loop, measured), as is any binding
   loop. It reads no host state but what the host passes in. But it is not inert by default:
@@ -397,6 +412,66 @@ under 2 ms for a typical widget, the image within its partition's free space. A 
 builds the shell without the `widgets` feature and draws each widget's fallback, which is why `fallback` is
 required.
 
+**Measured in step 1 (#621), 2026-12-14.** The prototype is the shell itself built with the `widgets` feature
+(commit `e6119da4`), its probe (`ui/src/widgets.rs`, run by a `widget-probe` file in the config folder) logging each
+step; the sample widget is the ADSR above with four round handles (`ui/tests/fixtures/widgets/adsr.slint`, 2,000
+bytes); the stress widget is 65,792 bytes of cells, each a bordered rectangle, a filled bar, a three-point path and
+a text bound to the values. The FANTOM-0 test unit (FANTOM-07: four Cortex-A53 cores, 952 MB of RAM, 410 MB
+available) ran the device bundle with the feature, ST Final loaded and a four-note chord played 1.5 s on, 0.5 s off
+for the 80 s the probe ran; the Mac is an M5 Ultra, the headless shell at 1280 by 720, scale 1.55 (`cargo test
+--release --features widgets measure -- --ignored --nocapture`, three runs). Draw times on the unit are the KMS
+backend's own frame statistics (render and present, one line per burst; `SLINT_KMS_FRAME_STATS`), frames capped at 30
+a second as the profile sets.
+
+| | FANTOM-0 (Cortex-A53) | Mac (M5 Ultra) |
+| --- | --- | --- |
+| shell binary without / with `widgets` | 19,411,656 / 25,135,352 bytes (**+5.7 MB**) | 17,989,712 / 23,004,016 bytes (+5.0 MB) |
+| bundle tarball without / with (gzip; unpacked) | 72,453,335 / 74,777,155 bytes (+2.3 MB; unpacked +5.7 MB); 22 GB free on the unit's root | — |
+| resident: shell settled, no widget | 32.9 MB (19.1 MB at the probe's start, before the first frame) | 30.2–30.4 MB (headless) |
+| resident: after the first compile | 34.9 MB (+2.0 MB) | 35.8–36.2 MB (+5.6 MB) |
+| resident: 32 definitions cached | 76.9 MB (**+44 MB**, about 1.3 MB each) | 78.7–78.9 MB (+48 MB) |
+| resident: and the stress widget compiled 6 times, one kept | 130.1 MB (+53 MB) | — |
+| compile, sample: first in the process / warm (median of 30) | **22.8 ms / 21.4 ms** (20.8–26.1) | 1.6 ms (4.2 ms once) / 1.2–1.6 ms |
+| compile, 64 KiB stress: first / warm (median of 5) | **749 ms / 727 ms** | 28.5–30.2 ms / 26.5–27.1 ms |
+| instance (`create_embedded`): sample / stress | 0.4–0.8 ms / 10–12 ms | sample 0.05–0.3 ms; stress not recorded |
+| frame, sample at Part Edit's pane, values changing every frame (p50 / p90 / max) | **18.3 / 34.2 / 38.1 ms**, 28.7 frames a second | 1.03–1.06 / 1.14–1.22 / 1.3–2.3 ms (662,384 pixels repainted) |
+| frame, sample over the whole page | **33.8 / 35.1 / 38.9 ms**, 28.6 a second | 1.26 / 1.36–1.47 / 1.5–1.7 ms (827,132 pixels) |
+| frame, stress at the pane / the page | 66.9 / 84.9 / 99.8 ms, 14.2 a second; 68.1 / 84.2 / 114.7 ms, 13.1 a second | 1.56–1.61 / 1.73–1.94 / 2.0–2.4 ms; 1.69–1.76 / 1.94–2.02 / 2.2–2.6 ms |
+| the shell's own frames while settling (for scale) | p50 1.4, p90 17.2, max 21.2 ms | — |
+| audio while the probe ran: deadline misses, late, silent blocks, underruns | **0, 0, 0, 0** (the same chords without the probe: 0, 0, 0, 0) | — |
+
+Repeaters: `for i in N: Rectangle` compiles in the same time at any N (1.4 ms on the Mac, 17–21 ms on the unit); what
+grows is the instance. On the Mac each element costs about 2.5 to 2.8 KiB resident (100: +0.1 MB, 1,000: +0.8 MB,
+10,000: +27 MB, 50,000: +131 MB, 200,000: +486 MB) and the instance and first frame 4 ms, 3 ms, 21 ms, 91 ms and 315 ms. On the
+unit (up to 10,000, so as not to press its memory): 100 and 1,000 drew at 22 and 13 ms a frame (p50; max 24 and 57 ms); 10,000 added 10 MB and drew
+at 188 ms a frame (p50; max 516 ms).
+
+What the numbers say, for the owner's gates (decision 3):
+
+- **Size: within the gate.** +5.7 MB binary, +2.3 MB compressed; the root file system has 22 GB free.
+- **Compile: at the gate for the sample, far over it for a large widget.** 21–23 ms for 2 KB; 0.73 s for 64 KiB,
+  which would freeze the UI thread if compiled when a page opens. So the host compiles when the shell is idle (the
+  caching paragraph's second option) or at install, and a size limit well under 64 KiB (or a per-file time budget
+  in the check, measured on the device class) belongs in step 4.
+- **Frame: over the gate on the unit, as the shell's own large repaints are.** The sample's path spans its whole
+  rectangle, so each change repaints the pane (or the page): 18 ms at the pane, 34 ms over the page, which holds
+  about 29 frames a second under the 30 cap but takes over half of one core. The renderer is the shell's own compiled
+  code (the container adds no copy), so the cost should be the area a widget repaints, not its being interpreted;
+  unverified, because no compiled equivalent of the widget was measured. For scale, the shell's own frames while it
+  settled reached 17–21 ms (p90, max). A 2 ms frame on this unit is a widget that
+  repaints a small area (a handle, a bar), not one whose path spans the pane. Proposed instead: a frame under 33 ms
+  (the 30-a-second cap) at Part Edit's pane, and the check refusing or warning on widgets whose bound shapes span
+  their rectangle; or the owner keeps 2 ms and widgets repaint small areas. Audio did not move either way.
+- **Memory: 1.3 MB per cached definition is the surprise.** 32 cached cost 44 MB of the unit's 410 MB available, so
+  the cache's limit of 32 is too many for this device: 8 (about 11 MB) is proposed, or a limit in bytes.
+- **Repeaters: limit the count.** Memory and frame time grow with the instance (10,000 elements: 10 MB and 188 ms a
+  frame on the unit), not the compile; a limit around 1,000 elements per widget keeps a frame near the sample's.
+
+Not measured in step 1: the offscreen option's copy cost (not built, the container was chosen); a compiled
+equivalent of the sample widget, to split the draw time between the area and the interpreter; resident size on the
+Mac in the real window (only headless); repeaters above 10,000 on the unit; the compiler's memory after a definition
+is dropped (the unit's resident size stayed at 140.5 MB after the probe dropped its definitions).
+
 ### Versioning and compatibility
 
 - The layout format goes to version 2 for `widget` and `tabs`. File formats may change freely until the first public
@@ -474,17 +549,20 @@ import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
 
 // Bound: values[0..3] = attack, decay, sustain, release.
 export component Adsr inherits OscairnWidget {
-    stops: [
+    in property <[float]> values;      // declared here: inherited ones are not public (step 1)
+    in property <[string]> texts;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
         { x: 0, y: 0, w: 0.25, h: 1, label: "Attack",  kind: "value", index: 0 },
         { x: 0.25, y: 0, w: 0.25, h: 1, label: "Decay",   kind: "value", index: 1 },
         { x: 0.5, y: 0, w: 0.25, h: 1, label: "Sustain", kind: "value", index: 2 },
         { x: 0.75, y: 0, w: 0.25, h: 1, label: "Release", kind: "value", index: 3 },
     ];
-    property <length> seg: self.width / 4;
-    property <length> ax: values[0] * seg;
-    property <length> dx: ax + values[1] * seg;
-    property <length> sy: (1 - values[2]) * self.height;
-    property <length> rx: dx + seg + values[3] * seg;
+    property <length> seg: root.width / 4;
+    property <length> ax: root.values[0] * root.seg;
+    property <length> dx: root.ax + root.values[1] * root.seg;
+    property <length> sy: (1 - root.values[2]) * root.height;
+    property <length> rx: root.dx + root.seg + root.values[3] * root.seg;
     Path {
         stroke: Theme.accent;
         stroke-width: Theme.stroke;
@@ -533,7 +611,8 @@ because it is not Slint), which is why the host installs its own loader. A repea
 compiled in 1.6 ms; its instantiation and drawing were not measured properly (the harness did not draw it), so
 the limit on repeaters above is a proposal, and step 1 tests it.
 
-Not measured: anything on the FANTOM; the embedding options; the compiler's memory after it is dropped.
+Not measured: anything on the FANTOM; the embedding options; the compiler's memory after it is dropped. (Step 1's
+numbers, on the FANTOM and with the chosen embedding, are in [Device cost](#device-cost).)
 
 ## Alternatives considered
 
