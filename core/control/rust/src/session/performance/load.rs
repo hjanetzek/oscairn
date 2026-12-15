@@ -7,15 +7,22 @@
 //! and the transport. shortcut: there is no budget yet (budget.cpp), so every change is seamless and nothing is let go
 //! or faded for it; no instance sharing (sound contexts, effect contexts, groups formed on their own), no workers, no
 //! prepared Performances and no auditions. A plugin that is not here, or refuses its saved state, stands in its place
-//! silent (RFC 0006, #331). A document using what the Rust Session cannot hold yet (shared engines,
-//! sound assets, splits, buses, sends, scenes, controls, assignments, mappings, roles, plugins off, a key or master
-//! other than the defaults) is refused, never opened with it lost. Each comes with its section.
+//! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
+//! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
+//! unlinked and momentary controls, and the input settings. A document using what the Rust Session cannot hold yet
+//! (shared engines, sound assets, splits, buses, sends, a part's MIDI out or Sound, plugins or wires off, in the document
+//! or in a scene) is refused, never opened with it lost. Each comes with its section.
 
-use super::super::{ChangeKind, OffMode, Part, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
+use super::super::assignments::{press_control, valid_physical_control};
+use super::super::{
+    Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene, SceneCurve,
+    Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
+};
 use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
 use crate::transport::ClockSource;
+use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{self, fs_error};
 use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
 use oscairn_engine_core::graph::Graph;
@@ -98,6 +105,27 @@ struct Prepared {
     beside: Vec<Beside>,
     held: Vec<(u32, u32)>,
     off_modes: BTreeMap<u32, OffMode>,
+    key: MusicalKey,
+    master: (f64, f64),
+    roles: BTreeMap<u32, String>,
+    sections: Sections,
+}
+
+/// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
+#[derive(Default)]
+struct Sections {
+    scenes: Vec<Scene>,
+    untouched: Vec<(u32, u32)>,
+    next_scene: u32,
+    selected: u32,
+    mapping_scene: u32,
+    macros: Vec<Macro>,
+    next_macro: u32,
+    assignments: Vec<AssignmentOverride>,
+    unlinked: Vec<String>,
+    momentary: Vec<String>,
+    poly_aftertouch: bool,
+    controls: bool,
 }
 
 /// state_files::TemporaryDirectory: a folder of its own, removed with everything in it when dropped.
@@ -176,6 +204,161 @@ fn empty(v: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.parse::<f64>().is_ok_and(|n| n == 0.0),
         _ => false,
     }
+}
+/// newId: a part, scene or control ID; the next one is the largest plus one.
+fn new_id(v: &Value) -> Result<u32, String> {
+    let n = integer(v, u32::MAX)?;
+    if n == u32::MAX {
+        return Err(bad("an ID with no ID after it"));
+    }
+    Ok(n)
+}
+/// keyFrom: a key, its root and its scale's pitch classes above the root, ascending from 0 (RFC 0033).
+fn key_from(v: &Value) -> Result<MusicalKey, String> {
+    fields(v, &["root", "scale"])?;
+    let mut k = MusicalKey { root: integer(field(v, "root")?, 11)? as u8, scale: 0 };
+    let mut last = -1i32;
+    for s in array(field(v, "scale")?, 12)? {
+        let i = integer(s, 11)? as i32;
+        if i <= last {
+            return Err(bad("a scale's pitch classes ascend"));
+        }
+        last = i;
+        k.scale |= 1 << i;
+    }
+    if !k.valid() {
+        return Err(bad("a scale starts at its root, 0"));
+    }
+    Ok(k)
+}
+/// masterFrom: the Performance's level and pan on its main output, top-level and in each scene.
+fn master_from(v: &Value) -> Result<(f64, f64), String> {
+    fields(v, &["level", "pan"])?;
+    let (level, pan) = (number(field(v, "level")?)?, number(field(v, "pan")?)?);
+    if !(0.0..=2.0).contains(&level) || !(-1.0..=1.0).contains(&pan) {
+        return Err(bad("invalid master level or pan"));
+    }
+    Ok((level, pan))
+}
+/// sceneScope: the names of the kinds a scene applies.
+fn scene_scope(v: &Value) -> Result<u32, String> {
+    let mut scope = 0;
+    for k in array(v, SCENE_KINDS.len())? {
+        let name = text(Some(k))?;
+        let at = SCENE_KINDS.iter().position(|n| *n == name).ok_or_else(|| bad(format!("unknown scene kind {name}")))?;
+        scope |= 1 << at;
+    }
+    Ok(scope)
+}
+/// A scene's `key`, by its place in `names`.
+fn pick(s: &Value, key: &str, names: &[&str]) -> Result<usize, String> {
+    let name = text(Some(field(s, key)?))?;
+    names.iter().position(|n| *n == name).ok_or_else(|| bad(format!("invalid scene {key}")))
+}
+/// sceneTransition: how a scene moves there, its glide (at most a minute), curve and launch.
+fn scene_moves(s: &Value, scene: &mut Scene) -> Result<(), String> {
+    scene.glide = integer(field(s, "glide")?, u32::MAX)?;
+    if scene.glide > 60000 {
+        return Err(bad("a scene's glide is at most a minute"));
+    }
+    let curve = pick(s, "curve", &SCENE_CURVES)?;
+    scene.curve = [SceneCurve::Linear, SceneCurve::Ease, SceneCurve::EqualPower].get(curve).copied().unwrap_or_default();
+    let launch = pick(s, "launch", &SCENE_LAUNCHES)?;
+    scene.launch = [Launch::Now, Launch::Beat, Launch::Bar].get(launch).copied().unwrap_or_default();
+    Ok(())
+}
+/// sceneTempo: the tempo a scene sets, if any (issue #471), and for a ramp its length (seconds, or negative for beats) and
+/// curve.
+fn scene_tempo(s: &Value, scene: &mut Scene) -> Result<(), String> {
+    if s.member("tempo").is_some() {
+        let tempo = number(field(s, "tempo")?)?;
+        if !(1.0..=1000.0).contains(&tempo) {
+            return Err(bad("invalid scene tempo"));
+        }
+        scene.tempo = Some(tempo);
+        if s.member("tempoLength").is_some() {
+            scene.tempo_length = number(field(s, "tempoLength")?)?;
+        }
+        if scene.tempo_length != 0.0 {
+            let name = text(Some(field(s, "tempoCurve")?))?;
+            scene.tempo_curve = match name {
+                "linear" => TempoCurve::Linear,
+                "exponential" => TempoCurve::Exponential,
+                "s-curve" => TempoCurve::SCurve,
+                _ => return Err(bad("invalid scene tempo curve")),
+            };
+        }
+    } else if s.member("tempoLength").is_some() || s.member("tempoCurve").is_some() {
+        return Err(bad("a scene tempo change needs a tempo"));
+    }
+    Ok(())
+}
+/// wireRef: a wire as a scene names it, its ends through `node` (a key to a node).
+fn wire_ref(r: &Value, node: &dyn Fn(&Value) -> Result<u32, String>) -> Result<WireRef, String> {
+    let kind = text(Some(field(r, "kind")?))?;
+    if kind != "audio" && kind != "notes" {
+        return Err(bad("invalid scene wire kind"));
+    }
+    Ok(WireRef {
+        kind: if kind == "audio" { WireKind::Audio } else { WireKind::Notes },
+        part: integer(field(r, "part")?, u32::MAX)?,
+        from: node(field(r, "from")?)?,
+        to: node(field(r, "to")?)?,
+        from_port: integer(field(r, "fromPort")?, u32::MAX)?,
+        to_port: integer(field(r, "toPort")?, u32::MAX)?,
+        send: integer(field(r, "send")?, u32::MAX)?,
+        split: integer(field(r, "split")?, u32::MAX)?,
+        lane: integer(field(r, "lane")?, u32::MAX)?,
+        fader: boolean(field(r, "fader")?)?,
+    })
+}
+/// strtoul's reading of a number as the document writes it, cast to 32 bits: its leading digits (a minus negates,
+/// wrapping; past the range, the largest).
+fn strtoul(n: &str) -> u32 {
+    let (negative, digits) = match n.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, n.strip_prefix('+').unwrap_or(n)),
+    };
+    let mut v: u64 = 0;
+    for c in digits.bytes().take_while(u8::is_ascii_digit) {
+        match v.checked_mul(10).and_then(|x| x.checked_add(u64::from(c - b'0'))) {
+            Some(x) => v = x,
+            None => return u32::MAX,
+        }
+    }
+    (if negative { v.wrapping_neg() } else { v }) as u32
+}
+/// parameterRefs: each node's parameters the document names (mappings, controls, scenes, assignments), by node key:
+/// what a stand-in for a plugin that is not here must answer to.
+fn parameter_refs(d: &Value) -> Result<BTreeMap<String, BTreeSet<u32>>, String> {
+    let mut refs: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut each = |list: Option<&Value>, node: &str, param: &str| -> Result<(), String> {
+        let Some(Value::Array(list)) = list else { return Ok(()) };
+        for e in list {
+            if let (Some(n @ Value::String(_)), Some(Value::Number(p))) = (e.member(node), e.member(param)) {
+                refs.entry(text(Some(n))?.to_owned()).or_default().insert(strtoul(p));
+            }
+        }
+        Ok(())
+    };
+    each(d.member("mappings"), "to", "param")?;
+    each(d.member("sceneUntouched"), "node", "param")?;
+    if let Some(Value::Array(scenes)) = d.member("scenes") {
+        for s in scenes {
+            each(s.member("values"), "node", "param")?;
+        }
+    }
+    if let Some(Value::Array(controls)) = d.member("controls") {
+        for c in controls {
+            each(c.member("targets"), "node", "param")?;
+        }
+    }
+    each(d.member("assignments"), "node", "param")?;
+    Ok(refs)
+}
+/// Whether the node in `graph` has parameter `param`.
+fn has_param(graph: &Graph, node: u32, param: u32) -> bool {
+    graph.node(node).is_some_and(|n| n.host.parameters(|ps| ps.iter().any(|p| p.id == param)))
 }
 /// A port list as the document has it: each port's ID, channels and flags (checkPorts).
 fn check_ports(list: &Value, expected: &[(u32, u32, u32)]) -> Result<(), String> {
@@ -273,9 +456,8 @@ fn state_refusal(e: &str) -> bool {
     e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
-/// saved identity, ports and the parameters its saved snapshot names (shortcut: the document's own references to
-/// parameters, in scenes, controls and mappings, are not read by the Rust yet, so none are added for them).
-fn stand_in(node: &Value, snapshot: &Path, reason: &str, refused: bool) -> Result<Instance, String> {
+/// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
+fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Instance, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
@@ -296,7 +478,7 @@ fn stand_in(node: &Value, snapshot: &Path, reason: &str, refused: bool) -> Resul
     };
     let (inputs, outputs) = (ports(field(node, "inputs")?)?, ports(field(node, "outputs")?)?);
     let (note_inputs, note_outputs) = (integer(field(node, "noteInputs")?, 16)?, integer(field(node, "noteOutputs")?, 16)?);
-    let mut ids = BTreeSet::new();
+    let mut ids = refs.clone();
     if let Ok(bytes) = state::read(&snapshot.join("snapshot"), 2 * 1024 * 1024) {
         let text = String::from_utf8_lossy(&bytes);
         let mut words = text.split_ascii_whitespace();
@@ -559,15 +741,8 @@ impl Session {
             ],
         )?;
         let pads = rpc::pads_from(Some(field(d, "pads")?)).map_err(|f| bad(f.message))?;
-        let key = field(d, "key")?;
-        if json::parse(br#"{"root":0,"scale":[0,2,4,5,7,9,11]}"#).as_ref() != Some(key) {
-            return Err(unheld("a key"));
-        }
-        let master = field(d, "master")?;
-        fields(master, &["level", "pan"])?;
-        if number(field(master, "level")?)? != 1.0 || number(field(master, "pan")?)? != 0.0 {
-            return Err(unheld("the master's level and pan"));
-        }
+        let key = key_from(field(d, "key")?)?;
+        let master = master_from(field(d, "master")?)?;
         if text(Some(field(d, "format")?))? != "oscairn.performance" || integer(field(d, "version")?, u32::MAX)? != 13 {
             return Err(bad("unsupported format version"));
         }
@@ -585,14 +760,6 @@ impl Session {
         // shortcut: the default audio layout only, whose outputs have no flags (as the save writes them).
         let outputs: Vec<(u32, u32, u32)> = self.graph.output_ports().iter().map(|p| (p.id, p.channels, 0)).collect();
         check_ports(field(d, "audioOutputs")?, &outputs)?;
-        for section in ["mappings", "scenes", "sceneUntouched", "scene", "controls", "assignments", "unlinked", "physicalControls"] {
-            if !empty(d.member(section)) {
-                return Err(unheld(section));
-            }
-        }
-        if d.member("input").is_some_and(|i| i != &json::Value::Object(Vec::new())) {
-            return Err(unheld("input settings"));
-        }
         if let Some(l) = d.member("libraries") {
             for l in array(l, 4096)? {
                 fields(l, &["id", "name", "fingerprint"])?;
@@ -625,13 +792,13 @@ impl Session {
             if !empty(node.member("assets")) {
                 return Err(unheld("sound assets"));
             }
-            if !empty(node.member("role")) {
-                return Err(unheld("a node role"));
-            }
             if !boolean(field(node, "enabled")?)? {
                 return Err(unheld("a plugin switched off"));
             }
         }
+        let refs = parameter_refs(d)?;
+        let no_refs = BTreeSet::new();
+        let refs_of = |key: &str| refs.get(key).unwrap_or(&no_refs);
         let stamped = format!("@{}", stamp(root).unwrap_or(0));
         let source = |key: &str| format!("{}{stamped}", root.join("nodes").join(key).display());
         let sources: BTreeSet<String> = definitions.keys().map(|k| source(k)).collect();
@@ -652,7 +819,7 @@ impl Session {
         let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
-        let mut off_modes = BTreeMap::new();
+        let (mut off_modes, mut roles) = (BTreeMap::new(), BTreeMap::new());
         let mut holders = BTreeSet::new();
         for node in nodes {
             let key = text(node.member("key"))?;
@@ -766,7 +933,7 @@ impl Session {
                                     let restoring = |s: &mut Session, next: &mut Graph, n| {
                                         s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved)
                                     };
-                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, false, restoring)? {
+                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, refs_of(&key), false, restoring)? {
                                         origins.remove(&runtime);
                                     }
                                 }
@@ -790,7 +957,9 @@ impl Session {
                                     let build = self.build_digest(&at, false);
                                     origins.insert(n, Loaded { build, source: source(&key) });
                                     let mut n = n;
-                                    if self.restore_or_stand_in(&mut next, &mut n, node, root, false, |s, next, n| s.restore(next, n, node, root))? {
+                                    if self
+                                        .restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root))?
+                                    {
                                         origins.remove(&n);
                                     }
                                     return Ok(n);
@@ -802,8 +971,8 @@ impl Session {
                         }
                     }
                     // Not here: it stands in its place (RFC 0006), silent, its saved state kept.
-                    let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, &reason, false)?))?;
-                    self.restore_or_stand_in(&mut next, &mut n, node, root, false, |s, next, n| s.restore(next, n, node, root))?;
+                    let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, refs_of(&key), &reason, false)?))?;
+                    self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root))?;
                     Ok(n)
                 })();
                 // Its stored mode when off (issue 477), read as part of the node.
@@ -811,6 +980,14 @@ impl Session {
                     .and_then(|n| {
                         if let Some(m) = node.member("offMode") {
                             off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
+                        }
+                        // Its role (RFC 0016), if it has one.
+                        if let Some(r) = node.member("role") {
+                            let role = text(Some(r))?;
+                            if !Session::NODE_ROLES.contains(&role) {
+                                return Err(bad("invalid node role"));
+                            }
+                            roles.insert(n, role.to_owned());
                         }
                         Ok(n)
                     })
@@ -847,7 +1024,7 @@ impl Session {
             if id == 0 || !part_ids.insert(id) {
                 return Err(bad("invalid or duplicate part"));
             }
-            for (section, what) in [("splits", "a split"), ("bus", "a bus"), ("sends", "a send"), ("key", "a part's key"), ("from", "a part's Sound")] {
+            for (section, what) in [("splits", "a split"), ("bus", "a bus"), ("sends", "a send"), ("from", "a part's Sound")] {
                 if !empty(p.member(section)) {
                     return Err(unheld(what));
                 }
@@ -856,6 +1033,10 @@ impl Session {
                 return Err(unheld("a part's MIDI out"));
             }
             let input = rpc::input_from(field(p, "input")?).map_err(|f| bad(f.message))?;
+            let key = match field(p, "key")? {
+                Value::Null => None,
+                k => Some(key_from(k)?),
+            };
             let mut chain = Vec::new();
             for n in array(field(p, "chain")?, 256)? {
                 if matches!(n, Value::Object(_)) {
@@ -887,7 +1068,7 @@ impl Session {
                 pan,
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
-                key: None, // refused above unless none: the Performance's
+                key,
             });
             next_part = next_part.max(id + 1);
         }
@@ -947,6 +1128,7 @@ impl Session {
             w.id = next_wire;
             next_wire += 1;
         }
+        let sections = self.read_sections(d, &mut next, &node_of, &parts)?;
         // Last, once the whole document has been read: the playing instances taken over get their state, so a document
         // refused gives none of them another. One that refuses it, or whose state file is gone, stands in its place
         // silent, in place: the node keeps its ID (#331).
@@ -958,7 +1140,7 @@ impl Session {
                 let restoring =
                     |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved);
                 let mut n = runtime;
-                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, true, restoring).map_err(|e| {
+                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), true, restoring).map_err(|e| {
                     bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
                 })?;
                 if stood {
@@ -993,7 +1175,412 @@ impl Session {
             beside,
             held,
             off_modes,
+            key,
+            master,
+            roles,
+            sections,
         })
+    }
+
+    /// The rest of read, after the wires, in its order: the parameters scenes leave alone, scenes, the scene selected,
+    /// controls, assignments, unlinked and momentary controls, the input settings, and the parameter mappings (into
+    /// `next`). Each refused as read refuses it.
+    fn read_sections(&self, d: &Value, next: &mut Graph, node: &dyn Fn(&Value) -> Result<u32, String>, parts: &[Part]) -> Result<Sections, String> {
+        let mut out = Sections { next_scene: 1, next_macro: 1, poly_aftertouch: true, controls: true, ..Sections::default() };
+        let part_is = |id: u32| parts.iter().any(|p| p.id == id);
+        let mut scene_ids = BTreeSet::new();
+        {
+            let parameter_at = |v: &Value| -> Result<(u32, u32), String> {
+                let at = (node(field(v, "node")?)?, integer(field(v, "param")?, u32::MAX)?);
+                if at.0 == GRAPH_INPUT || at.0 == GRAPH_OUTPUT {
+                    return Err(bad("invalid scene parameter"));
+                }
+                if !has_param(next, at.0, at.1) {
+                    return Err(bad("unknown scene parameter"));
+                }
+                Ok(at)
+            };
+            for at in array(field(d, "sceneUntouched")?, 65536)? {
+                fields(at, &["node", "param"])?;
+                let p = parameter_at(at)?;
+                if out.untouched.contains(&p) {
+                    return Err(bad("duplicate untouched parameter"));
+                }
+                out.untouched.push(p);
+            }
+            for s in array(field(d, "scenes")?, 256)? {
+                fields(
+                    s,
+                    &[
+                        "id",
+                        "name",
+                        "scope",
+                        "glide",
+                        "curve",
+                        "launch",
+                        "off",
+                        "offWires",
+                        "parts",
+                        "wires",
+                        "values",
+                        "controls",
+                        "master",
+                        "tempo",
+                        "tempoLength",
+                        "tempoCurve",
+                    ],
+                )?;
+                let mut scene = Scene { id: new_id(field(s, "id")?)?, name: text(Some(field(s, "name")?))?.to_owned(), ..Scene::default() };
+                scene_moves(s, &mut scene)?;
+                if scene.id == 0 || !scene_ids.insert(scene.id) {
+                    return Err(bad("invalid or duplicate scene"));
+                }
+                scene.scope = scene_scope(field(s, "scope")?)?;
+                for n in array(field(s, "off")?, 256)? {
+                    scene.off.push(node(n)?);
+                }
+                for r in array(field(s, "offWires")?, MAX_AUDIO_CONNECTIONS)? {
+                    fields(r, &["kind", "part", "from", "to", "fromPort", "toPort", "send", "split", "lane", "fader"])?;
+                    scene.off_wires.push(wire_ref(r, node)?);
+                }
+                let mut sends_or_lanes = false;
+                for p in array(field(s, "parts")?, 256)? {
+                    fields(p, &["part", "level", "pan", "mute", "solo", "sends", "lanes", "zones"])?;
+                    let mut st = PartState {
+                        part: integer(field(p, "part")?, u32::MAX)?,
+                        level: number(field(p, "level")?)?,
+                        pan: number(field(p, "pan")?)?,
+                        mute: boolean(field(p, "mute")?)?,
+                        solo: boolean(field(p, "solo")?)?,
+                        zones: None,
+                    };
+                    if st.level < 0.0 || !(-1.0..=1.0).contains(&st.pan) || !part_is(st.part) {
+                        return Err(bad("invalid scene part"));
+                    }
+                    for x in array(field(p, "sends")?, 256)? {
+                        fields(x, &["bus", "level"])?;
+                        integer(field(x, "bus")?, u32::MAX)?;
+                        if number(field(x, "level")?)? < 0.0 {
+                            return Err(bad("invalid scene send"));
+                        }
+                        sends_or_lanes = true;
+                    }
+                    for l in array(field(p, "lanes")?, 4096)? {
+                        fields(l, &["split", "lane", "level", "pan", "mute", "solo"])?;
+                        integer(field(l, "split")?, u32::MAX)?;
+                        integer(field(l, "lane")?, u32::MAX)?;
+                        let (level, pan) = (number(field(l, "level")?)?, number(field(l, "pan")?)?);
+                        boolean(field(l, "mute")?)?;
+                        boolean(field(l, "solo")?)?;
+                        if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
+                            return Err(bad("invalid scene lane"));
+                        }
+                        sends_or_lanes = true;
+                    }
+                    if p.member("zones").is_some() {
+                        st.zones = Some(rpc::zones_from(Some(field(p, "zones")?)).map_err(|f| bad(f.message))?);
+                    }
+                    scene.parts.push(st);
+                }
+                for w in array(field(s, "wires")?, MAX_AUDIO_CONNECTIONS)? {
+                    fields(w, &["kind", "part", "from", "to", "fromPort", "toPort", "send", "split", "lane", "fader", "level", "pan", "mute", "solo"])?;
+                    let m = WireMix {
+                        wire: wire_ref(w, node)?,
+                        level: number(field(w, "level")?)?,
+                        pan: number(field(w, "pan")?)?,
+                        mute: boolean(field(w, "mute")?)?,
+                        solo: boolean(field(w, "solo")?)?,
+                    };
+                    if m.level < 0.0 || !(-1.0..=1.0).contains(&m.pan) {
+                        return Err(bad("invalid scene wire"));
+                    }
+                    scene.wires.push(m);
+                }
+                for v in array(field(s, "values")?, 65536)? {
+                    fields(v, &["node", "param", "value"])?;
+                    scene.values.push((parameter_at(v)?, number(field(v, "value")?)?));
+                }
+                for c in array(field(s, "controls")?, 4096)? {
+                    fields(c, &["control", "value"])?;
+                    let v = number(field(c, "value")?)?;
+                    if !(0.0..=1.0).contains(&v) {
+                        return Err(bad("invalid scene control value"));
+                    }
+                    scene.macros.push((integer(field(c, "control")?, u32::MAX)?, v));
+                }
+                (scene.master_level, scene.master_pan) = master_from(field(s, "master")?)?;
+                scene_tempo(s, &mut scene)?;
+                // What the Rust Session cannot do yet: switch plugins or wires off, or hold sends and lanes.
+                if !scene.off.is_empty() || !scene.off_wires.is_empty() {
+                    return Err(unheld("a plugin or wire a scene switches off"));
+                }
+                if sends_or_lanes {
+                    return Err(unheld("a scene's sends or lanes"));
+                }
+                out.next_scene = out.next_scene.max(scene.id + 1);
+                out.scenes.push(scene);
+            }
+            let selected = integer(field(d, "scene")?, u32::MAX)?;
+            if selected != 0 && !scene_ids.contains(&selected) {
+                return Err(bad("unknown selected scene"));
+            }
+            out.selected = selected;
+        }
+        // The mappings off in the selected scene are off, when it sets them.
+        if let Some(s) = out.scenes.iter().find(|s| s.id == out.selected && s.scope & super::super::scenes::MAPPINGS != 0) {
+            out.mapping_scene = s.id;
+        }
+        let mut macro_ids = BTreeSet::new();
+        let list = array(field(d, "controls")?, 4096)?;
+        for m in list {
+            let id = new_id(field(m, "id")?)?;
+            if id == 0 || !macro_ids.insert(id) {
+                return Err(bad("invalid or duplicate control"));
+            }
+        }
+        for m in list {
+            fields(m, &["id", "part", "name", "value", "targets", "source"])?;
+            let mut mc = Macro {
+                id: integer(field(m, "id")?, u32::MAX)?,
+                part: integer(field(m, "part")?, u32::MAX)?,
+                name: text(Some(field(m, "name")?))?.to_owned(),
+                value: number(field(m, "value")?)?,
+                targets: Vec::new(),
+                source_node: 0,
+                source_lane: 0,
+            };
+            if let Some(source) = m.member("source") {
+                fields(source, &["node", "lane"])?;
+                (mc.source_node, mc.source_lane) = (node(field(source, "node")?)?, integer(field(source, "lane")?, u32::MAX)?);
+                if mc.source_node == GRAPH_INPUT || mc.source_node == GRAPH_OUTPUT {
+                    return Err(bad("invalid control source"));
+                }
+            }
+            if mc.part != 0 && !part_is(mc.part) {
+                return Err(bad("a control of an unknown part"));
+            }
+            if !(0.0..=1.0).contains(&mc.value) {
+                return Err(bad("invalid control value"));
+            }
+            for t in array(field(m, "targets")?, 256)? {
+                let mut target = MacroTarget::default();
+                let kind = text(Some(field(t, "kind")?))?;
+                const RANGE: [&str; 6] = ["start", "end", "curve", "relative", "base", "offIn"];
+                let with = |own: &[&'static str]| -> Vec<&'static str> { ["kind"].iter().chain(own).chain(&RANGE).copied().collect() };
+                match kind {
+                    "parameter" => {
+                        fields(t, &with(&["node", "param"]))?;
+                        target.kind = TargetKind::Parameter;
+                        (target.node, target.param) = (node(field(t, "node")?)?, integer(field(t, "param")?, u32::MAX)?);
+                        if target.node == GRAPH_INPUT || target.node == GRAPH_OUTPUT {
+                            return Err(bad("invalid control target"));
+                        }
+                        if !has_param(next, target.node, target.param) {
+                            return Err(bad("unknown control target parameter"));
+                        }
+                    }
+                    "partLevel" | "partMute" => {
+                        fields(t, &with(&["part"]))?;
+                        target.kind = if kind == "partLevel" { TargetKind::PartLevel } else { TargetKind::PartMute };
+                        target.part = integer(field(t, "part")?, u32::MAX)?;
+                        if !part_is(target.part) {
+                            return Err(bad("control target of an unknown part"));
+                        }
+                    }
+                    "sendLevel" => {
+                        fields(t, &with(&["part", "bus"]))?;
+                        target.kind = TargetKind::SendLevel;
+                        (target.part, target.bus) = (integer(field(t, "part")?, u32::MAX)?, integer(field(t, "bus")?, u32::MAX)?);
+                        // shortcut: no sends yet (a part with one is refused above), so no part has the send.
+                        return Err(bad("control target of an unknown send"));
+                    }
+                    "control" => {
+                        fields(t, &with(&["control"]))?;
+                        target.kind = TargetKind::Macro;
+                        target.macro_id = integer(field(t, "control")?, u32::MAX)?;
+                        if !macro_ids.contains(&target.macro_id) {
+                            return Err(bad("control target of an unknown control"));
+                        }
+                    }
+                    "morph" => {
+                        fields(t, &with(&["from", "to"]))?;
+                        target.kind = TargetKind::Morph;
+                        (target.scene_from, target.scene_to) = (integer(field(t, "from")?, u32::MAX)?, integer(field(t, "to")?, u32::MAX)?);
+                        if mc.part != 0
+                            || !scene_ids.contains(&target.scene_from)
+                            || !scene_ids.contains(&target.scene_to)
+                            || target.scene_from == target.scene_to
+                        {
+                            return Err(bad("a morph between unknown scenes"));
+                        }
+                    }
+                    _ => return Err(bad("invalid control target kind")),
+                }
+                if !rpc::curve_from(field(t, "curve")?, &mut target) {
+                    return Err(bad("invalid curve"));
+                }
+                (target.start, target.end) = (number(field(t, "start")?)?, number(field(t, "end")?)?);
+                (target.relative, target.base) = (boolean(field(t, "relative")?)?, number(field(t, "base")?)?);
+                for id in array(field(t, "offIn")?, 256)? {
+                    let id = integer(id, u32::MAX)?;
+                    target.off_in.push(id);
+                    if !scene_ids.contains(&id) {
+                        return Err(bad("a mapping off in an unknown scene"));
+                    }
+                }
+                if !((-2.0..=3.0).contains(&target.start) && (-2.0..=3.0).contains(&target.end)) {
+                    return Err(bad("invalid control target range"));
+                }
+                mc.targets.push(target);
+            }
+            out.next_macro = out.next_macro.max(mc.id + 1);
+            out.macros.push(mc);
+        }
+        // The controls must not loop.
+        let macros = &out.macros;
+        fn reaches(macros: &[Macro], from: u32, to: u32, depth: usize) -> bool {
+            if depth > macros.len() {
+                return true;
+            }
+            macros
+                .iter()
+                .filter(|m| m.id == from)
+                .flat_map(|m| &m.targets)
+                .any(|t| t.kind == TargetKind::Macro && (t.macro_id == to || reaches(macros, t.macro_id, to, depth + 1)))
+        }
+        if macros.iter().any(|m| reaches(macros, m.id, m.id, 0)) {
+            return Err(bad("controls loop"));
+        }
+        // A lane's control carries no table curve below it (Session::flattenControls).
+        fn table(macros: &[Macro], id: u32, depth: usize) -> bool {
+            if depth > macros.len() {
+                return false;
+            }
+            macros
+                .iter()
+                .filter(|m| m.id == id)
+                .flat_map(|m| &m.targets)
+                .any(|t| t.curve == Curve::Table || (t.kind == TargetKind::Macro && table(macros, t.macro_id, depth + 1)))
+        }
+        if macros.iter().any(|m| m.source_node != 0 && table(macros, m.id, 0)) {
+            return Err(bad("a control a plugin's lane drives has a table curve below it"));
+        }
+        if out.scenes.iter().flat_map(|s| &s.macros).any(|(m, _)| !macro_ids.contains(m)) {
+            return Err(bad("a scene value for an unknown control"));
+        }
+        // Physical controls' overrides (RFC 0011), by the control's logical identity.
+        for a in array(field(d, "assignments")?, 4096)? {
+            let control = text(Some(field(a, "control")?))?.to_owned();
+            let kind = text(Some(field(a, "kind")?))?;
+            let mut o = AssignmentOverride { control, target: Assignment::default(), part: integer(field(a, "part")?, u32::MAX)?, passes: false };
+            if let Some(f) = a.member("passes") {
+                o.passes = boolean(f)?;
+            }
+            if !valid_physical_control(&o.control) {
+                return Err(bad("invalid physical control"));
+            }
+            if o.part != 0 && (!part_is(o.part) || (kind != "parameter" && kind != "control")) {
+                return Err(bad("a part's assignment plays its own plugins and controls"));
+            }
+            if kind == "parameter" {
+                fields(a, &["control", "kind", "node", "param", "part", "passes"])?;
+                o.target.kind = AssignmentKind::Parameter;
+                (o.target.node, o.target.param) = (node(field(a, "node")?)?, integer(field(a, "param")?, u32::MAX)?);
+                if o.target.node == GRAPH_INPUT || o.target.node == GRAPH_OUTPUT {
+                    return Err(bad("invalid assignment"));
+                }
+                if !has_param(next, o.target.node, o.target.param) {
+                    return Err(bad("unknown assigned parameter"));
+                }
+            } else {
+                fields(a, &["control", "kind", "id", "part", "passes"])?;
+                o.target.id = integer(field(a, "id")?, u32::MAX)?;
+                let id = o.target.id;
+                match kind {
+                    "control" => {
+                        o.target.kind = AssignmentKind::Control;
+                        if !out.macros.iter().any(|m| m.id == id) {
+                            return Err(bad("an assignment to an unknown control"));
+                        }
+                    }
+                    "partLevel" | "partMute" => {
+                        o.target.kind = if kind == "partLevel" { AssignmentKind::PartLevel } else { AssignmentKind::PartMute };
+                        if !part_is(id) {
+                            return Err(bad("an assignment to an unknown part"));
+                        }
+                    }
+                    "scene" => {
+                        o.target.kind = AssignmentKind::Scene;
+                        if id != 0 && !scene_ids.contains(&id) {
+                            return Err(bad("an assignment to an unknown scene"));
+                        }
+                    }
+                    "panic" => {
+                        o.target.kind = AssignmentKind::Panic;
+                        if id != 0 || !press_control(&o.control) {
+                            return Err(bad("panic is a button's or footswitch's, with id 0"));
+                        }
+                    }
+                    _ => return Err(bad("invalid assignment kind")),
+                }
+            }
+            // One assignment per control for a part's Sound; the Performance's may stack, each target once.
+            if out.assignments.iter().any(|x| x.control == o.control && x.part == o.part && (o.part != 0 || x.target == o.target)) {
+                return Err(bad("duplicate physical control"));
+            }
+            out.assignments.push(o);
+        }
+        // The extra inputs the Performance unlinks: kept whether or not this device has them.
+        if let Some(u) = d.member("unlinked") {
+            for u in array(u, 256)? {
+                let name = text(Some(u))?;
+                if !valid_physical_control(name) || out.unlinked.iter().any(|c| c == name) {
+                    return Err(bad("invalid or duplicate unlinked control"));
+                }
+                out.unlinked.push(name.to_owned());
+            }
+        }
+        out.unlinked.sort();
+        // The switches set not to latch (momentary), and the Performance's input settings: each stored only when not the default.
+        if let Some(pc) = d.member("physicalControls") {
+            let Value::Object(members) = pc else { return Err(bad("physicalControls is an object of controls")) };
+            let mut seen = BTreeSet::new();
+            for (name, v) in members {
+                if !valid_physical_control(name) || !press_control(name) || !seen.insert(name.as_str()) {
+                    return Err(bad("only a button:N or footswitch:N latches or not, once"));
+                }
+                fields(v, &["latch"])?;
+                if let Some(l) = v.member("latch") {
+                    if !boolean(l)? {
+                        out.momentary.push(name.clone());
+                    }
+                }
+            }
+            out.momentary.sort();
+        }
+        if let Some(i) = d.member("input") {
+            fields(i, &["aftertouch", "controls"])?;
+            if let Some(a) = i.member("aftertouch") {
+                let mode = text(Some(a))?;
+                if mode != "channel" && mode != "poly" {
+                    return Err(bad("input.aftertouch is channel or poly"));
+                }
+                out.poly_aftertouch = mode == "poly";
+            }
+            if let Some(c) = i.member("controls") {
+                out.controls = boolean(c)?;
+            }
+        }
+        let mut mappings = BTreeSet::new();
+        for m in array(field(d, "mappings")?, 4096)? {
+            fields(m, &["from", "lane", "to", "param"])?;
+            let (from, lane) = (node(field(m, "from")?)?, integer(field(m, "lane")?, u32::MAX)?);
+            if !mappings.insert((from, lane)) {
+                return Err(bad("duplicate parameter mapping"));
+            }
+            next.map_param_target(from, lane, node(field(m, "to")?)?, integer(field(m, "param")?, u32::MAX)?).map_err(|r| r.0.to_owned())?;
+        }
+        Ok(out)
     }
 
     /// read's restore: a node's saved state into its instance, its ports then as saved.
@@ -1014,12 +1601,14 @@ impl Session {
     /// the caller forgets where its instance came from.
     // shortcut: no budget (a memory refusal) or workers (one dying meanwhile) yet; and the notice is not kept, as the Rust
     // Session has no session.status yet.
+    #[allow(clippy::too_many_arguments)]
     fn restore_or_stand_in(
         &mut self,
         next: &mut Graph,
         runtime: &mut u32,
         node: &Value,
         root: &Path,
+        refs: &BTreeSet<u32>,
         inplace: bool,
         restoring: impl FnOnce(&mut Session, &mut Graph, u32) -> Result<(), String>,
     ) -> Result<bool, String> {
@@ -1027,7 +1616,7 @@ impl Session {
         if !state_refusal(&e) {
             return Err(e);
         }
-        let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), &e, true)?);
+        let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), refs, &e, true)?);
         if inplace {
             next.set_host(*runtime, host)?;
         } else {
@@ -1104,7 +1693,7 @@ impl Session {
                 continue;
             }
             let Some(part) = p.parts.iter().find(|q| q.id == w.part) else { continue };
-            let i = &part.input;
+            let i = &self.input_for(part, &p.sections.assignments);
             if i.devices.is_empty() && i.max_notes == 0 && i.reserve == 0 && i.priority == 0 && i.pedals == 0 && i.functions == 0 {
                 continue;
             }
@@ -1131,7 +1720,10 @@ impl Session {
         std::mem::swap(&mut self.parts, &mut p.parts);
         let was = std::mem::replace(&mut self.performance.leaving, leaving.clone());
         let slots = (std::mem::take(&mut self.fader_slots), std::mem::take(&mut self.pan_slots), std::mem::take(&mut self.fresh_slots));
-        let compiled = self.compile_wires();
+        let master = (self.master_level, self.master_pan);
+        (self.master_level, self.master_pan) = p.master;
+        let compiled = self.compile(false); // without live gains, the master baked (compileWires on next)
+        (self.master_level, self.master_pan) = master;
         std::mem::swap(&mut self.graph, &mut p.next);
         std::mem::swap(&mut self.wires, &mut p.wires);
         std::mem::swap(&mut self.parts, &mut p.parts);
@@ -1173,6 +1765,8 @@ impl Session {
                 });
             }
         }
+        // The lanes' controls (RFC 0011).
+        p.next.set_control_targets(super::super::controls::deliver(&p.next, &mut p.sections.macros, p.sections.mapping_scene));
         let beside = &mut p.beside;
         self.graph
             .publish_replacement(&mut p.next, || {
@@ -1198,17 +1792,21 @@ impl Session {
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         self.nodes = std::mem::take(&mut p.names);
         self.off_modes = std::mem::take(&mut p.off_modes);
-        // What the document can hold only as the defaults (read refuses anything else): the last Performance's go, as the
-        // C++ open swaps in the read scenes, controls, master, key, roles, assignments, unlinked and momentary controls and
-        // input settings (the controller input compiles its snapshot again at the new revision).
-        self.scenes = Default::default();
-        self.controls = Default::default();
-        (self.master_level, self.master_pan) = (1.0, 0.0);
-        self.key = Default::default();
-        self.roles.clear();
-        self.physical = Default::default();
-        self.set_poly_aftertouch(true);
-        self.set_input_controls(true);
+        // The read scenes, controls, master, key, roles, assignments, unlinked and momentary controls and input settings
+        // in place of the last Performance's (the controller input compiles its snapshot again at the new revision).
+        let x = std::mem::take(&mut p.sections);
+        self.scenes = Default::default(); // no transition or scene waiting
+        (self.scenes.list, self.scenes.untouched, self.scenes.selected) = (x.scenes, x.untouched, x.selected);
+        (self.scenes.next, self.scenes.mapping) = (x.next_scene, x.mapping_scene);
+        self.controls.opened(x.macros, x.next_macro);
+        (self.master_level, self.master_pan) = p.master;
+        self.key = p.key;
+        self.roles = std::mem::take(&mut p.roles);
+        self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
+        self.controller.set_unlinked();
+        self.controller.invalidate();
+        self.set_poly_aftertouch(x.poly_aftertouch);
+        self.set_input_controls(x.controls);
         self.observed = observed;
         self.parts = std::mem::take(&mut p.parts);
         self.wires = std::mem::take(&mut p.wires);
@@ -1221,7 +1819,10 @@ impl Session {
         self.parameter_revisions.clear();
         self.value_revisions.clear();
         self.staged = false;
-        self.shared.tempo.store(p.tempo, SeqCst);
+        // The Performance's tempo is the default; with keep-tempo (issue #471) a switch keeps the tempo now.
+        if !self.performance.keep_tempo {
+            self.shared.tempo.store(p.tempo, SeqCst);
+        }
         self.set_clock_source(p.clock);
         self.shared.playing.store(false, SeqCst);
         self.revision += 1;
@@ -1283,6 +1884,9 @@ impl Session {
         self.performance.info = std::mem::take(&mut p.info);
         self.performance.lock = std::mem::take(&mut p.lock);
         self.clear_history(); // undo does not reach back into another Performance
+        self.note_bases();
+        let arriving = self.controls.list.clone();
+        self.settle_lanes(&arriving);
         Ok(())
     }
 
@@ -1460,10 +2064,68 @@ mod tests {
             std::fs::write(&file, &b).unwrap();
             let _ = session.load_performance(&folder.path.to_string_lossy(), false);
         }
-        // What the Rust Session cannot hold yet is refused, never opened with it lost.
-        for (from, to) in [(r#""scene":0"#, r#""scene":1"#), (r#""master":{"level":1"#, r#""master":{"level":0.5"#), (r#""root":0"#, r#""root":2"#)] {
-            std::fs::write(&file, empty.replace(from, to)).unwrap();
-            assert!(session.load_performance(&folder.path.to_string_lossy(), false).is_err(), "{to}");
+        // The sections read: a master and a key open, and are the Session's.
+        std::fs::write(
+            &file,
+            empty.replace(r#""master":{"level":1"#, r#""master":{"level":0.5"#).replace(r#""root":0,"scale":[0,"#, r#""root":2,"scale":[0,"#),
+        )
+        .unwrap();
+        session.load_performance(&folder.path.to_string_lossy(), false).unwrap();
+        assert_eq!((session.master(), session.key().root), ((0.5, 0.0), 2));
+        // What the Rust Session cannot hold yet is refused, never opened with it lost: a scene switching a plugin or a
+        // wire off, and a scene's sends (the C++ opens these).
+        let part = r#"{"id":1,"name":"P","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}"#;
+        let scene = |off: &str, off_wires: &str, parts: &str| {
+            let s = format!(
+                r#"[{{"id":1,"name":"A","scope":[],"glide":0,"curve":"linear","launch":"now","off":{off},"offWires":{off_wires},"parts":{parts},"wires":[],"values":[],"controls":[],"master":{{"level":1,"pan":0}}}}]"#
+            );
+            empty.replace(r#""parts":[]"#, &format!("\"parts\":[{part}]")).replace(r#""scenes":[]"#, &format!(r#""scenes":{s}"#))
+        };
+        let wire = r#"{"kind":"audio","part":0,"from":"input","to":"output","fromPort":0,"toPort":0,"send":0,"split":0,"lane":0,"fader":false}"#;
+        let sends = r#"[{"part":1,"level":1,"pan":0,"mute":false,"solo":false,"sends":[{"bus":2,"level":0.5}],"lanes":[]}]"#;
+        let lanes =
+            r#"[{"part":1,"level":1,"pan":0,"mute":false,"solo":false,"sends":[],"lanes":[{"split":1,"lane":0,"level":1,"pan":0,"mute":false,"solo":false}]}]"#;
+        std::fs::write(&file, scene("[]", "[]", "[]")).unwrap();
+        session.load_performance(&folder.path.to_string_lossy(), false).unwrap();
+        assert_eq!(session.scenes().len(), 1);
+        // Every section the read reads that needs no plugin, filled, then cut short and damaged at random: refused or
+        // opened, never a panic.
+        let rich = scene("[]", "[]", r#"[{"part":1,"level":0.5,"pan":0.25,"mute":true,"solo":false,"sends":[],"lanes":[],"zones":[]}]"#)
+            .replace(r#""scenes":[{"id":1,"#, r#""scenes":[{"id":2,"name":"B","scope":["mix"],"glide":5,"curve":"ease","launch":"bar","off":[],"offWires":[],"parts":[],"wires":[],"values":[],"controls":[{"control":1,"value":1}],"master":{"level":2,"pan":-1},"tempo":90,"tempoLength":-4,"tempoCurve":"s-curve"},{"id":1,"#)
+            .replace(r#""scene":0"#, r#""scene":2"#)
+            .replace(
+                r#""controls":[],"assignments":[]"#,
+                r#""controls":[{"id":1,"part":0,"name":"M","value":0.5,"targets":[{"kind":"partLevel","part":1,"start":0,"end":1,"curve":{"kind":"db","min":-40,"max":0},"relative":false,"base":0.5,"offIn":[2]},{"kind":"morph","from":1,"to":2,"start":0,"end":1,"curve":"linear","relative":false,"base":0,"offIn":[]},{"kind":"control","control":2,"start":0,"end":1,"curve":{"kind":"table","points":[0,1]},"relative":true,"base":0,"offIn":[]}]},{"id":2,"part":1,"name":"N","value":0,"targets":[]}],"assignments":[{"control":"knob:1","kind":"control","id":1,"part":0},{"control":"button:1","kind":"panic","id":0,"part":0},{"control":"fader:1","kind":"partMute","id":1,"part":0,"passes":true},{"control":"knob:2","kind":"control","id":2,"part":1}],"unlinked":["wheel:2"],"physicalControls":{"button:3":{"latch":false},"footswitch:1":{"latch":true}},"input":{"aftertouch":"channel","controls":false}"#,
+            )
+            .replace(r#""key":null"#, r#""key":{"root":11,"scale":[0,1]}"#);
+        std::fs::write(&file, &rich).unwrap();
+        session.load_performance(&folder.path.to_string_lossy(), false).unwrap();
+        assert_eq!((session.scenes().len(), session.selected_scene(), session.macros().len(), session.assignments().len()), (2, 2, 2, 4));
+        assert_eq!((session.unlinked().len(), session.momentary().len(), session.poly_aftertouch(), session.input_controls()), (1, 1, false, false));
+        let bytes = rich.as_bytes();
+        for cut in 0..bytes.len() {
+            std::fs::write(&file, &bytes[..cut]).unwrap();
+            assert!(session.load_performance(&folder.path.to_string_lossy(), false).is_err());
+        }
+        for _ in 0..4000 {
+            let mut b = bytes.to_vec();
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let at = (seed % b.len() as u64) as usize;
+            b[at] = (seed >> 32) as u8;
+            std::fs::write(&file, &b).unwrap();
+            let _ = session.load_performance(&folder.path.to_string_lossy(), false);
+        }
+        for (what, doc) in [
+            ("off", scene(r#"["output"]"#, "[]", "[]")),
+            ("offWires", scene("[]", &format!("[{wire}]"), "[]")),
+            ("sends", scene("[]", "[]", sends)),
+            ("lanes", scene("[]", "[]", lanes)),
+        ] {
+            std::fs::write(&file, doc).unwrap();
+            let refused = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+            assert!(refused.contains("not in the Rust control layer yet"), "{what}: {refused}");
         }
     }
 }
