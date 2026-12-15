@@ -194,6 +194,10 @@ int main(int argc, char** argv)
             const auto installed = b.installArchive(archive.string(), false, {}, true);
             check(installed.code.size() == 2 && installed.code[0].status == "unsigned", "and installed with one, saying so");
             check(installed.added == 2 && installed.skipped == 0 && installed.notes.empty(), "both copied in: " + std::to_string(installed.added));
+            // An export says no path of the machine it came from: each plugin by its build's name alone.
+            const auto exported = read(fs::path(items(b, "performance").at(0).path) / "performance.json");
+            check(exported.find("\"pathHint\":\"" + fs::path(fixture).filename().string() + "\"") != std::string::npos && exported.find(fixture) == std::string::npos,
+                  "an export carries each plugin's build name, not where it was");
             const auto store = temp.path / "b" / "Plugins" / "clap";
             check(fs::is_directory(store) && std::distance(fs::directory_iterator(store), fs::directory_iterator()) == 1, "its plugin is in the store");
             const auto listed = b.installedPlugins();
@@ -909,6 +913,62 @@ int main(int argc, char** argv)
             std::string listed;
             for(const auto& p : l.presets(node)) listed += p.name + ";";
             check(listed == "Quiet;Bright;Warm;", "a node's presets come from the installed library too: " + listed);
+        }
+        // Device M: a version 3 asset archive is owned as a format 4 asset library is: another key's of the same ID is
+        // refused, and so is an older version; the owner's newer one installs.
+        {
+            device(temp.path / "m");
+            const auto files = temp.path / "m-files";
+            fs::create_directories(files / "Assets");
+            std::ofstream(files / "Assets" / "a.wt", std::ios::binary) << "owned table bytes";
+            const auto mine = signing::makeKey(temp.path / "m-mine.key"), theirs = signing::makeKey(temp.path / "m-theirs.key");
+            auto pack = [&](const std::string& name, const std::string& version, const signing::Key& key) {
+                Package a; a.kind = "asset"; a.id = "org.example.owned"; a.name = "Owned"; a.license = "MIT"; a.assetVersion = version;
+                a.assets = {{"a.wt", assets::sha256("owned table bytes"), 17}};
+                writePackage(temp.path / name, a, files, &key);
+                return (temp.path / name).string();
+            };
+            Session m(48000, 64);
+            m.installArchive(pack("Owned-1.0.olib", "1.0", mine), false);
+            auto why = [&](const std::string& file) { try { m.installArchive(file, false); } catch(const std::exception& e) { return std::string(e.what()); } return std::string(); };
+            const auto other = why(pack("Taken-1.1.olib", "1.1", theirs));
+            check(other.find("another publisher") != std::string::npos && m.assets().libraryVersion("org.example.owned") == "1.0", "another key's version 3 asset library of an installed ID is refused: " + other);
+            const auto older = why(pack("Owned-0.9.olib", "0.9", mine));
+            check(older.find("is newer than this package's 0.9") != std::string::npos && m.assets().libraryVersion("org.example.owned") == "1.0", "an older version is refused: " + older);
+            check(why(pack("Owned-1.1.olib", "1.1", mine)).empty() && m.assets().libraryVersion("org.example.owned") == "1.1", "the owner's newer version installs");
+        }
+        // Device Owners: a version 3 archive of any kind but a plugin package installs locked under its ID, so it is owned as a
+        // library is, whatever kind it says; and one installed unsigned goes to a key only by the user's choice.
+        {
+            device(temp.path / "owners");
+            const auto files = temp.path / "owners-files";
+            fs::create_directories(files / "Sounds" / "s");
+            std::ofstream(files / "Sounds" / "s" / "sound.json", std::ios::binary)
+                << R"({"format":"oscairn.sound","version":8,"info":{"id":"n.sound","name":"Bass","description":"","tags":[],"color":"","revision":"r","parent":"","origin":null,"hash":")"
+                << std::string(64, '0') << R"("},"nodes":[]})";
+            const auto mine = signing::makeKey(temp.path / "owners-mine.key"), theirs = signing::makeKey(temp.path / "owners-theirs.key");
+            auto pack = [&](const std::string& name, const std::string& id, const std::string& kind, const signing::Key* key) {
+                Package a; a.kind = kind; a.id = id; a.name = "Owned"; a.license = "MIT";
+                a.items.push_back({"sound", "n.sound", "Bass", "Sounds/s", {}});
+                writePackage(temp.path / name, a, files, key);
+                return (temp.path / name).string();
+            };
+            Session o(48000, 64);
+            auto why = [&](const std::string& file) { try { o.installArchive(file, true); } catch(const std::exception& e) { return std::string(e.what()); } return std::string(); };
+            const auto installed = why(pack("O-lib.olib", "org.example.lib", "library", &mine));
+            check(installed.empty() && fs::is_directory(temp.path / "owners" / "Libraries" / "org.example.lib"), "a signed library installs locked: " + installed);
+            for(const auto& kind : {"performance", "sound"})
+            {
+                const auto other = why(pack(std::string("O-") + kind + ".olib", "org.example.lib", kind, &theirs));
+                check(other.find("another publisher") != std::string::npos, std::string("another key's version 3 archive of kind ") + kind + " under an installed library's ID is refused: " + other);
+            }
+            check(why(pack("O-free.olib", "org.example.free", "library", nullptr)).empty(), "an unsigned library installs");
+            const auto claimed = why(pack("O-claim.olib", "org.example.free", "performance", &theirs));
+            check(claimed.find("installed here unsigned") != std::string::npos, "a signed package does not take over an unsigned library unasked: " + claimed);
+            // A library here that nobody is known to own (copied in by hand, packages.json lost) is unsigned; a new ID is the first key's.
+            fs::create_directories(temp.path / "owners" / "Libraries" / "org.example.manual" / "Sounds");
+            const auto manual = why(pack("O-manual.olib", "org.example.manual", "library", &mine));
+            check(manual.find("installed here unsigned") != std::string::npos, "a library here with no owner known is not claimed unasked: " + manual);
         }
         // Device R (RFC 0009 step 4): no restriction on export. An export carries every asset file
         // it uses, whatever library it came from, with each library's license texts: one under an

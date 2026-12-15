@@ -201,7 +201,8 @@ namespace
         auto running_ = [&](LocalClient& c, const std::string& app) { return c.call("memory.state").find("\"app\":\"" + app + "\"") != std::string::npos; };
         auto number = [](const std::string& reply, const char* field) { const auto at = reply.find(std::string("\"") + field + "\":"); return at == std::string::npos ? 0 : std::stoi(reply.substr(at + std::strlen(field) + 3)); };
         clientWhileRendering(f, [&] {
-            check(host.call("apps.connect", R"({"app":"com.example.setlist","permissions":["play"]})").find(R"("app":"com.example.setlist")") != std::string::npos, "apps.connect answers");
+            const auto connected = host.call("apps.connect", R"({"app":"com.example.setlist","permissions":["play"]})");
+            check(connected.find(R"("app":"com.example.setlist")") != std::string::npos && number(connected, "connection") > 0, "apps.connect answers, with the connection's number");
             const int given = host.takeDescriptor();
             check(given >= 0 && (fcntl(given, F_GETFD) & FD_CLOEXEC), "the connection comes as a descriptor, close-on-exec");
             app.adopt(given);
@@ -221,6 +222,8 @@ namespace
             check(host.call("apps.request", R"({"app":"com.example.other","action":"x"})").find("not connected") != std::string::npos, "a request for an app not connected is refused");
             check(app.call("apps.request", R"({"app":"com.example.other","action":"x"})").find("host") != std::string::npos, "an app cannot address another app");
             check(host.call("apps.request", R"({"app":"bad name","action":"x"})").find("letters") != std::string::npos, "names are checked");
+            for(const auto* id : {"..", ".", ".hidden", "com.example."}) // an ID names the app's data folder: the package rule
+                check(host.call("apps.connect", std::string("{\"app\":\"") + id + "\"}").find("letters") != std::string::npos, std::string("the app ID ") + id + " is refused");
             // An app may ask for more connections, for itself only; those are not pinged.
             check(app.call("apps.connect", R"({"app":"com.example.other"})").find("itself") != std::string::npos, "not for another app");
             app.call("apps.connect", R"({"app":"com.example.setlist"})");
@@ -246,6 +249,7 @@ namespace
             std::string status;
             for(int i = 0; i < 4 && number(status, "silent") < 900; ++i) heard(host, "apps.status", &status);
             check(number(status, "silent") >= 900, "a ping left unanswered shows as silence: " + status);
+            check(number(status, "connection") == number(connected, "connection"), "by the connection apps.connect answered: " + status);
             check(heard(app, "apps.ping", &notice), "pinged again");
             app.call("apps.pong", "{\"ping\":" + std::to_string(number(notice, "ping")) + '}');
             for(int i = 0; i < 4; ++i) { heard(host, "apps.status", &status); if(status.find(R"("silent":0)") != std::string::npos) break; }
@@ -458,9 +462,18 @@ namespace
                 }
                 catch(const std::exception&) { closed = true; }
                 // The other app, at its own pace, during the flood: its budget is not the flooder's.
-                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
+                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
                 const auto at = std::chrono::steady_clock::now();
-                check(has(host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})"), "\"result\""), "the trusted client's control is answered during the flood");
+                // Behind a save that runs past the takeover (a slow runner's disk), it is refused as busy (-32009, it did not run)
+                // and asked again, as the UI's client does: answered all the same, within the slowest bound below.
+                std::string controlled;
+                for(;;)
+                {
+                    controlled = host.call("params.set", R"({"values":[{"node":"synth","param":1,"value":0.5}]})");
+                    if(!has(controlled, "-32009") || std::chrono::steady_clock::now() - at > std::chrono::milliseconds(200)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                check(has(controlled, "\"result\""), "the trusted client's control is answered during the flood: " + controlled);
                 slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - at).count());
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
@@ -481,7 +494,7 @@ namespace
             // A well-behaved app, at its own pace, is never refused (the flooder's budget is not its).
             for(int i = 0; i < 60; ++i)
             {
-                check(!has(calm.call(i % 20 ? "library.query" : "session.status"), "-32010"), "an app at a normal pace is not refused");
+                check(!has(calm.call(i % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused");
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             // Batches: each request in one is charged, so ten batches of 64 overrun a burst of 500 at once; 17 expensive
@@ -509,6 +522,12 @@ namespace
                 };
                 const auto dear = exchange(batch("library.save", R"({"name":"never","new":true})", 17));
                 check(count(dear, "-32010") == 17 && !has(dear, "retryMs"), "17 expensive requests in a batch are refused plainly: " + dear.substr(0, 300));
+                // A method is expensive unless it is listed as cheap: those that load a Performance or a plugin, or write a take,
+                // whatever the grant (the budget is spent before the grant is checked).
+                // And those that read the disk on every call: a library's documents, setlists, keys, trust, packages, version moves.
+                for(const auto* method : {"audition.start", "effects.create", "record.retro", "sounds.select", "presets.list", "audio.devices", "x.unknown",
+                                          "plugins.list", "versions.moves", "keys.list", "setlists.get", "library.query", "trust.list", "packages.repositories", "packages.installed"})
+                    check(count(exchange(batch(method, "{}", 17)), "-32010") == 17, std::string(method) + " is expensive");
                 size_t over = 0;
                 for(int i = 0; i < 10; ++i) over += count(exchange(batch("session.status", "{}", 64)), "-32010");
                 check(over > 0, "ten batches of 64 overrun the app's budget: each request is charged");
@@ -523,6 +542,100 @@ namespace
             check(has(host.call("session.status"), "\"result\""), "the engine goes on");
         });
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
+    }
+    // What an app asks of its host costs the app, never the host's connection: no more than maxRequestsPerApp wait for an
+    // answer, and none is queued past half the host's queue, so an app flooding apps.request while its host reads nothing
+    // is refused and the host stays connected. And one app holds at most maxConnectionsPerApp of the app connections.
+    void appRequestsCostTheApp(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient app, other;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        auto number = [](const std::string& reply) { const auto at = reply.find("\"request\":"); return at == std::string::npos ? -1 : std::stoi(reply.substr(at + 10)); };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.flood"})");
+            app.adopt(host.takeDescriptor());
+            // 16 KiB of line breaks, each sent as 2 bytes and relayed as 6: about 96 KiB a notice.
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            size_t taken = 0, full = 0; std::vector<int> asked;
+            for(int i = 0; i < 16; ++i)
+            {
+                const auto reply = app.call("apps.request", "{\"action\":\"x.flood\",\"argument\":\"" + breaks + "\"}");
+                if(has(reply, "not reading")) ++full; else if(number(reply) > 0) { ++taken; asked.push_back(number(reply)); }
+            }
+            check(taken > 0 && full > 0 && taken + full == 16, "past half the host's queue, its requests are refused: " + std::to_string(taken) + " taken, " + std::to_string(full) + " refused");
+            check(has(host.call("session.status"), "\"result\""), "the host, reading nothing meanwhile, stays connected");
+            // Read now, the host's queue has room again; the app may still have only so many waiting.
+            for(int i = 0; i < 20; ++i)
+            {
+                const auto reply = app.call("apps.request", R"({"action":"x.small"})");
+                if(number(reply) > 0) asked.push_back(number(reply));
+                else { check(has(reply, "16 requests waiting"), "past 16 waiting: " + reply); break; }
+            }
+            check(asked.size() == LocalServer::maxRequestsPerApp, "16 wait at most: " + std::to_string(asked.size()));
+            host.call("apps.answer", "{\"request\":" + std::to_string(asked.front()) + "}");
+            check(number(app.call("apps.request", R"({"action":"x.small"})")) > 0, "one answered, the app may ask again");
+            // Connections: the app's own beside its main one, up to 4; the host may still connect another app.
+            std::array<LocalClient, 3> jobs;
+            for(auto& job : jobs) { check(has(app.call("apps.connect", "{}"), "connection"), "an app's own connection"); job.adopt(app.takeDescriptor()); }
+            check(has(app.call("apps.connect", "{}"), "Too many connections for this app"), "a fifth is refused");
+            check(has(host.call("apps.connect", R"({"app":"com.example.other"})"), "connection"), "another app still connects");
+            other.adopt(host.takeDescriptor());
+        });
+    }
+    // An app's answers to its host cost the app as its requests do: an app answering 16 of the host's requests at once,
+    // each with 16 KiB of line breaks (about 96 KiB relayed), is refused past its share of the host's queue, and the host
+    // stays connected (a closed host stops every app). A refused answer may be given again once the host reads.
+    void appAnswersCostTheApp(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient app;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        auto number = [](const std::string& reply) { const auto at = reply.find("\"request\":"); return at == std::string::npos ? -1 : std::stoi(reply.substr(at + 10)); };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.answers"})");
+            app.adopt(host.takeDescriptor());
+            std::vector<int> asked;
+            for(int i = 0; i < 16; ++i) asked.push_back(number(host.call("apps.request", R"({"app":"com.example.answers","action":"x.ask"})")));
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            std::vector<int> refused; size_t taken = 0;
+            for(const auto n : asked)
+            {
+                const auto reply = app.call("apps.answer", "{\"request\":" + std::to_string(n) + ",\"result\":\"" + breaks + "\"}");
+                if(has(reply, "not reading")) refused.push_back(n); else if(has(reply, "\"answered\":true")) ++taken;
+            }
+            check(taken > 0 && !refused.empty() && taken + refused.size() == 16, "past its share of the host's queue, an app's answers are refused: " + std::to_string(taken) + " taken, " + std::to_string(refused.size()) + " refused");
+            check(has(host.call("session.status"), "\"result\""), "the host, reading nothing meanwhile, stays connected");
+            check(has(app.call("apps.answer", "{\"request\":" + std::to_string(refused.front()) + ",\"result\":\"done\"}"), "\"answered\":true"), "a refused answer stays open, and is taken once the host reads");
+        });
+    }
+    // Each app has its own share of its host's queue: one app sending large requests while the host reads nothing is
+    // refused past its share, and another app's request of the same size still goes.
+    void appSharesOfTheHost(const char* plugin)
+    {
+        Fixture f(plugin);
+        auto fd = pair(); f.server.adopt(fd[0]);
+        LocalClient host; host.adopt(fd[1]);
+        LocalClient flood, other;
+        auto has = [](const std::string& reply, const std::string& text) { return reply.find(text) != std::string::npos; };
+        clientWhileRendering(f, [&] {
+            host.call("apps.connect", R"({"app":"com.example.flood"})");
+            flood.adopt(host.takeDescriptor());
+            host.call("apps.connect", R"({"app":"com.example.other"})");
+            other.adopt(host.takeDescriptor());
+            std::string breaks; for(int i = 0; i < 16384; ++i) breaks += "\\n";
+            const auto big = "{\"action\":\"x.big\",\"argument\":\"" + breaks + "\"}";
+            size_t taken = 0, full = 0;
+            for(int i = 0; i < 16; ++i) { const auto reply = flood.call("apps.request", big); if(has(reply, "not reading")) ++full; else if(has(reply, "\"request\":")) ++taken; }
+            check(taken > 0 && full > 0, "one app is refused past its share: " + std::to_string(taken) + " taken, " + std::to_string(full) + " refused");
+            const auto reply = other.call("apps.request", big);
+            check(has(reply, "\"request\":") && !has(reply, "not reading"), "another app's request still goes: " + reply.substr(0, 200));
+            check(has(host.call("session.status"), "\"result\""), "the host stays connected");
+        });
     }
 #endif
     // A managed engine's lifetime: it may stop once every UI that keeps it has quit normally;
@@ -1388,7 +1501,7 @@ int main(int argc,char** argv)
 #ifdef _WIN32 // no descriptors handed over: no apps or permissions blocks, and the controller crash is --named's, by path
         framing(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);
 #else
-        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
+        framing(argv[1]);apps(argv[1]);permissions(argv[1]);appBudget(argv[1]);appRequestsCostTheApp(argv[1]);appAnswersCostTheApp(argv[1]);appSharesOfTheHost(argv[1]);lifetime(argv[1]);slowReader(argv[1]);clientAndReconnect(argv[1]);pressure(argv[1]);clientFailures();typedClient(argv[1]);knownParameters(argv[1]);graphReadLater(argv[1]);pushedDuringRead(argv[1]);removedDuringRead(argv[1]);editOverOlderRead(argv[1]);connectPipelined(argv[1]);fetches(argv[1]);estimateEarlier(argv[1]);controllerCrash(argv[1],argv[0]);
 #endif
         std::cout<<"ok: real Unix streams, framing, backpressure, notifications, reconnect, continuing audio and client failures\n";
     }

@@ -8,6 +8,32 @@
 #[cfg(unix)]
 pub mod host;
 
+/// Held around every process this program starts (`spawn`) and, where recvmsg cannot mark a received descriptor
+/// close-on-exec itself (macOS), from an app's descriptor received to its mark (host.rs): no process started meanwhile
+/// inherits a descriptor not meant for it (#632).
+pub static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Starts `command`: every process this program starts goes through here (a test holds the source to it).
+pub fn spawn(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
+/// Connects to the engine's socket: every connection this program makes goes through here (the same test). The
+/// shell's connection carries every permission, so no process may inherit it: on macOS std makes the socket and marks
+/// it close-on-exec in two steps, so both happen under SPAWNING (Linux makes it close-on-exec at once).
+#[cfg(unix)]
+pub fn connect(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    #[cfg(not(target_os = "linux"))]
+    let _held = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    std::os::unix::net::UnixStream::connect(path)
+}
+
+#[cfg(windows)]
+pub fn connect(path: &Path) -> std::io::Result<uds_windows::UnixStream> {
+    uds_windows::UnixStream::connect(path)
+}
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,9 +72,17 @@ pub struct Manifest {
     pub maximum: u64,
 }
 
-/// 1 to 128 letters, digits, dots, hyphens and underscores: an app's ID, an action, a permission.
+/// 1 to 128 letters, digits, dots, hyphens and underscores: an action, a permission.
 fn named(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+}
+
+/// An app's ID, which names its data folder, log and cgroup: the package rule (core/package/rust/src/rules.rs's
+/// `plain_id`), 1 to 64 letters, digits, dots, hyphens and underscores, starting with a letter or digit and not ending in
+/// a dot, so never `.`, `..` or a hidden name.
+fn app_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s)
 }
 
 /// This build's platform, as package builds are named (core/package/rust/src/rules.rs).
@@ -88,7 +122,7 @@ pub fn read(folder: &Path) -> Result<Manifest, String> {
     if doc["format"] != "oscairn.app" || doc["version"] != 1 {
         return Err("app.json is not a version 1 app manifest".into());
     }
-    let id = doc["id"].as_str().filter(|s| named(s)).ok_or("an app's id is 1 to 128 letters, digits, dots, hyphens and underscores")?;
+    let id = doc["id"].as_str().filter(|s| app_id(s)).ok_or("an app's id is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot")?;
     let name = doc["name"].as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 64).ok_or("an app's name is 1 to 64 characters")?;
     let mut m = Manifest { id: id.into(), name: name.into(), version: doc["appVersion"].as_str().unwrap_or_default().chars().take(64).collect(), folder: folder.into(), ..Default::default() };
     if let Some(path) = doc["builds"][platform()].as_str().filter(|p| !p.is_empty()) {
@@ -116,7 +150,7 @@ pub fn read(folder: &Path) -> Result<Manifest, String> {
 }
 
 /// The apps in `folder`'s subfolders that hold an `app.json`, by ID; one that cannot be read is left out and said on
-/// stderr. An ID found twice keeps the first folder (by name).
+/// stderr. An ID found twice, in any case, keeps the first folder (by name).
 pub fn find(folder: &Path) -> Vec<Manifest> {
     let Ok(entries) = std::fs::read_dir(folder) else { return vec![] };
     let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.join("app.json").is_file()).collect();
@@ -124,7 +158,8 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     let mut out: Vec<Manifest> = Vec::new();
     for dir in dirs.into_iter().take(1024) {
         match read(&dir) {
-            Ok(m) if !out.iter().any(|o| o.id == m.id) => out.push(m),
+            // In any case: a volume that ignores case (macOS's) gives two such IDs one data folder.
+            Ok(m) if !out.iter().any(|o| o.id.eq_ignore_ascii_case(&m.id)) => out.push(m),
             Ok(m) => eprintln!("oscairn-ui: the app {} in {} is there already", m.id, dir.display()),
             Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", dir.display()),
         }
@@ -182,7 +217,7 @@ impl Registry {
         let doc = file.as_ref().filter(|f| std::fs::metadata(f).is_ok_and(|m| m.len() <= MAX_MANIFEST)).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
         if let Some(map) = doc.as_ref().and_then(|d| d["defaults"].as_object()) {
             for (action, app) in map.iter().take(1024) {
-                if let Some(app) = app.as_str().filter(|a| named(a) && named(action)) {
+                if let Some(app) = app.as_str().filter(|a| app_id(a) && named(action)) {
                     defaults.insert(action.clone(), app.to_string());
                 }
             }
@@ -282,6 +317,123 @@ mod tests {
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
     }
 
+    /// What starts a process or makes a descriptor in two steps (macOS: made, then marked close-on-exec), each of which
+    /// must go through `spawn` or `connect` or happen under SPAWNING: a method call on a `Command` (`.spawn()`,
+    /// `.output()`, `.status()`) or the same named as a path (`Command::spawn(&mut c)`, a `let f = Command::spawn`), a
+    /// `Command` renamed by `use`, libc's fork, exec, posix_spawn and system, and the sockets and pipes std makes in two
+    /// steps there. Comments are not read; spaces are ignored.
+    fn unguarded(line: &str) -> bool {
+        const FORMS: &[&str] = &[
+            ".spawn()", ".output()", ".status()", "Command::spawn", "Command::output", "Command::status", "Command>::spawn",
+            "Command>::output", "Command>::status", "CommandExt::exec", ".exec()", "fork(", "libc::exec", "execv(", "execve(",
+            "execvp(", "execl(", "execle(", "execlp(", "posix_spawn", "libc::system(", "UnixStream::connect",
+            "UnixStream::pair", "UnixListener::bind", "UnixDatagram", "io::pipe(", "libc::pipe", "libc::socket",
+        ];
+        let code = line.split("//").next().unwrap_or_default();
+        let tight: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        FORMS.iter().any(|f| tight.contains(f)) || code.contains("Command as ")
+    }
+
+    #[test]
+    fn the_spawn_check_catches_every_form() {
+        for planted in [
+            "let child = Command::spawn(&mut c)?;",
+            "let child = std::process::Command::spawn ( &mut c );",
+            "let start = std::process::Command::spawn; start(&mut c)",
+            "let mut c = std::process::Command::new(\"x\"); let child = c.spawn();",
+            "Command::new(\"x\").output()",
+            "c.status ()",
+            "<Command>::spawn(&mut c)",
+            "use std::process::Command as Cmd;",
+            "let pid = unsafe { libc::fork() };",
+            "unsafe { libc::execvp(p, a) };",
+            "libc::posix_spawn(&mut pid, path, null(), null(), argv, envp)",
+            "let s = UnixStream::connect(&path)?;",
+            "let (r, w) = std::io::pipe()?;",
+        ] {
+            assert!(unguarded(planted), "missed: {planted}");
+        }
+        for fine in ["thread::Builder::new().spawn(move || run())", "std::thread::spawn(f)", "self.status(&params)", "// c.spawn() in a comment"] {
+            assert!(!unguarded(fine), "not a start: {fine}");
+        }
+    }
+
+    /// The close-on-exec gap (#632): on macOS a descriptor is made, then marked close-on-exec, so a process started in
+    /// between inherits it. Every process this program starts is started through `spawn`, and every engine connection
+    /// made through `connect`, both under SPAWNING. Not read: code built only for tests (it never runs in the shell):
+    /// `tests.rs` and `tests/` (`#[cfg(test)] mod tests;` in main.rs), `theme/tests.rs` (in theme.rs), and a file's
+    /// `#[cfg(test)] (pub) mod tests { ... }`. The only lines allowed are in EXEMPT, each found exactly once.
+    /// shortcut: the crates the UI links start processes and make descriptors of their own that this cannot see.
+    #[test]
+    fn every_process_is_started_through_spawn() {
+        const TEST_ONLY: &[&str] = &["tests.rs", "tests", "theme/tests.rs"];
+        // The guarded forms themselves: the one spawn, the one connect, and the app's output pipe, made under the lock.
+        const EXEMPT: &[(&str, &str)] =
+            &[("apps/mod.rs", "command.spawn()"), ("apps/mod.rs", "std::os::unix::net::UnixStream::connect(path)"),
+            ("apps/mod.rs", "uds_windows::UnixStream::connect(path)"),
+            ("apps/host.rs", "std::io::pipe()")];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (declared, by) in [("main.rs", "#[cfg(test)]\nmod tests;"), ("theme.rs", "#[cfg(test)]\nmod tests;")] {
+            // A Windows checkout may have CRLF line ends.
+            assert!(std::fs::read_to_string(src.join(declared)).unwrap().replace("\r\n", "\n").contains(by),"{declared} declares its tests for tests only");
+        }
+        fn walk(src: &Path, dir: &Path, found: &mut Vec<(String, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let p = e.path();
+                let relative = p.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
+                if TEST_ONLY.contains(&relative.as_str()) {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(src, &p, found);
+                } else if relative.ends_with(".rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let mut lines = text.lines().peekable();
+                    while let Some(line) = lines.next() {
+                        // A test module, from `#[cfg(test)]` to the first `}` at the line's start: its contents are
+                        // indented, so this ends it no later (a `}` in a string there only ends it early: read, not missed).
+                        if line == "#[cfg(test)]" && lines.peek().is_some_and(|l| l.starts_with("mod tests {") || l.starts_with("pub mod tests {")) {
+                            lines.by_ref().take_while(|l| *l != "}").for_each(drop);
+                        } else if unguarded(line) {
+                            found.push((relative.clone(), line.trim().to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&src, &src, &mut found);
+        for (file, line) in EXEMPT {
+            let at = found.iter().filter(|(f, l)| f == file && l.contains(line)).count();
+            assert_eq!(at, 1, "{file}: {line} is exempt where it is, once");
+        }
+        found.retain(|(f, l)| !EXEMPT.iter().any(|(file, line)| f == file && l.contains(line)));
+        let found: Vec<String> = found.iter().map(|(f, l)| format!("{f}: {l}")).collect();
+        assert!(found.is_empty(), "started or made other than through apps::spawn and apps::connect:\n{}", found.join("\n"));
+    }
+
+    /// The engine connection is made under SPAWNING on macOS: a spawn under way holds it off.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_connection_is_made_under_the_spawn_lock() {
+        let dir = temp("connect");
+        let path = dir.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let held = SPAWNING.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || tx.send(connect(&p).map(|s| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: reads the descriptor's flags, the stream's own.
+            unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFD) & libc::FD_CLOEXEC }
+        })));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "connected while a spawn held the lock");
+        drop(held);
+        let cloexec = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_ne!(cloexec, 0, "close-on-exec when the lock is let go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_manifest_is_read_as_the_engine_reads_it() {
         let root = temp("read");
@@ -295,6 +447,16 @@ mod tests {
     }
 
     #[test]
+    fn an_id_found_twice_in_any_case_keeps_the_first_folder() {
+        let root = temp("twice");
+        app(&root, "a", setlist_app("com.example.gig", "Gig"));
+        app(&root, "b", setlist_app("COM.Example.Gig", "Other"));
+        let found = find(&root);
+        assert_eq!(found.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Gig"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_hostile_manifest_is_refused_and_never_panics() {
         let root = temp("hostile");
         let base = setlist_app("com.example.x", "X");
@@ -302,7 +464,11 @@ mod tests {
         for (key, value) in [
             ("id", json!("")),
             ("id", json!("../up")),
-            ("id", json!("x".repeat(129))),
+            ("id", json!("..")),
+            ("id", json!(".")),
+            ("id", json!(".hidden")),
+            ("id", json!("com.example.")),
+            ("id", json!("x".repeat(65))),
             ("id", json!(7)),
             ("name", json!("   ")),
             ("name", json!("n".repeat(65))),

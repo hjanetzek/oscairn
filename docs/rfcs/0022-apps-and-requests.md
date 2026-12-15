@@ -21,9 +21,22 @@ the engine holds that connection, and those the app asks for itself, to them
 reads the manifests, starts an app with the connection the engine makes for it, passes requests both ways, and where
 two apps or more offer an action, asks the musician once and keeps the choice (`apps.json`), changed on Settings' Apps
 page; checked by `ui-rust` (`apps_host` against the real engine with two apps that are small Python programs, and the
-Library's Add to setlist with a second setlist app). The JUCE supervisor and its step 2 supervision (bounded restarts,
-the hang rule, the memory limit) went with the JUCE desktop (#285) and are not yet in the Rust host; an app's own
-request that no choice settles is canceled, not yet shown as a chooser over it. [What an app is](#what-an-app-is) was decided 2026-11-06: native
+Library's Add to setlist with a second setlist app). The JUCE supervisor went with the JUCE desktop (#285); its step 2 supervision
+is built again in the Rust host (2026-12-13, #632): a crash reported with the end of the app's output and started again
+when next asked, past 3 crashes a minute not until they leave the minute; one behind silent 10 s killed (its own
+connection's silence, by the number `apps.connect` answered); memory over `memory.max` for 3 s killed (footprint on
+macOS, resident set on Linux, of the app's whole process group, read every 100 ms; on Linux also the cgroup `apps/<id>`
+under `OSCAIRN_CGROUP`, and without one only a 4 TiB `RLIMIT_AS` backstop: address space is not memory, and a limit
+near `memory.max` stopped Node 22 and would stop WebAssembly runtimes); stdout and stderr through a pipe into its log,
+moved aside at 1 MB while it runs; each app its own process group, killed by a watcher (in a group of its own) when
+the shell ends however it ends; every process the shell starts started through one path, and every engine connection
+made through one, so none inherits an app's descriptor or the shell's connection. Each is checked by
+`ui-rust` against a stand-in engine, and on macOS by `standalone-launch`. Not yet: the app in front (5 s, Wait and
+Close, restarted at once, Open again, the banner's Details), which needs an app process shown (steps 6 and 7). An app's own
+request that no choice settles is canceled, not yet shown as a chooser over it. Step 5 is begun (2026-12-13, #156):
+an app travels in a package of format 4 as an `app` part per platform, signed over `oscairn-app-1`
+([library-archive.md](../library-archive.md#version-4)), packed and signed by `oscairn-sign` and read and checked by
+the Rust reader; the installer refuses a package carrying one until install, update and removal are built. [What an app is](#what-an-app-is) was decided 2026-11-06: native
 programs in their own processes, contained like plugin workers; the build order below follows
 from it. Builds on the separation of apps from the sound
 engine ([architecture](../architecture.md#two-kinds-of-thing-plugins-and-the-ui)), the
@@ -238,8 +251,8 @@ path:
   without input handled; an app behind that has not answered for 10 seconds is killed. A pick
   waiting on a closed app gets a cancel. (Timings proposed, to be tuned.)
 - **Memory:** on Linux the app's cgroup `apps/<app>` holds `memory.min` at its reservation and
-  `memory.max` at its declared maximum ([RFC 0025](0025-resource-budgets.md#linux)), with an
-  `RLIMIT_AS` backstop as for workers; on macOS, where no limit is enforceable by the kernel
+  `memory.max` at its declared maximum ([RFC 0025](0025-resource-budgets.md#linux)); without a
+  cgroup, only a generous `RLIMIT_AS` backstop (address space is not memory used); on macOS, where no limit is enforceable by the kernel
   (RFC 0010 step 6), the supervisor reads its footprint every 100 ms. Over its maximum for 3
   seconds (a shorter spike, such as a window's graphics drawn afresh, is not counted) it is
   stopped and reported like a crash, and its measured peak raises its reservation at the next

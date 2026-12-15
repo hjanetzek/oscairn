@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 
+// The Rust core's (core/engine/rust/src/lib.rs, math.rs): the same bits on every platform, where libms differ in the last.
+extern "C" double rust_core_pow(double x, double y);
+
 namespace oscairn
 {
     /// Where an event entered the graph: a MIDI input endpoint (RFC 0012 selectors). The host
@@ -55,7 +58,7 @@ namespace oscairn
         {
             return key >= lowKey && key <= highKey && velocity >= lowVelocity && velocity <= highVelocity && (channel < 0 || channel > 15 || channels & (1u << channel)) && hears(source);
         }
-        double shape(double velocity) const noexcept { return fixedVelocity > 0 ? fixedVelocity : std::pow(velocity, curve); }
+        double shape(double velocity) const noexcept { return fixedVelocity > 0 ? fixedVelocity : rust_core_pow(velocity, curve); }
     };
 
     /// A part's pedals (PartInput::pedals, NoteZone::pedals): for each class, whose it takes: every

@@ -14,9 +14,13 @@ a request may hold any byte but LF (the transports' framing).
   ! startup NAME PATH   a node from PATH, notes in, audio out, committed, the undo history cleared
   ! render BLOCKS FRAMES  each block a control tick, FRAMES of audio and a tick, then
   < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples
+  ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
+                        without its info block (where the fresh IDs are), and a JSON file parsed
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
+  ! asset-library ID FINGERPRINT NAME  a library in the data folder's sound asset store registry
+                        (assets/libraries.tsv), as assets.register leaves one
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their
                         answers must be the same each time (a recording has them written out)
   # TEXT                a comment
@@ -27,8 +31,10 @@ requests and host lines equal as bytes, responses and notifications equal as par
 aside, numbers by value, true never 1), once both are normalized: the fixtures' paths written <KEY>,
 error messages left out unless --messages (codes, data and which call fails are compared; the
 wording may differ: RFC 0049, decided 2026-12-06; the Rust is held to the C++'s wording), the values of MASKED fields left out, and those of RENAMED fields numbered
-in the order they first appear in the transcript (equal values stay equal, different ones different).
-Audio hashes are compared only with --audio, between runs on one machine.
+in the order they first appear in the transcript (equal values stay equal, different ones different), as are
+the fresh IDs a save makes (FRESH fields holding 16 hex digits).
+Audio hashes, and the hashes and plugin platforms of a files answer (MACHINE), are compared only with --audio,
+between runs on one machine.
 
   replay.py run [--socket] [--messages] --driver D [--driver D2]... [--fixture KEY=PATH]... TRANSCRIPT|FOLDER...
       Replays each transcript through each driver: the first driver's run is compared with the
@@ -56,6 +62,10 @@ from decimal import Decimal
 MASKED = set()
 # Fields whose values are identities taken from a clock: which ones are equal is compared, not the values.
 RENAMED = {'parameterRevision'}
+# Fields of a render or files answer that depend on the machine (its samples, its builds' bytes and platform).
+MACHINE = {'hash', 'sha256', 'platform'}
+# Fields holding an ID made at random (a Performance's or a revision's, 16 hex digits): renamed as RENAMED's are.
+FRESH = {'id', 'revision', 'parent'}
 # The longest message the control layer takes (JsonRpc::maxMessageBytes); a socket closes on a longer line.
 MESSAGE_BYTES = 65536
 
@@ -157,6 +167,10 @@ class Pairs(list):
     pass
 
 
+def fresh(key, value):
+    return key in FRESH and isinstance(value, str) and len(value) == 16 and all(c in '0123456789abcdef' for c in value)
+
+
 def canonical(value, audio, names, render=False, messages=False):
     """A value equal for equal JSON: objects as sorted pairs (duplicates kept), types tagged."""
     if isinstance(value, Pairs):
@@ -167,15 +181,17 @@ def canonical(value, audio, names, render=False, messages=False):
                        for k, v in members]
         out = []
         for k, v in members:
-            if k in MASKED or (render and k == 'hash' and not audio):
+            if k in MASKED or (render and k in MACHINE and not audio):
                 out.append((k, ('masked',)))
             elif k in RENAMED and not isinstance(v, (Pairs, list)):
                 out.append((k, ('renamed', names.setdefault((k, v), len(names)))))
+            elif fresh(k, v):  # by value alone: a revision's parent is the revision before
+                out.append((k, ('renamed', names.setdefault(('fresh', v), len(names)))))
             else:
-                out.append((k, canonical(v, audio, names, messages=messages)))
+                out.append((k, canonical(v, audio, names, render, messages)))
         return ('object', tuple(sorted(out, key=lambda kv: kv[0])))
     if isinstance(value, list):
-        return ('array', tuple(canonical(v, audio, names, messages=messages) for v in value))
+        return ('array', tuple(canonical(v, audio, names, render, messages) for v in value))
     if isinstance(value, bool):
         return ('bool', value)
     if value is None:
@@ -219,7 +235,7 @@ def compare(expected, got, audio=False, limit=5, socket=False, messages=False):
             out.append(f'line {x[0]}: expected {show(x)}\n        got {show(y)}')
             break  # the two have gone different ways: what follows is not comparable
         if x[2] == b'<':
-            render = x[4].startswith(b'render ')
+            render = x[4].startswith(b'render ') or x[4].startswith(b'files ')  # hashes of audio or of files: only between runs
             u, v = parse(x[3], audio, names[0], render, messages), parse(y[3], audio, names[1], render, messages)
             if u != v:
                 out.append(f'line {x[0]}: answered differently at {where(u, v)}\n   expected {show(x)}\n        got {show(y)}')
@@ -432,6 +448,18 @@ def self_test():
         failures.append(f'a Windows path in its extended form: should compare equal, got {d}')
     if not compare(base, changed(b'0123456789abcdef', b'fedcba9876543210'), audio=True):
         failures.append('an audio hash with --audio: should differ, compared equal')
+    # Fresh IDs: which are equal is compared, not their values; a files answer's hashes only between runs.
+    saved = [b'> {}', b'< {"id":"0123456789abcdef","info":{"revision":"00000000000000aa","parent":"0123456789abcdef"},"name":"0123456789abcdef"}',
+             b'! files /x', b'< {"files":[{"path":"a","sha256":"01"},{"path":"b.json","sha256":"02","json":{"hash":"03","id":7}}]}']
+    if d := compare(saved, [l.replace(b'0123456789abcdef', b'fedcba9876543210', 2).replace(b'00000000000000aa', b'00000000000000bb').replace(b'"01"', b'"09"').replace(b'"03"', b'"09"') for l in saved]):
+        failures.append(f'fresh IDs and file hashes from another save: should compare equal, got {d}')
+    for name, (old, new) in {'a fresh ID equal where it differed': (b'"parent":"0123456789abcdef"', b'"parent":"00000000000000aa"'),
+                             'a name that looks like an ID': (b'"name":"0123456789abcdef"', b'"name":"fedcba9876543210"'),
+                             'an ID that is a number': (b'"id":7', b'"id":8')}.items():
+        if not compare(saved, [l.replace(old, new) for l in saved]):
+            failures.append(f'{name}: should differ, compared equal')
+    if not compare(saved, [l.replace(b'"02"', b'"09"') for l in saved], audio=True):
+        failures.append('a file hash with --audio: should differ, compared equal')
     if not compare(base, changed(b'Unknown node', b'No such node'), messages=True):
         failures.append('an error message reworded, with --messages: should differ, compared equal')
     batch = [b'> []', b'< [{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unknown node"}}]']

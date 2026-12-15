@@ -124,20 +124,30 @@ pub fn write_all(socket: Socket, mut data: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+/// As write_all: on Windows the engine's socket has a send timeout (SO_SNDTIMEO), which bounds each send instead.
+// shortcut: each send bounded, not the whole message by `deadline`; upgrade with WSAPoll and a non-blocking socket.
+pub fn write_by(socket: Socket, data: &[u8], _deadline: i64) -> Result<(), String> {
+    write_all(socket, data)
+}
 pub fn read_all(socket: Socket, mut data: &mut [u8]) -> Result<(), String> {
     while !data.is_empty() {
-        // SAFETY: the bytes are ours to write.
-        let n = unsafe { recv(socket, data.as_mut_ptr().cast(), data.len().min(c_int::MAX as usize) as c_int, 0) };
-        // SAFETY: a plain call.
-        if n < 0 && unsafe { WSAGetLastError() } == WSAETIMEDOUT {
-            return Err("Plugin worker did not answer in time".into()); // SO_RCVTIMEO's
-        }
-        if n <= 0 {
-            return Err(if n == 0 { "Plugin worker connection closed" } else { "Plugin worker connection lost" }.into());
-        }
-        data = &mut data[n as usize..];
+        let n = read_some(socket, data)?;
+        data = &mut data[n..];
     }
     Ok(())
+}
+/// One receive: at least a byte, at most data's length; errors as read_all's.
+pub fn read_some(socket: Socket, data: &mut [u8]) -> Result<usize, String> {
+    // SAFETY: the bytes are ours to write.
+    let n = unsafe { recv(socket, data.as_mut_ptr().cast(), data.len().min(c_int::MAX as usize) as c_int, 0) };
+    // SAFETY: a plain call.
+    if n < 0 && unsafe { WSAGetLastError() } == WSAETIMEDOUT {
+        return Err("Plugin worker did not answer in time".into()); // SO_RCVTIMEO's
+    }
+    if n <= 0 {
+        return Err(if n == 0 { "Plugin worker connection closed" } else { "Plugin worker connection lost" }.into());
+    }
+    Ok(n as usize)
 }
 /// A handle's value in the engine, which the worker duplicates out of the engine's process (its socket's peer).
 pub fn receive_descriptor(socket: Socket) -> Result<Fd, String> {

@@ -5,6 +5,7 @@
 
 use clap_sys::events::*;
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
+use oscairn_engine_core::math;
 
 const PULSES_PER_BEAT: f64 = 24.0;
 
@@ -123,7 +124,7 @@ impl Transport {
     fn ramp_value(&self, u: f64) -> f64 {
         let (from, to) = (self.ramp.from, self.ramp.to);
         match self.ramp.curve {
-            TempoCurve::Exponential => from * (to / from).powf(u),
+            TempoCurve::Exponential => from * math::pow(to / from, u),
             TempoCurve::SCurve => from + (to - from) * u * u * (3.0 - 2.0 * u),
             TempoCurve::Linear => from + (to - from) * u,
         }
@@ -131,7 +132,7 @@ impl Transport {
     fn ramp_slope(&self, u: f64) -> f64 {
         let d = self.ramp.to - self.ramp.from;
         match self.ramp.curve {
-            TempoCurve::Exponential => self.ramp_value(u) * (self.ramp.to / self.ramp.from).ln(),
+            TempoCurve::Exponential => self.ramp_value(u) * math::log(self.ramp.to / self.ramp.from),
             TempoCurve::SCurve => d * 6.0 * u * (1.0 - u),
             TempoCurve::Linear => d,
         }

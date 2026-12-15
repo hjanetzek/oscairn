@@ -3,7 +3,8 @@
 //! installed ones and applied at once (the reference has no such page: its choice is the Performance window's, which
 //! calls `Theme::apply` and `Theme::install`, Theme.cpp), and the Top bar page (TopBarPage.cpp), what the top bar's
 //! CPU and RAM meters show. Both keep their choice in the configuration folder
-//! (`appearance.txt`, `top-bar.json`).
+//! (`appearance.txt`, `top-bar.json`); the Appearance page's last row is the person's Tab placement (`tab-placement.txt`,
+//! RFC 0051), which wins over the theme's and the screen's own.
 
 use crate::library::files::{self, After, Files, Pressed, Want};
 use crate::menu;
@@ -79,11 +80,13 @@ pub struct Appearance {
     chooser: Option<Files>,
     /// Where the chooser starts (none: the player's Documents folder).
     files_dir: Option<PathBuf>,
+    /// The person's Tab placement, as tab-placement.txt keeps it.
+    placement: crate::TabPlacement,
 }
 
 impl Appearance {
     pub fn new(places: Places, screen: String, config: Option<PathBuf>) -> Appearance {
-        Appearance { places, screen, config, themes: vec![], chosen: String::new(), in_use: String::new(), refused: String::new(), failure: String::new(), said: String::new(), chooser: None, files_dir: None }
+        Appearance { places, screen, config, themes: vec![], chosen: String::new(), in_use: String::new(), refused: String::new(), failure: String::new(), said: String::new(), chooser: None, files_dir: None, placement: crate::TabPlacement::Auto }
     }
 
     #[cfg(test)]
@@ -101,10 +104,24 @@ impl Appearance {
         self.config.as_ref().map(|c| c.join("appearance.txt"))
     }
 
+    fn placement_file(&self) -> Option<PathBuf> {
+        self.config.as_ref().map(|c| c.join("tab-placement.txt"))
+    }
+
+    /// The Tab placement's row: after the themes.
+    fn placement_row(&self) -> usize {
+        self.themes.len().max(1)
+    }
+
+    fn placement_name(&self) -> &'static str {
+        crate::settings::TAB_PLACEMENTS.iter().find(|p| p.0 == self.placement).map_or("Automatic", |p| p.2)
+    }
+
     /// What is chosen and what that comes to (`Theme::reload`'s fallbacks).
     fn read(&mut self) {
         self.themes = installed(&self.places);
         self.chosen = self.file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().trim().to_string();
+        self.placement = crate::settings::parse_tab_placement(&self.placement_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default());
         let shown = theme::chosen(&self.places, &self.chosen, &self.screen);
         self.in_use = shown.id;
         self.refused = shown.refused.unwrap_or_default();
@@ -230,10 +247,13 @@ impl Page for Appearance {
         if let Some(f) = &self.chooser {
             return f.rows();
         }
-        if self.themes.is_empty() {
-            return vec![row("No themes", "")];
-        }
-        self.themes.iter().map(|t| SettingData { on: t.id == self.in_use, ..row(t.name.as_str(), if t.id == self.in_use { "In use" } else { "" }) }).collect()
+        let mut rows: Vec<SettingData> = if self.themes.is_empty() {
+            vec![row("No themes", "")]
+        } else {
+            self.themes.iter().map(|t| SettingData { on: t.id == self.in_use, ..row(t.name.as_str(), if t.id == self.in_use { "In use" } else { "" }) }).collect()
+        };
+        rows.push(choice("Tab placement", self.placement_name()));
+        rows
     }
 
     fn info(&self, at: Option<usize>) -> Vec<InfoLine> {
@@ -241,6 +261,11 @@ impl Page for Appearance {
             return f.info();
         }
         let mut lines = vec![];
+        if at == Some(self.placement_row()) {
+            lines.push(head("Tab placement"));
+            lines.extend(said("Where a plugin's pages and tabs go. Automatic: the theme's choice, else what suits the screen (along the bottom in Part Edit). Top, Side or Bottom: there on every screen."));
+            lines.push(line(&format!("Now {}", self.placement_name())));
+        }
         if let Some(t) = at.and_then(|a| self.themes.get(a)) {
             let d = &t.data;
             let s = &d.style;
@@ -278,9 +303,22 @@ impl Page for Appearance {
             }
             return;
         }
+        if at == self.placement_row() {
+            c.menu = Some(("Tab placement".into(), crate::settings::TAB_PLACEMENTS.iter().enumerate().map(|(i, p)| menu::Item::ticked(p.2, i, p.0 == self.placement)).collect()));
+            return;
+        }
         if let Some(id) = self.themes.get(at).map(|t| t.id.clone()) {
             self.pick(&id, c);
         }
+    }
+
+    fn chosen(&mut self, id: usize, c: &mut Ctx) {
+        let Some(&(placement, word, _)) = crate::settings::TAB_PLACEMENTS.get(id) else { return };
+        self.placement = placement;
+        // Stored at once, the file replaced whole, and shown at once.
+        let saved = self.placement_file().is_some_and(|f| write_atomic(&f, &format!("{word}\n")).is_ok());
+        self.failure = if saved { String::new() } else { "Cannot save the tab placement".into() };
+        c.placement = Some(placement);
     }
 
     fn tools(&self, _at: Option<usize>) -> Vec<Tool> {

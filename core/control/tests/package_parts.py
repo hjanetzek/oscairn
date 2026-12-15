@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         put(folder / f'{kind.capitalize()}s' / name / f'{kind}.json', json.dumps({'format': f'oscairn.{kind}', 'version': version, 'info': {'id': item_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': item_id, 'parent': '', 'hash': '', 'origin': None}, **(extra or {})}, separators=(',', ':')))
 
     def package(out, package_id='com.example.organ', release='2.1.0', plugin_id='com.example.organ', voicings='{"drawbars":"888000000"}', voicings_version='1.0.0',
-                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0'):
+                assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0', library_id=None):
         src = temp / 'src' / out.stem
         for platform in (here, other):
             build = src / platform / 'Organ.clap'
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
                    '--license', 'GPL-3.0-or-later', '--license-file', src / 'COPYING', '--source', 'https://example.com/organ.git', 'v2.1.0',
                    '--plugin', f'{plugin_id}@{plugin_version}', 'Example Organ', *(['--allow-outside-libraries'] if real else []), '--build', f'{here}={src / here / "Organ.clap"}', '--build', f'{other}={src / other / "Organ.clap"}',
                    '--assets', assets_id, voicings_version, 'Organ voicings', src / 'voicings',
-                   '--library', f'{package_id}.init', release, 'Init', src / 'init',
+                   '--library', library_id or f'{package_id}.init', release, 'Init', src / 'init',
                    '--library', f'{package_id}.examples', release, 'Examples', src / 'examples', '--optional', out)
 
     organ = temp / 'organ.olib'
@@ -186,6 +186,52 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         error = rpc('library.install', {'file': str(theirs), 'asLibrary': True}, expect_error=True)
         check(keys['publisher'][0] in error['message'] and keys['other'][0] in error['message'] and not stored('org.other.organ') and 'org.other.organ' not in installed(),
               'another publisher\'s asset library of the same ID is refused, naming both keys: ' + error['message'])
+        # A locked library is owned the same way: another key's library of an installed ID is refused, and an older version.
+        init_files = lambda: sorted(str(f.relative_to(home)) for f in (home / 'Libraries' / 'com.example.organ.init').rglob('*'))
+        before = init_files()
+        thief = temp / 'thief.olib'
+        package(thief, package_id='org.other.thief', plugin_id='org.other.thief', release='2.3.0', assets_id='org.other.voicings', key='other', library_id='com.example.organ.init', init=lambda f: item(f, 'sound', 'other', 'Other'))
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['other'][0] in n for n in notes) and init_files() == before,
+              'another publisher\'s library of an installed ID is not installed, the library as it was: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        older = temp / 'older.olib'
+        package(older, package_id='com.example.organ5', plugin_id='com.example.organ5', release='2.0.0', library_id='com.example.organ.init', init=lambda f: item(f, 'sound', 'older', 'Older'))
+        notes = rpc('library.install', {'file': str(older), 'asLibrary': True})['notes']
+        check(any('newer than this package\'s 2.0.0' in n for n in notes) and init_files() == before,
+              'an older version of an installed library is not installed over it: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'com.example.organ5', 'withUnused': True})
+        # The same library, file for file, under another key installs as nothing new and never changes who owns it, so
+        # a newer version from that key is still another publisher's.
+        owner = lambda: (home / 'Libraries' / 'com.example.organ.init' / 'signer').read_text().split('\n')[0]
+        copy = temp / 'copy.olib'
+        package(copy, package_id='org.other.copy', plugin_id='org.other.copy', assets_id='org.other.copy.voicings', key='other', library_id='com.example.organ.init')
+        notes = rpc('library.install', {'file': str(copy), 'asLibrary': True})['notes']
+        check(not any('com.example.organ.init' in n for n in notes) and owner() == keys['publisher'][0] and init_files() == before,
+              'an identical copy under another key leaves the library and its owner as they were: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.copy', 'withUnused': True})
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n for n in notes) and init_files() == before, 'and that key\'s newer version is still refused: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        # One installed before owners were kept (no signer beside it) is owned by the key packages.json recorded.
+        (home / 'Libraries' / 'com.example.organ.init' / 'signer').unlink()
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and init_files() == before and owner() == keys['publisher'][0],
+              'a library with no owner kept is owned by its recorded signer, kept beside it from then on: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        # Its owner is kept beside it once read, so an identical copy reusing the package's ID under another key, whose record
+        # replaces the original's, never moves it: that key's newer version is still refused.
+        (home / 'Libraries' / 'com.example.organ.init' / 'signer').unlink(missing_ok=True)
+        reused = temp / 'reused.olib'
+        package(reused, plugin_id='org.other.copy', assets_id='org.other.copy.voicings', key='other')
+        rpc('library.install', {'file': str(reused), 'asLibrary': True})
+        check(owner() == keys['publisher'][0], 'an identical copy under another key keeps the recorded owner beside the library: ' + owner())
+        notes = rpc('library.install', {'file': str(thief), 'asLibrary': True})['notes']
+        check(any('another publisher' in n and keys['publisher'][0] in n for n in notes) and not any('/Other' in f for f in init_files()),
+              'and that key\'s newer version is still refused: ' + json.dumps(notes))
+        rpc('packages.uninstall', {'id': 'org.other.thief', 'withUnused': True})
+        rpc('packages.uninstall', {'id': 'com.example.organ', 'withUnused': True})
+        rpc('library.install', {'file': str(organ), 'asLibrary': True})
         changed = temp / 'changed.olib'
         package(changed, package_id='com.example.organ2', plugin_id='com.example.organ2', voicings='{"drawbars":"000000008"}')
         error = rpc('library.install', {'file': str(changed), 'asLibrary': True}, expect_error=True)
@@ -214,6 +260,21 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
             for n, b in entries.items():
                 z.writestr(zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0)), b)
         refused(unknown, 'widget', 'a part of a kind this device does not know refuses the whole package')
+
+        # An app (RFC 0022): packed and signed by oscairn-sign, which verify reads back; not installed yet, so refused whole.
+        stepper = temp / 'src' / 'stepper'
+        # One folder that is two platforms' builds, signed for each: both signatures stay beside it, each over its platform.
+        second = 'windows-x86_64' if here != 'windows-x86_64' else 'linux-x86_64'
+        put(stepper / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': 'com.example.stepper', 'appVersion': '1.0.0', 'name': 'Stepper', 'builds': {here: 'bin/stepper', second: 'bin/stepper'}}))
+        put(stepper / 'bin' / 'stepper', 'not really a program')
+        run(tool, 'app', temp / 'publisher.key', second, stepper)
+        run(tool, 'app', temp / 'publisher.key', here, stepper)
+        for platform in (second, here):  # a package for each device: each finds its platform's signature beside the folder
+            with_app = temp / f'with-app-{platform}.olib'
+            run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{platform}={stepper}', with_app)
+            lines = run(tool, 'verify', with_app).stdout.splitlines()
+            check(f'app com.example.stepper 1.0.0 {platform} {keys["publisher"][0]}' in lines, 'an app part is packed, signed and read back: ' + json.dumps(lines))
+        refused(with_app, 'apps are not installed yet', 'a package carrying an app is refused until apps install')
 
         tampered = temp / 'tampered.olib'
         package(tampered)
