@@ -31,8 +31,8 @@ set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-
 set_tests_properties(control-plugin-check-rust-effect PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*gain.json is valid")
 set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-instrument PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
 # Layouts per plugin id (#699): the gain example in a bundle with its layout in Layouts/org.oscairn.example.gain/ is
-# checked against that file and not the plain Layouts/ one (which is not a layout); a folder there whose name cannot be
-# a plugin id is refused.
+# checked against that file and not the plain Layouts/ one (which is not a layout), its widgets/ folders taken as
+# RFC 0051's and never as a plugin id; a folder there whose name cannot be a plugin id is refused.
 foreach(kind own hostile)
     set(out "${CMAKE_CURRENT_BINARY_DIR}/layout-bundle-${kind}")
     add_test(NAME control-plugin-check-layouts-${kind}-setup COMMAND ${CMAKE_COMMAND} -DBUILD=${sdk_example_gain}
@@ -42,5 +42,5 @@ foreach(kind own hostile)
     set_tests_properties(control-plugin-check-layouts-${kind} PROPERTIES FIXTURES_REQUIRED layout-bundle-${kind} TIMEOUT 60)
 endforeach()
 set_tests_properties(control-plugin-check-layouts-own PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*Layouts.org.oscairn.example.gain.gain.json is valid"
-    FAIL_REGULAR_EXPRESSION "FAIL")
+    FAIL_REGULAR_EXPRESSION "FAIL;widgets names a plugin id")
 set_tests_properties(control-plugin-check-layouts-hostile PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout folder .*Layouts.org example: not a plugin id")
