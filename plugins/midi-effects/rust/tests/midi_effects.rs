@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The Rust midi-effects plugins through their CLAP callbacks: metadata and parameter texts, transpose and delay
 //! behaviour, saved states (including the C++ build's OMFX bytes), hostile inputs and allocation-free processing.
 use oscairn_midi_effects::{clap_entry, Processor};
@@ -18,10 +18,19 @@ use oscairn_plugin::clap_sys::version::clap_version;
 use oscairn_plugin::CLAP_VERSION;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::mem::size_of;
 use std::ptr::{self, null, null_mut};
 
+unsafe extern "C" {
+    fn snprintf(s: *mut c_char, n: usize, format: *const c_char, ...) -> c_int;
+}
+
+fn expected_text(format: &CStr, value: f64, capacity: usize) -> Vec<c_char> {
+    let mut buf = vec![0x7f as c_char; capacity];
+    unsafe { snprintf(buf.as_mut_ptr(), buf.len(), format.as_ptr(), value) };
+    buf
+}
 struct Counting;
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -385,12 +394,15 @@ fn check_transpose_metadata<const D: bool>(p: &TestPlugin) {
     assert_eq!(pi.default_value, 0.0);
     assert_eq!(unsafe { CStr::from_ptr(pi.name.as_ptr()) }, c"Transpose");
     assert!(params.text_to_value.is_none());
-    let mut buf = [0x7fi8; 32];
+    let mut buf = [0x7f as c_char; 32];
     unsafe {
         assert!((params.value_to_text.unwrap())(p.plugin(), 1, 5.0, buf.as_mut_ptr(), buf.len() as u32));
         assert_eq!(CStr::from_ptr(buf.as_ptr()), c"+5 st");
-        assert!((params.value_to_text.unwrap())(p.plugin(), 1, f64::NAN, buf.as_mut_ptr(), buf.len() as u32));
-        assert_eq!(CStr::from_ptr(buf.as_ptr()), c"nan st");
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -48.0, 48.0] {
+            buf.fill(0x7f as c_char);
+            assert!((params.value_to_text.unwrap())(p.plugin(), 1, v, buf.as_mut_ptr(), buf.len() as u32));
+            assert_eq!(&buf[..], expected_text(c"%+.0f st", v, buf.len()).as_slice());
+        }
     }
     let _ = D;
 }
@@ -410,10 +422,15 @@ fn check_delay_metadata<const D: bool>(p: &TestPlugin) {
     assert_eq!(pi.max_value, 2000.0);
     assert_eq!(pi.default_value, 250.0);
     assert_eq!(unsafe { CStr::from_ptr(pi.name.as_ptr()) }, c"Delay (ms)");
-    let mut buf = [0x7fi8; 32];
+    let mut buf = [0x7f as c_char; 32];
     unsafe {
         assert!((params.value_to_text.unwrap())(p.plugin(), 1, 250.0, buf.as_mut_ptr(), buf.len() as u32));
         assert_eq!(CStr::from_ptr(buf.as_ptr()), c"250 ms");
+        for v in [0.0, 2000.0, 12.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            buf.fill(0x7f as c_char);
+            assert!((params.value_to_text.unwrap())(p.plugin(), 1, v, buf.as_mut_ptr(), buf.len() as u32));
+            assert_eq!(&buf[..], expected_text(c"%.0f ms", v, buf.len()).as_slice());
+        }
     }
     let _ = D;
 }
@@ -693,6 +710,72 @@ fn processing_allocates_nothing() {
         let allocs = ALLOCATIONS.with(Cell::get);
         assert_eq!(allocs, 0, "allocations in {} mode: {allocs}", if delay { "delay" } else { "transpose" });
     }
+}
+
+#[test]
+fn sustain_threshold_64_and_poly_pressure_key_match_the_cpp_plugin() {
+    let t: TestPlugin = TestPlugin::new_direct::<false>();
+    assert!(t.activate(48000.0));
+    // Sustain value exactly 64 holds the release; 63 releases it.
+    let out = run(&t, 64, &[midi(0, [0x90, 60, 100]), midi(0, [0xb0, 64, 64]), midi(0, [0x80, 60, 0]), midi(0, [0xb0, 64, 63])]);
+    let types: Vec<u16> = out.events.iter().map(|e| e.raw.header().type_).collect();
+    assert_eq!(types, vec![CLAP_EVENT_NOTE_ON, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_END]);
+    // Two keys on one channel: poly pressure 0xa0 addresses only the key it names.
+    let t: TestPlugin = TestPlugin::new_direct::<false>();
+    assert!(t.activate(48000.0));
+    let out = run(&t, 64, &[midi(0, [0x90, 60, 100]), midi(0, [0x90, 64, 100]), midi(0, [0xa0, 60, 64]), midi(0, [0x80, 60, 0]), midi(0, [0x80, 64, 0])]);
+    let expressions: Vec<_> = out.events.iter().filter(|e| e.raw.header().type_ == CLAP_EVENT_NOTE_EXPRESSION).collect();
+    assert_eq!(expressions.len(), 1);
+    let e = expressions[0].raw.expression();
+    assert_eq!(e.note_id, 0); // the first voice is key 60; key 64 is voice 1
+    assert_eq!(e.key, 60);
+    assert_eq!(e.value, 64.0 / 127.0);
+    // The delay mode's 0 ms queue path keeps the same sustain and key rules.
+    let d: TestPlugin = TestPlugin::new_direct::<true>();
+    assert!(d.activate(48000.0));
+    let out = run(&d, 64, &[param(0, 0.0), midi(0, [0x90, 60, 100]), midi(0, [0xb0, 64, 64]), midi(0, [0x80, 60, 0]), midi(0, [0xb0, 64, 63])]);
+    let types: Vec<u16> = out.events.iter().map(|e| e.raw.header().type_).collect();
+    assert_eq!(types, vec![CLAP_EVENT_NOTE_ON, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_END]);
+    let out = run(&d, 64, &[midi(0, [0x90, 60, 100]), midi(0, [0x90, 64, 100]), midi(0, [0xa0, 60, 64]), midi(0, [0x80, 60, 0]), midi(0, [0x80, 64, 0])]);
+    let expressions: Vec<_> = out.events.iter().filter(|e| e.raw.header().type_ == CLAP_EVENT_NOTE_EXPRESSION).collect();
+    assert_eq!(expressions.len(), 1);
+    assert_eq!(expressions[0].raw.expression().key, 60);
+}
+
+#[test]
+fn delay_changes_wait_for_held_and_queued_notes() {
+    let p: TestPlugin = TestPlugin::new_direct::<true>();
+    assert!(p.activate(48000.0));
+    // Block 0: 5 ms applies while idle; the note is then held and queued. A change to 100 ms while the
+    // stream is busy must not apply, so the release and the next note keep 5 ms (240 samples).
+    let out = run(&p, 64, &[param(0, 5.0), note_on(0, 60), param(1, 100.0), note_off(2, 60), note_on(3, 62)]);
+    assert!(out.events.is_empty());
+    // Block 1 starts at sample 64; its note-off is scheduled at 64 + 0 + 240 = 304.
+    let out = run(&p, 64, &[note_off(0, 62)]);
+    assert!(out.events.is_empty());
+    let mut events = Vec::new();
+    for block in 2..12u64 {
+        let r = run(&p, 64, &[]);
+        for e in r.events {
+            let h = e.raw.header();
+            events.push((block * 64 + u64::from(h.time), h.type_));
+        }
+    }
+    assert_eq!(
+        events,
+        vec![
+            (240, CLAP_EVENT_NOTE_ON),
+            (242, CLAP_EVENT_NOTE_OFF),
+            (242, CLAP_EVENT_NOTE_END),
+            (243, CLAP_EVENT_NOTE_ON),
+            (304, CLAP_EVENT_NOTE_OFF),
+            (304, CLAP_EVENT_NOTE_END),
+        ]
+    );
+    // After block 11 the clock is 768 and the stream is idle; a 10 ms change now applies to the next note.
+    let out = run(&p, 1024, &[param(0, 10.0), note_on(0, 64), note_off(0, 64)]);
+    let got: Vec<(u32, u16)> = out.events.iter().map(|e| (e.raw.header().time, e.raw.header().type_)).collect();
+    assert_eq!(got, vec![(480, CLAP_EVENT_NOTE_ON), (480, CLAP_EVENT_NOTE_OFF), (480, CLAP_EVENT_NOTE_END)]);
 }
 
 #[test]

@@ -39,14 +39,26 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
     set(midi_effects_rust_transpose "${midi_effects_rust_dir_out}/oscairn-transpose-rust.clap")
     set(midi_effects_rust_delay "${midi_effects_rust_dir_out}/oscairn-midi-delay-rust.clap")
     set(midi_effects_rust_lib "${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_midi_effects${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    add_custom_target(oscairn_midi_effects_rust ALL
-        ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${midi_effects_rust_target}/transpose"
+    set(midi_effects_rust_sources
+        "${midi_effects_rust_dir}/Cargo.toml"
+        "${midi_effects_rust_dir}/Cargo.lock"
+        "${midi_effects_rust_dir}/rust-toolchain.toml"
+        "${midi_effects_rust_dir}/src/lib.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/Cargo.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/lib.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/ffi.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/state.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/rust/oscairn-plugin/src/testing.rs")
+    add_custom_command(
+        OUTPUT "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}"
+        COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${midi_effects_rust_target}/transpose"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${midi_effects_rust_dir_out}"
         COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/transpose/release/${midi_effects_rust_lib}" "${midi_effects_rust_transpose}"
         COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --features delay --target-dir "${midi_effects_rust_target}/delay"
         COMMAND ${CMAKE_COMMAND} -E copy "${midi_effects_rust_target}/delay/release/${midi_effects_rust_lib}" "${midi_effects_rust_delay}"
-        BYPRODUCTS "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}"
+        DEPENDS ${midi_effects_rust_sources}
         WORKING_DIRECTORY "${midi_effects_rust_dir}" COMMENT "cargo build the Rust midi-effects plugins" VERBATIM)
+    add_custom_target(oscairn_midi_effects_rust ALL DEPENDS "${midi_effects_rust_transpose}" "${midi_effects_rust_delay}")
     add_test(NAME rust-midi-effects-cargo COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline
         --target-dir "${midi_effects_rust_target}/test" WORKING_DIRECTORY "${midi_effects_rust_dir}")
     add_test(NAME rust-midi-effects-cargo-delay COMMAND ${midi_effects_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline

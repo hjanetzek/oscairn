@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Port of `plugins/midi-effects/midi_effect.cpp` (Oscairn Transpose and Oscairn MIDI Delay) onto the Rust plugin
 //! SDK's CLAP bindings. The C++ source is the specification; every state transition, bound and byte format here
 //! follows it function by function.
@@ -20,6 +20,7 @@ use oscairn_plugin::clap_sys::plugin_features::CLAP_PLUGIN_FEATURE_NOTE_EFFECT;
 use oscairn_plugin::clap_sys::process::*;
 use oscairn_plugin::clap_sys::stream::*;
 use oscairn_plugin::{Param, CLAP_VERSION};
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::mem::size_of;
 use std::ptr::{self, null, null_mut};
@@ -119,10 +120,10 @@ impl Packet {
 const VOICES: usize = 128;
 const QUEUE: usize = 1024;
 
-/// One plugin instance. The layout and the state fields mirror `Processor` in `midi_effect.cpp`.
-pub struct Processor<const DELAYED: bool> {
-    pub api: clap_plugin,
-    value: AtomicI32,
+/// State the audio thread mutates. Main-thread calls touch only the atomics on `Processor`, so a shared
+/// `&Processor` never aliases this state; `process` (and `activate`, which CLAP serializes against
+/// processing) takes a `&mut Audio` out of the `UnsafeCell`.
+struct Audio {
     rate: f64,
     voices: [Voice; VOICES],
     queue: [Packet; QUEUE],
@@ -132,9 +133,34 @@ pub struct Processor<const DELAYED: bool> {
     order: u64,
     delay: u64,
     next_id: i32,
-    panic: AtomicBool,
     playing: bool,
     transport_seen: bool,
+}
+
+impl Audio {
+    const fn new() -> Self {
+        Audio {
+            rate: 48000.0,
+            voices: [EMPTY_VOICE; VOICES],
+            queue: [Packet::EMPTY; QUEUE],
+            queued: 0,
+            pedal: [false; 16],
+            clock: 0,
+            order: 0,
+            delay: 0,
+            next_id: 0,
+            playing: false,
+            transport_seen: false,
+        }
+    }
+}
+
+/// One plugin instance. The layout and the state fields mirror `Processor` in `midi_effect.cpp`.
+pub struct Processor<const DELAYED: bool> {
+    pub api: clap_plugin,
+    value: AtomicI32,
+    panic: AtomicBool,
+    audio: UnsafeCell<Audio>,
 }
 
 fn read_header(p: *const clap_event_header) -> clap_event_header {
@@ -160,72 +186,7 @@ fn copy_str(s: &str, to: &mut [c_char]) {
     }
 }
 
-impl<const DELAYED: bool> Processor<DELAYED> {
-    pub fn new() -> Self {
-        Processor {
-            api: clap_plugin {
-                desc: descriptor::<DELAYED>(),
-                plugin_data: null_mut(),
-                init: Some(plugin_init::<DELAYED>),
-                destroy: Some(plugin_destroy::<DELAYED>),
-                activate: Some(plugin_activate::<DELAYED>),
-                deactivate: Some(plugin_deactivate::<DELAYED>),
-                start_processing: Some(plugin_start_processing),
-                stop_processing: Some(plugin_stop_processing),
-                reset: Some(plugin_reset::<DELAYED>),
-                process: Some(plugin_process::<DELAYED>),
-                get_extension: Some(plugin_get_extension::<DELAYED>),
-                on_main_thread: Some(plugin_on_main_thread),
-            },
-            value: AtomicI32::new(spec::<DELAYED>().default),
-            rate: 48000.0,
-            voices: [EMPTY_VOICE; VOICES],
-            queue: [Packet::EMPTY; QUEUE],
-            queued: 0,
-            pedal: [false; 16],
-            clock: 0,
-            order: 0,
-            delay: 0,
-            next_id: 0,
-            panic: AtomicBool::new(false),
-            playing: false,
-            transport_seen: false,
-        }
-    }
-
-    pub fn activate(&mut self, rate: f64) -> bool {
-        self.rate = rate;
-        rate.is_finite() && rate > 0.0
-    }
-
-    pub fn deactivate(&self) {
-        self.panic.store(true, Relaxed);
-    }
-
-    pub fn reset(&self) {
-        self.panic.store(true, Relaxed);
-    }
-
-    pub fn value(&self) -> i32 {
-        self.value.load(Relaxed)
-    }
-
-    pub fn state_bytes(&self) -> [u8; 8] {
-        let s = spec::<DELAYED>();
-        let v = (self.value.load(Relaxed) - s.min) as u32;
-        [b'O', b'M', b'F', b'X', 1, u8::from(DELAYED), (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]
-    }
-
-    pub fn load_state_bytes(&self, data: &[u8; 8]) -> bool {
-        let s = spec::<DELAYED>();
-        let v = s.min + i32::from(data[6]) + (i32::from(data[7]) << 8);
-        if &data[0..4] != b"OMFX" || data[4] != 1 || data[5] != u8::from(DELAYED) || v > s.max {
-            return false;
-        }
-        self.value.store(v, Relaxed);
-        true
-    }
-
+impl Audio {
     fn less(a: &Packet, b: &Packet) -> bool {
         a.due < b.due || (a.due == b.due && a.order < b.order)
     }
@@ -275,7 +236,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
         Some(self.queue[last])
     }
 
-    fn send_ptr(&mut self, out: *const clap_output_events, event: *const u8, time: u32) -> bool {
+    fn send_ptr(&mut self, panic: &AtomicBool, out: *const clap_output_events, event: *const u8, time: u32) -> bool {
         if event.is_null() {
             return false;
         }
@@ -296,20 +257,20 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             unsafe { (*out).try_push.map_or(false, |f| f(out, p.bytes.as_ptr().cast::<clap_event_header>())) }
         };
         if !pushed {
-            self.panic.store(true, Relaxed);
+            panic.store(true, Relaxed);
             false
         } else {
             true
         }
     }
 
-    fn send_typed<T>(&mut self, out: *const clap_output_events, event: &T, time: u32) -> bool {
-        self.send_ptr(out, (event as *const T).cast::<u8>(), time)
+    fn send_typed<T>(&mut self, panic: &AtomicBool, out: *const clap_output_events, event: &T, time: u32) -> bool {
+        self.send_ptr(panic, out, (event as *const T).cast::<u8>(), time)
     }
 
-    fn schedule_ptr(&mut self, event: *const u8, due: u64, voice: i32) -> bool {
+    fn schedule_ptr(&mut self, panic: &AtomicBool, event: *const u8, due: u64, voice: i32) -> bool {
         if self.queued == QUEUE {
-            self.panic.store(true, Relaxed);
+            panic.store(true, Relaxed);
             return false;
         }
         // SAFETY: the event pointer heads a CLAP event whose first field is the header size.
@@ -330,18 +291,18 @@ impl<const DELAYED: bool> Processor<DELAYED> {
         true
     }
 
-    fn schedule_typed<T>(&mut self, event: &T, due: u64, voice: i32) -> bool {
-        self.schedule_ptr((event as *const T).cast::<u8>(), due, voice)
+    fn schedule_typed<T>(&mut self, panic: &AtomicBool, event: &T, due: u64, voice: i32) -> bool {
+        self.schedule_ptr(panic, (event as *const T).cast::<u8>(), due, voice)
     }
 
     fn matches(v: &Voice, note: i32, channel: i16, key: i16) -> bool {
         v.used && (note < 0 || note == v.input.note_id) && (channel < 0 || channel == v.input.channel) && (key < 0 || key == v.input.key)
     }
 
-    fn end(&mut self, i: usize, time: u32, out: *const clap_output_events) {
+    fn end(&mut self, panic: &AtomicBool, i: usize, time: u32, out: *const clap_output_events) {
         let mut e = self.voices[i].input;
         e.header.type_ = CLAP_EVENT_NOTE_END;
-        self.send_typed(out, &e, time);
+        self.send_typed(panic, out, &e, time);
         self.voices[i].used = false;
         let mut write = 0usize;
         for read in 0..self.queued {
@@ -361,14 +322,14 @@ impl<const DELAYED: bool> Processor<DELAYED> {
         }
     }
 
-    fn recover(&mut self, time: u32, out: *const clap_output_events) {
+    fn recover(&mut self, panic: &AtomicBool, time: u32, out: *const clap_output_events) {
         self.queued = 0;
         for v in self.voices.iter_mut() {
             v.used = false;
         }
         self.pedal = [false; 16];
         self.next_id = 0;
-        self.panic.store(false, Relaxed);
+        panic.store(false, Relaxed);
         let mut e: clap_event_note = unsafe { std::mem::zeroed() };
         e.header =
             clap_event_header { size: size_of::<clap_event_note>() as u32, time, space_id: CLAP_CORE_EVENT_SPACE_ID, type_: CLAP_EVENT_NOTE_CHOKE, flags: 0 };
@@ -376,9 +337,9 @@ impl<const DELAYED: bool> Processor<DELAYED> {
         e.channel = -1;
         e.key = -1;
         e.port_index = 0;
-        self.send_typed(out, &e, time);
+        self.send_typed(panic, out, &e, time);
         e.header.type_ = CLAP_EVENT_NOTE_END;
-        self.send_typed(out, &e, time);
+        self.send_typed(panic, out, &e, time);
         for channel in 0u8..16 {
             let mut m: clap_event_midi = unsafe { std::mem::zeroed() };
             m.header =
@@ -386,11 +347,19 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             m.port_index = 0;
             m.data[0] = 0xb0 | channel;
             m.data[1] = 64;
-            self.send_typed(out, &m, time);
+            self.send_typed(panic, out, &m, time);
         }
     }
 
-    fn note(&mut self, mut event: clap_event_note, time: u32, out: *const clap_output_events, midi: bool) {
+    fn note<const DELAYED: bool>(
+        &mut self,
+        value: &AtomicI32,
+        panic: &AtomicBool,
+        mut event: clap_event_note,
+        time: u32,
+        out: *const clap_output_events,
+        midi: bool,
+    ) {
         if event.port_index < -1
             || event.port_index > 0
             || event.channel < -1
@@ -405,10 +374,10 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             if event.channel < 0 || event.key < 0 {
                 return;
             }
-            let key = i32::from(event.key) + if DELAYED { 0 } else { self.value.load(Relaxed) };
+            let key = i32::from(event.key) + if DELAYED { 0 } else { value.load(Relaxed) };
             if !(0..=127).contains(&key) {
                 event.header.type_ = CLAP_EVENT_NOTE_END;
-                self.send_typed(out, &event, time);
+                self.send_typed(panic, out, &event, time);
                 return;
             }
             let mut free = None;
@@ -419,11 +388,11 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                 }
             }
             let Some(i) = free else {
-                self.panic.store(true, Relaxed);
+                panic.store(true, Relaxed);
                 return;
             };
             if self.next_id == i32::MAX {
-                self.panic.store(true, Relaxed);
+                panic.store(true, Relaxed);
                 return;
             }
             let output_id = self.next_id;
@@ -432,7 +401,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             event.key = key as i16;
             event.note_id = output_id;
             let due = self.clock.wrapping_add(u64::from(time)).wrapping_add(self.delay);
-            self.schedule_typed(&event, due, i as i32);
+            self.schedule_typed(panic, &event, due, i as i32);
             return;
         }
         let mut oldest: i32 = -1;
@@ -458,18 +427,18 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             e.note_id = v.output_id;
             if event.header.type_ == CLAP_EVENT_NOTE_CHOKE {
                 if v.started {
-                    self.send_typed(out, &e, time);
+                    self.send_typed(panic, out, &e, time);
                 }
-                self.end(i, time, out);
+                self.end(panic, i, time, out);
             } else if v.held {
                 self.voices[i].held = false;
                 let due = self.clock.wrapping_add(u64::from(time)).wrapping_add(self.delay);
-                self.schedule_typed(&e, due, i as i32);
+                self.schedule_typed(panic, &e, due, i as i32);
             }
         }
     }
 
-    fn expression(&mut self, event: clap_event_note_expression, time: u32) {
+    fn expression(&mut self, panic: &AtomicBool, event: clap_event_note_expression, time: u32) {
         if event.port_index > 0 {
             return;
         }
@@ -482,29 +451,12 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                 e.channel = v.input.channel;
                 e.note_id = v.output_id;
                 let due = self.clock.wrapping_add(u64::from(time)).wrapping_add(self.delay);
-                self.schedule_typed(&e, due, i as i32);
+                self.schedule_typed(panic, &e, due, i as i32);
             }
         }
     }
 
-    fn parameter(&self, h: *const clap_event_header) {
-        if h.is_null() {
-            return;
-        }
-        let header = read_header(h);
-        if header.space_id != CLAP_CORE_EVENT_SPACE_ID || header.type_ != CLAP_EVENT_PARAM_VALUE || header.size as usize != size_of::<clap_event_param_value>()
-        {
-            return;
-        }
-        let e: clap_event_param_value = copy_event_bytes(h);
-        if e.param_id == 1 && e.note_id < 0 && e.key < 0 && e.value.is_finite() {
-            let s = spec::<DELAYED>();
-            let v = e.value.clamp(f64::from(s.min), f64::from(s.max)) as i32;
-            self.value.store(v.clamp(s.min, s.max), Relaxed);
-        }
-    }
-
-    fn input(&mut self, h: *const clap_event_header, time: u32, out: *const clap_output_events) {
+    fn input<const DELAYED: bool>(&mut self, value: &AtomicI32, panic: &AtomicBool, h: *const clap_event_header, time: u32, out: *const clap_output_events) {
         if h.is_null() {
             return;
         }
@@ -513,17 +465,17 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             return;
         }
         match header.type_ {
-            CLAP_EVENT_PARAM_VALUE => self.parameter(h),
+            CLAP_EVENT_PARAM_VALUE => parameter::<DELAYED>(value, h),
             CLAP_EVENT_NOTE_ON | CLAP_EVENT_NOTE_OFF | CLAP_EVENT_NOTE_CHOKE => {
                 if header.size as usize == size_of::<clap_event_note>() {
                     let e: clap_event_note = copy_event_bytes(h);
-                    self.note(e, time, out, false);
+                    self.note::<DELAYED>(value, panic, e, time, out, false);
                 }
             }
             CLAP_EVENT_NOTE_EXPRESSION => {
                 if header.size as usize == size_of::<clap_event_note_expression>() {
                     let e: clap_event_note_expression = copy_event_bytes(h);
-                    self.expression(e, time);
+                    self.expression(panic, e, time);
                 }
             }
             CLAP_EVENT_MIDI => {
@@ -552,7 +504,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                     e.channel = channel;
                     e.key = if kind == 0xb0 { -1 } else { i16::from(m.data[1]) };
                     e.velocity = f64::from(m.data[2]) / 127.0;
-                    self.note(e, time, out, kind != 0xb0);
+                    self.note::<DELAYED>(value, panic, e, time, out, kind != 0xb0);
                 } else if kind == 0xa0 || kind == 0xd0 {
                     let mut e: clap_event_note_expression = unsafe { std::mem::zeroed() };
                     e.header = clap_event_header {
@@ -567,21 +519,21 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                     e.channel = channel;
                     e.key = if kind == 0xa0 { i16::from(m.data[1]) } else { -1 };
                     e.value = f64::from(if kind == 0xa0 { m.data[2] } else { m.data[1] }) / 127.0;
-                    self.expression(e, time);
+                    self.expression(panic, e, time);
                 } else {
                     let due = self.clock.wrapping_add(u64::from(time)).wrapping_add(self.delay);
-                    self.schedule_ptr(h.cast::<u8>(), due, -1);
+                    self.schedule_ptr(panic, h.cast::<u8>(), due, -1);
                 }
             }
             _ => {}
         }
     }
 
-    fn deliver(&mut self, time: u32, out: *const clap_output_events) {
+    fn deliver(&mut self, panic: &AtomicBool, time: u32, out: *const clap_output_events) {
         let now = self.clock.wrapping_add(u64::from(time));
-        while self.queued > 0 && self.queue[0].due <= now && !self.panic.load(Relaxed) {
+        while self.queued > 0 && self.queue[0].due <= now && !panic.load(Relaxed) {
             let Some(p) = self.pop_min() else { break };
-            if !self.send_ptr(out, p.bytes.as_ptr(), time) {
+            if !self.send_ptr(panic, out, p.bytes.as_ptr(), time) {
                 return;
             }
             let header = read_header(p.bytes.as_ptr().cast::<clap_event_header>());
@@ -597,7 +549,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                     self.voices[vi].off_delivered = true;
                     let channel = self.voices[vi].input.channel;
                     if channel >= 0 && (channel as usize) < 16 && !self.pedal[channel as usize] {
-                        self.end(vi, time, out);
+                        self.end(panic, vi, time, out);
                     }
                 }
             } else if header.type_ == CLAP_EVENT_MIDI {
@@ -608,7 +560,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                     if !self.pedal[c] {
                         for i in 0..VOICES {
                             if self.voices[i].used && self.voices[i].off_delivered && self.voices[i].input.channel as usize == c {
-                                self.end(i, time, out);
+                                self.end(panic, i, time, out);
                             }
                         }
                     }
@@ -616,21 +568,100 @@ impl<const DELAYED: bool> Processor<DELAYED> {
             }
         }
     }
+}
 
-    pub fn process(&mut self, b: &clap_process) -> clap_process_status {
+fn parameter<const DELAYED: bool>(value: &AtomicI32, h: *const clap_event_header) {
+    if h.is_null() {
+        return;
+    }
+    let header = read_header(h);
+    if header.space_id != CLAP_CORE_EVENT_SPACE_ID || header.type_ != CLAP_EVENT_PARAM_VALUE || header.size as usize != size_of::<clap_event_param_value>() {
+        return;
+    }
+    let e: clap_event_param_value = copy_event_bytes(h);
+    if e.param_id == 1 && e.note_id < 0 && e.key < 0 && e.value.is_finite() {
+        let s = spec::<DELAYED>();
+        let v = e.value.clamp(f64::from(s.min), f64::from(s.max)) as i32;
+        value.store(v.clamp(s.min, s.max), Relaxed);
+    }
+}
+
+impl<const DELAYED: bool> Processor<DELAYED> {
+    pub fn new() -> Self {
+        Processor {
+            api: clap_plugin {
+                desc: descriptor::<DELAYED>(),
+                plugin_data: null_mut(),
+                init: Some(plugin_init::<DELAYED>),
+                destroy: Some(plugin_destroy::<DELAYED>),
+                activate: Some(plugin_activate::<DELAYED>),
+                deactivate: Some(plugin_deactivate::<DELAYED>),
+                start_processing: Some(plugin_start_processing),
+                stop_processing: Some(plugin_stop_processing),
+                reset: Some(plugin_reset::<DELAYED>),
+                process: Some(plugin_process::<DELAYED>),
+                get_extension: Some(plugin_get_extension::<DELAYED>),
+                on_main_thread: Some(plugin_on_main_thread),
+            },
+            value: AtomicI32::new(spec::<DELAYED>().default),
+            panic: AtomicBool::new(false),
+            audio: UnsafeCell::new(Audio::new()),
+        }
+    }
+
+    pub fn activate(&self, rate: f64) -> bool {
+        // SAFETY: CLAP serializes activate against process; no `&mut Audio` is live here.
+        unsafe {
+            (*self.audio.get()).rate = rate;
+        }
+        rate.is_finite() && rate > 0.0
+    }
+
+    pub fn deactivate(&self) {
+        self.panic.store(true, Relaxed);
+    }
+
+    pub fn reset(&self) {
+        self.panic.store(true, Relaxed);
+    }
+
+    pub fn value(&self) -> i32 {
+        self.value.load(Relaxed)
+    }
+
+    pub fn state_bytes(&self) -> [u8; 8] {
+        let s = spec::<DELAYED>();
+        let v = (self.value.load(Relaxed) - s.min) as u32;
+        [b'O', b'M', b'F', b'X', 1, u8::from(DELAYED), (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]
+    }
+
+    pub fn load_state_bytes(&self, data: &[u8; 8]) -> bool {
+        let s = spec::<DELAYED>();
+        let v = s.min + i32::from(data[6]) + (i32::from(data[7]) << 8);
+        if &data[0..4] != b"OMFX" || data[4] != 1 || data[5] != u8::from(DELAYED) || v > s.max {
+            return false;
+        }
+        self.value.store(v, Relaxed);
+        true
+    }
+
+    pub fn process(&self, b: &clap_process) -> clap_process_status {
         let out = b.out_events;
+        // SAFETY: CLAP calls process on one thread at a time; main-thread calls touch only `value` and
+        // `panic`, never the Audio behind this cell.
+        let audio = unsafe { &mut *self.audio.get() };
         if !b.transport.is_null() {
             // SAFETY: the host's transport for this block, or null checked above.
             let transport = unsafe { &*b.transport };
             let playing = transport.flags & CLAP_TRANSPORT_IS_PLAYING != 0;
-            if self.transport_seen && self.playing && !playing {
+            if audio.transport_seen && audio.playing && !playing {
                 self.panic.store(true, Relaxed);
             }
-            self.playing = playing;
-            self.transport_seen = true;
+            audio.playing = playing;
+            audio.transport_seen = true;
         }
         if self.panic.load(Relaxed) {
-            self.recover(0, out);
+            audio.recover(&self.panic, 0, out);
         }
         let in_events = b.in_events;
         let count = if in_events.is_null() {
@@ -641,7 +672,7 @@ impl<const DELAYED: bool> Processor<DELAYED> {
         };
         let mut event: u32 = 0;
         for frame in 0..b.frames_count {
-            self.deliver(frame, out);
+            audio.deliver(&self.panic, frame, out);
             while event < count {
                 let h = if in_events.is_null() {
                     null()
@@ -658,29 +689,29 @@ impl<const DELAYED: bool> Processor<DELAYED> {
                     break;
                 }
                 // Delay changes wait for an idle stream so releases/controllers cannot overtake notes.
-                if self.queued == 0 && self.voices.iter().all(|v| !v.used) {
-                    self.delay = if DELAYED {
+                if audio.queued == 0 && audio.voices.iter().all(|v| !v.used) {
+                    audio.delay = if DELAYED {
                         // The reference rounds with std::llround (half away from zero) and casts the signed result
                         // to uint64_t; round() plus an i64 cast matches that for every activated sample rate.
-                        let samples = (self.value.load(Relaxed) as f64 * self.rate) / 1000.0;
+                        let samples = (self.value.load(Relaxed) as f64 * audio.rate) / 1000.0;
                         (samples.round() as i64) as u64
                     } else {
                         0
                     };
                 }
-                self.input(h, frame, out);
+                audio.input::<DELAYED>(&self.value, &self.panic, h, frame, out);
                 event += 1;
                 if self.panic.load(Relaxed) {
                     break;
                 }
-                self.deliver(frame, out);
+                audio.deliver(&self.panic, frame, out);
             }
             if self.panic.load(Relaxed) {
-                self.recover(frame, out);
+                audio.recover(&self.panic, frame, out);
                 break;
             }
         }
-        self.clock = self.clock.wrapping_add(u64::from(b.frames_count));
+        audio.clock = audio.clock.wrapping_add(u64::from(b.frames_count));
         CLAP_PROCESS_CONTINUE
     }
 }
@@ -755,7 +786,7 @@ unsafe extern "C" fn plugin_activate<const DELAYED: bool>(p: *const clap_plugin,
         return false;
     }
     // SAFETY: plugin_data points at the Box<Processor<DELAYED>> until destroy.
-    unsafe { &mut *data.cast::<Processor<DELAYED>>() }.activate(rate)
+    unsafe { &*data.cast::<Processor<DELAYED>>() }.activate(rate)
 }
 
 unsafe extern "C" fn plugin_deactivate<const DELAYED: bool>(p: *const clap_plugin) {
@@ -797,7 +828,7 @@ unsafe extern "C" fn plugin_process<const DELAYED: bool>(p: *const clap_plugin, 
         return CLAP_PROCESS_CONTINUE;
     }
     // SAFETY: plugin_data points at the live Processor; CLAP calls process on one thread at a time.
-    let proc = unsafe { &mut *data.cast::<Processor<DELAYED>>() };
+    let proc = unsafe { &*data.cast::<Processor<DELAYED>>() };
     // SAFETY: the host's process structure for this call.
     proc.process(unsafe { &*b })
 }
@@ -901,7 +932,7 @@ unsafe extern "C" fn params_flush<const DELAYED: bool>(p: *const clap_plugin, in
     let mut i: u32 = 0;
     while i < unsafe { size(input) } {
         let h = unsafe { (*input).get.map_or(null(), |get| get(input, i)) };
-        proc.parameter(h);
+        parameter::<DELAYED>(&proc.value, h);
         i += 1;
     }
 }
