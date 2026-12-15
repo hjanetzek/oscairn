@@ -17,6 +17,7 @@
 namespace oscairn::files {
 // packages.cpp: repositories.json, the revocation lists kept beside each repository's index, and withdrawals.
 struct Known { std::map<std::string,std::map<std::string,uint64_t>> seen; std::map<std::string,uint64_t> unkeyed; std::vector<Control::Repository> added; std::map<std::string,bool> enabled; };
+constexpr size_t maxAdded=256; // the repositories a user may add, and repositories.json's that are read
 Known readKnown();
 void writeKnown(const Known& k);
 void see(const std::string& rootKey,const std::string& repository,uint64_t serial,const std::vector<std::string>& trusted);

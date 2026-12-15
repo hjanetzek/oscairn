@@ -174,6 +174,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_graph_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
