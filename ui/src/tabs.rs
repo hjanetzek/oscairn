@@ -30,6 +30,26 @@ pub struct Page {
     /// The page's tabs were the indexes of one view: they are not tabs, the view shows its siblings as a master and
     /// a detail (`Model::fold_indexed`), and these are what its indexes were called.
     pub indexed: Option<Indexed>,
+    /// A third level (a layout file's nested pages, RFC 0051 step 3): the second level's names, each with the range of
+    /// `tabs` under it (one tab, of its own name, for an entry of elements). Empty: `tabs` are the second level.
+    pub groups: Vec<(String, std::ops::Range<usize>)>,
+}
+
+impl Page {
+    /// The second level's names: the groups' where there is a third level, else the tabs'.
+    pub fn second(&self) -> Vec<String> {
+        if self.groups.is_empty() { self.tabs.clone() } else { self.groups.iter().map(|g| g.0.clone()).collect() }
+    }
+
+    /// The second level's entry a tab is under (the tab itself without a third level).
+    pub fn group_of(&self, tab: usize) -> usize {
+        if self.groups.is_empty() { tab } else { self.groups.iter().position(|g| g.1.contains(&tab)).unwrap_or(0) }
+    }
+
+    /// The tabs of the third level shown with `tab`: its group's, when there are two or more (else none).
+    pub fn third(&self, tab: usize) -> std::ops::Range<usize> {
+        self.groups.get(self.group_of(tab)).filter(|g| g.1.len() > 1).map_or(0..0, |g| g.1.clone())
+    }
 }
 
 /// The view a page's former tabs were the indexes of, and the tabs' names by index ("Operator 3" for 3).
@@ -124,7 +144,7 @@ impl Model {
                         }
                     })
                     .collect();
-                Page { name, tabs, params: placed, indexed: None }
+                Page { name, tabs, params: placed, indexed: None, groups: vec![] }
             })
             .collect();
         Model { pages }
@@ -201,7 +221,7 @@ impl Model {
                 })
                 .collect();
             if !params_on.is_empty() {
-                model.pages.push(Page { name, tabs: page_tabs, params: params_on, indexed: None });
+                model.pages.push(Page { name, tabs: page_tabs, params: params_on, indexed: None, groups: vec![] });
             }
         }
         model
@@ -347,7 +367,7 @@ mod tests {
     /// tab carrying its index, with an algorithm field for the view's overview).
     fn voices(params: &[Param], tabs: &[&str]) -> Model {
         let params_on: Vec<Placed> = params.iter().enumerate().map(|(i, _)| placed(i, Some(i), "")).collect();
-        Model { pages: vec![Page { name: "Voices".into(), tabs: tabs.iter().map(|t| t.to_string()).collect(), params: params_on, indexed: None }] }
+        Model { pages: vec![Page { name: "Voices".into(), tabs: tabs.iter().map(|t| t.to_string()).collect(), params: params_on, indexed: None, groups: vec![] }] }
     }
 
     /// The model folds the two tabs (each the whole of one view's parameters, named "N", carrying index N) into a
@@ -432,6 +452,7 @@ mod tests {
             tabs: vec!["A".into(), "B".into()],
             params: vec![placed(0, None, "h1"), placed(1, Some(0), "h1"), placed(2, Some(1), "h2"), placed(3, Some(0), "h2")],
             indexed: None,
+            groups: vec![],
         }] };
         assert_eq!(model.groups(0, Some(0)), vec![("h1".to_string(), vec![0, 1]), ("h2".to_string(), vec![3])]);
         assert_eq!(model.groups(0, Some(1)), vec![("h1".to_string(), vec![0]), ("h2".to_string(), vec![2])]);

@@ -130,9 +130,10 @@ request members.
 | `transport.set` | one or more of `playing` (boolean; `false`, whether or not it was playing, also sends every note effect of the Performance, a plugin whose notes feed another such as an arpeggiator, MIDI CC 123 on each channel: it stops and lets its notes ring out, its settings kept; [plugin porting](plugin-porting.md)), `tempo` (1..1000), `clockSource` (`"internal"` or `"midi"`), `clockOutputs` (up to 16 device rules choosing MIDI outputs, as for a part's `devices`, replacing the last; empty, the default, sends no clock), `ramp` (a gradual tempo change, with `tempo`: `seconds` or `beats` (one of them, not both) and optional `curve` (`"linear"`, `"exponential"` or `"s-curve"`; default `"linear"`); the tempo glides sample by sample and plugins see it through the CLAP transport's `tempo_inc`, and it is off with `"midi"` as the clock source) | `{"accepted":true}` |
 | `params.gesture` | `node`, `param`, `begin` (boolean) | `{"accepted":true}` |
 | `subscribe`, `unsubscribe` | `topics` (1..7 of `params.changed`, `transport`, `graph.changed`, `status`, `record`, `controllers`, `controls.changed`), optional `allChanges` boolean | `{"accepted":true}` |
-| `graph.get` | omitted or `{}` | staged topology, names/plugin metadata/ports (the plugin's `lanes`: its param-target lanes, each `{lane, name}`, [RFC 0002](rfcs/0002-param-target.md)), each node's `enabled`, `ringing` (switched off and still sounding out), `shared` (a node playing one sound of an instance other nodes share: `{engine, channel, bus}`, [below](#parts-sharing-one-instance); `null` otherwise) and `parameterRevision` (another whenever its plugin or that plugin's `params.list` info changes; counted on past the last an earlier engine reserved in the data folder, or from the clock if that is later, so never one an earlier engine gave, even after the clock goes back), connections, mappings, parts, wires (each with `enabled`), `revision`, `staged`, numeric `input`/`output` endpoints |
+| `graph.get` | omitted or `{}` | staged topology, names/plugin metadata/ports (the plugin's `lanes`: its param-target lanes, each `{lane, name}`, [RFC 0002](rfcs/0002-param-target.md)), each node's `enabled`, `offMode` (what it does when off: `bypassTrails`, `bypassNoTrails` or `silent`; `graph.offMode`), `ringing` (switched off and still sounding out), `shared` (a node playing one sound of an instance other nodes share: `{engine, channel, bus}`, [below](#parts-sharing-one-instance); `null` otherwise) and `parameterRevision` (another whenever its plugin or that plugin's `params.list` info changes; counted on past the last an earlier engine reserved in the data folder, or from the clock if that is later, so never one an earlier engine gave, even after the clock goes back), connections, mappings, parts, wires (each with `enabled`), `revision`, `staged`, numeric `input`/`output` endpoints |
 | `graph.role` | `node`, `role`: one of `insertion-a`, `insertion-b`, `part-eq`, `reverb`, `variation`, `master-effect`, `master-eq`, `arpeggiator` ([RFC 0016's node roles](rfcs/0016-effects-suite.md#where-the-effects-go)), or `null` for none; `graph.get` gives each node's `role` (or `null`). An edit, saved with the node | `{"accepted":true}`; an unknown role or node is refused |
-| `graph.enable` | `node`, `enabled`: switches a plugin off or on, as scenes do. Off, it takes no new notes and no sound: notes it holds play on until released, its sound rings out and then stops (`ringing` until then). In a part's chain, what reached it passes around it, so an effect off is bypassed. An edit, staged until commit | `{"accepted":true}` |
+| `graph.enable` | `node`, `enabled`: switches a plugin off or on, as scenes do. Off, it takes no new notes and no sound: notes it holds play on until released, its sound rings out and then stops (`ringing` until then). What it does with what reached it is its `offMode` (`graph.offMode`): by default what reached it passes around it in a series chain, so an effect off is bypassed, and nothing passes in a split lane, on a bus or send, or on a user wire branch. An edit, staged until commit | `{"accepted":true}` |
+| `graph.offMode` | `node`, `mode`: what the plugin does when off (issue 477), one of `bypassTrails` (what reached it passes around it, it gets silence as its input, and its tail rings out on top), `bypassNoTrails` (what reached it passes around and its output is cut at once, over a 5 ms fade) or `silent` (nothing passes and its tail rings out); `graph.get` gives each node's effective `offMode`, its own or the default where it is placed (`bypassTrails` in a series chain, `silent` in a split lane, on a bus or send, and on a user wire branch). Scenes switch a plugin off and on and leave the mode alone. An edit, staged until commit | `{"accepted":true}`; an unknown mode or node is refused |
 | `graph.add` | `path`, optional `name` and `pluginId` | numeric `node` |
 | `graph.remove` | `node`, optional `userWires` (`remove`, the default, or `reconnect`) | `{"accepted":true}` |
 | `graph.connect`, `graph.disconnect` | `kind` (`audio` or `notes`), `from`, `to`; optional explicit audio route fields below | `{"accepted":true}` |
@@ -744,24 +745,30 @@ it. The server relays; it never interprets an action. These methods exist only o
 transport (other transports answer "Method not found"), and are not in `session.hello`'s
 capabilities.
 
-- `apps.connect {app, permissions?}` makes a connection for the app named (1 to 128 letters,
-  digits, `.`, `-` and `_`) and answers `{app, connection}` with the other end of it as a descriptor riding
+- `apps.connect {app, permissions?}` makes a connection for the app named (its ID, by the
+  package rule: 1 to 64 letters, digits, `.`, `-` and `_`, beginning with a letter or digit and
+  not ending in `.`) and answers `{app, connection}` with the other end of it as a descriptor riding
   on the reply (`SCM_RIGHTS`); `LocalClient::takeDescriptor()` gives it, close-on-exec. The
   caller becomes the app's *host* (the shell), and the connection the app's *main* one, held to
   `permissions` (below; none when left out), which the shell takes from the app's manifest. On
   an app's own connection, `app` may be left out and may only name itself, and `permissions` is
   refused: the connection made then is the app's too (for its jobs), with its permissions, but
   not its main one. Up to 16 app connections, counted apart from
-  the 8 other clients. The server holds a copy of the end it hands over until the connection
+  the 8 other clients, and 4 of them for any one app. The server holds a copy of the end it hands over until the connection
   sends its first request, or for 5 seconds: one that never speaks is seen closed only then.
 - `apps.request {app?, action, argument?}` answers `{request}`. From an app it goes to its host
   (`app` not allowed: the host decides who answers); from a host it names the app, and goes to
   that app's newest main connection ("… is not connected" otherwise). The connection it is for
   gets `apps.requested {request, app, action, argument}`, `app` being the asker (empty for the
-  host).
+  host). What an app asks costs the app, never its host's connection: it has at most 16 requests
+  waiting for an answer, and what it relays to its host waits in the host's queue only to its
+  share, half the queue split among the host's apps (or one line when it has none waiting), and
+  never past three quarters of the queue in all; past that it is refused ("the host is not
+  reading") and the request did not go.
 - `apps.answer {request, result?}`: only the connection asked may answer, once; the asker gets
   `apps.answered {request, result}`. An empty result is a cancel. A request out to a
-  connection that closes is answered with a cancel.
+  connection that closes is answered with a cancel. An app's answer to its host costs the app
+  as its requests do: past its share it is refused and the request stays open to answer again.
 - `apps.ping {ping}` goes to each app's main connection once a second; its client library
   answers `apps.pong {ping}` from the app's main thread. Its host gets `apps.status {apps:
   [{app, connection, silent}]}` once a second, `connection` being the number `apps.connect`
@@ -801,9 +808,10 @@ listing those that would do (empty for a method apps may not call at all):
 A `subscribe` naming a topic outside the grant is refused whole. **No file paths from apps:** a
 method given a path on the engine's filesystem is refused (`-32008`, "takes no file path from an
 app"): `performance.save`, `.load`, `.prepare`, `.contents`, `.import` and `.export`,
-`budget.estimate`, `library.export`, `.contents` and `.install`, `plugins.addBuild`,
+`budget.estimate`, `library.export`, `.contents`, `.install` and `.removeFolder`, `record.export`, `plugins.addBuild`,
 `assets.register` and `.import`, `state.save`, `sounds.prepare`'s `state` and `preset`,
-`graph.add`, `graph.replace` and a `path` value in `properties.set`. Nor may an app give
+`graph.add`, `graph.replace`, a `path` value in `properties.set` and a folder's path as an
+`address` in `packages.setDeviceRepositories`' `repositories`. Nor may an app give
 `packages.install` `replace: true`: replacing what is installed is the user's choice. Allowed are a Performance's
 folder in the library (as `library.query` gives it, links and `..` resolved) to the methods that
 read one, and a repository's `https://` or `http://` address. Items are named by their store
@@ -816,8 +824,10 @@ socket (RFC 0022 step 6).
 An app's connections share one budget, by app id, on both threads that read requests (the
 control thread and the helper that answers during a long request). Trusted clients have none.
 A line costs one token per request in it (a batch, one each) from a bucket for every request,
-and expensive ones (plugin loading, imports, graph commits, library and setlist writes,
-installs) cost one from a second, smaller bucket too. A request without room is answered at
+and expensive ones cost one from a second, smaller bucket too. Every method is expensive
+(plugin loading, Performances and takes, files read or written, graph commits, snapshots) but
+those listed as cheap (`cheapMethods` in `local_socket.cpp`: reading what is in memory, playing,
+values, meters and the apps relay), so a method added later is held until it is listed. A request without room is answered at
 once with `-32010` ("this did not run") and `data.retryMs` (none for a batch with more expensive requests
 than the expensive bucket holds, which can never run), and is not run; a notification
 without room is dropped. An app refused continually for 3 seconds has every connection closed,

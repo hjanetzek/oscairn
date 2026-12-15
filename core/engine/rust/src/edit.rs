@@ -128,8 +128,14 @@ impl Facts {
 }
 
 /// A graph's staged audio routes and its layout (oscairn_graph_routes).
+#[derive(Default)]
 pub struct Routes {
     routes: Vec<Route>,
+    // A played change's routes taken out (end_routes): each channel at gain 0 until its frame, so the plan ramps it out.
+    ending: Vec<(Route, u64)>,
+    ramping: Vec<(u32, u64)>, // each node a played change's ramp reaches, until its frame: it forms no plugin group
+    last: Vec<Route>,         // the routes the last plan was compiled from (committed)
+    planned: Vec<Route>,      // planned's list: the routes and those ending
     inputs: Vec<Port>,
     outputs: Vec<Port>,
     input_channels: u32,
@@ -362,7 +368,7 @@ pub(crate) unsafe extern "C" fn create(inputs: *const Port, ni: u32, outputs: *c
     let (inputs, outputs) = unsafe { (slice(inputs, ni).to_vec(), slice(outputs, no).to_vec()) };
     let sum = |p: &[Port]| p.iter().fold(0u32, |a, p| a.wrapping_add(p.channels));
     let (input_channels, output_channels) = (sum(&inputs), sum(&outputs));
-    Box::into_raw(Box::new(Routes { routes: Vec::new(), inputs, outputs, input_channels, output_channels }))
+    Box::into_raw(Box::new(Routes { inputs, outputs, input_channels, output_channels, ..Default::default() }))
 }
 pub(crate) unsafe extern "C" fn destroy(routes: *mut Routes) {
     // SAFETY: made by create, used by nothing else now.
@@ -397,7 +403,79 @@ unsafe extern "C" fn disconnect_nodes(routes: *mut Routes, from: u32, to: u32) {
 }
 pub(crate) unsafe extern "C" fn erase_node(routes: *mut Routes, node: u32) {
     // SAFETY: graph_edit.h's contract.
-    unsafe { (*routes).routes.retain(|e| e.from.node != node && e.to.node != node) };
+    unsafe {
+        let t = &mut *routes;
+        let other = |e: &Route| e.from.node != node && e.to.node != node;
+        t.routes.retain(other);
+        t.ending.retain(|(e, _)| other(e));
+        t.ramping.retain(|(n, _)| *n != node);
+        t.last.retain(other);
+    }
+}
+/// Whether `r` carries channel `e` (one channel wide): the same nodes and ports, the channel within its width.
+fn carries(r: &Route, e: &Route) -> bool {
+    r.from.node == e.from.node
+        && r.from.port == e.from.port
+        && r.to.node == e.to.node
+        && r.to.port == e.to.port
+        && e.from.channel >= r.from.channel
+        && e.from.channel - r.from.channel < r.channels
+        && e.to.channel >= r.to.channel
+        && e.to.channel - r.to.channel == e.from.channel - r.from.channel
+}
+/// Before a commit at frame `now`: the ending routes past their frame or carried again go; for a played change
+/// (`ramped`), each channel the last plan carried and the routes no longer do ends at `until`, and the nodes a route
+/// new, changed or ending goes into ramp until then (`ramping`). Whether any is ending.
+unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
+    // SAFETY: graph_edit.h's contract.
+    let t = unsafe { &mut *routes };
+    let staged = &t.routes;
+    t.ending.retain(|(e, at)| *at > now && !staged.iter().any(|r| carries(r, e)));
+    t.ramping.retain(|(_, at)| *at > now);
+    if ramped {
+        for r in staged {
+            let same = |l: &Route| l.from == r.from && l.to == r.to && l.channels == r.channels && l.gain == r.gain && l.live == r.live;
+            if !t.last.iter().any(same) {
+                t.ramping.push((r.to.node, until));
+            }
+        }
+        for r in &t.last {
+            for i in 0..r.channels {
+                let mut e = *r;
+                e.from.channel += i;
+                e.to.channel += i;
+                e.channels = 1;
+                e.gain = 0.0;
+                if !staged.iter().any(|s| carries(s, &e)) && !t.ending.iter().any(|(x, _)| carries(x, &e) && x.live == e.live) {
+                    t.ending.push((e, until));
+                    t.ramping.push((e.to.node, until));
+                }
+            }
+        }
+    }
+    !t.ending.is_empty()
+}
+/// What a plan is compiled from: the routes, then those ending at gain 0 (valid until the next change).
+unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u32 {
+    // SAFETY: graph_edit.h's contract.
+    unsafe {
+        let t = &mut *routes;
+        t.planned.clear();
+        t.planned.extend_from_slice(&t.routes);
+        t.planned.extend(t.ending.iter().map(|(e, _)| *e));
+        *data = t.planned.as_ptr();
+        t.planned.len() as u32
+    }
+}
+/// Whether a played change's ramp reaches `node` (end_routes): the engine mixes into it, not a plugin group.
+unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
+    // SAFETY: graph_edit.h's contract.
+    unsafe { (*routes).ramping.iter().any(|(n, _)| *n == node) }
+}
+/// A plan compiled from the routes: the next played change ends what they carry and its routes do not.
+unsafe extern "C" fn committed(routes: *mut Routes) {
+    // SAFETY: graph_edit.h's contract.
+    unsafe { (*routes).last = (*routes).routes.clone() };
 }
 unsafe extern "C" fn share(routes: *mut Routes, facts: *const Facts, id: u32) {
     // SAFETY: graph_edit.h's contract.
@@ -406,7 +484,7 @@ unsafe extern "C" fn share(routes: *mut Routes, facts: *const Facts, id: u32) {
         (*routes).routes.retain(|r| !((r.from.node == id && !ports.iter().any(|p| p.id == r.from.port)) || r.to.node == id));
     }
 }
-unsafe extern "C" fn ring_out(
+pub(crate) unsafe extern "C" fn ring_out(
     routes: *mut Routes,
     facts: *const Facts,
     current: *const Routes,
@@ -427,14 +505,14 @@ unsafe extern "C" fn ring_out(
         }
     }
 }
-unsafe extern "C" fn carry_over(routes: *mut Routes, current: *const Routes, current_live: *const f32, ids: *const u32, count: u32) {
+pub(crate) unsafe extern "C" fn carry_over(routes: *mut Routes, current: *const Routes, current_live: *const f32, ids: *const u32, count: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let ids: BTreeSet<u32> = slice(ids, count).iter().copied().collect();
         (*routes).carry_over(&*current, &*current_live.cast::<[f32; 256]>(), &ids);
     }
 }
-unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32, ringing: *const u32, nr: u32, slot: u8) {
+pub(crate) unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32, ringing: *const u32, nr: u32, slot: u8) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let (nodes, ringing) = (slice(nodes, nn), slice(ringing, nr));
@@ -445,14 +523,14 @@ unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32
         }
     }
 }
-unsafe extern "C" fn fade_from(routes: *mut Routes, nodes: *const u32, count: u32, slot: u8, live: *const f32) {
+pub(crate) unsafe extern "C" fn fade_from(routes: *mut Routes, nodes: *const u32, count: u32, slot: u8, live: *const f32) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let nodes: BTreeSet<u32> = slice(nodes, count).iter().copied().collect();
         (*routes).fade_from(&nodes, slot, &*live.cast::<[f32; 256]>());
     }
 }
-unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
+pub(crate) unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
     // SAFETY: graph_edit.h's contract.
     for x in unsafe { (*routes).routes.iter_mut() }.flat_map(|r| r.live.iter_mut()) {
         if *x == slot {
@@ -460,16 +538,16 @@ unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
         }
     }
 }
-unsafe extern "C" fn drop_ring_out(routes: *mut Routes, node: u32, older: bool) {
+pub(crate) unsafe extern "C" fn drop_ring_out(routes: *mut Routes, node: u32, older: bool) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.retain(|r| !(r.from.node == node && r.from.port == RING_OUT_PORT && (!older || r.from.channel >= 2))) };
 }
-unsafe extern "C" fn ring_out_routes(routes: *const Routes, node: u32) -> u64 {
+pub(crate) unsafe extern "C" fn ring_out_routes(routes: *const Routes, node: u32) -> u64 {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.iter().filter(|r| r.from.node == node && r.from.port == RING_OUT_PORT).count() as u64 }
 }
 fn no_routes() -> Routes {
-    Routes { routes: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), input_channels: 0, output_channels: 0 }
+    Routes::default()
 }
 pub(crate) unsafe extern "C" fn check_notes(facts: *const Facts, from: u32, to: u32, zones: *const Zone, count: u32) -> i32 {
     // SAFETY: graph_edit.h's contract.
@@ -553,6 +631,10 @@ pub struct Edits {
     check_harmony: unsafe extern "C" fn(*const Zone, u32, u8, u16) -> i32,
     keep_taps: unsafe extern "C" fn(*const Tap, u32, *const Tap, u32, *mut i32),
     keep_harmonies: unsafe extern "C" fn(*const Harmony, u32, *const Harmony, u32, *mut i32),
+    end_routes: unsafe extern "C" fn(*mut Routes, bool, u64, u64) -> bool,
+    planned: unsafe extern "C" fn(*mut Routes, *mut *const Route) -> u32,
+    committed: unsafe extern "C" fn(*mut Routes),
+    ramping: unsafe extern "C" fn(*const Routes, u32) -> bool,
 }
 
 #[no_mangle]
@@ -579,4 +661,8 @@ pub static rust_graph_edits: Edits = Edits {
     check_harmony,
     keep_taps,
     keep_harmonies,
+    end_routes,
+    planned,
+    committed,
+    ramping,
 };

@@ -14,8 +14,15 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+/// The sample widgets: a layout folder's `widgets/` (`layouts()`).
+#[cfg(feature = "widgets")]
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/widgets")
+}
+
+/// The layout folder whose `widgets/` the fixtures are.
+fn layouts() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
 fn param(id: u32, name: &str, index: u64) -> serde_json::Value {
@@ -38,6 +45,8 @@ fn layout(source: &str, component: &str, api: u32) -> String {
 
 /// The same page, the widget bound to `bound`.
 fn layout_bound(source: &str, component: &str, api: u32, bound: Vec<serde_json::Value>) -> String {
+    // A bare file name is one in the layout folder's widgets/.
+    let source = if source.contains('/') { source.to_string() } else { format!("widgets/{source}") };
     json!({
         "format": "oscairn.layout", "version": 2,
         "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
@@ -187,7 +196,7 @@ fn a_widget_draws_in_part_edit_and_on_a_full_page() {
     ] {
         let mut s = Screen::sized(w, h);
         s.set_scale(scale);
-        let p = open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), part_edit);
+        let p = open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), part_edit);
         assert!(stops(&s.ui).is_empty(), "{name}: nothing compiled when the page opens");
         assert!(widgets::cached().is_empty(), "{name}: nothing compiled when the page opens");
         let fallback = tiles(&s.ui).into_iter().find(|t| t.name == "Attack").expect("the fallback's knob");
@@ -229,7 +238,7 @@ fn a_widget_draws_in_part_edit_and_on_a_full_page() {
 #[cfg(feature = "widgets")]
 fn the_dial_and_the_knobs_reach_every_stop() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), true);
+    let p = open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), true);
     idle(&mut s);
     let act = |a: Action| {
         p.borrow_mut().act(a);
@@ -274,7 +283,7 @@ fn the_dial_and_the_knobs_reach_every_stop() {
 #[cfg(feature = "widgets")]
 fn a_widget_adjusts_activates_and_takes_a_touch() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("knobbed.slint", "Knobbed", 1), false);
+    let p = open(&mut s, &layouts(), "1.0", layout("knobbed.slint", "Knobbed", 1), false);
     idle(&mut s);
     assert_eq!(stops(&s.ui), ["Both", "Second"]);
     p.borrow_mut().act(Action::Move { pane: None, by: 1 });
@@ -288,7 +297,7 @@ fn a_widget_adjusts_activates_and_takes_a_touch() {
     p.borrow_mut().act(Action::Cancel(None));
 
     // A touch on the ADSR's sustain handle: the cursor goes to its stop, a drag sets it between a gesture's begin and end.
-    let p = open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), false);
+    let p = open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), false);
     idle(&mut s);
     let (x, top) = handle(&s, 2);
     let seg = sliders(&s.ui)[0].2 .2;
@@ -314,7 +323,7 @@ fn a_widget_adjusts_activates_and_takes_a_touch() {
 #[cfg(feature = "widgets")]
 fn a_theme_change_reaches_the_widget() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), false);
+    let p = open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), false);
     idle(&mut s);
     let accent = |p: &Page| instance(p).get_global_property("Theme", "accent").ok();
     let brush = |c: slint::Color| Some(slint_interpreter::Value::Brush(slint::Brush::SolidColor(c)));
@@ -333,13 +342,13 @@ fn a_theme_change_reaches_the_widget() {
 #[cfg(feature = "widgets")]
 fn a_widget_that_cannot_be_drawn_keeps_its_fallback() {
     let big = std::env::temp_dir().join(format!("oscairn-widget-big-{}", std::process::id()));
-    std::fs::create_dir_all(&big).unwrap();
+    std::fs::create_dir_all(big.join("widgets")).unwrap();
     let mut text = crate::widgets::ADSR.to_string();
     while text.len() <= 16 * 1024 {
         text += "// padding, as a long widget's would be\n";
     }
-    std::fs::write(big.join("adsr.slint"), text).unwrap();
-    let fixtures = fixtures();
+    std::fs::write(big.join("widgets/adsr.slint"), text).unwrap();
+    let fixtures = layouts();
     let fixtures = &fixtures;
     let cases: Vec<(&Path, &str, &str, u32, &str)> = vec![
         (fixtures, "broken.slint", "Broken", 1, "nothing"),
@@ -374,7 +383,7 @@ fn a_widget_that_cannot_be_drawn_keeps_its_fallback() {
 fn the_cache_keeps_eight_the_least_recently_used_out() {
     let mut s = Screen::sized(1280, 720);
     let version = |v: usize| format!("1.{v}");
-    let p = open(&mut s, &fixtures(), &version(0), layout("adsr.slint", "Adsr", 1), false);
+    let p = open(&mut s, &layouts(), &version(0), layout("adsr.slint", "Adsr", 1), false);
     idle(&mut s);
     drop(p);
     let at = |s: &mut Screen, v: usize| {
@@ -405,7 +414,7 @@ fn open_kept(s: &mut Screen, version: &str) -> Page {
     {
         let mut q = p.borrow_mut();
         q.open(3, "Synth");
-        q.set_plugin("org.example.synth", version, Some(fixtures()));
+        q.set_plugin("org.example.synth", version, Some(layouts()));
         q.set_layouts(vec![layout("adsr.slint", "Adsr", 1)]);
         q.shown();
         q.reply(Request::List, Ok(list()));
@@ -440,7 +449,7 @@ fn the_loader_serves_only_the_folder_and_the_library() {
 #[test]
 fn a_widget_is_its_fallback_until_drawn() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), true);
+    let p = open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), true);
     assert!(stops(&s.ui).is_empty());
     assert_eq!(tiles(&s.ui).iter().map(|t| (t.name.to_string(), t.kind)).collect::<Vec<_>>(), [("Attack".to_string(), 1), ("Level".to_string(), 1)]);
     p.borrow_mut().act(Action::Move { pane: None, by: 1 });
@@ -454,7 +463,7 @@ fn many_widgets(widgets: &[(String, String)]) -> String {
         .iter()
         .enumerate()
         .map(|(k, (source, component))| {
-            json!({"element": "widget", "source": source, "component": component, "api": 1,
+            json!({"element": "widget", "source": format!("widgets/{source}"), "component": component, "api": 1,
                 "parameters": [reference(0), reference(1), reference(2), reference(3)],
                 "fallback": {"element": "label", "text": format!("Widget {k}")},
                 "place": {"x": (k % 3) * 4, "y": (k / 3) * 2, "w": 4, "h": 2}})
@@ -470,7 +479,7 @@ fn many_widgets(widgets: &[(String, String)]) -> String {
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("oscairn-widget-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("widgets")).unwrap();
     dir
 }
 
@@ -482,7 +491,7 @@ fn more_widgets_than_the_cache_holds_compile_once() {
     let dir = scratch("nine");
     let widgets: Vec<(String, String)> = (0..9)
         .map(|k| {
-            std::fs::write(dir.join(format!("w{k}.slint")), crate::widgets::ADSR.replace("component Adsr", &format!("component W{k}"))).unwrap();
+            std::fs::write(dir.join(format!("widgets/w{k}.slint")), crate::widgets::ADSR.replace("component Adsr", &format!("component W{k}"))).unwrap();
             (format!("w{k}.slint"), format!("W{k}"))
         })
         .collect();
@@ -513,7 +522,7 @@ fn more_widgets_than_the_cache_holds_compile_once() {
 #[cfg(feature = "widgets")]
 fn a_widget_that_breaks_a_limit_while_drawn_shows_its_fallback() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("slowlater.slint", "SlowLater", 1), false);
+    let p = open(&mut s, &layouts(), "1.0", layout("slowlater.slint", "SlowLater", 1), false);
     idle(&mut s);
     assert_eq!(stops(&s.ui).len(), 1, "it passed its trial and is drawn");
     p.borrow_mut().changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 1.0}]}));
@@ -532,7 +541,7 @@ fn a_widget_that_breaks_a_limit_while_drawn_shows_its_fallback() {
 #[cfg(feature = "widgets")]
 fn a_widget_sets_nothing_on_its_own() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout("feedback.slint", "Feedback", 1), false);
+    let p = open(&mut s, &layouts(), "1.0", layout("feedback.slint", "Feedback", 1), false);
     idle(&mut s);
     assert_eq!(stops(&s.ui).len(), 1, "drawn");
     for v in [0.7, 0.8, 0.9] {
@@ -543,7 +552,7 @@ fn a_widget_sets_nothing_on_its_own() {
     let out: Vec<&str> = p.borrow().out.iter().map(|o| o.1).filter(|m| *m == "params.set" || *m == "params.gesture").collect();
     assert!(out.is_empty(), "the widget changed the sound on its own: {out:?}");
 
-    open(&mut s, &fixtures(), "1.0", layout("timer.slint", "Ticks", 1), false);
+    open(&mut s, &layouts(), "1.0", layout("timer.slint", "Ticks", 1), false);
     idle(&mut s);
     assert!(stops(&s.ui).is_empty());
     let message = s.ui.global::<crate::GridState>().get_message().to_string();
@@ -555,7 +564,7 @@ fn a_widget_sets_nothing_on_its_own() {
 #[cfg(feature = "widgets")]
 fn a_value_that_is_not_a_number_never_reaches_the_engine() {
     let mut s = Screen::sized(1280, 720);
-    let p = open(&mut s, &fixtures(), "1.0", layout_bound("nan.slint", "NotANumber", 1, vec![reference(0), reference(1)]), false);
+    let p = open(&mut s, &layouts(), "1.0", layout_bound("nan.slint", "NotANumber", 1, vec![reference(0), reference(1)]), false);
     idle(&mut s);
     assert_eq!(stops(&s.ui), ["Both"]);
     p.borrow_mut().act(Action::Move { pane: None, by: 1 });
@@ -590,6 +599,8 @@ fn a_widgets_resources_stay_in_its_folder() {
         std::os::unix::fs::symlink(root.join("out.png"), dir.join("link.png")).unwrap();
         std::fs::write(root.join("outside.slint"), "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\nexport component Outside inherits OscairnWidget {}\n").unwrap();
         std::os::unix::fs::symlink(root.join("outside.slint"), dir.join("outside.slint")).unwrap();
+        std::fs::create_dir_all(dir.join("widgets")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside.slint"), dir.join("widgets/outside.slint")).unwrap();
     }
     let widget = |body: &str| format!("import {{ OscairnWidget }} from \"@oscairn/widget-1.slint\";\n{body}\nexport component W inherits OscairnWidget {{ Image {{ source: SOURCE; }} }}\n");
     let image = |source: &str| widget("").replace("SOURCE", &format!("@image-url(\"{source}\")"));
@@ -624,7 +635,7 @@ fn a_widgets_resources_stay_in_its_folder() {
     {
         let e = widgets::compile_widget(&dir, "outside.slint", "Outside").err().expect("a source linked out of the folder");
         assert!(e.contains("outside the widget's folder"), "{e}");
-        let w = crate::plugin_layout::Widget { source: "outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0 };
+        let w = crate::plugin_layout::Widget { source: "widgets/outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0, tab: None };
         match widgets::look("p", "1", Some(&dir), &w) {
             widgets::Look::Fallback(why) => assert!(why.contains("outside the widget's folder"), "{why}"),
             _ => panic!("a source linked out of the folder was read"),
@@ -639,7 +650,7 @@ fn a_widgets_resources_stay_in_its_folder() {
 fn a_fault_in_a_widget_shows_its_fallback() {
     let mut s = Screen::sized(1280, 720);
     widgets::FAULT.with(|f| f.set(Some("trial")));
-    open(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), false);
+    open(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), false);
     idle(&mut s);
     widgets::FAULT.with(|f| f.set(None));
     assert!(stops(&s.ui).is_empty());
@@ -653,7 +664,7 @@ fn a_fault_in_a_widget_shows_its_fallback() {
 fn a_stop_outside_the_widget_or_naming_nothing_is_refused() {
     for (file, component, bound, why) in [("bounds.slint", "Bounds", vec![reference(0)], "not inside"), ("alone.slint", "Alone", vec![], "names no bound parameter")] {
         let mut s = Screen::sized(1280, 720);
-        open(&mut s, &fixtures(), "1.0", layout_bound(file, component, 1, bound), false);
+        open(&mut s, &layouts(), "1.0", layout_bound(file, component, 1, bound), false);
         idle(&mut s);
         assert!(stops(&s.ui).is_empty(), "{file}");
         let message = s.ui.global::<crate::GridState>().get_message().to_string();
@@ -668,7 +679,7 @@ fn a_widget_sets_no_read_only_parameter() {
     let mut s = Screen::sized(1280, 720);
     let mut parameters = list();
     parameters["parameters"][0]["flags"] = json!(crate::grid::FLAG_READONLY);
-    let p = open_with(&mut s, &fixtures(), "1.0", layout("adsr.slint", "Adsr", 1), false, parameters);
+    let p = open_with(&mut s, &layouts(), "1.0", layout("adsr.slint", "Adsr", 1), false, parameters);
     idle(&mut s);
     let (x, y) = handle(&s, 0);
     p.borrow_mut().out.clear();
@@ -686,11 +697,15 @@ fn a_widget_sets_no_read_only_parameter() {
 #[test]
 fn a_widget_source_outside_its_folder_is_refused() {
     let params = crate::grid::parse(&list());
-    for source in ["../x.slint", "/etc/x.slint", "a/../../x.slint", "./x.slint"] {
+    for source in ["../x.slint", "/etc/x.slint", "a/../../x.slint", "./x.slint", "widgets/../x.slint", "widgets/./x.slint", "widgets/x.txt", "widgets"] {
         let e = crate::plugin_layout::parse(&layout(source, "X", 1), &params).err().unwrap_or_else(|| panic!("{source} read"));
-        assert!(e.contains("not a .slint file in the Layouts folder"), "{source}: {e}");
+        assert!(e.contains("is not a .slint file under its layout folder's widgets/"), "{source}: {e}");
     }
+    // A bare name is not under widgets/ either.
+    let bare = layout("adsr.slint", "X", 1).replace("widgets/adsr.slint", "adsr.slint");
+    assert!(crate::plugin_layout::parse(&bare, &params).is_err(), "a file beside the layouts");
     assert!(crate::plugin_layout::parse(&layout("widgets/x.slint", "X", 1), &params).is_ok());
+    assert!(crate::plugin_layout::parse(&layout("widgets/sub/x.slint", "X", 1), &params).is_ok());
 }
 
 /// The watch costs at most one widget's frame a tick, whatever the page draws, only for a widget whose inputs changed;
@@ -701,7 +716,7 @@ fn the_watch_draws_one_shadow_a_tick() {
     let dir = scratch("watch");
     let widgets: Vec<(String, String)> = (0..widgets::CACHED)
         .map(|k| {
-            std::fs::write(dir.join(format!("w{k}.slint")), crate::widgets::ADSR.replace("component Adsr", &format!("component W{k}"))).unwrap();
+            std::fs::write(dir.join(format!("widgets/w{k}.slint")), crate::widgets::ADSR.replace("component Adsr", &format!("component W{k}"))).unwrap();
             (format!("w{k}.slint"), format!("W{k}"))
         })
         .collect();
@@ -723,4 +738,52 @@ fn the_watch_draws_one_shadow_a_tick() {
     assert!(widgets::shadows() <= 1, "quiet widgets let their shadows go: {} held", widgets::shadows());
     drop(p);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A plugin's widgets are its own: from `Layouts/<id>/`, a layout reaches only `Layouts/<id>/widgets/`. Another plugin's
+/// widget file is not loaded by a source, by an import or by a link.
+#[test]
+#[cfg(feature = "widgets")]
+fn a_widget_loads_no_other_plugins_widget_files() {
+    let _s = Screen::new();
+    let root = scratch("plugins");
+    let layouts = root.join("Layouts");
+    for id in ["org.example.a", "org.example.b"] {
+        std::fs::create_dir_all(layouts.join(id).join("widgets")).unwrap();
+    }
+    let other = layouts.join("org.example.b/widgets/theirs.slint");
+    std::fs::write(&other, crate::widgets::ADSR.replace("component Adsr", "component Theirs")).unwrap();
+    let a = crate::plugin_layout::folder(root.to_str().unwrap(), "org.example.a");
+    assert_eq!(a, layouts.join("org.example.a"), "plugin a reads its own folder");
+    let widget = |source: &str, component: &str| crate::plugin_layout::Widget {
+        source: source.into(),
+        component: component.into(),
+        api: 1,
+        params: vec![],
+        data: vec![],
+        place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
+        items: 0..0,
+        labels: 0..0,
+        tab: None,
+    };
+    let refused = |w: crate::plugin_layout::Widget| match widgets::look("org.example.a", "1", Some(&a), &w) {
+        widgets::Look::Fallback(why) => why,
+        _ => panic!("{} was read", w.source),
+    };
+    // By its source: only under its own widgets/.
+    let why = refused(widget("widgets/../../org.example.b/widgets/theirs.slint", "Theirs"));
+    assert!(why.contains("not under its layout folder's widgets/"), "{why}");
+    // By a link in its own widgets/.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, a.join("widgets/linked.slint")).unwrap();
+        let why = refused(widget("widgets/linked.slint", "Theirs"));
+        assert!(why.contains("outside the widget's folder"), "{why}");
+    }
+    // By an import from its own file.
+    std::fs::write(a.join("widgets/mine.slint"), "import { Theirs } from \"../../org.example.b/widgets/theirs.slint\";\nexport component Mine inherits Theirs {}\n").unwrap();
+    let widgets::Look::Waiting(key, folder) = widgets::look("org.example.a", "1", Some(&a), &widget("widgets/mine.slint", "Mine")) else { panic!("its own file is read") };
+    let e = widgets::compile_widget(&folder, &key.file, "Mine").err().expect("the import is refused");
+    assert!(e.contains("outside the widget's folder"), "{e}");
+    std::fs::remove_dir_all(root).unwrap();
 }

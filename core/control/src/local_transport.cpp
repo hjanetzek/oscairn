@@ -478,7 +478,7 @@ namespace oscairn::local
             throw std::runtime_error("Local RPC output queue full");
         if(sent){output.erase(0,sent);for(auto& d:descriptors)d.first-=sent;sent=0;}
         const auto at=output.size();
-        output.append(line);output+='\n';
+        output.append(line);output+='\n';total+=line.size()+1;
         return at;
     }
     void Stream::flush()

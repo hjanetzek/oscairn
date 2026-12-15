@@ -58,7 +58,7 @@ pub const MOST_ELEMENTS: usize = 1_000;
 /// Compiled definitions kept (about 1.3 MB each on the FANTOM), and so the most widgets a page draws.
 pub const CACHED: usize = 8;
 /// The most focus stops a widget lists (as many as it may bind parameters).
-pub const MOST_STOPS: usize = crate::plugin_layout::WIDGET_PARAMS;
+pub const MOST_STOPS: usize = oscairn_layout::WIDGET_PARAMS;
 /// The largest image file a widget may draw (RFC 0051: 2 MiB of images a plugin).
 pub const MOST_IMAGE: u64 = 2 * 1024 * 1024;
 /// The most pixels an image may decode to (a 2048 by 2048 picture: 16 MiB as RGBA), read from its header first.
@@ -311,7 +311,7 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
                 Expression::Array { values, .. } => most = most.max(values.len()),
                 Expression::PropertyReference(r) => {
                     most = most.max(match r.name().as_str() {
-                        "values" | "texts" | "steps" | "waiting" => crate::plugin_layout::WIDGET_PARAMS,
+                        "values" | "texts" | "steps" | "waiting" => oscairn_layout::WIDGET_PARAMS,
                         "data" => 4096,
                         _ => longest,
                     })
@@ -385,7 +385,7 @@ fn pixels(path: &Path) -> Result<u64, String> {
 pub struct Key {
     pub plugin: String,
     pub version: String,
-    /// The file (relative to the plugin's `Layouts/` folder) and a digest of its contents (SipHash: the plugin, its
+    /// The file (relative to its layout folder's `widgets/`, which its loader serves) and a digest of its contents (SipHash: the plugin, its
     /// version and the file name are in the key too, so a collision could only swap a plugin's own files).
     pub file: String,
     pub digest: u64,
@@ -505,15 +505,21 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
     if !API.contains(&widget.api) {
         return Look::Fallback(format!("widget API version {} is not supported", widget.api));
     }
-    let Some(folder) = layouts.and_then(|f| f.canonicalize().ok()) else { return Look::Fallback("the plugin's folder is not known".into()) };
-    let text = match confined(&folder, &folder.join(&widget.source)).and_then(|p| read_limited(&p)) {
+    let Some(layouts) = layouts else { return Look::Fallback("the plugin's folder is not known".into()) };
+    // The source names a file under its own layout folder's widgets/ (`Layouts/widgets/` or `Layouts/<id>/widgets/`),
+    // and that folder is all the widget's loader serves: no other plugin's widgets, nothing else.
+    let (Some(_), Some(file)) = (oscairn_layout::widget_file(layouts, &widget.source), widget.source.strip_prefix("widgets/")) else {
+        return Look::Fallback(format!("{} is not under its layout folder's widgets/", widget.source));
+    };
+    let Some(folder) = layouts.join(oscairn_layout::WIDGETS).canonicalize().ok() else { return Look::Fallback(format!("{}: no widgets folder", widget.source)) };
+    let text = match confined(&folder, &folder.join(file)).and_then(|p| read_limited(&p)) {
         Ok(t) => t,
         Err(e) => return Look::Fallback(format!("{}: {e}", widget.source)),
     };
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     text.hash(&mut h);
-    let key = Key { plugin: plugin.into(), version: version.into(), file: widget.source.clone(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
+    let key = Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         if let Some(why) = r.failed.get(&key) {

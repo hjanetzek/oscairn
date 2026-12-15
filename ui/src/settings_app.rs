@@ -118,6 +118,8 @@ pub struct Ctx {
     pub meters: Option<MeterSettings>,
     /// The control popup turned on or off (the Start page's switch, issue #513), to show now.
     pub popup: Option<bool>,
+    /// The person's Tab placement chosen (the Appearance page), to show now.
+    pub placement: Option<crate::TabPlacement>,
     /// The last status the shell saw, so a page opened after it (the status does not repeat) still reads the MIDI outputs.
     pub status: Value,
 }
@@ -355,8 +357,8 @@ impl Screen {
 
     /// The theme chosen, the top bar's meters and the control popup's switch changed, to show: not here, as putting a
     /// theme in the window runs the screens' handlers, which the shell cannot be inside of.
-    pub fn take_look(&mut self) -> (Option<crate::theme::Loaded>, Option<MeterSettings>, Option<bool>) {
-        (self.ctx.theme.take(), self.ctx.meters.take(), self.ctx.popup.take())
+    pub fn take_look(&mut self) -> (Option<crate::theme::Loaded>, Option<MeterSettings>, Option<bool>, Option<crate::TabPlacement>) {
+        (self.ctx.theme.take(), self.ctx.meters.take(), self.ctx.popup.take(), self.ctx.placement.take())
     }
 
     /// The app opens: the first page, read.

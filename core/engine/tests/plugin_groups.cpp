@@ -5,7 +5,8 @@
 // groups off (OSCAIRN_WORKER_GROUPS=0) in the same host, and as with a worker per plugin: a serial chain, a send tapped
 // mid-chain, a split and merge with gains, a live gain moving inside a group, a NaN through the output guard between
 // nodes, audio from outside (the input) splitting the group there, notes from the input, a note connection draining (a
-// part switched off), a node retiring, and a played change whose gains ramp (that plan forms no groups). Each case
+// part switched off), a node retiring, a played change whose gains ramp (the node a ramp reaches leaves its group for
+// the ramp, the rest keep theirs, every plugin stays in its process) and one taking a plugin out of the path. Each case
 // says which nodes it expects grouped. Then a host killed while a group plays: the group comes back, grouped, and sounds.
 // Run under each OSCAIRN_WORKER_REST and each engine core; KICK_FIXTURE_EFFECT_SLEEP makes the effects sleep in silence.
 // With the Basic Synth: under each placement policy (plugin, chain, pool 3), Sick tines' shape (a shared instance over
@@ -549,8 +550,26 @@ int main(int argc, char** argv)
         [](Player& p, uint32_t block, const std::vector<NodeId>& n) {
             if(block == 60 || block == 600) { p.graph.disconnectAudio(n[0], n[1]); p.audio(n[0], n[1], block == 60 ? .4 : .7); p.graph.commit(true); }
             const bool groups = oscairn::worker::workerGroups() && oscairn::placementPolicy().hosts;
-            if(block == 600) check(!p.graph.grouped(n[1]), "ramped: a played change's plan forms no groups");
+            if(block == 600) check(!p.graph.grouped(n[1]), "ramped: the node the ramp reaches is mixed by the engine, not grouped");
             if(block == 640) { p.graph.commit(); check(p.graph.grouped(n[1]) == groups, "ramped: the next plan groups again"); } }});
+    // A played change on a grouped chain (the FANTOM's compute.workers "chain"): a gain ramping into the last effect, then
+    // the middle one taken out of the path (its output ending, the path around it new: what switching it off with
+    // bypassNoTrails does). Only the node the ramps reach leaves the group for the ramp; every plugin stays in its process.
+    cases.push_back({"a played change on a grouped chain", [&](Player& p) {
+        const auto i = p.add(inst), a = p.add(fx), b = p.add(fx), c = p.add(fx);
+        p.graph.connectNotes(graphInput, i);
+        p.audio(i, a); p.audio(a, b); p.audio(b, c, .9); p.audio(c, graphOutput);
+        return std::vector<NodeId>{a, b, c}; }, {false, true, true},
+        [](Player& p, uint32_t block, const std::vector<NodeId>& n) {
+            static std::vector<const void*> lanes;
+            const bool groups = oscairn::worker::workerGroups() && oscairn::placementPolicy().hosts;
+            if(block == 0) { lanes.clear(); for(const auto x : n) lanes.push_back(p.graph.host(x).lane()); }
+            if(block == 60) { p.graph.disconnectAudio(n[1], n[2]); p.audio(n[1], n[2], .4); p.graph.commit(true); }
+            if(block == 61) check(p.graph.grouped(n[1]) == groups && !p.graph.grouped(n[2]), "chain, ramped: the rest keeps its group, the node ramped into is the engine's");
+            if(block == 300) { p.graph.disconnectAudio(n[1], n[2]); p.audio(n[0], n[2]); p.graph.commit(true); }
+            if(block == 301) check(p.graph.grouped(n[1]) == groups && !p.graph.grouped(n[2]), "chain, a plugin taken out: still only the node ramped into leaves its group");
+            if(block == 400) { p.graph.commit(); check(p.graph.grouped(n[2]) == groups, "chain: the next plan groups it again"); }
+            if(block == 401) for(size_t k = 0; k < n.size(); ++k) check(p.graph.host(n[k]).lane() == lanes[k], "chain: every plugin in the process it was in"); }});
     for(const auto& c : cases) compare(c);
     trusted();
     crash();

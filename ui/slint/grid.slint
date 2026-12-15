@@ -6,7 +6,7 @@
 // envelope's curve) above them. Without touch the cursor is a focus border and a tile being changed
 // an accent one; by touch knobs and sliders drag, switches, stops and dropdowns tap.
 
-import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
+import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, TabPlacement, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
 import { Row, ScrollBar } from "part.slint";
 import { WidgetLayer } from "@oscairn-widgets/slot.slint";
 
@@ -126,10 +126,20 @@ export global GridState {
     in property <string> page-heading;
     in property <[TabLabel]> tab-labels;
     in property <string> tab-heading;
-    // The cursor on a page, or a tab (-1: not on one).
+    // A third level (a layout file's nested pages, RFC 0051 step 3): the tabs under the tab shown, as the tabs are.
+    in property <[string]> subs;
+    in property <int> sub;
+    in property <[TabLabel]> sub-labels;
+    in property <string> sub-heading;
+    // A layout file's own placement of each level (TabPages `page-place`): -1 the host's, 0 top, 1 left, 2 bottom, 3 right.
+    in property <int> page-place: -1;
+    in property <int> tab-place: -1;
+    in property <int> sub-place: -1;
+    // The cursor on a page, a tab or a third level's tab (-1: not on one).
     in property <int> page-cursor: -1;
     in property <int> tab-cursor: -1;
-    // The tabs' placement the screen has: 0 two strips, 1 two rails at the left (set by the screen).
+    in property <int> sub-cursor: -1;
+    // The tabs' placement the screen has: 0 two strips, 1 two rails at the left, 2 two strips along the bottom (set by the screen).
     in-out property <int> layout;
     // A rail's width, and how much of the small type each rail's labels got (1, or down to 0.7), for the tests of the side
     // placement.
@@ -139,8 +149,6 @@ export global GridState {
     in property <[GridTile]> tiles;
     // The generated editor (no layout file): the tiles are a compact list's rows, each its name and value (#509).
     in property <bool> list-rows;
-    // The pages are tabs along the bottom of the pane (a host page's: the PART page, #531).
-    in property <bool> pages-bottom;
     callback wheel(int, int); // a wheel over a row: the row and -1 or 1
     in property <[GridCard]> cards;
     in property <[GridHeading]> headings;
@@ -177,6 +185,7 @@ export global GridState {
     callback view-up(int, length, length);
     callback show-page(int);
     callback show-tab(int);
+    callback show-sub(int);
     callback scrolled(length);
     callback resized(); // the tiles' area changed size: laid out again
     callback widget-input(); // a widget asked something of the page (src/widgets.rs `Event`)
@@ -467,7 +476,8 @@ component Tile inherits Rectangle {
     value-measure := Text {
         visible: false;
         text: data.value;
-        font-size: Theme.small;
+        font-size: data.kind == 6 ? Theme.body : Theme.small;
+        font-weight: data.kind == 6 ? 700 : 400;
     }
     property <length> knob-max: compact ? Theme.touch : 76px;
     property <length> drag-span: 150px;
@@ -480,6 +490,14 @@ component Tile inherits Rectangle {
     // An upright slider or a drawbar: its name across the top over the column, its value under it (the foot).
     property <bool> upright: data.kind == 7 || data.kind == 8;
     property <length> foot: root.upright ? Theme.small * 1.5 + Theme.pad-narrow : 0px;
+    // A knob whose name and the room kept for a value (`value-room`) do not fit side by side (a narrow tile, twelve to a
+    // row): the name across the top and the value under the knob, shrunk to 70% before it is cut. Decided by the name and
+    // the tile, never the value, so turning a knob does not move its tile's text.
+    property <length> value-room: Theme.small * 4.5;
+    property <bool> stacked: data.kind == 1 && !root.compact && !root.line && !root.cell && name-measure.preferred-width + root.value-room + 2 * root.pad + Theme.pad-narrow > self.width;
+    // The value beside the name: all the name leaves, and at least the value room (at most 45% of the tile), whatever
+    // the value says.
+    property <length> beside-w: max(self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow, min(root.value-room, (self.width - 2 * root.pad) * 0.45));
     // A tile alone is a section; one in a run is drawn by its card.
     if !data.linked && data.kind != 10 && data.kind != 11: Section {
         width: parent.width;
@@ -512,7 +530,7 @@ component Tile inherits Rectangle {
     if !root.compact && !root.line && data.kind != 10 && data.kind != 11: Text {
         x: root.pad;
         y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
+        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || root.stacked || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width - 2 * root.pad - root.beside-w;
         text: data.name;
         color: Theme.muted;
         font-size: Theme.small;
@@ -533,16 +551,27 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !(root.compact && data.kind == 1) && !root.line: Text {
-        x: root.upright ? root.pad : parent.width * 0.55;
-        y: root.upright ? parent.height - root.foot : root.name-y;
-        width: root.upright ? parent.width - 2 * root.pad : parent.width * 0.45 - root.pad;
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !(root.compact && data.kind == 1) && !root.line && !root.upright && !root.stacked: Text {
+        x: parent.width - root.pad - root.beside-w;
+        y: root.name-y;
+        width: root.beside-w;
         text: data.value;
         color: data.editing ? Theme.accent : Theme.text;
         font-size: data.kind == 6 ? Theme.body : Theme.small;
         font-weight: data.kind == 6 ? 700 : 400;
-        horizontal-alignment: root.upright ? center : right;
+        horizontal-alignment: right;
         overflow: elide;
+    }
+    // An upright one's under its column, as wide as the tile less the tight padding (a drawbar 16 to a row is about 38
+    // px across), shrunk to 70% before it is cut.
+    if root.upright && !root.line: FitText {
+        x: Theme.pad-tight;
+        y: parent.height - root.foot;
+        width: parent.width - 2 * Theme.pad-tight;
+        height: Theme.small * 1.5;
+        text: data.value;
+        ink: data.editing ? Theme.accent : Theme.text;
+        size: Theme.small;
     }
     if data.kind == 9: Stepper {
         x: root.cx;
@@ -579,7 +608,7 @@ component Tile inherits Rectangle {
         lit: root.lit;
         ghost: data.ghost;
     }
-    property <length> knob-side: min(min(self.height - self.control-y - (self.compact ? Theme.pad-tight : Theme.margin), self.width - 2 * self.pad), self.knob-max);
+    property <length> knob-side: min(min(self.height - self.control-y - (self.compact ? Theme.pad-tight : Theme.margin) - (self.stacked ? Theme.small * 1.5 : 0px), self.width - 2 * self.pad), self.knob-max);
     property <length> knob-x: self.compact ? self.pad : (self.width - self.knob-side) / 2;
     // A compact knob under 28 px is a value cell instead: the value and a thin bar of where it stands (the operator table's
     // level bar); the whole tile stays the touch target.
@@ -628,6 +657,15 @@ component Tile inherits Rectangle {
         norm: data.norm;
         lit: root.lit;
         ghost: data.ghost;
+    }
+    if root.stacked: FitText {
+        x: Theme.pad-tight;
+        y: root.control-y + root.knob-side;
+        width: parent.width - 2 * Theme.pad-tight;
+        height: Theme.small * 1.5;
+        text: data.value;
+        ink: data.editing ? Theme.accent : Theme.text;
+        size: Theme.small;
     }
     // A compact knob's value beside it, shrunk to 70% before it is cut.
     if data.kind == 1 && root.compact && !root.cell: FitText {
@@ -971,8 +1009,15 @@ export component Grid inherits Rectangle {
     // The sections' gap (none in a theme whose sections join); a heading's height (ParameterGrid's).
     property <length> gap: Theme.gap-between(Theme.gap);
     property <length> heading: 28px;
-    // The tabs' placement: the theme's choice, or the one that leaves the content the larger area (TabPages).
-    property <int> layout: tabs.mode;
+    // Where the screen is (RFC 0051): Part Edit's pane says `bottom`; elsewhere `auto`.
+    in property <TabPlacement> context: TabPlacement.auto;
+    // The tabs' placement: the person's or the theme's choice, else the context's, else the one that leaves the content the
+    // larger area (TabPages).
+    out property <int> layout: tabs.mode;
+    // Each level's side as drawn (TabPages): 0 top, 1 left, 2 bottom, 3 right.
+    out property <int> page-side: tabs.page-side;
+    out property <int> tab-side: tabs.tab-side;
+    out property <int> sub-side: tabs.sub-side;
     property <length> top: Theme.margin;
     property <length> footer: GridState.message == "" ? 0 : Theme.touch;
     property <length> area-width: tabs.content-width;
@@ -1011,7 +1056,7 @@ export component Grid inherits Rectangle {
         width: root.width;
         height: root.height;
         reserve: root.footer;
-        bottom: GridState.pages-bottom;
+        context: root.context;
         pages: GridState.pages;
         page-labels: GridState.page-labels;
         page-heading: GridState.page-heading;
@@ -1022,8 +1067,17 @@ export component Grid inherits Rectangle {
         tab-heading: GridState.tab-heading;
         tab: GridState.tab;
         tab-cursor: GridState.tab-cursor;
+        subs: GridState.subs;
+        sub-labels: GridState.sub-labels;
+        sub-heading: GridState.sub-heading;
+        sub: GridState.sub;
+        sub-cursor: GridState.sub-cursor;
+        page-place: GridState.page-place;
+        tab-place: GridState.tab-place;
+        sub-place: GridState.sub-place;
         page-picked(i) => { GridState.show-page(i); }
         tab-picked(i) => { GridState.show-tab(i); }
+        sub-picked(i) => { GridState.show-sub(i); }
     }
     area := Rectangle {
         x: tabs.x + tabs.content-x;

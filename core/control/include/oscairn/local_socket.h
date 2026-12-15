@@ -35,6 +35,8 @@ namespace oscairn
         };
         static constexpr size_t maxClients = 8;
         static constexpr size_t maxAppClients = 16; // apps' connections (RFC 0022), counted apart
+        static constexpr size_t maxConnectionsPerApp = 4; // of those, one app's
+        static constexpr size_t maxRequestsPerApp = 16; // an app's apps.request waiting for an answer
         static constexpr size_t maxQueuedBytes = 1024 * 1024;
         static constexpr size_t maxRequestsPerTick = 16; // per client
         explicit LocalServer(Control& control);

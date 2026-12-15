@@ -17,15 +17,15 @@ Checked when built and tested; the sections below say how.
 - [x] 1. Spike and measurements: how an interpreted widget is embedded in the shell's Slint tree, and its cost
       on the FANTOM (binary size, memory, parse and draw time) (#621): the container chosen and measured
       ([Device cost](#device-cost)); the owner set the gates on these numbers ([2026-12-15](#decided-by-the-owner-2026-12-15))
-- [ ] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
+- [x] 2. Tabs the host places: placement by context (Part Edit's pane, a plugin's desktop window, the device's
       sizes), the `bottom` placement, the Settings override (#622)
-- [ ] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
-      side) (#623)
+- [x] 3. Tabs a plugin places: the layout file's `tabs` block (placement per level, more levels, more than one
+      side), the first part of layout format version 2 (#623)
 - [x] 4. The widget runtime: the contract (version 1), the `@oscairn` widget library, loading, caching,
       limits, fallback, focus stops, theme tokens, accessibility (#624): `ui/src/widgets.rs` and the parameter page
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
       ctest); `data` is bound but empty until step 6 feeds it
-- [ ] 5. The widget check and layout format version 2: the `widget` element in the schema, `layout.cpp` and
+- [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
       `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
@@ -109,12 +109,16 @@ paths or from draft 6's `tab_count`, `tab` and `param_tab`, as now. The host dec
 knobs), the tabs' strip above it; `auto` stays the choice between `top` and `side` and never picks `bottom` on its
 own, since only a context does.
 
-The context's choice is a function of the screen (`params::Screen` is told its context when it is opened),
-so every screen that shows parameter pages gets it without code of its own.
+The context's choice is a function of the screen: the shell's `Grid` is told its context (`bottom` while Part Edit's
+chain column is beside it, else `auto`) and `params::Screen` reads the placement drawn (`grid-layout`), so every screen
+that shows parameter pages gets it without code of its own. (Built so in #622; a plugin's own desktop window does not
+exist yet, and a page outside Part Edit's pane gets `auto`, as that window will.)
 
-**The override.** Settings, Look, "Tab placement" (`tabPlacement` in the theme, [ui/THEME.md](../../ui/THEME.md))
-gains a first value, **Automatic** (the context's choice, the default), beside `top`, `side`, `bottom`. A
-person who picks a fixed placement gets it everywhere, over the context's choice. A plugin's tabs follow the
+**The override.** Settings, Appearance (the look page), "Tab placement": **Automatic** (the default), `top`, `side`,
+`bottom`, kept in the configuration folder's `tab-placement.txt` ([ui/SETTINGS-APP.md](../../ui/SETTINGS-APP.md) A8).
+Automatic takes the theme's `tabPlacement` ([ui/THEME.md](../../ui/THEME.md)) when it names one, else the context's
+choice (the theme format keeps `auto`, `top` and `side`, `auto` now meaning the context's). A person who picks a fixed
+placement gets it everywhere, over the theme's and the context's choice. A plugin's tabs follow the
 setting by default; a plugin whose layout places its tabs itself overrides it (decided by the owner, 2026-12-13).
 
 Without touch nothing changes: the strips are the tab family's ([ui/TABS.md](../../ui/TABS.md#without-touch)),
@@ -240,7 +244,7 @@ Layout format version 2 adds one element (version 1 files still read, unchanged)
 
 ```json
 { "element": "widget",
-  "source": "widgets/vowel.slint",          // a file in the plugin's Layouts/ folder
+  "source": "widgets/vowel.slint",          // a file in the widgets/ folder beside this layout
   "component": "VowelSpace",                 // the exported component to draw
   "api": 1,                                  // the widget contract it was written for
   "parameters": [                            // bound in this order: the widget's values[0], values[1], ...
@@ -359,8 +363,13 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   and it is refused. A count not written in the file is unbounded and refused. This list is a deny list over
   Slint's built-in names: a Slint upgrade that adds a built-in that reaches out passes it until it is added here, so
   the list is part of an upgrade's work, and step 5's allow list replaces it.
-- The loader and the source read serve only regular files whose canonical path is in the widget's folder: a
-  symbolic link out of it, a device or a pipe is refused.
+- A widget's `source` is resolved by `oscairn_layout::widget_file` (#702): a path under its own layout folder's
+  `widgets/` (`Layouts/widgets/` for the plain layouts, `Layouts/<id>/widgets/` for a plugin's own), and that
+  `widgets/` folder is the widget's folder: the loader and the source read serve only regular files whose canonical
+  path is in it, so a symbolic link out of it (to another plugin's widgets or anything else), a device or a pipe is
+  refused, and an import cannot reach another plugin's files. The Rust layout reader (`oscairn_layout`) reads the
+  `widget` element in version 2 files; layout.cpp does not know it yet, so the plugin check refuses such a file until
+  step 5.
 - A widget changes a parameter only in answer to the person: its `set`, `begin` and `select` are taken while the host
   calls its `adjust` or `activate`, or while one of its own touch areas is pressed (`pressed` is the touch's, which
   the widget cannot set); otherwise they are dropped (`end` always closes a gesture it began). A value that is not a
@@ -600,17 +609,21 @@ definition, and the cache of 8 bounds what is held (about 11 MB on the unit) as 
 
 ### Packaging
 
-Widget files live in `Layouts/widgets/` (images in `Layouts/widgets/images/`) beside the build, as layout files
-do, so they are inside the `build` part of an [RFC 0050](0050-packages-with-multiple-part-types.md) package,
+Widget files live in a `widgets/` folder beside the layouts that use them (images in its `images/`):
+`Layouts/widgets/` for the plain layouts, `Layouts/<plugin id>/widgets/` for a plugin's own folder in a bundle of
+several plugins (#699; `widgets` is reserved and never a plugin id's folder). A widget's `source` resolves within its
+own layout's folder only, so one plugin's layout cannot reach another plugin's widgets. They are beside the build, as
+layout files are, so they are inside the `build` part of an [RFC 0050](0050-packages-with-multiple-part-types.md) package,
 covered by its digest and the publisher's signature, and installed with each plugin version. Identical files
 across the platforms' build parts are one blob (parts are stored by hash), so shipping them in every build costs
 nothing. No new part kind. RFC 0050's limits and path rules apply, and the widget check adds its own above.
 
 ### The layout check
 
-`core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2: the
+`core/control/src/layout.cpp` (`oscairn::layoutError`) and `docs/layout-file.schema.json` learn version 2 (the `tabs`
+block and nested pages came first, in step 3, #623; step 5 adds the rest): the
 `widget` element (its fields, its parameter references, a required `fallback` checked as an element, `source`
-inside `Layouts/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
+under its own layout folder's `widgets/`, `api` a whole number) and the `tabs` block (levels, placements, nesting). `layout.cpp` does
 not compile Slint: `oscairn-plugin-check` runs the Rust widget checker for each `widget` element and reports
 its `FAIL:` lines under the layout file's name and JSON path, as it does now. The widget checker is Rust (new
 components are), lives in `ui/` beside the runtime that shares its loader, allow list and limits, and is built

@@ -14,12 +14,13 @@ pub mod plugin_discovery;
 pub mod services;
 mod more;
 mod queue;
-mod state;
+/// StateFiles.h's bundle, published whole, and std::filesystem's error text, for the control layer's saves too.
+pub mod state;
 mod window;
 
 use bindings::*;
-pub use host::{Descriptor, Failure, Host, Parameter, Port, TransportWatch};
-pub use instance::{precise, Instance, Statistics};
+pub use host::{Descriptor, Failure, Host, Parameter, Port, TransportWatch, MAX_AUDIO_CHANNELS};
+pub use instance::{precise, Instance, StandInPlugin, Statistics};
 /// For Rust callers of Instance: the asset table a plugin resolves through, and the failure kind that is a bad argument.
 pub use bindings::{oscairn_clap_assets, oscairn_clap_statistics, OSCAIRN_CLAP_INVALID_ARGUMENT as INVALID_ARGUMENT};
 /// A plugin worker's window events, on its main thread (kick::clap::runWindowEvents).
@@ -427,7 +428,7 @@ mod tests {
         names.sort();
         let fnv = names.iter().flat_map(|p| std::fs::read(p).unwrap()).filter(|&b| b != b'\r').fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
         assert_eq!(
-            fnv, 0x6aef_0be2_50cd_8224,
+            fnv, 0x2b9f_badd_c741_8787,
             "core/clap-ext/include/oscairn-clap changed: re-vendor oscairn-clap-sys (vendor/README.md) and update this hash"
         );
     }

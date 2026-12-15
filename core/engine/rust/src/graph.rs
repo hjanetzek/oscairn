@@ -4,8 +4,8 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! shortcut: in-process CLAP plugins only, with notes and audio routes; no worker placement, shared engines or effect
-//! contexts, parameter lanes, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
+//! shortcut: in-process CLAP plugins only, with notes, audio routes and parameter lanes (mappings and controls); no worker
+//! placement, shared engines or effect contexts, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
 //! that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
@@ -14,6 +14,7 @@ use crate::budget::Activity;
 use crate::edit::{self, Facts, Port, Route as AudioRoute, Routes};
 use crate::edit_notes::{self, Hold, Note, Notes as NoteTable};
 use crate::event::Event;
+use crate::math;
 use crate::notes::Notes;
 use crate::plan;
 pub use crate::route::Zone;
@@ -24,7 +25,7 @@ use oscairn_clap_host::{Instance, TransportWatch};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -37,6 +38,9 @@ const NOTE_END_QUIET: f64 = 2.0; // Graph::noteEndQuiet, seconds
 const MIXING_RESERVE: f32 = 0.15; // worker::mixingReserve
 const MAX_MIDI_OUT: usize = 1024; // Graph::maxMidiOut
 const RETIRED: usize = 8; // Graph::Retired's room
+const QUEUED_PARAMETERS: usize = 256; // Graph::queuedParameters
+const PARAM_IS_READONLY: u32 = 1 << 2; // CLAP_PARAM_IS_READONLY
+const PARAM_IS_STEPPED: u32 = 1; // CLAP_PARAM_IS_STEPPED
 const AUDIO_PORT_IS_MAIN: u32 = 1; // CLAP_AUDIO_PORT_IS_MAIN
 const BEAT_SPACE: u16 = 1001; // kick::clap::Host::beatSpace
 const BEAT_FACTOR: f64 = (1u64 << 31) as f64; // CLAP_BEATTIME_FACTOR
@@ -79,6 +83,53 @@ pub struct Connection {
     pub live: [u8; 4],
 }
 
+/// Graph::ControlCurve: one curve on a control's path, its kind as MacroTarget::Curve numbers them (Table excepted).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct ControlCurve {
+    pub kind: u8,
+    pub start: f64,
+    pub end: f64,
+    pub shift: f64,
+    pub low: f64,
+    pub high: f64,
+    pub exponent: f64,
+}
+impl ControlCurve {
+    /// Graph::ControlCurve::shape: 0..1 to 0..1; std::fma where the C++ has it.
+    pub fn shape(&self, value: f64) -> f64 {
+        let x = value.clamp(0.0, 1.0);
+        match self.kind {
+            1 => (math::exp(4.0 * x) - 1.0) / (math::exp(4.0) - 1.0),
+            2 => math::log1p((math::exp(4.0) - 1.0) * x) / 4.0,
+            3 => x * x * (3.0 - 2.0 * x),
+            4 if x > 0.0 => math::exp((self.high - self.low).mul_add(x, self.low) / 20.0 * std::f64::consts::LN_10),
+            4 => 0.0,
+            5 => math::pow(x, self.exponent),
+            _ => x,
+        }
+    }
+}
+/// Graph::ControlTarget: a parameter a lane's control reaches, the curves on the way, the control's value when the
+/// path was made (a modulating event's origin), and whether it reaches the parameter as modulation.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ControlTarget {
+    pub target: u32,
+    pub param: u32,
+    pub path: Vec<ControlCurve>,
+    pub origin: f64,
+    pub modulate: bool,
+}
+/// Graph::ControlTargets: by (source node, lane).
+pub type ControlTargets = BTreeMap<(u32, u32), Vec<ControlTarget>>;
+/// Graph::Mapping: a lane's events straight to a parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapping {
+    pub source: u32,
+    pub lane: u32,
+    pub target: u32,
+    pub param: u32,
+}
+
 /// A node: its plugin, and what the plans share of it. A copy is the same node (Graph::Node), as the undo history holds it.
 #[derive(Clone)]
 pub struct Hosted {
@@ -117,6 +168,7 @@ struct Plan {
     notes: *mut Notes,
     steps: Vec<Step>,
     held: *mut Hold,
+    replacement: u64, // Graph::Plan::replacementSerial: a plan from publish_replacement differs from the one before
 }
 struct Step {
     host: Arc<Instance>,
@@ -155,6 +207,10 @@ struct Exchange {
     tail: AtomicUsize, // the control thread's pops
     live_target: [AtomicU32; LIVE_GAINS],
     live_jump: [AtomicBool; LIVE_GAINS],
+    // Graph::queued_: parameter values and modulation for the next block, one producer (the control thread), one consumer.
+    queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param (bit 32: a modulation), the value's or amount's bits
+    queue_head: AtomicUsize,
+    queue_tail: AtomicUsize,
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -190,7 +246,11 @@ pub struct Graph {
     hosts: BTreeMap<u32, Hosted>,
     removed: Vec<Arc<Instance>>, // plugins taken out that a plan may still play: serviced until let go
     next_id: u32,
+    replacement: u64, // Graph::replacementSerial_
     exchange: Arc<Exchange>,
+    param_targets: BTreeMap<(u32, u32), (u32, u32)>, // (source, lane) -> (target, param)
+    control_targets: ControlTargets,
+    planned: BTreeMap<u32, *const Instance>, // the nodes at the last commit, by their plugin (Graph::planned_)
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -212,6 +272,7 @@ pub struct GraphAudio {
     drops: u64,
     midi: [oscairn_midi; MAX_MIDI_OUT],
     midi_count: u32,
+    params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued values and modulation (Graph::blockParameters_)
     deadlines: bool,
     low_slack: f32,
     worker_budget_us: f32,
@@ -258,6 +319,9 @@ impl Graph {
             tail: AtomicUsize::new(0),
             live_target: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             live_jump: std::array::from_fn(|_| AtomicBool::new(false)),
+            queued: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            queue_head: AtomicUsize::new(0),
+            queue_tail: AtomicUsize::new(0),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -277,12 +341,29 @@ impl Graph {
             drops: 0,
             midi: [oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
             midi_count: 0,
+            params: std::array::from_fn(|_| oscairn_param { node: 0, event: Event([0; 64]) }),
             deadlines: env("OSCAIRN_WORKER_DEADLINE").is_some_and(|v| v != "0"),
             low_slack: env("OSCAIRN_DEADLINE_SLACK_US").map_or(0.0, |us| us.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1e6)),
             worker_budget_us,
             audio_cores: audio_cores as f32,
         };
-        Ok((Graph { rate, max_frames, outputs, output_channels: 2, routes, notes, hosts: BTreeMap::new(), removed: Vec::new(), next_id: 1, exchange }, audio))
+        let graph = Graph {
+            rate,
+            max_frames,
+            outputs,
+            output_channels: 2,
+            routes,
+            notes,
+            hosts: BTreeMap::new(),
+            removed: Vec::new(),
+            next_id: 1,
+            replacement: 0,
+            exchange,
+            param_targets: BTreeMap::new(),
+            control_targets: BTreeMap::new(),
+            planned: BTreeMap::new(),
+        };
+        Ok((graph, audio))
     }
 
     pub fn rate(&self) -> f64 {
@@ -317,6 +398,60 @@ impl Graph {
             Hosted { host: Arc::new(host), activity: Arc::default(), peaks: Arc::new(Default::default()), retiring: false, audio_inputs, audio_outputs };
         self.hosts.insert(id, hosted);
         Ok(id)
+    }
+
+    /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
+    /// counted afresh.
+    pub fn add_host(&mut self, host: Arc<Instance>) -> Result<u32, String> {
+        if self.next_id >= GRAPH_INPUT {
+            return Err("Graph node IDs exhausted".into());
+        }
+        let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.hosts.insert(id, Hosted { host, activity: Arc::default(), peaks: Arc::new(Default::default()), retiring: false, audio_inputs, audio_outputs });
+        Ok(id)
+    }
+
+    /// Graph::reload: node `id`'s plugin loaded afresh in its place, the node's counters kept.
+    pub fn reload(&mut self, id: u32, path: &str, plugin_id: &str) -> Result<(), String> {
+        if !self.hosts.contains_key(&id) {
+            return Err("no such graph node".into());
+        }
+        let host = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        self.set_host(id, Arc::new(host))
+    }
+
+    /// Graph::setHost: node `id` played by another plugin (a stand-in in its place), the node's counters kept.
+    pub fn set_host(&mut self, id: u32, host: Arc<Instance>) -> Result<(), String> {
+        let Some(mut node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
+        (node.audio_inputs, node.audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
+        node.host = host;
+        if let Some(old) = self.hosts.insert(id, node) {
+            self.removed.push(old.host);
+        }
+        Ok(())
+    }
+
+    /// Graph::release: the node taken out as remove does, its plugin handed to the caller instead of the removed list
+    /// (the plan playing it holds its own reference until it is let go).
+    pub fn release(&mut self, node: u32) -> Option<Arc<Instance>> {
+        let host = self.hosts.get(&node)?.host.clone();
+        self.remove(node);
+        if let Some(at) = self.removed.iter().rposition(|h| Arc::ptr_eq(h, &host)) {
+            self.removed.remove(at);
+        }
+        Some(host)
+    }
+
+    /// Graph::idle: `node` rang out: held `held_frames` since it retired, or sounding nothing and asleep, quiet
+    /// `quiet_frames`, or retired `limit_frames`.
+    pub fn idle(&self, node: u32, quiet_frames: u64, limit_frames: u64, held_frames: u64) -> bool {
+        self.hosts.get(&node).is_none_or(|n| {
+            let a = &n.activity;
+            let age = a.age.load(Relaxed);
+            age >= held_frames || (a.sounding.load(Relaxed) == 0 && (a.asleep.load(Relaxed) || a.quiet.load(Relaxed) >= quiet_frames || age >= limit_frames))
+        })
     }
 
     fn facts(&self) -> Facts {
@@ -437,6 +572,11 @@ impl Graph {
         if let Some(gone) = self.hosts.remove(&node) {
             self.removed.push(gone.host);
         }
+        self.param_targets.retain(|from, to| from.0 != node && to.0 != node);
+        self.control_targets.retain(|from, list| {
+            list.retain(|t| t.target != node);
+            from.0 != node && !list.is_empty()
+        });
         // SAFETY: this graph's tables.
         unsafe {
             edit::erase_node(self.routes, node);
@@ -448,12 +588,73 @@ impl Graph {
     pub fn commit(&mut self, ramped: bool) -> Result<(), Refused> {
         let plan = self.compile(ramped)?;
         self.collect();
+        self.planned = self.hosts.iter().map(|(&id, n)| (id, Arc::as_ptr(&n.host))).collect();
         let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
         if !old.is_null() {
             // SAFETY: a plan the audio thread never took.
             drop(unsafe { Box::from_raw(old) });
         }
         Ok(())
+    }
+
+    /// Graph::planned: whether the plan last committed has this node's plugin (anything else waits for its commit).
+    pub fn planned(&self, node: u32) -> bool {
+        self.planned.get(&node).is_some_and(|&p| self.hosts.get(&node).is_some_and(|n| std::ptr::eq(p, Arc::as_ptr(&n.host))))
+    }
+
+    /// Graph::mapParamTarget: a lane of `source` drives `param` of `target`, staged.
+    pub fn map_param_target(&mut self, source: u32, lane: u32, target: u32, param: u32) -> Result<(), Refused> {
+        if !self.hosts.contains_key(&source) || source == target {
+            return Err(Refused("a parameter mapping needs two different nodes"));
+        }
+        let Some(t) = self.hosts.get(&target) else { return Err(Refused("a parameter mapping needs two different nodes")) };
+        if !t.host.parameters(|ps| ps.iter().any(|p| p.id == param && p.flags & PARAM_IS_READONLY == 0)) {
+            return Err(Refused("the target has no such parameter, or it is read-only"));
+        }
+        self.param_targets.insert((source, lane), (target, param));
+        Ok(())
+    }
+    /// Graph::unmapParamTarget.
+    pub fn unmap_param_target(&mut self, source: u32, lane: u32) {
+        self.param_targets.remove(&(source, lane));
+    }
+    /// Graph::mappings, by source and lane.
+    pub fn mappings(&self) -> Vec<Mapping> {
+        self.param_targets.iter().map(|(&(source, lane), &(target, param))| Mapping { source, lane, target, param }).collect()
+    }
+    /// Graph::setControlTargets: only what can be compiled, a source and targets in the graph and no lane driving its
+    /// own node; staged.
+    pub fn set_control_targets(&mut self, mut targets: ControlTargets) {
+        targets.retain(|from, list| {
+            list.retain(|t| self.hosts.contains_key(&t.target) && t.target != from.0 && !t.path.is_empty());
+            self.hosts.contains_key(&from.0) && !list.is_empty()
+        });
+        self.control_targets = targets;
+    }
+    pub fn control_targets(&self) -> &ControlTargets {
+        &self.control_targets
+    }
+    /// Graph::queueParameter: a parameter's plain value at the next block, without a plan. False: the queue is full.
+    pub fn queue_parameter(&self, node: u32, param: u32, value: f64) -> bool {
+        self.queue(node, param, value, false)
+    }
+    /// Graph::queueModulation: a parameter's CLAP modulation, plain, at the next block. False: the queue is full.
+    pub fn queue_modulation(&self, node: u32, param: u32, amount: f64) -> bool {
+        self.queue(node, param, amount, true)
+    }
+    fn queue(&self, node: u32, param: u32, value: f64, modulation: bool) -> bool {
+        let x = &*self.exchange;
+        let head = x.queue_head.load(Relaxed);
+        if head - x.queue_tail.load(Acquire) == QUEUED_PARAMETERS {
+            return false;
+        }
+        if let Some(slot) = x.queued.get(head % QUEUED_PARAMETERS) {
+            slot[0].store(u64::from(node), Relaxed);
+            slot[1].store(u64::from(param) | u64::from(modulation) << 32, Relaxed);
+            slot[2].store(value.to_bits(), Relaxed);
+        }
+        x.queue_head.store(head + 1, Release);
+        true
     }
 
     /// The plans the audio thread let go, freed, and the plugins taken out that only this graph still holds.
@@ -496,6 +697,136 @@ impl Graph {
         }
     }
 
+    /// Graph::prepareReplacement: an empty graph like this one, its node IDs going on from here, built beside it and
+    /// published whole (publish_replacement). Its own plans go nowhere: it has no audio thread.
+    pub fn prepare_replacement(&self) -> Result<Graph, Refused> {
+        let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
+        next.next_id = self.next_id;
+        Ok(next)
+    }
+
+    /// The live gains' targets (Graph::liveGain for each slot), as the route edits freeze them.
+    fn live_gains(&self) -> [f32; LIVE_GAINS] {
+        std::array::from_fn(|i| f32::from_bits(self.exchange.live_target.get(i).map_or(1f32.to_bits(), |t| t.load(Relaxed))))
+    }
+
+    /// Graph::carryOver: each of `ids` taken from `current` as it is (its plugin, counters and meters), retiring, with
+    /// its routes (live gains frozen) and its note connections draining.
+    pub fn carry_over(&mut self, current: &Graph, ids: &std::collections::BTreeSet<u32>) -> Result<(), Refused> {
+        for id in ids {
+            if self.hosts.contains_key(id) {
+                return Err(Refused("a carried-over node ID is taken"));
+            }
+            if !current.hosts.contains_key(id) {
+                return Err(Refused("no such graph node"));
+            }
+        }
+        for id in ids {
+            let Some(mut node) = current.hosts.get(id).cloned() else { continue };
+            // Graph::setRetiring: counting starts afresh, not idle until it has been counted. At every change, one already
+            // retiring too: the node table's carry_over clears the flag, so setRetiring always gives new counters.
+            node.retiring = true;
+            let activity = Activity::default();
+            activity.sounding.store(u32::MAX, Relaxed);
+            node.activity = Arc::new(activity);
+            self.hosts.insert(*id, node);
+        }
+        self.next_id = self.next_id.max(current.next_id); // a replacement prepared ahead: the current graph may have added since
+        let (list, live): (Vec<u32>, _) = (ids.iter().copied().collect(), current.live_gains());
+        // SAFETY: both graphs' tables, the lists read during the calls.
+        unsafe {
+            edit::carry_over(self.routes, current.routes, live.as_ptr(), list.as_ptr(), list.len() as u32);
+            edit_notes::carry_over(self.notes, current.notes, list.as_ptr(), list.len() as u32);
+        }
+        Ok(())
+    }
+
+    /// Graph::takeNotes: `node` here takes over `from`'s notes in `current`. The input's connection takes the old ledger
+    /// (with none, the held notes are released); a retiring source's connection comes along draining.
+    pub fn take_notes(&mut self, current: &Graph, from: u32, node: u32) {
+        let facts = self.facts();
+        // SAFETY: both graphs' tables and this graph's facts.
+        unsafe { edit_notes::take_notes(self.notes, &facts, current.notes, from, node) };
+    }
+
+    /// Graph::ringOut: `from`'s routes in `current` played through `node`'s ring-out port here; how many it could not.
+    pub fn ring_out(&mut self, current: &Graph, from: u32, node: u32) -> Result<usize, Refused> {
+        let (facts, live, mut lost) = (self.facts(), current.live_gains(), 0u64);
+        // SAFETY: both graphs' tables and this graph's facts.
+        refused(unsafe { edit::ring_out(self.routes, &facts, current.routes, live.as_ptr(), from, node, &mut lost) })?;
+        Ok(lost as usize)
+    }
+
+    /// Graph::fadeRoutes: the output routes from `nodes` (and from `ringing`'s ring-out ports) through live gain `slot`.
+    pub fn fade_routes(&mut self, nodes: &std::collections::BTreeSet<u32>, ringing: &std::collections::BTreeSet<u32>, slot: u8) {
+        let (a, b): (Vec<u32>, Vec<u32>) = (nodes.iter().copied().collect(), ringing.iter().copied().collect());
+        // SAFETY: this graph's table, the lists read during the call.
+        unsafe { edit::fade_routes(self.routes, a.as_ptr(), a.len() as u32, b.as_ptr(), b.len() as u32, slot) };
+    }
+    /// Graph::fadeFrom: what `nodes` feed the output through, faded by live gain `slot`.
+    pub fn fade_from(&mut self, nodes: &std::collections::BTreeSet<u32>, slot: u8) {
+        let (a, live): (Vec<u32>, _) = (nodes.iter().copied().collect(), self.live_gains());
+        // SAFETY: this graph's table, the list and gains read during the call.
+        unsafe { edit::fade_from(self.routes, a.as_ptr(), a.len() as u32, slot, live.as_ptr()) };
+    }
+    /// Graph::unfade: no route through live gain `slot` any more.
+    pub fn unfade(&mut self, slot: u8) {
+        // SAFETY: this graph's table.
+        unsafe { edit::unfade(self.routes, slot) };
+    }
+    /// Graph::dropRingOut: `node`'s ring-out routes gone (`older`: only the older pair's).
+    pub fn drop_ring_out(&mut self, node: u32, older: bool) {
+        // SAFETY: this graph's table.
+        unsafe { edit::drop_ring_out(self.routes, node, older) };
+    }
+    /// Graph::ringOutRoutes: how many routes leave `node`'s ring-out port.
+    pub fn ring_out_routes(&self, node: u32) -> usize {
+        // SAFETY: this graph's table.
+        unsafe { edit::ring_out_routes(self.routes, node) as usize }
+    }
+
+    /// Graph::publishReplacement: `next` compiled and published in one step, the audio thread taking it as a new
+    /// Performance (begin_block's true). `on_publish` runs between the compile and the swap, which cannot fail. The
+    /// plugins here that `next` does not hold go to the removed list; one carried over or taken over under another ID
+    /// stays in use, and listing it too would keep it alive for ever (collect frees at one owner). The mappings and
+    /// control targets are `next`'s from then on, and its nodes the planned ones. `next` is left with this graph's old
+    /// nodes, tables and targets.
+    pub fn publish_replacement(&mut self, next: &mut Graph, on_publish: impl FnOnce()) -> Result<(), Refused> {
+        if next.rate != self.rate || next.max_frames != self.max_frames || next.output_channels != self.output_channels {
+            return Err(Refused("Replacement device layout mismatch"));
+        }
+        next.replacement = self.replacement + 1;
+        let plan = next.compile(false)?;
+        let staying: Vec<*const Instance> = next.hosts.values().map(|n| Arc::as_ptr(&n.host)).collect();
+        on_publish();
+        let gone = self.hosts.values().filter(|n| !staying.contains(&Arc::as_ptr(&n.host))).map(|n| n.host.clone());
+        self.removed.extend(gone.collect::<Vec<_>>());
+        std::mem::swap(&mut self.hosts, &mut next.hosts);
+        std::mem::swap(&mut self.routes, &mut next.routes);
+        std::mem::swap(&mut self.notes, &mut next.notes);
+        // The parameter mappings and the controls' targets are the replacement's, as the plan it compiled them into.
+        std::mem::swap(&mut self.param_targets, &mut next.param_targets);
+        std::mem::swap(&mut self.control_targets, &mut next.control_targets);
+        self.next_id = next.next_id;
+        self.replacement = next.replacement;
+        self.planned = self.hosts.iter().map(|(&id, n)| (id, Arc::as_ptr(&n.host))).collect(); // Graph::notePlanned
+        let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
+        if !old.is_null() {
+            // SAFETY: a plan the audio thread never took.
+            drop(unsafe { Box::from_raw(old) });
+        }
+        Ok(())
+    }
+
+    /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
+    /// C++ throws; its callers ask only of nodes there).
+    pub fn silent(&self, node: u32, quiet_frames: u64) -> bool {
+        self.hosts.get(&node).is_none_or(|n| {
+            let a = &n.activity;
+            a.sounding.load(Relaxed) == 0 && (a.asleep.load(Relaxed) || a.quiet.load(Relaxed) >= quiet_frames)
+        })
+    }
+
     /// Graph::compile, for what this graph holds so far.
     fn compile(&self, ramped: bool) -> Result<Box<Plan>, Refused> {
         let mut input = plan::Input {
@@ -517,6 +848,24 @@ impl Graph {
             }
         };
         let ports = |h: &Instance, input: bool| h.ports(input, |p| p.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect());
+        // The parameters lanes target, sorted: a node's are listed in its plugin's order.
+        let mut targets: Vec<(u32, u32)> = self.param_targets.values().copied().collect();
+        targets.extend(self.control_targets.values().flatten().map(|t| (t.target, t.param)));
+        targets.sort_unstable();
+        let params = |id: u32, h: &Instance| -> Vec<plan::Param> {
+            h.parameters(|ps| {
+                ps.iter()
+                    .filter(|p| targets.binary_search(&(id, p.id)).is_ok())
+                    .map(|p| plan::Param {
+                        id: p.id,
+                        minimum: p.minimum,
+                        maximum: p.maximum,
+                        stepped: p.flags & PARAM_IS_STEPPED != 0,
+                        readonly: p.flags & PARAM_IS_READONLY != 0,
+                    })
+                    .collect()
+            })
+        };
         for (&id, node) in &self.hosts {
             input.nodes.push(plan::Node {
                 id,
@@ -528,6 +877,7 @@ impl Graph {
                 inputs: ports(&node.host, true),
                 outputs: ports(&node.host, false),
                 rings_out: node.host.rings_out(),
+                params: params(id, &node.host),
                 ..Default::default()
             });
         }
@@ -545,8 +895,8 @@ impl Graph {
             let mut data = std::ptr::null();
             // SAFETY: this graph's table, its pairs alive until its next edit.
             unsafe {
-                let n = edit_notes::draining(self.notes, &mut data);
-                edit::slice(data, n).chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
+                let n = edit_notes::draining(self.notes, &mut data); // pairs, two IDs each
+                edit::slice(data, n * 2).chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
             }
         };
         let mut route_ids: Vec<*mut crate::route::NoteRoute> = Vec::new();
@@ -569,6 +919,17 @@ impl Graph {
                 draining: draining.binary_search(&(e.from, e.to)).is_ok(),
             });
         }
+        input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
+        let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
+        input.controls = self
+            .control_targets
+            .iter()
+            .map(|(&(source, lane), list)| plan::ControlLane {
+                source,
+                lane,
+                targets: list.iter().map(|t| plan::ControlTarget { target: t.target, param: t.param }).collect(),
+            })
+            .collect();
         let mut out = plan::Output::default();
         plan::plan(&input, &mut out).map_err(|f| Refused(f.message()))?;
 
@@ -576,7 +937,7 @@ impl Graph {
         // The ledgers first, so the plan frees them after what names them.
         // SAFETY: this graph's table.
         let held = unsafe { edit_notes::hold(self.notes) };
-        let mut plan = Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held });
+        let mut plan = Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement });
         let mut audio_steps = Vec::new();
         for s in &out.steps {
             let n = hosted(s.node)?;
@@ -709,6 +1070,25 @@ impl Graph {
                 may_rest: s.may_rest,
             });
         }
+        // The controls the steps' lane routes name, by index: each its path of curves (the run copies them).
+        let mut chosen = Vec::new();
+        for &(lane, target) in &out.controls {
+            chosen.push(lanes.get(lane as usize).and_then(|l| l.get(target as usize)).ok_or(Refused(plan::Fail::Range.message()))?);
+        }
+        let paths: Vec<Vec<oscairn_curve>> = chosen
+            .iter()
+            .map(|c| {
+                c.path
+                    .iter()
+                    .map(|k| oscairn_curve { kind: k.kind, start: k.start, end: k.end, shift: k.shift, low: k.low, high: k.high, exponent: k.exponent })
+                    .collect()
+            })
+            .collect();
+        let controls: Vec<oscairn_control> = chosen
+            .iter()
+            .zip(&paths)
+            .map(|(c, p)| oscairn_control { path: p.as_ptr(), count: p.len() as u32, origin: c.origin, modulate: c.modulate })
+            .collect();
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -725,8 +1105,8 @@ impl Graph {
                 0,
                 std::ptr::null(),
                 0,
-                std::ptr::null(),
-                0,
+                controls.as_ptr(),
+                controls.len() as u32,
             );
         }
         Ok(plan)
@@ -937,8 +1317,8 @@ fn plugins(context: *mut c_void) -> oscairn_plugins {
 }
 
 impl GraphAudio {
-    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. Always false for now:
-    /// true would mean a replacement plan (a new Performance, the transport starts again), and none are made yet.
+    /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True: it is a
+    /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
         let x = &*self.exchange;
         let (head, tail) = (x.head.load(Relaxed), x.tail.load(Acquire));
@@ -949,6 +1329,14 @@ impl GraphAudio {
         if plan.is_null() {
             return false;
         }
+        // SAFETY: plans this thread holds (Exchange's contract).
+        let replacement = unsafe {
+            if self.current.is_null() {
+                (*plan).replacement != 0
+            } else {
+                (*self.current).replacement != (*plan).replacement
+            }
+        };
         if !self.current.is_null() {
             // SAFETY: two live plans, this thread's (Exchange's contract).
             unsafe {
@@ -968,7 +1356,7 @@ impl GraphAudio {
             x.head.store(head + 1, Release);
         }
         self.current = plan;
-        false
+        replacement
     }
 
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
@@ -1000,6 +1388,25 @@ impl GraphAudio {
                 *was = to;
             }
         }
+        // Parameter values and modulation queued since the last block (queueParameter, queueModulation), for their nodes'
+        // steps.
+        let x = &*self.exchange;
+        let mut param_count = 0;
+        let (mut tail, head) = (x.queue_tail.load(Relaxed), x.queue_head.load(Acquire));
+        while tail != head {
+            if let (Some(q), Some(p)) = (x.queued.get(tail % QUEUED_PARAMETERS), self.params.get_mut(param_count)) {
+                let param = q[1].load(Relaxed);
+                let kind = if param >> 32 != 0 { crate::event::PARAM_MOD } else { crate::event::PARAM_VALUE }; // the same layout, value or amount at 48
+                let mut m = Event::header(crate::event::PARAM_SIZE, 0, crate::event::CORE_SPACE, kind, 1); // CLAP_EVENT_IS_LIVE
+                m.set_u32(16, param as u32);
+                m.set_address(crate::event::PARAM_NOTE, -1, -1, -1, -1);
+                m.set_f64(48, f64::from_bits(q[2].load(Relaxed)));
+                *p = oscairn_param { node: q[0].load(Relaxed) as u32, event: m };
+                param_count += 1;
+            }
+            tail += 1;
+            x.queue_tail.store(tail, Release);
+        }
         if self.current.is_null() {
             clear(outputs);
             return true;
@@ -1026,8 +1433,8 @@ impl GraphAudio {
             events: events.as_ptr(),
             count: events.len() as u32,
             tags: tags.map_or(std::ptr::null(), <[u8]>::as_ptr),
-            params: std::ptr::null(),
-            param_count: 0,
+            params: self.params.as_ptr(),
+            param_count: param_count as u32,
             beat: &beat,
             panic_input: false,
             panic_notes: false,

@@ -133,6 +133,9 @@ struct AssetResolver {
     // state's mapped paths): where it is when a registered or installed library holds it, else a
     // copy in the user library. Throws std::exception carrying the reason.
     virtual AssetReference create(const std::string&) { throw std::runtime_error("this host has no sound asset store"); }
+    // A plugin worker's file, as a descriptor the engine opened itself (CRT on Windows) and its file name: always a copy
+    // in the user library, read only through the descriptor (oscairn.assets' create from a worker). The caller closes it.
+    virtual AssetReference createOpened(int, const std::string&) { throw std::runtime_error("this host has no sound asset store"); }
     // Where an installed sample's record is (oscairn.assets draft 4's resolve_sample): its pack and
     // the record's offset, length and preload span, by the sample's id (64 lowercase hex digits).
     // Throws std::exception carrying the reason.

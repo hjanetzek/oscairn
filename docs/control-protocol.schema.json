@@ -282,6 +282,14 @@
       ],
       "description": "RFC 0016's node roles and RFC 0032's arpeggiator"
     },
+    "OffMode": {
+      "enum": [
+        "bypassTrails",
+        "bypassNoTrails",
+        "silent"
+      ],
+      "description": "What a plugin does when off (issue 477): bypassTrails passes what reached it around it and rings its tail out on top, bypassNoTrails passes it around and cuts its output over a 5 ms fade, silent passes nothing and rings its tail out"
+    },
     "Master": {
       "type": "object",
       "description": "The Performance's level (a gain) and pan (a balance) on its main output, the first audio output port, after everything that plays there",
@@ -6361,6 +6369,45 @@
               "$ref": "#/$defs/Id"
             },
             "method": {
+              "const": "graph.offMode",
+              "description": "Sets what a plugin does when off (an edit, staged until commit)"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                },
+                "mode": {
+                  "$ref": "#/$defs/OffMode"
+                }
+              },
+              "required": [
+                "node",
+                "mode"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
               "const": "wires.mix"
             },
             "params": {
@@ -8545,6 +8592,10 @@
           "type": "boolean",
           "description": "Switched off and still sounding out: notes held, a tail"
         },
+        "offMode": {
+          "$ref": "#/$defs/OffMode",
+          "description": "What it does when off: its own mode (graph.offMode) or the default where it is placed"
+        },
         "role": {
           "anyOf": [
             {
@@ -8606,6 +8657,7 @@
         "noteOutputs",
         "enabled",
         "ringing",
+        "offMode",
         "shared",
         "parameterRevision"
       ],

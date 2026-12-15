@@ -517,6 +517,11 @@ can declare them correctly:
 The fields and rules in full:
 [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md#pages-and-tabs-tab_count-tab-param_tab-draft-6-each-may-be-null).
 
+Where the pages and tabs go is the host's: along the bottom in Part Edit's pane, strips or rails
+elsewhere by the room there is, and the person's Tab placement setting over both
+([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#the-hosts-placement-step-2)). A plugin says which
+pages and tabs it has, never where they go.
+
 ### The generated editor
 
 A plugin with no layout file that fits the screen (and no editor of its own) is edited on the
@@ -534,7 +539,9 @@ drawn only on a layout file's pages.
 ### Layout files
 
 A plugin can lay out its own pages as data: a JSON file per screen mode in `Layouts/` beside its
-build ([layout-file.md](layout-file.md)), checked at install. The Rust UI draws the first mode whose
+build ([layout-file.md](layout-file.md)), checked at install. A bundle of several plugins gives each
+its own files in `Layouts/<plugin id>/`; a plugin without a folder of its own reads the plain
+`Layouts/` files. The Rust UI draws the first mode whose
 `min` fits the screen (full before compact) in place of the generated editor, and the generated
 editor where no file fits or a file does not read against the plugin's parameters. Drawn today:
 pages, `label` as a heading, `knob`, `slider`, `drawbar` (a vertical organ drawbar, pulled down for
@@ -1358,6 +1365,14 @@ writing tests:
   its part's MIDI out, instead of making sound. It prints one line per check, and what the
   plugin cost while it played (its busiest 256-frame block at 48 kHz as a share of the block's
   time, and its memory) as the `--estimate` for `oscairn-sign plugin-package`.
+  The check renders faster than real time, so when the plugin offers `clap.render` and its
+  `has_hard_realtime_requirement()` is false, every render (the first, the reopen, each comparison,
+  `--state-from`) tells it `CLAP_RENDER_OFFLINE`, and a plugin that streams from disk can wait for
+  its data; with a hard real-time requirement or no extension it renders in real-time mode as
+  before. The first output line, `render mode:`, says which. Read-only parameters (outputs, not
+  saved settings) are left out of the "every parameter as saved" comparisons and listed in the
+  report (`read-only parameter ...: value (an output, not compared)`). `--install` on an
+  archive still renders in real-time mode.
   **An instrument that is silent until it has content** (the Sampler with no sound) fails
   "plays" as any silent plugin does; the check has no allowance for it. Give it content:
   `--state FILE` is the plugin's state as it saves one (a CLAP state; for a plugin with sound

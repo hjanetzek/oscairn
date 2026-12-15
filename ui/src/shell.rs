@@ -579,6 +579,7 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
     grid.on_choose(move |k| with_app(id, |a| a.on_params(|p| p.choose(k))));
     grid.on_show_page(move |k| with_app(id, |a| a.on_params(|p| p.show_page(k))));
     grid.on_show_tab(move |k| with_app(id, |a| a.on_params(|p| p.show_tab(k))));
+    grid.on_show_sub(move |k| with_app(id, |a| a.on_params(|p| p.show_sub(k))));
     grid.on_scrolled(move |by| with_app(id, |a| a.on_params(|p| p.scrolled(by))));
     grid.on_list_scrolled(move |first| with_app(id, |a| a.on_params(|p| p.list_scroll_to(first))));
     grid.on_scroll_tiles(move |first| with_app(id, |a| a.on_params(|p| p.scroll_tiles(first))));
@@ -2597,12 +2598,14 @@ impl App {
         self.params.open(node, name);
         let found = self.last_graph["nodes"].as_array().and_then(|n| n.iter().find(|n| n["id"].as_u64() == Some(node)));
         self.params.set_shared(found.is_some_and(|n| n["shared"].is_object()));
-        // Its layout files, beside its build on this machine (RFC 0048 tier 2); none: the generated editor.
-        self.params.set_layouts(found.and_then(|n| n["plugin"]["path"].as_str()).map(crate::plugin_layout::files).unwrap_or_default());
-        // Its widgets' files are in the same folder, compiled once per plugin version (RFC 0051).
+        // Its layout files, beside its build on this machine (RFC 0048 tier 2), its id's own in a bundle of several; none:
+        // the generated editor.
         let plugin = found.map(|n| &n["plugin"]);
+        let id = plugin.and_then(|p| p["id"].as_str()).unwrap_or_default();
+        self.params.set_layouts(plugin.and_then(|p| p["path"].as_str()).map(|b| crate::plugin_layout::files(b, id)).unwrap_or_default());
+        // Its widgets' files are under that folder's widgets/, compiled once per plugin version (RFC 0051).
         let text = |k: &str| plugin.and_then(|p| p[k].as_str()).unwrap_or_default().to_string();
-        self.params.set_plugin(&text("id"), &text("version"), plugin.and_then(|p| p["path"].as_str()).map(crate::plugin_layout::folder));
+        self.params.set_plugin(id, &text("version"), plugin.and_then(|p| p["path"].as_str()).map(|b| crate::plugin_layout::folder(b, id)));
         self.go(Screen::Params);
     }
 

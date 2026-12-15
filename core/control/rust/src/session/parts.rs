@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
-const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
+pub(super) const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
 const RETIRING_SLOT: u8 = 255; // Session::retiringSlot: the last Performance's fade
 const ZONE_CAPACITY: usize = 8; // NoteZones::capacity
+const RING_OUT_PORT: u32 = 0xFFFF_FFFE; // Graph::ringOutPort
 const MAX_SOURCES: u8 = 64; // note_zone.h's maxSources
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
 /// A chain entry with this bit stands for one of the part's splits (parts.h's splitMark).
@@ -322,8 +323,42 @@ pub fn input_zones(input: &PartInput, endpoints: &[MidiEndpoint], part: u32) -> 
     zones
 }
 
+/// parts.h's MusicalKey (RFC 0033): a root pitch class and a scale, the pitch classes above it it holds (bit 0: the
+/// root). C major by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MusicalKey {
+    pub root: u8,
+    pub scale: u16,
+}
+impl Default for MusicalKey {
+    fn default() -> Self {
+        MusicalKey { root: 0, scale: 0xAB5 }
+    }
+}
+impl MusicalKey {
+    pub fn valid(&self) -> bool {
+        self.root < 12 && self.scale < 4096 && self.scale & 1 != 0
+    }
+}
+/// padScales: named scales as semitone offsets from the root, major first.
+pub const PAD_SCALES: [(&str, &[u8]); 12] = [
+    ("Major", &[0, 2, 4, 5, 7, 9, 11]),
+    ("Minor", &[0, 2, 3, 5, 7, 8, 10]),
+    ("Dorian", &[0, 2, 3, 5, 7, 9, 10]),
+    ("Phrygian", &[0, 1, 3, 5, 7, 8, 10]),
+    ("Lydian", &[0, 2, 4, 6, 7, 9, 11]),
+    ("Mixolydian", &[0, 2, 4, 5, 7, 9, 10]),
+    ("Locrian", &[0, 1, 3, 5, 6, 8, 10]),
+    ("Harmonic minor", &[0, 2, 3, 5, 7, 8, 11]),
+    ("Melodic minor", &[0, 2, 3, 5, 7, 9, 11]),
+    ("Major pentatonic", &[0, 2, 4, 7, 9]),
+    ("Minor pentatonic", &[0, 3, 5, 7, 10]),
+    ("Blues", &[0, 3, 5, 6, 7, 10]),
+];
+const INVALID_KEY: &str = "a key's root is 0 to 11, and its scale holds its root";
+
 /// parts.h's Part: an input, the chain of nodes it reaches in order, and the graph output port it plays to.
-// shortcut: no splits, buses, sends, MIDI out, key or library source yet; graph.get writes them empty until parts.addSplit,
+// shortcut: no splits, buses, sends, MIDI out or library source yet; graph.get writes them empty until parts.addSplit,
 // parts.output, parts.send, parts.midiOut and the library bring them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -336,6 +371,7 @@ pub struct Part {
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
 }
 
 /// checkInput.
@@ -381,8 +417,36 @@ impl Session {
         &self.parts
     }
 
-    fn find_part(&self, id: u32) -> Result<&Part, String> {
+    pub(super) fn find_part(&self, id: u32) -> Result<&Part, String> {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
+    }
+
+    /// The Performance's key (RFC 0033).
+    pub fn key(&self) -> MusicalKey {
+        self.key
+    }
+    /// Session::setKey. shortcut: the Rust graph has no harmonies yet (Graph::setHarmonies), so the key reaches no
+    /// plugin; it is staged, as the C++'s is.
+    pub fn set_key(&mut self, key: MusicalKey) -> Result<(), String> {
+        if !key.valid() {
+            return Err(INVALID_KEY.to_owned());
+        }
+        self.key = key;
+        self.staged = true;
+        Ok(())
+    }
+    /// Session::setPartKey: a part's own key, or none for the Performance's.
+    pub fn set_part_key(&mut self, id: u32, key: Option<MusicalKey>) -> Result<(), String> {
+        self.find_part(id)?;
+        if key.is_some_and(|k| !k.valid()) {
+            return Err(INVALID_KEY.to_owned());
+        }
+        self.edit_wires(|s| {
+            for p in s.parts.iter_mut().filter(|p| p.id == id) {
+                p.key = key;
+            }
+            Ok(())
+        })
     }
 
     /// Session::addPart: a part playing to `output` (the first graph output when none), its chain empty.
@@ -399,6 +463,7 @@ impl Session {
             pan: 0.0,
             mute: false,
             solo: false,
+            key: None,
         };
         if channels_of(&self.graph, GRAPH_OUTPUT, part.output, true).is_none() {
             return Err("no such graph output port".into());
@@ -415,12 +480,14 @@ impl Session {
     }
 
     /// Session::removePart: the part and its own wires; its plugins stay in the graph.
-    // shortcut: no controls, scenes, buses or sends yet to take the part out of; they come with their sections.
+    // shortcut: no buses or sends yet to take the part out of; they come with their sections.
     pub fn remove_part(&mut self, id: u32) -> Result<(), String> {
         self.find_part(id)?;
         self.edit_wires(|s| {
             s.parts.retain(|p| p.id != id);
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
+            s.forget_part_controls(id); // its controls go with it, and every target on them
+            s.scenes.forget_part(id);
             s.build_parts()
         })
     }
@@ -524,13 +591,12 @@ impl Session {
             }
             s.wires.push(w);
         };
-        // inputFor and inputZones' endpoints. shortcut: no assignments or MIDI inputs yet; they come with controller input.
         let input = End {
             node: GRAPH_INPUT,
             audio: part.input.kind == InputKind::Audio,
             notes: part.input.kind == InputKind::Notes,
             port: part.input.port,
-            zones: input_zones(&part.input, &[], part.id),
+            zones: input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, part.id),
             zoned: true,
         };
         let mut ends = vec![input];
@@ -605,10 +671,12 @@ impl Session {
     }
 
     /// Session::writeLiveGains: the master's slots, then each part's fader and pan; a slot just given starts at its value.
-    fn write_live_gains(&mut self) {
-        // shortcut: no master.set yet, so the master stays at unity and centered.
-        self.graph.set_live_gain(MASTER_SLOTS[0], 1.0, true);
-        self.graph.set_live_gain(MASTER_SLOTS[1], 1.0, true);
+    pub(super) fn write_live_gains(&mut self) {
+        let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
+        let (level, pan) = (self.master_level, self.master_pan);
+        let ramp = |slot: u32| !u8::try_from(slot).is_ok_and(|s| self.fresh_slots.contains(&s));
+        self.graph.set_live_gain(MASTER_SLOTS[0], (level * if stereo { (1.0 - pan).min(1.0) } else { 1.0 }) as f32, ramp(MASTER_SLOTS[0]));
+        self.graph.set_live_gain(MASTER_SLOTS[1], (level * (1.0 + pan).min(1.0)) as f32, ramp(MASTER_SLOTS[1]));
         for p in &self.parts {
             let ramp = |slot: &u8| !self.fresh_slots.contains(slot);
             if let Some(s) = self.fader_slots.get(&p.id) {
@@ -624,10 +692,17 @@ impl Session {
 
     /// Session::compileWires: the wires compiled into the graph's routes and note connections, changing only what
     /// differs, each wire marked connected or not; each part's fader and pan and the master as live gains.
-    // shortcut: no off or rung-out plugins, nodes leaving, sends, empty buses or static faders yet (disabled_, rungOut_,
-    // leaving_, sendSlots_, staticFaders_), so every note connection is live and none drains; they come with their sections.
+    // shortcut: no off or rung-out plugins, sends, empty buses or static faders yet (disabled_, rungOut_, sendSlots_,
+    // staticFaders_), so every note connection is live and none drains; they come with their sections.
     pub(super) fn compile_wires(&mut self) -> Result<(), String> {
-        self.assign_slots();
+        self.compile(true)
+    }
+    /// compileWires on a graph without live gains (`live` false), as open compiles the read wires into the replacement:
+    /// no slots, the master baked into the routes into the main output, no live gain written.
+    pub(super) fn compile(&mut self, live: bool) -> Result<(), String> {
+        if live {
+            self.assign_slots();
+        }
         let outputs = self.graph.output_ports();
         let main_out = |w: &Wire| w.to == GRAPH_OUTPUT && outputs.first().is_some_and(|p| p.id == w.to_port);
         let stereo_out = outputs.first().is_some_and(|p| p.channels == 2);
@@ -657,7 +732,7 @@ impl Session {
             // With live gains a wire's own faders do not silence it: their slots do; one slot is kept for the master.
             let mut slots = [0u8; 4];
             let mut used = 0;
-            let mut live_wire = w.live && !w.faders.is_empty();
+            let mut live_wire = live && w.live && !w.faders.is_empty();
             if live_wire {
                 for part in &w.faders {
                     match (self.fader_slots.get(part), slots.get_mut(used)) {
@@ -692,8 +767,19 @@ impl Session {
             if silent {
                 continue;
             }
-            // The Session always has live gains, so whatever plays into the main output takes the master's slot.
-            let live_master = main_out(w);
+            // With live gains whatever plays into the main output takes the master's slot; without, the master is baked.
+            let live_master = live && main_out(w);
+            let (level, pan) = (self.master_level, self.master_pan);
+            let balance = |to: u32| {
+                if !stereo_out {
+                    1.0
+                } else if to != 0 {
+                    (1.0 + pan).min(1.0)
+                } else {
+                    (1.0 - pan).min(1.0)
+                }
+            };
+            let master = |to: u32| if live_master || !main_out(w) { 1.0 } else { level * balance(to) };
             for (&(from, to, _), &(_, _, gain)) in compiled.iter().zip(&unpanned) {
                 let (mut s, mut next) = (slots, used);
                 if let (Some(pan), Some(at)) = (pan_slots, s.get_mut(next)) {
@@ -704,11 +790,13 @@ impl Session {
                     *at = (if stereo_out && to != 0 { MASTER_SLOTS[1] } else { MASTER_SLOTS[0] }) as u8;
                 }
                 let factor = if live_wire { w.fixed } else { w.level };
-                *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), s)).or_insert(0.0) += factor * gain;
+                *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), s)).or_insert(0.0) += factor * gain * master(to);
             }
         }
         let mut existing = BTreeMap::new();
-        for r in self.graph.audio_routes() {
+        // The last Performance's routes ringing out are left as they are, and so are ring-out ports' (describe's).
+        let leaving = &self.performance.leaving;
+        for r in self.graph.audio_routes().into_iter().filter(|r| r.from.1 != RING_OUT_PORT && !leaving.contains(&r.from.0) && !leaving.contains(&r.to.0)) {
             for i in 0..r.channels {
                 existing.insert(((r.from.0, r.from.1, r.from.2 + i, r.to.0, r.to.1, r.to.2 + i), r.live), r.gain);
             }
@@ -737,7 +825,7 @@ impl Session {
         }
         let present = self.graph.note_connections();
         for &(from, to) in &present {
-            if !notes.contains_key(&(from, to)) {
+            if !notes.contains_key(&(from, to)) && !self.performance.leaving.contains(&from) && !self.performance.leaving.contains(&to) {
                 self.graph.disconnect_notes(from, to);
             }
         }
@@ -747,6 +835,10 @@ impl Session {
                 self.graph.connect_notes(from, to, &zones).map_err(|r| r.0.to_owned())?;
             }
         }
+        if !live {
+            return Ok(());
+        }
+        self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once
         self.tell_active_outputs();
         Ok(())
