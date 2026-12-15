@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The Sampler's and the VA's layout files drawn with their parameters (#430): the Sampler's Elements page (32 drawbars,
+//! two rows of 16) and the VA's Oscillators page (a list for each wave) in Part Edit at the FANTOM's size, in
+//! target/screens as plugin-pages-*.png.
+//!
+//! `ui/tests/fixtures/sampler-layout.json` and `va-layout.json` are copies of oscairn/sampler's and oscairn/va's
+//! `Layouts/`; `sampler-params.json` and `va-params.json` their `params.list` as each one's docs/parameters.md lists it.
+
+use super::tab_placement::{fixture, open_with, FANTOM};
+use super::*;
+
+fn list(name: &str) -> serde_json::Value {
+    serde_json::from_str(&fixture(name)).unwrap()
+}
+
+/// A layout fixture with its least screen lowered to the FANTOM's pane (the files ask 960 x 540 today; the plugins lower it).
+fn layout(name: &str) -> String {
+    let mut l: serde_json::Value = serde_json::from_str(&fixture(name)).unwrap();
+    l["screen"]["min"] = json!({"width": 640, "height": 360});
+    l.to_string()
+}
+
+/// The pixels of the page's area (Part Edit's pane) that differ between two pictures.
+fn differ(a: &Screen, b: &Screen) -> usize {
+    let k = a.scale;
+    let (x0, x1) = ((a.ui.get_grid_x() * k) as usize, ((a.ui.get_grid_x() + a.ui.get_grid_width()) * k) as usize);
+    (0..a.h).flat_map(|y| (x0..x1.min(a.w)).map(move |x| y * a.w + x)).filter(|&i| a.pixels[i] != b.pixels[i]).count()
+}
+
+// A drawbar 16 to a row at the FANTOM's size is about 38 logical px wide: its value under it is still read, not cut to
+// "...". The page drawn with every element level saying "0.000" and then "0.001" (the Sampler's own form) differs under
+// the drawbars; values cut before their last digit would draw the same.
+#[test]
+fn a_sixteen_wide_drawbar_row_shows_its_values_at_the_fantoms_size() {
+    let params = list("sampler-params.json");
+    let shown = |text: &'static str| {
+        let (mut s, mut p) = open_with(&params, vec![layout("sampler-layout.json")], FANTOM, true, &move |id, v| if (27..=58).contains(&id) { text.into() } else { format!("{v}") });
+        p.show_page(1);
+        s.frame();
+        let drawbars = s.ui.global::<crate::GridState>().get_tiles().iter().filter(|t| t.kind == 8).count();
+        assert_eq!(drawbars, 32, "the Elements page");
+        s
+    };
+    let (zero, one) = (shown("0.000"), shown("0.001"));
+    assert!(differ(&zero, &one) >= 32, "every drawbar's value is drawn: {} pixels differ", differ(&zero, &one));
+}
+
+// A layout's list says the value as the plugin's text has it: the VA's wave named (a plugin whose texts name its waves),
+// not its number.
+#[test]
+fn a_list_shows_the_plugins_value_text() {
+    const WAVES: [&str; 5] = ["Saw", "Saw 2", "Pulse", "Triangle", "Sine"];
+    let (s, _p) = open_with(&list("va-params.json"), vec![layout("va-layout.json")], FANTOM, true, &|id, v| if (40..=42).contains(&id) { WAVES[v as usize].into() } else { format!("{v}") });
+    let wave = s.ui.global::<crate::GridState>().get_tiles().iter().find(|t| t.name == "Wave").unwrap();
+    assert_eq!((wave.kind, wave.value.as_str()), (4, "Saw"));
+}
+
+// Pictures of the two pages as the plugins' value texts give them: the Sampler writes a stepped value as a whole number
+// and any other with three decimals; the VA a stepped one or a box destination (every control on this page) as a whole
+// number, and today its waves as numbers too.
+#[test]
+fn plugin_page_pictures() {
+    let sampler = list("sampler-params.json");
+    let stepped: Vec<u32> = sampler["parameters"].as_array().unwrap().iter().filter(|q| q["stepped"] == true).map(|q| q["id"].as_u64().unwrap() as u32).collect();
+    let sampler_text = move |id: u32, v: f64| if stepped.contains(&id) { format!("{v:.0}") } else { format!("{v:.3}") };
+    picture("sampler-elements", &sampler, "sampler-layout.json", 1, &sampler_text);
+    picture("va-oscillators", &list("va-params.json"), "va-layout.json", 0, &|_, v| format!("{v:.0}"));
+}
+
+fn picture(name: &str, params: &serde_json::Value, file: &str, page: i32, text: &dyn Fn(u32, f64) -> String) {
+    let (mut s, mut p) = open_with(params, vec![layout(file)], FANTOM, true, text);
+    p.show_page(page);
+    s.frame();
+    png(&s, &format!("plugin-pages-{name}-fantom"));
+}

@@ -531,16 +531,27 @@ component Tile inherits Rectangle {
         align: TextHorizontalAlignment.left;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10) || root.says) && !(root.compact && data.kind == 1) && !root.line: Text {
-        x: root.upright ? root.pad : parent.width * 0.55;
-        y: root.upright ? parent.height - root.foot : root.name-y;
-        width: root.upright ? parent.width - 2 * root.pad : parent.width * 0.45 - root.pad;
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10) || root.says) && !(root.compact && data.kind == 1) && !root.line && !root.upright: Text {
+        x: parent.width * 0.55;
+        y: root.name-y;
+        width: parent.width * 0.45 - root.pad;
         text: data.value;
         color: data.editing ? Theme.accent : Theme.text;
         font-size: data.kind == 6 ? Theme.body : Theme.small;
         font-weight: data.kind == 6 ? 700 : 400;
-        horizontal-alignment: root.upright ? center : right;
+        horizontal-alignment: right;
         overflow: elide;
+    }
+    // An upright one's under its column, as wide as the tile less the tight padding (a drawbar 16 to a row is about 38
+    // px across), shrunk to 70% before it is cut.
+    if root.upright && !root.line: FitText {
+        x: Theme.pad-tight;
+        y: parent.height - root.foot;
+        width: parent.width - 2 * Theme.pad-tight;
+        height: Theme.small * 1.5;
+        text: data.value;
+        ink: data.editing ? Theme.accent : Theme.text;
+        size: Theme.small;
     }
     if data.kind == 9: Stepper {
         x: root.cx;
