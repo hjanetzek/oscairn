@@ -67,9 +67,12 @@ impl Rig {
 
     fn take(&mut self) {
         // What the shell does from its event loop: the theme chosen and the meters, shown.
-        let (theme, meters, _popup) = self.c.take_look();
+        let (theme, meters, _popup, placement) = self.c.take_look();
         if let Some(theme) = theme {
             crate::theme::apply(&self.s.ui, &theme);
+        }
+        if let Some(p) = placement {
+            self.s.ui.global::<crate::Theme>().set_tab_placement_setting(p);
         }
         if let Some(meters) = meters {
             crate::shell::show_settings(&self.s.ui, meters);
@@ -359,9 +362,10 @@ fn the_installed_themes_are_listed_with_what_each_sets() {
     c.open();
     c.shown();
     let names = labels(&s.ui);
-    assert_eq!(names, ["Oscairn Block", "Oscairn Classic", "Oscairn Dark", "Oscairn Light", "Evening Glass"], "{names:?}");
+    assert_eq!(names, ["Oscairn Block", "Oscairn Classic", "Oscairn Dark", "Oscairn Light", "Evening Glass", "Tab placement"], "{names:?}");
     let marked: Vec<(String, String)> = rows(&s.ui).into_iter().map(|r| (r.label.to_string(), r.value.to_string())).filter(|r| !r.1.is_empty()).collect();
-    assert_eq!(marked, [("Oscairn Dark".to_string(), "In use".to_string())], "none chosen: the built-in default is in use");
+    assert_eq!(marked[..1], [("Oscairn Dark".to_string(), "In use".to_string())], "none chosen: the built-in default is in use");
+    assert_eq!(marked[1..], [("Tab placement".to_string(), "Automatic ›".to_string())], "and the Tab placement row after the themes");
     c.act(Action::Move { pane: None, by: 1 });
     c.act(Action::Move { pane: None, by: 4 });
     let said = info(&s.ui);
@@ -390,6 +394,34 @@ fn choosing_a_theme_shows_it_and_keeps_it() {
     assert_eq!(value_of(r.ui(), "Oscairn Light"), "In use");
     assert!(!r.config.join("appearance.txt.tmp").exists(), "written through a temporary file that is gone");
     assert!(r.e.calls.is_empty(), "the theme is not the engine's");
+}
+
+// The Appearance page's Tab placement (RFC 0051, #622), its last row: Automatic by default; a press opens Automatic, Top,
+// Side and Bottom, the one in use ticked; a choice is kept in tab-placement.txt at once and shown at once (the screens'
+// Theme.tab-placement-setting); the page shown again reads what is kept. Reached by the dial (press_row) and by touch.
+#[test]
+fn the_tab_placement_is_chosen_and_kept() {
+    let mut r = Rig::desktop("tab-placement");
+    let setting = |r: &Rig| r.ui().global::<crate::Theme>().get_tab_placement_setting();
+    assert_eq!(labels(r.ui()).last().map(String::as_str), Some("Tab placement"), "after the themes");
+    assert_eq!(value_of(r.ui(), "Tab placement"), "Automatic ›", "Automatic the default");
+    r.press_row("Tab placement");
+    assert_eq!(r.menu_labels(), ("Tab placement".to_string(), ["Automatic", "Top", "Side", "Bottom"].map(String::from).to_vec()));
+    assert_eq!(r.ticked(), ["Automatic"]);
+    r.choose("Bottom");
+    assert_eq!(std::fs::read_to_string(r.config.join("tab-placement.txt")).unwrap(), "bottom\n");
+    assert_eq!((value_of(r.ui(), "Tab placement").as_str(), setting(&r)), ("Bottom ›", crate::TabPlacement::Bottom), "kept and shown at once");
+    // By touch: a tap on the row.
+    let at = labels(r.ui()).iter().position(|l| l == "Tab placement").unwrap();
+    r.c.tap(at as i32);
+    r.settle();
+    assert_eq!(r.ticked(), ["Bottom"]);
+    r.choose("Top");
+    assert_eq!((std::fs::read_to_string(r.config.join("tab-placement.txt")).unwrap().as_str(), setting(&r)), ("top\n", crate::TabPlacement::Top));
+    r.page(Id::Start);
+    r.page(Id::Appearance);
+    assert_eq!(value_of(r.ui(), "Tab placement"), "Top ›", "read again from what is kept");
+    assert_eq!(crate::settings::parse_tab_placement("sideways"), crate::TabPlacement::Auto, "an unknown word reads as Automatic");
 }
 
 // Another program chose a theme (the JUCE app, another window) and the shell showed it: the page marks it, at the time the

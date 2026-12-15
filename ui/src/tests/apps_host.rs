@@ -248,6 +248,9 @@ fn a_refused_connection_does_not_take_the_next_apps_descriptor() {
 struct StandIn {
     stream: std::sync::Arc<std::sync::Mutex<Option<std::os::unix::net::UnixStream>>>,
     connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Each apps.answer the host sent: its request and result.
+    answers: std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl StandIn {
@@ -255,8 +258,8 @@ impl StandIn {
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::AsRawFd;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let me = StandIn { stream: Default::default(), connects: Default::default() };
-        let (stream, connects) = (me.stream.clone(), me.connects.clone());
+        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default() };
+        let (stream, connects, answers, requests) = (me.stream.clone(), me.connects.clone(), me.answers.clone(), me.requests.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             *stream.lock().unwrap() = Some(s.try_clone().unwrap());
@@ -270,7 +273,9 @@ impl StandIn {
                         send_with_fd(&s, &format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"app": doc["params"]["app"], "connection": n}})), theirs.as_raw_fd());
                         ends.push(ours);
                     }
+                    Some("apps.answer") => answers.lock().unwrap().push((doc["params"]["request"].as_u64().unwrap_or_default(), doc["params"]["result"].as_str().unwrap_or_default().into())),
                     Some("apps.request") => {
+                        requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = (&s).write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"request": doc["id"]}})).as_bytes());
                     }
                     _ => {}
@@ -284,6 +289,12 @@ impl StandIn {
         use std::io::Write;
         let s = self.stream.lock().unwrap();
         let _ = s.as_ref().expect("the host connected").write_all(format!("{doc}\n").as_bytes());
+    }
+
+    /// The engine closes the host's connection (as it does a client whose queue is full).
+    fn close(&self) {
+        let s = self.stream.lock().unwrap();
+        let _ = s.as_ref().expect("the host connected").shutdown(std::net::Shutdown::Both);
     }
 
     fn connects(&self) -> usize {
@@ -369,6 +380,53 @@ fn a_crashing_app_is_reported_and_started_again_at_most_three_times_a_minute() {
     assert!(result.as_ref().is_err_and(|e| e.contains("stays closed")), "{result:?}");
     assert_eq!(engine.connects(), 4, "started at most 4 times in a minute");
     drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The engine's connection lost: the apps started on it can no longer be reached (the engine knows them as that
+/// connection's), so they are stopped, and not reported as crashes.
+#[test]
+fn the_apps_stop_when_the_engines_connection_is_lost() {
+    reap_orphans();
+    let (root, gig) = supervised("lost", SLEEPER);
+    let (host, engine, _answers, reports) = supervising(&root);
+    host.ask(gig, SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    engine.close();
+    assert!(gone(pid, std::time::Duration::from_secs(5)), "stopped with the connection");
+    assert!(reports.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "not a crash");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An app asked many times at once by another app: the host passes on at most 4 at a time to it, and cancels the rest
+/// for the asker, so one app's answers never crowd the host's connection.
+#[test]
+fn the_host_passes_on_at_most_4_requests_to_one_app() {
+    reap_orphans();
+    let root = std::env::temp_dir().join(format!("oscairn-ui-apps-forwarded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    app(&root.join("apps"), "gig", "com.example.gig", &["com.example.take"], SLEEPER);
+    let socket = root.join("engine.sock");
+    let engine = StandIn::start(&socket);
+    let apps = root.join("apps");
+    let host = Host::start(socket, Some(root.join("data")), move || Registry::load(Some(&apps), None), |_, _| {}, |_| {});
+    let gig = Registry::load(Some(&root.join("apps")), None).app("com.example.gig").unwrap().clone();
+    host.ask(gig, "com.example.take", "", 1); // the host connects; the app starts
+    let pid = app_pid(&root);
+    for request in 100..110 {
+        engine.send(json!({"jsonrpc": "2.0", "method": "apps.requested", "params": {"request": request, "app": "com.example.asker", "action": "com.example.take", "argument": ""}}));
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.answers.lock().unwrap().len() < 6 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let canceled = engine.answers.lock().unwrap().clone();
+    assert_eq!(canceled, (104..110).map(|r| (r, String::new())).collect::<Vec<_>>(), "past 4, canceled");
+    assert_eq!(engine.requests.load(std::sync::atomic::Ordering::SeqCst), 1 + 4, "the shell's own and 4 passed on");
+    drop(host);
+    assert!(gone(pid, std::time::Duration::from_secs(5)));
     let _ = std::fs::remove_dir_all(&root);
 }
 

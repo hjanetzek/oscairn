@@ -16,7 +16,7 @@ fn param(id: u32, name: &str, min: f64, max: f64, default: f64, stepped: bool) -
 pub(super) const FOOTAGES: [&str; 9] = ["16'", "5 1/3'", "8'", "4'", "2 2/3'", "2'", "1 3/5'", "1 1/3'", "1'"];
 
 /// The organ's `params.list`: ids, names, ranges, defaults and steps as docs/parameters.md lists them.
-fn organ() -> serde_json::Value {
+pub(super) fn organ() -> serde_json::Value {
     let mut p: Vec<serde_json::Value> = FOOTAGES.iter().enumerate().map(|(i, f)| param(i as u32, &format!("Drawbar {f}"), 0., 8., 8., true)).collect();
     for (id, name, min, max, default, stepped) in [
         (9, "Percussion", 0., 1., 0., true),
@@ -147,19 +147,24 @@ fn column(ui: &Shell, t: &crate::GridTile) -> (f32, f32) {
     (top, t.h - top - theme.get_pad() - foot)
 }
 
-// The organ's main page at the keyboard's size (1280x720 at 1.55: the compact file) and in desktop windows (the full file):
-// nine drawbars side by side, each a column taller than wide named by its footage, the page fitting the view; a touch
-// pulled down raises a drawbar, its top 0 and its bottom the most.
+// The organ's main page at the keyboard's size (1280x720 at 1.55: the compact file) and in desktop windows (the full file),
+// on a page of its own and in Part Edit's pane (its tabs along the bottom, RFC 0051): nine drawbars side by side, each a
+// column taller than wide named by its footage, the page fitting the view; a touch pulled down raises a drawbar, its top 0
+// and its bottom the most.
 #[test]
 fn the_organs_drawbars_stand_upright_and_pull_down_for_more() {
     fit_to_window();
-    for (w, h, scale, name) in [(1280, 720, 1.55, "organ-drawbars-fantom"), (1280, 720, 1., "organ-drawbars-desktop"), (1920, 1080, 1., "organ-drawbars-desktop-large")] {
+    let sizes = [(1280, 720, 1.55, "organ-drawbars-fantom"), (1280, 720, 1., "organ-drawbars-desktop"), (1920, 1080, 1., "organ-drawbars-desktop-large")];
+    for ((w, h, scale, name), pane) in sizes.into_iter().flat_map(|z| [(z, false), (z, true)]) {
+        let name = &(if pane { format!("{name}-part-edit") } else { name.to_string() });
         let mut s = Screen::sized(w, h);
         let ui = &s.ui.clone_strong();
         if scale != 1. {
             s.set_scale(scale);
         }
+        super::tab_placement::in_part_edit(&mut s, pane);
         let mut p = open(&mut s, layouts());
+        assert_eq!(ui.global::<crate::GridState>().get_layout() == 2, pane, "{name}: the tabs along the bottom in Part Edit only");
         p.shown();
         s.frame();
         let t = tiles(ui);
