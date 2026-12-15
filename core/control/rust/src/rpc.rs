@@ -18,6 +18,7 @@ mod assignments;
 mod controllers;
 mod controls;
 mod scenes;
+pub(crate) use controls::curve_from;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -610,6 +611,17 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(controllers::state(session))
         }
         "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(method, p),
+        // A Settings-level option (issue #471): keep the current tempo when switching Performances. With `keep` it saves
+        // the choice; without one it answers it.
+        "settings.keepTempo" => {
+            if p.member("keep").is_some() {
+                fields(p, &["keep"])?;
+                session.set_keep_tempo(boolean(p.member("keep"))?).map_err(|_| Failure::new(-32603, "Internal error"))?;
+                return Ok(format!(r#"{{"accepted":true,"keep":{}}}"#, session.keep_tempo()));
+            }
+            fields(p, &[])?;
+            Ok(format!(r#"{{"keep":{}}}"#, session.keep_tempo()))
+        }
         "input.get" => {
             fields(p, &[])?;
             let aftertouch = if session.poly_aftertouch() { "poly" } else { "channel" };

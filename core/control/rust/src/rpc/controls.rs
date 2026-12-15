@@ -31,7 +31,7 @@ pub(super) fn curve_json(t: &MacroTarget) -> String {
 }
 
 /// detail::curveFrom: t's curve from v; false when v is not one, its numbers included (MacroTarget::validCurve).
-fn curve_from(v: &Value, t: &mut MacroTarget) -> bool {
+pub(crate) fn curve_from(v: &Value, t: &mut MacroTarget) -> bool {
     // The C++ reads the number as written with a classic-locale stream: one out of range fails.
     let number = |n: Option<&Value>| match n {
         Some(Value::Number(text)) => text.parse::<f64>().ok().filter(|x| x.is_finite()),
