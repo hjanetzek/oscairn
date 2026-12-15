@@ -284,13 +284,22 @@ int main()
         check(layoutFolder(build, "org.example.delay") == build / "Layouts" / "org.example.delay", "the bundle's other plugin reads its own");
         check(layoutFolder(build, "org.example.rotary") == build / "Layouts", "a plugin without a folder of its own reads the plain one");
         check(layoutFolder(build, "../evil") == build / "Layouts", "a separator never names a folder");
+        fs::create_directories(build / "Layouts" / "widgets");
+        check(layoutFolder(build, "widgets") == build / "Layouts", "a plugin called widgets reads the plain layouts");
         std::ofstream(root / "single.so").put('\0');
         check(layoutFolder(root / "single.so", "org.example.single") == root / "Layouts", "a build file: the folder beside it");
         fs::remove_all(root);
         for(const std::string good : std::vector<std::string>{"org.oscairn.reverb", "a", "x-y_z.9", std::string(128, 'a')})
             check(layoutFolderName(good), "names a folder: " + good);
-        for(const std::string bad : std::vector<std::string>{"", ".", "..", "...", "a/b", "..\\b", "/abs", "a:b", "a b", "\xc3\xa9", std::string("a\0b", 3), std::string(129, 'a')})
+        for(const std::string bad : std::vector<std::string>{"widgets", "", ".", "..", "...", "a/b", "..\\b", "/abs", "a:b", "a b", "\xc3\xa9", std::string("a\0b", 3), std::string(129, 'a')})
             check(!layoutFolderName(bad), "names no folder: " + bad);
+        // A widget's source stays in its own layout folder's widgets/ (RFC 0051, #699).
+        const fs::path own = fs::path("/b") / "Layouts" / "org.example.reverb";
+        check(layoutWidgetFile(own, "widgets/vowel.slint") == own / "widgets/vowel.slint", "a widget in the layout's own widgets/");
+        check(layoutWidgetFile(own, "widgets/images/a.png") == own / "widgets/images/a.png", "a widget's image under it");
+        for(const std::string bad : std::vector<std::string>{"vowel.slint", "widgets", "widgets/", "widgets//a", "widgets/../../org.example.delay/widgets/a.slint", "widgets/./a",
+                                                             "/widgets/a", "../org.example.delay/widgets/a.slint", "org.example.delay/widgets/a.slint", "widgets\\..\\a", "widgets/c:a"})
+            check(layoutWidgetFile(own, bad).empty(), "a widget source refused: " + bad);
     }
 
     if(failures) { std::fprintf(stderr, "FAILED\n"); return 1; }

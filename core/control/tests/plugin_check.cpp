@@ -250,13 +250,14 @@ namespace
     // module path, oscairn.ui field and index); a problem is refused, naming the file, the JSON path
     // and the trouble. A plugin with no Layouts/ folder carries no layout and is not touched. In a
     // bundle of several plugins, Layouts/<plugin id>/ holds one plugin's files (#699), checked for
-    // that plugin; a folder there whose name cannot be a plugin id is refused.
+    // that plugin; a folder there whose name cannot be a plugin id is refused, but for widgets/.
     void layoutCheck(Session& s, NodeId node, const fs::path& build, const std::string& id)
     {
         const fs::path layouts = layoutFolder(build, ""); // no id: the plain folder
         if(!fs::is_directory(layouts)) return; // no layout files in this plugin
         for(const auto& e : fs::directory_iterator(layouts))
-            if(e.is_directory()) check(layoutFolderName(e.path().filename().string()), "layout folder " + e.path().string() + (layoutFolderName(e.path().filename().string()) ? " names a plugin id" : ": not a plugin id (letters, digits, '.', '-' and '_', at most 128, not dots only)"));
+            if(e.is_directory() && e.path().filename() != "widgets") // widgets/: the plain layouts' widget files (RFC 0051)
+                check(layoutFolderName(e.path().filename().string()), "layout folder " + e.path().string() + (layoutFolderName(e.path().filename().string()) ? " names a plugin id" : ": not a plugin id (letters, digits, '.', '-' and '_', at most 128, not dots only)"));
         std::vector<std::string> files;
         for(const auto& e : fs::directory_iterator(layoutFolder(build, id)))
             if(e.is_regular_file() && e.path().extension() == ".json") files.push_back(e.path().string());

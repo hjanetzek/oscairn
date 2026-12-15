@@ -489,7 +489,7 @@ namespace oscairn
     bool layoutFolderName(const std::string& id)
     {
         const auto allowed = [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'; };
-        return !id.empty() && id.size() <= 128 && std::all_of(id.begin(), id.end(), allowed) && id.find_first_not_of('.') != std::string::npos;
+        return id != "widgets" && !id.empty() && id.size() <= 128 && std::all_of(id.begin(), id.end(), allowed) && id.find_first_not_of('.') != std::string::npos;
     }
 
     std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id)
@@ -498,5 +498,14 @@ namespace oscairn
         const auto layouts = (std::filesystem::is_directory(build, e) ? build : build.parent_path()) / "Layouts";
         if(layoutFolderName(id) && std::filesystem::is_directory(layouts / id, e)) return layouts / id;
         return layouts;
+    }
+
+    std::filesystem::path layoutWidgetFile(const std::filesystem::path& folder, const std::string& source)
+    {
+        std::vector<std::string> parts{""};
+        for(const char c : source) if(c == '/') parts.emplace_back(); else parts.back() += c;
+        const auto plain = [](const std::string& p) { return !p.empty() && p != "." && p != ".." && p.find_first_of(std::string("\\:\0", 3)) == std::string::npos; };
+        if(parts.size() < 2 || parts.front() != "widgets" || !std::all_of(parts.begin(), parts.end(), plain)) return {};
+        return folder / std::filesystem::path(source);
     }
 }

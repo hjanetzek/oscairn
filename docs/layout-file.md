@@ -46,9 +46,17 @@ effects.clap/
 When a plugin's folder exists, its `*.json` files are that plugin's layouts and apply to it alone;
 the plain `Layouts/*.json` files are not read for it. A plugin without a folder of its own reads the
 plain files, as a bundle of one plugin always does. A plugin id names a folder only when it is one
-safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, and not dots only.
-A plugin whose id is anything else reads the plain files. `oscairn-plugin-check` checks the plugin's
-own folder (or the plain files), and refuses a folder in `Layouts/` whose name cannot be a plugin id.
+safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, not dots only, and
+not `widgets`. A plugin whose id is anything else reads the plain files.
+
+`widgets` is reserved inside `Layouts/`: widget files ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#packaging))
+sit beside the layouts that use them, in `Layouts/widgets/` for the plain layouts and in
+`Layouts/<plugin id>/widgets/` for a plugin's own. A widget element's `source` is a path under its own
+layout folder's `widgets/` (`widgets/vowel.slint`), of plain names only (no `..`, `.`, empty part,
+`\` or `:`), so one plugin's layout cannot reach another plugin's widgets or anything outside its
+folder (`oscairn_layout::widget_file`, `oscairn::layoutWidgetFile`). `oscairn-plugin-check` checks the plugin's
+own folder (or the plain files), and refuses a folder in `Layouts/` other than `widgets/` whose name
+cannot be a plugin id.
 The lookup is `oscairn_layout::folder` in Rust and `oscairn::layoutFolder` in C++.
 
 The host uses the same format for a page of its own: the PART page of Part Edit (#531) is

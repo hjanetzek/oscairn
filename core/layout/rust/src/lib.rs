@@ -114,11 +114,15 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
     ["full", "compact"].iter().find_map(|mode| layouts.iter().position(|l| l.mode == *mode && l.min.0 <= width && l.min.1 <= height))
 }
 
+/// The folder inside a layout folder that holds its layouts' widget files (RFC 0051): reserved, never a plugin id's.
+pub const WIDGETS: &str = "widgets";
+
 /// Whether a plugin id can name its own layout folder, `Layouts/<id>/`: ASCII letters, digits, `.`, `-` and `_`, 1 to 128
-/// bytes, not dots only (a plugin's id is outside input; no separator or `..` reaches the path). layout.cpp's
-/// `layoutFolderName` is the same rule.
+/// bytes, not dots only (a plugin's id is outside input; no separator or `..` reaches the path), and not `widgets`, the
+/// plain layouts' widget folder. layout.cpp's `layoutFolderName` is the same rule.
 pub fn folder_name_ok(id: &str) -> bool {
-    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !id.bytes().all(|b| b == b'.')
+    id != WIDGETS
+        && (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !id.bytes().all(|b| b == b'.')
 }
 
 /// The folder a plugin's layout files are read from (docs/layout-file.md "Where the files live"): `Layouts/<id>/` beside
@@ -132,6 +136,15 @@ pub fn folder(build: &std::path::Path, id: &str) -> std::path::PathBuf {
     } else {
         layouts
     }
+}
+
+/// The file a widget element's `source` names, within the folder of the layout that uses it (`folder`'s answer): a
+/// relative path under that folder's `widgets/`, of plain names only, so a layout reaches its own widgets and never
+/// another plugin's folder or anything outside. None: the source is refused. layout.cpp's `layoutWidgetFile` is the same.
+pub fn widget_file(folder: &std::path::Path, source: &str) -> Option<std::path::PathBuf> {
+    let mut parts = source.split('/');
+    let plain = |p: &str| !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', ':', '\0']);
+    (parts.next() == Some(WIDGETS) && source.split('/').all(plain) && parts.next().is_some()).then(|| folder.join(source))
 }
 
 impl Layout {
