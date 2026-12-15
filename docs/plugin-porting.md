@@ -1363,6 +1363,14 @@ writing tests:
   its part's MIDI out, instead of making sound. It prints one line per check, and what the
   plugin cost while it played (its busiest 256-frame block at 48 kHz as a share of the block's
   time, and its memory) as the `--estimate` for `oscairn-sign plugin-package`.
+  The check renders faster than real time, so when the plugin offers `clap.render` and its
+  `has_hard_realtime_requirement()` is false, every render (the first, the reopen, each comparison,
+  `--state-from`) tells it `CLAP_RENDER_OFFLINE`, and a plugin that streams from disk can wait for
+  its data; with a hard real-time requirement or no extension it renders in real-time mode as
+  before. The first output line, `render mode:`, says which. Read-only parameters (outputs, not
+  saved settings) are left out of the "every parameter as saved" comparisons and listed in the
+  report (`read-only parameter ...: value (an output, not compared)`). `--install` on an
+  archive still renders in real-time mode.
   **An instrument that is silent until it has content** (the Sampler with no sound) fails
   "plays" as any silent plugin does; the check has no allowance for it. Give it content:
   `--state FILE` is the plugin's state as it saves one (a CLAP state; for a plugin with sound
