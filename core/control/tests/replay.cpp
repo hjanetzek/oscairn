@@ -293,6 +293,26 @@ namespace
                 else ::unsetenv(name.c_str());
                 mark("! " + line);
             }
+            else if( word == "replace" || word == "remove" ) // a saved file damaged, or gone
+            {
+                const auto line = expand(rest,false);
+                std::istringstream parts(line);
+                std::string verb, file, from, to, more;
+                parts >> verb >> file;
+                if( word == "replace" ) parts >> from >> to;
+                if( file.empty() || ( word == "replace" && ( from.empty() || to.empty() ) ) || ( parts >> more ) )
+                    throw std::runtime_error("replace FILE FROM TO, remove FILE");
+                if( word == "remove" ) { if( !fs::remove(file) ) throw std::runtime_error("no " + file + " to remove"); }
+                else
+                {
+                    std::ifstream in(file,std::ios::binary);
+                    std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    if( !in || text.find(from) == std::string::npos ) throw std::runtime_error("no " + from + " in " + file);
+                    for( size_t at = 0; ( at = text.find(from,at) ) != std::string::npos; at += to.size() ) text.replace(at,from.size(),to);
+                    std::ofstream(file,std::ios::binary | std::ios::trunc) << text;
+                }
+                mark("! " + line);
+            }
             else if( word == "asset-library" ) // a library in the sound asset store's registry, as assets.register leaves one
             {
                 std::string id, fingerprint, name;

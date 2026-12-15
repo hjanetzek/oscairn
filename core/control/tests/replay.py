@@ -17,6 +17,8 @@ a request may hold any byte but LF (the transports' framing).
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
                         without its info block (where the fresh IDs are), and a JSON file parsed
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
+  ! replace FILE FROM TO  every FROM in FILE written TO (neither has a space; FROM must be there): a
+                        saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
   ! asset-library ID FINGERPRINT NAME  a library in the data folder's sound asset store registry
@@ -281,7 +283,9 @@ def replay(driver, fixtures, transcript, socket=False):
         proc = subprocess.run(args + [transcript], env=dict(os.environ, OSCAIRN_TRANSCRIPT=out),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
         got = lines_of(out) if os.path.exists(out) else []
-        error = proc.stderr.decode('utf-8', 'replace')
+        # The Session's log lines ("oscairn: ...", what a switch could not ring out) are no failure; what they say reaches
+        # clients through session.status.
+        error = ''.join(l for l in proc.stderr.decode('utf-8', 'replace').splitlines(True) if not l.startswith('oscairn: '))
         if proc.returncode:
             error += f'{driver} exited with {proc.returncode}\n'
         return got, error

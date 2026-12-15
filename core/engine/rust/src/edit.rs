@@ -484,7 +484,7 @@ unsafe extern "C" fn share(routes: *mut Routes, facts: *const Facts, id: u32) {
         (*routes).routes.retain(|r| !((r.from.node == id && !ports.iter().any(|p| p.id == r.from.port)) || r.to.node == id));
     }
 }
-unsafe extern "C" fn ring_out(
+pub(crate) unsafe extern "C" fn ring_out(
     routes: *mut Routes,
     facts: *const Facts,
     current: *const Routes,
@@ -505,14 +505,14 @@ unsafe extern "C" fn ring_out(
         }
     }
 }
-unsafe extern "C" fn carry_over(routes: *mut Routes, current: *const Routes, current_live: *const f32, ids: *const u32, count: u32) {
+pub(crate) unsafe extern "C" fn carry_over(routes: *mut Routes, current: *const Routes, current_live: *const f32, ids: *const u32, count: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let ids: BTreeSet<u32> = slice(ids, count).iter().copied().collect();
         (*routes).carry_over(&*current, &*current_live.cast::<[f32; 256]>(), &ids);
     }
 }
-unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32, ringing: *const u32, nr: u32, slot: u8) {
+pub(crate) unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32, ringing: *const u32, nr: u32, slot: u8) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let (nodes, ringing) = (slice(nodes, nn), slice(ringing, nr));
@@ -523,14 +523,14 @@ unsafe extern "C" fn fade_routes(routes: *mut Routes, nodes: *const u32, nn: u32
         }
     }
 }
-unsafe extern "C" fn fade_from(routes: *mut Routes, nodes: *const u32, count: u32, slot: u8, live: *const f32) {
+pub(crate) unsafe extern "C" fn fade_from(routes: *mut Routes, nodes: *const u32, count: u32, slot: u8, live: *const f32) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let nodes: BTreeSet<u32> = slice(nodes, count).iter().copied().collect();
         (*routes).fade_from(&nodes, slot, &*live.cast::<[f32; 256]>());
     }
 }
-unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
+pub(crate) unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
     // SAFETY: graph_edit.h's contract.
     for x in unsafe { (*routes).routes.iter_mut() }.flat_map(|r| r.live.iter_mut()) {
         if *x == slot {
@@ -538,11 +538,11 @@ unsafe extern "C" fn unfade(routes: *mut Routes, slot: u8) {
         }
     }
 }
-unsafe extern "C" fn drop_ring_out(routes: *mut Routes, node: u32, older: bool) {
+pub(crate) unsafe extern "C" fn drop_ring_out(routes: *mut Routes, node: u32, older: bool) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.retain(|r| !(r.from.node == node && r.from.port == RING_OUT_PORT && (!older || r.from.channel >= 2))) };
 }
-unsafe extern "C" fn ring_out_routes(routes: *const Routes, node: u32) -> u64 {
+pub(crate) unsafe extern "C" fn ring_out_routes(routes: *const Routes, node: u32) -> u64 {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).routes.iter().filter(|r| r.from.node == node && r.from.port == RING_OUT_PORT).count() as u64 }
 }

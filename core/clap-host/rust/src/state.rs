@@ -68,6 +68,29 @@ pub fn fs_error(call: &str, e: &std::io::Error, paths: &[&Path]) -> Failure {
     Failure::runtime(message)
 }
 
+/// std::filesystem's filesystem_error text where the C++ makes the call with its own standard library (the control
+/// layer's canonical and file_size, which the C++ Session calls itself): MSVC's words on Windows, else fs_error's.
+pub fn std_fs_error(call: &str, e: &std::io::Error, paths: &[&Path]) -> Failure {
+    if !cfg!(windows) {
+        return fs_error(call, e, paths);
+    }
+    // FormatMessage's text, as io::Error words it, without its " (os error N)".
+    let system = e.to_string();
+    let system = system.rsplit_once(" (os error ").map_or(system.as_str(), |(text, _)| text);
+    let paths: Vec<String> = paths.iter().filter(|p| !p.as_os_str().is_empty()).map(|p| p.display().to_string()).collect();
+    Failure::runtime(msvc_message(call, system, &paths))
+}
+/// MSVC's filesystem_error::what() for a call on one path: the call, the system's message, the path quoted. Checked
+/// against MSVC for canonical and file_size; a call on two paths is not.
+fn msvc_message(call: &str, system: &str, paths: &[String]) -> String {
+    let quoted: Vec<String> = paths.iter().map(|p| format!("\"{p}\"")).collect();
+    if quoted.is_empty() {
+        format!("{call}: {system}")
+    } else {
+        format!("{call}: {system}: {}", quoted.join(", "))
+    }
+}
+
 /// std::filesystem::canonical.
 pub fn canonical(path: &Path) -> Result<PathBuf, Failure> {
     std::fs::canonicalize(path).map_err(|e| fs_error("canonical", &e, &[path, Path::new("")]))
@@ -142,4 +165,18 @@ pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
         return Err(Failure::runtime(format!("Cannot read state file: {}", path.display())));
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    // MSVC's words, as the Windows CI's C++ Session answered performance.load (run 49485467094).
+    #[test]
+    fn msvc_wording() {
+        let system = "The system cannot find the file specified.";
+        assert_eq!(super::msvc_message("canonical", system, &["D:/t/none".into()]), r#"canonical: The system cannot find the file specified.: "D:/t/none""#);
+        assert_eq!(
+            super::msvc_message("file_size", system, &[r"D:\t\performance.json".into()]),
+            r#"file_size: The system cannot find the file specified.: "D:\t\performance.json""#
+        );
+    }
 }

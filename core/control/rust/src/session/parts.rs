@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
-const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
+pub(super) const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
 const RETIRING_SLOT: u8 = 255; // Session::retiringSlot: the last Performance's fade
 const ZONE_CAPACITY: usize = 8; // NoteZones::capacity
+const RING_OUT_PORT: u32 = 0xFFFF_FFFE; // Graph::ringOutPort
 const MAX_SOURCES: u8 = 64; // note_zone.h's maxSources
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
 /// A chain entry with this bit stands for one of the part's splits (parts.h's splitMark).
@@ -691,8 +692,8 @@ impl Session {
 
     /// Session::compileWires: the wires compiled into the graph's routes and note connections, changing only what
     /// differs, each wire marked connected or not; each part's fader and pan and the master as live gains.
-    // shortcut: no off or rung-out plugins, nodes leaving, sends, empty buses or static faders yet (disabled_, rungOut_,
-    // leaving_, sendSlots_, staticFaders_), so every note connection is live and none drains; they come with their sections.
+    // shortcut: no off or rung-out plugins, sends, empty buses or static faders yet (disabled_, rungOut_, sendSlots_,
+    // staticFaders_), so every note connection is live and none drains; they come with their sections.
     pub(super) fn compile_wires(&mut self) -> Result<(), String> {
         self.assign_slots();
         let outputs = self.graph.output_ports();
@@ -775,7 +776,9 @@ impl Session {
             }
         }
         let mut existing = BTreeMap::new();
-        for r in self.graph.audio_routes() {
+        // The last Performance's routes ringing out are left as they are, and so are ring-out ports' (describe's).
+        let leaving = &self.performance.leaving;
+        for r in self.graph.audio_routes().into_iter().filter(|r| r.from.1 != RING_OUT_PORT && !leaving.contains(&r.from.0) && !leaving.contains(&r.to.0)) {
             for i in 0..r.channels {
                 existing.insert(((r.from.0, r.from.1, r.from.2 + i, r.to.0, r.to.1, r.to.2 + i), r.live), r.gain);
             }
@@ -804,7 +807,7 @@ impl Session {
         }
         let present = self.graph.note_connections();
         for &(from, to) in &present {
-            if !notes.contains_key(&(from, to)) {
+            if !notes.contains_key(&(from, to)) && !self.performance.leaving.contains(&from) && !self.performance.leaving.contains(&to) {
                 self.graph.disconnect_notes(from, to);
             }
         }
