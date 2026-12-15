@@ -391,7 +391,11 @@ bool memoryRefusal(const std::exception& e){return std::string(e.what()).find(" 
 bool stateRefusal(const std::exception& e){return std::string(e.what()).find("CLAP state restore failed")!=std::string::npos;}
 // A saved state FILE the plugin never saw: a state file (or the node's state folder) is gone, so it could not even be read
 // (the hosts' canonical and state_files::read throw a filesystem error for it). Same stand-in as a refusal (oscairn#331).
-bool stateFileMissing(const std::exception& e){const std::string what=e.what();return what.find("No such file")!=std::string::npos && what.find("filesystem error")!=std::string::npos;}
+// By its error code where the exception is the filesystem's own: its words are the standard library's (MSVC's say "The system
+// cannot find the file specified"); the words where it came across as text (a worker's).
+bool stateFileMissing(const std::exception& e){
+    if(const auto* f=dynamic_cast<const fs::filesystem_error*>(&e))return f->code()==std::errc::no_such_file_or_directory;
+    const std::string what=e.what();return what.find("No such file")!=std::string::npos && what.find("filesystem error")!=std::string::npos;}
 // Two saved snapshots alike, file for file and byte for byte.
 bool sameTree(const fs::path& a,const fs::path& b){
     std::error_code e;std::map<fs::path,uintmax_t> files;size_t count=0;
