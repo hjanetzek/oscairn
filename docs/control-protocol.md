@@ -1961,7 +1961,9 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   update not signed by the key that installed the newest version here, or signed by it while that key
   is not trusted for `apps` now (co-signatures count for nothing; a version installed unsigned takes no
   update); an update asking for a permission that version was not granted (until the install prompt can
-  ask, #710); an ID that differs from an installed app's, or from kept data's, in case alone; an ID
+  ask, #710); an app asking for `system`, `network` or `background` (RFC 0022's permissions asked one by
+  one) unless it is signed by a key trusted for `apps` and the install was asked for by the trusted
+  client, not an app's connection (until that prompt, #710), the refusal naming the permission; an ID that differs from an installed app's, or from kept data's, in case alone; an ID
   that names a Windows device (`nul`, `com1` ... before the first dot); a version whose `installed.json`
   cannot be read; and a first install when `AppData/<id>/` holds data bound to another key, or data no
   install recorded. `apps.removeData {app}` (`system`) removes such kept data and its binding, answering

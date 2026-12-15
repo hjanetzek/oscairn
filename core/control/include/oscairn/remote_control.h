@@ -118,6 +118,7 @@ namespace oscairn
         std::string appStarted(const std::string& app, const std::string& version) override;
         std::string appFailed(const std::string& app, const std::string& version) override;
         void removeAppData(const std::string& app) override;
+        void installRequest(bool) override {} // the engine's own adapter says who asks
         void onAppRunning(std::function<bool(const std::string&)>) override {} // the engine's own transport says it
         std::vector<Repository> repositories() override;
         void addRepository(const Repository& repository) override;
