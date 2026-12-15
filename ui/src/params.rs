@@ -315,6 +315,9 @@ pub struct Screen {
     lives: Vec<Option<crate::widgets::Live>>,
     #[cfg(feature = "widgets")]
     epoch: u64,
+    /// The page's widgets waiting for the idle compile (`LayoutPage::widgets` order).
+    #[cfg(feature = "widgets")]
+    waits: Vec<Option<(crate::widgets::Key, std::path::PathBuf)>>,
     /// The grid's own tests: the generated pages drawn on the grid a layout file's flowed elements use (`on_grid`).
     #[cfg(test)]
     grid: bool,
@@ -453,6 +456,8 @@ impl Screen {
             lives: vec![],
             #[cfg(feature = "widgets")]
             epoch: 0,
+            #[cfg(feature = "widgets")]
+            waits: vec![],
             #[cfg(test)]
             grid: false,
         }
@@ -491,6 +496,9 @@ impl Screen {
     /// screen modes they cover.
     pub fn set_layouts(&mut self, texts: Vec<String>) {
         self.layout_texts = texts;
+        // A page opened: each of its widgets is compiled at most once while it is shown.
+        #[cfg(feature = "widgets")]
+        crate::widgets::page_opened();
     }
 
     /// The plugin whose layouts these are: its id, its version and its `Layouts` folder (a widget's file is there).
@@ -518,18 +526,27 @@ impl Screen {
             use crate::widgets::{look, Live, Look};
             self.epoch = crate::widgets::epoch();
             self.lives.resize_with(n, || None);
+            self.waits = vec![None; n];
             let Some(ui) = self.ui.upgrade() else { return };
             let widgets = self.page_widgets().to_vec();
             for (w, widget) in widgets.iter().enumerate() {
-                match look(&self.plugin.0, &self.plugin.1, self.plugin.2.as_deref(), widget) {
+                // A page draws at most as many widgets as the cache holds, so its own never push each other out.
+                let look = if w < crate::widgets::CACHED {
+                    look(&self.plugin.0, &self.plugin.1, self.plugin.2.as_deref(), widget)
+                } else {
+                    Look::Fallback(format!("a page draws at most {} widgets", crate::widgets::CACHED))
+                };
+                match look {
                     Look::Ready(ready) => {
                         self.stops[w] = Some(ready.stops.clone());
-                        let key = ready.key.clone();
-                        if self.lives[w].as_ref().is_none_or(|l| l.key != key) {
-                            self.lives[w] = Some(Live::new(&ui, key, &ready, widget.params.len()));
+                        if self.lives[w].as_ref().is_none_or(|l| l.key != ready.key) {
+                            self.lives[w] = Some(Live::new(&ui, ready, widget.params.len()));
                         }
                     }
-                    Look::Waiting(..) => self.lives[w] = None,
+                    Look::Waiting(key, folder) => {
+                        self.lives[w] = None;
+                        self.waits[w] = Some((key, folder));
+                    }
                     Look::Fallback(why) => {
                         self.lives[w] = None;
                         self.widget_note = format!("{} is shown as plain controls: {why}.", widget.source);
@@ -542,12 +559,11 @@ impl Screen {
     /// The waiting widgets queued for the idle compile at the size they were laid out at, and the drawn ones placed.
     #[cfg(feature = "widgets")]
     fn place_widgets(&mut self) {
-        use crate::widgets::{look, want, Look};
         let Some(ui) = self.ui.upgrade() else { return };
         let widgets = self.page_widgets().to_vec();
         for (w, widget) in widgets.iter().enumerate() {
-            if let (Look::Waiting(key, folder), Some(r)) = (look(&self.plugin.0, &self.plugin.1, self.plugin.2.as_deref(), widget), self.laid.widgets.get(w)) {
-                want(&ui, key, folder, (r.w, r.h), widget.params.len());
+            if let (Some((key, folder)), Some(r)) = (self.waits.get(w).cloned().flatten(), self.laid.widgets.get(w)) {
+                crate::widgets::want(&ui, key, folder, (r.w, r.h), widget.params.len());
             }
         }
         let places: Vec<crate::WidgetPlace> = self
@@ -800,8 +816,9 @@ impl Screen {
             let Some(stops) = stops else { continue };
             let r = widget_rects[w];
             let at = tiles.iter().position(|t| t.stop.is_none() && placed.iter().find(|p| p.0 == t.param).is_some_and(|p| (p.1.y, p.1.x) > (widget.place.y, widget.place.x))).unwrap_or(tiles.len());
-            let stop_tiles = stops.iter().enumerate().map(|(k, s)| grid::Tile {
-                param: widget.params.get(s.index).copied().unwrap_or(0),
+            // A stop names one of the widget's bound parameters (the runtime refuses one that does not).
+            let stop_tiles = stops.iter().enumerate().filter_map(|(k, s)| Some((k, s, *widget.params.get(s.index)?))).map(|(k, s, param)| grid::Tile {
+                param,
                 rect: grid::Rect { x: r.x + s.x * r.w, y: r.y + s.y * r.h, w: s.w * r.w, h: s.h * r.h },
                 control: Control::Stop,
                 linked: false,
@@ -1594,8 +1611,8 @@ impl Screen {
                     }
                 }
                 Event::Begin(i) => {
-                    if let Some(&i) = bound.get(i) {
-                        self.begin(self.params[i].id);
+                    if let Some(id) = bound.get(i).map(|&i| &self.params[i]).filter(|p| !p.readonly()).map(|p| p.id) {
+                        self.begin(id);
                     }
                 }
                 Event::End(i) => {

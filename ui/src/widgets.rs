@@ -51,10 +51,37 @@ pub const MOST_BYTES: u64 = 16 * 1024;
 pub const MOST_FRAME: Duration = Duration::from_millis(33);
 /// The most elements a widget's instance may have, repeated ones counted (about 2.6 KiB each).
 pub const MOST_ELEMENTS: usize = 1_000;
-/// Compiled definitions kept (about 1.3 MB each on the FANTOM).
+/// Compiled definitions kept (about 1.3 MB each on the FANTOM), and so the most widgets a page draws.
 pub const CACHED: usize = 8;
+/// The most focus stops a widget lists (as many as it may bind parameters).
+pub const MOST_STOPS: usize = crate::plugin_layout::WIDGET_PARAMS;
+/// The largest image file a widget may draw (RFC 0051: 2 MiB of images a plugin).
+pub const MOST_IMAGE: u64 = 2 * 1024 * 1024;
 /// How often the idle queue compiles its next widget.
 const IDLE: Duration = Duration::from_millis(100);
+/// How often a drawn widget is watched: its elements counted, and its frame timed again when its inputs changed.
+const WATCH: Duration = Duration::from_millis(250);
+/// The value text the trial gives each parameter: as long as a plugin's might be.
+const TRIAL_TEXT: &str = "-123.456 dB (a long value text, as a plugin may write one) ...";
+
+/// Runs widget code (the interpreter's compile, an instance's properties, its callbacks): a panic in it is the
+/// widget's fault, which shows its fallback. A build that aborts on a panic cannot catch one, so it runs no widget.
+fn guard<T>(at: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if cfg!(panic = "abort") {
+        return Err("this build cannot contain a widget's fault (it aborts on a panic)".into());
+    }
+    #[cfg(test)]
+    if FAULT.with(|x| x.get()) == Some(at) {
+        return std::panic::catch_unwind(|| -> Result<T, String> { panic!("a fault planted in {at}") }).unwrap_or_else(|_| Err(format!("the widget failed in {at}")));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(format!("the widget failed in {at}")))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where the tests plant a panic (`guard`'s `at`).
+    pub static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
 
 /// Reads a file the loader may serve: at most `MOST_BYTES`.
 fn read_limited(path: &Path) -> std::io::Result<String> {
@@ -67,6 +94,19 @@ fn read_limited(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// `path` as a regular file in `folder` (canonical): no symbolic link out of it, no device or pipe.
+fn confined(folder: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder");
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(refused());
+    }
+    let p = path.canonicalize()?;
+    if !p.starts_with(folder) || !std::fs::metadata(&p)?.is_file() {
+        return Err(refused());
+    }
+    Ok(p)
+}
+
 /// A compiler whose imports reach only the host's library and, when given, the widget's own folder (canonical): the
 /// default loader reads any path (RFC 0051, Security).
 fn compiler(folder: Option<PathBuf>) -> Compiler {
@@ -76,9 +116,9 @@ fn compiler(folder: Option<PathBuf>) -> Compiler {
         let found = if path == Path::new(LIBRARY_DIR).join("widget-1.slint") {
             Ok(LIBRARY.to_string())
         } else {
-            match (&folder, path.canonicalize()) {
-                (Some(folder), Ok(p)) if p.starts_with(folder) => read_limited(&p),
-                _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder")),
+            match &folder {
+                Some(folder) => confined(folder, path).and_then(|p| read_limited(&p)),
+                None => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside the widget's folder")),
             }
         };
         Box::pin(std::future::ready(Some(found)))
@@ -104,17 +144,130 @@ pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinit
 
 /// Compiles `component` of the widget file `file` in `folder`: through a host file of its own that exports the
 /// component and the library's `Theme`, so the host can keep each instance's `Theme` current (an instance's globals
-/// are its own, and only an exported global can be set).
+/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`).
 pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<ComponentDefinition, String> {
     let folder = folder.canonicalize().map_err(|e| format!("the widget's folder: {e}"))?;
     let quoted = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
     if !quoted(file) || !component.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
         return Err("a widget's file or component name has characters it may not".into());
     }
+    if Path::new(file).is_absolute() || Path::new(file).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err("a widget's file is not a path in its folder".into());
+    }
     let host = format!("export {{ Theme }} from \"@oscairn/widget-1.slint\";\nexport {{ {component} }} from \"{file}\";\n");
-    let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
     // The diagnostics name files from the widget's folder, not the place it is installed in.
-    definition(result, Some(component)).map_err(|e| e.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), ""))
+    let local = |e: String| e.replace(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR), "");
+    guard("compile", || {
+        let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
+        let d = definition(result, Some(component))?;
+        audit(&d, &folder)?;
+        Ok(d)
+    })
+    .map_err(local)
+}
+
+/// What a widget may not do, read from what it compiled to (RFC 0051, Security; until step 5's check refuses it at
+/// install): register a font (that is the whole process's, the host's text too), draw an image from outside its folder
+/// or a URL, run a timer, open a popup, a menu or a URL, take the keyboard's focus or text, or repeat an element over
+/// a count that is not a whole number of at most `MOST_ELEMENTS` written in the file (an array it repeats over is
+/// counted when it is drawn).
+fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
+    use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
+    use i_slint_compiler::langtype::{ElementType, Type};
+    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component};
+    const ELEMENTS: [&str; 13] = ["Timer", "TextInput", "PopupWindow", "PopupMenu", "ContextMenuArea", "ContextMenuInternal", "MenuBar", "MenuItem", "SystemTrayIcon", "Dialog", "FocusScope", "DragArea", "DropArea"];
+    const CALLS: [&str; 17] = [
+        "RegisterCustomFontByPath",
+        "RegisterCustomFontByMemory",
+        "RegisterBitmapFont",
+        "OpenUrl",
+        "StartTimer",
+        "StopTimer",
+        "RestartTimer",
+        "ShowPopupWindow",
+        "ClosePopupWindow",
+        "ShowPopupMenu",
+        "ShowPopupMenuInternal",
+        "SetupMenuBar",
+        "SetupSystemTrayIcon",
+        "MacosBringAllWindowsToFront",
+        "SetFocusItem",
+        "SetTextInputFocused",
+        "SetSelectionOffsets",
+    ];
+    let root = definition.root_component();
+    let mut elements = vec![];
+    recurse_elem_including_sub_components(&root, &(), &mut |e, _| elements.push(e.clone()));
+    let mut components: Vec<Rc<Component>> = vec![root.clone()];
+    for e in &elements {
+        let c = e.borrow().enclosing_component.upgrade();
+        if let Some(c) = c.filter(|c| !components.iter().any(|x| Rc::ptr_eq(x, c))) {
+            components.push(c);
+        }
+    }
+    let mut refused: Option<String> = None;
+    let mut check = |x: &Expression| {
+        if refused.is_some() {
+            return;
+        }
+        match x {
+            Expression::FunctionCall { function: Callable::Builtin(b), .. } => {
+                let name = format!("{b:?}");
+                if let Some(c) = CALLS.iter().find(|c| name == **c || name.starts_with(&format!("{c}(")) || name.starts_with(&format!("{c} "))) {
+                    refused = Some(format!("a widget may not call {c}"));
+                }
+            }
+            Expression::ImageReference { resource_ref, .. } => match resource_ref {
+                ImageReference::Path(p) => {
+                    let ok = confined(folder, Path::new(p.as_str())).ok().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() <= MOST_IMAGE);
+                    if !ok {
+                        refused = Some(format!("an image that is not a file of at most {MOST_IMAGE} bytes in the widget's folder"));
+                    }
+                }
+                ImageReference::Url(_) => refused = Some("an image from a URL".into()),
+                _ => {}
+            },
+            _ => {}
+        }
+    };
+    for c in &components {
+        if !c.timers.borrow().is_empty() {
+            return Err("a widget may not run a timer".into());
+        }
+        if !c.popup_windows.borrow().is_empty() {
+            return Err("a widget may not open a popup".into());
+        }
+        if !c.init_code.borrow().font_registration_code.is_empty() {
+            return Err("a widget may not register a font".into());
+        }
+        for x in c.init_code.borrow().iter() {
+            x.visit_recursive(&mut check);
+        }
+    }
+    for e in &elements {
+        let builtin = e.borrow().builtin_type().map(|b| b.name.to_string());
+        if let Some(name) = builtin.filter(|n| ELEMENTS.contains(&n.as_str())) {
+            return Err(format!("a widget may not have a {name}"));
+        }
+        if let ElementType::Builtin(b) = &e.borrow().base_type {
+            if ELEMENTS.contains(&b.name.as_str()) {
+                return Err(format!("a widget may not have a {}", b.name));
+            }
+        }
+        if let Some(r) = e.borrow().repeated.as_ref().filter(|r| !r.is_conditional_element) {
+            let mut model = &r.model;
+            while let Expression::Cast { from, .. } = model {
+                model = from;
+            }
+            // A count is cast to a model: what is under the cast says whether it is a number.
+            let counted = matches!(model.ty(), Type::Int32 | Type::Float32);
+            if counted && !matches!(model, Expression::NumberLiteral(n, _) if *n <= MOST_ELEMENTS as f64) {
+                return Err(format!("a repeater's count is not a whole number of at most {MOST_ELEMENTS} written in the file"));
+            }
+        }
+        visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
+    }
+    refused.map_or(Ok(()), Err)
 }
 
 /// A widget file read for a page: what identifies its compiled definition, and where it is.
@@ -143,7 +296,7 @@ pub enum Look {
     Ready(Rc<Ready>),
     /// Not compiled yet: its fallback is drawn, and `want` queues it.
     Waiting(Key, PathBuf),
-    /// Its fallback, for the session, and why.
+    /// Its fallback, and why.
     Fallback(String),
 }
 
@@ -158,9 +311,13 @@ struct Job {
 
 #[derive(Default)]
 struct Runtime {
-    /// The compiled definitions, the most recently used last.
+    /// The compiled definitions, the most recently used last. A page's widgets hold theirs (`Live`): those are not
+    /// dropped while it is shown.
     cache: Vec<(Key, Rc<Ready>)>,
+    /// Refused for the session, and why.
     failed: HashMap<Key, String>,
+    /// Compiled since the page opened: each at most once a page, so a page never compiles again what the cache let go.
+    compiled: std::collections::HashSet<Key>,
     queue: std::collections::VecDeque<Job>,
     /// Counts what the runtime finished (a compile, a refusal): a page whose widgets were waiting lays out again.
     epoch: u64,
@@ -180,13 +337,23 @@ const BUILD: (&str, &str) = (env!("CARGO_PKG_VERSION"), match option_env!("OSCAI
     None => "",
 });
 
-/// What `widget` of a plugin's layout draws now. Reads the file (at most `MOST_BYTES`); compiles nothing.
+/// A plugin's page opened: what it compiles, it compiles once.
+pub fn page_opened() {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.compiled.clear();
+        r.queue.clear();
+    });
+}
+
+/// What `widget` of a plugin's layout draws now. Reads the file (a regular file in the folder, at most `MOST_BYTES`);
+/// compiles nothing.
 pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate::plugin_layout::Widget) -> Look {
     if !API.contains(&widget.api) {
         return Look::Fallback(format!("widget API version {} is not supported", widget.api));
     }
-    let Some(folder) = layouts else { return Look::Fallback("the plugin's folder is not known".into()) };
-    let text = match read_limited(&folder.join(&widget.source)) {
+    let Some(folder) = layouts.and_then(|f| f.canonicalize().ok()) else { return Look::Fallback("the plugin's folder is not known".into()) };
+    let text = match confined(&folder, &folder.join(&widget.source)).and_then(|p| read_limited(&p)) {
         Ok(t) => t,
         Err(e) => return Look::Fallback(format!("{}: {e}", widget.source)),
     };
@@ -206,7 +373,8 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
                 r.cache.push(hit);
                 Look::Ready(ready)
             }
-            None => Look::Waiting(key, folder.to_path_buf()),
+            None if r.compiled.contains(&key) => Look::Fallback("compiled once for this page already".into()),
+            None => Look::Waiting(key, folder),
         }
     })
 }
@@ -219,7 +387,7 @@ pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usi
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.ui = Some(ui.as_weak());
-        if !r.queue.iter().any(|j| j.key == key) {
+        if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
             r.queue.push_back(Job { key, folder, size, scale, params });
         }
     });
@@ -243,10 +411,15 @@ pub fn epoch() -> u64 {
 /// Whether there was one.
 pub fn idle() -> bool {
     let Some(job) = RUNTIME.with(|r| r.borrow_mut().queue.pop_front()) else { return false };
-    let done = RUNTIME.with(|r| r.borrow().cache.iter().any(|(k, _)| *k == job.key) || r.borrow().failed.contains_key(&job.key));
+    let done = RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        let done = r.cache.iter().any(|(k, _)| *k == job.key) || r.failed.contains_key(&job.key) || r.compiled.contains(&job.key);
+        r.compiled.insert(job.key.clone());
+        done
+    });
     if !done {
         let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
-            let stops = trial(&definition, &job)?;
+            let stops = guard("trial", || trial(&definition, &job))?;
             Ok(Rc::new(Ready { key: job.key.clone(), definition, stops }))
         });
         RUNTIME.with(|r| {
@@ -254,9 +427,12 @@ pub fn idle() -> bool {
             match outcome {
                 Ok(ready) => {
                     r.cache.push((job.key, ready));
+                    // The least recently used that no page holds goes; a page holds at most `CACHED`.
                     if r.cache.len() > CACHED {
-                        r.cache.remove(0);
-                        trim();
+                        if let Some(at) = r.cache.iter().position(|(_, ready)| Rc::strong_count(ready) == 1) {
+                            r.cache.remove(at);
+                            trim();
+                        }
                     }
                 }
                 Err(why) => {
@@ -266,10 +442,27 @@ pub fn idle() -> bool {
             r.epoch += 1;
         });
     }
+    relayout();
+    true
+}
+
+/// The page showing widgets lays out again (what the runtime finished or refused changed what it draws).
+fn relayout() {
     if let Some(ui) = RUNTIME.with(|r| r.borrow().ui.clone()).and_then(|w| w.upgrade()) {
         ui.global::<crate::GridState>().invoke_resized();
     }
-    true
+}
+
+/// A drawn widget broke a limit: its fallback, for the rest of the session.
+fn refuse(key: &Key, why: String) {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.failed.insert(key.clone(), why);
+        r.cache.retain(|(k, _)| k != key);
+        r.epoch += 1;
+    });
+    trim();
+    relayout();
 }
 
 /// A definition dropped from the cache frees its memory (measured, RFC 0051 Device cost); glibc keeps the freed pages
@@ -281,50 +474,80 @@ fn trim() {
     }
 }
 
-/// The widget drawn alone, at its size, in a window of its own: its elements counted and its frames timed with every
-/// value changing (each frame repaints all it binds). Its stops, or why it shows its fallback.
-fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
-    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
-    use slint::platform::WindowAdapter;
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    window.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: job.scale });
-    window.set_size(slint::PhysicalSize::new(job.size.0, job.size.1));
-    let instance = definition.create_with_existing_window(window.window()).map_err(|e| format!("no instance: {e}"))?;
-    let contract = Contract::new(definition, job.params);
-    contract.bind(&instance, None);
-    instance.show().map_err(|e| format!("not shown: {e}"))?;
-    let mut buffer = vec![Rgb565Pixel::default(); job.size.0 as usize * job.size.1 as usize];
-    let mut frame = || {
-        let t = Instant::now();
-        window.draw_if_needed(|r| {
-            r.render(&mut buffer, job.size.0 as usize);
-        });
-        t.elapsed()
-    };
-    frame();
-    let n = elements(window.window());
-    if n > MOST_ELEMENTS {
-        return Err(format!("{n} elements, more than {MOST_ELEMENTS}"));
-    }
-    let mut slowest = Duration::ZERO;
-    for f in 0..4 {
-        let v: Vec<f64> = (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect();
-        contract.update(&instance, &v, &[], &[], &[], -1);
-        slowest = slowest.max(frame());
-    }
-    if slowest > MOST_FRAME {
-        return Err(format!("a frame took {:.1} ms at {}x{}, more than {} ms", ms(slowest), job.size.0, job.size.1, MOST_FRAME.as_millis()));
-    }
-    let _ = instance.hide();
-    stops(&instance, job.params)
+/// A widget drawn alone in a window of its own (the trial, and a drawn widget's shadow, whose frames are timed).
+struct Alone {
+    window: Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    instance: ComponentInstance,
+    contract: Contract,
+    size: (u32, u32),
+    buffer: Vec<slint::platform::software_renderer::Rgb565Pixel>,
 }
 
-/// The elements of the window's item tree, repeated ones counted: past `MOST_ELEMENTS` the count stops.
-fn elements(window: &slint::Window) -> usize {
-    use i_slint_core::item_tree::ItemRc;
-    let Some(root) = i_slint_core::window::WindowInner::from_pub(window).try_component() else { return 0 };
-    let mut stack = vec![ItemRc::new_root(root)];
-    let mut n = 0;
+impl Alone {
+    fn new(definition: &ComponentDefinition, params: usize, size: (u32, u32), scale: f32) -> Result<Alone, String> {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
+        use slint::platform::WindowAdapter;
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        window.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
+        window.set_size(slint::PhysicalSize::new(size.0, size.1));
+        let instance = definition.create_with_existing_window(window.window()).map_err(|e| format!("no instance: {e}"))?;
+        let contract = Contract::new(definition, params);
+        contract.bind(&instance, None);
+        instance.show().map_err(|e| format!("not shown: {e}"))?;
+        Ok(Alone { window, instance, contract, size, buffer: vec![Rgb565Pixel::default(); size.0 as usize * size.1 as usize] })
+    }
+
+    /// A frame of what changed, and how long it took.
+    fn frame(&mut self) -> Duration {
+        let t = Instant::now();
+        let (buffer, w) = (&mut self.buffer, self.size.0 as usize);
+        self.window.draw_if_needed(|r| {
+            r.render(buffer, w);
+        });
+        t.elapsed()
+    }
+
+    /// A frame within the limits, or why not.
+    fn checked_frame(&mut self) -> Result<(), String> {
+        let took = self.frame();
+        if took > MOST_FRAME {
+            return Err(format!("a frame took {:.1} ms at {}x{}, more than {} ms", ms(took), self.size.0, self.size.1, MOST_FRAME.as_millis()));
+        }
+        let n = elements_of(slint::platform::WindowAdapter::window(&*self.window));
+        if n > MOST_ELEMENTS {
+            return Err(format!("{n} elements, more than {MOST_ELEMENTS}"));
+        }
+        Ok(())
+    }
+}
+
+/// The widget tried in a window of its own at its size, with every input the host gives it: each value changing, the
+/// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each. Its elements
+/// counted and its frames timed after each change. Its stops, or why it shows its fallback.
+fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
+    let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    alone.checked_frame()?;
+    let texts = vec![TRIAL_TEXT.to_string(); job.params];
+    let steps = vec![128; job.params];
+    let waiting = vec![0.25; job.params];
+    let values = |f: usize| -> Vec<f64> { (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect() };
+    for f in 0..4 {
+        alone.contract.update(&alone.instance, &values(f), &texts, &steps, &waiting, -1);
+        alone.checked_frame()?;
+    }
+    let stops = stops(&alone.instance, job.params)?;
+    for (k, _) in stops.iter().enumerate() {
+        alone.contract.update(&alone.instance, &values(k + 4), &texts, &steps, &waiting, k as i32);
+        alone.checked_frame()?;
+    }
+    let _ = alone.instance.hide();
+    Ok(stops)
+}
+
+/// The elements under `root`, `root` counted: past `MOST_ELEMENTS` the count stops. Its repeaters are made as it goes.
+fn count(root: i_slint_core::item_tree::ItemRc) -> usize {
+    let mut stack: Vec<_> = root.first_child().into_iter().collect();
+    let mut n = 1;
     while let Some(item) = stack.pop() {
         n += 1;
         if n > MOST_ELEMENTS {
@@ -336,13 +559,41 @@ fn elements(window: &slint::Window) -> usize {
     n
 }
 
-/// The widget's `stops`, checked: each inside the widget, labeled, naming a bound parameter. None listed: the whole
-/// widget is one stop on its first parameter (RFC 0051, Focus stops); none with no parameters either.
+/// The elements of a window's item tree.
+fn elements_of(window: &slint::Window) -> usize {
+    i_slint_core::window::WindowInner::from_pub(window).try_component().map_or(0, |root| count(i_slint_core::item_tree::ItemRc::new_root(root)))
+}
+
+/// Whether a touch holds one of the widget's touch areas now (`pressed` is the touch's, not the widget's to set).
+fn touched(root: i_slint_core::item_tree::ItemRc) -> bool {
+    let mut stack: Vec<_> = vec![root.clone()];
+    let mut n = 0;
+    while let Some(item) = stack.pop() {
+        n += 1;
+        if n > MOST_ELEMENTS + 1 {
+            break;
+        }
+        if item.downcast::<i_slint_core::items::TouchArea>().is_some_and(|t| t.as_pin_ref().pressed()) {
+            return true;
+        }
+        stack.extend(item.first_child());
+        if n > 1 {
+            stack.extend(item.next_sibling());
+        }
+    }
+    false
+}
+
+/// The widget's `stops`, checked: at most `MOST_STOPS`, each inside the widget, labeled, naming a bound parameter.
+/// None listed: the whole widget is one stop on its first parameter (RFC 0051, Focus stops); none with no parameters.
 fn stops(instance: &ComponentInstance, params: usize) -> Result<Vec<Stop>, String> {
     let listed = match instance.get_property("stops") {
-        Ok(Value::Model(m)) => m.iter().collect::<Vec<_>>(),
+        Ok(Value::Model(m)) => m.iter().take(MOST_STOPS + 1).collect::<Vec<_>>(),
         _ => vec![],
     };
+    if listed.len() > MOST_STOPS {
+        return Err(format!("more than {MOST_STOPS} stops"));
+    }
     if listed.is_empty() {
         return Ok(if params > 0 { vec![Stop { x: 0., y: 0., w: 1., h: 1., label: String::new(), adjust: false, index: 0 }] } else { vec![] });
     }
@@ -352,21 +603,22 @@ fn stops(instance: &ComponentInstance, params: usize) -> Result<Vec<Stop>, Strin
         .map(|(k, v)| {
             let Value::Struct(s) = v else { return Err(format!("stop {k} is not a Stop")) };
             let num = |f: &str| match s.get_field(f) {
-                Some(Value::Number(n)) => Ok(*n as f32),
+                Some(Value::Number(n)) if n.is_finite() => Ok(*n as f32),
                 _ => Err(format!("stop {k} has no {f}")),
             };
             let text = |f: &str| match s.get_field(f) {
                 Some(Value::String(t)) => t.to_string(),
                 _ => String::new(),
             };
-            let stop = Stop { x: num("x")?, y: num("y")?, w: num("w")?, h: num("h")?, label: text("label"), adjust: text("kind") == "adjust", index: num("index")?.max(0.) as usize };
+            let index = num("index")?;
+            let stop = Stop { x: num("x")?, y: num("y")?, w: num("w")?, h: num("h")?, label: text("label"), adjust: text("kind") == "adjust", index: index.max(0.) as usize };
             if stop.x < 0. || stop.y < 0. || stop.w <= 0. || stop.h <= 0. || stop.x + stop.w > 1.001 || stop.y + stop.h > 1.001 {
                 return Err(format!("stop {k} is not inside the widget"));
             }
             if stop.label.is_empty() {
                 return Err(format!("stop {k} has no label"));
             }
-            if stop.index >= params.max(1) || (!stop.adjust && params == 0) {
+            if index < 0. || stop.index >= params {
                 return Err(format!("stop {k} names no bound parameter"));
             }
             if !stop.adjust && text("kind") != "value" {
@@ -510,8 +762,81 @@ pub fn retheme(ui: &Shell) {
     });
     for live in lives {
         if let Some(instance) = live.borrow().as_ref() {
-            theme(instance, ui);
+            let _ = guard("theme", || {
+                theme(instance, ui);
+                Ok(())
+            });
         }
+    }
+}
+
+/// A widget's inputs: values, texts, step counts, waiting controls and the stop the cursor is on.
+type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, i32);
+
+/// A drawn widget's state, shared with its factory, its callbacks and its watch.
+struct Inner {
+    ready: Rc<Ready>,
+    params: usize,
+    contract: Contract,
+    instance: Rc<RefCell<Option<ComponentInstance>>>,
+    /// Where the shell's tree embeds it: the ComponentContainer's tree and index.
+    at: RefCell<Option<(i_slint_core::item_tree::ItemTreeWeak, u32)>>,
+    events: RefCell<Vec<Event>>,
+    /// The host is calling it (`adjust`, `activate`): what it asks meanwhile answers the person's input.
+    calling: std::cell::Cell<bool>,
+    /// The inputs last given, and whether its shadow has drawn them.
+    inputs: RefCell<Inputs>,
+    drawn: std::cell::Cell<bool>,
+    /// The widget drawn again alone with the same inputs, at the same size: its frames are timed (the shell's software
+    /// renderer reports no frame times of its own).
+    shadow: RefCell<Option<Alone>>,
+    ui: slint::Weak<Shell>,
+}
+
+impl Inner {
+    /// The widget's own tree in the shell's, once embedded.
+    fn tree(&self) -> Option<i_slint_core::item_tree::ItemRc> {
+        let at = self.at.borrow();
+        let (parent, index) = at.as_ref()?;
+        // `index` is the container's dynamic node: the container is its parent.
+        let item = i_slint_core::item_tree::ItemRc::new(parent.upgrade()?, *index).parent_item(i_slint_core::item_tree::ParentItemTraversalMode::StopAtPopups)?;
+        let container = item.downcast::<i_slint_core::items::ComponentContainer>()?;
+        let sub = container.as_pin_ref().subtree_component().upgrade()?;
+        Some(i_slint_core::item_tree::ItemRc::new_root(sub))
+    }
+
+    /// Whether what the widget asks now answers the person: the host calling it, or a touch on it.
+    fn answering(&self) -> bool {
+        self.calling.get() || self.tree().is_some_and(touched)
+    }
+
+    /// The limits again while it is drawn: its elements in the shell's tree, and a frame of its shadow when its inputs
+    /// changed. Why it broke one.
+    fn watch(&self) -> Result<(), String> {
+        guard("watch", || {
+            if let Some(tree) = self.tree() {
+                let n = count(tree.clone());
+                if n > MOST_ELEMENTS {
+                    return Err(format!("{n} elements, more than {MOST_ELEMENTS}"));
+                }
+                if self.shadow.borrow().is_none() {
+                    let size = tree.geometry().size;
+                    let scale = self.ui.upgrade().map_or(1., |ui| ui.window().scale_factor());
+                    let physical = (((size.width * scale).round() as u32).max(1), ((size.height * scale).round() as u32).max(1));
+                    *self.shadow.borrow_mut() = Some(Alone::new(&self.ready.definition, self.params, physical, scale)?);
+                    self.drawn.set(false);
+                }
+            }
+            if !self.drawn.get() {
+                if let Some(shadow) = self.shadow.borrow_mut().as_mut() {
+                    let (v, t, s, w, f) = self.inputs.borrow().clone();
+                    shadow.contract.update(&shadow.instance, &v, &t, &s, &w, f);
+                    shadow.checked_frame()?;
+                    self.drawn.set(true);
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -519,50 +844,80 @@ pub fn retheme(ui: &Shell) {
 pub struct Live {
     pub key: Key,
     pub factory: ComponentFactory,
-    contract: Rc<Contract>,
-    instance: Rc<RefCell<Option<ComponentInstance>>>,
-    events: Rc<RefCell<Vec<Event>>>,
+    inner: Rc<Inner>,
+    _watch: slint::Timer,
 }
 
 impl Live {
-    pub fn new(ui: &Shell, key: Key, ready: &Ready, params: usize) -> Live {
-        let contract = Rc::new(Contract::new(&ready.definition, params));
+    pub fn new(ui: &Shell, ready: Rc<Ready>, params: usize) -> Live {
+        let key = ready.key.clone();
+        let contract = Contract::new(&ready.definition, params);
         let instance: Rc<RefCell<Option<ComponentInstance>>> = Rc::new(RefCell::new(None));
-        let events: Rc<RefCell<Vec<Event>>> = Rc::default();
         RUNTIME.with(|r| {
             let mut r = r.borrow_mut();
             r.lives.retain(|l| l.strong_count() > 0);
             r.lives.push(Rc::downgrade(&instance));
         });
-        let (definition, c, made, asked, weak) = (ready.definition.clone(), contract.clone(), instance.clone(), events.clone(), ui.as_weak());
+        let inner = Rc::new(Inner {
+            ready,
+            params,
+            contract,
+            instance,
+            at: RefCell::new(None),
+            events: RefCell::default(),
+            calling: Default::default(),
+            inputs: RefCell::default(),
+            drawn: std::cell::Cell::new(true),
+            shadow: RefCell::new(None),
+            ui: ui.as_weak(),
+        });
+        let made = Rc::downgrade(&inner);
         let factory = ComponentFactory::new(move |ctx| {
-            let widget = definition.create_embedded(ctx).ok()?;
-            let ui = weak.upgrade()?;
-            c.bind(&widget, Some(&ui));
-            // What the widget asks is kept and handed to the page after the event that caused it (the page may be the
-            // one calling the widget, in `adjust` or `activate`).
-            let index = |v: &Value| match v {
-                Value::Number(n) if *n >= 0. => Some(*n as usize),
-                _ => None,
+            let inner = made.upgrade()?;
+            let ui = inner.ui.upgrade()?;
+            let at = (ctx.parent_item_tree.clone(), ctx.parent_item_tree_index);
+            let widget = guard("instance", || {
+                let widget = inner.ready.definition.create_embedded(ctx).map_err(|e| e.to_string())?;
+                inner.contract.bind(&widget, Some(&ui));
+                Ok(widget)
+            });
+            let widget = match widget {
+                Ok(w) => w,
+                Err(why) => {
+                    let key = inner.ready.key.clone();
+                    slint::Timer::single_shot(Duration::ZERO, move || refuse(&key, why));
+                    return None;
+                }
             };
+            *inner.at.borrow_mut() = Some(at);
             for name in ["set", "begin", "end", "select"] {
-                if !c.has(name) {
+                if !inner.contract.has(name) {
                     continue;
                 }
-                let (asked, weak) = (asked.clone(), weak.clone());
+                let asked = Rc::downgrade(&inner);
                 let _ = widget.set_callback(name, move |args| {
-                    let event = match (name, args.first().and_then(index), args.get(1)) {
-                        ("set", Some(i), Some(Value::Number(v))) => Some(Event::Set(i, v.clamp(0., 1.))),
-                        ("begin", Some(i), _) => Some(Event::Begin(i)),
+                    let Some(inner) = asked.upgrade() else { return Value::Void };
+                    let index = |v: Option<&Value>| match v {
+                        Some(Value::Number(n)) if n.is_finite() && *n >= 0. => Some(*n as usize),
+                        _ => None,
+                    };
+                    // A widget changes a parameter only in answer to the person: a touch on it or the host's call. A
+                    // gesture it began is always let end; a value that is not a number is never sent.
+                    let answering = name == "end" || inner.answering();
+                    let event = match (name, index(args.first()), args.get(1)) {
+                        ("set", Some(i), Some(Value::Number(v))) if v.is_finite() && answering => Some(Event::Set(i, v.clamp(0., 1.))),
+                        ("begin", Some(i), _) if answering => Some(Event::Begin(i)),
                         ("end", Some(i), _) => Some(Event::End(i)),
-                        ("select", Some(i), _) => Some(Event::Select(i)),
+                        ("select", Some(i), _) if answering => Some(Event::Select(i)),
                         _ => None,
                     };
                     if let Some(e) = event {
-                        asked.borrow_mut().push(e);
-                        let weak = weak.clone();
+                        inner.events.borrow_mut().push(e);
+                        // What it asked is handed to the page after the event that caused it (the page may be the one
+                        // calling the widget, in `adjust` or `activate`).
+                        let ui = inner.ui.clone();
                         slint::Timer::single_shot(Duration::ZERO, move || {
-                            if let Some(ui) = weak.upgrade() {
+                            if let Some(ui) = ui.upgrade() {
                                 ui.global::<crate::GridState>().invoke_widget_input();
                             }
                         });
@@ -570,19 +925,39 @@ impl Live {
                     Value::Void
                 });
             }
-            *made.borrow_mut() = Some(widget.clone_strong());
+            *inner.instance.borrow_mut() = Some(widget.clone_strong());
             Some(widget)
         });
-        Live { key, factory, contract, instance, events }
+        let watch = slint::Timer::default();
+        let watched = Rc::downgrade(&inner);
+        watch.start(slint::TimerMode::Repeated, WATCH, move || {
+            if let Some(inner) = watched.upgrade() {
+                if let Err(why) = inner.watch() {
+                    refuse(&inner.ready.key, why);
+                }
+            }
+        });
+        Live { key, factory, inner, _watch: watch }
     }
 
     /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), and the
     /// stop the cursor is on (-1 none).
     pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32) {
-        if let Some(instance) = self.instance.borrow().as_ref() {
-            self.contract.update(instance, values, texts, steps, waiting, focused);
-        } else {
-            put(&self.contract.values, values.iter().map(|v| Value::Number(*v)).collect());
+        let inputs = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused);
+        if *self.inner.inputs.borrow() != inputs {
+            *self.inner.inputs.borrow_mut() = inputs;
+            self.inner.drawn.set(false);
+        }
+        let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
+        let done = guard("update", || {
+            match &instance {
+                Some(i) => self.inner.contract.update(i, values, texts, steps, waiting, focused),
+                None => put(&self.inner.contract.values, values.iter().map(|v| Value::Number(*v)).collect()),
+            }
+            Ok(())
+        });
+        if let Err(why) = done {
+            refuse(&self.key, why);
         }
     }
 
@@ -597,19 +972,25 @@ impl Live {
     }
 
     fn call(&self, name: &str, args: &[Value]) {
-        if let (true, Some(instance)) = (self.contract.has(name), self.instance.borrow().as_ref()) {
-            let _ = instance.invoke(name, args);
+        let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
+        if let (true, Some(instance)) = (self.inner.contract.has(name), instance) {
+            self.inner.calling.set(true);
+            let done = guard(name, || instance.invoke(name, args).map(|_| ()).map_err(|e| e.to_string()));
+            self.inner.calling.set(false);
+            if let Err(why) = done {
+                refuse(&self.key, why);
+            }
         }
     }
 
     /// What the widget asked since the last time.
     pub fn take(&self) -> Vec<Event> {
-        std::mem::take(&mut self.events.borrow_mut())
+        std::mem::take(&mut self.inner.events.borrow_mut())
     }
 
     #[cfg(test)]
     pub fn instance(&self) -> Option<ComponentInstance> {
-        self.instance.borrow().as_ref().map(|i| i.clone_strong())
+        self.inner.instance.borrow().as_ref().map(|i| i.clone_strong())
     }
 }
 
@@ -623,7 +1004,6 @@ pub fn reset() {
 pub fn cached() -> Vec<Key> {
     RUNTIME.with(|r| r.borrow().cache.iter().map(|(k, _)| k.clone()).collect())
 }
-
 
 /// A widget shown in the shell's slot: its bound values, which the host changes, and the instance while it is shown.
 pub struct Shown {

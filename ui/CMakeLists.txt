@@ -14,6 +14,11 @@ endif()
 set(ui_options "")
 # The release and the commit the programs are built with, which the Settings app's About page says (src/settings_keys.rs).
 set(ui_env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_RELEASE=${OSCAIRN_RELEASE}" "OSCAIRN_SOURCE_COMMIT=${OSCAIRN_SOURCE_COMMIT}")
+# A widget's fault is a panic the runtime catches (src/widgets.rs `guard`): a widgets build unwinds; one that aborts
+# draws every widget's fallback.
+if(OSCAIRN_UI_WIDGETS)
+    list(APPEND ui_env CARGO_PROFILE_RELEASE_PANIC=unwind)
+endif()
 # cargo and rustup live under the invoking user's home by default; pass the real paths through
 # explicitly (resolved at configure time) so the ui-rust test still finds the toolchain and its
 # crates when a runner sets HOME to an empty or unrelated folder. Windows has no HOME: the user's profile there.

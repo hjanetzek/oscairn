@@ -1,0 +1,11 @@
+// A widget that sets parameters with no one touching it: when it starts, and whenever a value changes.
+import { OscairnWidget } from "@oscairn/widget-1.slint";
+export component Feedback inherits OscairnWidget {
+    in property <[float]> values;
+    callback set(int, float);
+    callback begin(int);
+    callback end(int);
+    property <float> first: root.values.length > 0 ? root.values[0] : 0;
+    init => { root.begin(1); root.set(1, 0.1); root.end(1); }
+    changed first => { root.begin(0); root.set(0, 0.99); root.end(0); }
+}

@@ -14,7 +14,7 @@ desktop = ["slint/backend-winit"]
 kms = ["slint/backend-linuxkms-noseat"]
 # Widgets a plugin ships as .slint files, compiled at run time and drawn in the shell's own tree (RFC 0051: the
 # runtime, src/widgets.rs). Off, a widget's place shows its fallback.
-widgets = ["dep:slint-interpreter", "dep:i-slint-core"]
+widgets = ["dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler"]
 
 [dependencies]
 # Slint under the GPLv3 (it offers GPL-3.0-only, which an AGPL-3.0-or-later program may combine with).
@@ -30,6 +30,9 @@ slint-interpreter = { version = "=1.18.1", default-features = false, features = 
 # The `widgets` feature: the item tree of a widget's trial instance, to count its elements (the limit of about 1,000);
 # already in Cargo.lock (slint's own core) at this version.
 i-slint-core = { version = "=1.18.1", default-features = false, optional = true }
+# The `widgets` feature: what a widget compiled to, read before it is drawn (no fonts, timers, popups or images from
+# outside its folder; repeaters over a written count); already in Cargo.lock (slint-interpreter's compiler).
+i-slint-compiler = { version = "=1.18.1", default-features = false, optional = true }
 
 # macOS: the winit event loop's activation policy, for the child of the desktop app (main.rs, no Dock icon of its own).
 [target.'cfg(target_os = "macos")'.dependencies]
