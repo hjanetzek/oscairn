@@ -781,8 +781,9 @@ impl Graph {
     /// Graph::publishReplacement: `next` compiled and published in one step, the audio thread taking it as a new
     /// Performance (begin_block's true). `on_publish` runs between the compile and the swap, which cannot fail. The
     /// plugins here that `next` does not hold go to the removed list; one carried over or taken over under another ID
-    /// stays in use, and listing it too would keep it alive for ever (collect frees at one owner). `next` is left with
-    /// this graph's old nodes and tables.
+    /// stays in use, and listing it too would keep it alive for ever (collect frees at one owner). The mappings and
+    /// control targets are `next`'s from then on, and its nodes the planned ones. `next` is left with this graph's old
+    /// nodes, tables and targets.
     pub fn publish_replacement(&mut self, next: &mut Graph, on_publish: impl FnOnce()) -> Result<(), Refused> {
         if next.rate != self.rate || next.max_frames != self.max_frames || next.output_channels != self.output_channels {
             return Err(Refused("Replacement device layout mismatch"));
@@ -796,8 +797,12 @@ impl Graph {
         std::mem::swap(&mut self.hosts, &mut next.hosts);
         std::mem::swap(&mut self.routes, &mut next.routes);
         std::mem::swap(&mut self.notes, &mut next.notes);
+        // The parameter mappings and the controls' targets are the replacement's, as the plan it compiled them into.
+        std::mem::swap(&mut self.param_targets, &mut next.param_targets);
+        std::mem::swap(&mut self.control_targets, &mut next.control_targets);
         self.next_id = next.next_id;
         self.replacement = next.replacement;
+        self.planned = self.hosts.iter().map(|(&id, n)| (id, Arc::as_ptr(&n.host))).collect(); // Graph::notePlanned
         let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
         if !old.is_null() {
             // SAFETY: a plan the audio thread never took.
@@ -1318,7 +1323,13 @@ impl GraphAudio {
             return false;
         }
         // SAFETY: plans this thread holds (Exchange's contract).
-        let replacement = unsafe { if self.current.is_null() { (*plan).replacement != 0 } else { (*self.current).replacement != (*plan).replacement } };
+        let replacement = unsafe {
+            if self.current.is_null() {
+                (*plan).replacement != 0
+            } else {
+                (*self.current).replacement != (*plan).replacement
+            }
+        };
         if !self.current.is_null() {
             // SAFETY: two live plans, this thread's (Exchange's contract).
             unsafe {

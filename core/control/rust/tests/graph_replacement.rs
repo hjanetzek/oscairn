@@ -42,9 +42,13 @@ fn replacement_carries_over_and_removes() -> Result<(), String> {
     let from_a = |x: &Graph| x.audio_routes().iter().filter(|r| r.from.0 == a).map(|r| r.channels).sum::<u32>();
     assert_eq!(from_a(&next), from_a(&g), "its routes to the output come along");
     assert!(from_a(&g) > 0);
+    // A mapping made on the replacement is the graph's once published (Graph::publishReplacement's paramTargets_).
+    next.map_param_target(b, 1, a, 1).map_err(|r| r.0.to_string())?;
     let mut published = false;
     g.publish_replacement(&mut next, || published = true).map_err(|r| r.0.to_string())?;
     assert!(published);
+    assert_eq!(g.mappings().len(), 1, "the replacement's mappings come with it");
+    assert!(g.planned(a) && g.planned(b), "its nodes are the planned ones (notePlanned)");
     drop(next); // it holds the old graph's tables and nodes now, as the C++ open's does until it returns
     assert_eq!(g.held_removed(), 0, "a node carried over is not removed");
     assert!(g.contains(a) && g.contains(b));
@@ -57,6 +61,8 @@ fn replacement_carries_over_and_removes() -> Result<(), String> {
     assert_eq!(c, b + 1);
     g.publish_replacement(&mut next, || {}).map_err(|r| r.0.to_string())?;
     drop(next);
+    assert!(g.mappings().is_empty(), "the last Performance's mapping goes with it");
+    assert!(g.planned(c) && !g.planned(a));
     assert_eq!(g.held_removed(), 2, "the nodes left behind, held while the old plan may still play them");
     assert!(!g.contains(a) && g.contains(c));
     for _ in 0..4 {
