@@ -9,6 +9,7 @@
 // really declares.
 #pragma once
 #include "oscairn/control.h"
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -22,4 +23,14 @@ namespace oscairn
     // parameter the plugin declares. Returns the first problem, naming the file, the JSON path
     // and the trouble, as "<file>: <path> <problem>"; empty when the layout is valid.
     std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters);
+
+    // Whether a plugin id can name its own layout folder, Layouts/<id>/ (#699): ASCII letters,
+    // digits, '.', '-' and '_', 1 to 128 bytes, not dots only. A plugin's id is outside input, so
+    // no separator or ".." reaches the path. oscairn_layout::folder_name_ok is the same rule.
+    bool layoutFolderName(const std::string& id);
+    // The folder a plugin's layout files are read from (docs/layout-file.md "Where the files
+    // live"): Layouts/<id>/ beside the build when the bundle has one for that id, else the plain
+    // Layouts/ that every plugin of the bundle without its own folder shares. Beside the build: in
+    // the build folder, or in the folder holding a build file. oscairn_layout::folder is the same.
+    std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id);
 }

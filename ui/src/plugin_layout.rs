@@ -9,12 +9,11 @@ use crate::grid::Param;
 use crate::tabs::{Model, Page, Placed};
 pub use oscairn_layout::{pick, Layout, Place};
 
-/// The layout files beside a plugin's build: `Layouts/*.json` in the build folder, or in the folder holding a build
-/// file (docs/layout-file.md "Where the files live"), by name. None readable: none.
-pub fn files(build: &str) -> Vec<String> {
-    let build = std::path::Path::new(build);
-    let folder = if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts");
-    let Ok(read) = std::fs::read_dir(folder) else { return vec![] };
+/// The layout files beside a plugin's build: `*.json` in `Layouts/<id>/` when the bundle has a folder for the plugin's
+/// id, else in `Layouts/`, in the build folder or in the folder holding a build file (docs/layout-file.md "Where the
+/// files live"; oscairn_layout::folder), by name. None readable: none.
+pub fn files(build: &str, id: &str) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(oscairn_layout::folder(std::path::Path::new(build), id)) else { return vec![] };
     let mut paths: Vec<_> = read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
     paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()

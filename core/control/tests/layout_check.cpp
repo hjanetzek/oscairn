@@ -9,7 +9,10 @@
 // passes, and each kind of error is refused with its exact message.
 #include "oscairn/layout.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -266,6 +269,29 @@ int main()
     }
     // Not JSON at all.
     check(layoutError("not json", "x.json", ps).find("not valid JSON") != std::string::npos, "a file that is not JSON is refused");
+
+    // Layout folders per plugin id (#699): a bundle of several plugins gives each its own
+    // Layouts/<id>/, the plain Layouts/ is the fallback, and an id that is not one safe path
+    // component never names a folder (oscairn-layout's tests/folders.rs, the same cases).
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / ("oscairn-layout-folders-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const fs::path build = root / "effects.clap";
+        fs::create_directories(build / "Layouts" / "org.example.reverb");
+        fs::create_directories(build / "Layouts" / "org.example.delay");
+        fs::create_directories(build / "evil");
+        check(layoutFolder(build, "org.example.reverb") == build / "Layouts" / "org.example.reverb", "a plugin of a bundle reads its own folder");
+        check(layoutFolder(build, "org.example.delay") == build / "Layouts" / "org.example.delay", "the bundle's other plugin reads its own");
+        check(layoutFolder(build, "org.example.rotary") == build / "Layouts", "a plugin without a folder of its own reads the plain one");
+        check(layoutFolder(build, "../evil") == build / "Layouts", "a separator never names a folder");
+        std::ofstream(root / "single.so").put('\0');
+        check(layoutFolder(root / "single.so", "org.example.single") == root / "Layouts", "a build file: the folder beside it");
+        fs::remove_all(root);
+        for(const std::string good : std::vector<std::string>{"org.oscairn.reverb", "a", "x-y_z.9", std::string(128, 'a')})
+            check(layoutFolderName(good), "names a folder: " + good);
+        for(const std::string bad : std::vector<std::string>{"", ".", "..", "...", "a/b", "..\\b", "/abs", "a:b", "a b", "\xc3\xa9", std::string("a\0b", 3), std::string(129, 'a')})
+            check(!layoutFolderName(bad), "names no folder: " + bad);
+    }
 
     if(failures) { std::fprintf(stderr, "FAILED\n"); return 1; }
     std::printf("PASSED\n");

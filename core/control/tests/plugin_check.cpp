@@ -248,13 +248,17 @@ namespace
     // host that draws it. Each *.json there must match the schema, name a rich view oscairn.ui draws
     // and a screen mode the RFC defines, and bind only parameters the plugin really declares (by
     // module path, oscairn.ui field and index); a problem is refused, naming the file, the JSON path
-    // and the trouble. A plugin with no Layouts/ folder carries no layout and is not touched.
-    void layoutCheck(Session& s, NodeId node, const fs::path& build)
+    // and the trouble. A plugin with no Layouts/ folder carries no layout and is not touched. In a
+    // bundle of several plugins, Layouts/<plugin id>/ holds one plugin's files (#699), checked for
+    // that plugin; a folder there whose name cannot be a plugin id is refused.
+    void layoutCheck(Session& s, NodeId node, const fs::path& build, const std::string& id)
     {
-        const fs::path layouts = (fs::is_directory(build) ? build : build.parent_path()) / "Layouts";
+        const fs::path layouts = layoutFolder(build, ""); // no id: the plain folder
         if(!fs::is_directory(layouts)) return; // no layout files in this plugin
-        std::vector<std::string> files;
         for(const auto& e : fs::directory_iterator(layouts))
+            if(e.is_directory()) check(layoutFolderName(e.path().filename().string()), "layout folder " + e.path().string() + (layoutFolderName(e.path().filename().string()) ? " names a plugin id" : ": not a plugin id (letters, digits, '.', '-' and '_', at most 128, not dots only)"));
+        std::vector<std::string> files;
+        for(const auto& e : fs::directory_iterator(layoutFolder(build, id)))
             if(e.is_regular_file() && e.path().extension() == ".json") files.push_back(e.path().string());
         std::sort(files.begin(), files.end());
         const auto parameters = s.parameters(node);
@@ -554,7 +558,7 @@ int main(int argc, char** argv)
             if(noteEffect) a.setPartMidiOut(part, {{{DeviceRule::Kind::All}}, 0});
             a.commit();
             check(a.sessionStatus().failures.empty(), "loads in a part");
-            layoutCheck(a, node, fs::path(plugin)); // its Layouts/ files, checked at install (RFC 0048)
+            layoutCheck(a, node, fs::path(plugin), id); // its Layouts/ files, checked at install (RFC 0048)
             if(!stateFile.empty())
             {
                 // The state, put in the saved Performance's snapshot and opened: the path a saved sound's state takes to the plugin.
