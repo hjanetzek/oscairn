@@ -95,48 +95,52 @@ namespace oscairn
         constexpr size_t maxExtracted = 64 * 1024;
         constexpr uint64_t extractMemory = uint64_t(256) << 20;
         using Fields = std::vector<std::pair<std::string, std::string>>;
-        struct Extracted { std::string identity; Fields fields; };
-        // What an extractor answered, checked as the untrusted text it is: one JSON object, its
-        // identity a SHA-256 in lowercase hex (required for a payload identity), its fields text or
-        // numbers of at most 256 bytes of UTF-8 with no control characters, each once. Fields its
-        // type does not declare are dropped; anything else wrong refuses the whole answer.
-        Extracted readExtracted(const std::string& out, const ItemType& type)
+    }
+
+    // What an extractor answered, checked as the untrusted text it is: one JSON object, its
+    // identity a SHA-256 in lowercase hex (required for a payload identity), its fields text or
+    // numbers of at most 256 bytes of UTF-8 with no control characters, each once. Fields its
+    // type does not declare are dropped; anything else wrong refuses the whole answer.
+    ExtractorAnswer readExtracted(const std::string& out, const ItemType& type)
+    {
+        auto refuse = [](const std::string& why) { throw std::runtime_error(why); };
+        if(out.size() > maxExtracted) refuse("its answer is too large");
+        if(const auto why = detail::jsonPreflight(out, 4); !why.empty()) refuse("its answer is not JSON: " + std::string(why));
+        const auto doc = parse(out);
+        V d = doc.get();
+        if(!d || d->type != json_type_object) refuse("its answer is not a JSON object");
+        ExtractorAnswer e;
+        if(V id = detail::member(d, "identity"))
         {
-            auto refuse = [](const std::string& why) { throw std::runtime_error(why); };
-            if(out.size() > maxExtracted) refuse("its answer is too large");
-            if(const auto why = detail::jsonPreflight(out, 4); !why.empty()) refuse("its answer is not JSON: " + std::string(why));
-            const auto doc = parse(out);
-            V d = doc.get();
-            if(!d || d->type != json_type_object) refuse("its answer is not a JSON object");
-            Extracted e;
-            if(V id = detail::member(d, "identity"))
-            {
-                if(id->type != json_type_string) refuse("its identity is not text");
-                e.identity = str(id);
-                if(e.identity.size() != 64 || !std::all_of(e.identity.begin(), e.identity.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) refuse("its identity is not a SHA-256");
-            }
-            if(type.identity == "payload" && e.identity.empty()) refuse("it gave no identity");
-            if(V fields = detail::member(d, "fields"))
-            {
-                if(fields->type != json_type_object) refuse("its fields are not an object");
-                for(auto* m = static_cast<const json_object_s*>(fields->payload)->start; m; m = m->next)
-                {
-                    const std::string key(m->name->string, m->name->string_size);
-                    if(std::none_of(type.fields.begin(), type.fields.end(), [&](const auto& f) { return f.id == key; })) continue;
-                    if(std::any_of(e.fields.begin(), e.fields.end(), [&](const auto& f) { return f.first == key; })) refuse("it gave the field " + key + " twice");
-                    std::string value;
-                    if(m->value->type == json_type_string) value = str(m->value);
-                    else if(m->value->type == json_type_number) value.assign(static_cast<const json_number_s*>(m->value->payload)->number, static_cast<const json_number_s*>(m->value->payload)->number_size);
-                    else refuse("its field " + key + " is neither text nor a number");
-                    // Escapes decoded, the value is checked again: no control characters, and so the preflight checks only its UTF-8.
-                    if(value.size() > 256 || std::any_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 32 || c == 127; }) ||
-                       !detail::jsonPreflight(value, SIZE_MAX).empty())
-                        refuse("its field " + key + " is too long or not plain UTF-8 text");
-                    e.fields.emplace_back(key, std::move(value));
-                }
-            }
-            return e;
+            if(id->type != json_type_string) refuse("its identity is not text");
+            e.identity = str(id);
+            if(e.identity.size() != 64 || !std::all_of(e.identity.begin(), e.identity.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })) refuse("its identity is not a SHA-256");
         }
+        if(type.identity == "payload" && e.identity.empty()) refuse("it gave no identity");
+        if(V fields = detail::member(d, "fields"))
+        {
+            if(fields->type != json_type_object) refuse("its fields are not an object");
+            for(auto* m = static_cast<const json_object_s*>(fields->payload)->start; m; m = m->next)
+            {
+                const std::string key(m->name->string, m->name->string_size);
+                if(std::none_of(type.fields.begin(), type.fields.end(), [&](const auto& f) { return f.id == key; })) continue;
+                if(std::any_of(e.fields.begin(), e.fields.end(), [&](const auto& f) { return f.first == key; })) refuse("it gave the field " + key + " twice");
+                std::string value;
+                if(m->value->type == json_type_string) value = str(m->value);
+                else if(m->value->type == json_type_number) value.assign(static_cast<const json_number_s*>(m->value->payload)->number, static_cast<const json_number_s*>(m->value->payload)->number_size);
+                else refuse("its field " + key + " is neither text nor a number");
+                // Escapes decoded, the value is checked again: no control characters, and so the preflight checks only its UTF-8.
+                if(value.size() > 256 || std::any_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 32 || c == 127; }) ||
+                   !detail::jsonPreflight(value, SIZE_MAX).empty())
+                    refuse("its field " + key + " is too long or not plain UTF-8 text");
+                e.fields.emplace_back(key, std::move(value));
+            }
+        }
+        return e;
+    }
+
+    namespace
+    {
         std::string fieldsJson(const Fields& fields)
         {
             std::string out;

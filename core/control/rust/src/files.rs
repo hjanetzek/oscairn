@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The data folder and writing a file whole (library.cpp's dataHome and writeAtomically).
+//! The data folder and writing a file whole (library.cpp's dataHome and writeAtomically), and the
+//! readers of the files the control layer keeps (RFC 0049 step 2).
+
+pub mod info;
+pub mod item_types;
+pub mod library;
+pub mod packages;
+pub mod preinstall;
+pub mod repository;
+pub mod setlist;
+pub mod signing;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +36,11 @@ pub fn data_home() -> Result<PathBuf, String> {
 
 /// `text` as `file`, whole or not at all: written beside it, flushed, moved over it, and the folder flushed.
 pub fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
+    write_atomically_bytes(file, text.as_bytes())
+}
+
+/// `bytes` as `file`, as write_atomically.
+pub fn write_atomically_bytes(file: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let failed = || format!("cannot write {}", file.display());
     let folder = file.parent().ok_or_else(failed)?;
@@ -32,7 +48,7 @@ pub fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
     let name = file.file_name().ok_or_else(failed)?.to_string_lossy();
     let temporary = folder.join(format!(".{name}.tmp"));
     let written = std::fs::File::create(&temporary).and_then(|mut f| {
-        f.write_all(text.as_bytes())?;
+        f.write_all(bytes)?;
         f.sync_all()
     });
     if written.and_then(|()| std::fs::rename(&temporary, file)).is_err() {
