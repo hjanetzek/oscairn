@@ -15,7 +15,9 @@ endfunction()
 
 oscairn_add_plugin(oscairn_step_sequencer oscairn-step-sequencer step-sequencer/step_sequencer.cpp)
 oscairn_add_plugin(oscairn_basic_synth oscairn-basic-synth basic-synth/basic_synth.cpp)
-# Its layout file goes in Layouts/ beside the build (docs/layout-file.md), and is installed with it.
+# Its layout file goes in Layouts/ beside the build (docs/layout-file.md), and is installed with it. Its build has a folder
+# of its own: the check reads every layout beside a build, so one shared with the other plugins would give them this one.
+set_target_properties(oscairn_basic_synth PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/basic-synth")
 add_custom_command(TARGET oscairn_basic_synth POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/Layouts" "$<TARGET_FILE_DIR:oscairn_basic_synth>/Layouts")
 install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
 oscairn_add_plugin(oscairn_delay oscairn-delay delay/delay.cpp)
