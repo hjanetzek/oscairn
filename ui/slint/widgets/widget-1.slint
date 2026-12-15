@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// `@oscairn/widget-1.slint` as the probe serves it (src/widgets.rs): the contract's names with fixed tokens. The real
+// library, kept current with the theme, is RFC 0051 step 4 (#624).
+
+export struct Stop { x: float, y: float, w: float, h: float, label: string, kind: string, index: int }
+
+export global Theme {
+    out property <color> accent: #4cc2ff;
+    out property <color> ink: #e8e8e8;
+    out property <color> muted: #8a8a8a;
+    out property <length> stroke: 2px;
+    out property <length> small: 12px;
+}
+
+// slint-interpreter 1.18.1 makes public only the properties and callbacks the exported component declares itself, not
+// those it inherits (measured): so the contract's properties are declared by each widget, and this base is only its root.
+export component OscairnWidget inherits Rectangle {}

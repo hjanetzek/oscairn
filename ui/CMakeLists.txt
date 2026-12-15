@@ -6,6 +6,11 @@
 set(OSCAIRN_UI_VENDOR "" CACHE PATH "A cargo directory source with every crate ui/Cargo.lock names; cargo then runs offline")
 set(ui_dir "${CMAKE_BINARY_DIR}/ui-cargo")
 set(ui_features --no-default-features --features $<IF:$<OR:$<BOOL:${OSCAIRN_ROLAND_FANTOM0}>,$<BOOL:${CMAKE_CROSSCOMPILING}>>,kms,desktop>)
+# Widgets compiled at run time (RFC 0051, the cargo feature widgets): off until step 1's device numbers are confirmed (#621).
+option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" OFF)
+if(OSCAIRN_UI_WIDGETS)
+    list(APPEND ui_features --features widgets)
+endif()
 set(ui_options "")
 # The release and the commit the programs are built with, which the Settings app's About page says (src/settings_keys.rs).
 set(ui_env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_RELEASE=${OSCAIRN_RELEASE}" "OSCAIRN_SOURCE_COMMIT=${OSCAIRN_SOURCE_COMMIT}")
@@ -65,6 +70,14 @@ if(WIN32)
     set_tests_properties(ui-rust PROPERTIES TIMEOUT 2400)
 else()
     set_tests_properties(ui-rust PROPERTIES TIMEOUT 900)
+endif()
+# The run-time widget's embedding (src/widgets.rs) rests on Slint's experimental ComponentContainer: its tests run here at
+# every Slint upgrade, also where the feature is off. Not on Windows, where a second build of the tests costs too long.
+if(NOT OSCAIRN_UI_WIDGETS AND NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME ui-widgets COMMAND ${CMAKE_COMMAND} -E env ${ui_env}
+        ${SAMPLEPACK_CARGO} test --release --locked ${ui_options} ${ui_features} --features widgets --target-dir "${ui_dir}" widgets::tests
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(ui-widgets PROPERTIES TIMEOUT 900)
 endif()
 # The device bundle's list of the crates (os/buildroot/package/oscairn-ui-crates) matches Cargo.lock.
 find_package(Python3 COMPONENTS Interpreter QUIET)

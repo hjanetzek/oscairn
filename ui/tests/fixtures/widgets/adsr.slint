@@ -1,0 +1,41 @@
+// The sample widget of RFC 0051 (its Plugin developer documentation sketch): an ADSR curve, four handles, a value text.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+
+// Bound: root.values[0..3] = attack, decay, sustain, release.
+export component Adsr inherits OscairnWidget {
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.25, h: 1, label: "Attack",  kind: "value", index: 0 },
+        { x: 0.25, y: 0, w: 0.25, h: 1, label: "Decay",   kind: "value", index: 1 },
+        { x: 0.5, y: 0, w: 0.25, h: 1, label: "Sustain", kind: "value", index: 2 },
+        { x: 0.75, y: 0, w: 0.25, h: 1, label: "Release", kind: "value", index: 3 },
+    ];
+    property <length> seg: root.width / 4;
+    property <length> ax: root.values[0] * root.seg;
+    property <length> dx: root.ax + root.values[1] * root.seg;
+    property <length> sy: (1 - root.values[2]) * root.height;
+    property <length> rx: root.dx + root.seg + root.values[3] * root.seg;
+    Path {
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: 0; y: root.height / 1px; }
+        LineTo { x: root.ax / 1px; y: 0; }
+        LineTo { x: root.dx / 1px; y: root.sy / 1px; }
+        LineTo { x: (root.dx + root.seg) / 1px; y: root.sy / 1px; }
+        LineTo { x: root.rx / 1px; y: root.height / 1px; }
+    }
+    for p[i] in [{ x: root.ax, y: 0px }, { x: root.dx, y: root.sy }, { x: root.dx + root.seg, y: root.sy }, { x: root.rx, y: root.height }]: Rectangle {
+        x: p.x - 6px;
+        y: p.y - 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: i == root.focused ? Theme.accent : Theme.muted;
+    }
+    Text { x: 4px; y: 4px; color: Theme.ink; font-size: Theme.small;
+           text: root.focused >= 0 ? root.texts[root.focused] : ""; }
+}

@@ -6,7 +6,15 @@ use std::fmt::Write;
 use std::path::Path;
 
 fn main() {
-    slint_build::compile("slint/shell.slint").expect("Slint build failed");
+    // The `widgets` feature (RFC 0051 step 1, #621): the shell's slot for a runtime widget is Slint's ComponentContainer,
+    // which 1.18.1 has only among its experimental elements; without the feature the slot is an empty element of the same names.
+    let widgets = std::env::var_os("CARGO_FEATURE_WIDGETS").is_some();
+    if widgets {
+        std::env::set_var("SLINT_ENABLE_EXPERIMENTAL_FEATURES", "1");
+    }
+    let slot = std::path::PathBuf::from(if widgets { "slint/widgets/on" } else { "slint/widgets/off" });
+    let config = slint_build::CompilerConfiguration::new().with_library_paths([("oscairn-widgets".to_string(), slot)].into());
+    slint_build::compile_with_config("slint/shell.slint", config).expect("Slint build failed");
     // The release and the commit, which the Settings app's About page says (CMake gives them; a plain cargo build has neither).
     println!("cargo:rerun-if-env-changed=OSCAIRN_RELEASE");
     println!("cargo:rerun-if-env-changed=OSCAIRN_SOURCE_COMMIT");

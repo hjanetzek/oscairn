@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// RFC 0051 step 1 (#621): a widget compiled at run time by slint-interpreter, drawn inside the shell's own tree through
+// Slint's experimental ComponentContainer (src/widgets.rs). build.rs picks this file with the `widgets` cargo feature.
+
+export global WidgetProbe {
+    in property <component-factory> factory;
+    // 0 nothing; 1 at Part Edit's pane; 2 over the whole page under the top bar.
+    in property <int> place;
+}
+
+export component WidgetSlot inherits Rectangle {
+    ComponentContainer {
+        width: parent.width;
+        height: parent.height;
+        component-factory: WidgetProbe.factory;
+    }
+}
