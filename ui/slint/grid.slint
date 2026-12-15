@@ -6,7 +6,7 @@
 // envelope's curve) above them. Without touch the cursor is a focus border and a tile being changed
 // an accent one; by touch knobs and sliders drag, switches, stops and dropdowns tap.
 
-import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
+import { Theme, Section, Button, Cursor, EditedMark, Field, FitText, TabPages, TabLabel, TabPlacement, Thumb, SliderBar, SliderStyle, DepthStyle, SectionStyle } from "theme.slint";
 import { Row, ScrollBar } from "part.slint";
 
 export struct GridTile {
@@ -127,7 +127,7 @@ export global GridState {
     // The cursor on a page, or a tab (-1: not on one).
     in property <int> page-cursor: -1;
     in property <int> tab-cursor: -1;
-    // The tabs' placement the screen has: 0 two strips, 1 two rails at the left (set by the screen).
+    // The tabs' placement the screen has: 0 two strips, 1 two rails at the left, 2 two strips along the bottom (set by the screen).
     in-out property <int> layout;
     // A rail's width, and how much of the small type each rail's labels got (1, or down to 0.7), for the tests of the side
     // placement.
@@ -137,8 +137,6 @@ export global GridState {
     in property <[GridTile]> tiles;
     // The generated editor (no layout file): the tiles are a compact list's rows, each its name and value (#509).
     in property <bool> list-rows;
-    // The pages are tabs along the bottom of the pane (a host page's: the PART page, #531).
-    in property <bool> pages-bottom;
     callback wheel(int, int); // a wheel over a row: the row and -1 or 1
     in property <[GridCard]> cards;
     in property <[GridHeading]> headings;
@@ -960,8 +958,11 @@ export component Grid inherits Rectangle {
     // The sections' gap (none in a theme whose sections join); a heading's height (ParameterGrid's).
     property <length> gap: Theme.gap-between(Theme.gap);
     property <length> heading: 28px;
-    // The tabs' placement: the theme's choice, or the one that leaves the content the larger area (TabPages).
-    property <int> layout: tabs.mode;
+    // Where the screen is (RFC 0051): Part Edit's pane says `bottom`; elsewhere `auto`.
+    in property <TabPlacement> context: TabPlacement.auto;
+    // The tabs' placement: the person's or the theme's choice, else the context's, else the one that leaves the content the
+    // larger area (TabPages).
+    out property <int> layout: tabs.mode;
     property <length> top: Theme.margin;
     property <length> footer: GridState.message == "" ? 0 : Theme.touch;
     property <length> area-width: tabs.content-width;
@@ -1000,7 +1001,7 @@ export component Grid inherits Rectangle {
         width: root.width;
         height: root.height;
         reserve: root.footer;
-        bottom: GridState.pages-bottom;
+        context: root.context;
         pages: GridState.pages;
         page-labels: GridState.page-labels;
         page-heading: GridState.page-heading;

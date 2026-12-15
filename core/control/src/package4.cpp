@@ -259,6 +259,10 @@ namespace oscairn
 {
     StagedParts stageParts(const Package4& p, const fs::path& into, bool thisPlatformOnly)
     {
+        // shortcut: apps (RFC 0022 step 5, #156) are read and checked but not installed yet: a package carrying one is
+        // refused whole rather than installed without it.
+        for(const auto& part : p.parts)
+            if(part.kind == "app") throw std::runtime_error("not a usable Oscairn package: it carries the app " + part.id + ", and apps are not installed yet");
         StagedParts out;
         fs::path licenses;
         for(const auto& part : p.parts) if(part.kind == "licenses" && !part.root.empty()) licenses = part.root;

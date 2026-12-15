@@ -397,22 +397,22 @@ impl Node {
         // SAFETY: our mapping; the engine writes the fields before request, the worker after done, as worker_shared.h says.
         unsafe { &mut *self.shared }
     }
+    // The pools' places are the engine's own, kept at attach: the worker may write anything over the block's inputPool and
+    // outputPool, so they are never read back.
     fn input_pool(&self) -> *mut SysexPool {
-        let at = self.s().inputPool;
-        // SAFETY: placed by the engine at attach.
-        if at == 0 {
+        // SAFETY: placed by the engine at attach, inside the mapping.
+        if self.input_pool == 0 {
             std::ptr::null_mut()
         } else {
-            unsafe { self.shared.cast::<u8>().add(at as usize).cast() }
+            unsafe { self.shared.cast::<u8>().add(self.input_pool as usize).cast() }
         }
     }
     fn output_pool(&self) -> *const SysexPool {
-        let at = self.s().outputPool;
         // SAFETY: as input_pool.
-        if at == 0 {
+        if self.output_pool == 0 {
             std::ptr::null()
         } else {
-            unsafe { self.shared.cast::<u8>().add(at as usize).cast() }
+            unsafe { self.shared.cast::<u8>().add(self.output_pool as usize).cast() }
         }
     }
     pub fn set_deadline(&self, deadline: i64, only: bool) {

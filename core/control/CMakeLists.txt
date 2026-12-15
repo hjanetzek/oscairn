@@ -169,7 +169,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample fixture, core/CMakeLists.txt).
 set(control_posix_transcripts "")

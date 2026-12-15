@@ -31,9 +31,9 @@ impl App {
                 }
             }
         }
-        // A theme chosen, the bar's meters or the control popup's switch changed are shown from the event loop: putting a
+        // A theme chosen, the bar's meters, the control popup's switch or the Tab placement changed are shown from the event loop: putting a
         // theme in the window runs the handlers of the screens, which this cannot be inside of.
-        let (theme, meters, popup) = self.settings.take_look();
+        let (theme, meters, popup, placement) = self.settings.take_look();
         if let Some(popup) = popup {
             self.popup_on = popup;
             self.popup_first = false;
@@ -42,13 +42,22 @@ impl App {
             }
             self.subscribe_controls();
         }
-        if theme.is_some() || meters.is_some() {
+        if theme.is_some() || meters.is_some() || placement.is_some() {
             let weak = self.ui.clone();
             let id = me();
             slint::Timer::single_shot(Duration::ZERO, move || {
                 let Some(ui) = weak.upgrade() else { return };
                 if let Some(theme) = &theme {
                     crate::theme::apply(&ui, theme);
+                }
+                // The person's Tab placement: every window's screens follow it at once.
+                if let Some(placement) = placement {
+                    let mut all: Vec<Shell> = (1..crate::windows::COUNT).filter_map(crate::windows::window).collect();
+                    all.push(ui.clone_strong());
+                    with_app(0, |a| all.extend(a.ui()));
+                    for w in all {
+                        w.global::<crate::Theme>().set_tab_placement_setting(placement);
+                    }
                 }
                 if let Some(meters) = meters {
                     show_settings(&ui, meters);

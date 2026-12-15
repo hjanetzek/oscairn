@@ -162,6 +162,8 @@ PadMap padsFrom(V v){
     if(!map.valid())bad("invalid pad map");
     return map;
 }
+// A build's own name (its format shows in it), never where it was: what a stand-in keeps and an export carries.
+std::string bundleName(const std::string& path){auto p=fs::path(path).lexically_normal();if(p.filename().empty())p=p.parent_path();return p.filename().string();}
 bool lv2Path(const std::string& path){auto p=fs::path(path).lexically_normal();if(p.filename().empty())p=p.parent_path();return p.extension()==".lv2";}
 // Each node's parameters the document names (mappings, controls, scenes, assignments), by node key: what a
 // stand-in for a plugin that is not here must answer to.
@@ -223,10 +225,33 @@ fs::path bundledPlugin(const fs::path& folder,const std::string& format,const st
 }
 // The builds add() and replace() were given in this process (Session::addedBuild), by canonical path.
 std::mutex addedMutex;std::set<fs::path> addedBuilds;
+// How a path is written, to place it: lexically normal, and on Windows without the extended-length prefix the Rust host's
+// canonical paths carry (\\?\D:\..., \\?\UNC\server\...), which no root is written with.
+fs::path written(const std::string& path){
+#ifdef _WIN32
+    auto w=fs::path(path).native();
+    if(w.rfind(LR"(\\?\UNC\)",0)==0)w=LR"(\\)"+w.substr(8);
+    else if(w.rfind(LR"(\\?\)",0)==0)w=w.substr(4);
+    return fs::path(w).lexically_normal();
+#else
+    return fs::path(path).lexically_normal();
+#endif
+}
+// Strictly inside root (never root itself), as root is written or where it really is.
 bool within(const fs::path& at,const fs::path& root){
     if(root.empty())return false;
-    std::error_code e;const auto r=fs::weakly_canonical(root,e);if(e)return false;
-    const auto rel=at.lexically_relative(r);return !rel.empty() && *rel.begin()!="..";
+    auto inside=[&](const fs::path& r){const auto rel=at.lexically_relative(r);return !rel.empty() && rel!="." && *rel.begin()!="..";};
+    std::error_code e;const auto r=fs::weakly_canonical(root,e);
+    return (!e && inside(r)) || inside(root.lexically_normal());
+}
+// Where an installed build may be: the store, the bundled folder, the plugin folders this machine scans; never elsewhere in the data folder.
+bool buildPlace(const fs::path& at,const fs::path& bundled){
+    const auto data=dataHome();
+    if(within(at,data/"Plugins"))return true; // the store: what an install accepted
+    if(within(at,data))return false; // libraries, items and recordings are never code
+    if(within(at,bundled))return true;
+    for(const auto& root:pluginSearchPaths())if(within(at,root))return true;
+    return false;
 }
 // A store entry's plugin.json: the plugin's format, ID, version and name, as the folder's name
 // cannot say them exactly, its plugin package's license, and its publisher's claim (RFC 0043:
@@ -293,10 +318,13 @@ std::vector<signing::Signature> buildSignatures(const fs::path& build,const std:
 // A plugin that is not here stands in its place (RFC 0006), with the saved identity, ports and
 // the parameters its snapshot and the document name, keeping its saved state.
 // refused: the plugin is here but refused its saved state (the reason says so, not that it is not here).
-std::shared_ptr<PluginHost> standIn(V node,const fs::path& snapshot,const std::set<uint32_t>& refs,const std::string& reason,bool refused=false){
+std::shared_ptr<PluginHost> standIn(V node,const fs::path& bundled,const fs::path& snapshot,const std::set<uint32_t>& refs,const std::string& reason,bool refused=false){
     const V plugin=field(node,"plugin");
     UnavailablePlugin p;
-    p.descriptor.path=text(field(plugin,"pathHint"));p.descriptor.id=text(field(plugin,"id"));p.descriptor.version=text(field(plugin,"version"));
+    // Where the document said, if that is where an installed build may be; elsewhere only the build's name.
+    const auto hint=text(field(plugin,"pathHint"));const auto plain=written(hint);
+    const bool added=[&]{std::lock_guard lock(addedMutex);return addedBuilds.count(plain)>0;}();
+    p.descriptor.path=plain.is_absolute() && (added || buildPlace(plain,bundled))?hint:bundleName(hint);p.descriptor.id=text(field(plugin,"id"));p.descriptor.version=text(field(plugin,"version"));
     p.descriptor.name=text(field(node,"name"));
     auto ports=[](V list){std::vector<kick::clap::Port> out;for(auto e:array(list,Graph::maxAudioChannels))out.push_back({uint32_t(integer(field(e,"id"))),{},uint32_t(integer(field(e,"channels"))),uint32_t(integer(field(e,"flags")))});return out;};
     p.inputs=ports(field(node,"inputs"));p.outputs=ports(field(node,"outputs"));
@@ -394,14 +422,14 @@ NodeId resolvePlugin(V node,const fs::path& saved,const fs::path& snapshot,const
     const V plugin=field(node,"plugin");
     const auto format=text(field(plugin,"format")),id=text(field(plugin,"id")),savedVersion=text(field(plugin,"version"));
     std::string reason="not installed";
-    if(std::error_code e;saved.empty() && fs::exists(text(field(plugin,"pathHint")),e))reason="its saved path is not an installed plugin build, and plugins load only from installed builds";
+    if(const auto hint=written(text(field(plugin,"pathHint")));saved.empty() && hint.is_absolute() && !buildPlace(hint,bundled))reason="not installed; its saved path is not an installed plugin build, and plugins load only from installed builds";
     for(int i=0;i<3;++i){
         const auto candidate=i==0?saved:i==1?storedPlugin(format,id,savedVersion):bundledPlugin(bundled,format,id); // the folder read only when needed
         std::error_code e;if(candidate.empty() || !fs::exists(candidate,e))continue;
         try{const auto n=load(candidate.string(),id);const auto have=version(n);if(have==savedVersion)return n;unload(n);reason="version "+have+" installed";}
         catch(const std::runtime_error& x){if(memoryRefusal(x))throw std::invalid_argument(x.what());reason=x.what();} // a load that failed; a refusal (the budget's) is not one
     }
-    return adopt(standIn(node,snapshot,refs,reason));
+    return adopt(standIn(node,bundled,snapshot,refs,reason));
 }
 std::string ports(const std::vector<kick::clap::Port>& list){std::vector<std::string> out;for(const auto& p:list)out.push_back("{\"id\":"+std::to_string(p.id)+",\"channels\":"+std::to_string(p.channels)+",\"flags\":"+std::to_string(p.flags)+'}');return join(out);}
 void checkPorts(V list,const std::vector<kick::clap::Port>& expected){const auto entries=array(list,Graph::maxAudioChannels);if(entries.size()!=expected.size())bad("audio port layout changed");for(size_t i=0;i<entries.size();++i){fields(entries[i],{"id","channels","flags"});if(integer(field(entries[i],"id"))!=expected[i].id || integer(field(entries[i],"channels"))!=expected[i].channels || integer(field(entries[i],"flags"))!=expected[i].flags)bad("audio port layout changed");}}
@@ -420,6 +448,16 @@ std::string nextFree(const std::string& name,const std::function<bool(const std:
 // An item type the library indexes (RFC 0023), by its kind; its document's name and format.
 // A document's plugins: none in a type whose documents hold none.
 std::vector<V> nodeList(V doc){const V nodes=member(doc,"nodes");return nodes?array(nodes,256):std::vector<V>{};}
+// A document's text with each node's pathHint as its build's name alone, as an export carries it.
+std::string withBuildNames(std::string body){
+    const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(body.data(),body.size()),&std::free};
+    for(auto node:nodeList(doc.get())){
+        const V saved=member(member(node,"plugin"),"pathHint");if(!saved || saved->type!=json_type_string)continue;
+        const auto hint=text(saved),from="\"pathHint\":"+quote(hint),to="\"pathHint\":"+quote(bundleName(hint));
+        for(size_t at=0;from!=to && (at=body.find(from,at))!=std::string::npos;at+=to.size())body.replace(at,from.size(),to);
+    }
+    return body;
+}
 ItemType typeOf(const std::string& kind){auto t=itemType(kind);if(!t || !t->indexed())bad("no item type "+kind+" in the library");return *t;}
 std::string documentOf(const std::string& kind){return typeOf(kind).document;}
 std::string formatOf(const std::string& kind){return typeOf(kind).format;}
@@ -665,6 +703,12 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
                 }
             }
         }
+        // Each node's pathHint as its build's name alone: an export never says where things are on this machine.
+        for(const auto& m:manifests){
+            const auto bytes=state_files::read(m,4*1024*1024);
+            const std::string body(bytes.begin(),bytes.end()),named=withBuildNames(body);
+            if(named!=body)writeAtomically(m,named);
+        }
         // The exporter's signatures, when chosen: each item's over its content hash, and the whole package's.
         if(sign.items)for(auto& i:package.items)
             i.signatures.push_back({key->publicKey,signing::sign(*key,signing::itemMessage(contentHash(stage/i.path/documentOf(i.kind))))});
@@ -830,7 +874,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
         for(const auto& a:h.assetDependencies()){libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');}
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());
-        nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
+        nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(offModes_.count(n.id)?",\"offMode\":"+quote(offModeNames[size_t(offModes_.at(n.id))]):std::string())+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
             +",\"sound\":"+(shared && !alone?"{\"channel\":"+std::to_string(shared->channel())+",\"bus\":"+std::to_string(shared->bus())+'}':std::string("null"))+'}');
     }
     // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
@@ -1463,10 +1507,11 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
         if(!missing.empty()){std::string all;for(const auto& m:missing)all+=(all.empty()?"":"; ")+m;bad("missing sound assets: "+all);}
     }
     std::set<NodeId> disabled; // off plugins: they never sounded here, so they have rung out
+    std::map<NodeId,OffMode> offModes; // each node's stored mode when off (issue 477)
     std::map<NodeId,std::string> roles; // RFC 0016
     auto next=graph_.prepareReplacement();std::map<std::string,NodeId> ids{{"input",graphInput},{"output",graphOutput}};std::map<NodeId,std::string> names;std::set<std::string> usedNames;
     std::map<std::string,V> definitions;const auto nodes=array(field(d,"nodes"),256);
-    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","role","sound"});const auto key=text(field(node,"key"));
+    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","offMode","role","sound"});const auto key=text(field(node,"key"));
         if(key.size()<6 || key.size()>12 || key.substr(0,5)!="node-" || !std::all_of(key.begin()+5,key.end(),[](char c){return c>='0' && c<='9';}) || !definitions.emplace(key,node).second)bad("invalid or duplicate node key");
         const auto name=text(field(node,"name"));if(!name.empty() && !usedNames.insert(name).second)bad("duplicate node name");}
     // RFC 0021: the nodes sharing one engine become contexts of an engine of that plugin playing
@@ -1639,7 +1684,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
         catch(const std::exception& e){
             if(memoryRefusal(e) || (!stateRefusal(e) && !stateFileMissing(e)) || workerFailures()!=failed)throw;
             const auto key=text(field(node,"key"));
-            const auto host=standIn(node,root/"nodes"/key,refs[key],e.what(),true);
+            const auto host=standIn(node,bundledPlugins_,root/"nodes"/key,refs[key],e.what(),true);
             // A node already in the plan (a playing instance taken over at the cue) keeps its ID, which its wires,
             // parts and name hold; one just added is replaced by a new node, as before.
             if(inplace)next->setHost(runtime,host);else{next->remove(runtime);runtime=next->add(host);}
@@ -1725,7 +1770,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                     else runtime=context(next->host(ids.at(engine)),[&]{return next->addEffectContext(ids.at(engine));});}
                 catch(const std::exception& e){
                     if(memoryRefusal(e))throw;
-                    runtime=next->add(standIn(node,root/"nodes"/key,refs[key],std::string("its shared engine is not here: ")+e.what()));restored=false;}}
+                    runtime=next->add(standIn(node,bundledPlugins_,root/"nodes"/key,refs[key],std::string("its shared engine is not here: ")+e.what()));restored=false;}}
             // Not where nodes of its kind form groups on their own: opened fresh, they could join it.
             else if(shared && sharing.share && !kinds.count(kind(plugin)) && claimEngine(plugin,key,room)){runtime=next->add(claimedSound(node,key));restored=true;++reused;}
             else if(shared){
@@ -1769,6 +1814,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                 for(const auto& c:e->host->soundContexts())if(c.id && !c.selected_channels)e->host->discardSound(c.id);}
             ids.emplace(key,runtime);names.emplace(runtime,name);
             if(!boolean(field(node,"enabled")))disabled.insert(runtime);
+            if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles[runtime]=role;
         }catch(const std::exception& e){bad("cannot restore "+name+" ("+id+"): "+e.what());}
     }
@@ -2006,7 +2052,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     }catch(...){for(const auto& s:saved)putBack(s);throw;}
     for(const auto& s:saved)if(std::find(taken.begin(),taken.end(),s.node)==taken.end())putBack(s); // let go for a fresh one: it plays on
     auto prepared=std::make_unique<Prepared>(Prepared{root,stamp(root),std::move(next),pads,info,std::move(lock),tempo,clock=="internal"?Transport::ClockSource::Internal:Transport::ClockSource::MidiClock,
-        std::move(disabled),std::move(names),std::move(wires),std::move(parts),nextPart,nextWire,std::move(scenes),std::move(untouched),nextScene,selectedScene,mappingScene,std::move(macros),nextMacro,std::move(assignments),key,master.first,master.second,std::move(roles),std::move(notices),std::move(taken),std::move(warm),std::move(origins),reused,kept,{}});
+        std::move(disabled),std::move(offModes),std::move(names),std::move(wires),std::move(parts),nextPart,nextWire,std::move(scenes),std::move(untouched),nextScene,selectedScene,mappingScene,std::move(macros),nextMacro,std::move(assignments),key,master.first,master.second,std::move(roles),std::move(notices),std::move(taken),std::move(warm),std::move(origins),reused,kept,{}});
     prepared->unlinked=std::move(unlinked);prepared->momentary=std::move(momentary);prepared->polyAftertouch=polyAftertouch;prepared->controls=controls;
     prepared->beside=std::move(beside);prepared->claimed.contexts.swap(onPlaying.contexts);prepared->claimed.sounds.swap(onPlaying.sounds);prepared->held=std::move(held);
     // RFC 0025: the saved state each node opened with, which measure() ties to the key its figures are kept under (estimate).
@@ -2053,7 +2099,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
     if(seamless){leaving=leaving_;for(const auto& [id,name]:nodes_)leaving.insert(id);for(const auto n:p.taken)leaving.erase(n);for(const auto n:released)leaving.erase(n);} // taken over: nothing rings on them; let go for it (faded first if they sounded)
     auto loaded=loaded_;for(const auto& [n,l]:p.loaded)loaded[n]=l;
     next->carryOver(graph_,leaving);
-    compileWires(*next,wires,disabled,disabled,leaving,p.masterLevel,p.masterPan);next->setMidiTaps(midiTaps(*next,p.parts,wires));next->setHarmonies(harmonies(p.parts,p.key));auto rungOut=disabled;
+    compileWires(*next,wires,disabled,disabled,leaving,p.masterLevel,p.masterPan,p.offModes);next->setMidiTaps(midiTaps(*next,p.parts,wires));next->setHarmonies(harmonies(p.parts,p.key));auto rungOut=disabled;
     // An instance kept as it is (issue 330): the notes it holds go on through its node here, keeping their releases and pedal, cut or not.
     for(const auto& [was,now]:p.held)next->takeNotes(graph_,was,now);
     // An instance whose next sounds were prepared beside (RFC 0021): the notes it holds go on through
@@ -2104,7 +2150,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
         for(auto& c:p.claimed.contexts)try{if(!c->select())std::fprintf(stderr,"oscairn: an incoming shared sound not selected: the plugin's queue is full\n");}
             catch(const std::exception& e){std::fprintf(stderr,"oscairn: an incoming shared sound not selected: %s\n",e.what());}
         p.claimed.sounds.clear();
-        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
+        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
         // The Performance's tempo is the default; with keep-tempo (issue #471) a switch keeps the tempo now.
         tempo_.store(keepTempo_ ? tempo_.load() : p.tempo);clockSource_.store(p.clock);playing_.store(false);loaded_.swap(loaded);reused_+=p.reused;keptStates_+=p.kept;
         ++revision_;sequence_+=2;history_.swap(history);
@@ -2160,19 +2206,17 @@ void Session::lockPlugin(std::vector<LockEntry>& lock,const std::string& format,
 
 void Session::addedBuild(const std::string& path){
     std::error_code e;const auto at=fs::weakly_canonical(path,e);if(e)return;
-    std::lock_guard lock(addedMutex);addedBuilds.insert(at);
+    std::lock_guard lock(addedMutex);addedBuilds.insert(at);addedBuilds.insert(written(path));
 }
 // Native code is never loaded from a path a document names (RFC 0006): a content-only library or a drive could carry it.
+// Placed by its written form first: a path anywhere else (a network share, a stale mount) is never touched, nor asked whether it exists.
 fs::path Session::savedBuild(const std::string& hint) const {
-    if(hint.empty())return {};
-    std::error_code e;const auto at=fs::weakly_canonical(hint,e);if(e || !fs::exists(at,e))return {};
-    {std::lock_guard lock(addedMutex);if(addedBuilds.count(at))return at;} // the caller's own choice
-    const auto data=dataHome();
-    if(within(at,data/"Plugins"))return at; // the store: what an install accepted
-    if(within(at,data))return {}; // libraries, items and recordings are never code
-    if(within(at,bundledPlugins_))return at;
-    for(const auto& root:pluginSearchPaths())if(within(at,root))return at;
-    return {};
+    const auto plain=written(hint);
+    if(!plain.is_absolute())return {};
+    auto added=[](const fs::path& at){std::lock_guard lock(addedMutex);return addedBuilds.count(at)>0;}; // the caller's own choice
+    if(!added(plain) && !buildPlace(plain,bundledPlugins_))return {};
+    std::error_code e;const auto at=fs::weakly_canonical(plain,e);if(e || !fs::exists(at,e))return {};
+    return added(at) || buildPlace(at,bundledPlugins_)?at:fs::path(); // where it really is (a link inside may lead out)
 }
 std::string Session::buildDigest(const std::string& path,bool fresh) const {
     auto& known=digests_[path];
@@ -2251,7 +2295,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
                     if(e && (joined=joinEngine(e,snapshot,false,memoryRoom())))break;}
             if(siblings){if(!ids.count(engine))bad("missing shared engine root");
                 try{runtime=shared?adopt(unique(name),savedSound(node,snapshot,nullptr,&graph_.host(ids.at(engine)))):addEffectContext(unique(name),ids.at(engine));}
-                catch(const std::exception& e){if(memoryRefusal(e))throw;runtime=adopt(unique(name),standIn(node,snapshot,refs[key],std::string("its shared engine is not here: ")+e.what()));}}
+                catch(const std::exception& e){if(memoryRefusal(e))throw;runtime=adopt(unique(name),standIn(node,bundledPlugins_,snapshot,refs[key],std::string("its shared engine is not here: ")+e.what()));}}
             else if(joined)runtime=adopt(unique(name),joined);
             else runtime=resolvePlugin(node,savedBuild(text(field(plugin,"pathHint"))),snapshot,refs[key],bundledPlugins_,[&](const std::string& p,const std::string& i){return addInstance(unique(name),p,i);},[&](NodeId n){dropNode(n);},
                                        [&](NodeId n){return graph_.host(n).descriptor().version;},[&](std::shared_ptr<PluginHost> h){return adopt(unique(name),std::move(h));});
@@ -2272,6 +2316,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
             if(integer(field(node,"noteInputs"),16)!=h.noteInputPorts() || integer(field(node,"noteOutputs"),16)!=h.noteOutputPorts())bad("note port layout changed: "+name);
             for(const auto& p:graph_.host(runtime).parameters())observed_[{runtime,p.id}]=graph_.host(runtime).parameterValue(p.id);
             if(!boolean(field(node,"enabled"))){disabled_.insert(runtime);rungOut_.insert(runtime);} // off, and never sounded here
+            if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes_[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles_[runtime]=role;
             ids.emplace(key,runtime);
         }
@@ -2842,7 +2887,13 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
     const auto p=readPackage(file,into);
     // Checked against the revocation lists last kept from the repositories that are on (RFC 0031), with no network.
     if(const auto why=revokedFile(p);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error(why);}
+    // Owned as format 4's are: an asset library, or a locked library under its ID, whatever its kind (installUnpacked locks
+    // every kind but a plugin package); no version from a file but an asset library's.
+    const auto kind=p.kind=="asset"?std::string("asset"):p.kind!="plugin" && asLibrary?std::string("library"):std::string();
+    const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
+    if(const auto why=kind.empty()?std::string():ownerConflict(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer,false);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error("refused: "+why);}
     const auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    if(!kind.empty())ownerKept(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer);
     // From a file, no repository and no version, but a plugin package's: its first plugin's, the package's unless that plugin names its own.
     // Its manifest's SHA-256, its identity, as a repository's index lists it (RFC 0031).
     recordPackage(p,asLibrary,p.plugins.empty()?std::string():p.plugins.front().version,{},p.manifestSha256,out.otherBuild);
@@ -3126,7 +3177,9 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
                 const auto hash=contentHash(doc);
                 const auto here=std::find_if(l.items().begin(),l.items().end(),[&](const LibraryItem& x){
                     if(x.inPlace || x.kind!=i.kind || (x.id!=i.id && x.origin.item!=i.id))return false;
-                    try{return contentHash(fs::path(x.path)/documentOf(x.kind))==hash;}catch(const std::exception&){return false;}});
+                    // As written here, or as an export of it carries it (its plugins by their builds' names).
+                    try{const auto there=fs::path(x.path)/documentOf(x.kind);const auto bytes=state_files::read(there,4*1024*1024);
+                        return contentHash(there)==hash || contentHashOf(withBuildNames({bytes.begin(),bytes.end()}),there)==hash;}catch(const std::exception&){return false;}});
                 if(here!=l.items().end()){ids[i.id]=here->id;++out.skipped;continue;}
                 const auto to=l.newFolder(i.name,i.kind);
                 fs::create_directories(to.parent_path());created.push_back(to);placed.push_back(i.name);moveInto(into/i.path,to);
@@ -3329,15 +3382,58 @@ void Session::recordPackage(const Package& p,bool asLibrary,const std::string& v
 // Format 4 packages (RFC 0050): installed part by part, recorded with their parts.
 namespace {
 [[noreturn]] void refuse(const std::string& why){throw std::runtime_error("refused: "+why);}
-// The key that installed a shared asset library first (RFC 0050, decision 5): its ID, or "unsigned"; empty for one installed before it was kept.
+// Where the key that installed a shared asset library first (RFC 0050, decision 5) is kept: its ID, or "unsigned".
 fs::path signerFile(const assets::Store& assets,const std::string& id){return assets.root().parent_path()/"AssetLibraries"/id/".signer";}
-std::string assetSigner(const assets::Store& assets,const std::string& id){std::ifstream in(signerFile(assets,id));std::string key;std::getline(in,key);return key;}
+// Who installed a library of this kind ("library" or "asset") and ID, and its version, as packages.json recorded it: for one
+// installed before owners were kept. Its first signer, "unsigned" for none; nothing where no record says (a build kept from before signs nothing).
+std::pair<std::string,std::string> recordedOwner(const std::vector<Recorded>& all,const std::string& kind,const std::string& id){
+    for(const auto& r:all){
+        if(r.package.otherBuild && r.package.signers.empty())continue;
+        const auto signer=r.package.signers.empty()?std::string("unsigned"):r.package.signers.front();
+        if(r.package.kind==kind && r.package.id==id)return {signer,r.package.version};
+        for(const auto& q:r.package.parts)if(q.kind==(kind=="asset"?"assets":"library") && q.id==id)return {signer,q.version};
+    }
+    return {};
+}
 // The listing a record gives a part of this kind, ID and version, or empty when none is known.
 std::string recordedListing(const std::vector<Recorded>& all,const std::string& kind,const std::string& id,const std::string& version){
     for(const auto& r:all)for(size_t i=0;i<r.package.parts.size() && i<r.listings.size();++i)
         if(r.package.parts[i].kind==kind && r.package.parts[i].id==id && r.package.parts[i].version==version && !r.listings[i].empty())return r.listings[i];
     return {};
 }
+}
+
+// RFC 0050 decision 5 for every library installed under its own ID: the key that installed it first owns the ID here.
+// One installed before owners were kept: the signer packages.json recorded for it. An asset library's version is the store's;
+// a locked library's kept here. A library installed unsigned (an export's init library) goes to a key only by the user's choice.
+// The owner kept beside a library here and its version; none for one not here. One installed before owners were kept gets
+// the signer packages.json recorded, kept beside it from then on, so a later record (a copy under another key) never moves
+// it; one here that nobody is known to own (copied in by hand, packages.json lost) is unsigned.
+std::pair<std::string,std::string> Session::libraryOwner(const std::string& kind,const std::string& id){
+    const auto file=kind=="asset"?signerFile(assets_,id):library().libraries()/id/"signer";
+    std::string owner,here;
+    {std::ifstream in(file);std::getline(in,owner);std::getline(in,here);}
+    if(!owner.empty())return {owner,here};
+    if(kind=="asset"?assets_.libraryVersion(id).empty():!fs::is_directory(file.parent_path()))return {};
+    {std::lock_guard lock(recordedMutex);std::tie(owner,here)=recordedOwner(readRecorded(),kind,id);}
+    if(owner.empty())owner="unsigned";
+    writeAtomically(file,kind=="asset"?owner+'\n':owner+'\n'+here+'\n');
+    return {owner,here};
+}
+std::string Session::ownerConflict(const std::string& kind,const std::string& id,const std::string& version,const std::string& signer,bool chosen){
+    auto [owner,here]=libraryOwner(kind,id);
+    if(kind=="asset")here=assets_.libraryVersion(id);
+    const auto what=std::string(kind=="asset"?"the asset library ":"the library ")+id;
+    if(owner=="unsigned" && signer!=owner && !chosen)return what+" is installed here unsigned; a signed package replaces it only when you choose to replace it";
+    if(!owner.empty() && owner!=signer && owner!="unsigned")return what+" is installed here from the key "+owner+"; this package is signed by "+signer+", another publisher";
+    if(!chosen && !version.empty() && !here.empty() && assets::older(version,here))return what+" "+here+" here is newer than this package's "+version;
+    return {};
+}
+void Session::ownerKept(const std::string& kind,const std::string& id,const std::string& version,const std::string& signer){
+    if(kind=="asset")writeAtomically(signerFile(assets_,id),signer+'\n');
+    else{const auto file=library().libraries()/id/"signer";std::string here=version;
+        if(here.empty()){std::ifstream in(file);std::getline(in,here);std::getline(in,here);} // none from a file: the last one known stays
+        writeAtomically(file,signer+'\n'+here+'\n');}
 }
 
 Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs) {
@@ -3353,7 +3449,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
         const auto& part=p.parts[u.part];
         const auto here=assets_.libraryVersion(part.id);
         if(here.empty()){assetsToInstall.push_back(&u);continue;}
-        if(const auto owner=assetSigner(assets_,part.id);!owner.empty() && owner!=signer)
+        const auto owner=libraryOwner("asset",part.id).first;
+        if(owner!=signer && !(owner=="unsigned" && replace)) // an unsigned one replaced only by the user's choice
             refuse("the asset library "+part.id+" is installed here from the key "+owner+"; this package is signed by "+signer+", another publisher");
         if(here==part.version){
             if(const auto listing=recordedListing(records,"assets",part.id,part.version);!listing.empty() && listing!=part.listing)
@@ -3368,8 +3465,15 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     for(auto& u:staged.libraries){
         const auto& part=p.parts[u.part];
         if(part.optional && !std::count(optional.begin(),optional.end(),part.id))continue;
-        if(const auto listing=recordedListing(records,"library",part.id,part.version);!listing.empty() && listing!=part.listing)
+        const bool locked=asLibraryOwn || u.package.id!=p.id;
+        if(locked)libraryOwner("library",part.id); // kept now, before this package's record can replace the one it came from
+        const auto listing=recordedListing(records,"library",part.id,part.version);
+        if(!listing.empty() && listing!=part.listing)
             refuse("the library "+part.id+" "+part.version+" here is not the one this package carries: one version has one set of files");
+        // Locked, under its own ID and not the one here already: the package's own library is refused; one it carries (an init library) is left as it is here.
+        if(const auto why=locked && listing.empty()?ownerConflict("library",part.id,part.version,signer,replace):std::string();!why.empty()){
+            if(u.package.id==p.id)refuse(why);
+            out.notes.push_back(p.name+" carries the library "+part.id+" "+part.version+", not installed: "+why);continue;}
         std::vector<std::string> items;
         for(const auto& i:part.items)if(std::count(chosen.begin(),chosen.end(),i.id))items.push_back(i.id);
         if(!chosen.empty() && items.empty())continue;
@@ -3449,6 +3553,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(asLibrary && !fs::exists(root))undo.push_back([this,root]{std::error_code e;fs::remove_all(root,e);});
             else if(asLibrary)keep(root);
             add(installUnpacked(u->package,u->into,asLibrary,items,acceptUnsignedCode,false,false,false,false));
+            // One the same as what is here (one version, one listing) is left as it is, its owner too.
+            if(asLibrary && recordedListing(records,"library",p.parts[u->part].id,p.parts[u->part].version).empty())ownerKept("library",u->package.id,p.parts[u->part].version,signer);
         }
         step("libraries");
         if(recordAs)recordParts(p,optional,*recordAs,out.otherBuild);
