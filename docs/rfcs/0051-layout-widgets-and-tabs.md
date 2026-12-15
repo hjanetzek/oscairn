@@ -346,8 +346,33 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   as a knob's tile. The widget's `set`, `begin`, `end` and `select` are applied after the event that caused them.
 - The stops are read once, when the widget is tried; stops that move with the values are not supported yet.
 - `values`, `texts`, `steps`, `waiting` and `focused` follow the page; `data` is an empty list until step 6.
-- Images are not confined at run time: Slint loads an `@image-url` itself, not through the host's file loader, so
-  keeping a widget's images to its own folder is the install check's (step 5).
+- What a widget compiled to is read before it is tried (the interpreter's object tree, an internal API of the pinned
+  Slint, so part of an upgrade's work), until step 5's check does it at install. A widget may not register a font
+  (a font is the whole process's, so it would reach the host's own text: refused, not only confined), draw an image
+  that is not a regular file of at most 2 MiB in its own folder (no absolute path, no `..`, no symbolic link out; Slint
+  loads `@image-url` itself, not through the loader) or from a URL, run a timer, open a popup, a menu or a URL, have
+  a `TextInput`, a `FocusScope` or drag and drop, or take the keyboard's focus; and a repeater over a count must count
+  a whole number of at most 1,000 written in the file (a repeater over an array is counted when drawn, below).
+- The loader and the source read serve only regular files whose canonical path is in the widget's folder: a
+  symbolic link out of it, a device or a pipe is refused.
+- A widget changes a parameter only in answer to the person: its `set`, `begin` and `select` are taken while the host
+  calls its `adjust` or `activate`, or while one of its own touch areas is pressed (`pressed` is the touch's, which
+  the widget cannot set); otherwise they are dropped (`end` always closes a gesture it began). A value that is not a
+  finite number is dropped, and a read-only parameter is never set.
+- The trial gives the widget every input the host does: each value changing, value texts of 64 characters, step
+  counts, a waiting control, the cursor on no stop and then on each; at most 64 stops.
+- While drawn, a widget is watched four times a second: its elements counted in the shell's own tree, and, when its
+  inputs changed, a frame of a shadow copy (the same widget alone, at the same size, given the same inputs) timed.
+  Past either limit it is its fallback for the session. The shell's software renderer reports no frame times of its
+  own, so the shell's real frames are not what is timed, and what only the widget's own state changes (a hover, a
+  press) is not mirrored in the shadow; its elements are.
+- A page draws at most 8 widgets (the cache's size), and the least recently used definition no page holds is the one
+  dropped, so a page's widgets never push each other out; each widget is compiled at most once while its page is
+  shown, so no widget is compiled again and again.
+- A panic in the widget's code where the host calls it (its compile, trial, instance, inputs, `adjust`, `activate`,
+  theme, watch) shows its fallback. A panic cannot be caught in a build that aborts on one (the release profile's
+  `panic = "abort"`): such a build draws every widget's fallback, and CMake builds the widgets feature with
+  `CARGO_PROFILE_RELEASE_PANIC=unwind`. A panic while Slint itself lays out or draws the widget is not caught.
 
 ### Data from the plugin
 
@@ -429,13 +454,13 @@ Enforced in two places:
 - **At run time, the host:**
   - the same file loader and the same limits (an installed file is checked again if the host's Slint changed);
   - a widget file (and each file it imports) of more than 16 KiB, a widget API version the host does not support,
-    or a file that does not compile is its fallback, for the rest of the session; so is a widget that, tried once
-    after its compile in a window of its own at the size it is drawn (Part Edit's pane), has more than 1,000
-    elements, repeated ones counted, or takes more than 33 ms for any of four frames with every value changing
-    (the owner, 2026-12-15). The page says why, calmly, where its message goes ([loading, not
-    alarm](../design-language.md)). The elements are counted after the instance is made: a repeater over a huge
-    literal count costs its memory once before it is refused, which is why the install check limits literal
-    counts before a file is installed;
+    or a file that does not compile or does what a widget may not ([As built](#the-contract-widget-api-version-1))
+    is its fallback, for the rest of the session; so is a widget that has more than 1,000 elements, repeated ones
+    counted, or takes more than 33 ms for a frame at the size it is drawn (Part Edit's pane), in its trial after the
+    compile (every input given) or later while it is drawn (its watch) (the owner, 2026-12-15). The page says why,
+    calmly, where its message goes ([loading, not alarm](../design-language.md)). A repeater over a count must
+    count a written number of at most 1,000, so no count is instantiated before it is refused; one over an array is
+    counted as it is made;
   - the arrays the host passes are bounded by the contract (64 parameters, 4,096 floats a feed), so a
     widget's work per frame is bounded by its own source.
 
