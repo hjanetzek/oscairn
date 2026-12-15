@@ -96,6 +96,7 @@ namespace oscairn
                 part.platform = text(detail::member(e, "platform")); part.id = text(detail::member(e, "id")); part.version = text(detail::member(e, "version"));
                 part.name = text(detail::member(e, "name")); part.license = text(detail::member(e, "license"));
                 if(const V source = detail::member(e, "source")) { part.sourceUrl = text(detail::member(source, "url")); part.sourceRevision = text(detail::member(source, "revision")); }
+                part.signatures = signaturesOf(detail::member(e, "signatures"));
                 each(detail::member(e, "builds"), [&](V b) {
                     const V estimate = detail::member(b, "estimate");
                     part.builds.push_back({text(detail::member(b, "format")), text(detail::member(b, "id")), text(detail::member(b, "version")), text(detail::member(b, "path")), text(detail::member(b, "sha256")),
@@ -259,10 +260,7 @@ namespace oscairn
 {
     StagedParts stageParts(const Package4& p, const fs::path& into, bool thisPlatformOnly)
     {
-        // shortcut: apps (RFC 0022 step 5, #156) are read and checked but not installed yet: a package carrying one is
-        // refused whole rather than installed without it.
-        for(const auto& part : p.parts)
-            if(part.kind == "app") throw std::runtime_error("not a usable Oscairn package: it carries the app " + part.id + ", and apps are not installed yet");
+        // App parts stay where the reader staged them: installParts moves this device's into the app store.
         StagedParts out;
         fs::path licenses;
         for(const auto& part : p.parts) if(part.kind == "licenses" && !part.root.empty()) licenses = part.root;

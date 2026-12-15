@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Apps in packages (RFC 0022 step 5, #156): installed, updated and removed through RPC.
+
+usage: app_install.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4
+
+Packs an app (a folder with its app.json, built for this platform and another) with the Rust
+oscairn-sign. Installed: this platform's build alone, into Apps/<id>@<version>/<platform>/,
+read-only, its data folder made, recorded with its part; judged against keys trusted for apps
+(a key trusted for plugins only, or none, asks; a revoked key's never goes in). Updated: beside
+the earlier version, which stays until the update has started once (apps.started) or comes back
+when it does not (apps.failed), its record with it and the data folder untouched. Refused: the
+same version with other files, an older version, another publisher's update, an ID differing in
+case alone, an ID that is a path. A failure at the apps step or after undoes the app it put in.
+Removed: every version, its data kept unless withData.
+"""
+import json
+import os
+import platform as host
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+server, plugin, tool = (Path(a).resolve() for a in sys.argv[1:4])
+machine = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x86_64', 'AMD64': 'x86_64'}[host.machine()]
+here = ('macos' if sys.platform == 'darwin' else 'windows' if sys.platform == 'win32' else 'linux') + '-' + machine
+other = 'linux-arm64' if here != 'linux-arm64' else 'linux-x86_64'
+failures = 0
+
+
+def check(ok, what):
+    global failures
+    print(('ok   ' if ok else 'FAIL ') + what)
+    failures += not ok
+
+
+def run(*command, ok=True):
+    out = subprocess.run([str(c) for c in command], capture_output=True, text=True, timeout=300)
+    assert not ok or out.returncode == 0, (command, out.stdout, out.stderr)
+    return out
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
+    temp = Path(temporary)
+    keys = {}
+    for name in ('publisher', 'other', 'plugins', 'revoked'):
+        key = temp / f'{name}.key'
+        key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
+        key.chmod(0o600)
+        put(temp / 'probe', 'probe')
+        run(tool, 'file', key, temp / 'probe', temp / 'probe.sig')
+        _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').stdout.split()
+        keys[name] = (key_id, public)
+
+    def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n'):
+        """A package of the app, its builds for this platform and another, the app signed by `key` (or not)."""
+        for platform in (here, other):
+            folder = temp / 'src' / name / platform
+            put(folder / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': app_id, 'appVersion': version, 'name': 'Gig',
+                                                 'builds': {platform: 'bin/gig'}, 'permissions': ['library']}))
+            put(folder / 'bin' / 'gig', program)
+            (folder / 'bin' / 'gig').chmod(0o755)
+            if signed:
+                run(tool, 'app', temp / f'{key}.key', platform, folder)
+        out = temp / f'{name}.olib'
+        run(tool, 'package', '--key', temp / f'{key}.key', '--id', 'com.example.gig-package', '--name', 'Gig', '--release', version, '--license', 'MIT',
+            '--app', f'{here}={temp / "src" / name / here}', '--app', f'{other}={temp / "src" / name / other}', out)
+        return out
+
+    v1, v2 = app_package('v1'), app_package('v2', '2.0.0')
+    v1_other_files = app_package('v1-other', program='#!/bin/sh\nexit 1\n')
+    v3_theirs = app_package('v3-theirs', '3.0.0', key='other')
+    by_plugins_key = app_package('plugins-key', key='plugins')
+    by_revoked = app_package('revoked', '3.0.0', key='revoked')
+    unsigned = app_package('unsigned', signed=False)
+    twin = app_package('twin', '3.0.0', app_id='com.example.GIG')
+
+    p = None
+    home = None
+
+    def start(fault=None, same_home=False):
+        global p, home
+        if p:
+            p.stdin.close()
+            p.wait(timeout=30)
+        if not same_home:
+            home = Path(tempfile.mkdtemp(prefix='home-', dir=temp))
+        env = {**os.environ, 'OSCAIRN_DATA_HOME': str(home)}
+        env.pop('OSCAIRN_INSTALL_FAULT', None)
+        if fault:
+            env['OSCAIRN_INSTALL_FAULT'] = fault
+        p = subprocess.Popen([server, plugin, '--stdio'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8', env=env)
+        rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['apps']})
+        rpc('trust.set', {'key': keys['other'][1], 'name': 'Other', 'scope': ['apps']})
+        rpc('trust.set', {'key': keys['plugins'][1], 'name': 'Plugins only', 'scope': ['plugins']})
+        rpc('trust.set', {'key': keys['revoked'][1], 'name': 'Revoked', 'scope': ['apps'], 'revoked': True})
+
+    def rpc(method, params=None, expect_error=False):
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}) + '\n')
+        p.stdin.flush()
+        response = json.loads(p.stdout.readline())
+        assert ('error' in response) == expect_error, (method, response)
+        return response.get('error') if expect_error else response.get('result')
+
+    def install(olib, accept=False):
+        return rpc('library.install', {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept})
+
+    def refused(olib, needle, what, accept=False):
+        error = rpc('library.install', {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept}, expect_error=True)
+        check(needle in error['message'], what + ': ' + error['message'])
+        return error
+
+    def versions():
+        return sorted(f.name for f in (home / 'Apps').iterdir() if not f.name.startswith('.')) if (home / 'Apps').is_dir() else []
+
+    def app_part():
+        record = next((r for r in rpc('packages.installed')['packages'] if r['id'] == 'com.example.gig-package'), None)
+        return [q for q in record['parts'] if q['kind'] == 'app'] if record else None
+
+    try:
+        # Installed: this platform's build alone, read-only, its data folder made, recorded with its part.
+        start()
+        code = rpc('library.contents', {'file': str(v1)})['code']
+        check([(c['kind'], c['status'], c['platform']) for c in code] == [('app', 'trusted', here)], 'the archive lists the app it would install, judged for apps: ' + json.dumps(code))
+        result = install(v1)
+        check([(c['kind'], c['status'], c['version']) for c in result['code']] == [('app', 'trusted', '1.0.0')], 'installed, signed by a key trusted for apps: ' + json.dumps(result['code']))
+        build = home / 'Apps' / 'com.example.gig@1.0.0' / here
+        check(versions() == ['com.example.gig@1.0.0'] and (build / 'app.json').is_file() and not (build.parent / other).exists(),
+              'this platform\'s build alone, in Apps/<id>@<version>/<platform>/')
+        check(not os.access(build / 'bin' / 'gig', os.W_OK) and not os.access(build / 'bin', os.W_OK) and os.access(build / 'bin' / 'gig', os.X_OK),
+              'read-only to the app, still runnable')
+        check((home / 'AppData' / 'com.example.gig').is_dir(), 'its data folder is made')
+        check([(q['id'], q['version'], q['platform']) for q in app_part()] == [('com.example.gig', '1.0.0', here)], 'recorded with its app part: ' + json.dumps(app_part()))
+        again = install(v1)
+        check(versions() == ['com.example.gig@1.0.0'] and again['code'] == [], 'the same version again is left as it is')
+        refused(v1_other_files, 'one version has one set of files', 'the same version with other files is refused')
+
+        # Updated: beside the earlier version, which comes back when the update fails its first start; its data stays.
+        put(home / 'AppData' / 'com.example.gig' / 'state.txt', 'mine')
+        install(v2)
+        check(versions() == ['com.example.gig@1.0.0', 'com.example.gig@2.0.0'], 'an update goes in beside the earlier version')
+        check([q['version'] for q in app_part()] == ['2.0.0'], 'its record names the update')
+        check(rpc('apps.failed', {'app': 'com.example.gig', 'version': '2.0.0'}) == {'version': '1.0.0'}, 'a failed first start rolls it back')
+        check(versions() == ['com.example.gig@1.0.0'] and [q['version'] for q in app_part()] == ['1.0.0'], 'the earlier version and its record are back')
+        check((home / 'AppData' / 'com.example.gig' / 'state.txt').read_text() == 'mine', 'its data folder is not rolled back')
+        error = rpc('apps.failed', {'app': 'com.example.gig', 'version': '1.0.0'}, expect_error=True)
+        check('no earlier version' in error['message'], 'the last version is never rolled back: ' + error['message'])
+        install(v2)
+        error = rpc('apps.started', {'app': 'com.example.gig', 'version': '1.0.0'}, expect_error=True)
+        check('not the newest' in error['message'] and len(versions()) == 2, 'only the update on trial is reported started: ' + error['message'])
+        check(rpc('apps.started', {'app': 'com.example.gig', 'version': '2.0.0'}) == {'version': '2.0.0'}, 'a clean first start keeps it')
+        check(versions() == ['com.example.gig@2.0.0'], 'and the earlier version goes')
+        error = rpc('apps.started', {'app': '../gig', 'version': '2.0.0'}, expect_error=True)
+        check(error['code'] == -32602, 'an app named as a path is refused')
+
+        # Refused, nothing changed: older, another publisher's, a case twin, a revoked key's.
+        refused(v1, 'is newer than this package', 'an older version is refused')
+        refused(v3_theirs, 'not signed by a key that signed the 2.0.0', 'another publisher\'s update is refused')
+        refused(twin, 'in case alone', 'an ID differing in case alone is refused')
+        refused(by_revoked, 'revoked', 'a revoked key\'s app is refused', accept=True)
+        check(versions() == ['com.example.gig@2.0.0'] and [q['version'] for q in app_part()] == ['2.0.0'], 'each refusal changed nothing')
+
+        # Removed: every version, its data kept unless asked.
+        removed = rpc('packages.uninstall', {'id': 'com.example.gig-package'})['removed']
+        check([r['id'] for r in removed] == ['com.example.gig-package'] and versions() == [] and app_part() is None, 'removal takes every version and its record')
+        check((home / 'AppData' / 'com.example.gig' / 'state.txt').is_file(), 'its data stays unless asked')
+        install(v2)
+        rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
+        check(versions() == [] and not (home / 'AppData' / 'com.example.gig').exists(), 'Remove its data too takes its data folder')
+
+        # Asks: a key trusted for plugins only is unknown for apps, as no signature is; with the user's yes it goes in.
+        for olib, status in ((by_plugins_key, 'unknown'), (unsigned, 'unsigned')):
+            start()
+            error = refused(olib, 'unknown source', f'an app {status} for apps asks first')
+            check(versions() == [] and app_part() is None, 'nothing installed before the yes')
+            result = install(olib, accept=True)
+            check([(c['kind'], c['status']) for c in result['code']] == [('app', status)] and versions() == ['com.example.gig@1.0.0'], f'installed {status} once accepted')
+
+        # A failure at the apps step or after undoes what it put in: a first install, and an update.
+        for fault in ('apps', 'record'):
+            start(fault)
+            rpc('library.install', {'file': str(v1), 'asLibrary': True}, expect_error=True)
+            check(versions() == [] and app_part() is None, f'a failure after the {fault} step undoes a first install')
+        start()
+        install(v1)
+        for fault in ('apps', 'record'):
+            start(fault, same_home=True)
+            rpc('library.install', {'file': str(v2), 'asLibrary': True}, expect_error=True)
+            check(versions() == ['com.example.gig@1.0.0'] and [q['version'] for q in app_part()] == ['1.0.0'], f'a failure after the {fault} step leaves the earlier version as it was')
+
+        # Hostile: an app part whose ID is a path is refused whole by the reader, nothing written outside the store.
+        start()
+        with zipfile.ZipFile(v1) as z:
+            entries = {n: z.read(n) for n in z.namelist() if n != 'library.sig'}
+        manifest = json.loads(entries['library.json'])
+        for q in manifest['parts']:
+            if q['kind'] == 'app':
+                q['id'] = '../../escape'
+        entries['library.json'] = json.dumps(manifest).encode()
+        escape = temp / 'escape.olib'
+        with zipfile.ZipFile(escape, 'w', zipfile.ZIP_STORED) as z:
+            for n, b in entries.items():
+                z.writestr(zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0)), b)
+        refused(escape, 'ID, version, name or digest is wrong', 'an app part named as a path is refused')
+        check(versions() == [] and not (home.parent / 'escape').exists(), 'nothing written for it')
+    finally:
+        if p:
+            p.stdin.close()
+            p.wait(timeout=30)
+
+print('FAILED' if failures else 'all ok')
+sys.exit(1 if failures else 0)

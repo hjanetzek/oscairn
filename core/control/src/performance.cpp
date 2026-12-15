@@ -287,6 +287,62 @@ void moveInto(const fs::path& from,const fs::path& to){
     std::error_code e;fs::rename(from,to,e);
     if(e)fs::copy(from,to,fs::copy_options::recursive);
 }
+// The app store (RFC 0022, "Packaging"): each version in Apps/<id>@<version>/ in the data folder, this device's build in
+// <platform>/ under it, read-only once in place, and installed.json beside it, written last: {"listing","name","installed",
+// "keys":[public key]}, what packages.json is told of the version when an update is rolled back, and the keys the next
+// update must be signed by. A folder without it is an install cut short. The app's own data is AppData/<id>/, kept
+// across versions.
+fs::path appFolder(const std::string& id,const std::string& version){return dataHome()/"Apps"/(id+"@"+version);}
+// The versions of the app here, oldest first; `all`: with those cut short too.
+std::vector<std::string> appVersions(const std::string& id,bool all=false){
+    std::vector<std::string> out;std::error_code e;
+    for(const auto& entry:fs::directory_iterator(dataHome()/"Apps",e)){
+        const auto name=entry.path().filename().string();
+        if(name.size()>id.size()+1 && name.compare(0,id.size()+1,id+"@")==0 && entry.is_directory(e) && (all || fs::exists(entry.path()/"installed.json",e)))out.push_back(name.substr(id.size()+1));
+    }
+    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return assets::older(a,b);});
+    return out;
+}
+// Another installed app whose ID differs from this one's in case alone: on a volume that ignores case both would have one data folder.
+std::string appCaseTwin(const std::string& id){
+    auto lower=[](std::string x){for(auto& c:x)c=char(std::tolower(static_cast<unsigned char>(c)));return x;};
+    std::error_code e;
+    for(const auto& entry:fs::directory_iterator(dataHome()/"Apps",e)){
+        const auto name=entry.path().filename().string();const auto other=name.substr(0,name.rfind('@'));
+        if(other!=id && lower(other)==lower(id))return other;
+    }
+    return {};
+}
+struct AppRecord { std::string listing,name; uint64_t installed=0; std::vector<std::string> keys; };
+AppRecord appRecord(const std::string& id,const std::string& version){
+    AppRecord out;
+    try{
+        const auto bytes=state_files::read(appFolder(id,version)/"installed.json",64*1024);
+        const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+        out.listing=text(field(doc.get(),"listing"));out.name=text(field(doc.get(),"name"));out.installed=uint64_t(number(field(doc.get(),"installed")));
+        for(auto k:array(field(doc.get(),"keys"),64))out.keys.push_back(text(k));
+    }catch(const std::exception&){} // unreadable: no listing to match and no key to hold an update to
+    return out;
+}
+// Every folder and file under `root` made writable again (to remove it) or read-only (installed).
+void appWritable(const fs::path& root,bool writable){
+    std::error_code e;
+    const auto write=writable?fs::perms::owner_write:fs::perms::owner_write|fs::perms::group_write|fs::perms::others_write;
+    const auto change=[&](const fs::path& at){fs::permissions(at,write,writable?fs::perm_options::add:fs::perm_options::remove,e);};
+    if(writable)change(root); // a folder's own first, to reach into it
+    for(auto i=fs::recursive_directory_iterator(root,e);i!=fs::recursive_directory_iterator();i.increment(e))if(!i->is_symlink(e))change(i->path());
+    if(!writable)change(root);
+}
+// One version gone: out of the store's sight first (a removal cut short leaves no half version), then deleted.
+void removeApp(const fs::path& folder){
+    std::error_code e;
+    if(!fs::exists(folder,e))return;
+    const auto gone=folder.parent_path()/("."+folder.filename().string()+".removing");
+    if(fs::exists(gone,e)){appWritable(gone,true);fs::remove_all(gone,e);}
+    fs::rename(folder,gone,e);
+    appWritable(e?folder:gone,true);
+    fs::remove_all(e?folder:gone,e);
+}
 // Puts one platform's build into the store, whole or not at all, replacing that platform's, with
 // its publishers' signatures beside it as <bundle>.sig (RFC 0006); moved when `move`, else copied.
 // An empty license keeps the one recorded. Its package's declared estimate (RFC 0025), if any,
@@ -2864,6 +2920,9 @@ Control::Archive Session::archiveContents(const std::string& file) {
             const bool here=part.root!="-";
             out.parts.push_back({part.kind,part.optional?"optional":"required",part.id,part.version,part.name,part.platform,uint32_t(part.items.size()),0,part.installed,here});
             if(here)for(const auto& i:part.items){LibraryItem item;item.kind=i.kind;item.id=i.id;item.name=i.name;out.items.push_back(item);}
+            if(here && part.kind=="app" && part.platform==platform()) // this device's app, unless that version is here
+                if(const auto versions=appVersions(part.id);!std::count(versions.begin(),versions.end(),part.version)){
+                    auto s=judge("app",part.signatures);s.name=part.name;s.version=part.version;s.platform=part.platform;out.code.push_back(s);}
             if(here)for(const auto& b:part.builds)if(!storedBuilds(b.format,b.id,b.version).count(part.platform)){
                 auto s=judge("plugin",b.signatures);s.version=b.version;s.platform=part.platform;
                 for(const auto& q:p.plugins)if(q.format==b.format && q.id==b.id && q.version==b.version)s.name=q.name;
@@ -3370,6 +3429,7 @@ bool present(const Recorded& r,const std::vector<Control::InstalledLibrary>& lib
     if(r.package.kind=="package"){
         bool content=!r.plugins.empty();
         for(const auto& q:r.package.parts)if(q.kind=="library"){content=true;if(std::any_of(libraries.begin(),libraries.end(),[&](const auto& l){return l.id==q.id;}))return true;}
+        for(const auto& q:r.package.parts)if(q.kind=="app"){content=true;std::error_code e;if(fs::exists(appFolder(q.id,q.version)/"installed.json",e))return true;}
         if(std::any_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();}))return true;
         return !content && std::any_of(r.package.parts.begin(),r.package.parts.end(),[&](const auto& q){return q.kind=="assets" && !assets.libraryVersion(q.id).empty();});
     }
@@ -3498,9 +3558,40 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     }
     for(const auto& id:chosen)if(std::none_of(staged.libraries.begin(),staged.libraries.end(),[&](const auto& u){const auto& i=p.parts[u.part].items;return std::any_of(i.begin(),i.end(),[&](const auto& x){return x.id==id;});}))
         refuse("no item "+id+" in that package");
-    // Its code is judged before anything goes in (RFC 0006): unknown code refuses the whole package.
+    // Apps (RFC 0022, "Packaging"): this device's build of each, judged against the keys trusted for apps. A version here
+    // already is left as it is (one version, one set of files); one older than here, or not signed by a key that signed
+    // the newest here (a version installed unsigned holds no one to a key), is refused; a revoked key's never goes in.
+    std::vector<std::pair<size_t,Signer>> appsToInstall;
+    for(size_t n=0;n<p.parts.size();++n){
+        const auto& part=p.parts[n];
+        if(part.kind!="app" || part.platform!=platform() || part.root.empty() || part.root=="-")continue;
+        auto s=judge("app",part.signatures);s.name=part.name;s.version=part.version;s.platform=part.platform;
+        const auto what="the app "+part.name+" "+part.version;
+        if(s.status=="revoked")refuse(what+" is signed by a revoked key ("+s.key+")");
+        if(const auto twin=appCaseTwin(part.id);!twin.empty())refuse("the app "+twin+" is installed here, whose ID differs from "+part.id+" in case alone");
+        const auto versions=appVersions(part.id);
+        if(std::count(versions.begin(),versions.end(),part.version)){
+            if(appRecord(part.id,part.version).listing!=part.listing)refuse(what+" here is not the one this package carries: one version has one set of files");
+            continue;
+        }
+        if(!versions.empty() && assets::older(part.version,versions.back()))refuse("the app "+part.name+" "+versions.back()+" here is newer than this package's "+part.version);
+        if(!versions.empty())
+            if(const auto keys=appRecord(part.id,versions.back()).keys;!keys.empty() && std::none_of(part.signatures.begin(),part.signatures.end(),[&](const auto& x){return std::count(keys.begin(),keys.end(),x.key)>0;}))
+                refuse(what+" is not signed by a key that signed the "+versions.back()+" installed here");
+        appsToInstall.push_back({n,s});
+    }
+    const bool unknownApp=std::any_of(appsToInstall.begin(),appsToInstall.end(),[](const auto& a){return a.second.status!="trusted";});
+    // Its code is judged before anything goes in (RFC 0006): unknown code refuses the whole package. With an app of an unknown
+    // source the builds' refusal is said here with the apps', in one.
     const auto decided=out.notes;
-    if(staged.plugins)add(installUnpacked(staged.plugins->package,staged.plugins->into,false,{},acceptUnsignedCode,false,true,false,replace));
+    if(staged.plugins)add(installUnpacked(staged.plugins->package,staged.plugins->into,false,{},acceptUnsignedCode || unknownApp,false,true,false,replace));
+    for(const auto& a:appsToInstall)out.code.push_back(a.second);
+    if(unknownApp && !acceptUnsignedCode){
+        std::string unknown;
+        for(const auto& s:out.code)if(s.status=="unsigned" || s.status=="unknown")
+            unknown+=(unknown.empty()?"":", ")+s.name+" "+s.version+" ("+s.platform+")"+(s.status=="unsigned"?" unsigned":" by an unknown key "+s.key);
+        throw CodeRefused("it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code);
+    }
     if(checkOnly)return out;
     out.code.clear();out.notes=decided; // judged again as each build goes in
     // An update is all or nothing (#220): each folder it changes is kept aside first, large files as hard links (every
@@ -3530,7 +3621,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     };
     std::string recorded;
     {std::lock_guard lock(recordedMutex);std::error_code e;if(fs::exists(recordedFile(),e)){const auto bytes=state_files::read(recordedFile(),16*1024*1024);recorded.assign(bytes.begin(),bytes.end());}}
-    // A failure injected after a step (tests of the rollback): OSCAIRN_INSTALL_FAULT=assets, builds, libraries or record.
+    // A failure injected after a step (tests of the rollback): OSCAIRN_INSTALL_FAULT=assets, builds, libraries, apps or record.
     auto step=[](const char* done){if(const char* f=std::getenv("OSCAIRN_INSTALL_FAULT");f && std::string(f)==done)throw std::runtime_error(std::string("a failure injected after the ")+done);};
     try{
         for(auto* u:assetsToInstall){
@@ -3574,6 +3665,33 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(asLibrary && recordedListing(records,"library",p.parts[u->part].id,p.parts[u->part].version).empty())ownerKept("library",u->package.id,p.parts[u->part].version,signer);
         }
         step("libraries");
+        // Each app beside its earlier versions, which stay until it has started once (appStarted, appFailed).
+        for(const auto& [n,signer]:appsToInstall){
+            const auto& part=p.parts[n];
+            const auto folder=appFolder(part.id,part.version);
+            removeApp(folder); // an install of it cut short
+            undo.push_back([folder]{removeApp(folder);});
+            fs::create_directories(folder);
+            moveInto(part.root,folder/platform());
+            // A package keeps no file modes: the program app.json names for this device is made runnable. One it does
+            // not name, or names outside its folder, leaves the app installed but unable to run here (RFC 0022, "The manifest").
+            {
+                const auto bytes=state_files::read(folder/platform()/"app.json",256*1024);
+                const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+                const V program=doc?detail::member(detail::member(doc.get(),"builds"),platform()):nullptr;
+                const fs::path relative=program && program->type==json_type_string?fs::path(text(program)):fs::path();
+                std::error_code e;
+                if(!relative.empty() && relative.is_relative() && !relative.has_root_name() && std::none_of(relative.begin(),relative.end(),[](const fs::path& c){return c==".." || c==".";}) &&
+                   fs::is_regular_file(fs::symlink_status(folder/platform()/relative,e)))
+                    fs::permissions(folder/platform()/relative,fs::perms::owner_exec|fs::perms::group_exec|fs::perms::others_exec,fs::perm_options::add,e);
+            }
+            appWritable(folder/platform(),false);
+            std::string keys;for(const auto& k:part.signatures)keys+=(keys.empty()?"":",")+quote(k.key);
+            writeAtomically(folder/"installed.json","{\"listing\":"+quote(part.listing)+",\"name\":"+quote(part.name)+",\"installed\":"+std::to_string(part.installed)+",\"keys\":["+keys+"]}\n");
+            fs::create_directories(dataHome()/"AppData"/part.id);
+            out.code.push_back(signer);
+        }
+        step("apps");
         if(recordAs)recordParts(p,optional,*recordAs,out.otherBuild);
         step("record");
     }catch(...){
@@ -3605,7 +3723,7 @@ void Session::recordParts(const Package4& p,const std::vector<std::string>& opti
     r.package.name=p.name;
     for(const auto& d:p.dependencies)r.needs.push_back({d.id,d.version});
     for(const auto& part:p.parts){
-        if(part.kind=="build" && part.platform!=platform())continue; // this device's builds are what it holds
+        if((part.kind=="build" || part.kind=="app") && part.platform!=platform())continue; // this device's builds are what it holds
         if(part.optional && !std::count(optional.begin(),optional.end(),part.id))continue;
         if(part.kind=="library" && !fs::is_directory(library().libraries()/part.id))continue; // copied into the user's own storage, or not chosen
         r.package.parts.push_back({part.kind,part.optional?"optional":"required",part.id,part.version,part.name,part.platform,uint32_t(part.items.size()),0,part.installed});
@@ -3631,6 +3749,7 @@ std::vector<std::string> Session::heldListings() {
         const bool here=q.kind=="library"?std::any_of(libraries.begin(),libraries.end(),[&](const auto& l){return l.id==q.id;}):
                         q.kind=="assets"?assets_.libraryVersion(q.id)==q.version:
                         q.kind=="build"?!r.package.otherBuild && q.platform==platform() && std::all_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();}):
+                        q.kind=="app"?q.platform==platform() && fs::exists(appFolder(q.id,q.version)/"installed.json"):
                         false; // a licenses part goes beside each new build, so it is always read
         if(here && !r.listings[i].empty())out.push_back(r.listings[i]);
     }
@@ -3892,7 +4011,7 @@ void Session::removePlugin(const std::string& format,const std::string& id,const
 Control::PackageRemoval Session::packageRemoval(const std::string& id,const std::string& version) {
     using Key=std::tuple<std::string,std::string,std::string>;
     struct Unit { PackagePart part; bool listed=true; std::set<Key> plugins; std::vector<std::string> folders; std::set<std::string> hashes; std::vector<std::pair<std::string,std::string>> needs;
-                  std::set<std::string> assetIds = {}, libraryIds = {}; }; // the asset libraries and libraries it holds: its own ID, or a format 4 package's parts
+                  std::set<std::string> assetIds = {}, libraryIds = {}, appIds = {}; }; // the asset libraries, libraries and apps it holds: its own ID, or a format 4 package's parts
     struct Use { std::string library,name; std::set<Key> plugins; std::vector<assets::Ref> refs; bool unknown=false; };
     using Going=std::vector<std::pair<std::string,std::string>>; // packages leaving: an ID, at a version or (empty) every one
     auto bytes=[](const fs::path& root){uint64_t n=0;std::error_code e;for(const auto& f:fs::recursive_directory_iterator(root,e))if(f.is_regular_file(e))n+=f.file_size(e);return n;};
@@ -3911,7 +4030,7 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             if(p.kind=="asset")u.assetIds.insert(p.id);
             if(p.kind=="library")u.libraryIds.insert(p.id);
             // A format 4 package's asset libraries are held by every package carrying them: each counts as its own.
-            for(const auto& q:p.parts){if(q.kind=="assets")u.assetIds.insert(q.id);if(q.kind=="library")u.libraryIds.insert(q.id);}
+            for(const auto& q:p.parts){if(q.kind=="assets")u.assetIds.insert(q.id);if(q.kind=="library")u.libraryIds.insert(q.id);if(q.kind=="app")u.appIds.insert(q.id);}
             for(const auto& a:u.assetIds){const auto held=assets_.hashes(a);u.hashes.insert(held.begin(),held.end());}
             for(const auto& [f,i,v]:u.plugins)u.folders.push_back((storeFolder(f,i,v)/platform()).string()+"/");
             units.push_back(std::move(u));
@@ -3996,6 +4115,7 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
         for(const auto& l:u.libraryIds)n+=bytes(library().libraries()/l);
         for(const auto& a:u.assetIds)if(const auto root=assets_.libraryRoot(a,{});!root.empty())n+=bytes(root);
         for(const auto& [f,i,v]:u.plugins)n+=bytes(storeFolder(f,i,v));
+        for(const auto& a:u.appIds)for(const auto& v:appVersions(a,true))n+=bytes(appFolder(a,v));
         return n;
     };
     PackageRemoval out;
@@ -4019,7 +4139,7 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
     return out;
 }
 
-std::vector<Control::PackagePart> Session::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed) {
+std::vector<Control::PackagePart> Session::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed,bool withData) {
     const auto removal=packageRemoval(id,version);
     const auto name=removal.package.name+(removal.package.version.empty()?"":" "+removal.package.version);
     std::string list;
@@ -4029,10 +4149,16 @@ std::vector<Control::PackagePart> Session::uninstallPackage(const std::string& i
         list+=(list.empty()?"":", ")+(d.kind=="own"?std::to_string(d.items)+" of your own":d.name+((d.kind=="library" || d.kind=="package") && d.items?" ("+std::to_string(d.items)+(d.items==1?" item)":" items)"):d.kind=="library" || d.version.empty()?"":" "+d.version));
     }
     if(!list.empty() && !evenIfUsed)bad(name+" is used by "+list+"; nothing was removed");
+    // An app it carries that runs (RFC 0022): never removed from under its process.
+    auto runs=[&](const std::string& which,const std::string& at){
+        if(appRunning_)for(const auto& p:installedPackages())if(p.id==which && (at.empty() || p.version==at))
+            for(const auto& q:p.parts)if(q.kind=="app" && appRunning_(q.id))return q.name;
+        return std::string();};
+    if(const auto app=runs(id,version);!app.empty())bad(app+" is running; close it before removing "+name);
     std::vector<Recorded> records;
     {std::lock_guard lock(recordedMutex);records=readRecorded();}
     std::vector<PackagePart> removed;
-    auto remove=[&](const std::string& which,const std::string& at,bool anyway){
+    auto remove=[&](const std::string& which,const std::string& at,bool anyway,bool data){
         for(const auto& p:installedPackages()){
             if(p.id!=which || (!at.empty() && p.version!=at))continue;
             if(p.kind=="library")uninstallLibrary(p.id,anyway);
@@ -4050,17 +4176,50 @@ std::vector<Control::PackagePart> Session::uninstallPackage(const std::string& i
                         if(storedIdentity(storeFolder(f,i,v)).id==i && !heldElsewhere([&](const Recorded& o){return std::count(o.plugins.begin(),o.plugins.end(),std::make_tuple(f,i,v))>0;}))removePlugin(f,i,v,{},anyway);
                 for(const auto& q:p.parts)if(q.kind=="assets" && !assets_.libraryVersion(q.id).empty())
                     try{uninstallAssetLibrary(q.id,false);}catch(const std::exception&){} // still used or carried: kept
+                // Its apps, every version here; an app's data stays unless asked (RFC 0022, "Packaging").
+                for(const auto& q:p.parts)if(q.kind=="app" && !heldElsewhere([&](const Recorded& r){return std::any_of(r.package.parts.begin(),r.package.parts.end(),[&](const auto& x){return x.kind=="app" && x.id==q.id;});})){
+                    for(const auto& v:appVersions(q.id,true))removeApp(appFolder(q.id,v));
+                    std::error_code e;
+                    if(data){appWritable(dataHome()/"AppData"/q.id,true);fs::remove_all(dataHome()/"AppData"/q.id,e);}
+                }
             }
             else for(const auto& r:records)if(r.package.id==p.id && r.package.version==p.version && r.package.kind==p.kind)
                 for(const auto& [f,i,v]:r.plugins)if(storedIdentity(storeFolder(f,i,v)).id==i)removePlugin(f,i,v,{},anyway);
             removed.push_back({p.id,p.version,p.kind,p.name.empty()?p.id:p.name});
         }
     };
-    remove(id,version,true); // what uses it was reckoned above, by the same removal
+    remove(id,version,true,withData); // what uses it was reckoned above, by the same removal
     // In the order reckoned, each after what used it; never anyway, so one something still uses now stays.
     std::string last;
-    for(const auto& u:removal.unused)if(u.id!=std::exchange(last,u.id) && (allUnused || std::count(withUnused.begin(),withUnused.end(),u.id)))remove(u.id,{},false);
+    for(const auto& u:removal.unused)if(u.id!=std::exchange(last,u.id) && (allUnused || std::count(withUnused.begin(),withUnused.end(),u.id)) && runs(u.id,{}).empty())remove(u.id,{},false,false);
     return removed;
+}
+
+std::string Session::appStarted(const std::string& app,const std::string& version) {
+    const auto versions=appVersions(app);
+    if(versions.empty() || versions.back()!=version)bad("the app "+app+" "+version+" is not the newest installed");
+    for(const auto& v:appVersions(app,true))if(v!=version)removeApp(appFolder(app,v));
+    return version;
+}
+
+std::string Session::appFailed(const std::string& app,const std::string& version) {
+    const auto versions=appVersions(app);
+    if(versions.empty() || versions.back()!=version)bad("the app "+app+" "+version+" is not the newest installed");
+    if(versions.size()<2)bad("the app "+app+" "+version+" has no earlier version here to go back to");
+    const auto back=versions[versions.size()-2];
+    const auto kept=appRecord(app,back);
+    {
+        // Its package's record names the version kept: the next update offered is this one again.
+        std::lock_guard lock(recordedMutex);
+        auto all=readRecorded();
+        for(auto& r:all)for(size_t i=0;i<r.package.parts.size();++i)if(auto& q=r.package.parts[i];q.kind=="app" && q.id==app && q.platform==platform()){
+            q.version=back;q.installed=kept.installed;if(!kept.name.empty())q.name=kept.name;
+            if(i<r.listings.size())r.listings[i]=kept.listing;
+        }
+        writeRecorded(all);
+    }
+    removeApp(appFolder(app,version));
+    return back;
 }
 
 void Session::addPluginBuild(const std::string& format,const std::string& id,const std::string& version,const std::string& forPlatform,const std::string& path) {

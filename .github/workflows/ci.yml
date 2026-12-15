@@ -339,7 +339,9 @@ jobs:
         run: |
           OSCAIRN_ENGINE="$(find "$PWD/../build-standalone" -name oscairn-engine -type f -perm -u+x | head -1)"
           test -x "$OSCAIRN_ENGINE"
-          OSCAIRN_ENGINE="$OSCAIRN_ENGINE" cargo test --locked apps
+          OSCAIRN_SIGN="$PWD/../build-standalone/package-cargo/release/oscairn-sign"
+          test -x "$OSCAIRN_SIGN"
+          OSCAIRN_ENGINE="$OSCAIRN_ENGINE" OSCAIRN_SIGN="$OSCAIRN_SIGN" cargo test --locked apps
 
   thread-sanitizer-build:
     name: thread-sanitizer build

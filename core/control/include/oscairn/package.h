@@ -171,6 +171,7 @@ namespace oscairn
         {
             std::string kind; bool optional = false; std::string listing; uint64_t listingSize = 0, installed = 0;
             std::string platform, id, version, name, license, sourceUrl, sourceRevision; std::vector<Build> builds; std::vector<Package::Item> items;
+            std::vector<signing::Signature> signatures; // an app part's (oscairn-app-1), verified by the reader
             std::filesystem::path root; std::vector<std::pair<std::string, std::string>> files;
         };
         // Each plugin: assets, the asset libraries it needs (ID and least version); the claim as in version 3.

@@ -131,7 +131,10 @@ namespace oscairn
         PackageJob packageJob(uint64_t id) override;
         std::vector<InstalledPackage> installedPackages() override;
         PackageRemoval packageRemoval(const std::string& id, const std::string& version = {}) override;
-        std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed) override;
+        std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) override;
+        std::string appStarted(const std::string& app, const std::string& version) override;
+        std::string appFailed(const std::string& app, const std::string& version) override;
+        void onAppRunning(std::function<bool(const std::string& app)> running) override { appRunning_ = std::move(running); }
         Preinstall preinstalled() override;
         /// From the host at start, on the control thread: installs the packages the repository
         /// snapshot in `folder` holds, unless this release did already (preinstalled.json in the
@@ -553,6 +556,7 @@ namespace oscairn
         // Memory classes (RFC 0025): the apps reserved, a next entry prepared only to cut, and the arithmetic.
         std::vector<AppMemory> alwaysAvailable_, running_;
         std::function<void(const std::string&)> appLetGo_;
+        std::function<bool(const std::string&)> appRunning_;
         std::vector<std::string> appNotices_; // said once the Performance is open (opening replaces the notices)
         uint64_t useClock_ = 0; // counts starts and fronts of apps
         std::vector<AppMemory> ending_; // let go, their processes maybe still alive (the transport ends them in the background); not counted in admission

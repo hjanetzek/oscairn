@@ -723,8 +723,16 @@ namespace oscairn
         // Removes it by its kind's removal (packages.uninstall), with those of `unused` named in
         // withUnused (or all), reckoned again now; refused, nothing removed, while it has
         // dependents unless evenIfUsed, and always while the open Performance or an instance kept
-        // warm uses it. Returns what was removed.
-        virtual std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed) = 0;
+        // warm uses it, or an app it carries runs (an unused one that runs is kept). An app's data
+        // folder (AppData/<id>/) stays unless withData. Returns what was removed.
+        virtual std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) = 0;
+        // An app installed beside its earlier version (RFC 0022, "Packaging") is on trial until it has started once: its
+        // host says how its first start went. Started: every other version of the app goes. Failed: this version goes,
+        // the newest left is the app again and its package's record names it. Each returns the version kept.
+        virtual std::string appStarted(const std::string& app, const std::string& version) = 0;
+        virtual std::string appFailed(const std::string& app, const std::string& version) = 0;
+        // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
+        virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a
         // repository (its signed root and index, and the archives of the packages it preinstalls),
         // and at the engine's first start with a data folder that has not run it for this release,

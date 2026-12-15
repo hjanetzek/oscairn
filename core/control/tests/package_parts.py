@@ -261,7 +261,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
                 z.writestr(zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0)), b)
         refused(unknown, 'widget', 'a part of a kind this device does not know refuses the whole package')
 
-        # An app (RFC 0022): packed and signed by oscairn-sign, which verify reads back; not installed yet, so refused whole.
+        # An app (RFC 0022): packed and signed by oscairn-sign, which verify reads back. Its key is trusted for plugins here,
+        # not for apps, so it asks before installing (app_install.py has the rest).
         stepper = temp / 'src' / 'stepper'
         # One folder that is two platforms' builds, signed for each: both signatures stay beside it, each over its platform.
         second = 'windows-x86_64' if here != 'windows-x86_64' else 'linux-x86_64'
@@ -274,7 +275,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
             run(tool, 'package', '--key', temp / 'publisher.key', '--id', 'com.example.stepper', '--name', 'Stepper', '--release', '1.0.0', '--license', 'MIT', '--app', f'{platform}={stepper}', with_app)
             lines = run(tool, 'verify', with_app).stdout.splitlines()
             check(f'app com.example.stepper 1.0.0 {platform} {keys["publisher"][0]}' in lines, 'an app part is packed, signed and read back: ' + json.dumps(lines))
-        refused(with_app, 'apps are not installed yet', 'a package carrying an app is refused until apps install')
+        refused(with_app, 'unknown source', 'an app by a key trusted for plugins only asks before it installs')
 
         tampered = temp / 'tampered.olib'
         package(tampered)
