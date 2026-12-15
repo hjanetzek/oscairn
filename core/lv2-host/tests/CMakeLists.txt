@@ -39,6 +39,13 @@ add_test(NAME lv2-host-urids-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_IN
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-urids-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
 set_tests_properties(lv2-host-urids-rust PROPERTIES TIMEOUT 300)
 
+# The StateBridge's Rust port (issue #23) against the C++ class (../StateBridge.h, through
+# tests/state_bridge_oracle.cpp): the same scripted calls, every status, stored value, feature list
+# and mapped path compared. Nothing opens a device.
+add_test(NAME lv2-host-state-bridge-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_INCLUDE=${lv2_urids_include}" "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" ${SAMPLEPACK_CARGO} test --offline --test state_bridge
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-state-bridge-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
+set_tests_properties(lv2-host-state-bridge-rust PROPERTIES TIMEOUT 300)
+
 add_executable(oscairn-lv2-worker-test worker.cpp)
 target_include_directories(oscairn-lv2-worker-test PRIVATE ../../clap-host/tests)
 target_link_libraries(oscairn-lv2-worker-test PRIVATE oscairn_plugin_host PkgConfig::LILV)
