@@ -1,0 +1,21 @@
+[package]
+name = "oscairn-layout"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The oscairn.layout reader (docs/layout-file.md): the plugin check's refusals and what the UI draws, one reader for the core and UI workspaces (RFC 0049 step 2)"
+publish = false
+
+# No dependencies: the UI workspace (ui/Cargo.toml) and the core workspace (core/Cargo.toml) both build it.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
