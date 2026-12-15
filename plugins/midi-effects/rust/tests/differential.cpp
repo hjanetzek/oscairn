@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Differential proof for the Rust port of plugins/midi-effects/midi_effect.cpp.
 //
 // Loads the C++ CLAP modules and the Rust cdylibs, drives both through the same CLAP calls and scripted/hostile
@@ -855,6 +855,15 @@ std::vector<Block> transposeScript(uint32_t blockSize)
         midiEvent(t(0), 0x80, 70, 0), midiEvent(t(0), 0xb0, 64, 0),
         midiEvent(t(0), 0x90, 70, 100), midiEvent(t(0), 0xb0, 120, 0),
         midiEvent(t(0), 0x90, 70, 100), midiEvent(t(0), 0x80, 70, 0),
+        // Sustain threshold is exactly 64 (CC 64 value >= 64 holds the release).
+        midiEvent(t(0), 0x90, 72, 100), midiEvent(t(0), 0xb0, 64, 64),
+        midiEvent(t(0), 0x80, 72, 0), midiEvent(t(0), 0xb0, 64, 63),
+        midiEvent(t(0), 0x90, 73, 100), midiEvent(t(0), 0xb0, 64, 64),
+        midiEvent(t(0), 0x80, 73, 0), midiEvent(t(0), 0xb0, 64, 0),
+        // Poly pressure addresses one key while two keys are held on the same channel.
+        midiEvent(t(0), 0x90, 74, 100), midiEvent(t(0), 0x90, 75, 100),
+        midiEvent(t(0), 0xa0, 74, 64), midiEvent(t(0), 0xd0, 32, 0),
+        midiEvent(t(0), 0x80, 74, 0), midiEvent(t(0), 0x80, 75, 0),
     };
     push(b);
     // Block 2: playing transport with a note, then stopped transport triggers recovery in the next block.
@@ -896,6 +905,12 @@ std::vector<Block> delayScript(double rate, uint32_t blockSize)
         midiEvent(t(1), 0x80, 64, 0), midiEvent(t(1), 0x80, 64, 0),
         midiEvent(t(1), 0xb0, 64, 0), midiEvent(t(1), 0xb0, 1, 64), midiEvent(t(1), 0xc0, 5, 0),
         midiEvent(t(1), 0xe0, 0, 64), midiEvent(t(1), 0xb0, 120, 0), midiEvent(t(1), 0xb0, 123, 0),
+        // Two held keys on one channel: poly pressure addresses one key only.
+        midiEvent(t(1), 0x90, 65, 100), midiEvent(t(1), 0x90, 66, 100),
+        midiEvent(t(1), 0xa0, 65, 50), midiEvent(t(1), 0x80, 65, 0), midiEvent(t(1), 0x80, 66, 0),
+        // Sustain threshold is exactly 64 (CC 64 value >= 64 holds the release).
+        midiEvent(t(1), 0x90, 67, 100), midiEvent(t(1), 0xb0, 64, 64),
+        midiEvent(t(1), 0x80, 67, 0), midiEvent(t(1), 0xb0, 64, 0),
         noteEvent(CLAP_EVENT_NOTE_OFF, t(2), 5, 0, 0, 60, 0.0),
         noteEvent(CLAP_EVENT_NOTE_ON, t(2), 6, 0, 0, 70, 0.5),
         noteEvent(CLAP_EVENT_NOTE_CHOKE, t(2), 6, 0, 0, 70, 0.0),
@@ -938,6 +953,41 @@ std::vector<Block> delayScript(double rate, uint32_t blockSize)
     for(int i = 0; i < 1100; ++i)
         b.events.push_back(midiEvent(t(0), 0xb0, 1, static_cast<uint8_t>(i & 127)));
     push(b);
+    return blocks;
+}
+
+std::vector<Block> delayIdleChangeScript(double rate, uint32_t blockSize)
+{
+    std::vector<Block> blocks;
+    Block b;
+    b.frames = blockSize;
+    auto push = [&](Block& x) { blocks.push_back(std::move(x)); x = Block{}; x.frames = blockSize; };
+    auto t = [&](uint32_t f) { return std::min(f, blockSize - 1); };
+    // 5 ms is active while a note is held and its note-on/release are queued. A change to 100 ms requested
+    // now must wait for an idle stream, so the release and the next note keep 5 ms.
+    b.events = {
+        paramEvent(t(0), 1, 5.0),
+        noteEvent(CLAP_EVENT_NOTE_ON, t(0), 1, 0, 0, 60, 0.8),
+        paramEvent(t(1), 1, 100.0),
+        noteEvent(CLAP_EVENT_NOTE_OFF, t(2), 1, 0, 0, 60, 0.0),
+        noteEvent(CLAP_EVENT_NOTE_ON, t(3), 2, 0, 0, 62, 0.8),
+    };
+    push(b);
+    b.events = {noteEvent(CLAP_EVENT_NOTE_OFF, t(0), 2, 0, 0, 62, 0.0)};
+    push(b);
+    const uint32_t wait = std::min<uint32_t>(30000, static_cast<uint32_t>(std::llround(5.0 * rate / 1000.0)) / blockSize + 4);
+    for(uint32_t i = 0; i < wait; ++i)
+        push(b);
+    // Now idle: the parameter change to 10 ms applies before the next note.
+    b.events = {
+        paramEvent(t(0), 1, 10.0),
+        noteEvent(CLAP_EVENT_NOTE_ON, t(0), 3, 0, 0, 64, 0.8),
+        noteEvent(CLAP_EVENT_NOTE_OFF, t(0), 3, 0, 0, 64, 0.0),
+    };
+    push(b);
+    const uint32_t wait2 = std::min<uint32_t>(30000, static_cast<uint32_t>(std::llround(10.0 * rate / 1000.0)) / blockSize + 4);
+    for(uint32_t i = 0; i < wait2; ++i)
+        push(b);
     return blocks;
 }
 
@@ -1309,6 +1359,8 @@ int main(int argc, char** argv)
         {
             runScript(cppT, rustT, "org.oscairn.transpose", fmt("transpose rate %.0f block %u", rate, bs).c_str(), rate, transposeScript(bs));
             runScript(cppD, rustD, "org.oscairn.midi-delay", fmt("delay rate %.0f block %u", rate, bs).c_str(), rate, delayScript(rate, bs));
+            runScript(cppD, rustD, "org.oscairn.midi-delay", fmt("delay idle-change rate %.0f block %u", rate, bs).c_str(), rate,
+                      delayIdleChangeScript(rate, bs));
         }
     }
     runScript(cppD, rustD, "org.oscairn.midi-delay", "delay default 250ms 48k block 64", 48000.0, defaultDelayScript());
@@ -1331,11 +1383,15 @@ int main(int argc, char** argv)
             PluginPair target;
             if(!createPair(*m.cpp, *m.rust, m.id, target)) continue;
             InStream ic, ir;
-            ic.bytes = cs.bytes;
+            ic.bytes = rs.bytes;
             ir.bytes = cs.bytes;
             bool lc = loadOne(target.cpp.p, ic);
             bool lr = loadOne(target.rust.p, ir);
-            check(lc && lr, fmt("%s cross load C++ state into both", m.label));
+            check(lc && lr, fmt("%s cross load Rust state into C++ and C++ state into Rust", m.label));
+            bool so = false, to = false;
+            double sv = getValue(source.cpp.p, 1, &so);
+            double tv = getValue(target.cpp.p, 1, &to);
+            check(so && to && sameBits(sv, tv), fmt("%s cross C++ value after Rust state %.17g vs %.17g", m.label, sv, tv));
             compareValue(target, fmt("%s cross value %g", m.label, value));
             bool ac = target.cpp.p->activate(target.cpp.p, 48000.0, 1, 512);
             bool ar = target.rust.p->activate(target.rust.p, 48000.0, 1, 512);
