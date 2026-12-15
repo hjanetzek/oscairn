@@ -180,6 +180,27 @@ fn a_layout_that_does_not_read_falls_back_to_the_generated_editor() {
     drop(p);
 }
 
+// A bundle of two plugins (#699): each draws the files of its own `Layouts/<id>/`, and a plugin of the bundle without a
+// folder of its own draws the plain `Layouts/` files, the fallback.
+#[test]
+fn each_plugin_of_a_bundle_draws_its_own_layouts() {
+    let root = std::env::temp_dir().join(format!("oscairn-ui-bundle-layouts-{}", std::process::id()));
+    let build = root.join("effects.clap");
+    for (folder, text) in [("Layouts/org.test.one", full()), ("Layouts/org.test.two", compact()), ("Layouts", full().replace("\"Patch\"", "\"Shared\""))] {
+        std::fs::create_dir_all(build.join(folder)).unwrap();
+        std::fs::write(build.join(folder).join("layout.json"), text).unwrap();
+    }
+    let build = build.to_str().unwrap();
+    let mut s = Screen::new();
+    let ui = &s.ui.clone_strong();
+    for (id, drawn) in [("org.test.one", &["Patch", "Operators"][..]), ("org.test.two", &["Quick"]), ("org.test.three", &["Shared", "Operators"])] {
+        let p = open(&mut s, crate::plugin_layout::files(build, id));
+        assert_eq!(pages(ui), drawn, "{id}");
+        drop(p);
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 // A page with no elements passes the check, so it is drawn: an empty page the page keys and the dial pass through.
 #[test]
 fn a_layout_page_with_no_elements_is_an_empty_page() {

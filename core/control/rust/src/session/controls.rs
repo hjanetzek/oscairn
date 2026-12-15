@@ -214,6 +214,13 @@ impl Default for Controls {
         Controls { list: Vec::new(), next: 1, written: BTreeMap::new(), modulation: Vec::new() }
     }
 }
+impl Controls {
+    /// A Performance's controls in place of the last one's (open's swap of macros_): the modulation sent stays, as it is
+    /// the plugins' (syncModulation takes back what no control sends any more).
+    pub(super) fn opened(&mut self, list: Vec<Macro>, next: u32) {
+        (self.list, self.next) = (list, next);
+    }
+}
 
 fn parameter_info(graph: &Graph, node: u32, param: u32) -> Option<oscairn_clap_host::Parameter> {
     graph.node(node)?.host.parameters(|ps| ps.iter().find(|p| p.id == param).cloned())
@@ -303,7 +310,7 @@ fn flatten_controls(graph: &Graph, macros: &[Macro], mapping_scene: u32) -> Cont
 }
 
 /// Session::deliver: each target's delivery marked from the graph, and the controls flattened for it.
-fn deliver(graph: &Graph, macros: &mut [Macro], mapping_scene: u32) -> ControlTargets {
+pub(super) fn deliver(graph: &Graph, macros: &mut [Macro], mapping_scene: u32) -> ControlTargets {
     let modulatable = |t: &MacroTarget| {
         t.relative
             && t.kind == TargetKind::Parameter
@@ -636,6 +643,31 @@ impl Session {
         self.sync_modulation();
         self.staged = true;
         Ok(())
+    }
+
+    /// Session::noteBases: each destination's base as the controls hold it, and its value now as the last written.
+    pub(super) fn note_bases(&mut self) {
+        self.controls.written.clear();
+        let targets: Vec<MacroTarget> = self.controls.list.iter().flat_map(|m| m.targets.iter().cloned()).collect();
+        for t in targets {
+            if t.sums() && !self.controls.written.contains_key(&t.destination()) {
+                set_base(&mut self.controls.list, &t, t.base);
+                if let Ok(now) = self.current_fraction(&t) {
+                    self.controls.written.insert(t.destination(), now);
+                }
+            }
+        }
+    }
+
+    /// Session::settleLanes: saving never captures modulation (RFC 0011): a lane's absolute targets, saved wherever the
+    /// lane had them, load where the controls' own values put them, and the lane drives them again; the controls'
+    /// relative targets modulate again from their saved values.
+    pub(super) fn settle_lanes(&mut self, arriving: &[Macro]) {
+        deliver(&self.graph, &mut self.controls.list, self.scenes.mapping);
+        for m in arriving.iter().filter(|m| m.source_node != 0) {
+            let _ = self.quietly(|s| s.settle(m.id));
+        }
+        self.sync_modulation();
     }
 
     /// Session::settle: a lane's absolute targets back where the control's own value puts them.
