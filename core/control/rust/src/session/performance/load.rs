@@ -251,7 +251,8 @@ fn performance_root(directory: &str) -> Result<PathBuf, String> {
     if directory.is_empty() || directory.contains('\0') {
         return Err(bad("invalid directory"));
     }
-    state::canonical(Path::new(directory)).map_err(|f| f.message)
+    let at = Path::new(directory);
+    std::fs::canonicalize(at).map_err(|e| state::std_fs_error("canonical", &e, &[at, Path::new("")]).message)
 }
 /// What a Performance was read from (stamp): performance.json's last write, as a number.
 fn stamp(root: &Path) -> Option<u128> {
@@ -520,7 +521,10 @@ impl Session {
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
     fn read(&mut self, root: &Path, free: &mut [Free]) -> Result<Prepared, String> {
         validate_tree(root)?;
-        let bytes = state::read(&root.join("performance.json"), MAX_DOCUMENT).map_err(|f| f.message)?;
+        let file = root.join("performance.json");
+        // A missing document in the C++'s own words (its file_size, MSVC's on Windows); state::read says the rest.
+        std::fs::metadata(&file).map_err(|e| state::std_fs_error("file_size", &e, &[&file]).message)?;
+        let bytes = state::read(&file, MAX_DOCUMENT).map_err(|f| f.message)?;
         if let Some(error) = json::preflight(&bytes, 32) {
             return Err(bad(error));
         }
