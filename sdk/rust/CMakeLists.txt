@@ -30,17 +30,29 @@ add_test(NAME control-plugin-check-rust-instrument COMMAND oscairn-plugin-check 
 set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-instrument PROPERTIES TIMEOUT 60)
 set_tests_properties(control-plugin-check-rust-effect PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*gain.json is valid")
 set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-instrument PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL")
-# Layouts per plugin id (#699): the gain example in a bundle with its layout in Layouts/org.oscairn.example.gain/ is
-# checked against that file and not the plain Layouts/ one (which is not a layout), its widgets/ folders taken as
-# RFC 0051's and never as a plugin id; a folder there whose name cannot be a plugin id is refused.
-foreach(kind own hostile)
+# Layouts per plugin id (#699), on bundles of the gain example (layout_bundle.cmake): its layout in
+# Layouts/org.oscairn.example.gain/ is checked against that file and not the plain Layouts/ one (which is not a layout),
+# the widgets/ folders are RFC 0051's and never a plugin id, and a folder for an id the bundle lacks is warned about; a
+# folder whose name cannot be a plugin id, one that is the id but for case (or Widgets/), and a link are refused.
+set(layout_kinds own hostile case)
+if(NOT WIN32) # making a link there needs a privilege
+    list(APPEND layout_kinds link)
+endif()
+foreach(kind ${layout_kinds})
     set(out "${CMAKE_CURRENT_BINARY_DIR}/layout-bundle-${kind}")
     add_test(NAME control-plugin-check-layouts-${kind}-setup COMMAND ${CMAKE_COMMAND} -DBUILD=${sdk_example_gain}
-        -DLAYOUT=${sdk_dir}/examples/gain/Layouts/gain.json -DOUT=${out} -DHOSTILE=$<STREQUAL:${kind},hostile> -P "${sdk_dir}/layout_bundle.cmake")
+        -DLAYOUT=${sdk_dir}/examples/gain/Layouts/gain.json -DOUT=${out} -DKIND=${kind} -P "${sdk_dir}/layout_bundle.cmake")
     add_test(NAME control-plugin-check-layouts-${kind} COMMAND oscairn-plugin-check "${out}/oscairn-example-gain.clap" org.oscairn.example.gain effect)
     set_tests_properties(control-plugin-check-layouts-${kind}-setup PROPERTIES FIXTURES_SETUP layout-bundle-${kind})
     set_tests_properties(control-plugin-check-layouts-${kind} PROPERTIES FIXTURES_REQUIRED layout-bundle-${kind} TIMEOUT 60)
 endforeach()
-set_tests_properties(control-plugin-check-layouts-own PROPERTIES PASS_REGULAR_EXPRESSION "ok: layout .*Layouts.org.oscairn.example.gain.gain.json is valid"
+# Each passes only with all of its lines: the bundle's output must say each one, in order.
+set_tests_properties(control-plugin-check-layouts-own PROPERTIES PASS_REGULAR_EXPRESSION
+    "warning: layout folder [^\n]*Layouts.org.not.here names no plugin of this bundle.*ok: layout [^\n]*Layouts.org.oscairn.example.gain.gain.json is valid"
     FAIL_REGULAR_EXPRESSION "FAIL;widgets names a plugin id")
-set_tests_properties(control-plugin-check-layouts-hostile PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout folder .*Layouts.org example: not a plugin id")
+set_tests_properties(control-plugin-check-layouts-hostile PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout folder [^\n]*Layouts.org example: not a plugin id")
+set_tests_properties(control-plugin-check-layouts-case PROPERTIES PASS_REGULAR_EXPRESSION
+    "FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case.*FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case|FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case.*FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case")
+if(TEST control-plugin-check-layouts-link)
+    set_tests_properties(control-plugin-check-layouts-link PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout entry [^\n]*Layouts.org.oscairn.example.gain is a link")
+endif()

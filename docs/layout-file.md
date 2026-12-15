@@ -46,18 +46,29 @@ effects.clap/
 When a plugin's folder exists, its `*.json` files are that plugin's layouts and apply to it alone;
 the plain `Layouts/*.json` files are not read for it. A plugin without a folder of its own reads the
 plain files, as a bundle of one plugin always does. A plugin id names a folder only when it is one
-safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, not dots only, and
-not `widgets`. A plugin whose id is anything else reads the plain files.
+safe path component: ASCII letters, digits, `.`, `-` and `_`, at most 128 bytes, not ending in a dot
+(so not dots only), not a Windows device name (`con`, `nul`, `com1` and the like), and not
+`widgets` in any case. A plugin whose id is anything else reads the plain files. An empty folder of
+the plugin's own still counts: the plugin then has no layout and gets the generated editor.
+
+The folder's name must match the id exactly, case included, on every platform: macOS and Windows
+would open `ORG.EXAMPLE.REVERB/` for `org.example.reverb`, a device would not, so the host compares
+names as the folder lists them. A link is never followed: not `Layouts/`, not a plugin's folder,
+not a layout file. A linked one is skipped, so one plugin's folder cannot read another's files.
 
 `widgets` is reserved inside `Layouts/`: widget files ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#packaging))
 sit beside the layouts that use them, in `Layouts/widgets/` for the plain layouts and in
 `Layouts/<plugin id>/widgets/` for a plugin's own. A widget element's `source` is a path under its own
 layout folder's `widgets/` (`widgets/vowel.slint`), of plain names only (no `..`, `.`, empty part,
-`\` or `:`), so one plugin's layout cannot reach another plugin's widgets or anything outside its
-folder (`oscairn_layout::widget_file`, `oscairn::layoutWidgetFile`). `oscairn-plugin-check` checks the plugin's
-own folder (or the plain files), and refuses a folder in `Layouts/` other than `widgets/` whose name
-cannot be a plugin id.
-The lookup is `oscairn_layout::folder` in Rust and `oscairn::layoutFolder` in C++.
+`\`, `:`, a name ending in a dot or a space, or a Windows device name), so one plugin's layout cannot
+reach another plugin's widgets or anything outside its folder (`oscairn_layout::widget_file`,
+`oscairn::layoutWidgetFile`).
+
+`oscairn-plugin-check` checks the plugin's own folder (or the plain files). It refuses a link
+anywhere in `Layouts/`, a folder other than `widgets/` whose name cannot be a plugin id, a folder
+that is the plugin's id but for case, and a `widgets/` folder in any other case. It warns about a
+folder named for an id the bundle does not have, since its files are never read. The lookup is
+`oscairn_layout::folder` and `oscairn_layout::files` in Rust and `oscairn::layoutFolder` in C++.
 
 The host uses the same format for a page of its own: the PART page of Part Edit (#531) is
 `ui/layouts/part.json`, read against the part's settings as parameters (module `Part`, referred to

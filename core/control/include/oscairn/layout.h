@@ -26,11 +26,13 @@ namespace oscairn
 
     // Whether a plugin id can name its own layout folder, Layouts/<id>/ (#699): ASCII letters,
     // digits, '.', '-' and '_', 1 to 128 bytes, not dots only. A plugin's id is outside input, so
-    // no separator or ".." reaches the path. Never "widgets", the plain layouts' widget folder
-    // (RFC 0051). oscairn_layout::folder_name_ok is the same rule.
+    // no separator or ".." reaches the path. Not ending in a dot or a space, not a Windows device
+    // name, and never "widgets" in any case, the plain layouts' widget folder (RFC 0051).
+    // oscairn_layout::folder_name_ok is the same rule.
     bool layoutFolderName(const std::string& id);
     // The folder a plugin's layout files are read from (docs/layout-file.md "Where the files
-    // live"): Layouts/<id>/ beside the build when the bundle has one for that id, else the plain
+    // live"): Layouts/<id>/ beside the build when the bundle has a folder of exactly that name
+    // (compared as listed, whatever the file system's case rule) that is not a link, else the plain
     // Layouts/ that every plugin of the bundle without its own folder shares. Beside the build: in
     // the build folder, or in the folder holding a build file. oscairn_layout::folder is the same.
     std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id);
@@ -39,4 +41,7 @@ namespace oscairn
     // so a layout reaches its own widgets and never another plugin's folder. Empty: refused.
     // oscairn_layout::widget_file is the same.
     std::filesystem::path layoutWidgetFile(const std::filesystem::path& folder, const std::string& source);
+    // Whether two names are the same but for ASCII case: a folder a case-insensitive file system
+    // would match, and a case-sensitive one would not.
+    bool layoutNamesAlike(const std::string& a, const std::string& b);
 }

@@ -11,12 +11,9 @@ pub use oscairn_layout::{pick, Layout, Place};
 
 /// The layout files beside a plugin's build: `*.json` in `Layouts/<id>/` when the bundle has a folder for the plugin's
 /// id, else in `Layouts/`, in the build folder or in the folder holding a build file (docs/layout-file.md "Where the
-/// files live"; oscairn_layout::folder), by name. None readable: none.
+/// files live"; oscairn_layout::files, which follows no link), by name. None readable: none.
 pub fn files(build: &str, id: &str) -> Vec<String> {
-    let Ok(read) = std::fs::read_dir(oscairn_layout::folder(std::path::Path::new(build), id)) else { return vec![] };
-    let mut paths: Vec<_> = read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
-    paths.sort();
-    paths.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
+    oscairn_layout::files(std::path::Path::new(build), id).iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect()
 }
 
 /// A layout file read against the editor's parameters, or the check's words for why it cannot be drawn.

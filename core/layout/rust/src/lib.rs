@@ -117,34 +117,61 @@ pub fn pick(layouts: &[Layout], width: f32, height: f32) -> Option<usize> {
 /// The folder inside a layout folder that holds its layouts' widget files (RFC 0051): reserved, never a plugin id's.
 pub const WIDGETS: &str = "widgets";
 
+/// Whether a name is one path part every platform reads the same: not empty, no `\\`, `:` or NUL, not ending in a dot or
+/// a space (Windows drops them, so `.. ` would be `..`), and not a Windows device name (`con`, `nul.txt`, `COM1`).
+fn plain_name(p: &str) -> bool {
+    const DEVICES: [&str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
+    let stem = p.split('.').next().unwrap_or_default().trim_end();
+    !p.is_empty() && !p.contains(['\\', ':', '\0']) && !p.ends_with(['.', ' ']) && !DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+}
+
 /// Whether a plugin id can name its own layout folder, `Layouts/<id>/`: ASCII letters, digits, `.`, `-` and `_`, 1 to 128
-/// bytes, not dots only (a plugin's id is outside input; no separator or `..` reaches the path), and not `widgets`, the
-/// plain layouts' widget folder. layout.cpp's `layoutFolderName` is the same rule.
+/// bytes, a plain name (so not dots only, nor ending in a dot), and not `widgets` in any case, the plain layouts' widget
+/// folder (a plugin's id is outside input; no separator or `..` reaches the path). layout.cpp's `layoutFolderName` is the
+/// same rule.
 pub fn folder_name_ok(id: &str) -> bool {
-    id != WIDGETS
-        && (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !id.bytes().all(|b| b == b'.')
+    !id.eq_ignore_ascii_case(WIDGETS) && (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && plain_name(id)
+}
+
+/// The `Layouts/` folder beside a build: in the build folder, or in the folder holding a build file.
+fn layouts(build: &std::path::Path) -> std::path::PathBuf {
+    if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts")
 }
 
 /// The folder a plugin's layout files are read from (docs/layout-file.md "Where the files live"): `Layouts/<id>/` beside
-/// the build when the bundle has one for that id, else the plain `Layouts/`, the files every plugin of the bundle without
+/// the build when the bundle has a folder of exactly that name (compared as listed, so a case-insensitive file system
+/// matches as a device's does) that is not a link, else the plain `Layouts/`, the files every plugin of the bundle without
 /// its own folder shares. layout.cpp's `layoutFolder` is the same lookup.
 pub fn folder(build: &std::path::Path, id: &str) -> std::path::PathBuf {
-    let layouts = if build.is_dir() { build.to_path_buf() } else { build.parent().map(|p| p.to_path_buf()).unwrap_or_default() }.join("Layouts");
-    let own = layouts.join(id);
-    if folder_name_ok(id) && own.is_dir() {
-        own
+    let layouts = layouts(build);
+    let own = folder_name_ok(id)
+        && std::fs::read_dir(&layouts).is_ok_and(|mut r| r.any(|e| e.is_ok_and(|e| e.file_name() == id && e.file_type().is_ok_and(|t| t.is_dir()))));
+    if own {
+        layouts.join(id)
     } else {
         layouts
     }
 }
 
+/// A plugin's layout files, by name: the `*.json` files in `folder`'s answer. A link is never followed, neither as
+/// `Layouts/` nor as a file, so one plugin's folder cannot read another's (or anything else's) files.
+pub fn files(build: &std::path::Path, id: &str) -> Vec<std::path::PathBuf> {
+    if !std::fs::symlink_metadata(layouts(build)).is_ok_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let Ok(read) = std::fs::read_dir(folder(build, id)) else { return vec![] };
+    let mut paths: Vec<_> = read.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    paths.sort();
+    paths
+}
+
 /// The file a widget element's `source` names, within the folder of the layout that uses it (`folder`'s answer): a
 /// relative path under that folder's `widgets/`, of plain names only, so a layout reaches its own widgets and never
 /// another plugin's folder or anything outside. None: the source is refused. layout.cpp's `layoutWidgetFile` is the same.
+/// shortcut: links inside widgets/ are the widget loader's to refuse (#693), as `files` does for layouts.
 pub fn widget_file(folder: &std::path::Path, source: &str) -> Option<std::path::PathBuf> {
     let mut parts = source.split('/');
-    let plain = |p: &str| !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', ':', '\0']);
-    (parts.next() == Some(WIDGETS) && source.split('/').all(plain) && parts.next().is_some()).then(|| folder.join(source))
+    (parts.next() == Some(WIDGETS) && source.split('/').all(plain_name) && parts.next().is_some()).then(|| folder.join(source))
 }
 
 impl Layout {
