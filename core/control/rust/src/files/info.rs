@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! An item document's info block (RFC 0021): read, written in place, and the content hash over
+//! the rest of the document and its nodes folder. Ported from core/control/src/library.cpp's
+//! readInfo, infoJson, infoSpan, writeInfo, contentHash and validColor, function by function, and
+//! checked against them by the recorded vectors (core/control/tests/vectors/files.txt).
+
+use super::item_types::ItemType;
+use crate::json::{self, quote, Value};
+use std::path::{Path, PathBuf};
+
+pub const MAX_FILE: u64 = 4 * 1024 * 1024;
+const MAX_TAGS: usize = 32;
+const MAX_TAG: usize = 64;
+
+/// Where an item came from when it is a copy of a locked library's: that library, the item and its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Origin {
+    pub library: String,
+    pub item: String,
+    pub hash: String,
+}
+
+/// The info block, as Control::PerformanceInfo holds it from a file (not `unsaved`, which no file has).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Info {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub color: String,
+    pub revision: String,
+    pub parent: String,
+    pub hash: String,
+    pub origin: Origin,
+}
+
+/// A file read whole when it is a regular file no larger than `limit`, its size checked before any
+/// byte is read (#645): "cannot read <file>" or "<file> is too large" as the C++ says them.
+pub fn read_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let cannot = || format!("cannot read {}", file.display());
+    let meta = std::fs::metadata(file).map_err(|_| cannot())?;
+    if !meta.is_file() {
+        return Err(cannot());
+    }
+    if meta.len() > limit {
+        return Err(format!("{} is too large", file.display()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file).and_then(|f| f.take(limit).read_to_end(&mut bytes)).map_err(|_| cannot())?;
+    Ok(bytes)
+}
+
+/// `c` is empty or `#` and six hex digits, either case.
+pub fn valid_color(c: &str) -> bool {
+    c.is_empty() || (c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|x| x.is_ascii_hexdigit()))
+}
+
+pub(crate) fn sha256_file(file: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(file).map_err(|_| format!("cannot read {}", file.display()))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut f, &mut hash).map_err(|_| format!("cannot read {}", file.display()))?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Every regular file under `folder` (symbolic links to files counted, to folders not followed), as
+/// std::filesystem's recursive_directory_iterator walks it; an unreadable folder ends its part of the walk.
+fn files_under(folder: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            files_under(&path, out);
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            out.push(path);
+        }
+    }
+}
+
+/// The hash a document's info block carries: over the document without its info block, a newline,
+/// and each file of its nodes folder, sorted by path (component by component, as std::filesystem
+/// compares paths), as `<path> <sha256>` lines.
+pub fn content_hash(document_without_info: &[u8], nodes: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut summary = document_without_info.to_vec();
+    summary.push(b'\n');
+    let mut files = Vec::new();
+    if nodes.is_dir() {
+        files_under(nodes, &mut files);
+    }
+    files.sort();
+    for f in &files {
+        let relative = f.strip_prefix(nodes).unwrap_or(f);
+        let generic: Vec<_> = relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        summary.extend_from_slice(generic.join("/").as_bytes());
+        summary.push(b' ');
+        summary.extend_from_slice(sha256_file(f)?.as_bytes());
+        summary.push(b'\n');
+    }
+    Ok(Sha256::digest(&summary).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The top-level info object, by its key, from its opening brace to just past its matching one, outside strings.
+pub fn info_span(text: &[u8], file: &Path) -> Result<(usize, usize), String> {
+    const KEY: &[u8] = b",\"info\":{";
+    let key = text.windows(KEY.len()).position(|w| w == KEY).ok_or_else(|| format!("no info block in {}", file.display()))?;
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for (at, &ch) in text.iter().enumerate().skip(key + 8) {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            b'"' => quoted = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok((key + 8, at + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("an unfinished info block in {}", file.display()))
+}
+
+/// A document file's content hash: its text without the info block, and the nodes folder beside it.
+pub fn content_hash_file(file: &Path) -> Result<String, String> {
+    let text = read_bounded(file, MAX_FILE)?;
+    let (from, to) = info_span(&text, file)?;
+    let rest = [text.get(..from).unwrap_or_default(), text.get(to..).unwrap_or_default()].concat();
+    content_hash(&rest, &file.parent().unwrap_or(Path::new("")).join("nodes"))
+}
+
+fn list(values: &[String]) -> String {
+    format!("[{}]", values.iter().map(|v| quote(v)).collect::<Vec<_>>().join(","))
+}
+
+/// The info block as every document writes it.
+pub fn info_json(info: &Info) -> String {
+    let o = &info.origin;
+    let origin = if o.library.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(r#"{{"library":{},"item":{},"hash":{}}}"#, quote(&o.library), quote(&o.item), quote(&o.hash))
+    };
+    format!(
+        r#"{{"id":{},"name":{},"description":{},"tags":{},"color":{},"revision":{},"parent":{},"hash":{},"origin":{origin}}}"#,
+        quote(&info.id),
+        quote(&info.name),
+        quote(&info.description),
+        list(&info.tags),
+        quote(&info.color),
+        quote(&info.revision),
+        quote(&info.parent),
+        quote(&info.hash)
+    )
+}
+
+/// `info` written over a document file's info block, the rest of the file as it was.
+pub fn write_info(file: &Path, info: &Info) -> Result<(), String> {
+    let text = read_bounded(file, MAX_FILE)?;
+    let (from, to) = info_span(&text, file)?;
+    let out = [text.get(..from).unwrap_or_default(), info_json(info).as_bytes(), text.get(to..).unwrap_or_default()].concat();
+    super::write_atomically_bytes(file, &out)
+}
+
+fn str(v: Option<&Value>) -> Result<String, String> {
+    match v {
+        Some(Value::String(s)) => Ok(s.clone()),
+        _ => Err("expected a string".to_owned()),
+    }
+}
+
+fn strings(v: Option<&Value>) -> Result<Vec<String>, String> {
+    match v {
+        Some(Value::Array(items)) => items.iter().map(|e| str(Some(e))).collect(),
+        _ => Err("expected a list".to_owned()),
+    }
+}
+
+/// A document file's info block, the document of `format` at the version its type reads.
+pub fn read_info_file(file: &Path, format: &str, types: &[ItemType]) -> Result<Info, String> {
+    read_info(&read_bounded(file, MAX_FILE)?, format, true, types)
+}
+
+/// A document's info block, checked: of `format`, at the version its type among `types` reads,
+/// with an ID when `need_id`.
+pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType]) -> Result<Info, String> {
+    if document.len() as u64 > MAX_FILE {
+        return Err("the document is too large".to_owned());
+    }
+    let doc = if json::preflight(document, 32).is_none() { json::parse(document) } else { None };
+    let Some(d) = doc else { return Err(format!("not a {format}")) };
+    if str(d.member("format"))? != format {
+        return Err(format!("not a {format}"));
+    }
+    // The document version its type reads (RFC 0023), when it names one.
+    let t = types.iter().find(|t| t.format == format).ok_or_else(|| format!("no item type reads {format}"))?;
+    match d.member("version") {
+        Some(Value::Number(n)) if t.version == 0 || *n == t.version.to_string() => {}
+        _ => return Err("unsupported version".to_owned()),
+    }
+    let info = match d.member("info") {
+        Some(i @ Value::Object(_)) => i,
+        _ => return Err("no info block".to_owned()),
+    };
+    let mut out = Info {
+        id: str(info.member("id"))?,
+        name: str(info.member("name"))?,
+        description: str(info.member("description"))?,
+        tags: strings(info.member("tags"))?,
+        color: str(info.member("color"))?,
+        revision: str(info.member("revision"))?,
+        parent: str(info.member("parent"))?,
+        hash: str(info.member("hash"))?,
+        origin: Origin::default(),
+    };
+    let o = info.member("origin");
+    if o != Some(&Value::Null) {
+        out.origin = Origin {
+            library: str(o.and_then(|o| o.member("library")))?,
+            item: str(o.and_then(|o| o.member("item")))?,
+            hash: str(o.and_then(|o| o.member("hash")))?,
+        };
+    }
+    if (need_id && out.id.is_empty())
+        || out.id.len() > 64
+        || !valid_color(&out.color)
+        || out.name.len() > 256
+        || out.description.len() > 4096
+        || out.tags.len() > MAX_TAGS
+        || out.tags.iter().any(|t| t.is_empty() || t.len() > MAX_TAG)
+    {
+        return Err("invalid info".to_owned());
+    }
+    Ok(out)
+}
