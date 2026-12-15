@@ -1,0 +1,709 @@
+{
+ "format": "oscairn.layout",
+ "version": 1,
+ "screen": {
+  "mode": "full",
+  "min": {
+   "width": 960,
+   "height": 540
+  },
+  "grid": {
+   "columns": 16,
+   "rows": 8
+  }
+ },
+ "pages": [
+  {
+   "id": "part",
+   "title": "Part",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Level",
+     "parameter": {
+      "id": 0
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Pan",
+     "parameter": {
+      "id": 1
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Polyphony Limit",
+     "parameter": {
+      "id": 2
+     }
+    },
+    {
+     "element": "stepper",
+     "label": "Output Bus",
+     "parameter": {
+      "id": 25
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Coarse Tune",
+     "parameter": {
+      "id": 17
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Fine Tune",
+     "parameter": {
+      "id": 18
+     }
+    }
+   ]
+  },
+  {
+   "id": "elements",
+   "title": "Elements",
+   "elements": [
+    {
+     "element": "drawbar",
+     "label": "1",
+     "parameter": {
+      "id": 27
+     },
+     "place": {
+      "x": 0,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "2",
+     "parameter": {
+      "id": 28
+     },
+     "place": {
+      "x": 1,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "3",
+     "parameter": {
+      "id": 29
+     },
+     "place": {
+      "x": 2,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "4",
+     "parameter": {
+      "id": 30
+     },
+     "place": {
+      "x": 3,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "5",
+     "parameter": {
+      "id": 31
+     },
+     "place": {
+      "x": 4,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "6",
+     "parameter": {
+      "id": 32
+     },
+     "place": {
+      "x": 5,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "7",
+     "parameter": {
+      "id": 33
+     },
+     "place": {
+      "x": 6,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "8",
+     "parameter": {
+      "id": 34
+     },
+     "place": {
+      "x": 7,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "9",
+     "parameter": {
+      "id": 35
+     },
+     "place": {
+      "x": 8,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "10",
+     "parameter": {
+      "id": 36
+     },
+     "place": {
+      "x": 9,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "11",
+     "parameter": {
+      "id": 37
+     },
+     "place": {
+      "x": 10,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "12",
+     "parameter": {
+      "id": 38
+     },
+     "place": {
+      "x": 11,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "13",
+     "parameter": {
+      "id": 39
+     },
+     "place": {
+      "x": 12,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "14",
+     "parameter": {
+      "id": 40
+     },
+     "place": {
+      "x": 13,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "15",
+     "parameter": {
+      "id": 41
+     },
+     "place": {
+      "x": 14,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "16",
+     "parameter": {
+      "id": 42
+     },
+     "place": {
+      "x": 15,
+      "y": 0,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "17",
+     "parameter": {
+      "id": 43
+     },
+     "place": {
+      "x": 0,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "18",
+     "parameter": {
+      "id": 44
+     },
+     "place": {
+      "x": 1,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "19",
+     "parameter": {
+      "id": 45
+     },
+     "place": {
+      "x": 2,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "20",
+     "parameter": {
+      "id": 46
+     },
+     "place": {
+      "x": 3,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "21",
+     "parameter": {
+      "id": 47
+     },
+     "place": {
+      "x": 4,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "22",
+     "parameter": {
+      "id": 48
+     },
+     "place": {
+      "x": 5,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "23",
+     "parameter": {
+      "id": 49
+     },
+     "place": {
+      "x": 6,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "24",
+     "parameter": {
+      "id": 50
+     },
+     "place": {
+      "x": 7,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "25",
+     "parameter": {
+      "id": 51
+     },
+     "place": {
+      "x": 8,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "26",
+     "parameter": {
+      "id": 52
+     },
+     "place": {
+      "x": 9,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "27",
+     "parameter": {
+      "id": 53
+     },
+     "place": {
+      "x": 10,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "28",
+     "parameter": {
+      "id": 54
+     },
+     "place": {
+      "x": 11,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "29",
+     "parameter": {
+      "id": 55
+     },
+     "place": {
+      "x": 12,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "30",
+     "parameter": {
+      "id": 56
+     },
+     "place": {
+      "x": 13,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "31",
+     "parameter": {
+      "id": 57
+     },
+     "place": {
+      "x": 14,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    },
+    {
+     "element": "drawbar",
+     "label": "32",
+     "parameter": {
+      "id": 58
+     },
+     "place": {
+      "x": 15,
+      "y": 4,
+      "w": 1,
+      "h": 4
+     }
+    }
+   ]
+  },
+  {
+   "id": "filter",
+   "title": "Filter",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Cutoff",
+     "parameter": {
+      "id": 14
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Resonance",
+     "parameter": {
+      "id": 15
+     }
+    },
+    {
+     "element": "knob",
+     "label": "High-Pass Cutoff",
+     "parameter": {
+      "id": 19
+     }
+    },
+    {
+     "element": "knob",
+     "label": "EG Depth",
+     "parameter": {
+      "id": 20
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Element Level",
+     "parameter": {
+      "id": 16
+     }
+    }
+   ]
+  },
+  {
+   "id": "envelopes",
+   "title": "Envelopes",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Amplitude"
+    },
+    {
+     "element": "knob",
+     "label": "Attack",
+     "parameter": {
+      "id": 23
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay 1",
+     "parameter": {
+      "id": 61
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay 2",
+     "parameter": {
+      "id": 62
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Release",
+     "parameter": {
+      "id": 24
+     }
+    },
+    {
+     "element": "label",
+     "text": "Filter"
+    },
+    {
+     "element": "knob",
+     "label": "Attack",
+     "parameter": {
+      "id": 59
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay 1",
+     "parameter": {
+      "id": 60
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Decay 2",
+     "parameter": {
+      "id": 63
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Release",
+     "parameter": {
+      "id": 64
+     }
+    }
+   ]
+  },
+  {
+   "id": "lfo",
+   "title": "LFO",
+   "elements": [
+    {
+     "element": "knob",
+     "label": "Pitch Depth",
+     "parameter": {
+      "id": 21
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Amp Depth",
+     "parameter": {
+      "id": 22
+     }
+    }
+   ]
+  },
+  {
+   "id": "controllers",
+   "title": "Controllers",
+   "elements": [
+    {
+     "element": "label",
+     "text": "Knobs"
+    },
+    {
+     "element": "knob",
+     "label": "Knob 1",
+     "parameter": {
+      "id": 3
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 2",
+     "parameter": {
+      "id": 4
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 3",
+     "parameter": {
+      "id": 5
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 4",
+     "parameter": {
+      "id": 6
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 5",
+     "parameter": {
+      "id": 7
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 6",
+     "parameter": {
+      "id": 8
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 7",
+     "parameter": {
+      "id": 9
+     }
+    },
+    {
+     "element": "knob",
+     "label": "Knob 8",
+     "parameter": {
+      "id": 10
+     }
+    },
+    {
+     "element": "label",
+     "text": "Panel"
+    },
+    {
+     "element": "knob",
+     "label": "Ribbon",
+     "parameter": {
+      "id": 11
+     }
+    },
+    {
+     "element": "switch",
+     "label": "Switch 1",
+     "parameter": {
+      "id": 12
+     }
+    },
+    {
+     "element": "switch",
+     "label": "Switch 2",
+     "parameter": {
+      "id": 13
+     }
+    }
+   ]
+  }
+ ]
+}
