@@ -40,6 +40,9 @@
 // the report only; an item is known by its content. An installed archive (--install) holds the content.
 // --library FILE installs a library archive (as a locked library) and --sound ITEM makes the part from
 // that Sound, as the library does; it opens only with the plugin here at the version it names.
+// Rendering is told clap.render offline when the plugin offers that extension without a hard real-time requirement (the check
+// renders faster than real time, so a plugin that streams from disk waits for its data); the output says which mode it used.
+// A read-only parameter is an output, not a saved setting: it is left out of the parameter comparisons and listed in the report.
 // A note effect (CLAP feature note-effect, or notes in and out with no audio output) makes no
 // sound: it is played notes, as a synth is, and checked for notes out instead, through its part's MIDI out.
 #include "oscairn/session.h"
@@ -58,6 +61,13 @@
 #include <thread>
 #include <limits>
 #include <chrono>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#include <clap/clap.h>
 
 using namespace oscairn;
 namespace fs = std::filesystem;
@@ -182,11 +192,55 @@ namespace
         for(const auto& f : s.sessionStatus().failures) why += " " + f.name + ": " + f.reason;
         check(why.empty(), what + why);
     }
+    // The settings a Performance saves. A read-only parameter is an output (a meter, a count of late reads), not a setting: it is
+    // left out of every comparison and listed by outputs().
     std::vector<double> values(Session& s, NodeId node)
     {
         std::vector<double> out;
-        for(const auto& p : s.parameters(node)) out.push_back(s.parameter(node, p.id));
+        for(const auto& p : s.parameters(node)) if(!(p.flags & CLAP_PARAM_IS_READONLY)) out.push_back(s.parameter(node, p.id));
         return out;
+    }
+    void outputs(Session& s, NodeId node, const std::string& when)
+    {
+        for(const auto& p : s.parameters(node)) if(p.flags & CLAP_PARAM_IS_READONLY) std::printf("read-only parameter %u (%s) %s: %g (an output, not compared)\n", p.id, p.name.c_str(), when.c_str(), s.parameter(node, p.id));
+    }
+    // clap.render (RFC 0006's check renders faster than real time): when the plugin offers it and has no hard real-time requirement,
+    // every Session of the check tells it offline, so a plugin that waits for its streams does (the host sets the mode, as it does for
+    // any offline render). Asked of an instance of the plugin made here, as the host does; otherwise the check renders as it always has.
+    ProcessingMode mode = ProcessingMode::Realtime;
+    void chooseMode(const std::string& plugin, const std::string& id)
+    {
+        std::string why = "no clap.render extension";
+        fs::path file = plugin;
+        if(fs::is_directory(file))
+            for(const auto& e : fs::recursive_directory_iterator(file)) if(e.is_regular_file() && e.path().parent_path().filename() == "MacOS") { file = e.path(); break; }
+        const auto* entry = [&]() -> const clap_plugin_entry_t* {
+#ifdef _WIN32
+            HMODULE lib = LoadLibraryW(file.wstring().c_str());
+            return lib ? reinterpret_cast<const clap_plugin_entry_t*>(GetProcAddress(lib, "clap_entry")) : nullptr;
+#else
+            void* lib = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
+            return lib ? static_cast<const clap_plugin_entry_t*>(dlsym(lib, "clap_entry")) : nullptr;
+#endif
+        }(); // stays loaded: the Sessions load it again
+        if(entry && entry->init(plugin.c_str()))
+        {
+            static const clap_host_t host{CLAP_VERSION, nullptr, "oscairn-plugin-check", "Oscairn", "", "1", [](const clap_host_t*, const char*) -> const void* { return nullptr; }, [](const clap_host_t*) {}, [](const clap_host_t*) {}, [](const clap_host_t*) {}};
+            const auto* factory = static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
+            if(const auto* p = factory ? factory->create_plugin(factory, &host, id.c_str()) : nullptr)
+            {
+                if(p->init(p))
+                    if(const auto* render = static_cast<const clap_plugin_render_t*>(p->get_extension(p, CLAP_EXT_RENDER)); render && render->set)
+                    {
+                        const bool hard = render->has_hard_realtime_requirement && render->has_hard_realtime_requirement(p);
+                        if(hard) why = "clap.render says it has a hard real-time requirement"; else { mode = ProcessingMode::Offline; why.clear(); }
+                    }
+                p->destroy(p);
+            }
+            entry->deinit();
+        }
+        if(why.empty()) std::printf("render mode: clap.render offline (the plugin offers clap.render with no hard real-time requirement)\n");
+        else std::printf("render mode: real time, as before (%s)\n", why.c_str());
     }
     // A plugin's layout files (RFC 0048, "Layout files: a plugin's screen as data";
     // docs/layout-file.md, schema docs/layout-file.schema.json): versioned JSON files, one per screen
@@ -217,7 +271,7 @@ namespace
 std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home, const std::string& plugin, bool synth, const std::vector<double>* savedValues)
 {
     device(home);
-    Session b(rate, block, {}, stereoIn);
+    Session b(rate, block, {}, stereoIn, mode);
     midiOutput(b);
     const auto installed = b.installArchive(archive.string(), false, {}, true); // the plugin under test is likely unsigned (RFC 0006)
     // An export names the package its plugin came from (RFC 0050, dependencies.packages); a fresh device says it lacks that
@@ -242,6 +296,7 @@ std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home,
     const bool noteEffect = isNoteEffect(b);
     const auto there = render(b, synth || noteEffect);
     plays(there, noteEffect, "plays there");
+    outputs(b, node.id, "there");
     const auto store = b.installedPlugins();
     // The Sound a --sound opened from is an item of the export too: it uses the plugin as the Performance does.
     // This plugin's entry (a bundle may hold others, each listed): the open Performance plays it, the export's items use it.
@@ -262,7 +317,7 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
     state_files::TemporaryDirectory temp;
     const auto versionOf = [&](const std::string& build) {
         device(temp.path / "probe");
-        Session probe(rate, block, {}, stereoIn);
+        Session probe(rate, block, {}, stereoIn, mode);
         probe.add("plugin", build, id);
         return probe.graphState().topology.nodes.at(0).plugin.version;
     };
@@ -274,7 +329,7 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
     pluginPackage(temp.path / "old.olib", oldBuild, id, oldVersion, temp.path / "old.stage");
     pluginPackage(temp.path / "new.olib", plugin, id, version, temp.path / "new.stage");
     {
-        Session store(rate, block, {}, stereoIn);
+        Session store(rate, block, {}, stereoIn, mode);
         check(store.installArchive((temp.path / "old.olib").string(), false, {}, true).notes.empty() && store.installArchive((temp.path / "new.olib").string(), false, {}, true).notes.empty(),
               "both builds install");
         // What a device would have beside both builds: the samples, the libraries (locked, their items keeping their IDs), as --asset and --library give them.
@@ -297,7 +352,7 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
     if(!params.empty()) states.push_back({given ? "the given state with every --param" : "with every --param", params});
     for(const auto& [what, set] : states)
     {
-        Session s(rate, block, {}, stereoIn); // a Performance of its own for each state
+        Session s(rate, block, {}, stereoIn, mode); // a Performance of its own for each state
         midiOutput(s);
         // --sound: the part the library makes from that Sound, with the plugin version it names (both are in the store).
         NodeId node = sound.empty() ? s.add("plugin", stored.string(), id) : 0;
@@ -339,7 +394,7 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
         // Moved by a session where it is not the open Performance, as a library move of the open one is refused.
         Control::VersionJob done;
         {
-            Session mover(rate, block, {}, stereoIn);
+            Session mover(rate, block, {}, stereoIn, mode);
             auto job = mover.moveVersions({"clap", id, oldVersion}, version, {item}, true);
             for(int i = 0; i < 6000 && (done = mover.versionJob(job)).state == "running"; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -421,6 +476,7 @@ int main(int argc, char** argv)
         else if(option == "--add-build") builds.push_back({value.substr(0, eq), fs::absolute(value.substr(eq + 1)).string()});
         else { std::fprintf(stderr, "unknown option %s\n", option.c_str()); return 2; }
     }
+    if(!lv2) chooseMode(plugin, id);
     if(!oldBuild.empty())
     {
         try { stateFrom(plugin, id, synth, oldBuild, oldVersion, params, soundChanges, stateFile, assets, libraries, sound); }
@@ -453,13 +509,13 @@ int main(int argc, char** argv)
             if(!sound.empty())
             {
                 device(temp.path / "probe");
-                Session probe(rate, block, {}, stereoIn);
+                Session probe(rate, block, {}, stereoIn, mode);
                 probe.add("plugin", plugin, id);
                 pluginArchive = temp.path / "plugin.olib";
                 pluginPackage(pluginArchive, plugin, id, probe.graphState().topology.nodes.at(0).plugin.version, temp.path / "plugin.stage");
             }
             device(temp.path / "a");
-            Session a(rate, block, {}, stereoIn);
+            Session a(rate, block, {}, stereoIn, mode);
             a.setBudget({64, 0}); // measured as it plays (RFC 0025), never refused: 64 blocks' time
             midiOutput(a);
             if(!assets.empty())
@@ -559,11 +615,13 @@ int main(int argc, char** argv)
             const auto once = a.graphState().topology.nodes.at(0).id;
             saved = render(a, synth);
             savedValues = values(a, once);
+            outputs(a, once, "as saved");
             plays(saved, noteEffect, "plays as saved");
             for(const auto& [param, value] : params) check(std::abs(a.parameter(once, param) - value) < 1e-6, "parameter " + std::to_string(param) + " as edited");
             a.loadPerformanceFromLibrary(performance);
             const auto again = render(a, synth);
             check(values(a, a.graphState().topology.nodes.at(0).id) == savedValues, "opened again, every parameter as saved");
+            outputs(a, a.graphState().topology.nodes.at(0).id, "opened again");
             std::printf("reopened render differs by rms %g (0: identical)\n", difference(saved, again));
             // Every parameter matched, so what differs is state the plugin keeps but doesn't save.
             if(difference(saved, again) > 0) std::printf("  not a failure: state that isn't saved (an LFO's or rotor's phase, a delay line, randomness) makes reopened renders differ\n");

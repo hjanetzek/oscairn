@@ -351,6 +351,18 @@ target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_SAMPLE_TYPES_DIR
 add_test(NAME control-plugin-check-note-effect COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect)
 # A note effect's edit is checked by the notes it sends (here transposed a fourth), as it makes no sound.
 add_test(NAME control-plugin-check-note-effect-edit COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect --param 1=5)
+# clap.render: a plugin that renders differently unless told offline (KICK_FIXTURE_RENDER_DRIFT) passes because the check tells it
+# offline, and says so; one with a hard real-time requirement is rendered in real time, and says so.
+add_test(NAME control-plugin-check-render-offline COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-render-offline PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_RENDER_DRIFT=1" PASS_REGULAR_EXPRESSION "render mode: clap.render offline.*render there differs by rms 0 \\(0: identical\\).*PASSED")
+add_test(NAME control-plugin-check-render-hard-realtime COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-render-hard-realtime PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_RENDER_DRIFT=1;KICK_FIXTURE_HARD_REALTIME=1" PASS_REGULAR_EXPRESSION "render mode: real time, as before \\(clap.render says it has a hard real-time requirement\\)")
+# A read-only parameter is an output: one that changes between instances does not fail "every parameter as saved", and is listed.
+add_test(NAME control-plugin-check-read-only COMMAND oscairn-plugin-check $<TARGET_FILE:kick-clap-fixture-normal> org.kick.test.synth synth)
+set_tests_properties(control-plugin-check-read-only PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KICK_FIXTURE_READONLY_DRIFT=1" PASS_REGULAR_EXPRESSION "read-only parameter 99 \\(Read only\\) opened again: .*PASSED")
 # RFC 0048's layout files (docs/layout-file.md): a valid FM-like layout passes, and a schema,
 # parameter-resolution, rich-view, screen-mode or element error is refused with its message.
 add_executable(oscairn-layout-check tests/layout_check.cpp)
@@ -775,7 +787,8 @@ if(NOT OSCAIRN_POSIX_HOST)
     # cases' scratch paths (files-vectors, #681).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
-        control-plugin-check-audio-effect control-plugin-check-state-from-state control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
+        control-plugin-check-audio-effect control-plugin-check-state-from-state control-plugin-check-render-offline control-plugin-check-read-only
+        control-performance control-library control-recording control-files-vectors PROPERTIES DISABLED TRUE)
 endif()
 
 if(WIN32) # RFC 0041: the tests' setenv, unsetenv and popen (tests/win32/unistd.h, found for <unistd.h> and included first)
