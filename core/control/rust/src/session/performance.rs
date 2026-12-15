@@ -601,7 +601,7 @@ impl Session {
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{}{},"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":{}{}{},"sound":null}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
@@ -614,6 +614,7 @@ impl Session {
                 host.note_input_ports(),
                 host.note_output_ports(),
                 join(&listed),
+                !self.disabled.contains(&id),
                 // Only a mode set on the node is stored; absent, it is the default where it sits (issue 477).
                 self.off_modes.get(&id).map_or(String::new(), |m| format!(r#","offMode":"{}""#, m.name())),
                 match self.roles.get(&id) {
@@ -935,20 +936,37 @@ fn scene_text(s: &Scene, keys: &BTreeMap<u32, String>) -> Result<String, String>
     for r in s.off_wires.iter().filter(|r| here(r)) {
         off_wires.push(format!("{{{}}}", wire_ref_text(r, keys)?));
     }
-    // shortcut: no sends or splits in a scene's parts yet (scenes.rs), so their sends and lanes are empty.
     let mut parts = Vec::new();
     for p in &s.parts {
         let zones = match &p.zones {
             Some(z) => format!(r#","zones":{}"#, zones_text(z)?),
             None => String::new(),
         };
+        let mut sends = Vec::new();
+        for &(bus, level) in &p.sends {
+            sends.push(format!(r#"{{"bus":{bus},"level":{}}}"#, numeric(level)?));
+        }
+        let mut lanes = Vec::new();
+        for l in &p.lanes {
+            lanes.push(format!(
+                r#"{{"split":{},"lane":{},"level":{},"pan":{},"mute":{},"solo":{}}}"#,
+                l.split,
+                l.lane,
+                numeric(l.level)?,
+                numeric(l.pan)?,
+                l.mute,
+                l.solo
+            ));
+        }
         parts.push(format!(
-            r#"{{"part":{},"level":{},"pan":{},"mute":{},"solo":{},"sends":[],"lanes":[]{zones}}}"#,
+            r#"{{"part":{},"level":{},"pan":{},"mute":{},"solo":{},"sends":{},"lanes":{}{zones}}}"#,
             p.part,
             numeric(p.level)?,
             numeric(p.pan)?,
             p.mute,
-            p.solo
+            p.solo,
+            join(&sends),
+            join(&lanes)
         ));
     }
     let mut mixes = Vec::new();
@@ -1143,11 +1161,8 @@ mod tests {
             .and_then(|()| std::fs::write(nodes.join("a-b"), b"last"))
             .and_then(|()| std::fs::write(root.join("build.so"), b"code"));
         assert!(written.is_ok());
-        let (file, hash, none) = (
-            bundle_digest(&root.join("build.so")),
-            content_hash(r#"{"format":"x"}"#, &nodes),
-            content_hash(r#"{"format":"x"}"#, &root.join("missing")),
-        );
+        let (file, hash, none) =
+            (bundle_digest(&root.join("build.so")), content_hash(r#"{"format":"x"}"#, &nodes), content_hash(r#"{"format":"x"}"#, &root.join("missing")));
         let _ = std::fs::remove_dir_all(&root);
         // A build that is one file: its own SHA-256.
         assert_eq!(file.as_deref(), Ok("5694d08a2e53ffcae0c3103e5ad6f6076abd960eb1f8a56577040bc1028f702b"));

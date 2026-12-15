@@ -1236,14 +1236,14 @@ impl Session {
     }
 
     /// ControllerInput::liveScene: whether selecting the scene now changes only what blend() plays, and at once.
-    // shortcut: no disabled plugins, static faders or pans, sends or splits yet: those checks have nothing to find.
+    // shortcut: no static faders or pans, sends or splits yet: those checks have nothing to find.
     fn live_scene(&self, s: &Scene) -> bool {
         if s.glide != 0 || self.staged {
             return false;
         }
         let has = |kind: u32| s.scope & kind != 0;
         if has(ENABLED) {
-            if self.nodes.keys().any(|n| s.off.contains(n)) {
+            if self.nodes.keys().any(|n| s.off.contains(n) != self.disabled.contains(n)) {
                 return false;
             }
             if self.wires.iter().any(|w| w.enabled == s.off_wires.contains(&WireRef::of(w))) {
