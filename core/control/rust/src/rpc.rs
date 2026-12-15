@@ -556,6 +556,18 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.set_node_off_mode(n, mode).map_err(|e| invalid(&e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "graph.enable" => {
+            fields(p, &["node", "enabled"])?;
+            let n = node(session, p.member("node"))?;
+            session.set_node_enabled(n, boolean(p.member("enabled"))?).map_err(|e| invalid(&e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "wires.enable" => {
+            fields(p, &["wire", "enabled"])?;
+            let wire = integer(p.member("wire"), u32::MAX)?;
+            session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
         | "scenes.untouched" => scenes::scenes(session, method, p),
@@ -917,7 +929,7 @@ fn set_values(session: &mut Session, changes: Vec<(u32, u32, f64)>, set: bool) -
 }
 
 /// graph.get: the graph as the views read it.
-// shortcut: no roles, disabled or shared nodes yet: those are empty, as a Session without those sections has them.
+// shortcut: no shared nodes yet: that is empty, as a Session without that section has it.
 fn graph_json(session: &mut Session) -> String {
     let revisions = session.parameter_revisions();
     let ports = |list: &[oscairn_clap_host::Port]| {
@@ -939,7 +951,7 @@ fn graph_json(session: &mut Session) -> String {
             (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":true,"ringing":false,"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
@@ -948,16 +960,19 @@ fn graph_json(session: &mut Session) -> String {
             h.ports(false, ports),
             h.note_input_ports(),
             h.note_output_ports(),
+            session.enabled(id),
+            session.ringing(id),
             session.node_role(id).map_or_else(|| "null".to_owned(), json::quote),
             json::quote(session.off_mode(id).name()),
             revisions.get(&id).copied().unwrap_or(0),
         ));
     }
+    let draining = graph.draining();
     let mut connections: Vec<String> = graph
         .note_connections()
         .iter()
         .filter(|(from, to)| !gone(*from) && !gone(*to))
-        .map(|(from, to)| format!(r#"{{"kind":"notes","from":{from},"to":{to},"draining":false}}"#))
+        .map(|&(from, to)| format!(r#"{{"kind":"notes","from":{from},"to":{to},"draining":{}}}"#, draining.contains(&(from, to))))
         .collect();
     for r in graph.audio_routes().iter().filter(|r| r.from.1 != 0xFFFF_FFFE && !gone(r.from.0) && !gone(r.to.0)) {
         connections.push(format!(

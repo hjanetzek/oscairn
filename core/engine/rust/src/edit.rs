@@ -426,7 +426,7 @@ fn carries(r: &Route, e: &Route) -> bool {
 /// Before a commit at frame `now`: the ending routes past their frame or carried again go; for a played change
 /// (`ramped`), each channel the last plan carried and the routes no longer do ends at `until`, and the nodes a route
 /// new, changed or ending goes into ramp until then (`ramping`). Whether any is ending.
-unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
+pub(crate) unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
     // SAFETY: graph_edit.h's contract.
     let t = unsafe { &mut *routes };
     let staged = &t.routes;
@@ -456,7 +456,7 @@ unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, unt
     !t.ending.is_empty()
 }
 /// What a plan is compiled from: the routes, then those ending at gain 0 (valid until the next change).
-unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u32 {
+pub(crate) unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u32 {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let t = &mut *routes;
@@ -473,7 +473,7 @@ unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
     unsafe { (*routes).ramping.iter().any(|(n, _)| *n == node) }
 }
 /// A plan compiled from the routes: the next played change ends what they carry and its routes do not.
-unsafe extern "C" fn committed(routes: *mut Routes) {
+pub(crate) unsafe extern "C" fn committed(routes: *mut Routes) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).last = (*routes).routes.clone() };
 }

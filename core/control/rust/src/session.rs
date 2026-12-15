@@ -37,7 +37,7 @@ pub use parts::{
     DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
-pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
@@ -301,6 +301,10 @@ pub struct Session {
     pads: PadMap,
     // Each node's stored mode when off (graph.offMode, issue 477); absent: the default where it is placed (off_mode).
     off_modes: BTreeMap<u32, OffMode>,
+    // Plugins switched off (graph.enable, scenes), and those of them that have rung out since (Session::disabled_,
+    // rungOut_): an off plugin's sound goes on until it has rung out.
+    disabled: BTreeSet<u32>,
+    rung_out: BTreeSet<u32>,
     // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
@@ -508,6 +512,8 @@ impl Session {
             info_reserved: 0,
             pads: PadMap::default(),
             off_modes: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+            rung_out: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
@@ -591,6 +597,8 @@ impl Session {
         self.nodes.remove(&node);
         self.roles.remove(&node);
         self.off_modes.remove(&node);
+        self.disabled.remove(&node);
+        self.rung_out.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);
@@ -773,6 +781,54 @@ impl Session {
         self.edit_wires(|s| {
             s.off_modes.insert(node, mode);
             s.build_parts()
+        })?;
+        self.ramp_gains = true; // as set_node_enabled
+        Ok(())
+    }
+
+    /// Whether a plugin is switched off, and whether it still rings out (graph.get's enabled and ringing).
+    pub fn enabled(&self, node: u32) -> bool {
+        !self.disabled.contains(&node)
+    }
+    pub fn ringing(&self, node: u32) -> bool {
+        self.disabled.contains(&node) && !self.rung_out.contains(&node)
+    }
+
+    /// Session::enable: on, or off (counting the notes it holds, for ring-out).
+    pub(super) fn enable(&mut self, node: u32, enabled: bool) {
+        if enabled {
+            self.disabled.remove(&node);
+            self.rung_out.remove(&node);
+        } else {
+            self.disabled.insert(node);
+        }
+        self.graph.set_retiring(node, !enabled);
+    }
+
+    /// Session::setNodeEnabled: a plugin switched on or off, staged; played, so what goes or comes fades over the
+    /// engine's ramp, no click (issue 477).
+    pub fn set_node_enabled(&mut self, node: u32, enabled: bool) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        if enabled != self.disabled.contains(&node) {
+            return Ok(());
+        }
+        self.enable(node, enabled);
+        if let Err(e) = self.edit_wires(|s| s.build_parts()) {
+            self.enable(node, !enabled);
+            return Err(e);
+        }
+        self.ramp_gains = true;
+        Ok(())
+    }
+
+    /// Session::setWireEnabled: a wire on or off, staged.
+    pub fn set_wire_enabled(&mut self, id: u32, enabled: bool) -> Result<(), String> {
+        self.edit_wires(|s| {
+            let w = s.wires.iter_mut().find(|w| w.id == id).ok_or("unknown wire")?;
+            w.enabled = enabled;
+            Ok(())
         })
     }
 

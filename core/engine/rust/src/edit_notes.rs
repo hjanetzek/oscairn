@@ -177,7 +177,7 @@ pub(crate) unsafe extern "C" fn disconnect(n: *mut Notes, from: u32, to: u32) {
     n.draining.remove(&(from, to));
     n.listed();
 }
-unsafe extern "C" fn set_draining(n: *mut Notes, from: u32, to: u32, draining: bool) {
+pub(crate) unsafe extern "C" fn set_draining(n: *mut Notes, from: u32, to: u32, draining: bool) {
     // SAFETY: graph_edit.h's contract.
     let n = unsafe { &mut *n };
     if draining {
