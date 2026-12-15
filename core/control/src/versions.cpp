@@ -18,6 +18,7 @@
 #include "oscairn/signing.h"
 #include "../../engine/src/PreparedInstrument.h"
 #include "../../plugin-host/src/StateFiles.h"
+#include "FileHalves.h"
 #include "JsonInput.h"
 #include "sheredom/json.h"
 #include <algorithm>
@@ -100,6 +101,9 @@ namespace oscairn
 
         // The plugin store, as performance.cpp keeps it: Plugins/<format>/<id>@<version>/<platform>/<bundle>.
         fs::path storeFolder(const std::string& format, const std::string& id, const std::string& version) { return dataHome() / "Plugins" / format / pluginFolderName(id, version); }
+    }
+    namespace files
+    {
         std::map<std::string, fs::path> storedBuilds(const std::string& format, const std::string& id, const std::string& version)
         {
             std::map<std::string, fs::path> out;
@@ -144,6 +148,10 @@ namespace oscairn
                 if(signedBy(c.key, build, p.format, p.id, p.version, forPlatform)) return c;
             return std::nullopt; // shortcut: the old version's build must be here; an index listing it under the same key (RFC 0043) is not read yet
         }
+    }
+    using namespace files;
+    namespace
+    {
         std::string date()
         {
             const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -203,6 +211,9 @@ namespace oscairn
         // One item checked, and for a move its rewritten copy: the revision it was read at and the one written.
         // path: the item's folder; inside: the same, relative to the data folder, as a kept move records it.
         struct Checked { Control::VersionItem item; fs::path copy; std::string was, wrote; fs::path path = {}; std::string inside = {}; };
+    }
+    namespace files
+    {
         // A folder relative to the data folder, empty when it is not inside it.
         std::string insideData(const fs::path& folder)
         {
@@ -211,6 +222,9 @@ namespace oscairn
             if(e || relative.empty() || *relative.begin() == ".." || relative.is_absolute()) return {};
             return relative.generic_string();
         }
+    }
+    namespace
+    {
 
         // A build opened in a worker of its own, offline; while the job holds it, a cancel can kill it.
         struct Opened
@@ -492,6 +506,10 @@ namespace oscairn
 
     namespace
     {
+        std::mutex journalMutex;
+    }
+    namespace files
+    {
         // Moves swap folders and undo puts them back under a journal, Moves/<move>/move.json, written
         // durably before the first rename and settled from what is on disk: so a crash or a failure at
         // any step leaves every item in the library, old or new, and a later start finishes or rolls
@@ -499,20 +517,13 @@ namespace oscairn
         // across processes (an engine, a CLI, the check tool share a data folder): every move, undo, forget
         // and settle holds an exclusive lock on the data folder's .moves.lock for its whole run, and one that
         // cannot have it does nothing (a start skips settling, a move or undo is refused).
-        std::mutex journalMutex;
-        struct MovesLock
+        MovesLock::MovesLock() : guard(journalMutex)
         {
-            int fd = -1;
-            std::lock_guard<std::mutex> guard{journalMutex};
-            MovesLock()
-            {
-                fd = ::open((dataHome() / ".moves.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-                if(fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); fd = -1; }
-            }
-            ~MovesLock() { if(fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); } }
-            bool held() const { return fd >= 0; }
-            void require() const { if(fd < 0) throw std::runtime_error("another process is moving or undoing items in this data folder; try again when it is done"); }
-        };
+            fd = ::open((dataHome() / ".moves.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if(fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); fd = -1; }
+        }
+        MovesLock::~MovesLock() { if(fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); } }
+        void MovesLock::require() const { if(fd < 0) throw std::runtime_error("another process is moving or undoing items in this data folder; try again when it is done"); }
         void syncPath(const fs::path& p) { const int fd = ::open(p.c_str(), O_RDONLY); if(fd >= 0) { ::fsync(fd); ::close(fd); } }
         void writeDurably(const fs::path& file, const std::string& text)
         {
@@ -556,13 +567,6 @@ namespace oscairn
             if(from.parent_path() != to.parent_path()) syncPath(from.parent_path());
             crashPoint();
         }
-        struct Journal
-        {
-            std::string move, date, state; Control::PluginVersion plugin; std::string to;
-            struct Item { std::string id, kind, revision, path; };
-            std::vector<Item> items;
-            std::vector<std::string> undoing;
-        };
         fs::path journalOf(const std::string& move) { return movesFolder() / move / "move.json"; }
         // Where an item a journal names is: its path is relative to the data folder.
         fs::path where(const std::string& relative) { return dataHome() / relative; }
@@ -653,6 +657,7 @@ namespace oscairn
             return undone;
         }
     }
+    using namespace files;
 
     bool Session::versionJobRunning() { return versionWork_ && versionJob(versionWork_->id).state == "running"; }
 

@@ -49,7 +49,7 @@ fn a_part_fader_slot_silences_it() -> Result<(), String> {
         let (mut left, mut right) = (vec![0f32; 64], vec![0f32; 64]);
         let mut most = 0f32;
         for _ in 0..8 {
-            session.service();
+            assert!(session.service().is_ok());
             audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64);
             most = left.iter().chain(&right).fold(most, |m, s| m.max(s.abs()));
         }

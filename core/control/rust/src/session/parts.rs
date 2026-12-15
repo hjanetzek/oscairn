@@ -381,7 +381,7 @@ impl Session {
         &self.parts
     }
 
-    fn find_part(&self, id: u32) -> Result<&Part, String> {
+    pub(super) fn find_part(&self, id: u32) -> Result<&Part, String> {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
@@ -415,12 +415,14 @@ impl Session {
     }
 
     /// Session::removePart: the part and its own wires; its plugins stay in the graph.
-    // shortcut: no controls, scenes, buses or sends yet to take the part out of; they come with their sections.
+    // shortcut: no buses or sends yet to take the part out of; they come with their sections.
     pub fn remove_part(&mut self, id: u32) -> Result<(), String> {
         self.find_part(id)?;
         self.edit_wires(|s| {
             s.parts.retain(|p| p.id != id);
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
+            s.forget_part_controls(id); // its controls go with it, and every target on them
+            s.scenes.forget_part(id);
             s.build_parts()
         })
     }
@@ -605,10 +607,12 @@ impl Session {
     }
 
     /// Session::writeLiveGains: the master's slots, then each part's fader and pan; a slot just given starts at its value.
-    fn write_live_gains(&mut self) {
-        // shortcut: no master.set yet, so the master stays at unity and centered.
-        self.graph.set_live_gain(MASTER_SLOTS[0], 1.0, true);
-        self.graph.set_live_gain(MASTER_SLOTS[1], 1.0, true);
+    pub(super) fn write_live_gains(&mut self) {
+        let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
+        let (level, pan) = (self.master_level, self.master_pan);
+        let ramp = |slot: u32| !u8::try_from(slot).is_ok_and(|s| self.fresh_slots.contains(&s));
+        self.graph.set_live_gain(MASTER_SLOTS[0], (level * if stereo { (1.0 - pan).min(1.0) } else { 1.0 }) as f32, ramp(MASTER_SLOTS[0]));
+        self.graph.set_live_gain(MASTER_SLOTS[1], (level * (1.0 + pan).min(1.0)) as f32, ramp(MASTER_SLOTS[1]));
         for p in &self.parts {
             let ramp = |slot: &u8| !self.fresh_slots.contains(slot);
             if let Some(s) = self.fader_slots.get(&p.id) {
@@ -747,6 +751,7 @@ impl Session {
                 self.graph.connect_notes(from, to, &zones).map_err(|r| r.0.to_owned())?;
             }
         }
+        self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once
         self.tell_active_outputs();
         Ok(())

@@ -72,6 +72,13 @@ namespace oscairn
         std::unique_ptr<Extraction> extraction_; // started when a file first needs its extractor
     };
 
+    // What an extractor answered (RFC 0023 step 4), checked as the untrusted text it is: one JSON
+    // object, its identity a SHA-256 in lowercase hex (required for a payload identity), its fields
+    // text or numbers of at most 256 bytes of UTF-8 with no control characters, each once. Fields
+    // the type does not declare are dropped; anything else wrong throws.
+    struct ExtractorAnswer { std::string identity; std::vector<std::pair<std::string, std::string>> fields; };
+    ExtractorAnswer readExtracted(const std::string& answer, const ItemType& type);
+
     // The platform's folder for Oscairn's user data: OSCAIRN_DATA_HOME, else Application Support
     // on macOS, else XDG_DATA_HOME or ~/.local/share.
     std::filesystem::path dataHome();
