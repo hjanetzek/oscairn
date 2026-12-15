@@ -201,8 +201,8 @@ verify` lists each as an `outside` line, the package repository's checks refuse 
 
 Apps are packaged in version 4 ([below](#version-4)): an `app` part per platform, each the folder
 its `app.json` is in, signed as [RFC 0006](rfcs/0006-packages-and-portability.md#signatures)
-describes. The reader reads them; the installer refuses a package carrying one until apps install
-(#156).
+describes. The installer puts this device's build into the app store, and updates and removes it
+as the [control protocol](control-protocol.md) says under "Apps in packages".
 
 ## Asset packages
 
@@ -747,6 +747,5 @@ reader through one C call into the engine's Rust library (`core/engine/rust/src/
 file (`library.install`) or a repository whose index is version 2 (`packages.install`), and installs
 each part by its kind's rule: an `assets` part as an asset library (shared, the first signer's, never
 downgraded), the build parts into the plugin store with the licenses part beside them, each `library`
-part as a locked library. A package carrying an `app` part is refused whole for now: apps are read and
-checked but not installed yet (#156). The rules, as clients see them, are in the
+part as a locked library, this device's `app` part into the app store (`Apps/<id>@<version>/<platform>/`). The rules, as clients see them, are in the
 [control protocol](control-protocol.md) under "Packages with parts".

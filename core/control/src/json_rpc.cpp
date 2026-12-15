@@ -665,7 +665,7 @@ namespace oscairn
                 {"controllers.get",Play|Edit|System},{"controllers",Play|Edit|System},{"controllers.set",System},{"controllers.view",System},{"panel.lamps",System},{"system.rolandNextBoot",System},{"midi.ignore",System},
                 {"controllers.inputs",System},{"controllers.choose",System},{"controllers.ignore",System},
                 {"engine.attach",System},{"engine.release",System},{"budget.set",System},{"budget.forget",System},{"performance.reopen",System},{"audio.set",System},
-                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
+                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"apps.started",System},{"apps.failed",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
                 {"settings.keepTempo",Edit}};
             return table;
         }
@@ -737,6 +737,21 @@ namespace oscairn
                 fields(p,{});
                 if( method == "engine.attach" ) client.attach(); else client.release();
                 return R"({"accepted":true})";
+            }
+            // An updated app's first start, as its host saw it (RFC 0022, "Packaging"): the earlier versions go, or this one does.
+            if( method == "apps.started" || method == "apps.failed" )
+            {
+                fields(p,{"app","version"});
+                auto plain = [&]( const char* field ) {
+                    const std::string v( string(member(p,field)) );
+                    if( v.empty() || v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' ||
+                        !std::all_of(v.begin(),v.end(),[](char ch){ return std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '_'; }) )
+                        invalid("An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
+                    return v;
+                };
+                const auto app = plain("app"), version = plain("version");
+                try{ return "{\"version\":" + quote(method == "apps.started" ? c.appStarted(app,version) : c.appFailed(app,version)) + '}'; }
+                catch( const std::exception& e ) { throw Failure{-32005,e.what()}; }
             }
             // Apps (RFC 0022): connections for apps, and requests and answers between them, which
             // the transport relays to the connection they are for.
@@ -1445,14 +1460,14 @@ namespace oscairn
             // Removing an installed package of any kind: what it means, then the removal.
             if(method=="packages.removal" || method=="packages.uninstall") {
                 const bool uninstall=method=="packages.uninstall";
-                if(uninstall)fields(p,{"id","version","withUnused","evenIfUsed"});else fields(p,{"id","version"});
+                if(uninstall)fields(p,{"id","version","withUnused","evenIfUsed","withData"});else fields(p,{"id","version"});
                 const auto id=std::string(string(member(p,"id"))),version=member(p,"version")?std::string(string(member(p,"version"))):std::string();
                 auto part=[](const Control::PackagePart& x,bool bytes){return "{\"id\":"+quote(x.id)+",\"version\":"+quote(x.version)+",\"kind\":"+quote(x.kind)+",\"name\":"+quote(x.name)+(bytes?",\"bytes\":"+std::to_string(x.bytes):"")+'}';};
                 try{
                     if(uninstall){
                         std::vector<std::string> with,removed;const auto* w=member(p,"withUnused");const bool all=w && w->type==json_type_true;
                         if(w && !all)for(auto s:array(w,256,0))with.push_back(std::string(string(s)));
-                        for(const auto& x:c.uninstallPackage(id,version,with,all,member(p,"evenIfUsed") && boolean(member(p,"evenIfUsed"))))removed.push_back(part(x,false));
+                        for(const auto& x:c.uninstallPackage(id,version,with,all,member(p,"evenIfUsed") && boolean(member(p,"evenIfUsed")),member(p,"withData") && boolean(member(p,"withData"))))removed.push_back(part(x,false));
                         return "{\"removed\":"+join(removed)+'}';
                     }
                     const auto r=c.packageRemoval(id,version);std::vector<std::string> dependents,unused;

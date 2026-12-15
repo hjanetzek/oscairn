@@ -309,6 +309,8 @@ const GRANTS: &[(&str, u32)] = &[
     ("memory.launch", SYSTEM),
     ("memory.closed", SYSTEM),
     ("apps.front", SYSTEM),
+    ("apps.started", SYSTEM),
+    ("apps.failed", SYSTEM),
     ("memory.lock", SYSTEM),
     ("memory.letGo", SYSTEM),
     ("memory.unlock", SYSTEM),

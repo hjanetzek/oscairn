@@ -25,6 +25,10 @@
 //!   apps that are well within it. macOS has no kernel limit to set.
 //! - **Output:** its stdout and stderr go to a pipe this host reads: into `Logs/apps/<id>.log`, moved to `<id>.log.1`
 //!   at 1 MB while it runs (2 MB at most on disk), the last 64 KiB kept for the report.
+//! - **Updates:** an update installed beside its earlier version (`Manifest::trial`) has started cleanly once it has run
+//!   CLEAN_START, or ended of itself (exit 0) before: the engine is told (`apps.started`) and the earlier versions go.
+//!   One that ends any other way first is rolled back (`apps.failed`): the newest earlier version is the app again, its
+//!   data folder as the update left it (RFC 0022, "Packaging").
 //! - **Orphans:** each app leads a process group of its own, and a watcher (`/bin/sh`, in a group of its own too, so a
 //!   signal to the shell's group does not end it first) holds a pipe from this process: when this process ends,
 //!   however, the pipe closes and the watcher kills every app's group.
@@ -74,6 +78,8 @@ const RESTARTS_PER_MINUTE: usize = 3;
 const BEHIND_SILENCE_MS: u64 = 10_000;
 const SUSTAINED: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(100);
+/// How long an update runs before its start counts as clean.
+const CLEAN_START: Duration = Duration::from_secs(5);
 /// RLIMIT_AS where an app has no cgroup (Linux): 4 TiB, above any runtime's reservation (see the module's Memory).
 const ADDRESS_SPACE: u64 = 4 << 40;
 /// Apps' requests passed on to one app at a time, unanswered: past this one is canceled. What an app answers is relayed
@@ -227,6 +233,8 @@ struct Proc {
     tail: Arc<Mutex<Vec<u8>>>,
     read_all: Receiver<()>,
     cgroup: Option<PathBuf>,
+    /// An update on trial: its version, and when it started.
+    trial: Option<(String, Instant)>,
 }
 
 impl Worker {
@@ -503,7 +511,8 @@ impl Worker {
                 let _ = done.send(());
             })
             .map_err(|e| e.to_string())?;
-        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup })
+        let trial = app.trial.then(|| (app.version.clone(), Instant::now()));
+        Ok(Proc { child, name: app.name.clone(), connection: None, maximum: app.maximum << 20, readings: VecDeque::new(), why: None, tail, read_all, cgroup, trial })
     }
 
     /// The watcher, started with the first app (see WATCHER): no app may run without it.
@@ -524,9 +533,18 @@ impl Worker {
         Ok(())
     }
 
-    /// Every 100 ms: apps that ended, and each one's memory.
+    /// Every 100 ms: apps that ended, updates that have started cleanly, and each one's memory.
     fn look(&mut self) {
         self.reap();
+        let clean: Vec<(String, String)> = self
+            .children
+            .iter_mut()
+            .filter(|(_, p)| p.why.is_none() && p.trial.as_ref().is_some_and(|t| t.1.elapsed() >= CLEAN_START))
+            .filter_map(|(id, p)| p.trial.take().map(|t| (id.clone(), t.0)))
+            .collect();
+        for (app, version) in clean {
+            let _ = self.send("apps.started", json!({"app": app, "version": version}), Pending::Fire);
+        }
         let now = Instant::now();
         for p in self.children.values_mut() {
             if p.maximum == 0 || p.why.is_some() {
@@ -586,6 +604,11 @@ impl Worker {
             let _ = std::fs::remove_dir(c);
         }
         let Some(status) = status else { return };
+        let crashed = p.why.is_some() || status.code() != Some(0);
+        let rolled_back = p.trial.take().is_some_and(|(version, _)| {
+            let method = if crashed { "apps.failed" } else { "apps.started" };
+            self.send(method, json!({"app": id, "version": version}), Pending::Fire).is_ok() && crashed
+        });
         let why = match (&p.why, status.code(), status.signal()) {
             (Some(why), ..) => why.clone(),
             (None, Some(0), _) => return, // closed by itself: no crash
@@ -594,7 +617,10 @@ impl Worker {
         };
         let _ = p.read_all.recv_timeout(Duration::from_millis(500)); // its last words, for the report
         self.crashes.entry(id.into()).or_default().push_back(Instant::now());
-        let text = if self.gave_up(id) { format!("{} {why} again and stays closed.", p.name) } else { format!("{} {why}.", p.name) };
+        let mut text = if self.gave_up(id) { format!("{} {why} again and stays closed.", p.name) } else { format!("{} {why}.", p.name) };
+        if rolled_back {
+            text += " Its update did not start, so the version before it is back.";
+        }
         let details = String::from_utf8_lossy(&p.tail.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
         eprintln!("oscairn-ui: {text}");
         (self.report)(Report { app: id.into(), text, details });

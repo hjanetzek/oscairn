@@ -549,7 +549,7 @@ impl Settings {
             }
             "packages.removal" | "packages.uninstall" => {
                 let uninstall = method == "packages.uninstall";
-                self.fields(p, if uninstall { &["id", "version", "withUnused", "evenIfUsed"] } else { &["id", "version"] })?;
+                self.fields(p, if uninstall { &["id", "version", "withUnused", "evenIfUsed", "withData"] } else { &["id", "version"] })?;
                 let id = p["id"].as_str().unwrap_or_default().to_string();
                 let part = |x: &Value, bytes: bool| {
                     let mut o = json!({"id": x["id"], "version": x["version"], "kind": x["kind"], "name": x["name"]});

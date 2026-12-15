@@ -70,6 +70,9 @@ pub struct Manifest {
     /// Memory in MiB: its reservation and its maximum (0: none declared).
     pub reserve: u64,
     pub maximum: u64,
+    /// An update installed beside an earlier version that has not started once yet: its host says how its first start
+    /// goes (`apps.started`, `apps.failed`).
+    pub trial: bool,
 }
 
 /// 1 to 128 letters, digits, dots, hyphens and underscores: an action, a permission.
@@ -168,6 +171,60 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     out
 }
 
+/// Whether version `a` is older than `b`, as the engine compares them (core/plugin-host/src/assets.cpp's `older`): by
+/// the parts between dots, hyphens and pluses, numbers by value and before words, a missing part as 0.
+pub fn older(a: &str, b: &str) -> bool {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.split(['.', '-', '+']).collect(), b.split(['.', '-', '+']).collect());
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or("0"), y.get(i).copied().unwrap_or("0"));
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        match (number(p), number(q)) {
+            (true, true) => {
+                let (p, q) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
+                if p.len() != q.len() {
+                    return p.len() < q.len();
+                }
+                if p != q {
+                    return p < q;
+                }
+            }
+            (pn, qn) if pn != qn => return pn,
+            _ if p != q => return p < q,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The apps installed from packages in `store` (`Apps/` in the data folder, RFC 0022 "Packaging"): each version in
+/// `<id>@<version>/`, this platform's build in `<platform>/` under it, complete once the engine has written its
+/// `installed.json`. The newest version of each ID is the app, a trial when an earlier one is still kept. A folder whose
+/// app.json names another ID or version than its folder is left out and said on stderr.
+pub fn installed(store: &Path) -> Vec<Manifest> {
+    let Ok(entries) = std::fs::read_dir(store) else { return vec![] };
+    let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in entries.filter_map(Result::ok).take(4096) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((id, version)) = name.rsplit_once('@') else { continue };
+        if app_id(id) && app_id(version) && e.path().join("installed.json").is_file() {
+            versions.entry(id.into()).or_default().push(version.into());
+        }
+    }
+    let mut out: Vec<Manifest> = Vec::new();
+    for (id, mut list) in versions {
+        list.sort_by(|a, b| if older(a, b) { std::cmp::Ordering::Less } else if older(b, a) { std::cmp::Ordering::Greater } else { a.cmp(b) });
+        let newest = list.last().expect("listed").clone();
+        let folder = store.join(format!("{id}@{newest}")).join(platform());
+        match read(&folder) {
+            Ok(m) if m.id != id || m.version != newest => eprintln!("oscairn-ui: the app in {} is not {id} {newest}", folder.display()),
+            Ok(_) if out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) => eprintln!("oscairn-ui: the app {id} in {} is there already", folder.display()),
+            Ok(m) => out.push(Manifest { trial: list.len() > 1, ..m }),
+            Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", folder.display()),
+        }
+    }
+    out
+}
+
 /// Where apps are looked for: `OSCAIRN_APPS` when set (tests, a developer's folder), else `Apps/` beside this program,
 /// else `share/oscairn/apps` beside its `bin`, as hosts/common/AppManifest.cpp's `appsFolder`.
 pub fn folder() -> Option<PathBuf> {
@@ -225,9 +282,20 @@ impl Registry {
         Registry { apps: apps.map(find).unwrap_or_default(), defaults, file }
     }
 
-    /// As `load`, from where the shell finds them.
+    /// With the apps installed in `store` (see `installed`): one installed under an ID found in the folder too (an
+    /// update of a built-in app) is the one kept.
+    pub fn with_installed(mut self, store: Option<&Path>) -> Registry {
+        let mut apps = store.map(installed).unwrap_or_default();
+        apps.extend(self.apps.into_iter().filter(|m| !apps.iter().any(|i| i.id.eq_ignore_ascii_case(&m.id))).collect::<Vec<_>>());
+        apps.sort_by(|a, b| a.id.cmp(&b.id));
+        self.apps = apps;
+        self
+    }
+
+    /// As `load`, from where the shell finds them, with the apps installed in the data folder.
     pub fn found() -> Registry {
-        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref())
+        let store = crate::settings::data_dir().map(|d| d.join("Apps"));
+        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref()).with_installed(store.as_deref())
     }
 
     pub fn app(&self, id: &str) -> Option<&Manifest> {
@@ -315,6 +383,49 @@ mod tests {
         json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
             "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE, "name": "Add to setlist"}],
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
+    }
+
+    #[test]
+    fn versions_compare_as_the_engine_compares_them() {
+        for (a, b) in [("1.0.0", "1.0.1"), ("1.9", "1.10"), ("1.0", "1.0.1"), ("1.0.1", "1.0-beta"), ("1.0.a", "1.0.b"), ("01.2", "1.10")] {
+            assert!(older(a, b) && !older(b, a), "{a} < {b}");
+        }
+        assert!(!older("1.0", "1.0.0") && !older("1.0.0", "1.0"), "a missing part is 0");
+    }
+
+    /// The app store the engine fills (`Apps/<id>@<version>/<platform>/`, complete once `installed.json` is there): the
+    /// newest version is the app, a trial while an earlier one is kept; it takes the place of a built-in app of its ID.
+    /// Folders cut short, misnamed or naming another app are not apps.
+    #[test]
+    fn installed_apps_are_read_from_the_store_newest_first_and_take_a_built_in_apps_place() {
+        let root = temp("installed");
+        let store = root.join("Apps");
+        let version = |id: &str, v: &str, complete: bool| {
+            let mut m = setlist_app(id, "Gig");
+            m["appVersion"] = json!(v);
+            let dir = app(&store.join(format!("{id}@{v}")), &platform(), m);
+            if complete {
+                std::fs::write(dir.parent().unwrap().join("installed.json"), "{}").unwrap();
+            }
+        };
+        version("com.example.gig", "1.9.0", true);
+        assert!(!installed(&store)[0].trial, "one version: not on trial");
+        version("com.example.gig", "1.10.0", true);
+        version("com.example.gig", "2.0.0", false); // cut short: no installed.json
+        app(&store.join("com.example.liar@1.0.0"), &platform(), setlist_app("com.example.other", "Liar"));
+        std::fs::write(store.join("com.example.liar@1.0.0/installed.json"), "{}").unwrap();
+        app(&store.join("..@1.0.0"), &platform(), setlist_app("com.example.dots", "Dots"));
+        std::fs::write(store.join("..@1.0.0/installed.json"), "{}").unwrap();
+        let found = installed(&store);
+        assert_eq!(found.iter().map(|m| (m.id.as_str(), m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("com.example.gig", "1.10.0", true)]);
+        assert_eq!(found[0].folder, store.join("com.example.gig@1.10.0").join(platform()));
+        // Beside the built-in folder: the installed one is the app of its ID.
+        let builtin = root.join("builtin");
+        app(&builtin, "gig", setlist_app("com.example.gig", "Built-in Gig"));
+        app(&builtin, "other", setlist_app("com.example.second", "Second"));
+        let r = Registry::load(Some(&builtin), None).with_installed(Some(&store));
+        assert_eq!(r.apps.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [("com.example.gig", "Gig"), ("com.example.second", "Second")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What starts a process or makes a descriptor in two steps (macOS: made, then marked close-on-exec), each of which

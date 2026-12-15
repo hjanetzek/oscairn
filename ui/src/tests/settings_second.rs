@@ -380,6 +380,34 @@ fn a_used_package_names_what_uses_it_and_offers_its_unused_dependencies() {
     assert_eq!(labels(r.ui()), ALL[1..], "its dependency stays");
 }
 
+// A package carrying an app (RFC 0022, #156): after the first question, whether its data goes too; kept unless that is
+// the answer.
+#[test]
+fn removing_an_app_asks_whether_its_data_goes_too() {
+    for (answer, data) in [("Keep its data", false), ("Remove its data too", true)] {
+        let mut e = Fake::new();
+        let mut gig = package("com.example.gig-package", "Gig", "1.0.0", "package", "", &[]);
+        gig["parts"] = json!([{"kind": "app", "role": "required", "id": "com.example.gig", "version": "1.0.0", "name": "Gig", "platform": "macos-arm64"}]);
+        e.installed_packages = vec![gig];
+        let mut r = Rig::new("installed-app", None, e);
+        r.page(Id::Installed);
+        r.act(Action::Move { pane: None, by: 1 });
+        r.tool("Remove");
+        r.answer_notice("Remove");
+        let (title, message, choices) = r.notice.clone().unwrap();
+        assert_eq!(title, "Remove its data too?");
+        assert_eq!(message, "Gig keeps its settings and files in a folder of its own, which stays unless it is removed too.");
+        assert_eq!(choices, ["Keep its data", "Remove its data too", "Cancel"]);
+        assert!(r.e.called("packages.uninstall").is_empty(), "nothing removed before the answer");
+        r.answer_notice(answer);
+        let mut params = json!({"id": "com.example.gig-package"});
+        if data {
+            params["withData"] = json!(true);
+        }
+        assert_eq!(r.e.called("packages.uninstall"), [params], "{answer}");
+    }
+}
+
 // What `packages.uninstall` removed may show a moment longer: the lists are read again, soon, until it is gone, every
 // row faint meanwhile, and not at all after (P2).
 #[test]
