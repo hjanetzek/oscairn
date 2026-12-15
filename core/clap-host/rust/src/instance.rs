@@ -13,15 +13,36 @@ use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_clap_sys::*;
 use std::ffi::CString;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
-/// One plugin instance and its host, freed when dropped (rust_clap_free).
-pub struct Instance(H);
+/// One plugin instance and its host, freed when dropped (rust_clap_free); or a stand-in for one that is not here.
+pub struct Instance(H, Option<Box<StandIn>>);
+
 // SAFETY: the host's threads are its own to keep (clap_host.h): its main thread is the first to make a control call, the
 // audio thread the one calling process; an Instance moves to the thread that keeps it, as ClapHost's pointer does.
 unsafe impl Send for Instance {}
 // SAFETY: as above; each method is the rust_clap_* call it names, on the thread clap_host.h names for it.
 unsafe impl Sync for Instance {}
+
+/// A plugin that is not here (unavailable_plugin.h, RFC 0006): not installed, another version, or one that refused its
+/// saved state. It stands in its place with the saved identity, ports and parameters, so the Performance's wires and
+/// parts keep it; it plays silence and says why (failure); its saved state is kept byte for byte and written back.
+pub struct StandInPlugin {
+    pub descriptor: Descriptor,
+    pub inputs: Vec<Port>,
+    pub outputs: Vec<Port>,
+    pub note_inputs: u32,
+    pub note_outputs: u32,
+    pub parameters: Vec<Parameter>,
+    pub reason: String,
+}
+/// A stand-in's own: why it stands in, and the saved snapshot's files by relative path (control thread only).
+pub struct StandIn {
+    reason: String,
+    files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+}
+const STAND_IN_FILES: usize = 4096;
+const STAND_IN_BYTES: u64 = 512 << 20; // the saved state kept in memory, at most
 
 /// kick::clap::Statistics, the fields a worker hands on.
 #[derive(Clone, Copy, Default)]
@@ -42,6 +63,66 @@ impl Drop for Instance {
     }
 }
 
+impl StandIn {
+    /// The saved snapshot, kept as it was, every file; a parameter snapshot's values shown as they were saved.
+    fn load(&self, h: &Host, directory: &str) -> Result<(), Failure> {
+        let root = Path::new(directory);
+        let mut files = std::collections::BTreeMap::new();
+        let (mut bytes, mut folders) = (0u64, vec![root.to_path_buf()]);
+        while let Some(folder) = folders.pop() {
+            let entries = std::fs::read_dir(&folder).map_err(|e| state::fs_error("directory_iterator::directory_iterator", &e, &[&folder]))?;
+            for e in entries {
+                let path = e.map_err(|e| state::fs_error("directory_iterator::operator++", &e, &[&folder]))?.path();
+                let kind = std::fs::symlink_metadata(&path).map_err(|e| state::fs_error("symlink_status", &e, &[&path]))?.file_type();
+                if kind.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                if !kind.is_file() {
+                    return Err(Failure::runtime("Unsupported file in a plugin's saved state"));
+                }
+                if files.len() >= STAND_IN_FILES {
+                    return Err(Failure::runtime("Too many files in a plugin's saved state"));
+                }
+                let data = state::read(&path, STAND_IN_BYTES - bytes)?;
+                bytes += data.len() as u64;
+                let relative = path.strip_prefix(root).unwrap_or(&path).iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/");
+                files.insert(relative, data);
+            }
+        }
+        if let Some(snapshot) = files.get("snapshot") {
+            let text = String::from_utf8_lossy(snapshot);
+            let mut words = text.split_ascii_whitespace();
+            if words.next() == Some("parameters") && words.next().is_some_and(|v| v.parse::<u32>().is_ok()) {
+                // As an istream reads them: pairs until one does not read.
+                while let (Some(Ok(id)), Some(Ok(value))) = (words.next().map(str::parse::<u32>), words.next().map(str::parse::<f64>)) {
+                    if !value.is_finite() {
+                        break; // an istream reads no inf or nan
+                    }
+                    let i = param_index(h, id);
+                    if i < h.param_info.with(|v| v.len()) {
+                        h.param_values.with(|v| v[i].store(value.to_bits(), Relaxed));
+                    }
+                }
+            }
+        }
+        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = files;
+        Ok(())
+    }
+    /// The files kept, written back unchanged, in a bundle published at `directory`.
+    fn save(&self, directory: &str) -> Result<(), Failure> {
+        let bundle = Bundle::new(directory)?;
+        for (path, data) in self.files.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let to = bundle.temporary.join(path);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| state::fs_error("create_directories", &e, &[parent]))?;
+            }
+            state::write(&to, data)?;
+        }
+        bundle.publish()
+    }
+}
+
 impl Instance {
     /// oscairn::loadPlugin for a CLAP plugin in this process (rust_clap_new).
     pub fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<Instance, Failure> {
@@ -49,11 +130,33 @@ impl Instance {
             return Err(Failure::invalid("Plugin path and ID must not contain NUL bytes"));
         }
         let id = CString::new(id).unwrap_or_default();
-        crate::load_plugin(path.to_owned(), &id, rate, frames, offline, memory_room).map(Instance)
+        crate::load_plugin(path.to_owned(), &id, rate, frames, offline, memory_room).map(|h| Instance(h, None))
     }
     /// A native effect context made from this instance (rust_clap_effect_context).
     pub fn effect_context(&self) -> Result<Instance, Failure> {
-        more::effect_context(self.0).map(Instance)
+        more::effect_context(self.0).map(|h| Instance(h, None))
+    }
+    /// unavailablePlugin: a host with no plugin, holding the saved description.
+    pub fn stand_in(p: StandInPlugin) -> Instance {
+        let h = Host::create();
+        let mut parameters = p.parameters;
+        parameters.sort_by_key(|q| q.id); // param_index looks them up by ID
+        parameters.dedup_by_key(|q| q.id);
+        h.param_values.set(parameters.iter().map(|q| AtomicU64::new(q.default_value.to_bits())).collect());
+        h.param_info.set(parameters);
+        h.info.set(p.descriptor);
+        h.inputs.set(p.inputs);
+        h.outputs.set(p.outputs);
+        // SAFETY: plain old data, all zeros valid.
+        let port = |id| clap_sys::ext::note_ports::clap_note_port_info { id, ..unsafe { std::mem::zeroed() } };
+        h.note_inputs.set((0..p.note_inputs).map(port).collect());
+        h.note_outputs.set((0..p.note_outputs).map(port).collect());
+        h.sleeping.store(true, SeqCst);
+        Instance(h, Some(Box::new(StandIn { reason: p.reason, files: Default::default() })))
+    }
+    /// Why it plays nothing (PluginHost::failure): a stand-in's reason; empty for a plugin that loaded.
+    pub fn failure(&self) -> &str {
+        self.1.as_ref().map_or("", |s| &s.reason)
     }
     fn h(&self) -> H {
         self.0
@@ -130,10 +233,16 @@ impl Instance {
         service(self.0)
     }
     pub fn reset(&self) -> bool {
+        if self.1.is_some() {
+            return false; // PluginHost's: nothing reset
+        }
         host::reset(self.0);
         true
     }
     pub fn reconfigure(&self, rate: f64, frames: u32) -> Result<(), Failure> {
+        if self.1.is_some() {
+            return Ok(()); // nothing here plays
+        }
         let h = self.h();
         if reconfigure(h, rate, frames) {
             Ok(())
@@ -181,15 +290,34 @@ impl Instance {
         e.and_then(|e| e.resources).is_some_and(|f| p.call(f, (&mut r as *mut _,))).then_some(r)
     }
     pub fn parameter_text(&self, id: u32, value: f64) -> Vec<u8> {
+        if self.1.is_some() {
+            return general(value, 6).into_bytes(); // an ostream's default
+        }
         parameter_text(&self.0, id, value)
     }
     pub fn set_parameter(&self, id: u32, value: f64) -> bool {
+        if self.1.is_some() {
+            // Values a scene or control sets are kept, so they save as set.
+            let h = self.h();
+            let i = param_index(&h, id);
+            if i >= h.param_info.with(|v| v.len()) {
+                return false;
+            }
+            h.param_values.with(|v| v[i].store(value.to_bits(), Relaxed));
+            return true;
+        }
         set_parameter(&self.0, id, value)
     }
     pub fn parameter_gesture(&self, id: u32, begin: bool) -> bool {
+        if self.1.is_some() {
+            return true;
+        }
         parameter_gesture(&self.0, id, begin)
     }
     pub fn send_event(&self, e: &Event) -> bool {
+        if self.1.is_some() {
+            return false;
+        }
         enqueue(&self.0, e)
     }
     pub fn pop_output(&self) -> Option<Event> {
@@ -268,6 +396,9 @@ impl Instance {
     /// ClapHost::saveSnapshot over PluginHost::saveSnapshot: the whole state where the plugin saves one, else its writable
     /// parameters as text, in a bundle published at `directory`.
     pub fn save_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        if let Some(s) = &self.1 {
+            return s.save(directory);
+        }
         let capacity = self.sound_context_capacity();
         if capacity != 0 && !(exclusive_state(&self.0) && self.supports_state()) {
             return Err(Failure::runtime("Native engine has no complete sound-context snapshot interface"));
@@ -299,6 +430,9 @@ impl Instance {
     }
     /// PluginHost::loadSnapshot.
     pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        if let Some(s) = &self.1 {
+            return s.load(&self.0, directory);
+        }
         let data = state::read(&Path::new(directory).join("snapshot"), 2 * 1024 * 1024)?;
         let text = String::from_utf8_lossy(&data);
         let mut words = text.split_ascii_whitespace();
@@ -362,6 +496,19 @@ impl Instance {
         count: u32,
         transport: *const clap_event_transport,
     ) -> bool {
+        if self.1.is_some() {
+            // Silence, as unavailable_plugin.cpp plays.
+            for c in 0..no as usize {
+                // SAFETY: the caller's: no output channels, each null or of frames samples.
+                unsafe {
+                    let o = *outputs.add(c);
+                    if !o.is_null() {
+                        std::ptr::write_bytes(o, 0, frames as usize);
+                    }
+                }
+            }
+            return true;
+        }
         // SAFETY: the caller's.
         unsafe { host::process(self.0, inputs, ni, outputs, no, frames, events, count, transport) }
     }
@@ -405,7 +552,7 @@ impl Instance {
         }
     }
     pub fn asleep(&self) -> bool {
-        self.0.sleeping.load(SeqCst)
+        self.1.is_some() || self.0.sleeping.load(SeqCst) // a stand-in: silent, a change never waits on it
     }
     pub fn restful(&self) -> bool {
         restful(&self.0)
@@ -482,15 +629,22 @@ fn decode_part(s: &str) -> Result<String, Failure> {
 
 /// A double as an ostream at setprecision(17) writes it (printf's %.17g).
 pub fn precise(v: f64) -> String {
+    general(v, 17)
+}
+/// A double as printf's %.Pg writes it, P significant digits (an ostream at setprecision(P)).
+fn general(v: f64, p: usize) -> String {
+    if !v.is_finite() {
+        return cpp_to_string(v);
+    }
     if v == 0.0 {
         return if v.is_sign_negative() { "-0".into() } else { "0".into() };
     }
-    let e = format!("{v:.16e}"); // 17 significant digits, correctly rounded, as printf rounds
+    let e = format!("{v:.*e}", p - 1); // p significant digits, correctly rounded, as printf rounds
     let (mantissa, exponent) = e.split_once('e').unwrap_or((&e, "0"));
     let x: i32 = exponent.parse().unwrap_or(0);
     let trim = |s: String| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s };
-    if (-4..17).contains(&x) {
-        trim(format!("{v:.*}", (16 - x) as usize))
+    if (-4..p as i32).contains(&x) {
+        trim(format!("{v:.*}", (p as i32 - 1 - x) as usize))
     } else {
         format!("{}e{}{:02}", trim(mantissa.to_owned()), if x < 0 { '-' } else { '+' }, x.abs())
     }

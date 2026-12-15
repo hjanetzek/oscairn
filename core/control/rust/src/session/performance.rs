@@ -64,9 +64,26 @@ struct Digest {
     checked: Option<Instant>,
 }
 
+mod load;
+
 /// The Session's Performance state so far.
 #[derive(Default)]
 pub(super) struct State {
+    /// Where each node's instance opened from (loaded_): what another Performance may take over.
+    loaded: BTreeMap<u32, load::Loaded>,
+    /// The last Performance's nodes ringing out (leaving_), in the graph beside this one's.
+    pub(in crate::session) leaving: std::collections::BTreeSet<u32>,
+    /// Nodes edited in their plugin's own editor since they opened (edited_).
+    pub(in crate::session) edited: std::collections::BTreeSet<u32>,
+    /// Instances kept warm out of the graph (warm_), and when they were last serviced.
+    warm: Vec<load::Free>,
+    tended: Option<Instant>,
+    /// Outgoing sounds beside incoming ones, going once idle (retiringSounds_).
+    retiring: Vec<load::Retiring>,
+    /// A fresh load: every plugin read afresh (fresh_).
+    fresh: bool,
+    /// The builds add() was given in this process (addedBuilds), by canonical path.
+    added: std::collections::BTreeSet<PathBuf>,
     info: PerformanceInfo,
     /// The folder the open Performance's saved files are in (openRoot_), as given.
     open_root: Option<String>,
@@ -527,7 +544,8 @@ impl Session {
         let nodes_folder = bundle.temporary.join("nodes");
         std::fs::create_dir(&nodes_folder).map_err(|e| fs_error("create_directory", &e, &[&nodes_folder]).message)?;
         let mut keys: BTreeMap<u32, String> = BTreeMap::from([(GRAPH_INPUT, "input".to_owned()), (GRAPH_OUTPUT, "output".to_owned())]);
-        let ids: Vec<u32> = self.graph.nodes().map(|(id, _)| id).collect();
+        let leaving = &self.performance.leaving; // ringing out of the last Performance: not this one's
+        let ids: Vec<u32> = self.graph.nodes().map(|(id, _)| id).filter(|id| !leaving.contains(id)).collect();
         for (i, &id) in ids.iter().enumerate() {
             keys.insert(id, format!("node-{}", i + 1));
         }
@@ -559,8 +577,7 @@ impl Session {
                 assets.push(AssetRef { library, path, sha256 });
             }
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
-            // shortcut: no stand-ins yet, so every node's plugin loaded (failure() is empty).
-            self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, false);
+            self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
                 r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":true{},"sound":null}}"#,
                 quote(&k)?,
