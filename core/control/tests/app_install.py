@@ -88,6 +88,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     v2_short = app_package('v2-short', '2.0')
     v1_theirs = app_package('v1-theirs', key='other')
     device_name = app_package('device-name', app_id='nul.example')
+    with_system = app_package('with-system', permissions=('library', 'system'))
+    system_unknown = app_package('system-unknown', key='plugins', permissions=('library', 'system'))
+    network_unsigned = app_package('network-unsigned', signed=False, permissions=('network',))
 
     p = None
     home = None
@@ -246,6 +249,21 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check(sorted(f.name for f in (home / 'Apps').iterdir()) == ['com.example.gig@1.0.0'], 'the store keeps only what its records name: ' + json.dumps(sorted(f.name for f in (home / 'Apps').iterdir())))
         # An ID that is a device name on Windows is refused.
         refused(device_name, 'Windows', 'an app ID that names a Windows device is refused')
+
+        # Sensitive permissions (system, network, background), until the install prompt can ask (#710): only an app signed by
+        # a key trusted for apps, asked for by the trusted client (the shell's own connection), never by an app.
+        start()
+        refused(system_unknown, 'the system permission', 'an app of an unknown key asking for system is refused, accepted or not', accept=True)
+        refused(network_unsigned, 'the network permission', 'an unsigned app asking for network is refused', accept=True)
+        check(versions() == [], 'nothing installed for them')
+        p.stdin.write(f'!install-for-app {with_system}\n')  # asked for by an app, not the trusted client
+        p.stdin.flush()
+        error = json.loads(p.stdout.readline()).get('error', 'installed, not refused')
+        check('the system permission' in error, 'an app asking for system is refused when an app asks to install it: ' + error)
+        check(versions() == [], 'nothing installed for an app')
+        start()
+        install(with_system)
+        check(versions() == ['com.example.gig@1.0.0'], 'signed by a key trusted for apps and asked for by the trusted client, it installs')
 
         # Asks: a key trusted for plugins only is unknown for apps, as no signature is; with the user's yes it goes in.
         for olib, status in ((by_plugins_key, 'unknown'), (unsigned, 'unsigned')):

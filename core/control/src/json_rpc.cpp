@@ -1258,6 +1258,8 @@ namespace oscairn
                         return "{\"id\":"+quote(a.id)+",\"name\":"+quote(a.name)+",\"kind\":"+quote(a.kind)+",\"items\":"+join(items)+",\"code\":"+code(a.code)+",\"signer\":"+signer(a.signer)+
                                ",\"license\":"+quote(a.license)+",\"source\":"+source+",\"format\":"+std::to_string(a.format)+",\"release\":"+quote(a.release)+",\"parts\":"+partsJson(a.parts)+'}';
                     }
+                    c.installRequest(!client.permissions()); // an app's connection is restricted; the shell's own is not
+                    struct Reset { Control& c; ~Reset() { c.installRequest(true); } } reset{c};
                     const auto r=c.installArchive(file,member(p,"asLibrary") && boolean(member(p,"asLibrary")),chosen,member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),optionalOf(p));
                     std::vector<std::string> notes;
                     for(const auto& n:r.notes)notes.push_back(quote(n));
@@ -1428,6 +1430,8 @@ namespace oscairn
                 const bool install=method=="packages.install";
                 if(install)fields(p,{"source","id","version","acceptUnsignedCode","replace","optional"});else fields(p,{"source"});
                 const auto source=std::string(string(member(p,"source")));
+                c.installRequest(!client.permissions());
+                struct Reset { Control& c; ~Reset() { c.installRequest(true); } } reset{c};
                 try{
                     const auto job=install?c.installFromRepository(source,std::string(string(member(p,"id"))),member(p,"version")?std::string(string(member(p,"version"))):std::string(),
                                                                    member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),member(p,"replace") && boolean(member(p,"replace")),optionalOf(p))

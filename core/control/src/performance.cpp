@@ -2989,7 +2989,7 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
         try{
             if(const auto why=revokedFile(p);!why.empty())throw std::runtime_error(why);
             auto staged=stageParts(p,into,false);
-            out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string());
+            out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string(),installTrusted_);
         }catch(...){std::error_code e;fs::remove_all(into,e);throw;}
         std::error_code e;fs::remove_all(into,e);
         return out;
@@ -3553,7 +3553,7 @@ void Session::ownerKept(const std::string& kind,const std::string& id,const std:
         writeAtomically(file,signer+'\n'+here+'\n');}
 }
 
-Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs) {
+Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs,bool trustedRequest) {
     settleApps();
     Installed out;
     std::vector<Recorded> records;
@@ -3625,6 +3625,11 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
                 if(!std::count(asked.begin(),asked.end(),name))asked.push_back(name);
             }
         }
+        // A sensitive permission (RFC 0022: system, network, background, each asked one by one) goes, until the install
+        // prompt can ask (#710), only to an app signed by a key trusted for apps that the trusted client asked to install.
+        for(const auto* sensitive:{"system","network","background"})
+            if(std::count(asked.begin(),asked.end(),sensitive) && (s.status!="trusted" || !trustedRequest))
+                refuse(what+" asks for the "+sensitive+" permission, which is granted for now only to an app signed by a key trusted for apps and installed from the device's own settings (#710)");
         const auto key=s.status=="unsigned"?std::string():s.publicKey;
         const auto versions=appVersions(part.id);
         if(std::count(versions.begin(),versions.end(),part.version)){

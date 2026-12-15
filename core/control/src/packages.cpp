@@ -336,6 +336,7 @@ struct Session::PackageWork {
     struct Staged4 { Package4 package; StagedParts staged; fs::path into; std::vector<std::string> optional; };
     std::vector<Staged4> parts;
     bool acceptUnsignedCode=false;
+    bool trustedRequest=true; // asked for by the shell's trusted client, not an app (installRequest)
     bool replace=false;      // the user chose the repository's build over a different one installed
     std::string source;      // the repository's address, recorded with what it installs
     std::atomic<bool> cancel=false; // set when the session goes: a download stops
@@ -488,7 +489,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
     if(id.empty())throw std::invalid_argument("which package?");
     std::vector<std::string> trusted,revoked;keys(trustedKeys(),trusted,revoked);
     auto work=std::make_shared<PackageWork>();
-    work->id=work->job.id=++packageJobs_;work->job.state="running";work->acceptUnsignedCode=acceptUnsignedCode;work->replace=replace;work->source=addressOf(source);
+    work->id=work->job.id=++packageJobs_;work->job.state="running";work->acceptUnsignedCode=acceptUnsignedCode;work->trustedRequest=installTrusted_;work->replace=replace;work->source=addressOf(source);
     auto* w=work.get();
     packageWork_.reset();
     const auto assetRoot=assets_.root(); // read on the control thread; the job stages asset libraries with its own Store
@@ -750,13 +751,13 @@ Control::PackageJob Session::packageJob(uint64_t id){
             // Packages with parts (RFC 0050): the package's code judged before anything goes in, then each package it
             // needs, then the package, each part by its own rule, each recorded with its parts and the optional ones chosen.
             auto& top=parts.back();
-            try{installParts(top.package,top.staged,true,{},top.optional,w.acceptUnsignedCode,true,w.replace);}
+            try{installParts(top.package,top.staged,true,{},top.optional,w.acceptUnsignedCode,true,w.replace,std::nullopt,w.trustedRequest);}
             catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.installed.code=e.code;}
             catch(const std::exception& e){done.state="failed";done.error=e.what();}
             for(auto& x:parts){
                 if(done.state!="failed")try{
                     const bool dependency=&x!=&parts.back();
-                    const auto installed=installParts(x.package,x.staged,true,{},x.optional,w.acceptUnsignedCode,false,w.replace && !dependency,w.source);
+                    const auto installed=installParts(x.package,x.staged,true,{},x.optional,w.acceptUnsignedCode,false,w.replace && !dependency,w.source,w.trustedRequest);
                     if(dependency)done.installed.dependencies.push_back({x.package.id,x.package.release});
                     done.installed.added+=installed.added;done.installed.skipped+=installed.skipped;
                     done.installed.notes.insert(done.installed.notes.end(),installed.notes.begin(),installed.notes.end());

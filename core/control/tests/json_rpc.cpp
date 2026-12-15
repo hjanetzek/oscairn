@@ -202,6 +202,18 @@ int main( int argc, char** argv )
                 for( uint32_t i = 0; i < blocks; ++i ) { f.render(); f.session.service(); }
                 std::cout << "{}\n";
             }
+            else if( line.starts_with("!install-for-app ") )
+            {
+                // An archive installed as an app's request would be (json_rpc.cpp: installRequest(false)), unsigned code
+                // accepted: what it refuses, or {} once installed. An app's own connection takes no file path at all.
+                std::string error;
+                f.session.installRequest(false);
+                try { f.session.installArchive(line.substr(17), true, {}, true); } catch( const std::exception& e ) { error = e.what(); }
+                f.session.installRequest(true);
+                std::string quoted;
+                for( const char ch : error ) { if( ch == '"' || ch == '\\' ) quoted += '\\'; if( static_cast<unsigned char>(ch) >= 0x20 ) quoted += ch; }
+                std::cout << (error.empty() ? std::string("{}") : "{\"error\":\"" + quoted + "\"}") << '\n';
+            }
             else if( line.starts_with("!poll ") )
             {
                 const auto events = f.rpc.notifications(std::stoull(line.substr(6)));

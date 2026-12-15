@@ -734,6 +734,10 @@ namespace oscairn
         // An app's data folder kept after its removal, removed with the record of whose it was (apps.removeData): refused
         // while the app is installed or runs. Until then the data is its publisher's, and no other key's app of that ID installs.
         virtual void removeAppData(const std::string& app) = 0;
+        // Who asks for the installs that follow (library.install, packages.install): the shell's own trusted client
+        // (true, the default) or an app's connection. Until the install prompt can ask (#710), an app asking for a
+        // sensitive permission installs only when signed by a key trusted for apps and asked for by the trusted client.
+        virtual void installRequest(bool trusted) = 0;
         // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
         virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a
