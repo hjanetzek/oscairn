@@ -26,6 +26,8 @@ impl App {
         }
         if let Some((title, message, choices)) = self.library.take_notice() {
             self.open_notice(Screen::Library, &title, &message, &choices.iter().map(String::as_str).collect::<Vec<_>>());
+            let warning = self.library.take_notice_warning();
+            self.notice_warning(&warning);
         }
         if self.screen == Screen::Library {
             self.show_bar();
@@ -66,6 +68,13 @@ impl App {
     pub(super) fn open_notice(&mut self, screen: Screen, title: &str, message: &str, choices: &[&str]) {
         if let Some(ui) = self.ui() {
             self.question = Some((screen, notice::Notice::open(&ui, title, message, choices)));
+        }
+    }
+
+    /// The open notice's warning, marked apart from its message (empty: none).
+    pub(super) fn notice_warning(&self, warning: &str) {
+        if let Some(ui) = self.ui() {
+            notice::Notice::warn(&ui, warning);
         }
     }
 

@@ -176,7 +176,8 @@ fn an_app_from_a_package_is_installed_started_updated_and_removed() {
     let (v1, v2, v3) = (package("1.0.0", &answering("1.0.0")), package("2.0.0", "#!/bin/sh\nexit 3\n"), package("3.0.0", &answering("3.0.0")));
     let data = engine.home.join("data");
     let store = data.join("Apps");
-    let install = |olib: &Path| engine.call("library.install", json!({"file": olib, "asLibrary": true}));
+    // As the install prompt sends it once the person has said yes (#710).
+    let install = |olib: &Path| engine.call("library.install", json!({"file": olib, "asLibrary": true, "grant": {"com.example.gig": ["library"]}}));
     let versions = || -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&store).map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect()).unwrap_or_default();
         v.sort();
@@ -251,6 +252,133 @@ fn an_app_from_a_package_is_installed_started_updated_and_removed() {
 }
 
 /// Sends `line` to `to` with `fd` riding on it (SCM_RIGHTS), as the engine sends an apps.connect reply.
+/// The Library's install of an archive against the real engine, as a person does it (#710): an app's first install and an
+/// update asking for more wait for the install prompt, and only the person's yes, sent as `grant`, puts them in, the yes
+/// recorded with what was granted; declining installs nothing.
+#[test]
+fn the_install_prompt_holds_an_apps_install_and_its_wider_update_until_the_person_says_yes() {
+    use super::library::{footer, labels, rows};
+    let name = "the_install_prompt_holds_an_apps_install_and_its_wider_update_until_the_person_says_yes";
+    let Some(sign) = std::env::var_os("OSCAIRN_SIGN").filter(|s| !s.is_empty()).map(std::path::PathBuf::from) else {
+        eprintln!("{name}: skipped, OSCAIRN_SIGN is not set");
+        return;
+    };
+    let Some(engine) = RealEngine::start("apps-prompt", &[]) else {
+        eprintln!("{name}: skipped, OSCAIRN_ENGINE is not set");
+        return;
+    };
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(&sign).args(args).output().unwrap();
+        assert!(out.status.success(), "oscairn-sign {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let root = engine.home.join("packages");
+    std::fs::create_dir_all(&root).unwrap();
+    let key = root.join("publisher.key");
+    std::fs::write(&key, format!("oscairn-key-1\n{}\n", "6b".repeat(32))).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(root.join("probe"), "probe").unwrap();
+    run(&["file".as_ref(), key.as_os_str(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]);
+    let public = run(&["verify-file".as_ref(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]).split_whitespace().nth(2).unwrap().to_string();
+    engine.call("trust.set", json!({"key": public, "name": "Example", "scope": ["apps"]}));
+    let package = |version: &str, permissions: &[&str]| {
+        let folder = root.join(version);
+        app(&folder, "Gig", "com.example.gig", &[SEND_PERFORMANCE], GIG);
+        let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("Gig/app.json")).unwrap()).unwrap();
+        manifest["appVersion"] = json!(version);
+        manifest["permissions"] = json!(permissions);
+        std::fs::write(folder.join("Gig/app.json"), manifest.to_string()).unwrap();
+        run(&["app".as_ref(), key.as_os_str(), platform().as_ref(), folder.join("Gig").as_os_str()]);
+        let olib = root.join(format!("gig-{version}.olib"));
+        let spec = format!("{}={}", platform(), folder.join("Gig").display());
+        let args = ["package", "--key", key.to_str().unwrap(), "--id", "com.example.gig-package", "--name", "Gig", "--release", version, "--license", "MIT", "--app", &spec, olib.to_str().unwrap()];
+        run(&args.map(std::ffi::OsStr::new));
+    };
+    package("1.0.0", &["library"]);
+    package("2.0.0", &["library", "system"]);
+    let store = engine.home.join("data/Apps");
+    let versions = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&store).map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let record = |version: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(store.join(format!("com.example.gig@{version}/installed.json"))).unwrap()).unwrap() };
+
+    // The Library, its requests answered by the real engine.
+    let s = Screen::new();
+    let mut c = crate::library::Screen::new(&s.ui);
+    c.open();
+    c.shown();
+    let serve = |c: &mut crate::library::Screen| {
+        for _ in 0..50 {
+            let outs = std::mem::take(&mut c.out);
+            if outs.is_empty() {
+                return;
+            }
+            for send in outs {
+                let result = engine.try_call(send.method, send.params.clone()).map_err(|e| crate::client::Error { code: e["code"].as_i64().unwrap_or(0), message: e["message"].as_str().unwrap_or_default().into(), data: e["data"].clone() });
+                c.reply(send.request, result);
+            }
+        }
+    };
+    let press = |c: &mut crate::library::Screen, label: &str| {
+        let target = labels(&s.ui).iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} in {:?}", labels(&s.ui)));
+        let now = rows(&s.ui).iter().position(|x| x.cursor).map_or_else(|| { c.act(Action::Move { pane: None, by: 1 }); 0 }, |at| at as i32);
+        if target as i32 != now {
+            c.act(Action::Move { pane: None, by: target as i32 - now });
+        }
+        c.act(Action::Confirm(None));
+        serve(c);
+    };
+    // Install..., File, the archive, Install: the engine refuses it until the person has answered the prompt.
+    let install = |c: &mut crate::library::Screen, file: &str| -> (String, String, Vec<String>) {
+        serve(c);
+        c.set_files_dir(root.clone());
+        let at = c.bar_tools().iter().position(|t| t.label.starts_with("Install")).unwrap();
+        c.tool(at);
+        c.take_menu().expect("the Install menu");
+        c.chosen(2);
+        serve(c);
+        press(c, file);
+        press(c, "Install");
+        c.take_notice().unwrap_or_else(|| panic!("the install prompt; said {:?}; the engine's log:\n{}", footer(&s.ui), engine.log()))
+    };
+
+    // Declined: nothing installed.
+    let (title, message, choices) = install(&mut c, "gig-1.0.0.olib");
+    assert_eq!((title.as_str(), choices[0].as_str()), ("Install Gig?", "Install"));
+    assert!(message.contains("Signed by Example") && message.contains("a key you trust") && message.contains("• Library: read and change your library"), "{message}");
+    assert_eq!(c.take_notice_warning(), "");
+    c.noticed(Some(1));
+    serve(&mut c);
+    assert_eq!((versions(), footer(&s.ui).0), (vec![], "Nothing installed.".to_string()), "declined, nothing installed");
+    // Confirmed: installed with what it asked for, the yes recorded with the grant.
+    install(&mut c, "gig-1.0.0.olib");
+    c.noticed(Some(0));
+    serve(&mut c);
+    assert_eq!(versions(), ["com.example.gig@1.0.0"], "said {:?}", footer(&s.ui));
+    let first = record("1.0.0");
+    assert!(first["permissions"] == json!(["library"]) && first["confirmed"].as_u64().unwrap() > 1_700_000_000, "{first}");
+    // An update asking for System: the prompt says what it adds and what it keeps, then asks System alone.
+    let (title, message, choices) = install(&mut c, "gig-2.0.0.olib");
+    assert_eq!((title.as_str(), choices[0].as_str()), ("Update Gig to 2.0.0?", "Update"));
+    assert!(message.contains("This version also asks to:\n• System: ") && message.contains("It can already:\n• Library"), "{message}");
+    c.noticed(Some(0));
+    serve(&mut c);
+    let (title, _, _) = c.take_notice().expect("System asked alone");
+    assert_eq!(title, "Allow System for Gig?");
+    assert_eq!(versions(), ["com.example.gig@1.0.0"], "nothing between the pages");
+    c.noticed(Some(0));
+    serve(&mut c);
+    assert_eq!(versions(), ["com.example.gig@1.0.0", "com.example.gig@2.0.0"], "said {:?}", footer(&s.ui));
+    assert_eq!(record("2.0.0")["permissions"], json!(["library", "system"]));
+    let part = engine.call("packages.installed", json!({}))["packages"].as_array().unwrap().iter().find(|p| p["id"] == "com.example.gig-package").cloned().unwrap();
+    assert_eq!(part["parts"][0]["version"], "2.0.0", "{part}");
+}
+
 fn send_with_fd(to: &std::os::unix::net::UnixStream, line: &str, fd: std::os::fd::RawFd) {
     use std::os::fd::AsRawFd;
     let mut control = [0u64; 4];

@@ -44,9 +44,12 @@ publisher's key and handed to no other; an update goes in beside the version her
 next start, keeping it once it has run 5 s (`apps.started`) and going back to the version before it when it fails
 first (`apps.failed`); removal is refused while the app runs and keeps `AppData/<id>/` unless asked
 ([control protocol](../control-protocol.md#libraries), "Apps in packages"). Checked by `control-app-install` and, end
-to end with the host and the real engine, by `ui-rust`'s `apps_host`. Not yet: the install prompt listing the
-permissions in plain words (below, [Permissions](#permissions)); the Library's install question shows the app's
-signer as it does a plugin build's. [What an app is](#what-an-app-is) was decided 2026-11-06: native
+to end with the host and the real engine, by `ui-rust`'s `apps_host`. The install prompt is built (2026-12-15, #710):
+a first install, and an update asking for more, wait for the person's yes to every permission the app asks for, which
+only the trusted client sends (`grant`); the Rust UI shows the app, its publisher and whether its key is trusted, and
+each permission in plain words, then asks `system`, `network` and `background` one by one ([control
+protocol](../control-protocol.md#libraries), "Apps in packages"). Not yet: the Library's install question shows the
+app's signer as it does a plugin build's. [What an app is](#what-an-app-is) was decided 2026-11-06: native
 programs in their own processes, contained like plugin workers; the build order below follows
 from it. Builds on the separation of apps from the sound
 engine ([architecture](../architecture.md#two-kinds-of-thing-plugins-and-the-ui)), the

@@ -366,3 +366,53 @@ fn a_long_message_scrolls_with_the_choices() {
     n.act(crate::nav::Action::End(1));
     assert_eq!(n.act(crate::nav::Action::Confirm(None)), crate::notice::Outcome::Choose(2), "a press on the last choice chooses it");
 }
+
+// The install prompt (#710) is a notice: calm for a trusted publisher (nothing in the danger color), an unknown publisher
+// marked in it apart from the message; the dial reaches its choices and a press answers. Pictured at the FANTOM-07's
+// size and scale and in a desktop window: target/screens/apps-prompt-*.png.
+#[test]
+fn the_install_prompt_is_calm_and_marks_an_unknown_publisher() {
+    use crate::apps::prompt::{Answer, Prompt};
+    let app = |status: &str, asks: &[&str], granted: Option<&[&str]>| {
+        json!([{"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "2.0.0", "status": status, "key": if status == "unsigned" { "" } else { "0123456789abcdef" }, "keyName": "Example Audio", "permissions": asks, "granted": granted}])
+    };
+    let danger = |s: &Screen| {
+        let d = s.ui.global::<ThemeGlobal>().get_danger();
+        s.pixels.iter().filter(|p| p.r.abs_diff(d.red()) < 8 && p.g.abs_diff(d.green()) < 8 && p.b.abs_diff(d.blue()) < 8).count()
+    };
+    let show = |s: &mut Screen, prompt: &Prompt| {
+        let page = prompt.page();
+        let choices: Vec<&str> = page.choices.iter().map(String::as_str).collect();
+        let n = Notice::open(&s.ui, &page.title, &page.message, &choices);
+        Notice::warn(&s.ui, &page.warning);
+        s.frame();
+        s.frame();
+        n
+    };
+    for (w, h, scale, size) in [(1280, 720, 1.55, "fantom"), (1600, 1000, 1.0, "desktop")] {
+        let mut s = Screen::sized(w, h);
+        s.set_scale(scale);
+        let pages = [
+            ("first", app("trusted", &["play", "library", "system"], None), 0),
+            ("unknown", app("unknown", &["play", "midi"], None), 0),
+            ("unsigned", app("unsigned", &["library"], None), 0),
+            ("update", app("trusted", &["library", "network"], Some(&["library"])), 0),
+            ("system", app("trusted", &["play", "library", "system"], None), 1),
+        ];
+        for (name, code, at) in pages {
+            let mut prompt = Prompt::from_code(&code).unwrap();
+            for _ in 0..at {
+                assert!(matches!(prompt.answer(Some(0)), Answer::Next(_)));
+            }
+            let mut n = show(&mut s, &prompt);
+            // Without touch: the dial lands on the first choice, a press answers it.
+            n.act(crate::nav::Action::Move { pane: None, by: 1 });
+            s.frame();
+            assert_eq!(s.ui.global::<NoticeState>().get_cursor(), 0, "{name}: the dial reaches the first choice");
+            let marked = danger(&s) > 0;
+            assert_eq!(marked, name == "unknown" || name == "unsigned", "{name} at {size}: the danger color only for an unknown publisher");
+            png(&s, &format!("apps-prompt-{name}-{size}"));
+            assert_eq!(n.act(crate::nav::Action::Confirm(None)), crate::notice::Outcome::Choose(0), "{name}: a press answers");
+        }
+    }
+}

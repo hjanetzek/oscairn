@@ -326,7 +326,7 @@ bool deviceName(const std::string& id){
 }
 // The permissions an app may be granted: json_rpc.cpp's permissionNames.
 const std::set<std::string> appPermissions{"play","edit","library","system","controls","midi","audio","background","network","files"};
-struct AppRecord { bool read=false; std::string listing,name,key; uint64_t installed=0; std::vector<std::string> permissions; };
+struct AppRecord { bool read=false; std::string listing,name,key; uint64_t installed=0,confirmed=0; std::vector<std::string> permissions; };
 AppRecord appRecord(const std::string& id,const std::string& version){
     AppRecord out;
     try{
@@ -335,6 +335,7 @@ AppRecord appRecord(const std::string& id,const std::string& version){
         out.listing=text(field(doc.get(),"listing"));out.name=text(field(doc.get(),"name"));out.installed=uint64_t(number(field(doc.get(),"installed")));
         out.key=text(field(doc.get(),"key"));
         for(auto k:array(field(doc.get(),"permissions"),64))out.permissions.push_back(text(k));
+        if(const auto c=field(doc.get(),"confirmed"))out.confirmed=uint64_t(number(c));
         out.read=true;
     }catch(const std::exception&){} // unreadable: read stays false, and the caller refuses (an update is held to nothing it cannot read)
     return out;
@@ -2989,7 +2990,7 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
         try{
             if(const auto why=revokedFile(p);!why.empty())throw std::runtime_error(why);
             auto staged=stageParts(p,into,false);
-            out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string());
+            out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string(),appConsent_);
         }catch(...){std::error_code e;fs::remove_all(into,e);throw;}
         std::error_code e;fs::remove_all(into,e);
         return out;
@@ -3553,7 +3554,7 @@ void Session::ownerKept(const std::string& kind,const std::string& id,const std:
         writeAtomically(file,signer+'\n'+here+'\n');}
 }
 
-Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs) {
+Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs,const std::map<std::string,std::vector<std::string>>& consent) {
     settleApps();
     Installed out;
     std::vector<Recorded> records;
@@ -3602,9 +3603,12 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     // Apps (RFC 0022, "Packaging"): this device's build of each, judged against the keys trusted for apps; a revoked key's
     // never goes in. A version here already is left as it is (one version, one set of files). An update is held to the one
     // key its newest version here was installed by, which must still be trusted for apps (another key that co-signed a
-    // copy counts for nothing), never older or equal in value under another name, and asks for no permission that version
-    // was not granted (no prompt asks yet, #710). A first install takes no data another publisher's app left.
-    struct AppInstall { size_t part; Signer signer; std::string key; std::vector<std::string> permissions; };
+    // copy counts for nothing), and never older or equal in value under another name. A first install takes no data another
+    // publisher's app left. What it may do is the person's to confirm (#710): a first install, and an update asking for a
+    // permission the version here was not granted, go in only with every permission it asks for in `consent`, which only
+    // the trusted client gives (json_rpc.cpp); the time of that yes is recorded with the grant.
+    struct AppInstall { size_t part; Signer signer; std::string key; std::vector<std::string> permissions; uint64_t confirmed; };
+    std::string unconfirmed; // the apps that wait for the person's yes
     std::vector<AppInstall> appsToInstall;
     std::map<std::string,std::vector<std::string>> appGrants; // what the record says each app is granted
     for(size_t n=0;n<p.parts.size();++n){
@@ -3627,6 +3631,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
         }
         const auto key=s.status=="unsigned"?std::string():s.publicKey;
         const auto versions=appVersions(part.id);
+        std::optional<std::vector<std::string>> granted; // the newest version's here, for an update
+        uint64_t confirmed=0;
         if(std::count(versions.begin(),versions.end(),part.version)){
             const auto here=appRecord(part.id,part.version);
             if(!here.read)refuse("the record of "+what+" here cannot be read; remove it and install it again");
@@ -3646,9 +3652,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             auto pinned=judge("app",{*by});
             if(pinned.status!="trusted")refuse(what+" is signed by the key that installed it, which is not trusted for apps here");
             pinned.name=s.name;pinned.version=s.version;pinned.platform=s.platform;s=pinned;
-            std::string more;
-            for(const auto& x:asked)if(!std::count(here.permissions.begin(),here.permissions.end(),x))more+=(more.empty()?"":", ")+x;
-            if(!more.empty())refuse(what+" asks for more permissions than the "+newest+" here: "+more+"; an update asking for more waits until you can confirm them");
+            granted=here.permissions;confirmed=here.confirmed;
         }else{
             bool read=true;
             const auto owner=dataOwner(part.id,read);
@@ -3657,8 +3661,17 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(!read || (owner && (owner->first!=part.id || owner->second!=key)) || (!owner && data))
                 refuse("there is kept data of the app "+(owner?owner->first:part.id)+" here that is not this publisher's; remove that data first (apps.removeData)");
         }
+        // Confirmed: every permission it asks for is in the person's yes. Needed for a first install and for an update asking more.
+        const auto yes=consent.find(part.id);
+        const bool asksMore=!granted || std::any_of(asked.begin(),asked.end(),[&](const auto& x){return !std::count(granted->begin(),granted->end(),x);});
+        if(asksMore){
+            if(yes!=consent.end() && std::all_of(asked.begin(),asked.end(),[&](const auto& x){return std::count(yes->second.begin(),yes->second.end(),x)>0;}))
+                confirmed=uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+            else unconfirmed+=(unconfirmed.empty()?"":", ")+part.name+" "+part.version;
+        }
+        s.id=part.id;s.permissions=asked;s.granted=granted;
         appGrants[part.id]=asked;
-        appsToInstall.push_back({n,s,key,asked});
+        appsToInstall.push_back({n,s,key,asked,confirmed});
     }
     const bool unknownApp=std::any_of(appsToInstall.begin(),appsToInstall.end(),[](const auto& a){return a.signer.status!="trusted";});
     // Its code is judged before anything goes in (RFC 0006): unknown code refuses the whole package. With an app of an unknown
@@ -3666,6 +3679,11 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     const auto decided=out.notes;
     if(staged.plugins)add(installUnpacked(staged.plugins->package,staged.plugins->into,false,{},acceptUnsignedCode || unknownApp,false,true,false,replace));
     for(const auto& a:appsToInstall)out.code.push_back(a.signer);
+    // An app waiting for the person's yes asks for it first, unless builds of an unknown source wait for theirs: the prompt
+    // marks an app's unknown publisher itself, so its yes is the yes to that app's code too (the client sends both).
+    const bool unknownBuild=std::any_of(out.code.begin(),out.code.end(),[](const auto& s){return s.kind!="app" && (s.status=="unsigned" || s.status=="unknown");});
+    if(!unconfirmed.empty() && (acceptUnsignedCode || !unknownBuild))
+        throw CodeRefused("the app "+unconfirmed+" waits for you to confirm what it may do; install it from the install prompt",out.code);
     if(unknownApp && !acceptUnsignedCode){
         std::string unknown;
         for(const auto& s:out.code)if(s.status=="unsigned" || s.status=="unknown")
@@ -3767,7 +3785,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             }
             std::string granted;for(const auto& x:app.permissions)granted+=(granted.empty()?"":",")+quote(x);
             writeAtomically(folder/"installed.json","{\"listing\":"+quote(part.listing)+",\"name\":"+quote(part.name)+",\"installed\":"+std::to_string(part.installed)+
-                                                ",\"key\":"+quote(app.key)+",\"permissions\":["+granted+"]}\n");
+                                                ",\"key\":"+quote(app.key)+",\"permissions\":["+granted+"],\"confirmed\":"+std::to_string(app.confirmed)+"}\n");
             appWritable(folder,false); // the version whole, its record too
             std::error_code e;
             if(!fs::exists(ownerFile(part.id),e)){

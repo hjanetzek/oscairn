@@ -363,7 +363,7 @@ fn meters_are_a_bar_per_channel_and_a_refusal_is_said() {
     assert_eq!(peaks(&s.ui, 2), [0.0], "no meter for it now");
     m.meters(&json!({"meters": []}));
     assert_eq!(peaks(&s.ui, 0), [0.0]);
-    assert!(m.reply(crate::mixer::Request::Edit, Err(crate::client::Error { code: -32000, message: "no".into() })));
+    assert!(m.reply(crate::mixer::Request::Edit, Err(crate::client::Error { code: -32000, message: "no".into(), data: Default::default() })));
     assert_eq!(s.ui.global::<MixerState>().get_message().as_str(), "The engine refused: no");
     m.status(&json!({"failures": [{"node": 1, "name": "Rhodes", "reason": "gone"}]}));
     assert_eq!(s.ui.global::<MixerState>().get_message().as_str(), "The engine refused: no", "the refusal first");

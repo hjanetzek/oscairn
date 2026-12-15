@@ -77,6 +77,8 @@ impl App {
         }
         if let Some((title, message, choices)) = self.settings.take_notice() {
             self.open_notice(Screen::Settings, &title, &message, &choices.iter().map(String::as_str).collect::<Vec<_>>());
+            let warning = self.settings.take_notice_warning();
+            self.notice_warning(&warning);
         }
         if self.screen == Screen::Settings {
             self.show_bar();

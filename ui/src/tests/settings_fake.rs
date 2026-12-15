@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 const BUSY: i64 = -32009;
 
 fn refused(code: i64, message: &str) -> Error {
-    Error { code, message: message.into() }
+    Error { code, message: message.into(), data: Default::default() }
 }
 
 /// The memory a capture buffer's rings cost in bytes, as the real engine answers (recorder.cpp
@@ -105,7 +105,7 @@ enum JobKind {
     /// A listing of `source`.
     List { source: String, polls: u32 },
     /// An install of `id@version`: what its done job answers, and the `packages.installed` record added on success.
-    Install { source: String, id: String, version: String, accept: bool, polls: u32, installed: Value, record: Value },
+    Install { source: String, id: String, version: String, accept: bool, grant: Value, polls: u32, installed: Value, record: Value },
 }
 
 pub struct Settings {
@@ -444,14 +444,14 @@ impl Settings {
                 self.fields(p, &["source"])?;
                 let source = p.get("source").and_then(Value::as_str).ok_or_else(|| refused(-32602, "Expected a string"))?.to_string();
                 if self.job_running() {
-                    return Err(Error { code: -32007, message: "a package job is running; wait for it to finish".into() });
+                    return Err(Error { code: -32007, message: "a package job is running; wait for it to finish".into(), data: Default::default() });
                 }
                 let id = self.jobs.len() as u64 + 1;
                 self.jobs.push((id, JobKind::List { source, polls: 0 }));
                 Ok(json!({"job": id}))
             }
             "packages.install" => {
-                self.fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace"])?;
+                self.fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace", "grant"])?;
                 let source = p.get("source").and_then(Value::as_str).ok_or_else(|| refused(-32602, "Expected a string"))?.to_string();
                 let id = p.get("id").and_then(Value::as_str).ok_or_else(|| refused(-32602, "Expected a string"))?.to_string();
                 let version = p.get("version").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -462,7 +462,8 @@ impl Settings {
                 let (installed, record) = self.installs.iter().find(|(a, i, v, _, _)| a == &source && i == &id && (version.is_empty() || v == &version)).map(|x| (x.3.clone(), x.4.clone())).unwrap_or_default();
                 let job = self.jobs.len() as u64 + 1;
                 let accept = p["acceptUnsignedCode"] == true;
-                self.jobs.push((job, JobKind::Install { source, id, version, accept, polls: 0, installed, record }));
+                let grant = p["grant"].clone();
+                self.jobs.push((job, JobKind::Install { source, id, version, accept, grant, polls: 0, installed, record }));
                 Ok(json!({"job": job}))
             }
             "packages.job" => {
@@ -503,20 +504,28 @@ impl Settings {
                         }
                         Ok(answer)
                     }
-                    JobKind::Install { source, id: pid, version, accept, polls, installed, record } => {
+                    JobKind::Install { source, id: pid, version, accept, grant, polls, installed, record } => {
                         if *polls != u32::MAX && *polls < limit {
                             *polls += 1;
                             return Ok(self.job_json(id, "running", "", "", ""));
                         }
                         *polls = u32::MAX;
                         // Asking about it once it has unpacked moves it into place (docs).
-                        let (source, pid, version, accept, installed, record) = (source.clone(), pid.clone(), version.clone(), *accept, installed.clone(), record.clone());
+                        let (source, pid, version, accept, grant, installed, record) = (source.clone(), pid.clone(), version.clone(), *accept, grant.clone(), installed.clone(), record.clone());
                         let mut answer = self.job_json(id, "done", "", "", "");
                         answer["name"] = json!(self.repos.iter().find(|r| r.address == source).map(|r| r.name.clone()).unwrap_or_default());
                         let code = self.install_code.iter().find(|c| c.0 == pid).map(|c| c.1.clone()).unwrap_or(json!([]));
                         let for_plugins = |k: &Value| self.trust.iter().any(|t| t["key"] == *k && t["scope"].as_array().is_some_and(|s| s.iter().any(|x| x == "plugins")));
-                        let blocked = code.as_array().is_some_and(|c| c.iter().any(|s| s["status"] == "unsigned" || (s["status"] == "unknown" && !for_plugins(&s["publicKey"]))));
-                        if blocked && !accept {
+                        let blocked = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] != "app" && (s["status"] == "unsigned" || (s["status"] == "unknown" && !for_plugins(&s["publicKey"])))));
+                        // An app waits for the person's yes to every permission it asks for (performance.cpp `installParts`).
+                        let covered = |s: &Value| s["permissions"].as_array().into_iter().flatten().all(|x| grant[s["id"].as_str().unwrap_or_default()].as_array().is_some_and(|g| g.contains(x)));
+                        let waits = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] == "app" && !(grant.get(s["id"].as_str().unwrap_or_default()).is_some() && covered(s))));
+                        let unknown_app = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] == "app" && s["status"] != "trusted"));
+                        if waits && (accept || !blocked) {
+                            answer["state"] = "failed".into();
+                            answer["error"] = json!("the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
+                            answer["installed"]["code"] = code;
+                        } else if (blocked || unknown_app) && !accept {
                             // Refused before anything is installed, its signers listed to ask about (json_rpc.cpp `installed.code`).
                             answer["state"] = "failed".into();
                             answer["error"] = json!("it runs code from an unknown source: Fuzz 1.0; install it accepting unsigned code to go ahead");

@@ -1050,3 +1050,50 @@ fn untrusted_plugin_code_asks_and_trusting_installs() {
     assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
     assert_eq!(value_of(r.ui(), "Delta Pack"), "Samples 3.0.0  ·  Installed");
 }
+
+// An app asks before it installs (#710): the install prompt says who published it and what it may do in plain words,
+// asks System alone, and only with every page confirmed installs again with the person's yes (`grant`); declining any
+// page installs nothing; an unknown publisher is marked, and its yes accepts its code too. Nothing is installed between
+// the pages.
+#[test]
+fn an_app_asks_what_it_may_do_before_it_installs() {
+    for (status, answers, installs) in [("trusted", &["Install", "Allow"][..], true), ("trusted", &["Install", "Don't allow"][..], false), ("trusted", &["Cancel"][..], false), ("unknown", &["Install", "Allow"][..], true)] {
+        let mut r = available();
+        let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": status, "key": "1234abcd5678ef90", "keyName": "Delta Audio", "publicKey": "c0ffee", "permissions": ["play", "system"], "granted": null});
+        r.e.install_code = vec![("org.delta".into(), json!([app]))];
+        r.e.installs = vec![(
+            "https://packages.oscairn.org".into(), "org.delta".into(), "3.0.0".into(),
+            json!({"added": 1, "skipped": 0, "notes": [], "code": [], "dependencies": []}),
+            json!({"id": "org.delta", "version": "3.0.0", "kind": "package", "repository": "https://packages.oscairn.org", "sha256": "", "signers": [], "otherBuild": false, "withdrawn": null, "dependency": false, "name": "Delta Pack"}),
+        )];
+        r.tool("Refresh");
+        r.later_all();
+        for _ in 0..3 {
+            r.act(Action::Move { pane: None, by: 1 });
+        }
+        r.tool("Install");
+        r.answer_notice("Install");
+        r.later_all();
+        let (title, message, choices) = r.notice.clone().expect("the install prompt");
+        assert_eq!(title, "Install Gig?");
+        assert!(message.contains("Delta Audio (1234 abcd 5678 ef90)") && message.contains("• Play: ") && message.contains("• System: change the device itself"), "{message}");
+        assert_eq!(choices, ["Install", "Cancel"]);
+        assert_eq!(r.warning.starts_with("Unknown publisher"), status != "trusted", "{status}: {:?}", r.warning);
+        r.e.calls.clear();
+        for (i, answer) in answers.iter().enumerate() {
+            if i == 1 {
+                assert_eq!(r.notice.as_ref().map(|n| n.0.as_str()), Some("Allow System for Gig?"), "System is asked alone");
+            }
+            r.answer_notice(answer);
+            r.later_all();
+        }
+        let sent = r.e.called("packages.install");
+        if installs {
+            assert_eq!(sent, [json!({"source": "https://packages.oscairn.org", "id": "org.delta", "version": "3.0.0", "acceptUnsignedCode": status != "trusted", "replace": false, "grant": {"com.example.gig": ["play", "system"]}})], "{status}");
+            assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
+        } else {
+            assert!(sent.is_empty(), "declined, nothing installed: {sent:?}");
+            assert!(r.said().contains("Nothing installed."), "{:?}", r.said());
+        }
+    }
+}

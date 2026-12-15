@@ -33,7 +33,7 @@ mod side;
 pub use filters::Installed;
 pub use catalog::{offers, older, why_not, CodeQuestion, Installed as InstalledPackage, Listing, Offer, Package};
 pub use catalog_flow::{install_ended, install_params, trust_params, Ctx as InstallCtx, Ended};
-pub use install::fingerprint;
+pub use install::{describe_signer, fingerprint, Signer};
 pub use item::{count, empty_saying, library_line, wrap, Item, Kind, INFO_WIDTH};
 #[cfg(test)]
 pub use libraries::platform;
@@ -202,6 +202,17 @@ enum NoticeFor {
     Replace(Box<catalog::Offer>),
     /// Code this device does not trust: the install and the question.
     Code(catalog_flow::Ctx, Box<catalog::CodeQuestion>),
+    /// The install prompt (#710): the install it holds back, and the prompt at the page shown.
+    Apps(AppsAfter, Box<crate::apps::prompt::Prompt>),
+}
+
+/// The install an app's install prompt holds back, sent again with the person's yes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AppsAfter {
+    /// A repository's package (packages.install).
+    Catalog(catalog_flow::Ctx),
+    /// An archive (library.install): its request.
+    Archive(Value),
 }
 
 /// What the top bar's actions are, in order.
@@ -276,6 +287,8 @@ pub struct Screen {
     menu: Option<(String, Vec<menu::Item>)>,
     menu_for: Option<MenuFor>,
     notice: Option<(String, String, Vec<String>)>,
+    /// The notice's warning, said apart and marked (notice.rs `warn`): an app of an unknown publisher.
+    notice_warning: String,
     notice_for: Option<NoticeFor>,
     /// Whether this screen is the one shown: the list and the tabs are written only then.
     active: bool,
@@ -354,6 +367,7 @@ impl Screen {
             menu: None,
             menu_for: None,
             notice: None,
+            notice_warning: String::new(),
             notice_for: None,
             active: false,
             tabs_shown: None,
@@ -1230,6 +1244,38 @@ impl Screen {
         self.notice.take()
     }
 
+    /// The warning for the notice just taken (empty: none).
+    pub fn take_notice_warning(&mut self) -> String {
+        std::mem::take(&mut self.notice_warning)
+    }
+
+    /// The install prompt's page shown, holding `after` back until it is answered.
+    pub(crate) fn ask_apps(&mut self, after: AppsAfter, prompt: crate::apps::prompt::Prompt) {
+        let page = prompt.page();
+        self.notice = Some((page.title, page.message, page.choices));
+        self.notice_warning = page.warning;
+        self.notice_for = Some(NoticeFor::Apps(after, Box::new(prompt)));
+    }
+
+    /// The install prompt's page answered: the next page, the install again with the person's yes, or nothing installed.
+    fn apps_answer(&mut self, after: AppsAfter, mut prompt: crate::apps::prompt::Prompt, choice: Option<usize>) {
+        use crate::apps::prompt::Answer;
+        match prompt.answer(choice) {
+            Answer::Next(_) => self.ask_apps(after, prompt),
+            Answer::Confirmed { grant, accept } => match after {
+                AppsAfter::Catalog(ctx) => self.install_package(catalog_flow::Ctx { grant, accept: ctx.accept || accept, ..ctx }),
+                AppsAfter::Archive(mut params) => {
+                    params["grant"] = grant;
+                    if accept {
+                        params["acceptUnsignedCode"] = json!(true);
+                    }
+                    self.start_job(jobs::Kind::Install, "library.install", params, "Installing...");
+                }
+            },
+            Answer::Declined => self.say("Nothing installed."),
+        }
+    }
+
     /// The Performance's changes come from the engine (`graph.changed`): an audition may have ended.
     pub fn changed(&mut self) {
         if !self.auditioning.id.is_empty() {
@@ -1348,7 +1394,7 @@ mod tests {
         assert!(s.out.is_empty());
 
         let (_ui, mut s) = screen();
-        s.setup_read(Err(Error { code: -1, message: "unplugged".into() }));
+        s.setup_read(Err(Error { code: -1, message: "unplugged".into(), data: Default::default() }));
         assert_eq!(s.setup, "");
         assert!(s.out.is_empty());
     }
@@ -1364,7 +1410,7 @@ mod tests {
         let (_ui, mut s) = screen();
         s.reply(Request::Plugins, Ok(json!({"packages": 3})));
         assert_eq!(s.plugins(), 0);
-        s.reply(Request::Plugins, Err(Error { code: -1, message: "off".into() }));
+        s.reply(Request::Plugins, Err(Error { code: -1, message: "off".into(), data: Default::default() }));
         assert_eq!(s.plugins(), 0);
     }
 
