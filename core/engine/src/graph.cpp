@@ -237,6 +237,8 @@ namespace oscairn
             throw std::invalid_argument("Invalid graph sample rate or block size");
         inputChannels_=countChannels(audioLayout_.inputs);outputChannels_=countChannels(audioLayout_.outputs);
         for(auto& g:liveTarget_)g.store(1.f,std::memory_order_relaxed);
+        for(auto& r:liveRamp_)r.store(liveRampUnchanged,std::memory_order_relaxed);
+        for(auto& f:liveRampFrom_)f.store(1.f,std::memory_order_relaxed);
         liveFrom_.fill(1.f);liveTo_.fill(1.f);
         if(const char* serial=std::getenv("OSCAIRN_GRAPH_SERIAL");serial && *serial && *serial!='0')parallel_.store(false); // RFC 0034, for measuring
         deadlines_=worker::deadlineAllowance();
@@ -1039,9 +1041,18 @@ namespace oscairn
         // Live gains for this block: each slot ramps from where the last block left it.
         for(uint32_t i=1;i<liveGains;++i)
         {
+            const uint32_t ramp=liveRamp_[i].load(std::memory_order_relaxed)!=liveRampUnchanged?liveRamp_[i].exchange(liveRampUnchanged,std::memory_order_acquire):liveRampUnchanged;
             const bool jump=liveJump_[i].load(std::memory_order_relaxed) && liveJump_[i].exchange(false,std::memory_order_acquire);
             const float to=liveTarget_[i].load(std::memory_order_relaxed);
-            liveFrom_[i]=jump?to:liveTo_[i];liveTo_[i]=to;
+            if(jump){liveRemaining_[i]=0;liveFrom_[i]=to;liveTo_[i]=to;continue;}
+            if(ramp!=liveRampUnchanged){liveRemaining_[i]=ramp;if(ramp>0)liveTo_[i]=liveRampFrom_[i].load(std::memory_order_relaxed);}
+            liveFrom_[i]=liveTo_[i];
+            if(liveRemaining_[i]>0)
+            {
+                if(frames>=liveRemaining_[i]){liveTo_[i]=to;liveRemaining_[i]=0;}
+                else{liveTo_[i]=liveFrom_[i]+(to-liveFrom_[i])*(float(frames)/float(liveRemaining_[i]));liveRemaining_[i]-=frames;}
+            }
+            else liveTo_[i]=to;
         }
         // Parameter values queued since the last block (queueParameter), for their nodes' steps.
         blockParameterCount_=0;

@@ -1350,18 +1350,25 @@ std::set<NodeId> Session::unfed(std::set<NodeId> kept) const {
 
 void Session::fadeOut(const std::set<NodeId>& nodes) {
     graph_.fadeFrom(nodes,releaseSlot);graph_.setLiveGain(releaseSlot,1,false);graph_.commit();
-    const auto began=std::chrono::steady_clock::now();
-    // From the control thread, as fade() steps its gain, each step ramped across a block: no block is waited for, so a
-    // device whose audio has stopped holds the load up no longer than the fade.
-    for(double done=0;done<1;done=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count()/fadeSeconds){
-        graph_.setLiveGain(releaseSlot,float(1-done));std::this_thread::sleep_for(std::chrono::milliseconds(5));}
-    graph_.setLiveGain(releaseSlot,0);
-    // Its last ramp heard before an instance is taken over: two blocks the audio thread has rendered, not two blocks of the clock
-    // (issue 350: a callback held up under load had the fade at 5 % when the instances went, a cut of 0.01). A device whose audio
-    // has stopped is waited for no longer than the fade took.
-    const auto heard=framesProcessed_.load(std::memory_order_relaxed)+2*uint64_t(maxFrames_);
-    const auto until=std::chrono::steady_clock::now()+std::chrono::duration<double>(fadeSeconds);
-    while(framesProcessed_.load(std::memory_order_relaxed)<heard && std::chrono::steady_clock::now()<until)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const uint64_t fadeFrames=uint64_t(fadeSeconds*sampleRate_);
+    // Ramp releaseSlot 1 -> 0 on the audio thread over fadeFrames so neither a slowed audio thread nor a preempted
+    // control thread shortens or cuts the fade (issue 350). Wait until those frames plus two safety blocks have
+    // rendered, or fadeSeconds without any block if audio has stopped.
+    graph_.rampLiveGain(releaseSlot,1.f,0.f,uint32_t(std::min<uint64_t>(fadeFrames,Graph::liveRampUnchanged-1)));
+    const uint64_t start=framesProcessed_.load(std::memory_order_relaxed);
+    const uint64_t heard=start+fadeFrames+2*uint64_t(maxFrames_);
+    auto lastMove=std::chrono::steady_clock::now();
+    uint64_t lastFrames=start;
+    while(framesProcessed_.load(std::memory_order_relaxed)<heard){
+        const uint64_t now=framesProcessed_.load(std::memory_order_relaxed);
+        const auto clock=std::chrono::steady_clock::now();
+        if(now!=lastFrames){lastFrames=now;lastMove=clock;}
+        // Stopped audio (never advanced) bounds the wait to fadeSeconds; a running audio thread temporarily stalled
+        // under heavy load gets up to 10x fadeSeconds so a preemption mid-fade does not cut the ramp short.
+        else if(std::chrono::duration<double>(clock-lastMove).count()>=(now>start?10*fadeSeconds:fadeSeconds))break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    graph_.setLiveGain(releaseSlot,0,false);
 }
 
 void Session::unfade() { graph_.setLiveGain(releaseSlot,1);graph_.unfade(releaseSlot);graph_.commit(); }
