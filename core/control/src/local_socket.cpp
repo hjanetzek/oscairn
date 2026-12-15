@@ -304,20 +304,21 @@ namespace oscairn
             std::function<void()> wake;
             std::mutex mutex;std::condition_variable armedOrStopping;
             std::vector<pollfd> watched;bool armed=false,stopping=false;
+            int wakeInMs=-1; // an app's deferred request waits for its yield to end: one wake then, none before
             local::Socket pipe[2]{local::none,local::none};
             ServiceThread thread; // off the audio path, its stack unlocked (RFC 0025)
             void run()
             {
                 for(;;)
                 {
-                    std::vector<pollfd> fds;
+                    std::vector<pollfd> fds;int timeout;
                     {
                         std::unique_lock lock(mutex);armedOrStopping.wait(lock,[&]{return armed || stopping;});
                         if(stopping)return;
-                        fds=watched;
+                        fds=watched;timeout=wakeInMs;
                     }
                     fds.push_back({pipe[0],POLLIN,0});
-                    if(local::poll(fds.data(),fds.size(),-1)<0)continue; // EINTR
+                    if(local::poll(fds.data(),fds.size(),timeout)<0)continue; // EINTR
                     if(fds.back().revents){char drain[64];while(::recv(pipe[0],drain,int(sizeof drain),0)>0){}continue;} // the set changed: look again
                     {std::lock_guard lock(mutex);armed=false;}
                     wake();
@@ -663,8 +664,9 @@ namespace oscairn
         std::unique_lock lock(s.transport);
         s.hostNow=now;s.hostAt=Clock::now();
         s.accept(s.peers);
-        // Trusted clients run before apps, and an app runs at most one expensive request per tick (yielding briefly
-        // after one that refused another client as busy), so an app's expensive burst cannot starve trusted controls.
+        // Trusted clients run before apps, and an app (all its connections together) runs at most one expensive request per tick
+        // (yielding briefly after one that refused another client as busy), so an app's expensive burst cannot starve trusted controls.
+        std::set<std::string> ranExpensive;
         auto pollPeer=[&](std::unique_ptr<Impl::Peer>& peer)
         {
             auto& stream=peer->stream;
@@ -680,7 +682,7 @@ namespace oscairn
                         bool expensive=false,deferred=false;
                         if(!peer->app.empty())
                         {
-                            const bool defer=s.yieldAppCostlyUntil!=Clock::time_point{} && Clock::now()<s.yieldAppCostlyUntil;
+                            const bool defer=(s.yieldAppCostlyUntil!=Clock::time_point{} && Clock::now()<s.yieldAppCostlyUntil) || ranExpensive.contains(peer->app);
                             std::optional<std::string> over;
                             if(s.overBudget(*peer,line,over,&expensive,defer,&deferred)){s.answer(*peer,over);++requests;peer->spoke=true;continue;}
                             if(deferred){stream.input.insert(0,line+'\n');break;}
@@ -692,7 +694,7 @@ namespace oscairn
                         // The last window quitting normally: the user quit the app, whatever crashed before.
                         if(!wasReleased && peer->rpc.released() && std::none_of(s.peers.begin(),s.peers.end(),[&](const auto& p){return p!=peer && p->rpc.attached() && !p->rpc.released();}))s.abandoned=false;
                         ++requests;peer->spoke=true;
-                        if(expensive)break;
+                        if(expensive){if(!peer->app.empty())ranExpensive.insert(peer->app);break;}
                     }
                     else if(reads++>=16 || !stream.read(JsonRpc::maxMessageBytes+1))break;
                 }
@@ -772,18 +774,24 @@ namespace oscairn
         {
             // What the watcher looks at next: new requests, and room for replies held back.
             std::vector<pollfd> fds{{s.listener,POLLIN,0}};
+            const auto left=s.yieldAppCostlyUntil-Clock::now();
+            const bool yield=s.yieldAppCostlyUntil!=Clock::time_point{} && left>Clock::duration::zero();
+            int wakeIn=-1;
             for(const auto& peer:s.peers)
             {
                 const auto& stream=peer->stream;
-                const short events=short((stream.eof?0:POLLIN)|(stream.output.empty()?0:POLLOUT));
+                // An app with a request deferred by the yield is not watched for input: more bytes would wake it to defer again.
+                const bool deferred=yield && !peer->app.empty() && stream.input.find('\n')!=std::string::npos;
+                if(deferred)wakeIn=int(std::chrono::ceil<std::chrono::milliseconds>(left).count());
+                const short events=short((stream.eof||deferred?0:POLLIN)|(stream.output.empty()?0:POLLOUT));
                 if(events)fds.push_back({stream.fd,events,0});
             }
             const auto same=[](const pollfd& a,const pollfd& b){return a.fd==b.fd && a.events==b.events;};
             bool changed;
             {
                 std::lock_guard lock(w->mutex);
-                changed=!std::equal(fds.begin(),fds.end(),w->watched.begin(),w->watched.end(),same);
-                w->watched=std::move(fds);w->armed=true;
+                changed=wakeIn>=0 || w->wakeInMs>=0 || !std::equal(fds.begin(),fds.end(),w->watched.begin(),w->watched.end(),same);
+                w->watched=std::move(fds);w->wakeInMs=wakeIn;w->armed=true;
             }
             w->armedOrStopping.notify_one();
             if(changed)w->signal();

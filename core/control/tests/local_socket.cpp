@@ -601,10 +601,62 @@ namespace
                 saves3 += "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(i + 1) + ",\"method\":\"library.save\",\"params\":{\"name\":\"burst " + std::to_string(i) + "\",\"new\":true}}\n";
             check(send(burstFd, saves3) == ssize_t(saves3.size()), "send 3 queued saves");
             f.tick();
+            // Replies only: the 1 s heartbeat's apps.ping may be queued on this connection too.
             const auto firstTick = read(burstFd);
-            check(count(firstTick, "\n") == 1, "at most one expensive app request runs per poll tick: got " + std::to_string(count(firstTick, "\n")));
+            size_t answered = 0;
+            for(size_t at = 0; at < firstTick.size();)
+            {
+                const auto end = std::min(firstTick.find('\n', at), firstTick.size());
+                const auto line = firstTick.substr(at, end - at);
+                answered += line.find("apps.ping") == std::string::npos && line.find("\"id\":") != std::string::npos;
+                at = end + 1;
+            }
+            check(answered == 1, "at most one expensive app request runs per poll tick: got " + std::to_string(answered));
             closeFd(burstFd);
         }
+        ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
+    }
+    // After an app's long request made a trusted client wait (-32009), the app's next expensive request waits out
+    // the 25 ms yield: the poll right after the long request ends does not run it. Ticks are driven by hand, so
+    // the check does not depend on timing under load (it is skipped only if two back-to-back polls took 20 ms).
+    // Run with the fixture whose state load can take 6 s (control-not-blocked-app).
+    void appYieldsAfterRefusing(const char* plugin)
+    {
+        const char* kept_ = std::getenv("OSCAIRN_DATA_HOME"); const std::string was_ = kept_ ? kept_ : "";
+        TemporaryDirectory directory;
+        const auto saved = directory.child("slow"), marker = directory.child("slow-once");
+        Fixture f(plugin); f.session.addMacro("m"); f.session.savePerformance(saved); // the open Performance, which performance.reload loads again
+        std::ofstream(marker) << 'x'; ::setenv("KICK_FIXTURE_SLOW_LOAD_ONCE", marker.c_str(), 1); // its next load takes 6 s
+        auto hostPair = pair(), uiPair = pair(); f.server.adopt(hostPair[0]); f.server.adopt(uiPair[0]);
+        LocalClient host, ui; int appFd = -1;
+        clientWhileRendering(f, [&] {
+            host.adopt(hostPair[1]); ui.adopt(uiPair[1]);
+            host.call("apps.connect", R"({"app":"com.example.yield","permissions":["library"]})");
+            appFd = host.takeDescriptor();
+        });
+        check(appFd >= 0, "yield app connected");
+        fcntl(appFd, F_SETFL, fcntl(appFd, F_GETFL) | O_NONBLOCK);
+        // The app's long reload, and a save behind it in the same write.
+        const std::string requests = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reload\"}\n"
+                                     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"library.save\",\"params\":{\"name\":\"yield\",\"new\":true}}\n";
+        check(send(appFd, requests) == ssize_t(requests.size()), "send the reload and the save");
+        std::string refused;
+        std::thread asking([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); try { refused = ui.call("transport.set", R"({"tempo":90})", 5000); } catch(const std::exception& e) { refused = e.what(); } });
+        f.tick(); // the load, with the helper answering the trusted client meanwhile
+        const auto ended = std::chrono::steady_clock::now();
+        f.tick();
+        const auto gap = std::chrono::steady_clock::now() - ended;
+        asking.join();
+        check(refused.find("-32009") != std::string::npos, "the trusted client was refused as busy during the app's load: " + refused);
+        const auto early = read(appFd);
+        check(early.find("\"id\":1") != std::string::npos, "the load was answered: " + early.substr(0, 200));
+        if(gap < std::chrono::milliseconds(20))
+            check(early.find("\"id\":2") == std::string::npos, "the app's save waits out the yield after a long request that refused another client");
+        std::string later = early;
+        for(int i = 0; i < 100 && later.find("\"id\":2") == std::string::npos; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); f.tick(); later += read(appFd); }
+        check(later.find("\"id\":2") != std::string::npos, "and runs once the yield has ended");
+        closeFd(appFd);
+        ::unsetenv("KICK_FIXTURE_SLOW_LOAD_ONCE");
         ::setenv("OSCAIRN_DATA_HOME", was_.c_str(), 1);
     }
     // What an app asks of its host costs the app, never the host's connection: no more than maxRequestsPerApp wait for an
@@ -1066,6 +1118,16 @@ namespace
     void connectPipelined(const char* plugin)
     {
         Fixture f(plugin);auto fd=pair();f.server.adopt(fd[0]);
+        { // Not scheduling-dependent: ten requests sent together are all answered in one poll, not one per poll.
+            auto wave=pair();f.server.adopt(wave[0]);
+            std::string ten;for(int i=0;i<10;++i)ten+="{\"jsonrpc\":\"2.0\",\"id\":"+std::to_string(i+1)+",\"method\":\"session.status\"}\n";
+            check(send(wave[1],ten)==ssize_t(ten.size()),"send a wave of ten");
+            f.tick();
+            const auto answers=read(wave[1]);size_t n=0;
+            for(auto at=answers.find("\"result\"");at!=std::string::npos;at=answers.find("\"result\"",at+1))++n;
+            check(n==10,"a wave of ten requests is answered in one poll: "+std::to_string(n));
+            closeFd(wave[1]);f.tick();
+        }
         std::atomic<bool> done=false;int polls=0,ticks=0;
         std::thread connecting([&]{LocalClient client;client.adopt(fd[1]);RemoteControl remote(client);done=true;});
         // Count only ticks where the client had sent a wave of requests, not idle 5 ms ticks while its thread was descheduled.
@@ -1564,6 +1626,7 @@ int main(int argc,char** argv)
 #endif
         }
         if(argc==3 && std::string_view(argv[2])=="--properties"){run("propertyClient",[&]{propertyClient(argv[1]);});return 0;}
+        if(argc==3 && std::string_view(argv[2])=="--busy-app"){run("appYieldsAfterRefusing",[&]{appYieldsAfterRefusing(argv[1]);});return 0;} // with the fixture whose state load can take 6 s
         if(argc==3 && std::string_view(argv[2])=="--instances"){run("instanceClient",[&]{instanceClient(argv[1]);});return 0;}
         // The calls' latency is a worst case, and a stall of the machine only lengthens it: on a CI runner or in a sanitizer build up to three runs, and the first within the limit stands; elsewhere one.
         for(const auto& [flag,mode]:{std::pair{"--busy",Load::fresh},std::pair{"--busy-taken",Load::takeOver},std::pair{"--busy-failing",Load::fail}})
