@@ -326,6 +326,8 @@ pub fn receive_timeout(socket: Socket, seconds: i64) {
     let ms = (seconds * 1000) as u32;
     // SAFETY: our socket, our value.
     unsafe { setsockopt(socket, 0xffff, 0x1006, (&ms as *const u32).cast(), 4) };
+    // SO_SNDTIMEO too, so a worker that stops reading cannot hold a send for good. SAFETY: as above.
+    unsafe { setsockopt(socket, 0xffff, 0x1005, (&ms as *const u32).cast(), 4) };
 }
 
 /// A committed page-file mapping (SEC_COMMIT: a full page file refuses the plugin here rather than faulting at a first

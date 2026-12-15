@@ -23,3 +23,4 @@ touches:
 ## Watch out
 - The keyboard theme (oscairn-block) draws folder tabs; a right rail is the left one mirrored (TabShape/RailItem/Rail `mirror`), so check right rails in both styles.
 - At DESKTOP and FANTOM full page the host's auto picks rails, so a test that only checks a declared `left` cannot tell it from the host's choice: vary the setting.
+- Since #690 the rules live in oscairn-layout (core/layout/rust: `pages_of`, `tabs_block`, version 1 or 2), ported from layout.cpp with the same words. The C++ recorder (core/control/tests/files_vectors.cpp) appends the version 2 cases after layoutCases(), and layouts-drawn.txt marks them "version 2" (the old UI reader that drew the rest is gone); the Rust replay strips the empty version 2 fields from Debug before comparing old drawings.

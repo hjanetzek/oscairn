@@ -323,7 +323,7 @@ namespace oscairn
                         }
                         if(kind == "button")
                         {
-                            // The icons the host draws for a button (ui/src/plugin_layout.rs ICONS).
+                            // The icons the host draws for a button (core/layout/rust ICONS).
                             static const char* const icons[] = {"power", "edit"};
                             if(const V icon = detail::member(el, "icon"))
                             {

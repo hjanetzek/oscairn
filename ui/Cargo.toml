@@ -21,6 +21,8 @@ libc = "0.2"
 # DeviceRule regex matching in the piano's plays() (ui/src/piano.rs), the engine's ECMAScript
 # icase semantics; already in Cargo.lock (a transitive dependency) at this version.
 regex = "1.13.1"
+# The layout reader the plugin check shares (core/layout/rust, RFC 0049 step 2): what a layout file draws.
+oscairn-layout = { path = "../core/layout/rust" }
 
 # macOS: the winit event loop's activation policy, for the child of the desktop app (main.rs, no Dock icon of its own).
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -45,7 +45,8 @@ namespace oscairn
         static constexpr size_t commandCapacity = 4096;
         static constexpr size_t historyCapacity = 4096;
 
-        Session( double sampleRate, uint32_t maxFrames, Lv2BufferLimits lv2Buffers = {}, AudioLayout audio = {} );
+        // mode Offline: the plugins are told clap.render offline (oscairn-plugin-check, which renders faster than real time).
+        Session( double sampleRate, uint32_t maxFrames, Lv2BufferLimits lv2Buffers = {}, AudioLayout audio = {}, ProcessingMode mode = ProcessingMode::Realtime );
         ~Session() override; // keeps this device's measurements (RFC 0025)
         Control& control() noexcept { return *this; }
         const Control& control() const noexcept { return *this; }

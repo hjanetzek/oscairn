@@ -821,6 +821,19 @@ target_include_directories(oscairn-sysex-test PRIVATE clap-host/tests)
 add_dependencies(oscairn-sysex-test oscairn-sysex-fixture oscairn-plugin-worker)
 add_test(NAME sysex COMMAND oscairn-sysex-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:oscairn-sysex-fixture> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:kick-clap-fixture-normal>)
 set_tests_properties(sysex PROPERTIES TIMEOUT 60 ENVIRONMENT OSCAIRN_WORKER_BUDGET_US=50000)
+# A worker lying about its block, its file, its description and its replies: the engine contains each (hostile.rs).
+oscairn_rust_worker(oscairn-protocol-hostile-worker oscairn_protocol_hostile_worker_main)
+add_executable(oscairn-worker-hostile-test engine/tests/worker_hostile.cpp)
+target_link_libraries(oscairn-worker-hostile-test PRIVATE oscairn_plugin_host)
+add_dependencies(oscairn-worker-hostile-test oscairn-sysex-fixture oscairn-protocol-hostile-worker)
+set(hostile_ways pools truncate channels parameters flood trickle drip deaf asset assetgrow)
+if(NOT WIN32)
+    list(APPEND hostile_ways assetfifo assetlink) # a FIFO and a symbolic link swapped in: POSIX
+endif()
+foreach(way ${hostile_ways})
+    add_test(NAME worker-hostile-${way} COMMAND oscairn-worker-hostile-test $<TARGET_FILE:oscairn-protocol-hostile-worker> $<TARGET_FILE:oscairn-sysex-fixture> ${way})
+    set_tests_properties(worker-hostile-${way} PROPERTIES TIMEOUT 60 ENVIRONMENT "OSCAIRN_WORKER_REPLY_SECONDS=1;OSCAIRN_WORKER_BUDGET_US=50000")
+endforeach()
 
 # RFC 0032 step 3 and RFC 0033 step 5: the free-running beat and the harmony, as a plugin sees them.
 add_library(oscairn-follower-fixture MODULE engine/tests/follower_fixture.cpp)

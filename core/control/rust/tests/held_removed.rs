@@ -14,9 +14,9 @@ fn removed_plugin_freed_once_rung_out() -> Result<(), String> {
     let (mut left, mut right) = (vec![0f32; 64], vec![0f32; 64]);
     let mut render = |session: &mut Session| {
         for _ in 0..4 {
-            session.service();
+            assert!(session.service().is_ok());
             audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64);
-            session.service();
+            assert!(session.service().is_ok());
         }
     };
     let node = session.add("synth", &path, "")?;
@@ -42,9 +42,9 @@ fn session_and_render() -> Result<(Session, impl FnMut(&mut Session)), String> {
     let (mut left, mut right) = (vec![0f32; 64], vec![0f32; 64]);
     let render = move |session: &mut Session| {
         for _ in 0..4 {
-            session.service();
+            assert!(session.service().is_ok());
             audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64);
-            session.service();
+            assert!(session.service().is_ok());
         }
     };
     Ok((session, render))
