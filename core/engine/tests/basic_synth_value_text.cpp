@@ -6,7 +6,12 @@
 
 #include <clap/clap.h>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -24,9 +29,15 @@ namespace
 int main( int argc, char** argv )
 {
     if( argc < 2 ) return 2;
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA( argv[1] );
+    if( !lib ) return std::fprintf( stderr, "FAIL: cannot load %s\n", argv[1] ), 1;
+    auto* entry = reinterpret_cast<const clap_plugin_entry_t*>( GetProcAddress( lib, "clap_entry" ) );
+#else
     void* lib = dlopen( argv[1], RTLD_NOW );
     if( !lib ) return std::fprintf( stderr, "FAIL: cannot load %s\n", argv[1] ), 1;
     auto* entry = static_cast<const clap_plugin_entry_t*>( dlsym( lib, "clap_entry" ) );
+#endif
     if( !entry || !entry->init( argv[1] ) ) return std::fprintf( stderr, "FAIL: no entry\n" ), 1;
     auto* factory = static_cast<const clap_plugin_factory_t*>( entry->get_factory( CLAP_PLUGIN_FACTORY_ID ) );
     clap_host_t host{ CLAP_VERSION_INIT, nullptr, "test", "Oscairn", "", "0", nullptr, nullptr, nullptr, nullptr };
