@@ -331,8 +331,16 @@ lives while its page is shown. The compiler runs on the UI thread, because a com
 and never when a page opens: the page draws each widget's fallback and queues the widget, and a timer of the shell's
 event loop compiles one queued widget a tick (every 100 ms), tries it (below) and lays the page out again with the
 widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
-of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session. Compiling the
-installed plugins' widgets at install is not built (the idle queue is enough for a cache of 8).
+of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session.
+
+**At install (#625).** When the Library or Settings installs a package, the shell checks the widgets in the plugin store
+that have no verdict yet, off the UI thread: each layout with a widget by its own `--check-widgets` (the check of
+[the layout check](#the-layout-check)) in a child process, 5 s a widget file, 256 MiB of data on Linux, its stderr kept.
+The verdicts are kept in the data folder's `widget-checks.json`, by plugin id, version, file, digest, component and the
+host's build, so a widget is checked once and again only when one of those changes. A refused widget is said once, in a
+notice naming it and why, and from then on is its fallback without being compiled in the shell (so a widget that would
+crash the interpreter does so in the child, not the shell); one that passed is compiled when its page first opens, as
+above, because a compiled definition cannot outlive its process.
 
 **As built (step 4, #624).** What the first version of the runtime does, beyond the paragraphs above:
 

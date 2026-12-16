@@ -121,3 +121,64 @@ fn the_example_widget_passes() {
     assert!(passed && lines[0].starts_with("warning: widget v.json/pages/0/elements/0 widgets/envelope.slint (Envelope): widget API version 2 is not one this host draws"), "{lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Step 3: an install's widgets are checked once, in a child process (here a stand-in for this program's widget check,
+/// which the tests above cover): a refused widget is said, kept with its plugin version, file and the host's build, and
+/// drawn as its fallback without being compiled; one that passed waits for the idle compile as before; a layout whose
+/// widgets all have their verdict is not checked again, and a check that ends otherwise refuses what it did not answer.
+#[test]
+#[cfg(unix)]
+fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let _s = crate::tests::Screen::new(); // the tests' own data folder
+    let data = crate::settings::data_dir().unwrap();
+    let id = format!("org.example.check{}", std::process::id());
+    let build = data.join("Plugins/clap").join(format!("{id}@1.2")).join("macos");
+    std::fs::create_dir_all(build.join("Layouts/widgets")).unwrap();
+    let one = format!("{HEAD}export component W inherits OscairnWidget {{ }}\n");
+    std::fs::write(build.join("Layouts/widgets/good.slint"), &one).unwrap();
+    std::fs::write(build.join("Layouts/widgets/bad.slint"), &one).unwrap();
+    std::fs::write(build.join("x.clap"), b"").unwrap();
+    layout(&build.join("Layouts"), &[("good.slint", "W"), ("bad.slint", "W")]);
+    // The stand-in check: what the real one says of each, counting its runs.
+    let runs = data.join(format!("runs-{id}"));
+    let program = data.join(format!("check-{id}.sh"));
+    std::fs::write(&program, format!(
+        "#!/bin/sh\necho run >> '{}'\necho 'ok: widget check.json/pages/0/elements/0 widgets/good.slint (W) compiles and draws within the limits at 1x1, 1 focus stops'\necho 'FAIL: widget check.json/pages/0/elements/1 widgets/bad.slint (W): a widget may not run a timer'\nexit 1\n",
+        runs.display()
+    )).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = widgets::check_installed(&data, &program);
+    assert_eq!(refused, vec![format!("{id} 1.2: widgets/bad.slint: a widget may not run a timer")]);
+    assert_eq!(widgets::check_installed(&data, &program), Vec::<String>::new(), "checked once");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    let kept: std::collections::HashMap<String, String> = serde_json::from_slice(&std::fs::read(data.join("widget-checks.json")).unwrap()).unwrap();
+    let bad = kept.iter().find(|(k, _)| k.starts_with(&format!("{id}\t1.2\tbad.slint\tW\t"))).map(|(_, why)| why.as_str());
+    assert_eq!(bad, Some("a widget may not run a timer"), "{kept:#?}");
+    let widget = |file: &str| crate::plugin_layout::Widget {
+        source: format!("widgets/{file}"),
+        component: "W".into(),
+        api: 1,
+        params: vec![],
+        data: vec![],
+        place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
+        items: 0..0,
+        labels: 0..0,
+        tab: None,
+    };
+    let layouts = build.join("Layouts");
+    match widgets::look(&id, "1.2", Some(&layouts), &widget("bad.slint")) {
+        widgets::Look::Fallback(why) => assert_eq!(why, "refused when it was installed: a widget may not run a timer"),
+        _ => panic!("a widget refused at install was not its fallback"),
+    }
+    assert!(matches!(widgets::look(&id, "1.2", Some(&layouts), &widget("good.slint")), widgets::Look::Waiting(..)), "a widget that passed is compiled when idle");
+    // The file changed: checked again. A check that ends otherwise (a crash) refuses what it did not answer.
+    std::fs::write(build.join("Layouts/widgets/good.slint"), format!("{one}// changed\n")).unwrap();
+    std::fs::write(&program, "#!/bin/sh\necho 'something went wrong' >&2\nkill -SEGV $$\n").unwrap();
+    let refused = widgets::check_installed(&data, &program);
+    assert_eq!(refused.len(), 2, "{refused:#?}");
+    assert!(refused.iter().all(|r| r.contains("the widget check ended abnormally") && r.contains("something went wrong")), "{refused:#?}");
+    std::fs::remove_dir_all(data.join("Plugins/clap").join(format!("{id}@1.2"))).unwrap();
+    let _ = std::fs::remove_file(runs);
+    let _ = std::fs::remove_file(program);
+}
