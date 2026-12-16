@@ -20,7 +20,7 @@
         1,
         2
       ],
-      "description": "1, or 2 for nested pages and the tabs block (RFC 0051)."
+      "description": "1, or 2 for nested pages, the tabs block and the widget element (RFC 0051)."
     },
     "screen": {
       "type": "object",
@@ -135,7 +135,7 @@
       "tabs": false,
       "pages": {
         "items": {
-          "$ref": "#/$defs/page3"
+          "$ref": "#/$defs/page1"
         }
       }
     }
@@ -250,7 +250,8 @@
             "image",
             "view",
             "table",
-            "detail"
+            "detail",
+            "widget"
           ]
         },
         "label": {
@@ -320,6 +321,36 @@
         },
         "place": {
           "$ref": "#/$defs/place"
+        },
+        "component": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 256,
+          "description": "A widget's exported component."
+        },
+        "api": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "The widget API version the widget was written for (RFC 0051)."
+        },
+        "parameters": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/parameter"
+          },
+          "description": "A widget's bound parameters, in the order of its values."
+        },
+        "data": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "A widget's plugin-computed feeds, by name."
+        },
+        "fallback": {
+          "$ref": "#/$defs/fallback"
         }
       },
       "allOf": [
@@ -373,6 +404,123 @@
               "parameter",
               "high"
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "enum": [
+                  "knob",
+                  "slider",
+                  "drawbar",
+                  "switch",
+                  "list"
+                ]
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "parameter"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "enum": [
+                  "view"
+                ]
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "name"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "enum": [
+                  "image"
+                ]
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "source"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "widget"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "source",
+              "component",
+              "api",
+              "place",
+              "fallback"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^widgets(?:/(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9]) *(?:[./]|$))[^/\\\\:\\u0000]*[^/\\\\:\\u0000. ])+$",
+                "description": "A .slint file under its layout folder's widgets/, of plain names only."
+              },
+              "text": false,
+              "name": false,
+              "rows": false,
+              "from": false,
+              "parameter": false,
+              "high": false,
+              "icon": false,
+              "columns": false,
+              "elements": false
+            },
+            "allOf": [
+              {
+                "properties": {
+                  "source": {
+                    "pattern": "\\.slint$"
+                  }
+                }
+              }
+            ]
+          },
+          "else": {
+            "properties": {
+              "component": false,
+              "api": false,
+              "parameters": false,
+              "data": false,
+              "fallback": false
+            }
           }
         }
       ]
@@ -507,6 +655,56 @@
       "required": [
         "elements"
       ]
+    },
+    "fallback": {
+      "description": "What a widget draws in its place where it cannot be drawn: one control, label or view.",
+      "$ref": "#/$defs/element",
+      "required": [
+        "element"
+      ],
+      "properties": {
+        "element": {
+          "enum": [
+            "knob",
+            "slider",
+            "drawbar",
+            "switch",
+            "list",
+            "stepper",
+            "button",
+            "range",
+            "label",
+            "view"
+          ]
+        }
+      }
+    },
+    "element1": {
+      "description": "An element of a version 1 file: no widget.",
+      "$ref": "#/$defs/element",
+      "properties": {
+        "element": {
+          "not": {
+            "const": "widget"
+          }
+        },
+        "elements": {
+          "items": {
+            "$ref": "#/$defs/element1"
+          }
+        }
+      }
+    },
+    "page1": {
+      "description": "A page of a version 1 file.",
+      "$ref": "#/$defs/page3",
+      "properties": {
+        "elements": {
+          "items": {
+            "$ref": "#/$defs/element1"
+          }
+        }
+      }
     }
   }
 }

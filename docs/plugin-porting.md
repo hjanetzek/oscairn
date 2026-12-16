@@ -567,6 +567,10 @@ generated editor alike, a parameter a physical slider, knob or wheel plays but h
 shows a hollow handle at the control's position beside its value, until the control is moved to the
 value and takes it over: nothing for a plugin to do.
 
+**Custom widgets.** A version 2 layout may draw a widget the plugin ships, a `.slint` file in `Layouts/widgets/`, with a
+fallback element drawn wherever the widget cannot be. Use one only when no element or view draws what the plugin is;
+the contract, the limits, testing and an example: [Writing a widget](layout-widgets.md).
+
 ### Rich views for Oscairn's engines
 
 What the forks should declare, as worked examples of the views

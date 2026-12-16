@@ -36,7 +36,46 @@ impl App {
         if self.library.take_scan() {
             self.library_scan();
         }
+        #[cfg(feature = "widgets")]
+        if crate::widgets::take_installed() {
+            self.check_widgets();
+        }
         r
+    }
+
+    /// The installed widgets checked off the UI thread (src/widgets.rs `check_installed`, this program's widget check in a
+    /// child process), one check at a time: what was refused is said once and drawn as its fallback, and what passed is
+    /// compiled while the shell is idle (`precompile`). After an install, at the first idle tick after the shell starts,
+    /// and when a page asks for a widget with no verdict.
+    #[cfg(feature = "widgets")]
+    pub(super) fn check_widgets(&mut self) {
+        let program = std::env::var_os("OSCAIRN_WIDGET_CHECK").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
+        let (Some(data), Some(program)) = (crate::settings::data_dir(), program) else { return };
+        if crate::widgets::checking() {
+            crate::widgets::installed(); // asked again once this one ends
+            return;
+        }
+        crate::widgets::set_checking(true);
+        let (weak, id) = (self.ui.clone(), me());
+        std::thread::spawn(move || {
+            let (refused, passed) = crate::widgets::check_installed(&data, &program);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                crate::widgets::set_checking(false);
+                crate::widgets::precompile(&ui, passed);
+                if !refused.is_empty() {
+                    let message = format!("These widgets are shown as plain controls:\n{}", refused.join("\n"));
+                    with_app(id, |a| a.open_notice(a.screen, "Widgets", &message, &["OK"]));
+                }
+            });
+        });
+    }
+
+    /// The shell's idle tick for widgets: a check asked for runs once the person has paused.
+    #[cfg(feature = "widgets")]
+    pub(super) fn widget_tick(&mut self) {
+        if crate::widgets::quiet() && !crate::widgets::checking() && crate::widgets::take_installed() {
+            self.check_widgets();
+        }
     }
 
     /// The plugins that come with the app, by ID and version, for the Catalog's "Built in": the plugin scanner run as the

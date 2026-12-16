@@ -261,6 +261,8 @@ impl Available {
             Ended::Failed(error) => return self.install_over(&error),
             Ended::Done(said) => said,
         };
+        #[cfg(feature = "widgets")]
+        crate::widgets::installed(); // its widgets are checked (RFC 0051)
         self.install_over("");
         self.said = said;
         // Both lists are read again, as Refresh reads them, so what installed shows and nothing more is asked.
