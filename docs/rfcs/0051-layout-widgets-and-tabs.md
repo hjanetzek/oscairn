@@ -425,7 +425,8 @@ compiled; it is never compiled while input goes on.
   `OSCAIRN_UI_PROBE`, off by default); a widgets build without it does not read the `widget-probe` file. Its set
   `edit:<plugin id>[#<page>]` (#734) opens Part Edit on the first part holding that plugin, on its page (the first,
   or `<page>` from 0), and opens it again if it is left, so a script measures a page's frames unattended (values
-  change through the control socket's `params.set`). The file is in the UI's config folder, which no app reaches.
+  change through the control socket's `params.set`); its set `play` shows the Play screen, for the same statistics
+  there. The file is in the UI's config folder, which no app reaches.
 
 ### Data from the plugin
 

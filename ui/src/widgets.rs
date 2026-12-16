@@ -1470,6 +1470,12 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// The probe's steps, each run after the one before ends, on the UI thread (the compiler's definitions cannot leave it).
 pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
     eprintln!("widget-probe: set {set}, resident KiB before any widget={}", resident_kib());
+    // "play" (#734): the Play screen, once the shell has started, for the same frame statistics there.
+    if set == "play" {
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::SingleShot, Duration::from_secs(3), || crate::shell::goto(crate::shell::Screen::Play));
+        return timer;
+    }
     // "edit:<plugin id>[#<page>]" (#734): no probe widgets; once the shell has its graph, Part Edit opens on that plugin's
     // page (the first, or page <page> from 0), and is opened again if it is left, so a script measures it unattended.
     if let Some(what) = set.strip_prefix("edit:") {
