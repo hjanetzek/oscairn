@@ -613,7 +613,7 @@ impl Notes {
         if slack.is_finite() {
             self.worst_used = (self.timing.deadline - slack).max(self.worst_used * 0.99);
         }
-        let room = (self.worst_used >= 0.0).then(|| self.timing.deadline - self.worst_used);
+        let room = (self.worst_used >= 0.0).then_some(self.timing.deadline - self.worst_used);
         self.budget.recover(rs, low_now, room, self.timing.deadline);
         for step in &self.steps {
             if let (Some(a), Some(lane)) = (&step.activity, self.budget.lanes.get(step.lane)) {

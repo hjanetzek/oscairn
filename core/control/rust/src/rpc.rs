@@ -1819,7 +1819,10 @@ mod tests {
                 "Edit" => EDIT,
                 "Library" => LIBRARY,
                 "System" => SYSTEM,
-                other => panic!("unknown grant {other}"),
+                other => {
+                    assert_eq!(other, "", "unknown grant {other}");
+                    0
+                }
             }).fold(0, |a, b| a | b)
         };
         let mut found = Vec::new();

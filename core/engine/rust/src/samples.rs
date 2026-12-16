@@ -166,7 +166,7 @@ pub fn header() -> Vec<u8> {
 
 // samples.cpp:174 trailerLength -- a trailer's page-aligned length for `count` entries.
 pub fn trailer_length(count: usize) -> u64 {
-    (32 + 56 * count as u64 + 32 + PAGE - 1) / PAGE * PAGE
+    (32 + 56 * count as u64 + 32).div_ceil(PAGE) * PAGE
 }
 
 // samples.cpp:176-190 trailer -- a trailer at `at` listing `entries` (in file order) with its footer.
