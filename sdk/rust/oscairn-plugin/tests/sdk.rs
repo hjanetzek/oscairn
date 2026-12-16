@@ -236,6 +236,8 @@ fn events_reach_the_plugin_decoded() {
             Send::Midi { time: 3, data: [0xb0, 1, 5] },
             Send::Choke { time: 4, id: 9, key: 61 },
             Send::Volume { time: 5, id: 9, key: 61, value: 0.25 },
+            Send::Param { time: 8, id: LEVEL, value: -1.0 },
+            Send::Param { time: 6, id: LEVEL, value: -2.0 }, // out of order: keeps its own time
             Send::Param { time: 99, id: LEVEL, value: -3.0 }, // past the block: still delivered, at its end
         ],
     );
@@ -249,9 +251,20 @@ fn events_reach_the_plugin_decoded() {
             (3, Event::Midi { port: 0, data: [0xb0, 1, 5] }),
             (4, Event::Choke(clap)),
             (5, Event::Expression { note: clap, kind: 0, value: 0.25 }),
+            (8, Event::Param { id: LEVEL, value: -1.0, note: Note::ANY }),
+            (6, Event::Param { id: LEVEL, value: -2.0, note: Note::ANY }),
             (32, Event::Param { id: LEVEL, value: -3.0, note: Note::ANY }),
         ]
     );
+}
+
+#[test]
+fn foreign_space_events_do_not_split_the_render() {
+    let mut h = Harness::new(&clap_entry, ID, 48000.0, 64).unwrap();
+    let mut out = stereo(32);
+    h.process(&mut [], &mut out, &[Send::OtherSpaceParam { time: 10, id: LEVEL, value: -3.0 }]);
+    assert!(out[0].iter().all(|&x| x == 1.0), "one run: a foreign-space event is ignored, not a boundary");
+    assert!(out[1].iter().all(|&x| x == 0.0), "a foreign-space parameter value is not stored");
 }
 
 #[test]
