@@ -98,6 +98,8 @@ fn guard<T>(at: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String
 thread_local! {
     /// Where the tests plant a panic (`guard`'s `at`).
     pub static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Per-thread frame-time cap for `Alone::checked_frame` in tests that measure pixel area on slow debug runners.
+    pub static FRAME_CAP: std::cell::Cell<Duration> = const { std::cell::Cell::new(MOST_FRAME) };
 }
 
 /// Reads a file the loader may serve: at most `MOST_BYTES`.
@@ -876,8 +878,12 @@ impl Alone {
     /// A frame within the limits, or why not.
     fn checked_frame(&mut self) -> Result<(), String> {
         let took = self.frame();
-        if took > MOST_FRAME {
-            return Err(format!("a frame took {:.1} ms at {}x{}, more than {} ms", ms(took), self.size.0, self.size.1, MOST_FRAME.as_millis()));
+        #[cfg(test)]
+        let cap = FRAME_CAP.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let cap = MOST_FRAME;
+        if took > cap {
+            return Err(format!("a frame took {:.1} ms at {}x{}, more than {} ms", ms(took), self.size.0, self.size.1, cap.as_millis()));
         }
         let n = elements_of(slint::platform::WindowAdapter::window(&*self.window));
         if n > MOST_ELEMENTS {
