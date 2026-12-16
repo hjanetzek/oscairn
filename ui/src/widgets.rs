@@ -277,14 +277,23 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
         return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
     for e in &elements {
-        let builtin = e.borrow().builtin_type().map(|b| b.name.to_string());
-        if let Some(name) = builtin.filter(|n| ELEMENTS.contains(&n.as_str())) {
-            return Err(format!("a widget may not have a {name}"));
+        // What it is made of: its builtin, through the components it inherits, or the native class the compiler resolved
+        // it to (as an element is by the time it is read here) and that class's parents.
+        let mut names: Vec<String> = e.borrow().builtin_type().map(|b| b.name.to_string()).into_iter().collect();
+        let mut base = e.borrow().base_type.clone();
+        while let ElementType::Component(c) = base {
+            base = c.root_element.borrow().base_type.clone();
         }
-        if let ElementType::Builtin(b) = &e.borrow().base_type {
-            if ELEMENTS.contains(&b.name.as_str()) {
-                return Err(format!("a widget may not have a {}", b.name));
-            }
+        let mut native = match base {
+            ElementType::Native(n) => Some(n),
+            _ => None,
+        };
+        while let Some(n) = native {
+            names.push(n.class_name.to_string());
+            native = n.parent.clone();
+        }
+        if let Some(name) = names.iter().find(|n| ELEMENTS.contains(&n.as_str())) {
+            return Err(format!("a widget may not have a {name}"));
         }
         visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
     }
@@ -1401,6 +1410,28 @@ mod tests {
     fn a_widget_reads_no_file_outside_its_folder() {
         let e = compile("import { X } from \"/etc/passwd\";\nexport component W inherits Rectangle {}\n", None).err().expect("refused");
         assert!(e.contains("outside the widget's folder"), "{e}");
+    }
+
+    /// Elements the compiler resolved to native classes are refused by name: a focus scope, text input, drag and drop
+    /// (they passed before: the name was looked for on the builtin only, which a resolved element no longer has).
+    #[test]
+    fn a_widget_may_not_take_the_focus_text_or_a_drag() {
+        let dir = std::env::temp_dir().join(format!("oscairn-widget-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\n";
+        let sources = [
+            ("FocusScope", "export component W inherits OscairnWidget { FocusScope { key-pressed(e) => { accept } } }"),
+            ("FocusScope", "component Box inherits FocusScope { }\nexport component W inherits OscairnWidget { Box { } }"),
+            ("TextInput", "export component W inherits OscairnWidget { TextInput { } }"),
+            ("DragArea", "export component W inherits OscairnWidget { DragArea { } }"),
+            ("DropArea", "export component W inherits OscairnWidget { DropArea { } }"),
+        ];
+        for (k, (name, body)) in sources.iter().enumerate() {
+            std::fs::write(dir.join(format!("w{k}.slint")), format!("{head}{body}\n")).unwrap();
+            let e = compile_widget(&dir, &format!("w{k}.slint"), "W").err().unwrap_or_else(|| panic!("{body} compiled"));
+            assert!(e.contains(&format!("may not have a {name}")), "{body}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Whether dropping compiled definitions frees their memory: resident size and the allocator's bytes in use, before,
