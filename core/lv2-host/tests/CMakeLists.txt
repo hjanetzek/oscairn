@@ -53,9 +53,14 @@ add_executable(oscairn-lv2-host-oracle ../rust/tests/host_oracle.cpp)
 target_link_libraries(oscairn-lv2-host-oracle PRIVATE oscairn_plugin_host PkgConfig::LILV)
 target_compile_options(oscairn-lv2-host-oracle PRIVATE -Wall -Wextra)
 add_dependencies(oscairn-lv2-host-oracle oscairn-lv2-fixture)
-add_test(NAME lv2-host-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_INCLUDE=${lv2_urids_include}" "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" "OSCAIRN_LV2_HOST_ORACLE=$<TARGET_FILE:oscairn-lv2-host-oracle>" "OSCAIRN_LV2_TEST_BUNDLE=${bundle}" ${SAMPLEPACK_CARGO} test --offline --test host_differential
-    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-host-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
-set_tests_properties(lv2-host-rust PROPERTIES TIMEOUT 300)
+# Under TSan, fixture.so links libtsan.so.2, which dlopen into the non-TSan Rust test binary
+# cannot load (static TLS block). lv2-host-rust still runs on non-TSan Linux and macOS, and
+# the C++ LV2 tests still run under TSan.
+if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
+    add_test(NAME lv2-host-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_INCLUDE=${lv2_urids_include}" "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" "OSCAIRN_LV2_HOST_ORACLE=$<TARGET_FILE:oscairn-lv2-host-oracle>" "OSCAIRN_LV2_TEST_BUNDLE=${bundle}" ${SAMPLEPACK_CARGO} test --offline --test host_differential
+        --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-host-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
+    set_tests_properties(lv2-host-rust PROPERTIES TIMEOUT 300)
+endif()
 
 add_executable(oscairn-lv2-worker-test worker.cpp)
 target_include_directories(oscairn-lv2-worker-test PRIVATE ../../clap-host/tests)

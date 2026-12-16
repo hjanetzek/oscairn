@@ -350,6 +350,14 @@ fn part_edit_while_playing_costs() {
 #[test]
 fn widget_repaint_costs() {
     use slint::platform::software_renderer::{RenderingRotation, RepaintBufferType};
+    struct RestoreFrameCap;
+    impl Drop for RestoreFrameCap {
+        fn drop(&mut self) {
+            crate::widgets::FRAME_CAP.with(|c| c.set(crate::widgets::MOST_FRAME));
+        }
+    }
+    crate::widgets::FRAME_CAP.with(|c| c.set(std::time::Duration::from_secs(5)));
+    let _restore_cap = RestoreFrameCap;
     crate::widgets::reset();
     let dir = std::env::temp_dir().join(format!("oscairn-widget-repaint-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
