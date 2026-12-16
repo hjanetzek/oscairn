@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+// The example widget of the widgets guide (docs/layout-widgets.md): a small envelope editor. Bound, in the layout's
+// order: values[0] the attack, values[1] the release. The attack rises across the left half and the release falls
+// across the right half; a handle on each is dragged sideways, and each half is a focus stop, so the dial and the knobs
+// reach both without touch.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+
+export component Envelope inherits OscairnWidget {
+    // The contract's names this widget uses, declared here (only a widget's own declarations are public).
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.5, h: 1, label: "Attack", kind: "value", index: 0 },
+        { x: 0.5, y: 0, w: 0.5, h: 1, label: "Release", kind: "value", index: 1 },
+    ];
+    callback select(int);
+    callback begin(int);
+    callback set(int, float);
+    callback end(int);
+
+    property <length> half: root.width / 2;
+    property <length> inset: Theme.pad;
+    property <length> span: root.half - 2 * root.inset;
+    property <length> top: Theme.pad + Theme.small;
+    property <length> bottom: root.height - Theme.pad;
+    // The peak's x, and where the release ends.
+    property <length> peak: root.inset + root.values[0] * root.span;
+    property <length> stop: root.half + root.inset + root.values[1] * root.span;
+
+    Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    Path {
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: root.inset / 1px; y: root.bottom / 1px; }
+        LineTo { x: root.peak / 1px; y: root.top / 1px; }
+        LineTo { x: root.half / 1px; y: root.top / 1px; }
+        LineTo { x: root.stop / 1px; y: root.bottom / 1px; }
+    }
+    // The handles: a touch takes the cursor to its stop, and a drag sets the value in one gesture.
+    for h[i] in [{ x: root.peak, y: root.top }, { x: root.stop, y: root.bottom }]: Rectangle {
+        x: h.x - 8px;
+        y: h.y - 8px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        // The focused handle is larger as well as brighter: meaning not carried by color alone.
+        border-width: i == root.focused ? 3px : 0px;
+        border-color: Theme.ink;
+        background: i == root.focused ? Theme.accent : Theme.muted;
+        TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.select(i);
+                    root.begin(i);
+                } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.end(i);
+                }
+            }
+            moved => {
+                root.set(i, max(0, min(1, root.values[i] + (self.mouse-x - self.pressed-x) / root.span)));
+            }
+        }
+    }
+    Text {
+        x: Theme.pad;
+        y: Theme.gap;
+        color: Theme.ink;
+        font-size: Theme.small;
+        text: root.focused >= 0 && root.focused < root.texts.length ? root.texts[root.focused] : "";
+    }
+}

@@ -1383,6 +1383,128 @@ pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
     timer
 }
 
+/// The most widget files a plugin's layout folder holds (RFC 0051, Security).
+pub const MOST_FILES: usize = 32;
+/// The most bytes of images (every file in `widgets/` that is not a `.slint` file) a plugin's layout folder holds.
+pub const MOST_IMAGES: u64 = 2 * 1024 * 1024;
+/// The screen the check tries a widget on: its `place`'s share of the FANTOM's page, at scale 1.
+const CHECK_SCREEN: (f64, f64) = (1280., 720.);
+
+/// A platform with no display, for the check: a widget's trial draws into a buffer of its own.
+struct Checking;
+
+impl slint::platform::Platform for Checking {
+    fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+        Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(slint::platform::software_renderer::RepaintBufferType::ReusedBuffer))
+    }
+}
+
+/// The widget check (RFC 0051 step 5, #625): `oscairn-ui --check-widgets LAYOUT`, which `oscairn-plugin-check` runs in a
+/// child process with a timeout and a memory limit, its stderr kept. Every `widget` element of the layout file is
+/// compiled, audited and tried as the runtime does before drawing it (`compile_widget`, `trial`: the same loader and
+/// limits), and the layout folder's `widgets/` is held to its limits. One line for each finding, `ok: `, `FAIL: ` or
+/// `warning: `, and whether nothing failed. shortcut: the deny list of `audit`, not the RFC's allow list; no warning on
+/// color literals or on shapes that repaint the whole widget; the frame time is this computer's, not the device's.
+pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
+    let _ = slint::platform::set_platform(Box::new(Checking)); // the tests have set theirs
+    let mut lines = vec![];
+    let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let doc: serde_json::Value = match std::fs::read(layout).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        Ok(d) => d,
+        Err(e) => return (false, vec![format!("FAIL: widgets of {name}: the layout cannot be read: {e}")]),
+    };
+    let mut found = vec![];
+    find_widgets(&doc, String::new(), &mut found);
+    if found.is_empty() {
+        return (true, lines);
+    }
+    let folder = layout.parent().unwrap_or(Path::new(".")).join(oscairn_layout::WIDGETS);
+    lines.extend(folder_limits(&folder));
+    // The first text a process draws loads its fonts (tens of milliseconds): drawn once before any widget is timed, as
+    // the shell has long done before it tries one.
+    let warm = "export component Warm inherits Window { Text { text: \"Warm 0123\"; } }";
+    if let Ok(d) = definition(block_on(compiler(None).build_from_source(warm.into(), PathBuf::from("warm.slint"))), None) {
+        if let Ok(mut alone) = Alone::new(&d, 0, (64, 32), 1.) {
+            alone.frame();
+        }
+    }
+    let grid = |k: &str, default: f64| doc.pointer(&format!("/screen/grid/{k}")).and_then(serde_json::Value::as_f64).filter(|n| *n >= 1.).unwrap_or(default);
+    let (columns, rows) = (grid("columns", 12.), grid("rows", 8.));
+    for (path, w) in found {
+        let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
+        let (source, component) = (text("source"), text("component"));
+        let at = format!("widget {name}{path} {source} ({component})");
+        let api = w.get("api").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if !API.contains(&(api as u32)) || api > u64::from(u32::MAX) {
+            lines.push(format!("warning: {at}: widget API version {api} is not one this host draws ({}): its fallback is drawn", API.start()));
+            continue;
+        }
+        let Some(file) = source.strip_prefix("widgets/").filter(|_| oscairn_layout::widget_file(Path::new(""), source).is_some()) else {
+            lines.push(format!("FAIL: {at}: not a file under its layout folder's widgets/"));
+            continue;
+        };
+        let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+        let place = |k: &str, whole: f64| w.pointer(&format!("/place/{k}")).and_then(serde_json::Value::as_f64).unwrap_or(whole);
+        let size = (((CHECK_SCREEN.0 * place("w", columns) / columns).round() as u32).max(1), ((CHECK_SCREEN.1 * place("h", rows) / rows).round() as u32).max(1));
+        let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
+        let job = Job { key, folder: folder.clone(), size, scale: 1., params };
+        let outcome = compile_widget(&folder, file, component).and_then(|d| guard("trial", || trial(&d, &job)));
+        match outcome {
+            Err(why) => lines.push(format!("FAIL: {at}: {why}")),
+            Ok(stops) => {
+                lines.push(format!("ok: {at} compiles and draws within the limits at {}x{}, {} focus stops", size.0, size.1, stops.len()));
+                if params > stops.len() {
+                    lines.push(format!("warning: {at} binds {params} parameters and has {} focus stops: the rest are reached only on the generated editor", stops.len()));
+                }
+            }
+        }
+    }
+    (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
+}
+
+/// Every `widget` element under `v`, with its JSON path.
+fn find_widgets<'a>(v: &'a serde_json::Value, path: String, out: &mut Vec<(String, &'a serde_json::Value)>) {
+    match v {
+        serde_json::Value::Object(m) if m.get("element").and_then(serde_json::Value::as_str) == Some("widget") => out.push((path, v)),
+        serde_json::Value::Object(m) => m.iter().for_each(|(k, x)| find_widgets(x, format!("{path}/{k}"), out)),
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| find_widgets(x, format!("{path}/{i}"), out)),
+        _ => {}
+    }
+}
+
+/// A layout folder's `widgets/` within its limits: at most `MOST_FILES` widget files of at most `MOST_BYTES` each, at
+/// most `MOST_IMAGES` bytes of other files, and no link.
+fn folder_limits(folder: &Path) -> Vec<String> {
+    let mut lines = vec![];
+    let (mut files, mut images, mut stack) = (0usize, 0u64, vec![folder.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let (path, Ok(meta)) = (e.path(), e.path().symlink_metadata()) else { continue };
+            let shown = path.strip_prefix(folder.parent().unwrap_or(folder)).unwrap_or(&path).display().to_string();
+            if meta.file_type().is_symlink() {
+                lines.push(format!("FAIL: widgets folder: {shown} is a link: a widget's files are never linked"));
+            } else if meta.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "slint") {
+                files += 1;
+                if meta.len() > MOST_BYTES {
+                    lines.push(format!("FAIL: widgets folder: {shown} is {} bytes, more than {MOST_BYTES}", meta.len()));
+                }
+            } else {
+                images += meta.len();
+            }
+        }
+    }
+    if files > MOST_FILES {
+        lines.push(format!("FAIL: widgets folder: {files} widget files, more than {MOST_FILES}"));
+    }
+    if images > MOST_IMAGES {
+        lines.push(format!("FAIL: widgets folder: {images} bytes of images, more than {MOST_IMAGES}"));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

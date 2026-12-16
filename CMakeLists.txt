@@ -73,6 +73,11 @@ if(NOT MSVC) # MSVC has no weak symbols, and a windows-msvc Rust library unwinds
     set_property(TARGET samplepack::samplepack APPEND PROPERTY INTERFACE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/core/plugin-host/src/rust_eh_personality.c")
 endif()
 
+# The UI in Rust (docs/rust-ui.md), the desktop app and the device's screens. Off by default:
+# cargo downloads its crates (Slint) on the first build.
+option(OSCAIRN_UI "Build the Rust UI, oscairn-ui (downloads its crates)" OFF)
+# Widgets compiled at run time (RFC 0051, the cargo feature widgets), and the widget check oscairn-plugin-check runs.
+option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" OFF)
 add_subdirectory(core)
 if(OSCAIRN_POSIX_HOST)
     add_subdirectory(devices/roland-fantom0)
@@ -84,9 +89,7 @@ endif()
 if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(sdk/rust) # the Rust plugin SDK's tests and examples, for this computer (its check needs core/control)
 endif()
-# The UI in Rust (docs/rust-ui.md), the desktop app and the device's screens. Off by default:
-# cargo downloads its crates (Slint) on the first build.
-option(OSCAIRN_UI "Build the Rust UI, oscairn-ui (downloads its crates)" OFF)
+# The UI in Rust (the options above, before core/, whose plugin check uses its widget checker).
 if(OSCAIRN_UI)
     add_subdirectory(ui)
     if(TARGET oscairn_standalone)

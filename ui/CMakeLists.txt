@@ -6,8 +6,7 @@
 set(OSCAIRN_UI_VENDOR "" CACHE PATH "A cargo directory source with every crate ui/Cargo.lock names; cargo then runs offline")
 set(ui_dir "${CMAKE_BINARY_DIR}/ui-cargo")
 set(ui_features --no-default-features --features $<IF:$<OR:$<BOOL:${OSCAIRN_ROLAND_FANTOM0}>,$<BOOL:${CMAKE_CROSSCOMPILING}>>,kms,desktop>)
-# Widgets compiled at run time (RFC 0051, the cargo feature widgets): off until step 1's device numbers are confirmed (#621).
-option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" OFF)
+# Widgets compiled at run time (RFC 0051, the cargo feature widgets; the option is the top folder's).
 if(OSCAIRN_UI_WIDGETS)
     list(APPEND ui_features --features widgets)
 endif()

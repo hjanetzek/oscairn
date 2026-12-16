@@ -26,7 +26,12 @@ Checked when built and tested; the sections below say how.
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
       ctest); `data` is bound but empty until step 6 feeds it
 - [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
-      `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
+      `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625). Built:
+      the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
+      (`files.txt`, `layout_docs.py`); the check is the runtime's own compile, audit and trial, run as
+      `oscairn-ui --check-widgets` in a child process ([As built](#the-contract-widget-api-version-1)); the deny list
+      now also catches elements the compiler resolved to native classes (a `FocusScope`, a `TextInput`, drag and drop,
+      which it had passed). Left: the allow list, the warnings on color literals and whole-rectangle repaints
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
@@ -368,8 +373,7 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   `widgets/` folder is the widget's folder: the loader and the source read serve only regular files whose canonical
   path is in it, so a symbolic link out of it (to another plugin's widgets or anything else), a device or a pipe is
   refused, and an import cannot reach another plugin's files. The Rust layout reader (`oscairn_layout`) reads the
-  `widget` element in version 2 files; layout.cpp does not know it yet, so the plugin check refuses such a file until
-  step 5.
+  `widget` element in version 2 files, and layout.cpp checks it the same (#625).
 - A widget changes a parameter only in answer to the person: its `set`, `begin` and `select` are taken while the host
   calls its `adjust` or `activate`, or while one of its own touch areas is pressed (`pressed` is the touch's, which
   the widget cannot set); otherwise they are dropped (`end` always closes a gesture it began). A value that is not a
