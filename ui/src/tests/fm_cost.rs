@@ -231,8 +231,9 @@ fn a_burst_of_drag_events_is_one_update_a_frame() {
 }
 
 /// What one frame of Part Edit costs while a Performance plays (#733): the FM page in the pane at the FANTOM's 1280x720
-/// at scale 1.55, the part's level bars changing at the meters' rate, eight values changing a tick, and both. Each frame's
-/// time in the software renderer and the pixels it repainted. A level bar repaints the bars, not the pane.
+/// at scale 1.55, drawn into the device's two buffers a quarter turn round; the part's level bars changing at the meters'
+/// rate, the top bar's CPU figure, both, eight values changing a tick, and values with the bars. Each frame's time in the
+/// software renderer and the pixels it repainted. A level bar repaints the bars, not the column or the pane.
 #[test]
 fn part_edit_while_playing_costs() {
     let mut f = page_on_the_shell_at("part-edit-cost", 1.55);
@@ -267,15 +268,45 @@ fn part_edit_while_playing_costs() {
         f.screen.frame();
     }
     let window = f.screen.w * f.screen.h;
+    // Drawn as the device draws (the KMS backend's two buffers, each two frames old when it comes back, a quarter turn
+    // round): a frame repaints what it and the one before changed.
+    let (mut buffers, mut ages, mut back) = ([vec![Rgb8Pixel::default(); window], vec![Rgb8Pixel::default(); window]], [0u8, 0u8], 0);
+    let mut device_frame = |screen: &mut super::Screen| -> Option<usize> {
+        use slint::platform::software_renderer::{RenderingRotation, RepaintBufferType};
+        slint::platform::update_timers_and_animations();
+        let mut painted = None;
+        screen.window.draw_if_needed(|renderer| {
+            renderer.set_repaint_buffer_type(match ages[back] {
+                1 => RepaintBufferType::ReusedBuffer,
+                2 => RepaintBufferType::SwappedBuffers,
+                _ => RepaintBufferType::NewBuffer,
+            });
+            renderer.set_rendering_rotation(RenderingRotation::Rotate90);
+            let region = renderer.render(&mut buffers[back], super::H);
+            painted = Some(region.iter().map(|(_, size)| size.width as usize * size.height as usize).sum());
+        });
+        painted?;
+        let (a, b) = ages.split_at_mut(1);
+        if back == 0 { super::age::presented(&mut a[0], &mut b[0]) } else { super::age::presented(&mut b[0], &mut a[0]) }
+        back = 1 - back;
+        painted
+    };
+    for _ in 0..4 {
+        f.screen.window.request_redraw();
+        device_frame(&mut f.screen); // each buffer painted whole, then the first frames of two-old buffers
+    }
     let mut worst_meter = 0;
-    for phase in ["meters", "values", "both"] {
+    for phase in ["meters", "cpu", "meters+cpu", "values", "both"] {
         let (mut ms, mut painted, mut frames, mut handled) = (vec![], 0, 0, 0.);
         for k in 0..40 {
-            if phase != "values" {
+            if phase != "values" && phase != "cpu" {
                 slint::platform::update_timers_and_animations();
                 answer(&mut f, 0.2 + 0.6 * ((k as f64) * 0.7).sin().abs(), 80);
             }
-            if phase != "meters" {
+            if phase.ends_with("cpu") {
+                super::meters(&ui, 30 + (k * 13) % 60, 40);
+            }
+            if phase == "values" || phase == "both" {
                 let changes: Vec<serde_json::Value> =
                     (0..8).flat_map(|j| [1, 2].map(|node| json!({"node": node, "kind": "value", "param": 101 + j, "value": 40. + ((k * 7 + j) % 50) as f64}))).collect();
                 f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "params.changed", "params": {"changes": changes}})));
@@ -287,12 +318,12 @@ fn part_edit_while_playing_costs() {
                 }
             }
             let t = Instant::now();
-            if f.screen.frame().is_some() {
+            if let Some(px) = device_frame(&mut f.screen) {
                 ms.push(t.elapsed().as_secs_f64() * 1e3);
-                painted += f.screen.painted;
+                painted += px;
                 frames += 1;
                 if phase == "meters" {
-                    worst_meter = worst_meter.max(f.screen.painted);
+                    worst_meter = worst_meter.max(px);
                 }
             }
         }
