@@ -353,6 +353,39 @@ int main()
         forged = s; forged.plugins[0].builds[0].signatures[0].key = other.publicKey;
         writePackage(root / "OtherBuildKey.olib", forged, signedRoot);
         check(refused(root / "OtherBuildKey.olib", {}, "a build signature by another key"), "a build signature by another key is refused");
+
+        // Display names (package, item, plugin): reject control, bidi, invisible/format, non-space whitespace and >128 chars.
+        {
+            const std::vector<std::pair<const char*, std::string>> badNames{
+                {"newline", "Lib\nFake"},
+                {"bidi RLO", "Lib\xE2\x80\xAE" "Fake"},
+                {"ZWSP", "Lib\xE2\x80\x8B" "Fake"},
+                {"tag char", "Lib\xF3\xA0\x81\x81" "Fake"},
+                {"variation selector", "Lib\xEF\xB8\x8F" "Fake"},
+                {"CGJ", "Lib\xCD\x8F" "Fake"},
+                {"Hangul filler", "Lib\xE3\x85\xA4" "Fake"},
+                {"NBSP", "Lib\xC2\xA0" "Fake"},
+                {"too long", std::string(129, 'a')},
+            };
+            int n = 0;
+            for(const auto& [label, badName] : badNames)
+            {
+                Package badPkg = s; badPkg.name = badName;
+                const auto pathPkg = root / ("BadPkgName-" + std::to_string(++n) + ".olib");
+                writePackage(pathPkg, badPkg, signedRoot);
+                check(refused(pathPkg, {}, std::string("package name ") + label), std::string("package name ") + label + " is refused");
+
+                Package badItem = s; badItem.items[0].name = badName;
+                const auto pathItem = root / ("BadItemName-" + std::to_string(++n) + ".olib");
+                writePackage(pathItem, badItem, signedRoot);
+                check(refused(pathItem, {}, std::string("item name ") + label), std::string("item name ") + label + " is refused");
+
+                Package badPlugin = s; badPlugin.plugins[0].name = badName;
+                const auto pathPlugin = root / ("BadPluginName-" + std::to_string(++n) + ".olib");
+                writePackage(pathPlugin, badPlugin, signedRoot);
+                check(refused(pathPlugin, {}, std::string("plugin name ") + label), std::string("plugin name ") + label + " is refused");
+            }
+        }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); ++failures; }
     fs::remove_all(root);

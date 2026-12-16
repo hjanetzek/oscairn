@@ -345,10 +345,11 @@ impl Screen {
     pub(super) fn package_info(&self, o: &Offer) -> Vec<InfoLine> {
         let head = |t: &str| InfoLine { head: true, text: t.into(), ..Default::default() };
         let line = |t: String| InfoLine { head: false, text: t.into(), ..Default::default() };
-        let mut lines = vec![head("Package"), line(format!("{} {}", o.title(), o.version.version))];
-        lines.extend(wrap(&o.package.summary, INFO_WIDTH).into_iter().map(line));
+        let mut lines = vec![head("Package"), line(format!("{} {}", crate::apps::prompt::clean(o.title()), crate::apps::prompt::clean(&o.version.version)))];
+        lines.extend(wrap(&crate::apps::prompt::clean(&o.package.summary), INFO_WIDTH).into_iter().map(line));
         if !o.package.tags.is_empty() {
-            lines.push(line(o.package.tags.join(", ")));
+            let tags: Vec<String> = o.package.tags.iter().map(|t| crate::apps::prompt::clean(t)).collect();
+            lines.push(line(tags.join(", ")));
         }
         lines
     }
