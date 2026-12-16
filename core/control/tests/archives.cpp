@@ -725,7 +725,10 @@ int main(int argc, char** argv)
             const auto build = temp.path / "s-build" / "oscairn-splitters.clap";
             fs::create_directories(build.parent_path());
             fs::copy(splitters, build, fs::copy_options::recursive);
-            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join 0.1.0 " + platform() + " " + shell(build));
+            Session versionProbe(48000, 64); // the build's own version, so a version bump needs no edit here
+            versionProbe.add("split", build.string(), "org.oscairn.split"); versionProbe.commit();
+            const auto version = versionProbe.graphState().topology.nodes.at(0).plugin.version;
+            const auto signedBoth = run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join " + shell(version) + " " + platform() + " " + shell(build));
             check(signedBoth.first == 0 && signing::readSignatures(build.string() + ".sig").size() == 2, "the bundle is signed for each plugin: " + signedBoth.second);
             const auto package = temp.path / "Splitters.olib";
             // Under the AGPL: its license text and source travel with it (§6), and it is refused without them.
@@ -733,14 +736,14 @@ int main(int argc, char** argv)
             std::ofstream(copying) << "GNU AFFERO GENERAL PUBLIC LICENSE\n";
             const auto pack = [&](const fs::path& to, const std::string& options) {
                 return run(packer + " plugin-package --key " + shell(author) + " --license AGPL-3.0-or-later " + options + " --plugin org.oscairn.split 'Oscairn Split' --plugin org.oscairn.join 'Oscairn Join' " +
-                           shell(to) + " clap org.oscairn.splitters 0.1.0 'Oscairn Splitters' " + platform() + "=" + shell(build) + " 2>&1");
+                           shell(to) + " clap org.oscairn.splitters " + shell(version) + " 'Oscairn Splitters' " + platform() + "=" + shell(build) + " 2>&1");
             };
             const auto noSource = pack(temp.path / "Without.olib", "--license-file " + shell(copying));
             check(noSource.first != 0 && noSource.second.find("come without their source") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its source is refused: " + noSource.second);
             const auto noText = pack(temp.path / "Without.olib", "--source https://github.com/oscairn/oscairn v0.1.0");
             check(noText.first != 0 && noText.second.find("or a licenses part") != std::string::npos && !fs::exists(temp.path / "Without.olib"), "an AGPL plugin package without its license text is refused: " + noText.second);
             const auto packed = pack(package, "--license-file " + shell(copying) + " --source https://github.com/oscairn/oscairn 0123456789abcdef0123456789abcdef01234567");
-            check(packed.first == 0 && packed.second.find("packed org.oscairn.splitters 0.1.0 with 2 parts") != std::string::npos, "oscairn-sign packs a bundle with two plugins: " + packed.second);
+            check(packed.first == 0 && packed.second.find("packed org.oscairn.splitters " + version + " with 2 parts") != std::string::npos, "oscairn-sign packs a bundle with two plugins: " + packed.second);
             const auto read = readPackage(package, {});
             const auto parts = openPackage4(package).value().parts; // its build part, then its licenses part (RFC 0050)
             check(read.id == "org.oscairn.splitters" && read.plugins.size() == 2 && parts.at(0).builds.size() == 2 && parts[0].builds[0].path == parts[0].builds[1].path &&
@@ -754,8 +757,8 @@ int main(int argc, char** argv)
             const auto provider = temp.path / "s-provider" / "oscairn-splitters.clap";
             fs::create_directories(provider.parent_path());
             fs::copy(build, provider);
-            run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets 0.1.0 " + platform() + " " + shell(provider));
-            const auto extra = run(packer + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters 0.1.0 Splitters " + platform() + "=" + shell(provider) + " 2>&1");
+            run(packer + " build " + shell(author) + " clap org.oscairn.split,org.oscairn.join,org.oscairn.splitters.presets " + shell(version) + " " + platform() + " " + shell(provider));
+            const auto extra = run(packer + " plugin-package --license MIT --plugin org.oscairn.split Split --plugin org.oscairn.join Join " + shell(temp.path / "Provider.olib") + " clap org.oscairn.splitters " + shell(version) + " Splitters " + platform() + "=" + shell(provider) + " 2>&1");
             check(extra.first != 0 && extra.second.find("is not over this build of any --plugin") != std::string::npos && !fs::exists(temp.path / "Provider.olib"),
                   "a signature over an ID not packed is refused: " + extra.second);
             Session s(48000, 64);
@@ -767,7 +770,7 @@ int main(int argc, char** argv)
             const auto listed = s.installedPlugins();
             check(listed.size() == 2 && listed[0].id == "org.oscairn.join" && listed[1].id == "org.oscairn.split" && listed[0].platforms == std::vector<std::string>{platform()} &&
                   listed[1].platforms == std::vector<std::string>{platform()}, "the store lists each plugin");
-            const auto stored = [&](const char* id) { return temp.path / "s" / "Plugins" / "clap" / pluginFolderName(id, "0.1.0") / platform() / build.filename(); };
+            const auto stored = [&](const char* id) { return temp.path / "s" / "Plugins" / "clap" / pluginFolderName(id, version) / platform() / build.filename(); };
             const auto split = stored("org.oscairn.split"), join = stored("org.oscairn.join");
             check(fs::exists(split) && fs::exists(join) && bundleDigest(split) == bundleDigest(build) && bundleDigest(join) == bundleDigest(build), "each has the whole bundle in the store");
             check(fs::exists(split.parent_path().parent_path() / "Licenses" / "COPYING") && fs::exists(join.parent_path().parent_path() / "Licenses" / "COPYING"), "and the license text beside it");
