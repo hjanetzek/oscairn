@@ -2007,6 +2007,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
                         continue;}
                     state[path.back().first]=2;path.pop_back();}}
             if(busWays(parts)>busVisits)bad("a bus reaches other buses by more than 256 ways");
+            if(splitPaths(parts,disabled,offModes)>splitVisits)bad("a part's splits make more than 4096 paths");
         }
         for(auto c:array(field(d,"wires"),Graph::maxAudioConnections)){
             Wire w;const auto kind=text(field(c,"kind")),owner=text(field(c,"owner"));
@@ -2494,6 +2495,7 @@ std::vector<std::string> Session::loadSoundInto(uint32_t partId,const fs::path& 
             sound.splits.push_back(std::move(split));
         }
         if(nodesOf(sound).size()!=added.size())bad("every node of a Sound is in its part, once");
+        if(splitPaths({sound},disabled_,offModes_)>splitVisits)bad("a part's splits make more than 4096 paths");
         // Its wires: user wires as they were; its part wires' Mix, for the rebuilt ones to take.
         std::vector<Wire> users,mixes;
         for(auto c:array(field(d,"wires"),Graph::maxAudioConnections)){
@@ -2846,6 +2848,7 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
         // What comes targets only what comes, so it is checked alone as a read is.
         if(controlPaths(macros)>controlVisits)bad("a control reaches other controls by more than 4096 paths");
         if(busWays(parts)>busVisits)bad("a bus reaches other buses by more than 256 ways");
+        if(splitPaths(parts,disabled_,offModes_)>splitVisits)bad("a part's splits make more than 4096 paths");
         // Scenes: all with all of it, else those chosen, each under a name free here, holding
         // only what comes.
         {
