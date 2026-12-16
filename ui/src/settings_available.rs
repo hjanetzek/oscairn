@@ -405,7 +405,7 @@ impl Page for Available {
             // The install prompt: the next page, the install again with the person's yes, or nothing installed.
             (Some(Ask::Apps(ctx, mut prompt)), choice) => match prompt.answer(choice) {
                 Answer::Next(_) => self.ask_apps(ctx, *prompt, c),
-                Answer::Confirmed { grant, accept } => self.install(InstallCtx { grant, accept: ctx.accept || accept, ..ctx }, c),
+                Answer::Confirmed { grant, accept } => self.install(InstallCtx { grant: crate::apps::prompt::merged(&ctx.grant, grant), accept: ctx.accept || accept, ..ctx }, c),
                 Answer::Declined => self.said = "Nothing installed.".into(),
             },
             (Some(Ask::Code(ctx, q)), Some(i)) if Some(i) == q.trust => {

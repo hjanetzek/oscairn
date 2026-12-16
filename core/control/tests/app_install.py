@@ -88,7 +88,15 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
                      '--library', f'{package_id}.examples', version, 'Examples', temp / 'src' / name / 'examples', '--optional']
         run(tool, 'package', '--key', temp / f'{key}.key', '--id', package_id, '--name', 'Gig', '--release', version, '--license', 'MIT',
             '--app', f'{here}={temp / "src" / name / here}', '--app', f'{other}={temp / "src" / name / other}', *extra, out)
+        made[out] = (app_id, version, keys[key][1] if signed else '')
         return out
+
+    made = {}  # each package's app: its ID, version and the signing key the prompt shows (empty when unsigned)
+
+    def consent(olib, permissions, version=None, key=None):
+        """The person's yes to `olib`'s app, as the prompt sends it: bound to the version and key it showed."""
+        app_id, shown_version, shown_key = made.get(olib, ('', '0', ''))  # a package the test made by hand: a yes for nothing it holds
+        return {'version': version or shown_version, 'key': shown_key if key is None else key, 'permissions': list(permissions)}
 
     v1, v2 = app_package('v1'), app_package('v2', '2.0.0')
     v1_other_files = app_package('v1-other', program='#!/bin/sh\nexit 1\n')
@@ -136,10 +144,13 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         assert ('error' in response) == expect_error, (method, response)
         return response.get('error') if expect_error else response.get('result')
 
-    # The person's yes from the install prompt, as the trusted client sends it: what the test apps ask for.
+    # The person's yes from the install prompt, as the trusted client sends it: what the test apps ask for. Given as
+    # {app: [permissions]}, it is sent bound to the version and key of the package installed (consent).
     yes = {'com.example.gig': ['library']}
 
     def params(olib, accept, grant):
+        if grant is not None:
+            grant = {app: consent(olib, g) if isinstance(g, list) else g for app, g in grant.items()}
         return {'file': str(olib), 'asLibrary': True, 'acceptUnsignedCode': accept, **({'grant': grant} if grant is not None else {})}
 
     def install(olib, accept=False, grant=yes):
@@ -343,6 +354,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
               'its refusal names the app, its publisher and what it asks for, granted nothing yet: ' + json.dumps(apps))
         refused(with_system, 'confirm what it may do', 'a yes to some of what it asks for is no yes', grant={'com.example.gig': ['library']})
         refused(with_system, 'confirm what it may do', 'nor is a yes for another app', grant={'com.example.other': ['library', 'system']})
+        refused(with_system, 'confirm what it may do', 'nor a yes given for another version', grant={'com.example.gig': consent(with_system, ['library', 'system'], version='9.0.0')})
+        refused(with_system, 'confirm what it may do', 'nor a yes given for another signing key', grant={'com.example.gig': consent(with_system, ['library', 'system'], key=keys['other'][1])})
         error = rpc('library.install', params(with_system, False, {'com.example.gig': ['library', 'flying']}), expect_error=True)
         check(error['code'] == -32602 and 'unknown permission' in error['message'], 'a yes naming an unknown permission is refused: ' + error['message'])
         check(versions() == [] and app_part() is None, 'nothing installed without the yes')
@@ -415,11 +428,11 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         state = job('packages.install', {'source': address, 'id': 'com.example.gig-package'})
         check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [], 'without the yes it waits: ' + json.dumps(state)[:300])
         check([(c['id'], c['permissions'], c['granted']) for c in state['installed']['code'] if c['kind'] == 'app'] == [('com.example.gig', ['library'], None)], 'the job says what it asks for')
-        state = job('packages.install', {'source': address, 'id': 'com.example.gig-package', 'grant': {'com.example.gig': ['library']}})
+        state = job('packages.install', {'source': address, 'id': 'com.example.gig-package', 'grant': {'com.example.gig': consent(v1, ['library'])}})
         check(state['state'] == 'done' and versions() == ['com.example.gig@1.0.0'], 'an app installs from a repository: ' + json.dumps(state)[:300])
         granted = [q.get('permissions') for r in json.loads((home / 'packages.json').read_text())['packages'] for q in r.get('parts', []) if q['kind'] == 'app']
         check(granted == [['library']], 'with its grants recorded')
-        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'grant': {'com.example.sys': ['library', 'system']}})
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'grant': {'com.example.sys': consent(with_system_examples, ['library', 'system'])}})
         check(state['state'] == 'done' and 'com.example.sys@1.0.0' in versions(), 'an app asking for system installs from a repository with the yes: ' + json.dumps(state)[:300])
         # Its app gone from the store (a part not here is fetched again), so adding a part installs the app anew.
         for f in (home / 'Apps' / 'com.example.sys@1.0.0').rglob('*'):
@@ -437,7 +450,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True})
         check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [],
               'from a repository, an app asking for system by a key not trusted for apps waits for the yes, accepted or not: ' + json.dumps(state)[:300])
-        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True, 'grant': {'com.example.sys': ['library', 'system']}})
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True, 'grant': {'com.example.sys': consent(with_system_examples, ['library', 'system'])}})
         check(state['state'] == 'done' and versions() == ['com.example.sys@1.0.0'], 'and with the yes it goes in: ' + json.dumps(state)[:300])
 
         # Hostile: an app part whose ID is a path is refused whole by the reader, nothing written outside the store.

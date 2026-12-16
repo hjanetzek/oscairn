@@ -1089,11 +1089,45 @@ fn an_app_asks_what_it_may_do_before_it_installs() {
         }
         let sent = r.e.called("packages.install");
         if installs {
-            assert_eq!(sent, [json!({"source": "https://packages.oscairn.org", "id": "org.delta", "version": "3.0.0", "acceptUnsignedCode": status != "trusted", "replace": false, "grant": {"com.example.gig": ["play", "system"]}})], "{status}");
+            assert_eq!(sent, [json!({"source": "https://packages.oscairn.org", "id": "org.delta", "version": "3.0.0", "acceptUnsignedCode": status != "trusted", "replace": false, "grant": {"com.example.gig": {"version": "1.0.0", "key": "c0ffee", "permissions": ["play", "system"]}}})], "{status}");
             assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
         } else {
             assert!(sent.is_empty(), "declined, nothing installed: {sent:?}");
             assert!(r.said().contains("Nothing installed."), "{:?}", r.said());
         }
     }
+}
+
+// A package whose dependency carries an app too (L3 of the #714 review): the engine asks about one package at a time,
+// so the prompt comes twice, and the install that goes in carries both yeses, not only the last.
+#[test]
+fn a_dependencys_app_is_asked_about_and_both_yeses_go_with_the_install() {
+    let mut r = available();
+    let app = |id: &str, name: &str| json!({"kind": "app", "id": id, "name": name, "version": "1.0.0", "platform": "macos-arm64", "status": "trusted", "key": "1234abcd5678ef90", "keyName": "Delta Audio", "publicKey": "c0ffee", "permissions": ["play"], "granted": null});
+    r.e.install_code = vec![("org.delta".into(), json!([app("com.example.gig", "Gig"), app("com.example.dep", "Helper")]))];
+    r.e.installs = vec![(
+        "https://packages.oscairn.org".into(), "org.delta".into(), "3.0.0".into(),
+        json!({"added": 1, "skipped": 0, "notes": [], "code": [], "dependencies": []}),
+        json!({"id": "org.delta", "version": "3.0.0", "kind": "package", "repository": "https://packages.oscairn.org", "sha256": "", "signers": [], "otherBuild": false, "withdrawn": null, "dependency": false, "name": "Delta Pack"}),
+    )];
+    r.tool("Refresh");
+    r.later_all();
+    for _ in 0..3 {
+        r.act(Action::Move { pane: None, by: 1 });
+    }
+    r.tool("Install");
+    r.answer_notice("Install");
+    r.later_all();
+    let mut titles = vec![];
+    for _ in 0..4 {
+        let Some((title, _, _)) = r.notice.clone() else { break };
+        titles.push(title);
+        r.answer_notice("Install");
+        r.later_all();
+    }
+    assert_eq!(titles, ["Install Gig?", "Install Helper?"], "each app asked about once");
+    let sent = r.e.called("packages.install");
+    let last = &sent.last().unwrap()["grant"];
+    assert_eq!(last.as_object().map(|g| g.keys().cloned().collect::<Vec<_>>()), Some(vec!["com.example.dep".to_string(), "com.example.gig".to_string()]), "{last}");
+    assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
 }

@@ -336,7 +336,7 @@ struct Session::PackageWork {
     struct Staged4 { Package4 package; StagedParts staged; fs::path into; std::vector<std::string> optional; };
     std::vector<Staged4> parts;
     bool acceptUnsignedCode=false;
-    std::map<std::string,std::vector<std::string>> consent; // what the person confirmed of its apps' permissions (confirmApps)
+    std::map<std::string,AppConsent> consent; // what the person confirmed of its apps' permissions (confirmApps)
     bool replace=false;      // the user chose the repository's build over a different one installed
     std::string source;      // the repository's address, recorded with what it installs
     std::atomic<bool> cancel=false; // set when the session goes: a download stops

@@ -3554,7 +3554,7 @@ void Session::ownerKept(const std::string& kind,const std::string& id,const std:
         writeAtomically(file,signer+'\n'+here+'\n');}
 }
 
-Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs,const std::map<std::string,std::vector<std::string>>& consent) {
+Control::Installed Session::installParts(const Package4& p,StagedParts& staged,bool asLibraryOwn,const std::vector<std::string>& chosen,const std::vector<std::string>& optional,bool acceptUnsignedCode,bool checkOnly,bool replace,const std::optional<std::string>& recordAs,const std::map<std::string,AppConsent>& consent) {
     settleApps();
     Installed out;
     std::vector<Recorded> records;
@@ -3661,11 +3661,14 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(!read || (owner && (owner->first!=part.id || owner->second!=key)) || (!owner && data))
                 refuse("there is kept data of the app "+(owner?owner->first:part.id)+" here that is not this publisher's; remove that data first (apps.removeData)");
         }
-        // Confirmed: every permission it asks for is in the person's yes. Needed for a first install and for an update asking more.
-        const auto yes=consent.find(part.id);
+        // Confirmed: every permission it asks for is in the person's yes, given for this version and this signing key (what the
+        // prompt showed). Needed for a first install and for an update asking more.
+        const auto shown=s.status=="unsigned"?std::string():s.publicKey;
+        auto yes=consent.find(part.id);
+        if(yes!=consent.end() && (yes->second.version!=part.version || yes->second.key!=shown))yes=consent.end();
         const bool asksMore=!granted || std::any_of(asked.begin(),asked.end(),[&](const auto& x){return !std::count(granted->begin(),granted->end(),x);});
         if(asksMore){
-            if(yes!=consent.end() && std::all_of(asked.begin(),asked.end(),[&](const auto& x){return std::count(yes->second.begin(),yes->second.end(),x)>0;}))
+            if(yes!=consent.end() && std::all_of(asked.begin(),asked.end(),[&](const auto& x){return std::count(yes->second.permissions.begin(),yes->second.permissions.end(),x)>0;}))
                 confirmed=uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
             else unconfirmed+=(unconfirmed.empty()?"":", ")+part.name+" "+part.version;
         }

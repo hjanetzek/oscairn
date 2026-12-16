@@ -741,7 +741,10 @@ namespace oscairn
         virtual void removeAppData(const std::string& app) = 0;
         // What the person confirmed in the install prompt (#710) for the installs that follow (library.install and
         // packages.install `grant`), by app ID: the transport sets it from the trusted client alone and clears it after.
-        virtual void confirmApps(std::map<std::string, std::vector<std::string>>) {}
+        // Each yes is bound to the version and the signing key the prompt showed (publicKey, empty when unsigned): a yes for
+        // one never installs another.
+        struct AppConsent { std::string version, key; std::vector<std::string> permissions; };
+        virtual void confirmApps(std::map<std::string, AppConsent>) {}
         // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
         virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a

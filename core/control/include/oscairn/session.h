@@ -135,7 +135,7 @@ namespace oscairn
         std::string appStarted(const std::string& app, const std::string& version) override;
         std::string appFailed(const std::string& app, const std::string& version) override;
         void removeAppData(const std::string& app) override;
-        void confirmApps(std::map<std::string, std::vector<std::string>> grant) override { appConsent_ = std::move(grant); }
+        void confirmApps(std::map<std::string, AppConsent> grant) override { appConsent_ = std::move(grant); }
         void onAppRunning(std::function<bool(const std::string& app)> running) override { appRunning_ = std::move(running); }
         Preinstall preinstalled() override;
         /// From the host at start, on the control thread: installs the packages the repository
@@ -559,7 +559,7 @@ namespace oscairn
         std::vector<AppMemory> alwaysAvailable_, running_;
         std::function<void(const std::string&)> appLetGo_;
         std::function<bool(const std::string&)> appRunning_;
-        std::map<std::string, std::vector<std::string>> appConsent_; // confirmApps: what the person confirmed, for the install asked now
+        std::map<std::string, AppConsent> appConsent_; // confirmApps: what the person confirmed, for the install asked now
         std::vector<std::string> appNotices_; // said once the Performance is open (opening replaces the notices)
         uint64_t useClock_ = 0; // counts starts and fronts of apps
         std::vector<AppMemory> ending_; // let go, their processes maybe still alive (the transport ends them in the background); not counted in admission
@@ -1058,7 +1058,7 @@ namespace oscairn
         void ownerKept(const std::string& kind, const std::string& id, const std::string& version, const std::string& signer);
         Installed installParts(const Package4& package, StagedParts& staged, bool asLibrary, const std::vector<std::string>& items, const std::vector<std::string>& optional,
                                bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt,
-                               const std::map<std::string, std::vector<std::string>>& consent = {}); // consent: confirmApps' at the request
+                               const std::map<std::string, AppConsent>& consent = {}); // consent: confirmApps' at the request
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
         void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild, const std::map<std::string, std::vector<std::string>>& appGrants = {}); // appGrants: each app's permissions granted, by ID
         void settleApps(); // what an install or removal cut short is swept from the app store; a complete version never

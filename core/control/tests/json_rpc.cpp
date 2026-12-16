@@ -194,8 +194,8 @@ namespace
             if( !refused || refused->find("-32008") == std::string::npos || refused->find("takes no grant from an app") == std::string::npos )
                 throw std::runtime_error("an app gave a grant to " + method + ": " + refused.value_or(""));
         }
-        const auto trusted = f.rpc.dispatch(R"({"jsonrpc":"2.0","id":1,"method":"library.install","params":{"file":"/nonexistent.olib","grant":{"com.example.gig":["system"]}}})");
-        if( !trusted || trusted->find("takes no grant") != std::string::npos ) throw std::runtime_error("the trusted client's grant was refused: " + trusted.value_or(""));
+        const auto trusted = f.rpc.dispatch(R"({"jsonrpc":"2.0","id":1,"method":"library.install","params":{"file":"/nonexistent.olib","grant":{"com.example.gig":{"version":"1.0","key":"","permissions":["system"]}}}})");
+        if( !trusted || trusted->find("takes no grant") != std::string::npos || trusted->find("-32602") != std::string::npos ) throw std::runtime_error("the trusted client's grant was refused: " + trusted.value_or(""));
         std::cout << "ok: only the trusted client gives a grant\n";
     }
 }

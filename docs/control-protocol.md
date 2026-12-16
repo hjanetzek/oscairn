@@ -1984,8 +1984,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
 
   What an app may do is the person's to confirm (#710). A first install of an app, and an update asking
   for a permission the newest version here was not granted, go in only when the install's `grant`
-  (`library.install` and `packages.install`: `{<app ID>: [permission, ...]}`) holds every permission the
-  app asks for; otherwise the install is refused, nothing installed: "the app <name> <version> waits for
+  (`library.install` and `packages.install`: `{<app ID>: {version, key, permissions}}`) holds every
+  permission the app asks for, given for that app's version and signing key as the refusal showed them
+  (`version`, and `publicKey`, empty when unsigned): a yes for one version or key installs no other;
+  otherwise the install is refused, nothing installed: "the app <name> <version> waits for
   you to confirm what it may do; install it from the install prompt" (`-32005` from `library.install`
   with `data` `{code}`; a `packages.job` failed with `installed.code`), unless code of an unknown source
   other than the app's waits for its own yes first. `code` then lists each app as `kind` `app` with `id`,
@@ -1994,7 +1996,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   (`-32008`), so no app consents for itself or another. The Rust UI asks before such an install with
   the app's name, its publisher and whether its key is trusted (an unknown or unsigned publisher marked),
   and each permission in the words below; `system`, `network` and `background` are then asked one by one,
-  and declining any page installs nothing. The person's yes to an app of an unknown publisher is also the
+  and declining any page installs nothing. Names from the package (the app's, its key's) are shown on one
+  line, without control characters or characters that reorder or hide text, and cut past 40 characters,
+  beside the app's ID. Each try of a package whose dependency carries an app too carries every yes given
+  so far. The person's yes to an app of an unknown publisher is also the
   yes to its code (`acceptUnsignedCode`). The words are `PERMISSIONS` in `ui/src/apps/prompt.rs`, which a
   test holds to this table and to the engine's permission lists:
 

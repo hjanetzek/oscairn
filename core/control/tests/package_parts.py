@@ -277,7 +277,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
             check(f'app com.example.stepper 1.0.0 {platform} {keys["publisher"][0]}' in lines, 'an app part is packed, signed and read back: ' + json.dumps(lines))
         # It asks what it may do first (#710), then, with the person's yes, for its code of an unknown source.
         refused(with_app, 'confirm what it may do', 'an app by a key trusted for plugins only asks before it installs')
-        error = rpc('library.install', {'file': str(with_app), 'asLibrary': True, 'grant': {'com.example.stepper': []}}, expect_error=True)
+        error = rpc('library.install', {'file': str(with_app), 'asLibrary': True, 'grant': {'com.example.stepper': {'version': '1.0.0', 'key': keys['publisher'][1], 'permissions': []}}}, expect_error=True)
         check('unknown source' in error['message'] and nothing_from('its code')[0], 'with the yes, its code still asks: ' + error['message'])
 
         tampered = temp / 'tampered.olib'

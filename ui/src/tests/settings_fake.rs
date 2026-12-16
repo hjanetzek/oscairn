@@ -517,14 +517,19 @@ impl Settings {
                         let code = self.install_code.iter().find(|c| c.0 == pid).map(|c| c.1.clone()).unwrap_or(json!([]));
                         let for_plugins = |k: &Value| self.trust.iter().any(|t| t["key"] == *k && t["scope"].as_array().is_some_and(|s| s.iter().any(|x| x == "plugins")));
                         let blocked = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] != "app" && (s["status"] == "unsigned" || (s["status"] == "unknown" && !for_plugins(&s["publicKey"])))));
-                        // An app waits for the person's yes to every permission it asks for (performance.cpp `installParts`).
-                        let covered = |s: &Value| s["permissions"].as_array().into_iter().flatten().all(|x| grant[s["id"].as_str().unwrap_or_default()].as_array().is_some_and(|g| g.contains(x)));
-                        let waits = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] == "app" && !(grant.get(s["id"].as_str().unwrap_or_default()).is_some() && covered(s))));
+                        // An app waits for the person's yes to every permission it asks for, given for its version and key
+                        // (performance.cpp `installParts`). Package by package, as the engine judges a package and then each
+                        // it needs: the refusal names the first app that waits (its package's), not the others.
+                        let covered = |s: &Value| {
+                            let g = &grant[s["id"].as_str().unwrap_or_default()];
+                            g["version"] == s["version"] && g["key"] == s["publicKey"] && s["permissions"].as_array().into_iter().flatten().all(|x| g["permissions"].as_array().is_some_and(|l| l.contains(x)))
+                        };
+                        let waiting = code.as_array().and_then(|c| c.iter().find(|s| s["kind"] == "app" && !covered(s)).cloned());
                         let unknown_app = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] == "app" && s["status"] != "trusted"));
-                        if waits && (accept || !blocked) {
+                        if let Some(app) = waiting.filter(|_| accept || !blocked) {
                             answer["state"] = "failed".into();
                             answer["error"] = json!("the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
-                            answer["installed"]["code"] = code;
+                            answer["installed"]["code"] = json!([app]);
                         } else if (blocked || unknown_app) && !accept {
                             // Refused before anything is installed, its signers listed to ask about (json_rpc.cpp `installed.code`).
                             answer["state"] = "failed".into();

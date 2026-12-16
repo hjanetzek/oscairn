@@ -416,3 +416,27 @@ fn the_install_prompt_is_calm_and_marks_an_unknown_publisher() {
         }
     }
 }
+
+// A name from a package may hold anything (L2 of the #714 review): line breaks, bidi overrides, a hundred characters.
+// The prompt draws it flattened and cut, so the publisher line, the permissions, the mark and both choices all fit the
+// FANTOM-07's screen without scrolling, and the mark is drawn. Pictured: target/screens/apps-prompt-hostile-name-fantom.png.
+#[test]
+fn the_install_prompt_draws_a_hostile_name_flattened_with_everything_in_view() {
+    use crate::apps::prompt::Prompt;
+    let name = format!("Gig{}\u{202E}Trusted Studio{}", "\n".repeat(60), "!".repeat(110));
+    let code = json!([{"kind": "app", "id": "com.example.gig", "name": name, "version": "2.0.0\n\n\n\n", "status": "unknown", "key": "0123456789abcdef", "keyName": "Example\n\n\nAudio", "publicKey": "pk", "permissions": ["play", "midi"], "granted": null}]);
+    let mut s = Screen::sized(1280, 720);
+    s.set_scale(1.55);
+    let page = Prompt::from_code(&code).unwrap().page();
+    let choices: Vec<&str> = page.choices.iter().map(String::as_str).collect();
+    let _n = Notice::open(&s.ui, &page.title, &page.message, &choices);
+    Notice::warn(&s.ui, &page.warning);
+    s.frame();
+    s.frame();
+    let ns = s.ui.global::<NoticeState>();
+    assert!(!ns.get_title().contains('\n') && !ns.get_title().contains('\u{202E}'), "{:?}", ns.get_title());
+    assert!(ns.get_lead() + ns.get_total() <= ns.get_per_view(), "the message and both choices fit without scrolling: lead {}, {} choices, {} fit", ns.get_lead(), ns.get_total(), ns.get_per_view());
+    let d = s.ui.global::<ThemeGlobal>().get_danger();
+    assert!(s.pixels.iter().any(|p| p.r.abs_diff(d.red()) < 8 && p.g.abs_diff(d.green()) < 8 && p.b.abs_diff(d.blue()) < 8), "the unknown-publisher mark is drawn");
+    png(&s, "apps-prompt-hostile-name-fantom");
+}

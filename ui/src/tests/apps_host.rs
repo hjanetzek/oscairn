@@ -177,7 +177,7 @@ fn an_app_from_a_package_is_installed_started_updated_and_removed() {
     let data = engine.home.join("data");
     let store = data.join("Apps");
     // As the install prompt sends it once the person has said yes (#710).
-    let install = |olib: &Path| engine.call("library.install", json!({"file": olib, "asLibrary": true, "grant": {"com.example.gig": ["library"]}}));
+    let install = |olib: &Path| engine.call("library.install", json!({"file": olib, "asLibrary": true, "grant": {"com.example.gig": {"version": "1.0.0", "key": public, "permissions": ["library"]}}}));
     let versions = || -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&store).map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect()).unwrap_or_default();
         v.sort();

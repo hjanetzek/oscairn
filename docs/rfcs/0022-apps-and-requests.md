@@ -38,7 +38,7 @@ an app travels in a package of format 4 as an `app` part per platform, signed ov
 ([library-archive.md](../library-archive.md#version-4)), packed and signed by `oscairn-sign` and read and checked by
 the Rust reader. The installer puts this device's build into `Apps/<id>@<version>/<platform>/`, read-only, judged
 against keys trusted for `apps` (unsigned or unknown asks, a revoked key's never; an update only from the key that
-installed the version here, still trusted, never older or equal in value, never asking for more permissions); the
+installed the version here, still trusted, never older or equal in value, and asking for more permissions only with the person's yes, #710); the
 permissions it asked for are recorded at install and are all the host grants; its data folder is bound to its
 publisher's key and handed to no other; an update goes in beside the version here and the host starts it at the app's
 next start, keeping it once it has run 5 s (`apps.started`) and going back to the version before it when it fails

@@ -1263,9 +1263,9 @@ impl Screen {
         match prompt.answer(choice) {
             Answer::Next(_) => self.ask_apps(after, prompt),
             Answer::Confirmed { grant, accept } => match after {
-                AppsAfter::Catalog(ctx) => self.install_package(catalog_flow::Ctx { grant, accept: ctx.accept || accept, ..ctx }),
+                AppsAfter::Catalog(ctx) => self.install_package(catalog_flow::Ctx { grant: crate::apps::prompt::merged(&ctx.grant, grant), accept: ctx.accept || accept, ..ctx }),
                 AppsAfter::Archive(mut params) => {
-                    params["grant"] = grant;
+                    params["grant"] = crate::apps::prompt::merged(&params["grant"], grant);
                     if accept {
                         params["acceptUnsignedCode"] = json!(true);
                     }
