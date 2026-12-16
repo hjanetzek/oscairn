@@ -149,6 +149,6 @@ fn the_dial_follows_a_part_and_the_bar_takes_its_mapping_up() {
 fn a_refusal_is_said() {
     let mut s = Screen::sized(1280, 900);
     let mut p = panel(&mut s);
-    p.reply(Request::Reset, Err(crate::client::Error { code: -32003, message: "not a physical control".into() }));
+    p.reply(Request::Reset, Err(crate::client::Error { code: -32003, message: "not a physical control".into(), data: Default::default() }));
     assert_eq!(message(&s.ui), "The engine refused: not a physical control");
 }

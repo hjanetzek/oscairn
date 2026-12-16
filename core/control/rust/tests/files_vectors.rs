@@ -1650,6 +1650,7 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
         };
         input.extend(std::iter::repeat_n(b' ', number(&line, "pad").unwrap_or(0) as usize));
         let need_id = line.member("needId") != Some(&Value::Bool(false));
+        let start = std::time::Instant::now();
         let got = match op.as_str() {
             "library" => library_run(&input, &scratch),
             "known" => known_run(&input, &scratch),
@@ -1666,6 +1667,11 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
             _ => run(op, format, need_id, &input, &scratch).into_bytes(),
         };
         cases += 1;
+        // repositories.json within a bound, however hostile, as the C++'s (#685): a known case writes one small file and
+        // reads it, so its time is the readers'. Others, which set up many files, are not timed.
+        if op == "known" && start.elapsed() > std::time::Duration::from_secs(10) {
+            failures.push(format!("line {}: {op} took {:?}, longer than 10 s", n + 1, start.elapsed()));
+        }
         let mut recorded = bytes(&line, "out").unwrap_or_default();
         // The library's listed difference: index rows whose name is text that is not UTF-8, or a blob, which the library
         // never writes (it reads only UTF-8 documents, and writes text). The C++ takes their bytes as the item's name; the

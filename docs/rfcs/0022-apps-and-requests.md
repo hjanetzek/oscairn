@@ -33,10 +33,23 @@ the shell ends however it ends; every process the shell starts started through o
 made through one, so none inherits an app's descriptor or the shell's connection. Each is checked by
 `ui-rust` against a stand-in engine, and on macOS by `standalone-launch`. Not yet: the app in front (5 s, Wait and
 Close, restarted at once, Open again, the banner's Details), which needs an app process shown (steps 6 and 7). An app's own
-request that no choice settles is canceled, not yet shown as a chooser over it. Step 5 is begun (2026-12-13, #156):
+request that no choice settles is canceled, not yet shown as a chooser over it. Step 5 is built (2026-12-15, #156):
 an app travels in a package of format 4 as an `app` part per platform, signed over `oscairn-app-1`
 ([library-archive.md](../library-archive.md#version-4)), packed and signed by `oscairn-sign` and read and checked by
-the Rust reader; the installer refuses a package carrying one until install, update and removal are built. [What an app is](#what-an-app-is) was decided 2026-11-06: native
+the Rust reader. The installer puts this device's build into `Apps/<id>@<version>/<platform>/`, read-only, judged
+against keys trusted for `apps` (unsigned or unknown asks, a revoked key's never; an update only from the key that
+installed the version here, still trusted, never older or equal in value, and asking for more permissions only with the person's yes, #710); the
+permissions it asked for are recorded at install and are all the host grants; its data folder is bound to its
+publisher's key and handed to no other; an update goes in beside the version here and the host starts it at the app's
+next start, keeping it once it has run 5 s (`apps.started`) and going back to the version before it when it fails
+first (`apps.failed`); removal is refused while the app runs and keeps `AppData/<id>/` unless asked
+([control protocol](../control-protocol.md#libraries), "Apps in packages"). Checked by `control-app-install` and, end
+to end with the host and the real engine, by `ui-rust`'s `apps_host`. The install prompt is built (2026-12-15, #710):
+a first install, and an update asking for more, wait for the person's yes to every permission the app asks for, which
+only the trusted client sends (`grant`); the Rust UI shows the app, its publisher and whether its key is trusted, and
+each permission in plain words, then asks `system`, `network` and `background` one by one ([control
+protocol](../control-protocol.md#libraries), "Apps in packages"). Not yet: the Library's install question shows the
+app's signer as it does a plugin build's. [What an app is](#what-an-app-is) was decided 2026-11-06: native
 programs in their own processes, contained like plugin workers; the build order below follows
 from it. Builds on the separation of apps from the sound
 engine ([architecture](../architecture.md#two-kinds-of-thing-plugins-and-the-ui)), the
@@ -52,7 +65,7 @@ Checked when built and tested; the sections below say how.
 - [x] 2. Apps as processes: started and supervised by the shell, actions over the control API, manifests (the Setlist)
 - [x] 3. Choice and defaults (#152)
 - [x] 4. Permissions and limits enforced per app (#154)
-- [ ] 5. Apps in packages: signed builds, install, update, removal, data folders (#156)
+- [x] 5. Apps in packages: signed builds, install, update, removal, data folders (#156)
 - [ ] 6. Sandboxing on Linux and macOS, and a display path that keeps apps apart on the device (#158)
 - [ ] 7. The built-in apps moved out of the desktop process, in order (#160)
 - [ ] 8. Third-party apps: a sequencer interface, then a ported DAW (#162)

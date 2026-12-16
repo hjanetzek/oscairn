@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -67,6 +68,7 @@ namespace oscairn
 
     struct NoteRoute;
     struct GraphFacts;
+    struct LiveGainProbe; // tests: a live-gain request caught half published
     class AudioHelpers;
     using NodeId = uint32_t;
 
@@ -425,14 +427,28 @@ namespace oscairn
         /// every slot starts at 1. Any thread; never waits. The table belongs to this graph and
         /// stays across publishReplacement().
         static constexpr uint32_t liveGains = 256;
+        static constexpr uint32_t liveRampUnchanged = UINT32_MAX; // a request's code: none pending
+        static constexpr uint32_t liveRampJump = UINT32_MAX - 1;   // the next block starts at the target
         /// ramp false: the next block starts at the new gain (a slot just given to a part).
         void setLiveGain( uint32_t slot, float gain, bool ramp = true ) noexcept
         {
             if( !slot || slot >= liveGains ) return;
-            liveTarget_[slot].store( gain, std::memory_order_relaxed );
-            if( !ramp ) liveJump_[slot].store( true, std::memory_order_release );
+            // A jump not yet taken stays one: a part given a fresh slot then moved before the audio thread saw it.
+            publishLive( slot, gain, ramp ? 0 : liveRampJump, true );
         }
-        float liveGain( uint32_t slot ) const noexcept { return slot < liveGains ? liveTarget_[slot].load( std::memory_order_relaxed ) : 1.f; }
+        /// Ramp a slot linearly from `from` to `to` over `frames` audio samples on the audio thread
+        /// (independent of control-thread scheduling), in whole blocks: the ramp lands on `to` at the
+        /// end of the block its last sample falls in. 0 frames is a one-block ramp from where the slot
+        /// stands. Any thread; never waits. Target, length and kind are one atomic word, so the audio
+        /// thread sees the old request or the whole new one; two ramps racing on one slot may mix
+        /// their `from`s (any of them a smooth start).
+        void rampLiveGain( uint32_t slot, float from, float to, uint32_t frames ) noexcept
+        {
+            if( !slot || slot >= liveGains ) return;
+            liveRampFrom_[slot].store( from, std::memory_order_relaxed ); // published by the word's release
+            publishLive( slot, to, std::min( frames, liveRampJump - 1 ), false );
+        }
+        float liveGain( uint32_t slot ) const noexcept { return slot < liveGains ? liveTargetOf( live_[slot].load( std::memory_order_relaxed ) ) : 1.f; }
         /// Audio thread, during or after process(): a slot's gain at this block's start and end, as
         /// routes ramp it (a recording's post-fader tap follows the same ramp).
         float liveGainFrom( uint32_t slot ) const noexcept { return slot < liveGains ? liveFrom_[slot] : 1.f; }
@@ -607,6 +623,7 @@ namespace oscairn
         // marks, taps and harmonies.
         oscairn_graph_notes* notes_ = nullptr;
         friend struct GraphFacts;
+        friend struct LiveGainProbe;
         template<class Op> auto edit( Op&& op ) const;
         template<class Op> void noteEdit( Op&& op );
         std::vector<AudioConnection> audioRoutes() const;
@@ -669,9 +686,23 @@ namespace oscairn
         std::map<NodeId, const PluginHost*> planned_; // control thread: see planned()
         std::vector<NodeId> grouped_; // control thread: see grouped()
         void notePlanned() { planned_.clear(); for( const auto& [id, node] : hosts_ ) planned_[id] = node.host.get(); }
-        std::array<std::atomic<float>, liveGains> liveTarget_; // see setLiveGain; set to 1 by the constructor
-        std::array<std::atomic<bool>, liveGains> liveJump_{};  // see setLiveGain's ramp
+        // Each slot's request: the target's float bits low, the code high (liveRampUnchanged: taken; 0: one-block ramp;
+        // liveRampJump; else a ramp over that many frames from liveRampFrom_). Set to 1, taken, by the constructor.
+        std::array<std::atomic<uint64_t>, liveGains> live_;
+        static_assert( std::atomic<uint64_t>::is_always_lock_free, "the audio thread takes live-gain requests without a lock" );
+        std::array<std::atomic<float>, liveGains> liveRampFrom_{};   // see rampLiveGain
+        static uint64_t liveWord( float target, uint32_t code ) noexcept { return uint64_t( code ) << 32 | std::bit_cast<uint32_t>( target ); }
+        static float liveTargetOf( uint64_t word ) noexcept { return std::bit_cast<float>( uint32_t( word ) ); }
+        void publishLive( uint32_t slot, float target, uint32_t code, bool keepJump ) noexcept
+        {
+            auto& w = live_[slot];
+            for( uint64_t was = w.load( std::memory_order_relaxed );; )
+                if( w.compare_exchange_weak( was, liveWord( target, keepJump && uint32_t( was >> 32 ) == liveRampJump ? liveRampJump : code ),
+                                             std::memory_order_release, std::memory_order_relaxed ) )
+                    return;
+        }
         std::array<float, liveGains> liveFrom_{}, liveTo_{};    // audio thread: each slot at the last block's start and this one's
+        std::array<uint32_t, liveGains> liveRemaining_{};            // audio thread: frames left in an active multi-block ramp
         struct QueuedParameter { NodeId node = 0; uint32_t param = 0; double value = 0; bool modulation = false; }; // see queueParameter, queueModulation
         bool queue( const QueuedParameter& q ) noexcept;
         std::mutex queueLock_; // the senders'

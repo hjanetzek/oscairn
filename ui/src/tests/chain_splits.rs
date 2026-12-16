@@ -106,7 +106,7 @@ fn a_split_is_inserted_with_its_split_and_join_plugins() {
     c.reply(Request::Joiner, Ok(json!({"node": 21})));
     assert_eq!(sent(&mut c.out), [("parts.addSplit", json!({"part": 10, "index": 2, "kind": "leftRight", "splitter": 20, "joiner": 21}))]);
     // Refused: both nodes come out again, the commit follows, and it is said.
-    assert!(c.reply(Request::NewSplit, Err(Error { code: -32602, message: "no room".into() })));
+    assert!(c.reply(Request::NewSplit, Err(Error { code: -32602, message: "no room".into(), data: Default::default() })));
     assert_eq!(sent(&mut c.out), [("graph.remove", json!({"node": 20})), ("graph.remove", json!({"node": 21})), ("graph.commit", json!({}))]);
     assert_eq!(message(ui), "The engine refused: no room");
     // Frequency bands have no Join node; mid / side have one, and a refused add of it takes the Split node out.
@@ -122,7 +122,7 @@ fn a_split_is_inserted_with_its_split_and_join_plugins() {
     sent(&mut c.out);
     c.reply(Request::Splitter, Ok(json!({"node": 31})));
     sent(&mut c.out);
-    assert!(c.reply(Request::Joiner, Err(Error { code: -32001, message: "cannot load".into() })));
+    assert!(c.reply(Request::Joiner, Err(Error { code: -32001, message: "cannot load".into(), data: Default::default() })));
     assert_eq!(sent(&mut c.out), [("graph.remove", json!({"node": 31})), ("graph.commit", json!({}))]);
     // Without the plugins the other three kinds are listed and cannot be pressed.
     let mut bare = open(&s, &super::chain::marks_graph());
@@ -281,7 +281,7 @@ fn lanes_and_splits_are_added_and_removed() {
     );
     assert_eq!(ui.global::<crate::PartState>().get_title().as_str(), "Band 2", "back in the lane");
     // A refusal is said.
-    assert!(c.reply(Request::Edit, Err(Error { code: -32602, message: "unknown lane".into() })));
+    assert!(c.reply(Request::Edit, Err(Error { code: -32602, message: "unknown lane".into(), data: Default::default() })));
     assert_eq!(message(ui), "The engine refused: unknown lane");
 }
 

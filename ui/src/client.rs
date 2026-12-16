@@ -40,6 +40,8 @@ pub enum Event<R> {
 pub struct Error {
     pub code: i64,
     pub message: String,
+    /// The error's `data`: what the engine said beside its words (null for none).
+    pub data: Value,
 }
 
 /// The engine is busy with a long request and refused this one (docs/control-protocol.md, "Long requests").
@@ -115,7 +117,7 @@ impl<R: Send + 'static> Client<R> {
                     // What was out gets no answer now: each is heard as failed.
                     let lost: Vec<Pending<R>> = lock(&self.pending).drain().map(|(_, p)| p).collect();
                     for p in lost {
-                        on_event(Event::Reply { request: p.request, result: Err(Error { code: 0, message: "the engine's connection closed".into() }) });
+                        on_event(Event::Reply { request: p.request, result: Err(Error { code: 0, message: "the engine's connection closed".into(), data: Default::default() }) });
                     }
                     on_event(Event::Lost(why));
                 }
@@ -157,9 +159,9 @@ impl<R: Send + 'static> Client<R> {
                     if !method.is_empty() {
                         on_event(Event::Busy { method });
                     }
-                    Err(Error { code: BUSY, message })
+                    Err(Error { code: BUSY, message, data: Default::default() })
                 }
-                Some(e) => Err(Error { code: e["code"].as_i64().unwrap_or(0), message: e["message"].as_str().unwrap_or("error").into() }),
+                Some(e) => Err(Error { code: e["code"].as_i64().unwrap_or(0), message: e["message"].as_str().unwrap_or("error").into(), data: e["data"].clone() }),
                 None => Ok(doc["result"].take()),
             };
             on_event(Event::Reply { request: p.request, result });
@@ -342,9 +344,9 @@ pub mod tests {
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), "busy:library.load");
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), "edit:-32009");
         assert!(is_load("library.load") && is_load("performance.prepare") && !is_load("packages.install"));
-        let busy = Error { code: BUSY, message: busy_message("library.load") };
+        let busy = Error { code: BUSY, message: busy_message("library.load"), data: Default::default() };
         assert_eq!(refusal(&busy), "Still opening a Performance. Try again in a moment.", "no \"refused\", no method name");
-        assert_eq!(refusal(&Error { code: -32602, message: "no room".into() }), "The engine refused: no room");
+        assert_eq!(refusal(&Error { code: -32602, message: "no room".into(), data: Default::default() }), "The engine refused: no room");
     }
 
     // The engine gone in the middle of a reply: the request out fails, then the connection is
@@ -414,10 +416,10 @@ pub mod tests {
     // other the engine's); any other error says the engine's reason, prefixed.
     #[test]
     fn refusal_in_each_kind_of_answer_keeps_its_own_words() {
-        let load = Error { code: BUSY, message: busy_message("library.load") };
+        let load = Error { code: BUSY, message: busy_message("library.load"), data: Default::default() };
         assert_eq!(refusal(&load), "Still opening a Performance. Try again in a moment.", "a busy load names no method, says no \"refused\"");
-        let other = Error { code: BUSY, message: busy_message("scenes.select") };
+        let other = Error { code: BUSY, message: busy_message("scenes.select"), data: Default::default() };
         assert_eq!(refusal(&other), "The engine is busy. Try again in a moment.", "a busy non-load keeps the engine's calm words");
-        assert_eq!(refusal(&Error { code: -32602, message: "no room".into() }), "The engine refused: no room");
+        assert_eq!(refusal(&Error { code: -32602, message: "no room".into(), data: Default::default() }), "The engine refused: no room");
     }
 }

@@ -380,6 +380,34 @@ fn a_used_package_names_what_uses_it_and_offers_its_unused_dependencies() {
     assert_eq!(labels(r.ui()), ALL[1..], "its dependency stays");
 }
 
+// A package carrying an app (RFC 0022, #156): after the first question, whether its data goes too; kept unless that is
+// the answer.
+#[test]
+fn removing_an_app_asks_whether_its_data_goes_too() {
+    for (answer, data) in [("Keep its data", false), ("Remove its data too", true)] {
+        let mut e = Fake::new();
+        let mut gig = package("com.example.gig-package", "Gig", "1.0.0", "package", "", &[]);
+        gig["parts"] = json!([{"kind": "app", "role": "required", "id": "com.example.gig", "version": "1.0.0", "name": "Gig", "platform": "macos-arm64"}]);
+        e.installed_packages = vec![gig];
+        let mut r = Rig::new("installed-app", None, e);
+        r.page(Id::Installed);
+        r.act(Action::Move { pane: None, by: 1 });
+        r.tool("Remove");
+        r.answer_notice("Remove");
+        let (title, message, choices) = r.notice.clone().unwrap();
+        assert_eq!(title, "Remove its data too?");
+        assert_eq!(message, "Gig keeps its settings and files in a folder of its own, which stays unless it is removed too.");
+        assert_eq!(choices, ["Keep its data", "Remove its data too", "Cancel"]);
+        assert!(r.e.called("packages.uninstall").is_empty(), "nothing removed before the answer");
+        r.answer_notice(answer);
+        let mut params = json!({"id": "com.example.gig-package"});
+        if data {
+            params["withData"] = json!(true);
+        }
+        assert_eq!(r.e.called("packages.uninstall"), [params], "{answer}");
+    }
+}
+
 // What `packages.uninstall` removed may show a moment longer: the lists are read again, soon, until it is gone, every
 // row faint meanwhile, and not at all after (P2).
 #[test]
@@ -1021,4 +1049,85 @@ fn untrusted_plugin_code_asks_and_trusting_installs() {
     assert_eq!(r.e.called("packages.install"), [json!({"source": "https://packages.oscairn.org", "id": "org.delta", "version": "3.0.0", "acceptUnsignedCode": false, "replace": false})], "installed again, not accepting unsigned code");
     assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
     assert_eq!(value_of(r.ui(), "Delta Pack"), "Samples 3.0.0  ·  Installed");
+}
+
+// An app asks before it installs (#710): the install prompt says who published it and what it may do in plain words,
+// asks System alone, and only with every page confirmed installs again with the person's yes (`grant`); declining any
+// page installs nothing; an unknown publisher is marked, and its yes accepts its code too. Nothing is installed between
+// the pages.
+#[test]
+fn an_app_asks_what_it_may_do_before_it_installs() {
+    for (status, answers, installs) in [("trusted", &["Install", "Allow"][..], true), ("trusted", &["Install", "Don't allow"][..], false), ("trusted", &["Cancel"][..], false), ("unknown", &["Install", "Allow"][..], true)] {
+        let mut r = available();
+        let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": status, "key": "1234abcd5678ef90", "keyName": "Delta Audio", "publicKey": "c0ffee", "permissions": ["play", "system"], "granted": null});
+        r.e.install_code = vec![("org.delta".into(), json!([app]))];
+        r.e.installs = vec![(
+            "https://packages.oscairn.org".into(), "org.delta".into(), "3.0.0".into(),
+            json!({"added": 1, "skipped": 0, "notes": [], "code": [], "dependencies": []}),
+            json!({"id": "org.delta", "version": "3.0.0", "kind": "package", "repository": "https://packages.oscairn.org", "sha256": "", "signers": [], "otherBuild": false, "withdrawn": null, "dependency": false, "name": "Delta Pack"}),
+        )];
+        r.tool("Refresh");
+        r.later_all();
+        for _ in 0..3 {
+            r.act(Action::Move { pane: None, by: 1 });
+        }
+        r.tool("Install");
+        r.answer_notice("Install");
+        r.later_all();
+        let (title, message, choices) = r.notice.clone().expect("the install prompt");
+        assert_eq!(title, "Install Gig?");
+        assert!(message.contains("Delta Audio (1234 abcd 5678 ef90)") && message.contains("• Play: ") && message.contains("• System: change the device itself"), "{message}");
+        assert_eq!(choices, ["Install", "Cancel"]);
+        assert_eq!(r.warning.starts_with("Unknown publisher"), status != "trusted", "{status}: {:?}", r.warning);
+        r.e.calls.clear();
+        for (i, answer) in answers.iter().enumerate() {
+            if i == 1 {
+                assert_eq!(r.notice.as_ref().map(|n| n.0.as_str()), Some("Allow System for Gig?"), "System is asked alone");
+            }
+            r.answer_notice(answer);
+            r.later_all();
+        }
+        let sent = r.e.called("packages.install");
+        if installs {
+            assert_eq!(sent, [json!({"source": "https://packages.oscairn.org", "id": "org.delta", "version": "3.0.0", "acceptUnsignedCode": status != "trusted", "replace": false, "grant": {"com.example.gig": {"version": "1.0.0", "key": "c0ffee", "permissions": ["play", "system"]}}})], "{status}");
+            assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
+        } else {
+            assert!(sent.is_empty(), "declined, nothing installed: {sent:?}");
+            assert!(r.said().contains("Nothing installed."), "{:?}", r.said());
+        }
+    }
+}
+
+// A package whose dependency carries an app too (L3 of the #714 review): the engine asks about one package at a time,
+// so the prompt comes twice, and the install that goes in carries both yeses, not only the last.
+#[test]
+fn a_dependencys_app_is_asked_about_and_both_yeses_go_with_the_install() {
+    let mut r = available();
+    let app = |id: &str, name: &str| json!({"kind": "app", "id": id, "name": name, "version": "1.0.0", "platform": "macos-arm64", "status": "trusted", "key": "1234abcd5678ef90", "keyName": "Delta Audio", "publicKey": "c0ffee", "permissions": ["play"], "granted": null});
+    r.e.install_code = vec![("org.delta".into(), json!([app("com.example.gig", "Gig"), app("com.example.dep", "Helper")]))];
+    r.e.installs = vec![(
+        "https://packages.oscairn.org".into(), "org.delta".into(), "3.0.0".into(),
+        json!({"added": 1, "skipped": 0, "notes": [], "code": [], "dependencies": []}),
+        json!({"id": "org.delta", "version": "3.0.0", "kind": "package", "repository": "https://packages.oscairn.org", "sha256": "", "signers": [], "otherBuild": false, "withdrawn": null, "dependency": false, "name": "Delta Pack"}),
+    )];
+    r.tool("Refresh");
+    r.later_all();
+    for _ in 0..3 {
+        r.act(Action::Move { pane: None, by: 1 });
+    }
+    r.tool("Install");
+    r.answer_notice("Install");
+    r.later_all();
+    let mut titles = vec![];
+    for _ in 0..4 {
+        let Some((title, _, _)) = r.notice.clone() else { break };
+        titles.push(title);
+        r.answer_notice("Install");
+        r.later_all();
+    }
+    assert_eq!(titles, ["Install Gig?", "Install Helper?"], "each app asked about once");
+    let sent = r.e.called("packages.install");
+    let last = &sent.last().unwrap()["grant"];
+    assert_eq!(last.as_object().map(|g| g.keys().cloned().collect::<Vec<_>>()), Some(vec!["com.example.dep".to_string(), "com.example.gig".to_string()]), "{last}");
+    assert!(r.said().contains("org.delta 3.0.0 installed."), "{:?}", r.said());
 }

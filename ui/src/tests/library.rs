@@ -230,6 +230,7 @@ pub const INVENTED: &[&str] = &[
     "An invented package with a summary long enough that it has to be cut",
     "Big and bright",
     "Brass Corner",
+    "Gig",
     "Gig Setlist",
     "Brass Hall",
     "Bus A",

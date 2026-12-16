@@ -615,10 +615,17 @@ namespace oscairn
                 if(done){requests.erase(e.request);ended.push_back(e.app);it=endings.erase(it);}else ++it;
             }
         }
-        explicit Impl(Control& c):control(c){helper=std::thread([this]{help();});c.onAppLetGo([this](const std::string& app){letGo(app);});}
+        explicit Impl(Control& c):control(c){
+            helper=std::thread([this]{help();});c.onAppLetGo([this](const std::string& app){letGo(app);});
+            // An app runs while it holds a connection of its own (its host made it with apps.connect).
+            c.onAppRunning([this](const std::string& app){
+                std::lock_guard lock(transport);
+                for(auto* list:{&peers,&joining})for(const auto& p:*list)if(p->app==app && p->stream.open() && !p->stream.eof)return true;
+                return false;});
+        }
         ~Impl()
         {
-            control.onAppLetGo({});
+            control.onAppLetGo({});control.onAppRunning({});
             {std::lock_guard g(runMutex);stopping=true;}
             runStarted.notify_one();helper.join();
             watch.reset(); // before the sockets it watches close

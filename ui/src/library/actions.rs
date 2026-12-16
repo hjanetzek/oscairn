@@ -212,6 +212,10 @@ impl Screen {
                 self.code_answer(ctx, *q, choice);
                 Outcome::Stay
             }
+            Some(NoticeFor::Apps(after, prompt)) => {
+                self.apps_answer(after, *prompt, choice);
+                Outcome::Stay
+            }
             Some(other @ (NoticeFor::Overwrite(..) | NoticeFor::RemovePlugin(_) | NoticeFor::Uninstall(..))) => {
                 self.library_noticed(other, choice);
                 Outcome::Stay

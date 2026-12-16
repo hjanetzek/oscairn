@@ -665,9 +665,44 @@ namespace oscairn
                 {"controllers.get",Play|Edit|System},{"controllers",Play|Edit|System},{"controllers.set",System},{"controllers.view",System},{"panel.lamps",System},{"system.rolandNextBoot",System},{"midi.ignore",System},
                 {"controllers.inputs",System},{"controllers.choose",System},{"controllers.ignore",System},
                 {"engine.attach",System},{"engine.release",System},{"budget.set",System},{"budget.forget",System},{"performance.reopen",System},{"audio.set",System},
-                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
+                {"memory.alwaysAvailable",System},{"memory.launch",System},{"memory.closed",System},{"apps.front",System},{"apps.started",System},{"apps.failed",System},{"apps.removeData",System},{"memory.lock",System},{"memory.letGo",System},{"memory.unlock",System},{"memory.shell",System},{"memory.state",System},{"memory.release",System},{"engine.timing",System},
                 {"settings.keepTempo",Edit}};
             return table;
+        }
+        // Who signed a build or an app, as library.contents, library.install and packages.job say it; an app's with its ID, the
+        // permissions it asks for and those the newest version here was granted (null for a first install), for the install prompt.
+        std::string signerJson( const Control::Signer& s )
+        {
+            auto list = [](const std::vector<std::string>& v){ std::vector<std::string> out; for( const auto& x : v ) out.push_back(quote(x)); return join(out); };
+            return "{\"kind\":" + quote(s.kind) + ",\"name\":" + quote(s.name) + ",\"version\":" + quote(s.version) + ",\"platform\":" + quote(s.platform) +
+                   ",\"status\":" + quote(s.status) + ",\"key\":" + quote(s.key) + ",\"keyName\":" + quote(s.keyName) + ",\"publicKey\":" + quote(s.publicKey) +
+                   (s.kind == "app" ? ",\"id\":" + quote(s.id) + ",\"permissions\":" + list(s.permissions) + ",\"granted\":" + (s.granted ? list(*s.granted) : std::string("null")) : std::string()) + '}';
+        }
+        // An install's `grant` (#710): what the person confirmed in the install prompt, by app ID: {version, key, permissions},
+        // the version and signing key (publicKey, "" when unsigned) the prompt showed.
+        std::map<std::string,Control::AppConsent> grantOf( Value p )
+        {
+            std::map<std::string,Control::AppConsent> out;
+            const auto g = member(p,"grant");
+            if( !g ) return out;
+            if( g->type != json_type_object ) invalid("grant is an object of {version, key, permissions} by app ID");
+            size_t n = 0;
+            for( auto* e = static_cast<const json_object_s*>(g->payload)->start; e; e = e->next )
+            {
+                if( ++n > 64 ) invalid("grant names at most 64 apps");
+                fields(e->value,{"version","key","permissions"});
+                auto& yes = out[std::string(e->name->string,e->name->string_size)];
+                yes.version = std::string(string(member(e->value,"version")));
+                yes.key = std::string(string(member(e->value,"key")));
+                auto& list = yes.permissions;
+                for( auto x : array(member(e->value,"permissions"),16,0) )
+                {
+                    const std::string name(string(x));
+                    if( std::find(permissionNames.begin(),permissionNames.end(),name) == permissionNames.end() ) throw Failure{ -32602, "grant names an unknown permission: " + name };
+                    list.push_back(name);
+                }
+            }
+            return out;
         }
         [[noreturn]] void refuse( std::string_view method, uint32_t needs )
         {
@@ -686,6 +721,9 @@ namespace oscairn
             const auto rule = table.find(method);
             if( rule == table.end() ) throw Failure{ -32008, std::string(method) + " is not open to apps", R"({"permissions":[]})" };
             if( rule->second && !(rule->second & granted) ) refuse(method,rule->second);
+            // Only the person confirms what an app may do (#710), through the trusted client: an app never gives itself a grant.
+            if( (method == "library.install" || method == "packages.install") && member(p,"grant") )
+                throw Failure{ -32008, std::string(method) + " takes no grant from an app: only the person confirms what an app may do", R"({"permissions":[]})" };
             if( const auto topics = member(p,"topics"); method == "subscribe" && topics && topics->type == json_type_array )
                 for( auto* e = static_cast<const json_array_s*>(topics->payload)->start; e; e = e->next )
                     if( const auto topic = e->value->type == json_type_string ? table.find(string(e->value)) : table.end(); topic != table.end() && topic->second && !(topic->second & granted) )
@@ -737,6 +775,23 @@ namespace oscairn
                 fields(p,{});
                 if( method == "engine.attach" ) client.attach(); else client.release();
                 return R"({"accepted":true})";
+            }
+            // An updated app's first start, as its host saw it (RFC 0022, "Packaging"): the earlier versions go, or this one does.
+            if( method == "apps.started" || method == "apps.failed" || method == "apps.removeData" )
+            {
+                if( method == "apps.removeData" ) fields(p,{"app"}); else fields(p,{"app","version"});
+                auto plain = [&]( const char* field ) {
+                    const std::string v( string(member(p,field)) );
+                    if( v.empty() || v.size() > 64 || !std::isalnum(static_cast<unsigned char>(v.front())) || v.back() == '.' ||
+                        !std::all_of(v.begin(),v.end(),[](char ch){ return std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '_'; }) )
+                        invalid("An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot");
+                    return v;
+                };
+                const auto app = plain("app");
+                if( method == "apps.removeData" ) { try{ c.removeAppData(app); return R"({"removed":true})"; } catch( const std::exception& e ) { throw Failure{-32005,e.what()}; } }
+                const auto version = plain("version");
+                try{ return "{\"version\":" + quote(method == "apps.started" ? c.appStarted(app,version) : c.appFailed(app,version)) + '}'; }
+                catch( const std::exception& e ) { throw Failure{-32005,e.what()}; }
             }
             // Apps (RFC 0022): connections for apps, and requests and answers between them, which
             // the transport relays to the connection they are for.
@@ -1226,12 +1281,11 @@ namespace oscairn
             // Libraries from archives (RFC 0021).
             if(method=="library.contents" || method=="library.install") {
                 const bool install=method=="library.install";
-                if(install)fields(p,{"file","asLibrary","items","acceptUnsignedCode","optional"});else fields(p,{"file"});
+                if(install)fields(p,{"file","asLibrary","items","acceptUnsignedCode","optional","grant"});else fields(p,{"file"});
                 const auto file=std::string(string(member(p,"file")));
                 std::vector<std::string> chosen;
                 if(install && member(p,"items"))for(auto t:array(member(p,"items"),65536,0))chosen.push_back(std::string(string(t)));
-                auto signer=[](const Control::Signer& s){return "{\"kind\":"+quote(s.kind)+",\"name\":"+quote(s.name)+",\"version\":"+quote(s.version)+",\"platform\":"+quote(s.platform)+
-                                                              ",\"status\":"+quote(s.status)+",\"key\":"+quote(s.key)+",\"keyName\":"+quote(s.keyName)+",\"publicKey\":"+quote(s.publicKey)+'}';};
+                auto signer=signerJson;
                 auto code=[&](const std::vector<Control::Signer>& list){std::vector<std::string> out;for(const auto& s:list)out.push_back(signer(s));return join(out);};
                 try{
                     if(!install){
@@ -1241,11 +1295,14 @@ namespace oscairn
                         return "{\"id\":"+quote(a.id)+",\"name\":"+quote(a.name)+",\"kind\":"+quote(a.kind)+",\"items\":"+join(items)+",\"code\":"+code(a.code)+",\"signer\":"+signer(a.signer)+
                                ",\"license\":"+quote(a.license)+",\"source\":"+source+",\"format\":"+std::to_string(a.format)+",\"release\":"+quote(a.release)+",\"parts\":"+partsJson(a.parts)+'}';
                     }
+                    c.confirmApps(grantOf(p));
+                    struct Clear { Control& c; ~Clear() { c.confirmApps({}); } } clear{c};
                     const auto r=c.installArchive(file,member(p,"asLibrary") && boolean(member(p,"asLibrary")),chosen,member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),optionalOf(p));
                     std::vector<std::string> notes;
                     for(const auto& n:r.notes)notes.push_back(quote(n));
                     return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+'}';
-                }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
+                }catch(const Control::CodeRefused& e){throw Failure{-32005,e.what(),"{\"code\":"+code(e.code)+'}'};} // its signers, to trust or to confirm
+                catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
             }
             if(method=="library.libraries") {
@@ -1409,8 +1466,10 @@ namespace oscairn
             // Package repositories (RFC 0031): jobs off the control thread, asked about by number.
             if(method=="packages.list" || method=="packages.install") {
                 const bool install=method=="packages.install";
-                if(install)fields(p,{"source","id","version","acceptUnsignedCode","replace","optional"});else fields(p,{"source"});
+                if(install)fields(p,{"source","id","version","acceptUnsignedCode","replace","optional","grant"});else fields(p,{"source"});
                 const auto source=std::string(string(member(p,"source")));
+                c.confirmApps(grantOf(p)); // copied into the job
+                struct Clear { Control& c; ~Clear() { c.confirmApps({}); } } clear{c};
                 try{
                     const auto job=install?c.installFromRepository(source,std::string(string(member(p,"id"))),member(p,"version")?std::string(string(member(p,"version"))):std::string(),
                                                                    member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),member(p,"replace") && boolean(member(p,"replace")),optionalOf(p))
@@ -1425,7 +1484,10 @@ namespace oscairn
                 fields(p,{"id","part"});
                 const auto id=std::string(string(member(p,"id"))),part=std::string(string(member(p,"part")));
                 try{
-                    if(method=="packages.addPart")return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
+                    if(method=="packages.addPart"){
+                        c.confirmApps({}); // it carries no grant (#710): an app it would install anew waits for the prompt
+                        return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
+                    }
                     c.removePackagePart(id,part);return R"({"accepted":true})";
                 }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::logic_error& e){throw Failure{-32007,e.what(),R"({"reason":"busy"})"};}
@@ -1445,14 +1507,14 @@ namespace oscairn
             // Removing an installed package of any kind: what it means, then the removal.
             if(method=="packages.removal" || method=="packages.uninstall") {
                 const bool uninstall=method=="packages.uninstall";
-                if(uninstall)fields(p,{"id","version","withUnused","evenIfUsed"});else fields(p,{"id","version"});
+                if(uninstall)fields(p,{"id","version","withUnused","evenIfUsed","withData"});else fields(p,{"id","version"});
                 const auto id=std::string(string(member(p,"id"))),version=member(p,"version")?std::string(string(member(p,"version"))):std::string();
                 auto part=[](const Control::PackagePart& x,bool bytes){return "{\"id\":"+quote(x.id)+",\"version\":"+quote(x.version)+",\"kind\":"+quote(x.kind)+",\"name\":"+quote(x.name)+(bytes?",\"bytes\":"+std::to_string(x.bytes):"")+'}';};
                 try{
                     if(uninstall){
                         std::vector<std::string> with,removed;const auto* w=member(p,"withUnused");const bool all=w && w->type==json_type_true;
                         if(w && !all)for(auto s:array(w,256,0))with.push_back(std::string(string(s)));
-                        for(const auto& x:c.uninstallPackage(id,version,with,all,member(p,"evenIfUsed") && boolean(member(p,"evenIfUsed"))))removed.push_back(part(x,false));
+                        for(const auto& x:c.uninstallPackage(id,version,with,all,member(p,"evenIfUsed") && boolean(member(p,"evenIfUsed")),member(p,"withData") && boolean(member(p,"withData"))))removed.push_back(part(x,false));
                         return "{\"removed\":"+join(removed)+'}';
                     }
                     const auto r=c.packageRemoval(id,version);std::vector<std::string> dependents,unused;
@@ -1520,8 +1582,7 @@ namespace oscairn
                 }
                 for(const auto& n:j.installed.notes)notes.push_back(quote(n));
                 std::vector<std::string> dependencies;for(const auto& [id,version]:j.installed.dependencies)dependencies.push_back("{\"id\":"+quote(id)+",\"version\":"+quote(version)+'}');
-                for(const auto& s:j.installed.code)code.push_back("{\"kind\":"+quote(s.kind)+",\"name\":"+quote(s.name)+",\"version\":"+quote(s.version)+",\"platform\":"+quote(s.platform)+
-                                                                  ",\"status\":"+quote(s.status)+",\"key\":"+quote(s.key)+",\"keyName\":"+quote(s.keyName)+",\"publicKey\":"+quote(s.publicKey)+'}');
+                for(const auto& s:j.installed.code)code.push_back(signerJson(s));
                 return "{\"job\":"+std::to_string(j.id)+",\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"repository\":"+quote(j.repository)+",\"name\":"+quote(j.name)+",\"claimedName\":"+quote(j.claimedName)+
                        ",\"rootKey\":"+quote(j.rootKey)+",\"serial\":"+std::to_string(j.serial)+",\"packages\":"+join(packages)+",\"package\":"+quote(j.package)+",\"version\":"+quote(j.version)+
                        ",\"installed\":{\"added\":"+std::to_string(j.installed.added)+",\"skipped\":"+std::to_string(j.installed.skipped)+",\"notes\":"+join(notes)+",\"code\":"+join(code)+",\"dependencies\":"+join(dependencies)+"}}";

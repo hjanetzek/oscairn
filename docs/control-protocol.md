@@ -743,7 +743,8 @@ Apps that run as processes ([RFC 0022](rfcs/0022-apps-and-requests.md) step 2) r
 engine on connections the local server makes for them, and ask each other for actions through
 it. The server relays; it never interprets an action. These methods exist only on the local
 transport (other transports answer "Method not found"), and are not in `session.hello`'s
-capabilities.
+capabilities. `apps.started` and `apps.failed`, how an updated app's first start went, and `apps.removeData` are on every
+transport ([Apps in packages](#libraries), below).
 
 - `apps.connect {app, permissions?}` makes a connection for the app named (its ID, by the
   package rule: 1 to 64 letters, digits, `.`, `-` and `_`, beginning with a letter or digit and
@@ -789,12 +790,12 @@ it is refused to apps whatever they were granted.
 
 | Permission | Methods and topics |
 | --- | --- |
-| any app | `session.hello`, `session.status`, `subscribe`, `unsubscribe`, `hardware.capabilities`, `audio.devices`, `apps.*`, `memory.reserve` and `memory.unreserve` (its own); the `status` topic |
+| any app | `session.hello`, `session.status`, `subscribe`, `unsubscribe`, `hardware.capabilities`, `audio.devices`, `apps.connect`, `apps.request`, `apps.answer`, `apps.pong`, `memory.reserve` and `memory.unreserve` (its own); the `status` topic |
 | `play` | `notes.*`, `transport.set`, `scenes.select`, `controls.set`, `pads.play`, `pads.pressure` |
 | `play` or `edit` | reading what plays: `transport.get`, `graph.get`, `params.list`, `params.get`, `params.text`, `pads.get`, `assignments.get`, `harmony.get`, `parts.meters`, `wires.meters`, `sounds.get`, `effects.resources`, `state.info`, `window.info`, `presets.list`, `properties.list`, `properties.get`; the `transport`, `params.changed`, `graph.changed` and `controls.changed` topics |
 | `edit` | the rest of `graph`, `parts`, `wires`, `params`, `scenes`, `controls`, `pads`, `edit`, `sounds`, `properties` and `assignments`; `master.set`, `effects.create`, `instruments.share`, `harmony.set`, `state.save`, `window.show` |
 | `library` | `library.*`, `performance.*`, `budget.estimate`, `audition.*`, `assets.*`, `record.*`, `versions.*`; the `record` topic |
-| `system` | `packages.*`, `trust.*`, `keys.*`, `plugins.*`, `controllers.set`, `controllers.view`, `panel.lamps`, `system.rolandNextBoot`, `controllers.inputs`, `controllers.choose`, `controllers.ignore`, `midi.ignore`, `engine.attach`, `engine.release`, `budget.set`, `budget.forget`, `performance.reopen`, `memory.*`, `audio.set`, `engine.timing` |
+| `system` | `packages.*`, `trust.*`, `keys.*`, `plugins.*`, `controllers.set`, `controllers.view`, `panel.lamps`, `system.rolandNextBoot`, `controllers.inputs`, `controllers.choose`, `controllers.ignore`, `midi.ignore`, `engine.attach`, `engine.release`, `budget.set`, `budget.forget`, `performance.reopen`, `memory.*`, `apps.front`, `apps.started`, `apps.failed`, `apps.removeData`, `audio.set`, `engine.timing` |
 | `play`, `edit` or `system` | `controllers.get` and the `controllers` topic, which `RemoteControl` subscribes to |
 
 `controls`, `midi`, `audio`, `background`, `network` and `files` are accepted in a grant and
@@ -1597,8 +1598,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
 - `library.contents` takes `{file}` (an archive, or an unpacked package folder) and returns `{id,name,kind,items,code,signer,license,source}`, each item's `kind`,
   `id` and `name`. `code` is each plugin build it would add to the store (not one already
   there), and `signer` the whole archive's, each `{kind,name,version,platform,status,key,keyName,publicKey}`
-  ([RFC 0006](rfcs/0006-packages-and-portability.md#signatures)): `kind` `plugin` (`app` once
-  archives carry apps) or `archive`; `status` `trusted` (signed by a key the trust store trusts
+  ([RFC 0006](rfcs/0006-packages-and-portability.md#signatures)): `kind` `plugin`, `app` (this
+  device's build of an app not installed at that version, below) or `archive`; `status` `trusted` (signed by a key the trust store trusts
   for it: `plugins`, `apps`, or `content` for the archive), `unknown` (signed by no such
   key), `unsigned` or `revoked`; `key` the deciding key's ID (empty when unsigned), `keyName`
   its trust store name and `publicKey` the key itself in hex, as `trust.set` takes it. An archive with a signature that does not verify is refused. `license`
@@ -1901,7 +1902,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   The Rust reader (`core/package/rust`) reads them; version 3 archives still install as above until the
   cutover (#541). `library.contents` of one returns `kind` `package`, `format` 4, `release` (the
   package's own version) and `parts`, each `{kind,role,id,version,name,platform,items,size,installed,here}`:
-  `kind` `build`, `assets`, `library` or `licenses`, `role` `required` or `optional` (only a library part
+  `kind` `build`, `assets`, `library`, `licenses` or `app`, `role` `required` or `optional` (only a library part
   may be optional: an example library), `items` a library part's item count, `installed` the bytes it
   installs and `here` whether the archive holds it (an archive made for one device leaves out other
   platforms' builds). Its `items` and `code` are those of the parts it holds. `library.install` and
@@ -1942,6 +1943,78 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   and edits stay, and the choice is remembered for updates. Removing the package (`packages.uninstall`)
   removes its libraries and builds, and each asset library it carries unless another package carries it
   or something uses it.
+- **Apps in packages** ([RFC 0022](rfcs/0022-apps-and-requests.md#packaging), #156). An `app` part
+  installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
+  data folder, the program its `app.json` names for this platform made runnable and nothing else (a
+  package keeps no file modes), with `Apps/<id>@<version>/installed.json` written last (`{listing,name,
+  installed,key,permissions,confirmed}`: the one key the install was judged by, empty when unsigned, the
+  permissions granted, and when the person confirmed them, in seconds since 1970); the whole version folder is then read-only, and one without `installed.json` is
+  an install cut short. The app's data folder `AppData/<id>/` is made and bound to that key
+  (`AppOwners/<id in lower case>`). Nothing runs at install. Its build is judged as code against the
+  keys trusted for `apps` (a key trusted for plugins only is `unknown` for an app): unsigned or unknown
+  refuses the package, naming it with any such build, unless `acceptUnsignedCode`; a revoked key's
+  refuses it whatever the answer. The permissions its `app.json` asks for (each one the permissions
+  below know, else refused) are recorded with its part in `packages.json` (`permissions`), and the
+  apps' host grants those, never what the folder's `app.json` says. Also refused, nothing installed:
+  the same version here with another listing ("one version has one set of files"); a version equal in
+  value to one here under another name (`2.0` beside `2.0.0`); a version older than the newest here; an
+  update not signed by the key that installed the newest version here, or signed by it while that key
+  is not trusted for `apps` now (co-signatures count for nothing; a version installed unsigned takes no
+  update); an ID that differs from an installed app's, or from kept data's, in case alone; an ID
+  that names a Windows device (`nul`, `com1` ... before the first dot); a version whose `installed.json`
+  cannot be read; and a first install when `AppData/<id>/` holds data bound to another key, or data no
+  install recorded. `apps.removeData {app}` (`system`) removes such kept data and its binding, answering
+  `{removed}`, by the exact ID only; refused (`-32005`) while the app is installed (under any case) or runs. The same version as here is left
+  as it is. An update goes in beside the versions here, which the running app keeps
+  using; the apps' host starts the version the record names at the app's next start, on trial while an
+  earlier version is kept, and says how that first start went: `apps.started {app, version}` (`system`;
+  it ran 5 s, or ended of itself with exit 0) removes every other version, `apps.failed {app, version}`
+  (it ended otherwise first) removes this version and makes the newest left the app again, its
+  package's record naming that version and its grants. Each answers `{version}`, the version kept, and
+  is refused (`-32005`) unless `version` is the newest here, `apps.failed` also when it is the only one
+  or the earlier version's record cannot be read. The data folder is never rolled back. A failure at
+  any step of the install (the injected step `apps` included) removes the version it put in. Before
+  each install, removal, list of installed packages and trial report, what was cut short is swept:
+  folders being removed and versions without `installed.json`; a complete version never, and nothing
+  while `packages.json` is missing or cannot be read. Where several packages carry one app, the newest
+  version any of them names is the app the host starts, with that record's grants. Removing the package (`packages.uninstall`)
+  removes every version of its apps and keeps their data folders, still bound to their publisher's key,
+  unless `withData`; a link at `AppData/<id>` is removed, never followed. The host stops an app whose
+  version folder is gone while it runs.
+
+  What an app may do is the person's to confirm (#710). A first install of an app, and an update asking
+  for a permission the newest version here was not granted, go in only when the install's `grant`
+  (`library.install` and `packages.install`: `{<app ID>: {version, key, permissions}}`) holds every
+  permission the app asks for, given for that app's version and signing key as the refusal showed them
+  (`version`, and `publicKey`, empty when unsigned): a yes for one version or key installs no other;
+  otherwise the install is refused, nothing installed: "the app <name> <version> waits for
+  you to confirm what it may do; install it from the install prompt" (`-32005` from `library.install`
+  with `data` `{code}`; a `packages.job` failed with `installed.code`), unless code of an unknown source
+  other than the app's waits for its own yes first. `code` then lists each app as `kind` `app` with `id`,
+  `permissions` (what it asks for) and `granted` (what the newest version here was granted; `null` for a
+  first install). Only the trusted client gives a `grant`: from an app's connection it is refused
+  (`-32008`), so no app consents for itself or another. The Rust UI asks before such an install with
+  the app's name, its publisher and whether its key is trusted (an unknown or unsigned publisher marked),
+  and each permission in the words below; `system`, `network` and `background` are then asked one by one,
+  and declining any page installs nothing. Names from the package (the app's, its key's) are shown on one
+  line, without control characters or characters that reorder or hide text, and cut past 40 characters,
+  beside the app's ID. Each try of a package whose dependency carries an app too carries every yes given
+  so far. The person's yes to an app of an unknown publisher is also the
+  yes to its code (`acceptUnsignedCode`). The words are `PERMISSIONS` in `ui/src/apps/prompt.rs`, which a
+  test holds to this table and to the engine's permission lists:
+
+  | Permission | Heading | In the install prompt, it may |
+  | --- | --- | --- |
+  | `play` | Play | play notes, start and stop the transport, change scenes and move the Performance's controls |
+  | `edit` | Edit | change the open Performance: its parts, sounds, routing and parameters |
+  | `library` | Library | read and change your library: Sounds, Performances, setlists and samples |
+  | `system` | System | change the device itself: install and remove software, trust keys, and set up audio and controllers |
+  | `controls` | Controls | use the knobs, buttons and pads while it is in front |
+  | `midi` | MIDI | receive MIDI from the device's inputs and send MIDI to its outputs |
+  | `audio` | Audio | add its own sound to what you hear |
+  | `background` | Background | keep its controls, MIDI and sound while another app is in front |
+  | `network` | Network | connect to your network and the internet |
+  | `files` | Files | read your library's files, and drives and folders you choose |
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
   `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
@@ -1963,14 +2036,16 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   and anything outside the library and the saved Performances the engine has recorded. Unknown ID or
   version: `-32005`.
 - `packages.uninstall` takes `{id}` and optional `version`, `withUnused` (`true`, or the IDs to remove
-  from `unused`) and `evenIfUsed`, and returns `{removed}`, each `{id,version,kind,name}`. It removes the
+  from `unused`), `evenIfUsed` and `withData` (an app it carries loses its data folder too), and returns `{removed}`, each `{id,version,kind,name}`. It removes the
   package by its kind's removal (`plugins.remove` for every build of each plugin of a plugin package,
   `assets.uninstall`, `library.uninstall`), so files, links and the record go as those make them go, at
   once, on the control thread as they do. It is refused (`-32005`, nothing removed) naming the dependents
   when there are any, unless `evenIfUsed` is true: then items that use a removed plugin open with a
   stand-in until it is installed again, and a library that needed it stays. It is always refused while
   the open Performance uses the package or an instance of its plugin is kept warm (open another
-  Performance; `memory.release`). `unused` is reckoned again at the removal, and one named in
+  Performance; `memory.release`), or while an app it carries runs (holds a connection of its own on the
+  local transport: "<app> is running; close it before removing <package>"); one of `unused` carrying
+  an app that runs is left. `unused` is reckoned again at the removal, and one named in
   `withUnused` that something still uses is left and not in `removed`. A preinstalled package is removed
   like any other and does not come back at the next start or the next release, only after a reset that
   clears the data folder ([RFC 0031](rfcs/0031-package-repository-and-distribution.md#preinstalled-packages)).

@@ -157,6 +157,43 @@ fn code_from_an_unknown_source_is_warned_about() {
     assert_eq!(r.e.called("library.install"), [json!({"file": dir.join("synth.olib").display().to_string(), "asLibrary": false, "items": [], "acceptUnsignedCode": true})]);
 }
 
+// An app in an archive asks before it goes in (#710): the engine's refusal brings the install prompt (the app's name, its
+// publisher and its permissions in plain words, Network asked alone), and the same install goes again with the person's
+// yes; declining installs nothing, and nothing is sent between the pages.
+#[test]
+fn an_app_in_an_archive_asks_what_it_may_do() {
+    let dir = folder("app");
+    std::fs::write(dir.join("gig.olib"), b"x").unwrap();
+    let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": "trusted", "key": "0123456789abcdef", "keyName": "Quill", "publicKey": "pub", "permissions": ["library", "network"], "granted": null});
+    for yes in [true, false] {
+        let mut r = Rig::new(library());
+        r.e.archives = vec![(dir.join("gig.olib").display().to_string(), archive("package", &[], json!([app])))];
+        open_chooser(&mut r, &dir);
+        r.press_row("gig.olib");
+        r.e.calls.clear();
+        r.press_row("Install");
+        let (title, message, choices) = r.c.take_notice().expect("the install prompt");
+        assert_eq!((title.as_str(), choices.as_slice()), ("Install Gig?", ["Install".to_string(), "Cancel".to_string()].as_slice()));
+        assert!(message.contains("Signed by Quill (0123 4567 89ab cdef), a key you trust") && message.contains("• Library: read and change your library") && message.contains("• Network: "), "{message}");
+        assert_eq!(r.c.take_notice_warning(), "", "a trusted publisher is not marked");
+        r.c.noticed(Some(0));
+        r.settle();
+        let (title, _, _) = r.c.take_notice().expect("Network asked alone");
+        assert_eq!(title, "Allow Network for Gig?");
+        assert_eq!(r.e.called("library.install").len(), 1, "nothing sent between the pages");
+        r.c.noticed(Some(if yes { 0 } else { 1 }));
+        r.settle();
+        let sent = r.e.called("library.install");
+        if yes {
+            assert_eq!(sent[1], json!({"file": dir.join("gig.olib").display().to_string(), "asLibrary": true, "items": [], "acceptUnsignedCode": false, "grant": {"com.example.gig": {"version": "1.0.0", "key": "pub", "permissions": ["library", "network"]}}}));
+            assert!(footer(r.ui()).0.starts_with("Installed"), "{:?}", footer(r.ui()));
+        } else {
+            assert_eq!(sent.len(), 1, "declined: not sent again");
+            assert_eq!(footer(r.ui()).0, "Nothing installed.");
+        }
+    }
+}
+
 // A refusal of the engine, and an archive that cannot be read, are said in a question with one answer.
 #[test]
 fn an_archive_that_cannot_be_read_is_said() {
