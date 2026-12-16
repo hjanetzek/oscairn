@@ -606,9 +606,9 @@ fn a_widgets_resources_stay_in_its_folder() {
     let image = |source: &str| widget("").replace("SOURCE", &format!("@image-url(\"{source}\")"));
     let cases: Vec<(String, &str)> = vec![
         (widget("import \"face.ttf\";").replace("SOURCE", "@image-url(\"in.png\")"), "font"),
-        (widget(&format!("import \"{}\";", dir.join("face.ttf").display())).replace("SOURCE", "@image-url(\"in.png\")"), "font"),
+        (widget(&format!("import \"{}\";", dir.join("face.ttf").display().to_string().replace('\\', "/"))).replace("SOURCE", "@image-url(\"in.png\")"), "font"),
         (image("../out.png"), "image"),
-        (image(&root.join("out.png").display().to_string()), "image"),
+        (image(&root.join("out.png").display().to_string().replace('\\', "/")), "image"),
         #[cfg(unix)]
         (image("link.png"), "image"),
     ];
