@@ -185,7 +185,7 @@ fn an_app_in_an_archive_asks_what_it_may_do() {
         r.settle();
         let sent = r.e.called("library.install");
         if yes {
-            assert_eq!(sent[1], json!({"file": dir.join("gig.olib").display().to_string(), "asLibrary": true, "items": [], "acceptUnsignedCode": false, "grant": {"com.example.gig": ["library", "network"]}}));
+            assert_eq!(sent[1], json!({"file": dir.join("gig.olib").display().to_string(), "asLibrary": true, "items": [], "acceptUnsignedCode": false, "grant": {"com.example.gig": {"version": "1.0.0", "key": "pub", "permissions": ["library", "network"]}}}));
             assert!(footer(r.ui()).0.starts_with("Installed"), "{:?}", footer(r.ui()));
         } else {
             assert_eq!(sent.len(), 1, "declined: not sent again");

@@ -30,6 +30,24 @@ pub const ALONE: [&str; 3] = ["system", "network", "background"];
 /// The engine's words when an install waits for the person's yes (performance.cpp `installParts`).
 pub const WAITS: &str = "confirm what it may do";
 
+/// Text from a package as the prompt shows it: a name is not under the app's signature and may hold anything. Line breaks
+/// and other control characters become spaces, the characters that reorder or hide text (bidi overrides and isolates,
+/// zero-width marks) go, runs of spaces are one, and past `max` characters it is cut with an ellipsis.
+pub fn shown(text: &str, max: usize) -> String {
+    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}');
+    let flat: String = text.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
+    let words: Vec<&str> = flat.split(' ').filter(|w| !w.is_empty()).collect();
+    let one = words.join(" ");
+    if one.chars().count() <= max {
+        return one;
+    }
+    format!("{}…", one.chars().take(max.saturating_sub(1)).collect::<String>().trim_end())
+}
+
+/// The longest name, version and key name the prompt shows (`shown`).
+const NAME: usize = 40;
+const VERSION: usize = 24;
+
 fn words(permission: &str) -> (&str, &str) {
     PERMISSIONS.iter().find(|p| p.0 == permission).map_or((permission, permission), |p| (p.1, p.2))
 }
@@ -116,7 +134,10 @@ impl Prompt {
     pub fn page(&self) -> Page {
         let (i, alone) = self.pages[self.at];
         let a = &self.apps[i];
-        let name = if a.signer.name.is_empty() { a.id.as_str() } else { a.signer.name.as_str() };
+        let id = shown(&a.id, 64);
+        let name = if shown(&a.signer.name, NAME).is_empty() { id.clone() } else { shown(&a.signer.name, NAME) };
+        let version = shown(&a.signer.version, VERSION);
+        let signer = Signer { key_name: shown(&a.signer.key_name, NAME), ..a.signer.clone() };
         let warning = match a.signer.status.as_str() {
             "trusted" => String::new(),
             "unsigned" => "Unknown publisher: this app is not signed, so who made it cannot be checked.".into(),
@@ -131,7 +152,7 @@ impl Prompt {
                 choices: vec!["Allow".into(), "Don't allow".into()],
             };
         }
-        let mut message = format!("{name} {}. {}.", a.signer.version, describe_signer(&a.signer));
+        let mut message = format!("{name} {version} ({id}). {}.", describe_signer(&signer));
         let asks: Vec<&str> = a.asks.iter().map(String::as_str).collect();
         match &a.granted {
             None if asks.is_empty() => message += "\n\nIt asks for nothing more than every app has: what it needs to show itself, and a folder for its own data.",
@@ -145,7 +166,7 @@ impl Prompt {
             }
         }
         let first = a.granted.is_none();
-        Page { title: if first { format!("Install {name}?") } else { format!("Update {name} to {}?", a.signer.version) }, warning, message, choices: vec![if first { "Install" } else { "Update" }.into(), "Cancel".into()] }
+        Page { title: if first { format!("Install {name}?") } else { format!("Update {name} to {version}?") }, warning, message, choices: vec![if first { "Install" } else { "Update" }.into(), "Cancel".into()] }
     }
 
     /// The answer to the page shown: its first choice goes on, anything else (or none) declines.
@@ -157,9 +178,20 @@ impl Prompt {
         if self.at < self.pages.len() {
             return Answer::Next(self.page());
         }
-        let grant: Map<String, Value> = self.apps.iter().map(|a| (a.id.clone(), json!(a.asks))).collect();
+        // Bound to what the pages showed: the engine installs it only for this version and this signing key.
+        let grant: Map<String, Value> = self.apps.iter().map(|a| (a.id.clone(), json!({"version": a.signer.version, "key": a.signer.public_key, "permissions": a.asks}))).collect();
         Answer::Confirmed { grant: Value::Object(grant), accept: self.apps.iter().any(|a| !a.trusted()) }
     }
+}
+
+/// The person's yes added to what an earlier page of the same install confirmed: a package whose dependency carries an app
+/// is asked about one package at a time, and each try must carry every yes given so far.
+pub fn merged(earlier: &Value, grant: Value) -> Value {
+    let mut all = earlier.as_object().cloned().unwrap_or_default();
+    if let Value::Object(more) = grant {
+        all.extend(more);
+    }
+    Value::Object(all)
 }
 
 #[cfg(test)]
@@ -167,7 +199,12 @@ mod tests {
     use super::*;
 
     fn app(status: &str, asks: &[&str], granted: Option<&[&str]>) -> Value {
-        json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "2.0.0", "status": status, "key": "0123456789abcdef", "keyName": "Example", "permissions": asks, "granted": granted})
+        json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "2.0.0", "status": status, "key": "0123456789abcdef", "keyName": "Example", "publicKey": "pk", "permissions": asks, "granted": granted})
+    }
+
+    /// The yes the prompt sends for `app`'s fixture: bound to its version and key.
+    fn yes(permissions: &[&str]) -> Value {
+        json!({"com.example.gig": {"version": "2.0.0", "key": "pk", "permissions": permissions}})
     }
 
     #[test]
@@ -176,7 +213,7 @@ mod tests {
         let page = p.page();
         assert_eq!(page.title, "Install Gig?");
         assert_eq!(page.warning, "", "a trusted publisher is calm");
-        assert!(page.message.starts_with("Gig 2.0.0. Signed by Example (0123 4567 89ab cdef), a key you trust."), "{}", page.message);
+        assert!(page.message.starts_with("Gig 2.0.0 (com.example.gig). Signed by Example (0123 4567 89ab cdef), a key you trust."), "{}", page.message);
         for (name, heading, words) in PERMISSIONS.iter().filter(|p| ["play", "library", "system"].contains(&p.0)) {
             assert!(page.message.contains(&format!("• {heading}: {words}")), "{name}: {}", page.message);
         }
@@ -185,7 +222,7 @@ mod tests {
         let Answer::Next(alone) = p.answer(Some(0)) else { panic!("system is asked alone") };
         assert_eq!(alone.title, "Allow System for Gig?");
         assert_eq!(alone.choices, ["Allow", "Don't allow"]);
-        assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: json!({"com.example.gig": ["play", "library", "system"]}), accept: false });
+        assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: yes(&["play", "library", "system"]), accept: false });
     }
 
     #[test]
@@ -215,7 +252,7 @@ mod tests {
         assert!(added.contains("This version also asks to:\n• Network: connect to your network and the internet") && !added.contains("• Library"), "{}", page.message);
         assert!(kept.contains("• Library"), "{}", page.message);
         assert!(matches!(p.answer(Some(0)), Answer::Next(n) if n.title == "Allow Network for Gig?"));
-        assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: json!({"com.example.gig": ["library", "network"]}), accept: false });
+        assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: yes(&["library", "network"]), accept: false });
     }
 
     #[test]
@@ -235,8 +272,38 @@ mod tests {
             assert!(p.page().warning.starts_with("Unknown publisher") && p.page().warning.contains(said), "{status}: {}", p.page().warning);
             let Answer::Next(alone) = p.answer(Some(0)) else { panic!() };
             assert_eq!(alone.warning, p.page().warning, "marked on the page asked alone too");
-            assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: json!({"com.example.gig": ["system"]}), accept: true });
+            assert_eq!(p.answer(Some(0)), Answer::Confirmed { grant: yes(&["system"]), accept: true });
         }
+    }
+
+    #[test]
+    fn names_are_flattened_stripped_of_hidden_characters_and_cut() {
+        assert_eq!(shown("Gig\n\n\nFree\tSynth\r\u{7}", 40), "Gig Free Synth", "control characters are spaces, runs one");
+        assert_eq!(shown("\u{202E}gnp.exe\u{202C} Gig\u{200B}\u{2066}x\u{2069}\u{FEFF}", 40), "gnp.exe Gigx", "bidi overrides, isolates and zero-width marks go");
+        assert_eq!(shown(&"long ".repeat(40), 12), "long long l…", "cut at the limit, with an ellipsis");
+        assert_eq!(shown("é章🎹", 3), "é章🎹", "characters, not bytes");
+        // On the page: the name flattened in the title and message, the key's name too, the ID shown beside the name.
+        let mut code = json!([app("unknown", &["play"], None)]);
+        code[0]["name"] = json!(format!("Gig{}\u{202E}Trusted{}", "\n".repeat(60), "!".repeat(200)));
+        code[0]["keyName"] = json!("Example\nAudio\u{202D}");
+        let page = Prompt::from_code(&code).unwrap().page();
+        for text in [&page.title, &page.message] {
+            assert!(!text.chars().any(|c| matches!(c, '\u{202A}'..='\u{202E}')), "{text:?}");
+        }
+        assert!(!page.title.contains('\n') && page.title.chars().count() <= 50, "{:?}", page.title);
+        assert!(page.message.starts_with("Gig Trusted!!!") && page.message.contains("… 2.0.0 (com.example.gig). Signed by Example Audio (0123"), "{:?}", page.message);
+        assert!(page.warning.starts_with("Unknown publisher"), "the mark stays");
+    }
+
+    #[test]
+    fn a_yes_is_bound_to_the_version_and_key_shown_and_adds_to_the_earlier_ones() {
+        let mut p = Prompt::from_code(&json!([app("trusted", &["play"], None)])).unwrap();
+        let Answer::Confirmed { grant, .. } = p.answer(Some(0)) else { panic!() };
+        assert_eq!(grant["com.example.gig"], json!({"version": "2.0.0", "key": "pk", "permissions": ["play"]}));
+        let earlier = json!({"com.example.dep": {"version": "1.0", "key": "", "permissions": []}});
+        let all = merged(&earlier, grant);
+        assert_eq!(all.as_object().unwrap().keys().collect::<Vec<_>>(), ["com.example.dep", "com.example.gig"], "a dependency's yes is kept");
+        assert_eq!(merged(&Value::Null, json!({"a": 1})), json!({"a": 1}));
     }
 
     /// The docs list the words as the table has them, and the table names every permission the engine's grant tables know

@@ -233,3 +233,39 @@ fn home_says_what_is_installed() {
     s.serve();
     assert_eq!(line(&s), "0 Performances");
 }
+
+// The install prompt on the shell (M1 of the #714 review): an app of an unknown publisher from the Catalog opens the
+// prompt over the screen with the unknown-publisher mark set on the notice itself, which is what the window draws.
+#[test]
+fn the_install_prompt_marks_an_unknown_publisher_on_the_shell() {
+    let mut s = Shelf::new("library-app-prompt");
+    shell::goto(shell::Screen::Library);
+    s.serve();
+    s.e.repos = vec![("https://repo.example".into(), "Example".into(), true)];
+    let mut gig = json!({"id": "com.example.gig-package", "name": "Gig", "summary": "Invented", "license": "MIT", "publisher": "Quill", "publisherKey": "0123456789abcdef", "tags": [],
+        "versions": [{"version": "1.0.0", "channel": "stable", "yanked": "", "incompatible": "", "sha256": "aa", "size": 1000, "installed": 2000, "types": {"oscairn.performance": 1}, "dependencies": [], "withdrawn": null, "exports": []}]});
+    gig["_code"] = json!([{"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": "unsigned", "key": "", "keyName": "", "publicKey": "", "permissions": ["play"], "granted": null}]);
+    s.e.repo_packages = vec![("https://repo.example".into(), Ok(vec![gig]))];
+    let ui = s.ui();
+    super::library_shots::bar_do(&mut s, "Install");
+    ui.global::<crate::MenuState>().invoke_tapped(0); // Catalog
+    s.serve();
+    let tap = |s: &mut Shelf, label: &str| {
+        let at = labels(&s.ui()).iter().position(|l| l.starts_with(label)).unwrap_or_else(|| panic!("{label} in {:?}", labels(&s.ui())));
+        s.ui().global::<PartState>().invoke_tapped(at as i32);
+        s.serve();
+    };
+    tap(&mut s, "Gig");
+    tap(&mut s, "Install");
+    let ns = ui.global::<NoticeState>();
+    assert!(ns.get_open(), "the prompt is over the screen: {:?}", footer(&ui));
+    assert_eq!(ns.get_title().as_str(), "Install Gig?");
+    assert!(ns.get_warning().starts_with("Unknown publisher: this app is not signed"), "the mark is on the notice: {:?}", ns.get_warning());
+    // Its answer by the dial and a press: nothing installed without the yes, and the mark cleared for the next notice.
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Move { pane: None, by: 1 });
+    shell::act(Action::Confirm(None)); // Cancel
+    s.serve();
+    assert!(!ns.get_open());
+    assert_eq!(s.e.called("packages.install").len(), 1, "declined: not sent again");
+}

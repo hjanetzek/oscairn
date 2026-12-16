@@ -678,19 +678,24 @@ namespace oscairn
                    ",\"status\":" + quote(s.status) + ",\"key\":" + quote(s.key) + ",\"keyName\":" + quote(s.keyName) + ",\"publicKey\":" + quote(s.publicKey) +
                    (s.kind == "app" ? ",\"id\":" + quote(s.id) + ",\"permissions\":" + list(s.permissions) + ",\"granted\":" + (s.granted ? list(*s.granted) : std::string("null")) : std::string()) + '}';
         }
-        // An install's `grant` (#710): what the person confirmed in the install prompt, each app's permissions by its ID.
-        std::map<std::string,std::vector<std::string>> grantOf( Value p )
+        // An install's `grant` (#710): what the person confirmed in the install prompt, by app ID: {version, key, permissions},
+        // the version and signing key (publicKey, "" when unsigned) the prompt showed.
+        std::map<std::string,Control::AppConsent> grantOf( Value p )
         {
-            std::map<std::string,std::vector<std::string>> out;
+            std::map<std::string,Control::AppConsent> out;
             const auto g = member(p,"grant");
             if( !g ) return out;
-            if( g->type != json_type_object ) invalid("grant is an object of permissions by app ID");
+            if( g->type != json_type_object ) invalid("grant is an object of {version, key, permissions} by app ID");
             size_t n = 0;
             for( auto* e = static_cast<const json_object_s*>(g->payload)->start; e; e = e->next )
             {
                 if( ++n > 64 ) invalid("grant names at most 64 apps");
-                auto& list = out[std::string(e->name->string,e->name->string_size)];
-                for( auto x : array(e->value,16,0) )
+                fields(e->value,{"version","key","permissions"});
+                auto& yes = out[std::string(e->name->string,e->name->string_size)];
+                yes.version = std::string(string(member(e->value,"version")));
+                yes.key = std::string(string(member(e->value,"key")));
+                auto& list = yes.permissions;
+                for( auto x : array(member(e->value,"permissions"),16,0) )
                 {
                     const std::string name(string(x));
                     if( std::find(permissionNames.begin(),permissionNames.end(),name) == permissionNames.end() ) throw Failure{ -32602, "grant names an unknown permission: " + name };
