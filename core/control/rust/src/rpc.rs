@@ -1806,6 +1806,48 @@ impl JsonRpc {
     }
 }
 
+fn session_status_json(session: &Session) -> String {
+    let s = session.session_status();
+    let endpoints = |list: &[crate::session::MidiEndpoint]| {
+        let items: Vec<String> = list
+            .iter()
+            .map(|e| {
+                let kind = match e.kind {
+                    crate::session::EndpointKind::BuiltIn => "builtIn",
+                    crate::session::EndpointKind::Port => "port",
+                    crate::session::EndpointKind::Usb => "usb",
+                    crate::session::EndpointKind::Network => "network",
+                };
+                format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let notices: Vec<String> = s.notices.iter().map(|n| json::quote(n)).collect();
+    format!(
+        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[],"notices":[{}],"workers":[],"heldNotes":[]}}"#,
+        s.audio_ready,
+        json::quote(&s.audio_device),
+        endpoints(&s.midi_inputs),
+        endpoints(&s.midi_outputs),
+        encode(s.sample_rate),
+        s.buffer_size,
+        encode(s.cpu_load),
+        s.deadline_misses,
+        s.late_blocks,
+        s.silent_blocks,
+        s.bad_output_blocks,
+        s.audio_underruns,
+        s.audio_device_list,
+        s.midi_port_list,
+        s.refused_loads,
+        json::quote(&s.refusal),
+        s.graph_event_drops,
+        s.midi_event_drops,
+        notices.join(","),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -1940,46 +1982,4 @@ mod tests {
         let after = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":2,"method":"session.status"}"#).unwrap();
         assert!(after.contains(r#""midiEventDrops":2"#), "{after}");
     }
-}
-
-fn session_status_json(session: &Session) -> String {
-    let s = session.session_status();
-    let endpoints = |list: &[crate::session::MidiEndpoint]| {
-        let items: Vec<String> = list
-            .iter()
-            .map(|e| {
-                let kind = match e.kind {
-                    crate::session::EndpointKind::BuiltIn => "builtIn",
-                    crate::session::EndpointKind::Port => "port",
-                    crate::session::EndpointKind::Usb => "usb",
-                    crate::session::EndpointKind::Network => "network",
-                };
-                format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
-            })
-            .collect();
-        format!("[{}]", items.join(","))
-    };
-    let notices: Vec<String> = s.notices.iter().map(|n| json::quote(n)).collect();
-    format!(
-        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[],"notices":[{}],"workers":[],"heldNotes":[]}}"#,
-        s.audio_ready,
-        json::quote(&s.audio_device),
-        endpoints(&s.midi_inputs),
-        endpoints(&s.midi_outputs),
-        encode(s.sample_rate),
-        s.buffer_size,
-        encode(s.cpu_load),
-        s.deadline_misses,
-        s.late_blocks,
-        s.silent_blocks,
-        s.bad_output_blocks,
-        s.audio_underruns,
-        s.audio_device_list,
-        s.midi_port_list,
-        s.refused_loads,
-        json::quote(&s.refusal),
-        s.graph_event_drops,
-        s.midi_event_drops,
-        notices.join(","),
-    )
 }

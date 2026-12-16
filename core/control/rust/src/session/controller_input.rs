@@ -1805,6 +1805,45 @@ impl Session {
     }
 }
 
+/// Physical panel navigation action (physical_controls.h's Navigation::Action).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavigationAction {
+    #[default]
+    Move,
+    Confirm,
+    Cancel,
+    Step,
+}
+
+/// Physical panel navigation in list views (physical_controls.h's Navigation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Navigation {
+    pub action: NavigationAction,
+    pub pane: i32,
+    pub steps: i32,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self { action: NavigationAction::Move, pane: -1, steps: 1 }
+    }
+}
+
+/// A navigation's key in ControllerState::navigation (physical_controls.h's navigationKey).
+pub fn navigation_key(action: NavigationAction, pane: i32) -> String {
+    let name = match action {
+        NavigationAction::Move => "move",
+        NavigationAction::Confirm => "confirm",
+        NavigationAction::Cancel => "cancel",
+        NavigationAction::Step => "step",
+    };
+    if pane < 0 {
+        name.to_owned()
+    } else {
+        format!("{name}:{pane}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2025,14 +2064,14 @@ mod tests {
     }
 
     #[test]
-    fn navigation_records_moves_in_list_mode_and_when_unmapped() {
+    fn navigation_records_moves_in_list_mode_and_when_unmapped() -> Result<(), String> {
         assert_eq!(navigation_key(NavigationAction::Move, -1), "move");
         assert_eq!(navigation_key(NavigationAction::Move, 0), "move:0");
         assert_eq!(navigation_key(NavigationAction::Confirm, 1), "confirm:1");
         assert_eq!(navigation_key(NavigationAction::Cancel, -1), "cancel");
         assert_eq!(navigation_key(NavigationAction::Step, 2), "step:2");
 
-        let mut session = Session::new(48_000.0, 128).unwrap();
+        let mut session = Session::new(48_000.0, 128)?;
         let turn = ControlInput { kind: InputKind::Relative, value: 0.1 };
         let mv = Navigation { action: NavigationAction::Move, pane: 0, steps: 3 };
         // Outside list mode, an unmapped control records navigation.
@@ -2047,14 +2086,15 @@ mod tests {
         assert_eq!(nav.get("cancel:1"), Some(&1));
         assert_eq!(nav.get("step:0"), Some(&-2));
         // In list mode, navigation is always recorded and the control does not play.
-        session.set_control_view(ControlView { lists: Some(true), ..ControlView::default() }).unwrap();
+        session.set_control_view(ControlView { lists: Some(true), ..ControlView::default() })?;
         assert!(!session.controller_control_with_navigation("dial", turn, mv));
         assert_eq!(session.controller_state().navigation.get("move:0"), Some(&6));
+        Ok(())
     }
 
     #[test]
-    fn controller_midi_push_wakes_once_per_drain() {
-        let mut session = Session::new(48_000.0, 128).unwrap();
+    fn controller_midi_push_wakes_once_per_drain() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 128)?;
         let wakes = Arc::new(AtomicU64::new(0));
         let w = wakes.clone();
         session.set_controller_wake(move || {
@@ -2067,44 +2107,6 @@ mod tests {
         session.take_controller_midi();
         assert!(midi.push(1, &[0xB0, 1, 66]));
         assert_eq!(wakes.load(Relaxed), 2, "next push after drain wakes again");
-    }
-}
-
-/// Physical panel navigation action (physical_controls.h's Navigation::Action).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NavigationAction {
-    #[default]
-    Move,
-    Confirm,
-    Cancel,
-    Step,
-}
-
-/// Physical panel navigation in list views (physical_controls.h's Navigation).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Navigation {
-    pub action: NavigationAction,
-    pub pane: i32,
-    pub steps: i32,
-}
-
-impl Default for Navigation {
-    fn default() -> Self {
-        Self { action: NavigationAction::Move, pane: -1, steps: 1 }
-    }
-}
-
-/// A navigation's key in ControllerState::navigation (physical_controls.h's navigationKey).
-pub fn navigation_key(action: NavigationAction, pane: i32) -> String {
-    let name = match action {
-        NavigationAction::Move => "move",
-        NavigationAction::Confirm => "confirm",
-        NavigationAction::Cancel => "cancel",
-        NavigationAction::Step => "step",
-    };
-    if pane < 0 {
-        name.to_owned()
-    } else {
-        format!("{name}:{pane}")
+        Ok(())
     }
 }
