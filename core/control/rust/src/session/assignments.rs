@@ -739,7 +739,7 @@ impl Session {
             }
             _ => return Ok(()),
         }
-        self.controller.set_unlinked();
+        self.controller.set_unlinked(&self.physical.unlinked);
         Ok(())
     }
 
@@ -860,7 +860,7 @@ impl Session {
         self.physical.assignments.retain(|o| o.control != control);
         if let Some(at) = self.physical.unlinked.iter().position(|c| c == control) {
             self.physical.unlinked.remove(at);
-            self.controller.set_unlinked();
+            self.controller.set_unlinked(&self.physical.unlinked);
         }
         if press_control(control) {
             self.latch(control, true)?;
@@ -941,6 +941,78 @@ mod tests {
         for bad in ["knob:0", "knob:01", "knob:1000", "knob:", "slider:1", "knob1", "knob:-1", "knob:1:2", "knob:\u{661}"] {
             assert!(!valid_physical_control(bad), "{bad}");
         }
+    }
+
+    // The banks' and rows' names each control resolves with (#667 item 10), as physical_controls.cpp checks them: no
+    // answer shows them, so they are held here. A part playing an instrument of two parameters and an effect.
+    #[test]
+    fn controls_resolve_with_their_banks_names() {
+        use super::super::controller_input::GroupRow;
+        let param = |id: u32, name: &str, role: &str| AssignableParam { id, name: name.to_owned(), role: role.to_owned(), priority: 0, stepped: false };
+        let node = |node: u32, name: &str, effect: bool, params: Vec<AssignableParam>| AssignableNode {
+            node,
+            name: name.to_owned(),
+            effect,
+            instrument: !effect,
+            params,
+        };
+        let part = |id: u32, name: &str, kind: InputKind, chain: Vec<u32>| Part {
+            id,
+            name: name.to_owned(),
+            input: PartInput { kind, ..PartInput::default() },
+            chain,
+            output: 0,
+            level: 1.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            key: None,
+        };
+        let source = |roles: bool| AssignmentSource {
+            parts: vec![part(1, "Keys", InputKind::Notes, vec![1, 2]), part(2, "Mic", InputKind::Audio, Vec::new())],
+            nodes: [
+                (
+                    1,
+                    node(
+                        1,
+                        "synth",
+                        false,
+                        vec![param(7, "Gain", if roles { "resonance" } else { "" }), param(99, "Velocity", if roles { "level1" } else { "" })],
+                    ),
+                ),
+                (2, node(2, "fx", true, vec![param(1, "Wet", "")])),
+            ]
+            .into(),
+            ..AssignmentSource::default()
+        };
+        let group = |role: GroupRole, kind: &str, count: u32| ControlGroup { role, kind: kind.to_owned(), count, ..ControlGroup::default() };
+        let bank = |all: &[ResolvedControl], control: &str| all.iter().find(|r| r.control == control).map(|r| r.bank.clone()).unwrap_or_default();
+        // The KICK: four assignable knobs, paged.
+        let kick = [group(GroupRole::Assign, "knobs", 4), group(GroupRole::Fixed, "knobs", 3)];
+        assert_eq!(bank(&resolve_controls(&source(false), &kick, 1, &[0]), "knob:1"), "Assign 1\u{2013}4");
+        // The MODX M: six screen knobs, four knobs in six rows, eight faders in three modes.
+        let row = |name: &str, bank: BankKind| GroupRow { name: name.to_owned(), bank };
+        let mut knobs = group(GroupRole::Assign, "knobs", 4);
+        knobs.rows = vec![
+            row("Assign 1", BankKind::Assign),
+            row("Assign 2", BankKind::Assign),
+            row("Tone", BankKind::Filter),
+            row("EG", BankKind::AmpEG),
+            row("EQ", BankKind::EQ),
+            row("Effects", BankKind::Effects),
+        ];
+        let mut faders = group(GroupRole::Assign, "faders", 8);
+        faders.modes = vec!["part".into(), "element".into(), "audio".into()];
+        let modx = [group(GroupRole::Screen, "knobs", 6), knobs, faders];
+        let all = resolve_controls(&source(false), &modx, 1, &[0, 0, 0]);
+        assert_eq!((bank(&all, "screen:1"), bank(&all, "knob:1"), bank(&all, "fader:1")), ("Assign 1\u{2013}6".into(), "Assign 1".into(), "part".into()));
+        assert_eq!(bank(&resolve_controls(&source(false), &modx, 1, &[0, 1, 0]), "knob:1"), "Assign 2");
+        assert_eq!(bank(&resolve_controls(&source(true), &modx, 1, &[0, 2, 0]), "knob:1"), "Tone");
+        assert_eq!(bank(&resolve_controls(&source(false), &modx, 1, &[0, 5, 0]), "knob:1"), "Effects");
+        assert_eq!(bank(&resolve_controls(&source(true), &modx, 1, &[0, 0, 1]), "fader:1"), "element");
+        // An eight-knob device: banks eight wide.
+        let eight = [group(GroupRole::Assign, "encoders", 8), group(GroupRole::Assign, "buttons", 4)];
+        assert_eq!(bank(&resolve_controls(&source(false), &eight, 1, &[0, 0]), "knob:1"), "Assign 1\u{2013}8");
     }
 
     #[test]

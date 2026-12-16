@@ -59,6 +59,7 @@ namespace
         std::unique_ptr<oscairn::LocalServer> server;
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
         std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
+        std::vector<oscairn::ControlGroup> panel; // the host profile's groups, as "! panel" lines gave them
 
         bool overSocket( uint32_t n ) const { return server && !clients.contains(n); }
         // A message to client n over its connection, made at its first line; what the server answered.
@@ -242,6 +243,48 @@ namespace
                 for( size_t i = 0; i < hex.size() / 2; ++i ) bytes[i] = uint8_t(std::stoul(hex.substr(i * 2,2),nullptr,16));
                 control().controllerMidi(uint8_t(source),bytes,hex.size() / 2);
                 mark(text);
+            }
+            else if( word == "panel" ) // "panel KIND COUNT ROLE FUNCTIONS FOLLOWS REST JUMP": a host profile's group (none: no groups)
+            {
+                // Each list comma-separated, "-" for none; REST's "x" for an unsprung control. The host's groups so far are set.
+                std::string kind, role, functions, follows, rest;
+                unsigned count = 0, jump = 0;
+                words >> kind >> count >> role >> functions >> follows >> rest >> jump;
+                const auto list = [](const std::string& text) {
+                    std::vector<std::string> out;
+                    if( text == "-" ) return out;
+                    std::stringstream in(text);
+                    for( std::string item; std::getline(in,item,','); ) out.push_back(item);
+                    return out;
+                };
+                if( kind.empty() ) panel.clear();
+                else
+                {
+                    using Role = oscairn::ControlGroup::Role;
+                    const std::map<std::string,Role> roles{{"notes",Role::Notes},{"screen",Role::Screen},{"assign",Role::Assign},{"fixed",Role::Fixed}};
+                    if( !count || !roles.count(role) || jump > 1 ) throw std::runtime_error("panel KIND COUNT ROLE FUNCTIONS FOLLOWS REST JUMP");
+                    oscairn::ControlGroup g;
+                    g.kind = kind; g.count = count; g.role = roles.at(role); g.jump = jump == 1;
+                    g.functions = list(functions); g.follows = list(follows);
+                    for( const auto& r : list(rest) ) g.rest.push_back(r == "x" ? std::numeric_limits<double>::quiet_NaN() : std::stod(r));
+                    panel.push_back(std::move(g));
+                }
+                control().setHostControllers(panel,{},{});
+                mark(text);
+            }
+            else if( word == "control" ) // "control NAME KIND VALUE": a panel's control by identity, as the host's panel thread plays it
+            {
+                std::string name, kind;
+                double value = 0;
+                words >> name >> kind >> value;
+                using Kind = oscairn::ControlInput::Kind;
+                const std::map<std::string,Kind> kinds{{"absolute",Kind::Absolute},{"relative",Kind::Relative},{"switch",Kind::Switch}};
+                if( name.empty() || !kinds.count(kind) || !words ) throw std::runtime_error("control NAME KIND VALUE, KIND absolute, relative or switch");
+                const bool played = control().controllerControl(name,{kinds.at(kind),value});
+                mark(text);
+                const std::string reply = std::string("{\"played\":") + ( played ? "true" : "false" ) + '}';
+                mark("< " + reply);
+                answer(reply);
             }
             else if( word == "files" ) // FOLDER's files: each one's SHA-256, a JSON file's without its info block, and parsed
             {

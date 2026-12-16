@@ -21,6 +21,10 @@ a request may hold any byte but LF (the transports' framing).
                         saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
+  ! panel KIND COUNT ROLE FUNCTIONS FOLLOWS REST JUMP  a group of the host profile's panel controls, added to those
+                        before (no arguments: none): each list comma-separated or "-", REST's "x" for unsprung, JUMP 0 or 1
+  ! control NAME KIND VALUE  a panel's control by identity (knob:1, wheel:1...) moved: KIND absolute, relative or
+  < {"played":B}        switch; whether it played something
   ! asset-library ID FINGERPRINT NAME  a library in the data folder's sound asset store registry
                         (assets/libraries.tsv), as assets.register leaves one
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their

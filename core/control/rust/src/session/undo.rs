@@ -7,8 +7,8 @@
 //!
 //! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
 //! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
-//! `input.controls`, parameter mappings, node roles, the key, nodes, off modes). Off plugins join it with their section, as
-//! do Together (controls, Sounds) and markEdited (parts from Sounds).
+//! `input.controls`, parameter mappings, node roles, the key, nodes, off plugins and off modes). Together (controls,
+//! Sounds) and markEdited (parts from Sounds) join it with their sections.
 
 use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
@@ -43,6 +43,7 @@ pub(super) struct Model {
     poly_aftertouch: bool,
     controls: bool,
     nodes: BTreeMap<u32, (String, Hosted)>,
+    disabled: BTreeSet<u32>,
     off_modes: BTreeMap<u32, OffMode>,
 }
 
@@ -144,6 +145,7 @@ impl Session {
             poly_aftertouch: self.poly_aftertouch(),
             controls: self.input_controls(),
             nodes,
+            disabled: self.disabled.clone(),
             off_modes: self.off_modes.clone(),
         }
     }
@@ -169,6 +171,7 @@ impl Session {
             && (&b.assignments, &b.unlinked, &b.momentary) == (&now.assignments, &now.unlinked, &now.momentary)
             && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
             && same_nodes(&b.nodes, &now.nodes)
+            && b.disabled == now.disabled
             && b.off_modes == now.off_modes;
         if !same {
             let (label, key) = summarize(&b, &now);
@@ -404,7 +407,11 @@ impl Session {
             }
             self.nodes.insert(id, t.0.clone());
         }
-        // shortcut: no off plugins yet (disabled_, enable); they come with graph.enable.
+        for id in from.nodes.keys().chain(to.nodes.keys()).copied().collect::<BTreeSet<u32>>() {
+            if self.graph.contains(id) && from.disabled.contains(&id) != to.disabled.contains(&id) {
+                self.enable(id, !to.disabled.contains(&id));
+            }
+        }
         if from.off_modes != to.off_modes {
             self.off_modes = to.off_modes.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, &m)| (n, m)).collect();
         }
@@ -478,7 +485,7 @@ impl Session {
         }
         if from.unlinked != to.unlinked {
             self.physical.unlinked.clone_from(&to.unlinked);
-            self.controller.set_unlinked();
+            self.controller.set_unlinked(&self.physical.unlinked);
         }
         if from.momentary != to.momentary {
             self.physical.momentary.clone_from(&to.momentary);
@@ -501,6 +508,10 @@ impl Session {
 
         self.build_parts()?;
         self.sync_wires()?;
+        // A plugin switched on or off or its off mode changed is played, undone or redone too: it fades (issue 477).
+        if from.disabled != to.disabled || from.off_modes != to.off_modes {
+            self.ramp_gains = true;
+        }
         self.commit()
     }
 }
@@ -562,6 +573,12 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
         }
         [] => {}
         _ => return plain("Edit parts".to_owned()),
+    }
+    if let Some(id) = b.disabled.difference(&a.disabled).next() {
+        return plain(format!("Turn off {}", name_of(*id)));
+    }
+    if let Some(id) = a.disabled.difference(&b.disabled).next() {
+        return plain(format!("Turn on {}", name_of(*id)));
     }
 
     let (x, y) = (user_wires(&a.wires), user_wires(&b.wires));
