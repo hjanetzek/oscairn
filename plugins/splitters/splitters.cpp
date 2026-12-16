@@ -40,9 +40,9 @@ namespace
     constexpr std::array<Parameter, 1> joinParameters{{{"Mode", 0, 2, 0, true}}};
 
     const char* const features[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, CLAP_PLUGIN_FEATURE_UTILITY, CLAP_PLUGIN_FEATURE_STEREO, nullptr};
-    const clap_plugin_descriptor_t splitDescriptor{CLAP_VERSION_INIT, "org.oscairn.split", "Oscairn Split", "Oscairn", "https://github.com/oscairn/oscairn", "", "", "0.1.0",
+    const clap_plugin_descriptor_t splitDescriptor{CLAP_VERSION_INIT, "org.oscairn.split", "Oscairn Split", "Oscairn", "https://github.com/oscairn/oscairn", "", "", "0.1.1",
                                                    "Divides stereo sound into left and right, mid and side, or frequency bands", features};
-    const clap_plugin_descriptor_t joinDescriptor{CLAP_VERSION_INIT, "org.oscairn.join", "Oscairn Join", "Oscairn", "https://github.com/oscairn/oscairn", "", "", "0.1.0",
+    const clap_plugin_descriptor_t joinDescriptor{CLAP_VERSION_INIT, "org.oscairn.join", "Oscairn Join", "Oscairn", "https://github.com/oscairn/oscairn", "", "", "0.1.1",
                                                   "Joins lanes back into stereo: left and right, mid and side, or a sum", features};
 
     // A second-order section (RBJ cookbook), transposed direct form II.
@@ -62,7 +62,14 @@ namespace
             }
             b0 /= a0; b1 /= a0; b2 /= a0; a1 = -2 * c / a0; a2 = (1 - alpha) / a0;
         }
-        double run(double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+        // std::fma matches Rust's mul_add: fused on every compiler and CPU, not only where one contracts.
+        double run(double x)
+        {
+            const double y = std::fma(b0, x, z1);
+            z1 = z2 + std::fma(b1, x, -(a1 * y));
+            z2 = std::fma(b2, x, -(a2 * y));
+            return y;
+        }
     };
 
     // Up to four bands from three crossovers. Each band below a crossover also passes through that
@@ -207,7 +214,10 @@ namespace
             {
                 static const char* const splitModes[]{"Left / right", "Mid / side", "Bands"};
                 static const char* const joinModes[]{"Left / right", "Mid / side", "Sum"};
-                std::snprintf(text, n, "%s", (s.split ? splitModes : joinModes)[std::clamp(int(std::lround(value)), 0, 2)]);
+                // GCC 13.3 miscompiles std::lround inside the subscript of the conditional array
+                // (Join's mode text becomes "Left / right" for every value); compute the index first.
+                const int index = std::clamp(int(std::lround(value)), 0, 2);
+                std::snprintf(text, n, "%s", (s.split ? splitModes : joinModes)[index]);
             }
             else if(id == 2) std::snprintf(text, n, "%.0f", value);
             else std::snprintf(text, n, value >= 1000 ? "%.2f kHz" : "%.0f Hz", value >= 1000 ? value / 1000 : value);
