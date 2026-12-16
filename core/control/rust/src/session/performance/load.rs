@@ -26,7 +26,7 @@ use crate::transport::ClockSource;
 use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{self, fs_error};
 use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
-use oscairn_engine_core::graph::Graph;
+use oscairn_engine_core::graph::{Graph, Host};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -49,14 +49,14 @@ pub(in crate::session) struct Loaded {
 /// An instance another Performance may take over (Session::Free): kept warm (node 0), or the playing one's.
 pub(in crate::session) struct Free {
     node: u32,
-    host: Option<Arc<Instance>>,
+    host: Option<Arc<Host>>,
     loaded: Loaded,
     keep: bool,
 }
 
 /// Outgoing sounds of an instance taken over with sounds beside (Session::Retiring), going once idle.
 pub(in crate::session) struct Retiring {
-    host: Weak<Instance>,
+    host: Weak<Host>,
     ids: Vec<u32>,
     node: u32,
     older: bool,
@@ -66,7 +66,7 @@ pub(in crate::session) struct Retiring {
 struct Beside {
     was: u32,
     now: u32,
-    host: Arc<Instance>,
+    host: Arc<Host>,
     old: Vec<u32>,
     fresh: Vec<u32>,
     selected: [u32; 16],
@@ -76,7 +76,7 @@ impl Drop for Beside {
     fn drop(&mut self) {
         // Prepared and never selected: nothing pins them, so they go at once.
         for &id in &self.fresh {
-            let _ = self.host.discard_sound(id);
+            let _ = self.host.discard_sound(id, false);
         }
     }
 }
@@ -84,7 +84,7 @@ impl Drop for Beside {
 /// A playing instance's own state, saved before it is given another (read's Saved).
 struct Saved {
     node: u32,
-    host: Arc<Instance>,
+    host: Arc<Host>,
     folder: TemporaryDirectory,
 }
 
@@ -500,12 +500,12 @@ fn check_ports(list: &Value, expected: &[(u32, u32, u32)]) -> Result<(), String>
     }
     Ok(())
 }
-fn check_host_ports(node: &Value, h: &Instance) -> Result<(), String> {
+fn check_host_ports(node: &Value, h: &Host) -> Result<(), String> {
     let list = |input| h.ports(input, |p| p.iter().map(|p| (p.id, p.channels, p.flags)).collect::<Vec<_>>());
     check_ports(field(node, "inputs")?, &list(true))?;
     check_ports(field(node, "outputs")?, &list(false))
 }
-fn check_note_ports(node: &Value, h: &Instance) -> Result<bool, String> {
+fn check_note_ports(node: &Value, h: &Host) -> Result<bool, String> {
     Ok(integer(field(node, "noteInputs")?, 16)? == h.note_input_ports() && integer(field(node, "noteOutputs")?, 16)? == h.note_output_ports())
 }
 /// A document's lock (readLock).
@@ -582,7 +582,7 @@ fn state_refusal(e: &str) -> bool {
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
-fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Instance, String> {
+fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
@@ -641,7 +641,7 @@ fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, r
         .collect();
     let how = if refused { " refused its saved state (" } else { " is not here (" };
     let reason = format!("{id} {version}{how}{reason}); its place and saved state are kept");
-    Ok(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason }))
+    Ok(Host::direct(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason })))
 }
 /// within: `at` is inside `root` (both canonical).
 fn within(at: &Path, root: &Path) -> bool {
@@ -931,7 +931,7 @@ impl Session {
             let build = s.build_digest(&wanted.to_string_lossy(), false);
             Ok((!build.is_empty()).then(|| (id.to_owned(), saved.to_owned(), build, wanted)))
         };
-        let same = |w: &(String, String, String, PathBuf), h: &Instance, l: &Loaded| {
+        let same = |w: &(String, String, String, PathBuf), h: &Host, l: &Loaded| {
             let (id, version, path) =
                 h.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
             id == w.0 && version == w.1 && l.build == w.2 && std::fs::canonicalize(&path).is_ok_and(|p| p == w.3)
@@ -2012,7 +2012,7 @@ impl Session {
         let mut retiring = std::mem::take(&mut self.performance.retiring);
         retiring.retain_mut(|r| {
             let Some(host) = r.host.upgrade() else { return false };
-            r.ids.retain(|&id| !host.discard_sound(id).unwrap_or(false));
+            r.ids.retain(|&id| !host.discard_sound(id, false).unwrap_or(false));
             let listed = host.sound_contexts();
             if !r.ids.is_empty() {
                 r.ids.retain(|id| listed.iter().any(|c| c.id == *id));

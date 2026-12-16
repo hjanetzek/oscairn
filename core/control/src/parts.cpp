@@ -567,7 +567,11 @@ namespace oscairn
     {
         if(!graph_.contains(node)) throw std::invalid_argument("unknown node");
         if(offModes_.count(node) && offMode(node) == mode) return;
-        editWires([&] { offModes_[node] = mode; buildParts(); });
+        const auto it = offModes_.find(node);
+        const auto prior = it != offModes_.end() ? std::optional<OffMode>(it->second) : std::nullopt;
+        const auto restore = [&] { if(prior) offModes_[node] = *prior; else offModes_.erase(node); };
+        try { editWires([&] { offModes_[node] = mode; try { buildParts(); } catch(...) { restore(); throw; } }); }
+        catch(...) { restore(); throw; }
         rampGains_ = true; // as setNodeEnabled
     }
 
@@ -706,13 +710,16 @@ namespace oscairn
     }
 
     // Each way through empty buses is an entry of its own. Edits and documents with more than busVisits ways from a
-    // bus are refused (busWays), so the bound below is never reached; it stays as a guard.
+    // bus or more than splitVisits split paths in a part are refused (busWays, splitPaths), so the bounds below are
+    // never reached; they stay as guards.
     std::vector<Session::BusEntry> Session::busEntries(uint32_t id, size_t& visits)
     {
         if(++visits > busVisits) return {};
         const auto layout = graph_.describe().audioLayout;
         const auto& bus = findPart(id);
+        size_t splitSteps = 0;
         std::function<std::vector<BusEntry>(const std::vector<NodeId>&)> reach = [&](const std::vector<NodeId>& rest) -> std::vector<BusEntry> {
+            if(++splitSteps > splitVisits) return {};
             for(size_t i = 0; i < rest.size(); ++i)
             {
                 const auto entry = rest[i];
@@ -779,7 +786,89 @@ namespace oscairn
 
     // Rebuilds every part's own wires; each depends only on its own chain and the buses it plays
     // into, so the order does not matter.
-    void Session::buildParts() { for(const auto& p : parts_) buildPart(p); }
+    void Session::buildParts()
+    {
+        if(splitPaths(parts_, disabled_, offModes_) > splitVisits) throw std::invalid_argument("a part's splits would make more than 4096 paths");
+        for(const auto& p : parts_) buildPart(p);
+    }
+
+    // The entries one part's split walk visits, each as often as its ways reach it, counted up to splitVisits + 1:
+    // edits and documents past splitVisits are refused, so buildPart and busEntries never walk an exponential tree (#706).
+    size_t Session::splitPaths(const std::vector<Part>& parts, const std::set<NodeId>& disabled, const std::map<NodeId, OffMode>& offModes)
+    {
+        constexpr size_t cap = splitVisits + 1;
+        const auto add = [](size_t a, size_t b) { return a >= cap || b >= cap || a > cap - b ? cap : a + b; };
+        const auto mul = [](size_t a, size_t b) { return a && b && (a >= cap || b >= cap || a > cap / b) ? cap : a * b; };
+        // An off box passes its ends around it unless its mode is Silent, as buildPart's into does.
+        const auto offModeOf = [&](NodeId node) {
+            if(const auto mode = offModes.find(node); mode != offModes.end()) return mode->second;
+            for(const auto& part : parts)
+            {
+                bool lane = false;
+                for(const auto& split : part.splits) for(const auto& l : split.lanes)
+                    if(std::find(l.chain.begin(), l.chain.end(), node) != l.chain.end()) lane = true;
+                if(lane || std::find(part.chain.begin(), part.chain.end(), node) != part.chain.end())
+                {
+                    if(lane) return OffMode::Silent;
+                    for(const auto& other : parts)
+                        if(other.id != part.id && (other.bus == part.id ||
+                            std::any_of(other.sends.begin(), other.sends.end(), [&](const Send& s) { return s.bus == part.id; })))
+                            return OffMode::Silent;
+                    return OffMode::BypassTrails;
+                }
+            }
+            return OffMode::Silent;
+        };
+        size_t most = 0;
+        for(const auto& part : parts)
+        {
+            std::map<uint32_t, const Split*> byId;
+            for(const auto& s : part.splits) byId[s.id] = &s;
+            std::set<uint32_t> active;
+            std::map<uint32_t, std::pair<size_t,size_t>> aggregate; // split id: its lanes' ways, and the entries they visit per input end
+            std::function<std::pair<size_t,size_t>(const std::vector<NodeId>&)> walk;
+            std::function<std::pair<size_t,size_t>(uint32_t)> lanes;
+            lanes = [&](uint32_t id) -> std::pair<size_t,size_t> {
+                if(const auto done = aggregate.find(id); done != aggregate.end()) return done->second;
+                if(!active.insert(id).second) return {0, 0}; // a loop adds none
+                size_t ways = 0, visits = 0;
+                if(const auto it = byId.find(id); it != byId.end())
+                    for(const auto& lane : it->second->lanes)
+                    {
+                        const auto [lw, lv] = walk(lane.chain);
+                        ways = add(ways, lw);
+                        visits = add(visits, lv);
+                    }
+                active.erase(id);
+                return aggregate[id] = {ways, visits};
+            };
+            walk = [&](const std::vector<NodeId>& chain) -> std::pair<size_t,size_t> {
+                size_t ways = 1, visits = 0;
+                for(const auto entry : chain)
+                {
+                    if(!isSplit(entry))
+                    {
+                        visits = add(visits, ways);
+                        ways = disabled.count(entry) && offModeOf(entry) != OffMode::Silent ? add(ways, 1) : 1;
+                        continue;
+                    }
+                    const auto id = entry & ~splitMark;
+                    const auto it = byId.find(id);
+                    if(it == byId.end()) continue;
+                    const auto [lanesWays, laneVisits] = lanes(id);
+                    const size_t in = it->second->kind == Split::Kind::Copy ? ways : add(ways, 1);
+                    visits = add(visits, add(ways, mul(in, laneVisits)));
+                    ways = add(mul(in, lanesWays), it->second->joiner ? 1 : 0);
+                }
+                return {ways, visits};
+            };
+            const auto [ways, visits] = walk(part.chain);
+            most = std::max(most, add(visits, ways)); // the final loop over the chain's ends
+            if(most >= cap) return cap;
+        }
+        return most;
+    }
+
 
     // Rebuilds one part's own wires: its input into the first box, box to box, through each
     // split's lanes and joining after them, the last boxes to its output or bus, and its sends.
@@ -835,9 +924,12 @@ namespace oscairn
             }
             return std::vector<End>{next};
         };
+        // Edits and documents past splitVisits are refused (splitPaths), so these bounds are never reached; they stay as guards.
+        size_t visits = 0;
         std::function<std::vector<End>(const std::vector<NodeId>&, std::vector<End>)> walk = [&](const std::vector<NodeId>& chain, std::vector<End> ends) {
             for(const auto entry : chain)
             {
+                if((visits += ends.size()) > splitVisits) return std::vector<End>{};
                 if(!isSplit(entry)) { ends = into(ends, entry); continue; }
                 const auto& split = *std::find_if(part.splits.begin(), part.splits.end(), [&](const Split& s) { return s.id == (entry & ~splitMark); });
                 const bool solo = std::any_of(split.lanes.begin(), split.lanes.end(), [](const Lane& l) { return l.solo; });
@@ -881,6 +973,7 @@ namespace oscairn
                         if(!out.split) { out.split = split.id; out.lane = i; }
                         if(split.joiner && out.audio) { audioWire(out, split.joiner, graph_.host(split.joiner).inputPorts().at(i).id); out.audio = false; }
                         if(out.audio || out.notes) joined.push_back(out);
+                        if(visits + joined.size() > splitVisits) return std::vector<End>{};
                     }
                 }
                 if(split.joiner)

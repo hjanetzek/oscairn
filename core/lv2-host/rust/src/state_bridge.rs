@@ -278,6 +278,9 @@ impl StateBridge {
 
 /// The descriptor's `extension_data`: the state interface callbacks for `LV2_STATE__interface`,
 /// null for every other URI (C++ `StateBridge` constructor's lambda).
+///
+/// # Safety
+/// `uri` must be null or a valid NUL-terminated C string.
 pub unsafe extern "C" fn extension_data(uri: *const c_char) -> *const c_void {
     if uri.is_null() {
         return std::ptr::null();

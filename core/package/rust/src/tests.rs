@@ -1146,6 +1146,20 @@ fn an_app_part_reads_with_its_digest_and_signature() {
     fs::remove_file(blob_path(&f, manifest(&f)["parts"][1]["listing"]["sha256"].as_str().unwrap())).unwrap();
     let p = try_read(&f, &t.0, &Selection { platform: Some(MAC.into()), ..Selection::default() }).unwrap();
     assert!(matches!(p.parts[1], PartState::Absent));
+    // M1 (#745): skip matches full part identity (kind, ID, version, platform, listing), never listing alone.
+    let listing = app.listing.clone();
+    for wrong in [
+        crate::SkipPart { kind: Kind::Assets, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone() },
+        crate::SkipPart { kind: Kind::App, id: "com.example.other".into(), version: app.version.clone(), platform: app.platform.clone(), listing: listing.clone() },
+        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: "2.0.0".into(), platform: app.platform.clone(), listing: listing.clone() },
+        crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: LINUX.into(), listing: listing.clone() },
+    ] {
+        let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), skip: vec![wrong], ..Selection::default() }).unwrap();
+        assert!(matches!(p.parts[0], PartState::Read { .. }), "mismatched identity must not skip app part");
+    }
+    let exact = crate::SkipPart { kind: Kind::App, id: app.id.clone(), version: app.version.clone(), platform: app.platform.clone(), listing };
+    let p = try_read(&olib, &t.0, &Selection { platform: Some(MAC.into()), skip: vec![exact], ..Selection::default() }).unwrap();
+    assert!(matches!(p.parts[0], PartState::Absent), "exact identity skips held app part");
 }
 
 #[test]
@@ -1159,6 +1173,16 @@ fn every_app_part_rule_refuses() {
         ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["id"] = json!("../up"))),
         ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["version"] = json!("1 2"))),
         ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!(" "))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\n\nIt asks for nothing"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\rFake"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\tFake"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\0Fake"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\u{202E}Fake"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\u{2066}Fake\u{2069}"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\u{200F}Fake"))),
+        ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["name"] = json!("Gig\u{061C}Fake"))),
+        ("its ID, release or name is wrong", change(|m| m["name"] = json!("Pkg\nFake"))),
+        ("its ID, release or name is wrong", change(|m| m["name"] = json!("Pkg\u{202E}Fake"))),
         ("an app part's ID, version, name or digest is wrong", change(|m| m["parts"][0]["sha256"] = json!("abc"))),
         ("`sha256` is missing", change(|m| m["parts"][0].as_object_mut().unwrap().remove("sha256").map(drop).unwrap_or(()))),
         ("field the format does not have: builds", change(|m| m["parts"][0]["builds"] = json!([]))),

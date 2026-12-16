@@ -31,6 +31,7 @@ namespace oscairn
 {
     struct Package; // package.h
     struct Package4;
+    struct HeldPart;
     struct StagedParts;
     class ControllerInput; // controller_input.h
     /// Device-independent graph session. Construct/configure/service/destroy on the
@@ -511,6 +512,10 @@ namespace oscairn
         // The most buses one busEntries visits from a bus (each as often as ways reach it), counted up to busVisits + 1:
         // edits and documents past busVisits are refused, so busEntries never stops short.
         static size_t busWays(const std::vector<Part>& parts);
+        static constexpr size_t splitVisits = 4096; // the entries one part's split walk visits at most, over all its ways (#706)
+        // The most entries one part's split walk visits (each as often as ways reach it), counted up to splitVisits + 1:
+        // edits and documents past splitVisits are refused, so buildPart and busEntries never walk an exponential tree.
+        static size_t splitPaths(const std::vector<Part>& parts, const std::set<NodeId>& disabled, const std::map<NodeId, OffMode>& offModes);
         bool splitNode(NodeId node, bool modes = false) const; // a split's Split or Join node, or a ports split's plugin; modes: only those its kind sets the modes of
         bool heard(const Part& part);            // not silenced by another part's solo
         void meter();                            // service(): updates the meters from the graph's peaks
@@ -1074,9 +1079,10 @@ namespace oscairn
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
         void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild, const std::map<std::string, std::vector<std::string>>& appGrants = {}); // appGrants: each app's permissions granted, by ID
         void settleApps(); // what an install or removal cut short is swept from the app store; a complete version never
-        // The listings of the parts recorded as installed that are still here as recorded (a library part's library, an asset
-        // part's library at its version, a build part's plugins in the store), which a repository install neither fetches nor installs again.
-        std::vector<std::string> heldListings();
+        // The parts recorded as installed that are still here as recorded (a library part's library, an asset
+        // part's library at its version, a build part's plugins in the store, an app part's installed.json),
+        // which a repository install neither fetches nor installs again when the full part identity matches.
+        std::vector<HeldPart> heldListings();
         // The installed packages, of parts or plugins, holding this plugin version, each with its parts' listings: an export's
         // source packages (RFC 0050). An installed export is none.
         std::vector<std::pair<InstalledPackage, std::vector<std::string>>> packagesHolding(const std::string& format, const std::string& id, const std::string& version);

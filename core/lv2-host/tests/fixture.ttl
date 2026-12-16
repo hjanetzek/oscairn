@@ -195,3 +195,13 @@
  .
 
 <urn:oscairn:test:instrument-preset> a <http://lv2plug.in/ns/ext/presets#Preset>; lv2:appliesTo <urn:oscairn:test:instrument>; rdfs:label "Prepared gain"; lv2:port [lv2:symbol "gain"; <http://lv2plug.in/ns/ext/presets#value> 0.75] .
+
+<urn:oscairn:test:patch> a lv2:Plugin; doap:name "Oscairn patch fixture"; lv2:requiredFeature urid:map;
+ patch:writable <urn:oscairn:test:value>, <urn:oscairn:test:text>;
+ patch:readable <urn:oscairn:test:value>, <urn:oscairn:test:text>;
+ lv2:port
+ [a lv2:InputPort, lv2:ControlPort; lv2:index 0; lv2:symbol "gain"; lv2:name "Gain"; lv2:minimum 0; lv2:maximum 2; lv2:default 0.5],
+ [a lv2:InputPort, lv2:AudioPort; lv2:index 1; lv2:symbol "in"; lv2:name "In"],
+ [a lv2:OutputPort, lv2:AudioPort; lv2:index 2; lv2:symbol "out"; lv2:name "Out"],
+ [a lv2:InputPort, atom:AtomPort; lv2:index 3; lv2:symbol "events_in"; lv2:name "Events In"; atom:bufferType atom:Sequence; atom:supports midi:MidiEvent, patch:Message],
+ [a lv2:OutputPort, atom:AtomPort; lv2:index 4; lv2:symbol "events_out"; lv2:name "Events Out"; atom:bufferType atom:Sequence; atom:supports midi:MidiEvent, patch:Message] .
