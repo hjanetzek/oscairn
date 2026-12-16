@@ -371,6 +371,10 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     if needs != 0 && needs & granted == 0 {
         return Err(refuse(method, needs));
     }
+    // Only the person confirms what an app may do (#710), through the trusted client: an app never gives itself a grant.
+    if matches!(method, "library.install" | "packages.install") && p.member("grant").is_some() {
+        return Err(Failure::with_data(-32008, format!("{method} takes no grant from an app: only the person confirms what an app may do"), r#"{"permissions":[]}"#));
+    }
     if method == "subscribe" {
         if let Some(Value::Array(topics)) = p.member("topics") {
             for topic in topics {
@@ -1882,6 +1886,10 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"sounds.get"}"#).unwrap().contains("-32601"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
+        for method in ["library.install", "packages.install"] {
+            let asked = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"file":"x.olib","source":"https://x","grant":{{"a":["system"]}}}}}}"#);
+            assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
+        }
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x"}}"#).unwrap().contains("-32601"));
     }
 }

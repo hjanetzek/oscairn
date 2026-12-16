@@ -690,7 +690,7 @@ namespace oscairn
             {
                 if( ++n > 64 ) invalid("grant names at most 64 apps");
                 auto& list = out[std::string(e->name->string,e->name->string_size)];
-                for( auto x : array(e->value,16) )
+                for( auto x : array(e->value,16,0) )
                 {
                     const std::string name(string(x));
                     if( std::find(permissionNames.begin(),permissionNames.end(),name) == permissionNames.end() ) throw Failure{ -32602, "grant names an unknown permission: " + name };
