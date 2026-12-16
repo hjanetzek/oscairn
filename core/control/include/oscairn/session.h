@@ -131,7 +131,12 @@ namespace oscairn
         PackageJob packageJob(uint64_t id) override;
         std::vector<InstalledPackage> installedPackages() override;
         PackageRemoval packageRemoval(const std::string& id, const std::string& version = {}) override;
-        std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed) override;
+        std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) override;
+        std::string appStarted(const std::string& app, const std::string& version) override;
+        std::string appFailed(const std::string& app, const std::string& version) override;
+        void removeAppData(const std::string& app) override;
+        void confirmApps(std::map<std::string, AppConsent> grant) override { appConsent_ = std::move(grant); }
+        void onAppRunning(std::function<bool(const std::string& app)> running) override { appRunning_ = std::move(running); }
         Preinstall preinstalled() override;
         /// From the host at start, on the control thread: installs the packages the repository
         /// snapshot in `folder` holds, unless this release did already (preinstalled.json in the
@@ -558,6 +563,8 @@ namespace oscairn
         // Memory classes (RFC 0025): the apps reserved, a next entry prepared only to cut, and the arithmetic.
         std::vector<AppMemory> alwaysAvailable_, running_;
         std::function<void(const std::string&)> appLetGo_;
+        std::function<bool(const std::string&)> appRunning_;
+        std::map<std::string, AppConsent> appConsent_; // confirmApps: what the person confirmed, for the install asked now
         std::vector<std::string> appNotices_; // said once the Performance is open (opening replaces the notices)
         uint64_t useClock_ = 0; // counts starts and fronts of apps
         std::vector<AppMemory> ending_; // let go, their processes maybe still alive (the transport ends them in the background); not counted in admission
@@ -1046,7 +1053,6 @@ namespace oscairn
         void stageItem(const LibraryItem& item, const std::filesystem::path& stage, Package& package, std::vector<PartSource>& from, std::vector<std::string>& notes);
         static signing::Key signingKey(const std::string& name); // Keys/<name>.key in the data folder
         Signer judge(const std::string& kind, const std::vector<signing::Signature>& signatures) const; // against the trust store
-        struct CodeRefused : std::runtime_error { std::vector<Signer> code; CodeRefused(const std::string& why, std::vector<Signer> signers) : std::runtime_error(why), code(std::move(signers)) {} }; // installUnpacked's refusal, with the signers it judged
         Installed installUnpacked(const Package& package, const std::filesystem::path& into, bool asLibrary, const std::vector<std::string>& items, bool acceptUnsignedCode, bool thisPlatformOnly, bool checkOnly = false, bool dependency = false, bool replace = false); // checkOnly: refuse as it would, installing nothing; dependency: an asset library a plugin package brought; replace: a different build of its plugins here is replaced, not kept
         // Records in packages.json in the data folder the package an install put in place (RFC 0031): a plugin or asset package, or one installed as a locked library; not an archive copied into the user's own storage.
         // sha256: the archive's; otherBuild: the install kept a different build of its plugins (Installed::otherBuild).
@@ -1063,9 +1069,11 @@ namespace oscairn
         std::pair<std::string, std::string> libraryOwner(const std::string& kind, const std::string& id);
         void ownerKept(const std::string& kind, const std::string& id, const std::string& version, const std::string& signer);
         Installed installParts(const Package4& package, StagedParts& staged, bool asLibrary, const std::vector<std::string>& items, const std::vector<std::string>& optional,
-                               bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt);
+                               bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt,
+                               const std::map<std::string, AppConsent>& consent = {}); // consent: confirmApps' at the request
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
-        void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild);
+        void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild, const std::map<std::string, std::vector<std::string>>& appGrants = {}); // appGrants: each app's permissions granted, by ID
+        void settleApps(); // what an install or removal cut short is swept from the app store; a complete version never
         // The listings of the parts recorded as installed that are still here as recorded (a library part's library, an asset
         // part's library at its version, a build part's plugins in the store), which a repository install neither fetches nor installs again.
         std::vector<std::string> heldListings();

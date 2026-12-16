@@ -202,11 +202,11 @@ fn chain_inserts_a_plugin() {
     c.reply(crate::chain::Request::Insert(9), Ok(json!({"accepted": true})));
     assert_eq!(sent(&mut c.out), [("graph.commit", json!({}))]);
     // Refused: the node comes out again.
-    let refused = c.reply(crate::chain::Request::Insert(9), Err(Error { code: -32602, message: "no room".into() }));
+    let refused = c.reply(crate::chain::Request::Insert(9), Err(Error { code: -32602, message: "no room".into(), data: Default::default() }));
     assert!(refused);
     assert_eq!(sent(&mut c.out), [("graph.remove", json!({"node": 9})), ("graph.commit", json!({}))]);
     assert_eq!(ui.global::<crate::PartState>().get_message().as_str(), "The engine refused: no room");
-    assert!(c.reply(crate::chain::Request::Add(0), Err(Error { code: -32001, message: "cannot load".into() })));
+    assert!(c.reply(crate::chain::Request::Add(0), Err(Error { code: -32001, message: "cannot load".into(), data: Default::default() })));
     // No plugins found: said.
     let mut e = chain_screen(&s);
     e.plugins(vec![]);
@@ -295,7 +295,7 @@ fn sound_chooser() {
     // The answers and refusals.
     c.reply(crate::sounds::Request::Do("load"), Ok(json!({"accepted": true, "flagged": ["a wire"]})));
     assert_eq!(ui.global::<crate::PartState>().get_message().as_str(), "Loaded; 1 wires or targets were removed");
-    assert!(c.reply(crate::sounds::Request::Do("load"), Err(Error { code: -32009, message: "graph edits are staged".into() })));
+    assert!(c.reply(crate::sounds::Request::Do("load"), Err(Error { code: -32009, message: "graph edits are staged".into(), data: Default::default() })));
     assert_eq!(ui.global::<crate::PartState>().get_message().as_str(), "graph edits are staged", "a busy answer (-32009) is said as the client words it, without \"refused\"");
     // Cancel: the cursor drops, then the actions close, then back.
     assert_eq!(c.act(Action::Cancel(None)), crate::sounds::Outcome::Stay);

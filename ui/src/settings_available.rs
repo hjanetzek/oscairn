@@ -11,6 +11,7 @@
 
 use crate::client::Error;
 use crate::library::files::size_text;
+use crate::apps::prompt::{Answer, Prompt};
 use crate::library::{install_ended, install_params, offers, older, trust_params, why_not, CodeQuestion, Ended, InstallCtx, InstalledPackage, Listing, Package};
 use crate::settings_app::{failed, faint, head, line, row, said, Ctx, Page, Step as Any};
 use crate::settings_installed::kind_word;
@@ -45,6 +46,8 @@ pub enum Step {
 enum Ask {
     Install(Box<Offer>),
     Code(InstallCtx, Box<CodeQuestion>),
+    /// The install prompt (#710): the install it holds back, and the prompt at the page shown.
+    Apps(InstallCtx, Box<Prompt>),
 }
 
 /// A repository to read: its address and this device's name for it.
@@ -217,6 +220,14 @@ impl Available {
         self.failed_install = error.to_string();
     }
 
+    /// The install prompt's page shown, holding the install back until it is answered.
+    fn ask_apps(&mut self, ctx: InstallCtx, prompt: Prompt, c: &mut Ctx) {
+        let page = prompt.page();
+        c.notice = Some((page.title, page.message, page.choices));
+        c.notice_warning = page.warning;
+        self.asking = Some(Ask::Apps(ctx, Box::new(prompt)));
+    }
+
     /// `packages.install` by the Library's own install (catalog_flow.rs `install_params`), its job asked about every
     /// 100 ms until it ends.
     fn install(&mut self, ctx: InstallCtx, c: &mut Ctx) {
@@ -240,6 +251,11 @@ impl Available {
                 self.install_over("");
                 c.notice = Some((q.title.clone(), q.message.clone(), q.buttons.clone()));
                 self.asking = Some(Ask::Code(ctx, q));
+                return;
+            }
+            Ended::Apps(p) => {
+                self.install_over("");
+                self.ask_apps(ctx, *p, c);
                 return;
             }
             Ended::Failed(error) => return self.install_over(&error),
@@ -380,12 +396,18 @@ impl Page for Available {
             (Some(Ask::Install(o)), Some(0)) => {
                 self.naming = o.name().to_string();
                 let p = &o.offer.package;
-                let ctx = InstallCtx { source: o.offer.source.clone(), id: p.id.clone(), version: o.offer.version.version.clone(), publisher: p.publisher.clone(), publisher_key: p.publisher_key.clone(), replace: false, accept: false };
+                let ctx = InstallCtx { source: o.offer.source.clone(), id: p.id.clone(), version: o.offer.version.version.clone(), publisher: p.publisher.clone(), publisher_key: p.publisher_key.clone(), replace: false, accept: false, grant: Value::Null };
                 self.install(ctx, c);
             }
             // The code question, answered as the Library's is (actions.rs `code_answer`): install anyway, or trust the keys
             // for plugins and try again.
             (Some(Ask::Code(ctx, q)), Some(i)) if Some(i) == q.anyway => self.install(InstallCtx { accept: true, ..ctx }, c),
+            // The install prompt: the next page, the install again with the person's yes, or nothing installed.
+            (Some(Ask::Apps(ctx, mut prompt)), choice) => match prompt.answer(choice) {
+                Answer::Next(_) => self.ask_apps(ctx, *prompt, c),
+                Answer::Confirmed { grant, accept } => self.install(InstallCtx { grant: crate::apps::prompt::merged(&ctx.grant, grant), accept: ctx.accept || accept, ..ctx }, c),
+                Answer::Declined => self.said = "Nothing installed.".into(),
+            },
             (Some(Ask::Code(ctx, q)), Some(i)) if Some(i) == q.trust => {
                 self.active_install = true;
                 c.ask(Any::Available(Step::TrustList(ctx, q.keys.clone())), "trust.list", json!({}));

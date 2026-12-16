@@ -290,7 +290,7 @@ fn every_control_by_knobs_dial_and_buttons() {
     assert_eq!(names(ui), ["Gain"]);
     assert!(sent(&mut p.out).iter().any(|o| o.0 == "params.get"));
     // A refusal is said.
-    assert!(p.reply(Request::Set, Err(Error { code: -32602, message: "no such parameter".into() })));
+    assert!(p.reply(Request::Set, Err(Error { code: -32602, message: "no such parameter".into(), data: Default::default() })));
     assert_eq!(ui.global::<crate::GridState>().get_message().as_str(), "The engine refused: no such parameter");
     // Cancel: the cursor goes, then back.
     p.act(Action::Move { pane: None, by: 1 });

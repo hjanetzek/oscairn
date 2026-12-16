@@ -51,7 +51,7 @@ fn a_plugin_is_reloaded_with_a_preset() {
     c.reply(Request::Presets(1), Ok(presets()));
     press_row(&mut c, ui, "Warm");
     sent(&mut c.out);
-    assert!(c.reply(Request::Replace, Err(Error { code: -32005, message: "Preset not prepared: no such preset".into() })));
+    assert!(c.reply(Request::Replace, Err(Error { code: -32005, message: "Preset not prepared: no such preset".into(), data: Default::default() })));
     assert_eq!(message(ui), "The engine refused: Preset not prepared: no such preset");
     // Cancel from the presets goes back to the actions, then the chain.
     press_row(&mut c, ui, "Presets...");
@@ -71,7 +71,7 @@ fn presets_not_ready_are_asked_for_again() {
     press_row(&mut c, ui, "2. Rhodes");
     press_row(&mut c, ui, "Presets...");
     sent(&mut c.out);
-    assert!(!c.reply(Request::Presets(1), Err(Error { code: -32004, message: "Presets are being listed; ask again".into() })));
+    assert!(!c.reply(Request::Presets(1), Err(Error { code: -32004, message: "Presets are being listed; ask again".into(), data: Default::default() })));
     assert_eq!(labels(ui), ["Presets are being listed; ask again", "Ask again"]);
     assert_eq!(rows(ui).iter().map(|r| r.kind).collect::<Vec<_>>(), [4, 2]);
     press_row(&mut c, ui, "Ask again");

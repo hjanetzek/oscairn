@@ -11,6 +11,9 @@ export global NoticeState {
     in property <bool> open;
     in property <string> title;
     in property <string> message;
+    // Said apart from the message, in the danger color: what the person must not miss (an app of an unknown publisher,
+    // #710). Empty for a calm question, which is the rest.
+    in property <string> warning;
     in property <[string]> choices;
     in property <int> cursor: -1;
     // The list's size and the first choice shown, for its scroll bar (0: no bar); how many fit: the panel's.
@@ -96,6 +99,13 @@ export component Notice inherits Rectangle {
                 font-weight: 700;
                 wrap: word-wrap;
             }
+            if NoticeState.warning != "": Text {
+                text: NoticeState.warning;
+                color: Theme.danger;
+                font-size: Theme.small;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
             scroller := Rectangle {
                 height: root.view-h;
                 clip: true;
@@ -177,10 +187,17 @@ export component Notice inherits Rectangle {
         visible: false;
         width: root.panel-width;
         padding: Theme.pad;
+        spacing: root.gap;
         Text {
             text: NoticeState.title;
             color: Theme.text;
             font-size: Theme.body;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        if NoticeState.warning != "": Text {
+            text: NoticeState.warning;
+            font-size: Theme.small;
             font-weight: 700;
             wrap: word-wrap;
         }

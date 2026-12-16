@@ -122,7 +122,263 @@ fn the_host_starts_the_app_chosen_and_relays_requests_both_ways() {
     drop(host); // the shell quits: its apps stop
 }
 
+/// An app from a package, end to end (RFC 0022 step 5, #156), against the real engine (OSCAIRN_ENGINE) with packages made
+/// by the Rust oscairn-sign (OSCAIRN_SIGN; ctest gives both): installed into the data folder's app store and started from
+/// there by the host; not removed while it runs; an update that fails its first start rolled back to the version before
+/// it, and one that starts cleanly kept, the earlier one gone; its data folder kept across versions and after removal.
+#[test]
+fn an_app_from_a_package_is_installed_started_updated_and_removed() {
+    let name = "an_app_from_a_package_is_installed_started_updated_and_removed";
+    let Some(sign) = std::env::var_os("OSCAIRN_SIGN").filter(|s| !s.is_empty()).map(std::path::PathBuf::from) else {
+        eprintln!("{name}: skipped, OSCAIRN_SIGN is not set");
+        return;
+    };
+    let Some(engine) = RealEngine::start("apps-install", &[]) else {
+        eprintln!("{name}: skipped, OSCAIRN_ENGINE is not set");
+        return;
+    };
+    if std::process::Command::new("python3").arg("-c").arg("pass").status().map_or(true, |s| !s.success()) {
+        eprintln!("{name}: skipped, no python3");
+        return;
+    }
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(&sign).args(args).output().unwrap();
+        assert!(out.status.success(), "oscairn-sign {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let root = engine.home.join("packages");
+    std::fs::create_dir_all(&root).unwrap();
+    let key = root.join("publisher.key");
+    std::fs::write(&key, format!("oscairn-key-1\n{}\n", "5a".repeat(32))).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(root.join("probe"), "probe").unwrap();
+    run(&[ "file".as_ref(), key.as_os_str(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]);
+    let public = run(&["verify-file".as_ref(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]).split_whitespace().nth(2).unwrap().to_string();
+    engine.call("trust.set", json!({"key": public, "name": "Example", "scope": ["apps"]}));
+    // Each version: the gig app answering with its version, or (2.0.0) one that fails as it starts.
+    let package = |version: &str, program: &str| {
+        let folder = root.join(version);
+        app(&folder, "gig", "com.example.gig", &[SEND_PERFORMANCE], program);
+        let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("gig/app.json")).unwrap()).unwrap();
+        manifest["appVersion"] = json!(version);
+        std::fs::write(folder.join("gig/app.json"), manifest.to_string()).unwrap();
+        run(&["app".as_ref(), key.as_os_str(), platform().as_ref(), folder.join("gig").as_os_str()]);
+        let olib = root.join(format!("gig-{version}.olib"));
+        let spec = format!("{}={}", platform(), folder.join("gig").display());
+        let args = ["package", "--key", key.to_str().unwrap(), "--id", "com.example.gig-package", "--name", "Gig", "--release", version, "--license", "MIT", "--app", &spec, olib.to_str().unwrap()];
+        run(&args.map(std::ffi::OsStr::new));
+        olib
+    };
+    let answering = |version: &str| GIG.replace("\"Gig\"", &format!("\"Gig {version}\""));
+    let (v1, v2, v3) = (package("1.0.0", &answering("1.0.0")), package("2.0.0", "#!/bin/sh\nexit 3\n"), package("3.0.0", &answering("3.0.0")));
+    let data = engine.home.join("data");
+    let store = data.join("Apps");
+    // As the install prompt sends it once the person has said yes (#710).
+    let install = |olib: &Path| engine.call("library.install", json!({"file": olib, "asLibrary": true, "grant": {"com.example.gig": {"version": "1.0.0", "key": public, "permissions": ["library"]}}}));
+    let versions = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&store).map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let wait_for = |want: &[&str], why: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while versions() != want {
+            assert!(std::time::Instant::now() < until, "{why}: {:?}", versions());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let registry = { let data = data.clone(); move || Registry::default().with_installed(Some(&data)) };
+    let gig = |r: &Registry| r.app("com.example.gig").expect("installed").clone();
+    let start_host = || {
+        let (tx, rx) = mpsc::channel();
+        let (rtx, reports) = mpsc::channel();
+        let host = Host::start(engine.socket.clone(), Some(data.clone()), registry.clone(), move |t, r| {
+            let _ = tx.send((t, r));
+        }, move |r: crate::apps::host::Report| {
+            let _ = rtx.send(r.text);
+        });
+        (host, rx, reports)
+    };
+    let log = || std::fs::read_to_string(data.join("Logs/apps/com.example.gig.log")).unwrap_or_default();
+
+    // Installed and started from the store.
+    install(&v1);
+    assert_eq!(versions(), ["com.example.gig@1.0.0"]);
+    let (host, rx, _) = start_host();
+    let app = gig(&registry());
+    assert_eq!((app.version.as_str(), app.trial, app.folder.starts_with(&store)), ("1.0.0", false, true));
+    host.ask(app, SEND_PERFORMANCE, "p1", 1);
+    assert_eq!(answer(&rx, log), (1, Ok("Gig 1.0.0".into())), "started from the app store");
+    // Not removed while it runs.
+    let refused = engine.try_call("packages.uninstall", json!({"id": "com.example.gig-package"})).expect_err("refused while it runs");
+    assert!(refused["message"].as_str().unwrap().contains("is running"), "{refused}");
+    assert_eq!(versions(), ["com.example.gig@1.0.0"]);
+    // An update goes in beside it while it runs, and applies at its next start: 2.0.0 fails to start and is rolled back.
+    install(&v2);
+    assert_eq!(versions(), ["com.example.gig@1.0.0", "com.example.gig@2.0.0"]);
+    drop(host); // the app closes
+    let (host, rx, reports) = start_host();
+    let app = gig(&registry());
+    assert_eq!((app.version.as_str(), app.trial), ("2.0.0", true));
+    host.ask(app, SEND_PERFORMANCE, "p2", 2);
+    let said = reports.recv_timeout(std::time::Duration::from_secs(20)).expect("a report");
+    assert!(said.ends_with("Its update did not start, so the version before it is back."), "{said}");
+    wait_for(&["com.example.gig@1.0.0"], "the update rolled back");
+    let record = engine.call("packages.installed", json!({}))["packages"].as_array().unwrap().iter().find(|p| p["id"] == "com.example.gig-package").cloned().unwrap();
+    assert_eq!(record["parts"][0]["version"], "1.0.0", "its record names the version kept: {record}");
+    let app = gig(&registry());
+    host.ask(app, SEND_PERFORMANCE, "p3", 3);
+    assert_eq!(answer(&rx, log).1, Ok("Gig 1.0.0".into()), "the version before it runs again");
+    drop(host);
+    // 3.0.0 starts cleanly: once it has run CLEAN_START, the earlier version goes.
+    install(&v3);
+    let (host, rx, _) = start_host();
+    let app = gig(&registry());
+    assert_eq!((app.version.as_str(), app.trial), ("3.0.0", true));
+    host.ask(app, SEND_PERFORMANCE, "p4", 4);
+    assert_eq!(answer(&rx, log).1, Ok("Gig 3.0.0".into()));
+    wait_for(&["com.example.gig@3.0.0"], "the update kept, the earlier version gone");
+    assert!(!gig(&registry()).trial);
+    drop(host);
+    // Its data was kept across every version, and stays after removal unless asked.
+    let added = data.join("AppData/com.example.gig/added.txt");
+    assert_eq!(std::fs::read_to_string(&added).unwrap(), "p1\np3\np4\n");
+    engine.call("packages.uninstall", json!({"id": "com.example.gig-package"}));
+    assert!(versions().is_empty() && registry().app("com.example.gig").is_none(), "removed");
+    assert!(added.is_file(), "its data kept");
+}
+
 /// Sends `line` to `to` with `fd` riding on it (SCM_RIGHTS), as the engine sends an apps.connect reply.
+/// The Library's install of an archive against the real engine, as a person does it (#710): an app's first install and an
+/// update asking for more wait for the install prompt, and only the person's yes, sent as `grant`, puts them in, the yes
+/// recorded with what was granted; declining installs nothing.
+#[test]
+fn the_install_prompt_holds_an_apps_install_and_its_wider_update_until_the_person_says_yes() {
+    use super::library::{footer, labels, rows};
+    let name = "the_install_prompt_holds_an_apps_install_and_its_wider_update_until_the_person_says_yes";
+    let Some(sign) = std::env::var_os("OSCAIRN_SIGN").filter(|s| !s.is_empty()).map(std::path::PathBuf::from) else {
+        eprintln!("{name}: skipped, OSCAIRN_SIGN is not set");
+        return;
+    };
+    let Some(engine) = RealEngine::start("apps-prompt", &[]) else {
+        eprintln!("{name}: skipped, OSCAIRN_ENGINE is not set");
+        return;
+    };
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(&sign).args(args).output().unwrap();
+        assert!(out.status.success(), "oscairn-sign {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let root = engine.home.join("packages");
+    std::fs::create_dir_all(&root).unwrap();
+    let key = root.join("publisher.key");
+    std::fs::write(&key, format!("oscairn-key-1\n{}\n", "6b".repeat(32))).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(root.join("probe"), "probe").unwrap();
+    run(&["file".as_ref(), key.as_os_str(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]);
+    let public = run(&["verify-file".as_ref(), root.join("probe").as_os_str(), root.join("probe.sig").as_os_str()]).split_whitespace().nth(2).unwrap().to_string();
+    engine.call("trust.set", json!({"key": public, "name": "Example", "scope": ["apps"]}));
+    let package = |version: &str, permissions: &[&str]| {
+        let folder = root.join(version);
+        app(&folder, "Gig", "com.example.gig", &[SEND_PERFORMANCE], GIG);
+        let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("Gig/app.json")).unwrap()).unwrap();
+        manifest["appVersion"] = json!(version);
+        manifest["permissions"] = json!(permissions);
+        std::fs::write(folder.join("Gig/app.json"), manifest.to_string()).unwrap();
+        run(&["app".as_ref(), key.as_os_str(), platform().as_ref(), folder.join("Gig").as_os_str()]);
+        let olib = root.join(format!("gig-{version}.olib"));
+        let spec = format!("{}={}", platform(), folder.join("Gig").display());
+        let args = ["package", "--key", key.to_str().unwrap(), "--id", "com.example.gig-package", "--name", "Gig", "--release", version, "--license", "MIT", "--app", &spec, olib.to_str().unwrap()];
+        run(&args.map(std::ffi::OsStr::new));
+    };
+    package("1.0.0", &["library"]);
+    package("2.0.0", &["library", "system"]);
+    let store = engine.home.join("data/Apps");
+    let versions = || -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(&store).map(|d| d.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.starts_with('.')).collect()).unwrap_or_default();
+        v.sort();
+        v
+    };
+    let record = |version: &str| -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(store.join(format!("com.example.gig@{version}/installed.json"))).unwrap()).unwrap() };
+
+    // The Library, its requests answered by the real engine.
+    let s = Screen::new();
+    let mut c = crate::library::Screen::new(&s.ui);
+    c.open();
+    c.shown();
+    let serve = |c: &mut crate::library::Screen| {
+        for _ in 0..50 {
+            let outs = std::mem::take(&mut c.out);
+            if outs.is_empty() {
+                return;
+            }
+            for send in outs {
+                let result = engine.try_call(send.method, send.params.clone()).map_err(|e| crate::client::Error { code: e["code"].as_i64().unwrap_or(0), message: e["message"].as_str().unwrap_or_default().into(), data: e["data"].clone() });
+                c.reply(send.request, result);
+            }
+        }
+    };
+    let press = |c: &mut crate::library::Screen, label: &str| {
+        let target = labels(&s.ui).iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} in {:?}", labels(&s.ui)));
+        let now = rows(&s.ui).iter().position(|x| x.cursor).map_or_else(|| { c.act(Action::Move { pane: None, by: 1 }); 0 }, |at| at as i32);
+        if target as i32 != now {
+            c.act(Action::Move { pane: None, by: target as i32 - now });
+        }
+        c.act(Action::Confirm(None));
+        serve(c);
+    };
+    // Install..., File, the archive, Install: the engine refuses it until the person has answered the prompt.
+    let install = |c: &mut crate::library::Screen, file: &str| -> (String, String, Vec<String>) {
+        serve(c);
+        c.set_files_dir(root.clone());
+        let at = c.bar_tools().iter().position(|t| t.label.starts_with("Install")).unwrap();
+        c.tool(at);
+        c.take_menu().expect("the Install menu");
+        c.chosen(2);
+        serve(c);
+        press(c, file);
+        press(c, "Install");
+        c.take_notice().unwrap_or_else(|| panic!("the install prompt; said {:?}; the engine's log:\n{}", footer(&s.ui), engine.log()))
+    };
+
+    // Declined: nothing installed.
+    let (title, message, choices) = install(&mut c, "gig-1.0.0.olib");
+    assert_eq!((title.as_str(), choices[0].as_str()), ("Install Gig?", "Install"));
+    assert!(message.contains("Signed by Example") && message.contains("a key you trust") && message.contains("• Library: read and change your library"), "{message}");
+    assert_eq!(c.take_notice_warning(), "");
+    c.noticed(Some(1));
+    serve(&mut c);
+    assert_eq!((versions(), footer(&s.ui).0), (vec![], "Nothing installed.".to_string()), "declined, nothing installed");
+    // Confirmed: installed with what it asked for, the yes recorded with the grant.
+    install(&mut c, "gig-1.0.0.olib");
+    c.noticed(Some(0));
+    serve(&mut c);
+    assert_eq!(versions(), ["com.example.gig@1.0.0"], "said {:?}", footer(&s.ui));
+    let first = record("1.0.0");
+    assert!(first["permissions"] == json!(["library"]) && first["confirmed"].as_u64().unwrap() > 1_700_000_000, "{first}");
+    // An update asking for System: the prompt says what it adds and what it keeps, then asks System alone.
+    let (title, message, choices) = install(&mut c, "gig-2.0.0.olib");
+    assert_eq!((title.as_str(), choices[0].as_str()), ("Update Gig to 2.0.0?", "Update"));
+    assert!(message.contains("This version also asks to:\n• System: ") && message.contains("It can already:\n• Library"), "{message}");
+    c.noticed(Some(0));
+    serve(&mut c);
+    let (title, _, _) = c.take_notice().expect("System asked alone");
+    assert_eq!(title, "Allow System for Gig?");
+    assert_eq!(versions(), ["com.example.gig@1.0.0"], "nothing between the pages");
+    c.noticed(Some(0));
+    serve(&mut c);
+    assert_eq!(versions(), ["com.example.gig@1.0.0", "com.example.gig@2.0.0"], "said {:?}", footer(&s.ui));
+    assert_eq!(record("2.0.0")["permissions"], json!(["library", "system"]));
+    let part = engine.call("packages.installed", json!({}))["packages"].as_array().unwrap().iter().find(|p| p["id"] == "com.example.gig-package").cloned().unwrap();
+    assert_eq!(part["parts"][0]["version"], "2.0.0", "{part}");
+}
+
 fn send_with_fd(to: &std::os::unix::net::UnixStream, line: &str, fd: std::os::fd::RawFd) {
     use std::os::fd::AsRawFd;
     let mut control = [0u64; 4];
@@ -251,6 +507,8 @@ struct StandIn {
     /// Each apps.answer the host sent: its request and result.
     answers: std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Every other call the host made: its method and parameters.
+    calls: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
 }
 
 impl StandIn {
@@ -258,8 +516,8 @@ impl StandIn {
         use std::io::{BufRead, BufReader, Write};
         use std::os::fd::AsRawFd;
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
-        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default() };
-        let (stream, connects, answers, requests) = (me.stream.clone(), me.connects.clone(), me.answers.clone(), me.requests.clone());
+        let me = StandIn { stream: Default::default(), connects: Default::default(), answers: Default::default(), requests: Default::default(), calls: Default::default() };
+        let (stream, connects, answers, requests, calls) = (me.stream.clone(), me.connects.clone(), me.answers.clone(), me.requests.clone(), me.calls.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             *stream.lock().unwrap() = Some(s.try_clone().unwrap());
@@ -278,6 +536,7 @@ impl StandIn {
                         requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = (&s).write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": doc["id"], "result": {"request": doc["id"]}})).as_bytes());
                     }
+                    Some(method) => calls.lock().unwrap().push((method.into(), doc["params"].clone())),
                     _ => {}
                 }
             }
@@ -299,6 +558,18 @@ impl StandIn {
 
     fn connects(&self) -> usize {
         self.connects.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits up to 10 s for a call of `method`, and gives its parameters.
+    fn called(&self, method: &str) -> Option<serde_json::Value> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            if let Some((_, p)) = self.calls.lock().unwrap().iter().find(|c| c.0 == method) {
+                return Some(p.clone());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
     }
 }
 
@@ -379,6 +650,43 @@ fn a_crashing_app_is_reported_and_started_again_at_most_three_times_a_minute() {
     assert_eq!(token, 5);
     assert!(result.as_ref().is_err_and(|e| e.contains("stays closed")), "{result:?}");
     assert_eq!(engine.connects(), 4, "started at most 4 times in a minute");
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An update on trial (RFC 0022, "Packaging"): one that crashes before it has started cleanly is rolled back
+/// (`apps.failed`) and said so; one that ends of itself (exit 0) has started cleanly (`apps.started`). The CLEAN_START
+/// path, an update that keeps running, is in the real engine's test below.
+#[test]
+fn an_update_that_crashes_at_its_first_start_is_rolled_back_and_one_that_ends_well_is_kept() {
+    let (root, mut gig) = supervised("trial", "#!/bin/sh\nexit 3\n");
+    (gig.trial, gig.version) = (true, "2.0.0".into());
+    let (host, engine, _answers, reports) = supervising(&root);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    assert_eq!(report(&reports).text, "gig stopped (exit 3). Its update did not start, so the version before it is back.");
+    assert_eq!(engine.called("apps.failed"), Some(json!({"app": "com.example.gig", "version": "2.0.0"})));
+    assert!(engine.calls.lock().unwrap().iter().all(|c| c.0 != "apps.started"), "not kept");
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 2);
+    assert_eq!(report(&reports).text, "gig stopped (exit 3). Its update failed to start again, so the version before it stays.", "the second time, said plainly");
+    std::fs::write(gig.executable.as_ref().unwrap(), "#!/bin/sh\nexit 0\n").unwrap();
+    host.ask(gig, SEND_PERFORMANCE, "p", 3);
+    assert_eq!(engine.called("apps.started"), Some(json!({"app": "com.example.gig", "version": "2.0.0"})));
+    drop(host);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An app whose files are taken away while it runs (its package removed while it held no connection of its own) is
+/// stopped, not left running from a folder that is gone.
+#[test]
+fn an_app_whose_folder_is_removed_is_stopped() {
+    reap_orphans();
+    let (root, gig) = supervised("removed", SLEEPER);
+    let (host, _engine, _answers, reports) = supervising(&root);
+    host.ask(gig.clone(), SEND_PERFORMANCE, "p", 1);
+    let pid = app_pid(&root);
+    std::fs::remove_dir_all(&gig.folder).unwrap();
+    assert_eq!(report(&reports).text, "gig was removed while it ran and was stopped.");
+    assert!(gone(pid, std::time::Duration::from_secs(5)));
     drop(host);
     let _ = std::fs::remove_dir_all(&root);
 }
