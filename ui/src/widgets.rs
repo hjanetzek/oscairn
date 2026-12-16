@@ -46,6 +46,13 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// The contract's inputs (API 1): what the host sets on a widget that declares them, in this order the models of
+/// `Contract` and then `focused`. The widgets guide's tables (docs/layout-widgets.md) are checked against these.
+pub const INPUTS: [&str; 6] = ["values", "texts", "steps", "waiting", "data", "focused"];
+/// The callbacks a widget calls, which the host acts on.
+pub const OUTPUTS: [&str; 4] = ["set", "begin", "end", "select"];
+/// The callbacks the host calls on a widget that declares them: a knob on an `adjust` stop, a press on a stop.
+pub const CALLED: [&str; 2] = ["adjust", "activate"];
 /// The widget API versions this host draws; a widget written for another shows its fallback.
 pub const API: std::ops::RangeInclusive<u32> = 1..=1;
 /// The largest widget file, and any file it imports (the owner, 2026-12-15: a 64 KiB widget took 0.73 s to compile on
@@ -177,45 +184,112 @@ pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<Comp
     .map_err(local)
 }
 
-/// What a widget may not do, read from what it compiled to (RFC 0051, Security; until step 5's check refuses it at
-/// install): register a font (that is the whole process's, the host's text too), draw an image from outside its folder
-/// or a URL, run a timer, open a popup, a menu or a URL, take the keyboard's focus or text, or repeat an element over
-/// a count that is not a whole number of at most `MOST_ELEMENTS` written in the file (an array it repeats over is
-/// counted when it is drawn).
+/// What a widget may be made of (RFC 0051, Security, the allow list): as a widget writes it, and the items the compiler
+/// makes of it. Anything else is refused, wherever it comes from (the widget's own files, Slint's std-widgets), checked
+/// on what it compiled to (every element, those a condition or an empty repeater would leave out too) and on its
+/// instance's items. The widgets guide (docs/layout-widgets.md) lists the same; a test holds them together.
+pub const ALLOWED_ELEMENTS: [(&str, &[&str]); 10] = [
+    ("Rectangle", &["Rectangle", "BasicBorderRectangle", "BorderRectangle"]),
+    ("Image", &["ImageItem", "ClippedImage"]),
+    ("Text", &["SimpleText", "ComplexText"]),
+    ("Path", &["Path"]),
+    ("TouchArea", &["TouchArea"]),
+    ("the layouts (HorizontalLayout, VerticalLayout, GridLayout) and elements of the widget's own", &["Empty"]),
+    ("the clip property", &["Clip"]),
+    ("the opacity property", &["Opacity"]),
+    ("the drop-shadow properties", &["BoxShadow"]),
+    ("the transform properties (rotation, scale)", &["Transform"]),
+];
+
+/// The built-in functions a widget may call (the compiler's names): math, colors, strings, reading arrays, the sizes and
+/// layouts the compiler asks for itself. Not: timers, popups, focus, fonts, URLs, the clock, `debug`, `animation-tick`,
+/// growing an array.
+pub const ALLOWED_CALLS: [&str; 53] = [
+    "GetWindowScaleFactor", "GetWindowDefaultFontSize", "DefaultWindowTitle", "ImplicitLayoutInfo", "ItemFontMetrics", "ImageSize", "Mod", "Round", "Ceil",
+    "Floor", "Abs", "Sqrt", "Cos", "Sin", "Tan", "ACos", "ASin", "ATan", "ATan2", "Log", "Ln", "Pow", "Exp", "ToFixed", "ToPrecision",
+    "ToStringUnlocalized", "StringToFloat", "StringIsFloat", "StringIsEmpty", "StringCharacterCount", "StringToLowercase",
+    "StringToUppercase", "StringStartsWith", "StringEndsWith", "StringReplaceAll", "ColorRgbaStruct", "ColorHsvaStruct",
+    "ColorOklchStruct", "ColorBrighter", "ColorDarker", "ColorTransparentize", "ColorMix", "ColorWithAlpha", "Rgb", "Hsv", "Oklch",
+    "ArrayLength", "ArrayAny", "ArrayAll", "ArrayFindIndex", "Translate", "PathPointAt", "PathAngleAt",
+];
+
+/// The item types `ALLOWED_ELEMENTS` names, for the instance: `root` is the widget's own window, the one window allowed.
+fn allowed_item(item: &i_slint_core::item_tree::ItemRc, root: bool) -> bool {
+    use i_slint_core::items::*;
+    (root && item.downcast::<WindowItem>().is_some())
+        || item.downcast::<Empty>().is_some()
+        || item.downcast::<Rectangle>().is_some()
+        || item.downcast::<BasicBorderRectangle>().is_some()
+        || item.downcast::<BorderRectangle>().is_some()
+        || item.downcast::<ImageItem>().is_some()
+        || item.downcast::<ClippedImage>().is_some()
+        || item.downcast::<SimpleText>().is_some()
+        || item.downcast::<ComplexText>().is_some()
+        || item.downcast::<i_slint_core::items::Path>().is_some()
+        || item.downcast::<TouchArea>().is_some()
+        || item.downcast::<Clip>().is_some()
+        || item.downcast::<Opacity>().is_some()
+        || item.downcast::<BoxShadow>().is_some()
+        || item.downcast::<Transform>().is_some()
+}
+
+/// An item of the instance that the allow list does not name, if any (its items made as the walk goes, at most
+/// `MOST_ELEMENTS + 1`).
+fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
+    let mut stack: Vec<_> = root.first_child().into_iter().collect();
+    if !allowed_item(&root, true) {
+        return true;
+    }
+    let mut n = 1;
+    while let Some(item) = stack.pop() {
+        n += 1;
+        if n > MOST_ELEMENTS + 1 {
+            break;
+        }
+        if !allowed_item(&item, false) {
+            return true;
+        }
+        stack.extend(item.first_child());
+        stack.extend(item.next_sibling());
+    }
+    false
+}
+
+/// What a widget compiled to, checked before it is drawn (RFC 0051, Security): every element of the allow list
+/// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
+/// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
+/// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn).
 fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
-    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component};
-    const ELEMENTS: [&str; 13] = ["Timer", "TextInput", "PopupWindow", "PopupMenu", "ContextMenuArea", "ContextMenuInternal", "MenuBar", "MenuItem", "SystemTrayIcon", "Dialog", "FocusScope", "DragArea", "DropArea"];
-    const CALLS: [&str; 19] = [
-        "ArrayPush",
-        "ArrayInsert",
-        "RegisterCustomFontByPath",
-        "RegisterCustomFontByMemory",
-        "RegisterBitmapFont",
-        "OpenUrl",
-        "StartTimer",
-        "StopTimer",
-        "RestartTimer",
-        "ShowPopupWindow",
-        "ClosePopupWindow",
-        "ShowPopupMenu",
-        "ShowPopupMenuInternal",
-        "SetupMenuBar",
-        "SetupSystemTrayIcon",
-        "MacosBringAllWindowsToFront",
-        "SetFocusItem",
-        "SetTextInputFocused",
-        "SetSelectionOffsets",
-    ];
+    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component, ElementRc, PropertyAnimation};
     let root = definition.root_component();
-    let mut elements = vec![];
-    recurse_elem_including_sub_components(&root, &(), &mut |e, _| elements.push(e.clone()));
-    let mut components: Vec<Rc<Component>> = vec![root.clone()];
-    for e in &elements {
-        let c = e.borrow().enclosing_component.upgrade();
-        if let Some(c) = c.filter(|c| !components.iter().any(|x| Rc::ptr_eq(x, c))) {
-            components.push(c);
+    // Every component it is made of: its own, those its elements are (a std-widget is one the compiler leaves whole), its
+    // popups', and every element of each.
+    let (mut components, mut elements): (Vec<Rc<Component>>, Vec<ElementRc>) = (vec![root.clone()], vec![]);
+    let mut k = 0;
+    while let Some(c) = components.get(k).cloned() {
+        k += 1;
+        let mut found = vec![];
+        recurse_elem_including_sub_components(&c, &(), &mut |e: &ElementRc, _| found.push(e.clone()));
+        let mut more: Vec<Rc<Component>> = c.popup_windows.borrow().iter().map(|p| p.component.clone()).collect();
+        for e in &found {
+            more.extend(e.borrow().enclosing_component.upgrade());
+            let mut base = e.borrow().base_type.clone();
+            while let ElementType::Component(b) = base {
+                base = b.root_element.borrow().base_type.clone();
+                more.push(b);
+            }
+        }
+        for m in more {
+            if !components.iter().any(|x| Rc::ptr_eq(x, &m)) {
+                components.push(m);
+            }
+        }
+        for e in found {
+            if !elements.iter().any(|x| Rc::ptr_eq(x, &e)) {
+                elements.push(e);
+            }
         }
     }
     let mut refused: Option<String> = None;
@@ -226,8 +300,9 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
         match x {
             Expression::FunctionCall { function: Callable::Builtin(b), .. } => {
                 let name = format!("{b:?}");
-                if let Some(c) = CALLS.iter().find(|c| name == **c || name.starts_with(&format!("{c}(")) || name.starts_with(&format!("{c} "))) {
-                    refused = Some(format!("a widget may not call {c}"));
+                let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
+                if !ALLOWED_CALLS.contains(&name) {
+                    refused = Some(format!("a widget may not call {name}"));
                 }
             }
             Expression::ImageReference { resource_ref, .. } => match resource_ref {
@@ -276,16 +351,46 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
     if made > MOST_ELEMENTS as f64 {
         return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
-    for e in &elements {
-        let builtin = e.borrow().builtin_type().map(|b| b.name.to_string());
-        if let Some(name) = builtin.filter(|n| ELEMENTS.contains(&n.as_str())) {
-            return Err(format!("a widget may not have a {name}"));
-        }
-        if let ElementType::Builtin(b) = &e.borrow().base_type {
-            if ELEMENTS.contains(&b.name.as_str()) {
-                return Err(format!("a widget may not have a {}", b.name));
+    // An animation ends: its iteration count is a number of zero or more written in the file (-1 runs for ever, and
+    // would redraw the shell as long as the page is shown).
+    let ends = |a: &ElementRc| match a.borrow().binding("iteration-count").map(|b| b.expression.clone()) {
+        None => true,
+        Some(mut x) => {
+            while let Expression::Cast { from, .. } = x {
+                x = *from;
             }
+            matches!(x, Expression::NumberLiteral(n, _) if n >= 0.)
         }
+    };
+    let allowed: Vec<&str> = ALLOWED_ELEMENTS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+    for e in &elements {
+        // What it is made of: the native class the compiler resolved it to (through the components it inherits) and that
+        // class's parents; an element of a component is checked as that component's elements are.
+        let mut base = e.borrow().base_type.clone();
+        while let ElementType::Component(c) = base {
+            base = c.root_element.borrow().base_type.clone();
+        }
+        let window_root = e.borrow().enclosing_component.upgrade().is_some_and(|c| Rc::ptr_eq(&c.root_element, e) && (Rc::ptr_eq(&c, &root) || c.id == "OscairnWidget"));
+        match base {
+            ElementType::Native(n) if n.class_name == "WindowItem" && window_root => {}
+            ElementType::Native(n) if !allowed.contains(&n.class_name.as_str()) => return Err(format!("a widget may not have a {}", n.class_name)),
+            ElementType::Builtin(b) => return Err(format!("a widget may not have a {}", b.name)),
+            _ => {}
+        }
+        let el = e.borrow();
+        let animations: Vec<ElementRc> = el
+            .bindings_including_synthetic()
+            .filter_map(|(_, b)| b.borrow().animation.clone())
+            .flat_map(|a| match a {
+                PropertyAnimation::Static(a) => vec![a],
+                PropertyAnimation::Transition { animations, .. } => animations.into_iter().map(|t| t.animation).collect(),
+            })
+            .chain(el.transitions.iter().flat_map(|t| t.property_animations.iter().map(|(_, _, a)| a.clone())))
+            .collect();
+        if !animations.iter().all(ends) {
+            return Err("a widget may not run an animation that never ends".into());
+        }
+        drop(el);
         visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
     }
     refused.map_or(Ok(()), Err)
@@ -411,6 +516,8 @@ pub enum Look {
 }
 
 struct Job {
+    /// Queued by the install check, not by a page: kept when a page opens.
+    pre: bool,
     key: Key,
     folder: PathBuf,
     /// The size it is drawn at, in physical pixels, and the window's scale.
@@ -495,8 +602,55 @@ pub fn page_opened() {
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.compiled.clear();
-        r.queue.clear();
+        r.queue.retain(|j| j.pre);
     });
+}
+
+/// How long the shell must have had no input before it compiles a widget (the owner, 2026-12-15: never when a page
+/// opens, only while the shell is idle).
+const QUIET_INPUT: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// The person's last input (a key, the dial, a knob, a press).
+    static LAST_INPUT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// A check of the installed widgets is running (`check_installed` on a thread of its own).
+    static CHECKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The widgets a page asked for that had no verdict: a check is asked once for each.
+    static ASKED: RefCell<std::collections::HashSet<Key>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The runtime tests' widgets are fixtures nobody installed: drawn without a verdict unless a test says otherwise.
+    pub static UNCHECKED_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The person did something: the idle compile waits.
+pub fn input() {
+    LAST_INPUT.with(|l| l.set(Some(Instant::now())));
+}
+
+/// Whether the shell has had no input for `QUIET_INPUT`.
+pub fn quiet() -> bool {
+    LAST_INPUT.with(|l| l.get().is_none_or(|t| t.elapsed() >= QUIET_INPUT))
+}
+
+/// Whether a check of the installed widgets is running, and marks one started or ended.
+pub fn checking() -> bool {
+    CHECKING.with(|c| c.get())
+}
+
+pub fn set_checking(on: bool) {
+    CHECKING.with(|c| c.set(on));
+}
+
+/// Whether a widget may be compiled in the shell: the install check passed it, this file and this build.
+fn passed(key: &Key) -> bool {
+    #[cfg(test)]
+    if UNCHECKED_ALLOWED.with(|u| u.get()) && verdicts(|v| !v.contains_key(&verdict_key(key))) {
+        return true;
+    }
+    verdicts(|v| v.get(&verdict_key(key)).is_some_and(String::is_empty))
 }
 
 /// What `widget` of a plugin's layout draws now. Reads the file (a regular file in the folder, at most `MOST_BYTES`);
@@ -520,6 +674,17 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
     let mut h = std::hash::DefaultHasher::new();
     text.hash(&mut h);
     let key = Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
+    if let Some(why) = refused_at_install(&key) {
+        return Look::Fallback(format!("refused when it was installed: {why}"));
+    }
+    // Never compiled in the shell without the check's pass for this file and this host: a host update, a plugin placed
+    // by hand, a check still running. Its fallback, and a check asked (once).
+    if !passed(&key) {
+        if ASKED.with(|a| a.borrow_mut().insert(key.clone())) {
+            installed();
+        }
+        return Look::Fallback("not checked yet; it is drawn once the host has checked it".into());
+    }
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         if let Some(why) = r.failed.get(&key) {
@@ -547,18 +712,47 @@ pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usi
         let mut r = r.borrow_mut();
         r.ui = Some(ui.as_weak());
         if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
-            r.queue.push_back(Job { key, folder, size, scale, params });
+            r.queue.push_back(Job { pre: false, key, folder, size, scale, params });
         }
     });
+    start_idle();
+}
+
+/// The idle compile's timer: a tick compiles the next queued widget once the shell has had no input for `QUIET_INPUT`.
+fn start_idle() {
     TIMER.with(|t| {
         if !t.running() {
             t.start(slint::TimerMode::Repeated, IDLE, || {
-                if !idle() {
+                if quiet() && !idle() {
                     TIMER.with(|t| t.stop());
                 }
             });
         }
     });
+}
+
+/// A widget the install check passed, which the shell may compile ahead of its page (`precompile`).
+#[derive(Debug)]
+pub struct Passed {
+    pub key: Key,
+    pub folder: PathBuf,
+    pub size: (u32, u32),
+    pub params: usize,
+}
+
+/// Widgets the install check passed, compiled while the shell is idle, up to the cache's `CACHED`, so their pages draw
+/// them at once. shortcut: in the order the check found them, not the open Performance's first.
+pub fn precompile(ui: &Shell, passed: Vec<Passed>) {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.ui = Some(ui.as_weak());
+        let room = CACHED.saturating_sub(r.cache.len() + r.queue.len());
+        let new: Vec<Passed> = passed.into_iter().filter(|p| !r.cache.iter().any(|(k, _)| *k == p.key) && !r.queue.iter().any(|j| j.key == p.key)).take(room).collect();
+        for p in new {
+            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params });
+        }
+    });
+    start_idle();
 }
 
 /// What the runtime has finished so far (see `Runtime::epoch`).
@@ -573,9 +767,11 @@ pub fn idle() -> bool {
     let done = RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         let done = r.cache.iter().any(|(k, _)| *k == job.key) || r.failed.contains_key(&job.key) || r.compiled.contains(&job.key);
-        r.compiled.insert(job.key.clone());
+        if !job.pre {
+            r.compiled.insert(job.key.clone());
+        }
         done
-    });
+    }) || !passed(&job.key);
     if !done {
         let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
             let stops = guard("trial", || trial(&definition, &job))?;
@@ -686,6 +882,10 @@ impl Alone {
 /// counted and its frames timed after each change. Its stops, or why it shows its fallback.
 fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
     let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    let instance_items = |a: &Alone| i_slint_core::window::WindowInner::from_pub(slint::platform::WindowAdapter::window(&*a.window)).try_component().map(i_slint_core::item_tree::ItemRc::new_root);
+    if instance_items(&alone).is_some_and(foreign_item) {
+        return Err("an element the widget API does not allow".into());
+    }
     alone.checked_frame()?;
     let texts = vec![TRIAL_TEXT.to_string(); job.params];
     let steps = vec![128; job.params];
@@ -845,13 +1045,13 @@ impl Contract {
 
     /// The inputs bound to a new instance, its `Theme` the host's (the library's own without a window).
     fn bind(&self, instance: &ComponentInstance, ui: Option<&Shell>) {
-        for (name, m) in [("values", &self.values), ("texts", &self.texts), ("steps", &self.steps), ("waiting", &self.waiting), ("data", &self.data)] {
+        for (name, m) in INPUTS.into_iter().zip([&self.values, &self.texts, &self.steps, &self.waiting, &self.data]) {
             if self.has(name) {
                 let _ = instance.set_property(name, model(m));
             }
         }
-        if self.has("focused") {
-            let _ = instance.set_property("focused", Value::Number(-1.));
+        if self.has(INPUTS[5]) {
+            let _ = instance.set_property(INPUTS[5], Value::Number(-1.));
         }
         if let Some(ui) = ui {
             theme(instance, ui);
@@ -1049,7 +1249,7 @@ impl Live {
                 }
             };
             *inner.at.borrow_mut() = Some(at);
-            for name in ["set", "begin", "end", "select"] {
+            for name in OUTPUTS {
                 if !inner.contract.has(name) {
                     continue;
                 }
@@ -1120,12 +1320,12 @@ impl Live {
 
     /// A knob turned `delta` on an `adjust` stop: the widget decides.
     pub fn adjust(&self, stop: usize, delta: i32) {
-        self.call("adjust", &[Value::Number(stop as f64), Value::Number(delta as f64)]);
+        self.call(CALLED[0], &[Value::Number(stop as f64), Value::Number(delta as f64)]);
     }
 
     /// A press on a stop.
     pub fn activate(&self, stop: usize) {
-        self.call("activate", &[Value::Number(stop as f64)]);
+        self.call(CALLED[1], &[Value::Number(stop as f64)]);
     }
 
     fn call(&self, name: &str, args: &[Value]) {
@@ -1374,6 +1574,357 @@ pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
     timer
 }
 
+/// What the install check said of each installed widget, by `verdict_key`: "" when it passed, else why it is its
+/// fallback. Kept in the data folder's `widget-checks.json`, so each widget is checked once for its plugin version,
+/// file and this host's build (a new host checks again). The check's thread writes it and the UI thread reads it.
+static VERDICTS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+const VERDICTS_FILE: &str = "widget-checks.json";
+
+thread_local! {
+    /// An install finished: the shell checks the installed widgets (`take_installed`).
+    static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn verdict_key(k: &Key) -> String {
+    format!("{}\t{}\t{}\t{}\t{:016x}\t{}\t{}", k.plugin, k.version, k.file, k.component, k.digest, k.build.0, k.build.1)
+}
+
+/// The verdicts, read from the data folder the first time.
+fn verdicts<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+    let mut held = VERDICTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = held.get_or_insert_with(|| {
+        crate::settings::data_dir().and_then(|d| std::fs::read(d.join(VERDICTS_FILE)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    });
+    f(map)
+}
+
+/// Why the install check refused this widget, if it did.
+fn refused_at_install(key: &Key) -> Option<String> {
+    verdicts(|v| v.get(&verdict_key(key)).filter(|why| !why.is_empty()).cloned())
+}
+
+/// A package was installed (the Library's and Settings' installs call this): the shell checks the widgets it brought.
+pub fn installed() {
+    INSTALLED.with(|i| i.set(true));
+}
+
+/// Whether an install asked for a check since the last time.
+pub fn take_installed() -> bool {
+    INSTALLED.with(|i| i.replace(false))
+}
+
+/// The key `look` makes for a widget file, from its folder (`Layouts/[<id>/]widgets/`).
+fn key_in(plugin: &str, version: &str, folder: &Path, file: &str, component: &str) -> Option<Key> {
+    use std::hash::{Hash, Hasher};
+    let folder = folder.canonicalize().ok()?;
+    let text = confined(&folder, &folder.join(file)).and_then(|p| read_limited(&p)).ok()?;
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    Some(Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: component.into(), build: BUILD })
+}
+
+/// Checks the widgets of the plugins in the store (`<data>/Plugins/<format>/<id>@<version>/<platform>/`) that are not
+/// checked yet: each layout with a widget by `program --check-widgets` (this program) in a child process, 5 s a widget
+/// file, at most 256 MiB of data on Linux, its stderr kept for the reason when it ends otherwise. Off the UI thread: it
+/// blocks. The verdicts are kept (`widget-checks.json`), and a refused widget is its fallback from then on, never
+/// compiled in the shell. Returns what was refused now, one line each ("<plugin> <version>: <source>: <why>"), and every
+/// widget that has passed, for `precompile`.
+pub fn check_installed(data: &Path, program: &Path) -> (Vec<String>, Vec<Passed>) {
+    let (mut refused, mut passes) = (vec![], vec![]);
+    let mut changed = false;
+    for format in ["clap", "lv2"] {
+        let Ok(plugins) = std::fs::read_dir(data.join("Plugins").join(format)) else { continue };
+        let mut plugins: Vec<PathBuf> = plugins.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        plugins.sort();
+        for store in plugins {
+            let name = store.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let Some((id, version)) = name.rsplit_once('@').filter(|_| !name.starts_with('.')) else { continue };
+            // Its builds: each platform's folder, and what is in it (a bundle the build is), whose Layouts/ hold the files.
+            let mut folders: Vec<PathBuf> = vec![];
+            let platforms = std::fs::read_dir(&store).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+            for platform in platforms {
+                let inner = std::fs::read_dir(&platform).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+                for build in std::iter::once(platform.clone()).chain(inner) {
+                    let folder = oscairn_layout::folder(&build, id);
+                    if folders.contains(&folder) {
+                        continue;
+                    }
+                    for layout in oscairn_layout::files(&build, id) {
+                        let (more, now, passed) = check_layout_installed(id, version, &folder, &layout, program);
+                        changed |= now;
+                        refused.extend(more);
+                        passes.extend(passed);
+                    }
+                    folders.push(folder);
+                }
+            }
+        }
+    }
+    if changed {
+        let text = verdicts(|v| serde_json::to_vec_pretty(v).unwrap_or_default());
+        let (file, part) = (data.join(VERDICTS_FILE), data.join(format!(".{VERDICTS_FILE}.part")));
+        if std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, &file)).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    (refused, passes)
+}
+
+/// One layout file's widgets checked, unless each has its verdict: what was refused, whether a verdict was added, and
+/// the widgets that have passed.
+fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path, program: &Path) -> (Vec<String>, bool, Vec<Passed>) {
+    // A file with a key twice is refused by the layout check, so the shell never draws it: nothing to check.
+    let Some(doc) = std::fs::read(layout).ok().filter(|b| oscairn_layout::key_twice(b).is_none()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false, vec![]) };
+    let mut found = vec![];
+    find_widgets(&doc, String::new(), &mut found);
+    let widgets: Vec<(String, String, String, Option<Key>)> = found
+        .iter()
+        .map(|(path, w)| {
+            let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+            let (source, component) = (text("source"), text("component"));
+            let key = source.strip_prefix("widgets/").and_then(|file| key_in(id, version, &folder.join(oscairn_layout::WIDGETS), file, &component));
+            (path.clone(), source, component, key)
+        })
+        .collect();
+    let widgets_folder = folder.join(oscairn_layout::WIDGETS).canonicalize().unwrap_or_else(|_| folder.join(oscairn_layout::WIDGETS));
+    let passes = |widgets: &[(String, String, String, Option<Key>)]| -> Vec<Passed> {
+        widgets
+            .iter()
+            .zip(&found)
+            .filter_map(|((.., key), (_, w))| {
+                let key = key.clone().filter(|k| verdicts(|v| v.get(&verdict_key(k)).is_some_and(String::is_empty)))?;
+                let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params })
+            })
+            .collect()
+    };
+    if widgets.iter().all(|(.., key)| key.as_ref().is_none_or(|k| verdicts(|v| v.contains_key(&verdict_key(k))))) {
+        return (vec![], false, passes(&widgets));
+    }
+    let files = std::fs::read_dir(folder.join(oscairn_layout::WIDGETS)).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "slint")).count();
+    let limit = Duration::from_secs(5 * files.clamp(1, MOST_FILES) as u64);
+    let (lines, ended) = run_check(program, layout, limit);
+    let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut refused = vec![];
+    for (path, source, component, key) in &widgets {
+        let at = format!("widget {name}{path} {source} ({component})");
+        let why = match lines.iter().find(|l| l.starts_with(&format!("FAIL: {at}: "))) {
+            Some(l) => l[format!("FAIL: {at}: ").len()..].to_string(),
+            None if lines.iter().any(|l| l.starts_with(&format!("ok: {at} ")) || l.starts_with(&format!("warning: {at}"))) => String::new(),
+            None => ended.clone().unwrap_or_else(|| "the widget check said nothing of it".into()),
+        };
+        if !why.is_empty() {
+            refused.push(format!("{id} {version}: {source}: {why}"));
+        }
+        if let Some(key) = key {
+            verdicts(|v| v.insert(verdict_key(key), why));
+        }
+    }
+    (refused, true, passes(&widgets))
+}
+
+/// `program --check-widgets layout` in a child process within `limit`: its lines, and why it ended otherwise than with
+/// its answer (a timeout, a signal, a status other than 0 or 1), with its stderr's end.
+fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Option<String>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(program);
+    command.arg("--check-widgets").arg(layout).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            let most = libc::rlimit { rlim_cur: CHECK_MEMORY, rlim_max: CHECK_MEMORY };
+            libc::setrlimit(libc::RLIMIT_DATA, &most);
+            Ok(())
+        });
+    }
+    let mut child = match crate::apps::spawn(&mut command) {
+        Ok(c) => c,
+        Err(e) => return (vec![], Some(format!("the widget check could not start: {e}"))),
+    };
+    // Both pipes read as the child writes, so neither fills and stops it; at most 1 MiB of each kept.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = vec![];
+            if let Some(p) = pipe {
+                let _ = p.take(1 << 20).read_to_end(&mut text);
+            }
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    // Its memory read each tick and the child killed past the limit: RLIMIT_DATA holds on Linux only, so on macOS this
+    // is the limit (its footprint; its resident set on Linux), as the apps host watches an app's.
+    let mut big;
+    let status = loop {
+        #[cfg(unix)]
+        {
+            big = crate::apps::host::footprint(child.id()) > CHECK_MEMORY;
+        }
+        #[cfg(not(unix))]
+        {
+            big = false;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < limit && !big => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (said, errors) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let lines: Vec<String> = said.lines().map(str::to_string).collect();
+    let tail: String = errors.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+    let ended = match status {
+        None if big => Some(format!("the widget check used more than {} MiB", CHECK_MEMORY >> 20)),
+        None => Some(format!("the widget check took longer than {} s", limit.as_secs())),
+        // 1 is its answer only with a refusal in it (a child stopped by RLIMIT_DATA may end with 1 too).
+        Some(s) if s.code() == Some(0) || (s.code() == Some(1) && lines.iter().any(|l| l.starts_with("FAIL: "))) => None,
+        Some(s) => Some(format!("the widget check ended abnormally ({s}): {}", tail.trim())),
+    };
+    (lines, ended)
+}
+
+/// The most memory the widget check's child process may use (RFC 0051, Security).
+const CHECK_MEMORY: u64 = 256 << 20;
+/// The most widget files a plugin's layout folder holds (RFC 0051, Security).
+pub const MOST_FILES: usize = 32;
+/// The most bytes of images (every file in `widgets/` that is not a `.slint` file) a plugin's layout folder holds.
+pub const MOST_IMAGES: u64 = 2 * 1024 * 1024;
+/// The screen the check tries a widget on: its `place`'s share of the FANTOM's page, at scale 1.
+const CHECK_SCREEN: (f64, f64) = (1280., 720.);
+
+/// A platform with no display, for the check: a widget's trial draws into a buffer of its own.
+struct Checking;
+
+impl slint::platform::Platform for Checking {
+    fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+        Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(slint::platform::software_renderer::RepaintBufferType::ReusedBuffer))
+    }
+}
+
+/// The widget check (RFC 0051 step 5, #625): `oscairn-ui --check-widgets LAYOUT`, which `oscairn-plugin-check` runs in a
+/// child process with a timeout and a memory limit, its stderr kept. Every `widget` element of the layout file is
+/// compiled, audited and tried as the runtime does before drawing it (`compile_widget`, `trial`: the same loader and
+/// limits), and the layout folder's `widgets/` is held to its limits. One line for each finding, `ok: `, `FAIL: ` or
+/// `warning: `, and whether nothing failed. shortcut: the deny list of `audit`, not the RFC's allow list; no warning on
+/// color literals or on shapes that repaint the whole widget; the frame time is this computer's, not the device's.
+pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
+    let _ = slint::platform::set_platform(Box::new(Checking)); // the tests have set theirs
+    let mut lines = vec![];
+    let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    // A key given twice is refused, as the layout check refuses it: serde_json takes the last, the shell the first.
+    let read = std::fs::read(layout).map_err(|e| e.to_string()).and_then(|b| match oscairn_layout::key_twice(&b) {
+        Some(twice) => Err(twice),
+        None => Ok(b),
+    });
+    let doc: serde_json::Value = match read.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+        Ok(d) => d,
+        Err(e) => return (false, vec![format!("FAIL: widgets of {name}: the layout cannot be read: {e}")]),
+    };
+    let mut found = vec![];
+    find_widgets(&doc, String::new(), &mut found);
+    if found.is_empty() {
+        return (true, lines);
+    }
+    let folder = layout.parent().unwrap_or(Path::new(".")).join(oscairn_layout::WIDGETS);
+    lines.extend(folder_limits(&folder));
+    // The first text a process draws loads its fonts (tens of milliseconds): drawn once before any widget is timed, as
+    // the shell has long done before it tries one.
+    let warm = "export component Warm inherits Window { Text { text: \"Warm 0123\"; } }";
+    if let Ok(d) = definition(block_on(compiler(None).build_from_source(warm.into(), PathBuf::from("warm.slint"))), None) {
+        if let Ok(mut alone) = Alone::new(&d, 0, (64, 32), 1.) {
+            alone.frame();
+        }
+    }
+    for (path, w) in found {
+        let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
+        let (source, component) = (text("source"), text("component"));
+        let at = format!("widget {name}{path} {source} ({component})");
+        let api = w.get("api").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if !API.contains(&(api as u32)) || api > u64::from(u32::MAX) {
+            lines.push(format!("warning: {at}: widget API version {api} is not one this host draws ({}): its fallback is drawn", API.start()));
+            continue;
+        }
+        let Some(file) = source.strip_prefix("widgets/").filter(|_| oscairn_layout::widget_file(Path::new(""), source).is_some()) else {
+            lines.push(format!("FAIL: {at}: not a file under its layout folder's widgets/"));
+            continue;
+        };
+        let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+        let size = check_size(&doc, w);
+        let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
+        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params };
+        let outcome = compile_widget(&folder, file, component).and_then(|d| guard("trial", || trial(&d, &job)));
+        match outcome {
+            Err(why) => lines.push(format!("FAIL: {at}: {why}")),
+            Ok(stops) => {
+                lines.push(format!("ok: {at} compiles and draws within the limits at {}x{}, {} focus stops", size.0, size.1, stops.len()));
+                if params > stops.len() {
+                    lines.push(format!("warning: {at} binds {params} parameters and has {} focus stops: the rest are reached only on the generated editor", stops.len()));
+                }
+            }
+        }
+    }
+    (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
+}
+
+/// The size the check tries a widget at: its `place`'s share of `CHECK_SCREEN`, in the layout's grid.
+fn check_size(doc: &serde_json::Value, w: &serde_json::Value) -> (u32, u32) {
+    let grid = |k: &str, default: f64| doc.pointer(&format!("/screen/grid/{k}")).and_then(serde_json::Value::as_f64).filter(|n| *n >= 1.).unwrap_or(default);
+    let (columns, rows) = (grid("columns", 12.), grid("rows", 8.));
+    let place = |k: &str, whole: f64| w.pointer(&format!("/place/{k}")).and_then(serde_json::Value::as_f64).unwrap_or(whole);
+    (((CHECK_SCREEN.0 * place("w", columns) / columns).round() as u32).max(1), ((CHECK_SCREEN.1 * place("h", rows) / rows).round() as u32).max(1))
+}
+
+/// Every `widget` element under `v`, with its JSON path.
+fn find_widgets<'a>(v: &'a serde_json::Value, path: String, out: &mut Vec<(String, &'a serde_json::Value)>) {
+    match v {
+        serde_json::Value::Object(m) if m.get("element").and_then(serde_json::Value::as_str) == Some("widget") => out.push((path, v)),
+        serde_json::Value::Object(m) => m.iter().for_each(|(k, x)| find_widgets(x, format!("{path}/{k}"), out)),
+        serde_json::Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| find_widgets(x, format!("{path}/{i}"), out)),
+        _ => {}
+    }
+}
+
+/// A layout folder's `widgets/` within its limits: at most `MOST_FILES` widget files of at most `MOST_BYTES` each, at
+/// most `MOST_IMAGES` bytes of other files, and no link.
+fn folder_limits(folder: &Path) -> Vec<String> {
+    let mut lines = vec![];
+    let (mut files, mut images, mut stack) = (0usize, 0u64, vec![folder.to_path_buf()]);
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let (path, Ok(meta)) = (e.path(), e.path().symlink_metadata()) else { continue };
+            let shown = path.strip_prefix(folder.parent().unwrap_or(folder)).unwrap_or(&path).display().to_string();
+            if meta.file_type().is_symlink() {
+                lines.push(format!("FAIL: widgets folder: {shown} is a link: a widget's files are never linked"));
+            } else if meta.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "slint") {
+                files += 1;
+                if meta.len() > MOST_BYTES {
+                    lines.push(format!("FAIL: widgets folder: {shown} is {} bytes, more than {MOST_BYTES}", meta.len()));
+                }
+            } else {
+                images += meta.len();
+            }
+        }
+    }
+    if files > MOST_FILES {
+        lines.push(format!("FAIL: widgets folder: {files} widget files, more than {MOST_FILES}"));
+    }
+    if images > MOST_IMAGES {
+        lines.push(format!("FAIL: widgets folder: {images} bytes of images, more than {MOST_IMAGES}"));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,6 +1952,28 @@ mod tests {
     fn a_widget_reads_no_file_outside_its_folder() {
         let e = compile("import { X } from \"/etc/passwd\";\nexport component W inherits Rectangle {}\n", None).err().expect("refused");
         assert!(e.contains("outside the widget's folder"), "{e}");
+    }
+
+    /// Elements the compiler resolved to native classes are refused by name: a focus scope, text input, drag and drop
+    /// (they passed before: the name was looked for on the builtin only, which a resolved element no longer has).
+    #[test]
+    fn a_widget_may_not_take_the_focus_text_or_a_drag() {
+        let dir = std::env::temp_dir().join(format!("oscairn-widget-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = "import { OscairnWidget } from \"@oscairn/widget-1.slint\";\n";
+        let sources = [
+            ("FocusScope", "export component W inherits OscairnWidget { FocusScope { key-pressed(e) => { accept } } }"),
+            ("FocusScope", "component Box inherits FocusScope { }\nexport component W inherits OscairnWidget { Box { } }"),
+            ("TextInput", "export component W inherits OscairnWidget { TextInput { } }"),
+            ("DragArea", "export component W inherits OscairnWidget { DragArea { } }"),
+            ("DropArea", "export component W inherits OscairnWidget { DropArea { } }"),
+        ];
+        for (k, (name, body)) in sources.iter().enumerate() {
+            std::fs::write(dir.join(format!("w{k}.slint")), format!("{head}{body}\n")).unwrap();
+            let e = compile_widget(&dir, &format!("w{k}.slint"), "W").err().unwrap_or_else(|| panic!("{body} compiled"));
+            assert!(e.contains(&format!("may not have a {name}")), "{body}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Whether dropping compiled definitions frees their memory: resident size and the allocator's bytes in use, before,

@@ -2,6 +2,7 @@
 //! Oscairn's UI in Rust (docs/rust-ui.md):
 //!   oscairn-ui [--profile ID|FILE] [--socket PATH] [--plugins DIR] [--play] [--single-window] [the engine's audio options]
 //!   oscairn-ui --version
+//!   oscairn-ui --check-widgets LAYOUT   (RFC 0051: the widget check oscairn-plugin-check runs, a widgets build only)
 //! The profile: a built-in's id or a file (else OSCAIRN_PROFILE; else this computer's). The
 //! engine's control socket: PATH, else /run/oscairn/engine.sock (a device's engine-only start).
 //! On a computer (a profile that is not a device's, no --socket) this is the desktop app: it starts the
@@ -87,6 +88,20 @@ fn main() -> Result<(), slint::PlatformError> {
     if args.iter().any(|a| a == "--version") {
         println!("Oscairn {}", option_env!("OSCAIRN_RELEASE").filter(|v| !v.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION")));
         return Ok(());
+    }
+    // RFC 0051's widget check (#625), which oscairn-plugin-check runs in a child process: one line a finding.
+    if let Some(layout) = arg("--check-widgets") {
+        #[cfg(feature = "widgets")]
+        {
+            let (passed, lines) = widgets::check_layout(std::path::Path::new(&layout));
+            lines.iter().for_each(|l| println!("{l}"));
+            std::process::exit(if passed { 0 } else { 1 });
+        }
+        #[cfg(not(feature = "widgets"))]
+        {
+            println!("FAIL: widgets of {layout}: this oscairn-ui is built without widgets, so it cannot check them");
+            std::process::exit(3);
+        }
     }
     if args.iter().any(|a| a == "--no-window") {
         std::process::exit(supervise_only(&args));

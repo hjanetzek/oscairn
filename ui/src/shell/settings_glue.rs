@@ -80,6 +80,10 @@ impl App {
             let warning = self.settings.take_notice_warning();
             self.notice_warning(&warning);
         }
+        #[cfg(feature = "widgets")]
+        if crate::widgets::take_installed() {
+            self.check_widgets();
+        }
         if self.screen == Screen::Settings {
             self.show_bar();
         }

@@ -66,6 +66,15 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <poll.h>
+#include <cerrno>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <clap/clap.h>
 
@@ -246,6 +255,98 @@ namespace
         if(why.empty()) std::printf("render mode: clap.render offline (the plugin offers clap.render with no hard real-time requirement)\n");
         else std::printf("render mode: real time, as before (%s)\n", why.c_str());
     }
+    // The widget checker: oscairn-ui built with widgets (RFC 0051), OSCAIRN_WIDGET_CHECK or the one this build made.
+    fs::path widgetChecker()
+    {
+        if(const char* env = std::getenv("OSCAIRN_WIDGET_CHECK"); env && *env) return env;
+#ifdef OSCAIRN_UI_BINARY
+        if(fs::is_regular_file(OSCAIRN_UI_BINARY)) return OSCAIRN_UI_BINARY;
+#endif
+        return {};
+    }
+    // A layout's widgets (RFC 0051 step 5, #625), checked by the Rust widget checker (oscairn-ui --check-widgets: the
+    // runtime's own loader, audit and limits) in a child process: 5 s for each widget file in the folder, at most 256 MiB
+    // of data (enforced on Linux), its stderr kept for the report. Its lines are this check's: ok, FAIL or warning.
+    void widgetCheck(const fs::path& layout)
+    {
+        const std::string name = layout.filename().string();
+        const fs::path ui = widgetChecker();
+        if(ui.empty()) { std::printf("warning: widgets of %s not checked: no oscairn-ui built with widgets (set OSCAIRN_WIDGET_CHECK to one)\n", name.c_str()); return; }
+        std::size_t files = 0;
+        std::error_code e;
+        for(fs::recursive_directory_iterator it(layout.parent_path() / "widgets", e), end; !e && it != end; it.increment(e))
+            if(it->path().extension() == ".slint") ++files;
+        const int seconds = 5 * int(std::max<std::size_t>(1, std::min<std::size_t>(files, 32)));
+#ifdef _WIN32
+        // shortcut: no child process with a timeout on Windows yet; check a plugin's widgets on macOS or Linux.
+        std::printf("warning: widgets of %s not checked: the widget check runs on macOS and Linux\n", name.c_str());
+#else
+        int out[2], err[2];
+        if(pipe(out) != 0 || pipe(err) != 0) { check(false, "widgets of " + name + ": no pipe for the widget check"); return; }
+        const pid_t pid = fork();
+        if(pid == 0)
+        {
+            dup2(out[1], 1);
+            dup2(err[1], 2);
+            close(out[0]); close(out[1]); close(err[0]); close(err[1]);
+#ifdef __linux__
+            const rlimit limit{256u << 20, 256u << 20};
+            setrlimit(RLIMIT_DATA, &limit);
+#endif
+            execl(ui.c_str(), ui.c_str(), "--check-widgets", layout.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        close(out[1]);
+        close(err[1]);
+        std::string said, errors;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        bool late = false, big = false;
+        constexpr uint64_t most = 256u << 20;
+        pollfd fds[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+        while(fds[0].fd >= 0 || fds[1].fd >= 0)
+        {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if(left <= 0) { late = true; kill(pid, SIGKILL); break; }
+#ifdef __APPLE__
+            // RLIMIT_DATA does not hold on macOS: its footprint is read every 20 ms and the child killed past the limit.
+            rusage_info_v4 info{};
+            if(proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&info)) == 0 && info.ri_phys_footprint > most) { big = true; kill(pid, SIGKILL); break; }
+#endif
+            if(poll(fds, 2, int(std::min<long long>(left, 20))) < 0)
+            {
+                if(errno == EINTR) continue;
+                kill(pid, SIGKILL); // never left running while waitpid waits for it
+                break;
+            }
+            for(auto& f : fds)
+                if(f.fd >= 0 && f.revents)
+                {
+                    char buffer[4096];
+                    const auto n = ::read(f.fd, buffer, sizeof buffer);
+                    if(n <= 0) { close(f.fd); f.fd = -1; continue; }
+                    auto& to = &f == &fds[0] ? said : errors;
+                    if(to.size() < (1u << 20)) to.append(buffer, std::size_t(n));
+                }
+        }
+        for(const auto& f : fds) if(f.fd >= 0) close(f.fd);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        std::istringstream lines(said);
+        bool failed = false, answered = false;
+        for(std::string line; std::getline(lines, line);)
+        {
+            if(line.rfind("ok: ", 0) == 0) { check(true, line.substr(4)); answered = true; }
+            else if(line.rfind("FAIL: ", 0) == 0) { check(false, line.substr(6)); failed = answered = true; }
+            else if(line.rfind("warning: ", 0) == 0) { std::printf("%s\n", line.c_str()); answered = true; }
+        }
+        const auto tail = errors.substr(errors.size() > 600 ? errors.size() - 600 : 0);
+        if(big) check(false, "widgets of " + name + ": the widget check used more than 256 MiB");
+        else if(late) check(false, "widgets of " + name + ": the widget check took longer than " + std::to_string(seconds) + " s");
+        else if(!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !failed))
+            check(false, "widgets of " + name + ": the widget check ended abnormally (" + (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) : "status " + std::to_string(WEXITSTATUS(status))) + "): " + tail);
+        else if(!answered) check(false, "widgets of " + name + ": the widget check said nothing of them");
+#endif
+    }
     // A plugin's layout files (RFC 0048, "Layout files: a plugin's screen as data";
     // docs/layout-file.md, schema docs/layout-file.schema.json): versioned JSON files, one per screen
     // mode, in a Layouts/ folder beside its build, checked at install so a file can never crash the
@@ -295,6 +396,8 @@ namespace
         {
             const std::string problem = layoutError(read(file), fs::path(file).filename().string(), parameters);
             check(problem.empty(), "layout " + file + (problem.empty() ? " is valid" : ": " + problem));
+            // Its widgets (RFC 0051), once the file is valid: a file naming none is not run.
+            if(problem.empty() && read(file).find("\"widget\"") != std::string::npos) widgetCheck(file);
         }
     }
 }
