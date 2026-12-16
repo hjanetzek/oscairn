@@ -511,6 +511,10 @@ namespace oscairn
         // The most buses one busEntries visits from a bus (each as often as ways reach it), counted up to busVisits + 1:
         // edits and documents past busVisits are refused, so busEntries never stops short.
         static size_t busWays(const std::vector<Part>& parts);
+        static constexpr size_t splitVisits = 4096; // the entries one part's split walk visits at most, over all its ways (#706)
+        // The most entries one part's split walk visits (each as often as ways reach it), counted up to splitVisits + 1:
+        // edits and documents past splitVisits are refused, so buildPart and busEntries never walk an exponential tree.
+        static size_t splitPaths(const std::vector<Part>& parts, const std::set<NodeId>& disabled, const std::map<NodeId, OffMode>& offModes);
         bool splitNode(NodeId node, bool modes = false) const; // a split's Split or Join node, or a ports split's plugin; modes: only those its kind sets the modes of
         bool heard(const Part& part);            // not silenced by another part's solo
         void meter();                            // service(): updates the meters from the graph's peaks
