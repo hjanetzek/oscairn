@@ -512,3 +512,75 @@ fn levels_that_inherit_a_side_count_toward_its_fit() {
     assert_eq!((ui.get_grid_page_side(), ui.get_grid_tab_side(), ui.get_grid_sub_side()), (host, host, host), "three rows on top do not fit: the host's placement");
     png(&s, "layout-tabs-short");
 }
+
+/// FM's envelope widget reached by the dial and the knobs only: every operator's eight envelope parameters change
+/// through its stops. Needs FM's layout and parameters (FMSHOTS_IN, the folder fmshots reads); skipped without them.
+#[cfg(feature = "widgets")]
+#[test]
+fn fm_envelopes_are_all_reachable_without_touch() {
+    let Some(input) = std::env::var_os("FMSHOTS_IN") else { return };
+    let input = std::path::PathBuf::from(input);
+    let mut params: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input.join("params.json")).unwrap()).unwrap();
+    for p in params["parameters"].as_array_mut().unwrap() {
+        if let Some(id) = p["fieldId"].as_u64() {
+            let name = ["algorithm", "feedback", "operatorLevel", "ratio", "fine", "detune", "fixed"].get((id as usize).wrapping_sub(96)).copied().unwrap_or("");
+            p["field"] = json!(name);
+        }
+    }
+    let folder = input.join("Layouts");
+    let layouts = vec![std::fs::read_to_string(folder.join("fm-compact.json")).unwrap()];
+    fit_to_window();
+    crate::widgets::reset();
+    let mut s = Screen::sized(1280, 720);
+    theme::apply(&s.ui, &theme::chosen(&theme::Places::default(), "oscairn-block", ""));
+    s.set_scale(1.55);
+    s.ui.set_screen(7);
+    set_title(&s.ui, &["Part 1", "FM"]);
+    in_part_edit(&mut s, true);
+    let mut p = crate::params::Screen::new(&s.ui);
+    p.open(2, "Oscairn FM");
+    p.set_plugin("org.oscairn.fm", "0.6.7", Some(folder.clone()));
+    p.set_layouts(layouts);
+    p.shown();
+    std::mem::take(&mut p.out);
+    p.reply(Request::List, Ok(params.clone()));
+    let values: Vec<serde_json::Value> = params["parameters"].as_array().unwrap().iter().map(|q| json!({"node": 2, "param": q["id"], "value": q["defaultValue"]})).collect();
+    p.reply(Request::Values, Ok(json!({ "values": values })));
+    let text = |_: u32, v: f64| format!("{v}");
+    for _ in 0..30 {
+        while crate::widgets::idle() {}
+        s.frame();
+        p.shown();
+        answer(&mut p, &text);
+        s.frame();
+    }
+    let cursor = |s: &Screen| s.ui.global::<GridState>().get_tiles().iter().find(|t| t.cursor).map(|t| t.name.to_string());
+    let mut checked = 0;
+    for op in 0..8u32 {
+        // the dial to the operator's chip
+        for _ in 0..80 {
+            if cursor(&s).as_deref() == Some(&format!("Operator {} envelope", op + 1)) { break; }
+            p.act(crate::nav::Action::Move { pane: None, by: 1 });
+            s.frame();
+        }
+        assert_eq!(cursor(&s).as_deref(), Some(format!("Operator {} envelope", op + 1).as_str()));
+        // k: attack time, attack level, decay 1 time, level, decay 2 time, level, release time, level
+        for k in 0..8u32 {
+            let id = 1000 + 100 * op + [58, 54, 59, 55, 60, 56, 61, 57][k as usize];
+            let default = params["parameters"].as_array().unwrap().iter().find(|q| q["id"] == id).unwrap()["defaultValue"].as_f64().unwrap();
+            let by = if default >= 90. { -5 } else { 5 };
+            p.out.clear();
+            p.act(crate::nav::Action::Move { pane: Some(1), by });
+            let set: Vec<(u64, f64)> = p.out.iter().filter(|o| o.1 == "params.set").flat_map(|o| o.2["values"].as_array().unwrap().clone()).map(|v| (v["param"].as_u64().unwrap(), v["value"].as_f64().unwrap())).collect();
+            assert_eq!(set, vec![(u64::from(id), default + f64::from(by))], "operator {} parameter {k}", op + 1);
+            checked += 1;
+            // a press while the knob edits leaves the edit; the next is the widget's activate: it arms the next parameter
+            for _ in 0..if k == 0 { 1 } else { 2 } {
+                p.act(crate::nav::Action::Confirm(None));
+            }
+        }
+        p.act(crate::nav::Action::Cancel(None));
+    }
+    assert_eq!(checked, 64);
+    println!("REACH all {checked} envelope parameters changed by the dial and knobs alone");
+}
