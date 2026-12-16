@@ -405,7 +405,7 @@ unsafe fn silence(outputs: &[clap_audio_buffer], frames: usize) {
 ///
 /// # Safety
 /// `h` heads a whole event of its `size`.
-unsafe fn decode(h: &clap_event_header, params: &Params) -> Option<Event> {
+unsafe fn decode(h: &clap_event_header, params: &Params, clamp_first: bool) -> Option<Event> {
     fn get<T>(h: &clap_event_header) -> Option<&T> {
         // SAFETY: decode's caller: h heads `size` bytes, checked to hold a T; CLAP events are aligned for their type.
         (h.size as usize >= std::mem::size_of::<T>()).then(|| unsafe { &*std::ptr::from_ref(h).cast::<T>() })
@@ -432,7 +432,7 @@ unsafe fn decode(h: &clap_event_header, params: &Params) -> Option<Event> {
             let e = get::<clap_event_param_value>(h)?;
             let n = note(e.note_id, e.port_index, e.channel, e.key);
             let mut value = e.value;
-            if n == Note::ANY && value.is_finite() && params.set(e.param_id, value) {
+            if n == Note::ANY && value.is_finite() && (if clamp_first { params.set_clamped(e.param_id, value) } else { params.set(e.param_id, value) }) {
                 value = params.get(e.param_id);
             }
             Event::Param { id: e.param_id, value, note: n }
@@ -502,7 +502,7 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
         if P::EVENTS_BEFORE_RENDER {
             for i in 0..events.1 {
                 // SAFETY: a host event, whole.
-                if let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params) }) {
+                if let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) }) {
                     plugin.event(&e, &mut block);
                 }
             }
@@ -521,45 +521,36 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
         }
         // SAFETY: as above.
         let silent = unsafe { prefill(inputs, outputs, frames as usize) };
-        let (mut next, mut at) = (0, 0);
-        loop {
-            while let Some(h) = (next < events.1).then(|| events.get(next)).flatten().filter(|h| h.time <= at) {
-                block.start = at;
-                block.end = at;
-                // SAFETY: a host event, whole.
-                if let Some(e) = unsafe { decode(h, &s.params) } {
-                    plugin.event(&e, &mut block);
-                }
+        let mut next = 0u32;
+        let mut done = 0u32;
+        while next < events.1 {
+            let Some(h) = events.get(next) else {
                 next += 1;
-            }
-            // A null event in the list is skipped rather than stopping the block.
-            let end = match (next < events.1).then(|| events.get(next)) {
-                Some(Some(h)) => h.time.min(frames),
-                Some(None) => {
-                    next += 1;
-                    continue;
-                }
-                None => frames,
+                continue;
             };
-            if end > at {
-                block.start = at;
-                block.end = end;
+            next += 1;
+            // Events in another space are not this plugin's: ignore them without splitting the render.
+            if h.space_id != CLAP_CORE_EVENT_SPACE_ID {
+                continue;
+            }
+            let at = h.time.min(frames);
+            if at > done {
+                block.start = done;
+                block.end = at;
                 plugin.render(&mut block);
+                done = at;
             }
-            if end >= frames {
-                break;
-            }
-            at = end;
-        }
-        // Events timed past the block (a host's mistake) still arrive, at its end.
-        block.start = frames;
-        block.end = frames;
-        for i in next..events.1 {
-            // SAFETY: as above.
-            if let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params) }) {
+            // The event keeps its own time, even when it comes after an event with a later time.
+            block.start = at;
+            block.end = at;
+            // SAFETY: a host event, whole.
+            if let Some(e) = unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) } {
                 plugin.event(&e, &mut block);
             }
         }
+        block.start = done;
+        block.end = frames;
+        plugin.render(&mut block);
         Ok(plugin.status(silent))
     });
     drop(g);
@@ -725,7 +716,7 @@ unsafe extern "C" fn params_flush<P: Plugin>(p: *const clap_plugin, input: *cons
         let mut block = Block { inputs: &[], outputs: &[], out, transport: None, params: &s.params, start: 0, end: 0, rate, steady_time: -1, frames: 0 };
         for i in 0..events.1 {
             // SAFETY: a host event, whole.
-            let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params) }) else { continue };
+            let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params, P::CLAMP_BEFORE_ROUND) }) else { continue };
             if let Some(plugin) = g.as_mut().and_then(|g| g.plugin.as_mut()) {
                 plugin.event(&e, &mut block);
             }

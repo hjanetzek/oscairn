@@ -239,14 +239,17 @@ namespace oscairn
             if(!rows)
                 for(std::size_t i = 0; i < raw.size(); ++i)
                 {
+                    // A selection (format version 2) is a table's row choice without its columns: details, rules and widgets
+                    // name either.
                     std::string kind;
-                    if(stringMember(raw[i], "element", file, path + "/" + std::to_string(i), kind).has_value() || kind != "table") continue;
+                    if(stringMember(raw[i], "element", file, path + "/" + std::to_string(i), kind).has_value() || (kind != "table" && kind != "selection")) continue;
                     std::string id;
                     if(stringMember(raw[i], "id", file, path + "/" + std::to_string(i), id).has_value()) continue; // no detail can point to it
-                    const V rv = detail::member(raw[i], "rows");
-                    if(!rv || rv->type != json_type_number) return missing(file, path + "/" + std::to_string(i), "rows");
+                    const char* key = kind == "table" ? "rows" : "count";
+                    const V rv = detail::member(raw[i], key);
+                    if(!rv || rv->type != json_type_number) return missing(file, path + "/" + std::to_string(i), key);
                     const long long count = std::strtoll(std::string(static_cast<const json_number_s*>(rv->payload)->number, static_cast<const json_number_s*>(rv->payload)->number_size).c_str(), nullptr, 10);
-                    if(count < 1) return problem(file, path + "/" + std::to_string(i), "\"rows\" is not a whole number of rows");
+                    if(count < 1) return problem(file, path + "/" + std::to_string(i), kind == "table" ? "\"rows\" is not a whole number of rows" : "\"count\" is not a whole number from 1 to 64");
                     if(std::any_of(tables.begin(), tables.end(), [&](const auto& t) { return t.first == id; })) return problem(file, path + "/" + std::to_string(i), "uses id \"" + id + "\" twice");
                     tables.emplace_back(id, count);
                 }
@@ -266,7 +269,9 @@ namespace oscairn
                     else if(kind == "view") allowed.push_back("name");
                     else if(kind == "table") allowed.insert(allowed.end(), {"rows", "columns"});
                     else if(kind == "detail") allowed.insert(allowed.end(), {"from", "elements"});
-                    else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "data", "fallback"});
+                    else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "data", "selection", "fallback"});
+                    else if(kind == "selection" && two) allowed.push_back("count");
+                    else if(kind == "selection") return problem(file, here, "is a selection, which needs format version 2");
                     else if(kind == "widget") return problem(file, here, "is a widget, which needs format version 2");
                     else return problem(file, here, "has an element type the format does not know: \""+ kind + "\"");
                     for(auto* m = static_cast<const json_object_s*>(el->payload)->start; m; m = m->next)
@@ -299,6 +304,17 @@ namespace oscairn
                         for(long long k = 1; k <= count; ++k)
                             if(auto e = resolve(r, {k}, file, colPath + "/parameter", ps); e) return e;
                     }
+                }
+                else if(kind == "selection")
+                {
+                    // A selection (RFC 0051, #716): a named choice of one of `count` (1 to 64) on its page, which the host draws
+                    // once and its widgets, details and rules share; on a page itself, not in a detail.
+                    std::string id;
+                    if(auto e = stringMember(el, "id", file, here + "/id", id); e) return e;
+                    if(rows) return problem(file, here, "is a selection inside a detail (a selection belongs on its page)");
+                    long long count = 0;
+                    if(auto e = wholeMember(el, "count", file, here, count); e) return e;
+                    if(count < 1 || count > 64) return problem(file, here, "\"count\" is not a whole number from 1 to 64");
                 }
                 else if(kind == "detail")
                 {
@@ -367,8 +383,9 @@ namespace oscairn
                     else if(kind == "widget")
                     {
                         // A widget (format version 2, RFC 0051): its file under its layout folder's widgets/, its
-                        // component, API version, place, bound parameters (at most 64), data feeds and fallback (one
-                        // control, label or view; required, so a widget never leaves a hole). oscairn_layout's Walk::widget.
+                        // component, API version, place, bound parameters (at most 128), data feeds, the page's selection it
+                        // shares and fallback (one control, label or view; required, so a widget never leaves a hole).
+                        // oscairn_layout's Walk::widget.
                         std::string source, component;
                         if(auto e = stringMember(el, "source", file, here + "/source", source); e) return e;
                         if(source.size() < 6 || source.compare(source.size() - 6, 6, ".slint") != 0 || layoutWidgetFile({}, source).empty())
@@ -383,7 +400,7 @@ namespace oscairn
                         if(const V params = detail::member(el, "parameters"))
                         {
                             if(params->type != json_type_array) return problem(file, here + "/parameters", "is not an array of parameters");
-                            if(static_cast<const json_array_s*>(params->payload)->length > 64) return problem(file, here + "/parameters", "binds more than 64 parameters");
+                            if(static_cast<const json_array_s*>(params->payload)->length > 128) return problem(file, here + "/parameters", "binds more than 128 parameters");
                             std::size_t k = 0;
                             for(auto* r = static_cast<const json_array_s*>(params->payload)->start; r; r = r->next, ++k)
                             {
@@ -398,6 +415,13 @@ namespace oscairn
                             bool names = data->type == json_type_array;
                             for(auto* d = names ? static_cast<const json_array_s*>(data->payload)->start : nullptr; d; d = d->next) names = names && d->value->type == json_type_string;
                             if(!names) return problem(file, here + "/data", "is not an array of feed names");
+                        }
+                        if(detail::member(el, "selection"))
+                        {
+                            std::string name;
+                            if(auto e = stringMember(el, "selection", file, here + "/selection", name); e) return e;
+                            if(std::none_of(tables.begin(), tables.end(), [&](const auto& t) { return t.first == name; }))
+                                return problem(file, here + "/selection", "points to no selection or table on the page: \"" + name + "\"");
                         }
                         const V fallback = detail::member(el, "fallback");
                         if(!fallback) return missing(file, here, "fallback");

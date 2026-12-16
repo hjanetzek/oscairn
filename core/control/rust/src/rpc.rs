@@ -439,6 +439,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             fields(p, &[])?;
             Ok(HELLO.to_owned())
         }
+        "session.status" => {
+            fields(p, &[])?;
+            Ok(session_status_json(session))
+        }
         "transport.get" => {
             fields(p, &[])?;
             Ok(transport(session))
@@ -957,17 +961,19 @@ fn graph_json(session: &mut Session) -> String {
     let mut nodes = Vec::new();
     for (id, n) in graph.nodes().filter(|(id, _)| !gone(*id)) {
         let h = &n.host;
-        let (plugin_id, path, name, lanes) = h.descriptor(|d| {
+        let (plugin_id, path, name, version, lanes) = h.descriptor(|d| {
             let lanes: Vec<String> =
                 d.lanes.iter().map(|(lane, name)| format!(r#"{{"lane":{lane},"name":{}}}"#, json::quote(&name.to_string_lossy()))).collect();
-            (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
+            let text = |s: &std::ffi::CString| s.to_string_lossy().into_owned();
+            (text(&d.id), text(&d.path), text(&d.name), text(&d.version), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"version":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
             json::quote(&name),
+            json::quote(&version),
             h.ports(true, ports),
             h.ports(false, ports),
             h.note_input_ports(),
@@ -1800,6 +1806,48 @@ impl JsonRpc {
     }
 }
 
+fn session_status_json(session: &Session) -> String {
+    let s = session.session_status();
+    let endpoints = |list: &[crate::session::MidiEndpoint]| {
+        let items: Vec<String> = list
+            .iter()
+            .map(|e| {
+                let kind = match e.kind {
+                    crate::session::EndpointKind::BuiltIn => "builtIn",
+                    crate::session::EndpointKind::Port => "port",
+                    crate::session::EndpointKind::Usb => "usb",
+                    crate::session::EndpointKind::Network => "network",
+                };
+                format!(r#"{{"source":{},"name":{},"kind":"{}","port":{}}}"#, e.source, json::quote(&e.name), kind, e.port)
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let notices: Vec<String> = s.notices.iter().map(|n| json::quote(n)).collect();
+    format!(
+        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[],"notices":[{}],"workers":[],"heldNotes":[]}}"#,
+        s.audio_ready,
+        json::quote(&s.audio_device),
+        endpoints(&s.midi_inputs),
+        endpoints(&s.midi_outputs),
+        encode(s.sample_rate),
+        s.buffer_size,
+        encode(s.cpu_load),
+        s.deadline_misses,
+        s.late_blocks,
+        s.silent_blocks,
+        s.bad_output_blocks,
+        s.audio_underruns,
+        s.audio_device_list,
+        s.midi_port_list,
+        s.refused_loads,
+        json::quote(&s.refusal),
+        s.graph_event_drops,
+        s.midi_event_drops,
+        notices.join(","),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -1819,7 +1867,10 @@ mod tests {
                 "Edit" => EDIT,
                 "Library" => LIBRARY,
                 "System" => SYSTEM,
-                other => panic!("unknown grant {other}"),
+                other => {
+                    assert_eq!(other, "", "unknown grant {other}");
+                    0
+                }
             }).fold(0, |a, b| a | b)
         };
         let mut found = Vec::new();
@@ -1911,5 +1962,24 @@ mod tests {
             assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
         }
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x"}}"#).unwrap().contains("-32601"));
+    }
+
+    #[test]
+    fn session_status_reports_midi_event_drops() {
+        let mut rpc = JsonRpc::new();
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let before = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":1,"method":"session.status"}"#).unwrap();
+        assert!(before.contains(r#""midiEventDrops":0"#), "{before}");
+        assert!(before.contains(r#""sampleRate":48000"#), "{before}");
+        assert!(before.contains(r#""bufferSize":128"#), "{before}");
+        // Fill the queue (1024) with system messages (which keep() does not store in the table) so the next drops.
+        let midi = session.controller_midi_input();
+        for _ in 0..1024 {
+            assert!(midi.push(1, &[0xF8]));
+        }
+        assert!(!midi.push(1, &[0xF8]));
+        assert!(!midi.push(1, &[0xF8]));
+        let after = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":2,"method":"session.status"}"#).unwrap();
+        assert!(after.contains(r#""midiEventDrops":2"#), "{after}");
     }
 }

@@ -1318,20 +1318,24 @@ page:
 
 - **Parameters** are one table (`const PARAMS: &[Param]`): id, name, module path, range, default, unit, stepped or
   named values, flags and the `oscairn.ui` hint (widget, priority, group, role, rich view field and index). From it
-  come `clap.params` with value texts and the hints. Values are atomics, set by the host's events before the plugin
-  sees them.
+  come `clap.params` with value texts and the hints. `value_to_text` and `text_to_value` override the table's text
+  both ways (`Err(())` refuses). Values are atomics, set by
+  the host's events before the plugin sees them.
   A plugin whose models set defaults (a loaded model's) reports them through `Plugin::param_default`, which the
   param info reads, and calls `Host::rescan_params` (from `on_main_thread`, after `Host::request_callback` on the
   audio thread) with `CLAP_PARAM_RESCAN_INFO`, and `CLAP_PARAM_RESCAN_VALUES` when it set values too. The host does
   not take a changed default in place yet (oscairn/oscairn#511).
-- **Processing** is split at every event: `event` at its sample, `render` for each run of samples between two
-  events, with the input copied into the output port of the same index first, so an effect works in place. MIDI
-  notes arrive as CLAP note events. `block.note_end` sends NOTE_END; `status` returning `Status::Sleep` is
-  [asleep means not called](#behaving-well). Nothing the crate does on the audio thread allocates or locks; the
-  plugin's own `render` and `event` must keep it so.
+- **Processing** is split at every event: `event` at its own sample (even out of order), `render` for each run of
+  samples between two events, with the input copied into the output port of the same index first, so an effect
+  works in place. Events in another event space are ignored without splitting the render; `render` is called once
+  at the end of every block for the remaining run, possibly with zero frames. MIDI notes arrive as CLAP note
+  events. `block.note_end` sends NOTE_END at `start + at`, capped at the block's frames; `status` returning
+  `Status::Sleep` is [asleep means not called](#behaving-well). Nothing the crate does on the audio thread
+  allocates or locks; the plugin's own `render` and `event` must keep it so.
 - **State** is the parameter values by id and the plugin's own body, with its `STATE_VERSION`: `load` is told which
   version wrote the body, a newer one than the build reads is refused, and `load_foreign` takes a state an earlier,
-  non-SDK build saved, so a port keeps its users' sounds. That is what a release's
+  non-SDK build saved, so a port keeps its users' sounds. A port whose states another build reads writes the whole state
+  from `Plugin::save_state` (the crate then writes those bytes unchanged). That is what a release's
   [claim](#packages-and-signing) (`--opens-state-from`) promises; check it with `oscairn-plugin-check --state-from`.
 - **Oscairn extensions** by a constant each: `oscairn.memory` (`DECLARES_MEMORY`), `oscairn.asset-dependencies`
   draft 2 (`LISTS_ASSETS`, and `Host::resolve` for `oscairn.assets`), and `oscairn.voice-budget` draft 1

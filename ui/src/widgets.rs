@@ -47,10 +47,10 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 /// The contract's inputs (API 1): what the host sets on a widget that declares them, in this order the models of
-/// `Contract` and then `focused`. The widgets guide's tables (docs/layout-widgets.md) are checked against these.
-pub const INPUTS: [&str; 6] = ["values", "texts", "steps", "waiting", "data", "focused"];
+/// `Contract`, then `focused` and `selected`. The widgets guide's tables (docs/layout-widgets.md) are checked against these.
+pub const INPUTS: [&str; 7] = ["values", "texts", "steps", "waiting", "data", "focused", "selected"];
 /// The callbacks a widget calls, which the host acts on.
-pub const OUTPUTS: [&str; 4] = ["set", "begin", "end", "select"];
+pub const OUTPUTS: [&str; 5] = ["set", "begin", "end", "select", "choose"];
 /// The callbacks the host calls on a widget that declares them: a knob on an `adjust` stop, a press on a stop.
 pub const CALLED: [&str; 2] = ["adjust", "activate"];
 /// The widget API versions this host draws; a widget written for another shows its fallback.
@@ -64,8 +64,8 @@ pub const MOST_FRAME: Duration = Duration::from_millis(33);
 pub const MOST_ELEMENTS: usize = 1_000;
 /// Compiled definitions kept (about 1.3 MB each on the FANTOM), and so the most widgets a page draws.
 pub const CACHED: usize = 8;
-/// The most focus stops a widget lists (as many as it may bind parameters).
-pub const MOST_STOPS: usize = oscairn_layout::WIDGET_PARAMS;
+/// The most focus stops a widget lists (64: the bound parameters went to 128 for FM's envelopes, #716, the stops did not).
+pub const MOST_STOPS: usize = 64;
 /// The largest image file a widget may draw (RFC 0051: 2 MiB of images a plugin).
 pub const MOST_IMAGE: u64 = 2 * 1024 * 1024;
 /// The most pixels an image may decode to (a 2048 by 2048 picture: 16 MiB as RGBA), read from its header first.
@@ -162,8 +162,15 @@ pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinit
 
 /// Compiles `component` of the widget file `file` in `folder`: through a host file of its own that exports the
 /// component and the library's `Theme`, so the host can keep each instance's `Theme` current (an instance's globals
-/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`).
+/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`), assuming up to
+/// `WIDGET_PARAMS` bound parameters when checked standalone.
+#[cfg(test)]
 pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<ComponentDefinition, String> {
+    compile_widget_for(folder, file, component, oscairn_layout::WIDGET_PARAMS)
+}
+
+/// Compiles and audits `component` of `file` in `folder` for a widget binding `params` parameters.
+fn compile_widget_for(folder: &Path, file: &str, component: &str, params: usize) -> Result<ComponentDefinition, String> {
     let folder = folder.canonicalize().map_err(|e| format!("the widget's folder: {e}"))?;
     let quoted = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
     if !quoted(file) || !component.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
@@ -178,7 +185,7 @@ pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<Comp
     guard("compile", || {
         let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
         let d = definition(result, Some(component))?;
-        audit(&d, &folder)?;
+        audit(&d, &folder, params)?;
         Ok(d)
     })
     .map_err(local)
@@ -259,7 +266,7 @@ fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
 /// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
 /// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
 /// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn).
-fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
+fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
     use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component, ElementRc, PropertyAnimation};
@@ -347,7 +354,7 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
         });
         most
     });
-    let made = weight(&root.root_element, 1., longest);
+    let made = weight(&root.root_element, 1., longest, params);
     if made > MOST_ELEMENTS as f64 {
         return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
@@ -397,9 +404,9 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
 }
 
 /// How many times a repeater makes its element, at most: a count written in the file, an array's length, the
-/// contract's arrays' (64 parameters, 4,096 numbers a feed), or for any other array the longest the file writes (an
-/// array cannot grow: `ArrayPush` and `ArrayInsert` are refused).
-fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize) -> f64 {
+/// contract's arrays' (`params` bound parameters, 4,096 numbers a feed), or for any other array the longest the file
+/// writes (an array cannot grow: `ArrayPush` and `ArrayInsert` are refused).
+fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize, params: usize) -> f64 {
     use i_slint_compiler::expression_tree::Expression;
     let mut model = model;
     while let Expression::Cast { from, .. } = model {
@@ -416,7 +423,7 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
                 Expression::Array { values, .. } => most = most.max(values.len()),
                 Expression::PropertyReference(r) => {
                     most = most.max(match r.name().as_str() {
-                        "values" | "texts" | "steps" | "waiting" => oscairn_layout::WIDGET_PARAMS,
+                        "values" | "texts" | "steps" | "waiting" => params,
                         "data" => 4096,
                         _ => longest,
                     })
@@ -429,11 +436,11 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
 }
 
 /// The elements `e` and what it holds can make, `times` over (its repeaters' counts multiplied through the levels).
-fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize) -> f64 {
-    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest) });
+fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize, params: usize) -> f64 {
+    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest, params) });
     let mut made = times;
     for c in held(e) {
-        made += weight(&c, times, longest);
+        made += weight(&c, times, longest, params);
         if made > MOST_ELEMENTS as f64 {
             break;
         }
@@ -524,6 +531,8 @@ struct Job {
     size: (u32, u32),
     scale: f32,
     params: usize,
+    /// The entries of the selection it shares (0: none), each tried.
+    choices: usize,
 }
 
 #[derive(Default)]
@@ -704,15 +713,15 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
 }
 
 /// Queues a waiting widget for the idle compile, at the size it will be drawn (logical pixels; the window's scale
-/// makes them physical) with `params` bound parameters.
-pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usize) {
+/// makes them physical) with `params` bound parameters, sharing a selection of `choices` entries (0: none).
+pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usize, choices: usize) {
     let scale = ui.window().scale_factor();
     let size = (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1));
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.ui = Some(ui.as_weak());
         if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
-            r.queue.push_back(Job { pre: false, key, folder, size, scale, params });
+            r.queue.push_back(Job { pre: false, key, folder, size, scale, params, choices });
         }
     });
     start_idle();
@@ -738,6 +747,7 @@ pub struct Passed {
     pub folder: PathBuf,
     pub size: (u32, u32),
     pub params: usize,
+    pub choices: usize,
 }
 
 /// Widgets the install check passed, compiled while the shell is idle, up to the cache's `CACHED`, so their pages draw
@@ -749,7 +759,7 @@ pub fn precompile(ui: &Shell, passed: Vec<Passed>) {
         let room = CACHED.saturating_sub(r.cache.len() + r.queue.len());
         let new: Vec<Passed> = passed.into_iter().filter(|p| !r.cache.iter().any(|(k, _)| *k == p.key) && !r.queue.iter().any(|j| j.key == p.key)).take(room).collect();
         for p in new {
-            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params });
+            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params, choices: p.choices });
         }
     });
     start_idle();
@@ -773,7 +783,7 @@ pub fn idle() -> bool {
         done
     }) || !passed(&job.key);
     if !done {
-        let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
+        let outcome = compile_widget_for(&job.folder, &job.key.file, &job.key.component, job.params).and_then(|definition| {
             let stops = guard("trial", || trial(&definition, &job))?;
             Ok(Rc::new(Ready { key: job.key.clone(), definition, stops }))
         });
@@ -878,8 +888,9 @@ impl Alone {
 }
 
 /// The widget tried in a window of its own at its size, with every input the host gives it: each value changing, the
-/// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each. Its elements
-/// counted and its frames timed after each change. Its stops, or why it shows its fallback.
+/// longest value texts, the step counts and a waiting control, the cursor on no stop and then on each, each entry of
+/// the selection it shares chosen. Its elements counted and its frames timed after each change. Its stops, or why it
+/// shows its fallback.
 fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
     let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
     let instance_items = |a: &Alone| i_slint_core::window::WindowInner::from_pub(slint::platform::WindowAdapter::window(&*a.window)).try_component().map(i_slint_core::item_tree::ItemRc::new_root);
@@ -892,12 +903,16 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     let waiting = vec![0.25; job.params];
     let values = |f: usize| -> Vec<f64> { (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect() };
     for f in 0..4 {
-        alone.contract.update(&alone.instance, &values(f), &texts, &steps, &waiting, -1);
+        alone.contract.update(&alone.instance, &values(f), &texts, &steps, &waiting, -1, -1);
         alone.checked_frame()?;
     }
     let stops = stops(&alone.instance, job.params)?;
-    for (k, _) in stops.iter().enumerate() {
-        alone.contract.update(&alone.instance, &values(k + 4), &texts, &steps, &waiting, k as i32);
+    // The cursor on each stop and each entry chosen, together where both have one: a frame for the more of them.
+    let choices = job.choices.min(oscairn_layout::SELECTIONS);
+    for k in 0..stops.len().max(choices) {
+        let focused = if k < stops.len() { k as i32 } else { -1 };
+        let selected = if choices == 0 { -1 } else { k.min(choices - 1) as i32 };
+        alone.contract.update(&alone.instance, &values(k + 4), &texts, &steps, &waiting, focused, selected);
         alone.checked_frame()?;
     }
     let _ = alone.instance.hide();
@@ -989,13 +1004,14 @@ fn stops(instance: &ComponentInstance, params: usize) -> Result<Vec<Stop>, Strin
         .collect()
 }
 
-/// What a widget asks of the host (its `set`, `begin`, `end` and `select`), by bound parameter or stop.
+/// What a widget asks of the host (its `set`, `begin`, `end`, `select` and `choose`), by bound parameter, stop or entry.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Set(usize, f64),
     Begin(usize),
     End(usize),
     Select(usize),
+    Choose(usize),
 }
 
 /// The contract's inputs as models the host changes in place, and the names the widget declares (only those are set).
@@ -1050,15 +1066,18 @@ impl Contract {
                 let _ = instance.set_property(name, model(m));
             }
         }
-        if self.has(INPUTS[5]) {
-            let _ = instance.set_property(INPUTS[5], Value::Number(-1.));
+        for name in &INPUTS[5..] {
+            if self.has(name) {
+                let _ = instance.set_property(name, Value::Number(-1.));
+            }
         }
         if let Some(ui) = ui {
             theme(instance, ui);
         }
     }
 
-    fn update(&self, instance: &ComponentInstance, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn update(&self, instance: &ComponentInstance, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
         put(&self.values, values.iter().map(|v| Value::Number(*v)).collect());
         if !texts.is_empty() {
             put(&self.texts, texts.iter().map(|t| Value::String(t.as_str().into())).collect());
@@ -1069,8 +1088,10 @@ impl Contract {
         if !waiting.is_empty() {
             put(&self.waiting, waiting.iter().map(|w| Value::Number(*w)).collect());
         }
-        if self.has("focused") && instance.get_property("focused").ok() != Some(Value::Number(focused as f64)) {
-            let _ = instance.set_property("focused", Value::Number(focused as f64));
+        for (name, n) in [("focused", focused), ("selected", selected)] {
+            if self.has(name) && instance.get_property(name).ok() != Some(Value::Number(n as f64)) {
+                let _ = instance.set_property(name, Value::Number(n as f64));
+            }
         }
     }
 }
@@ -1130,8 +1151,8 @@ pub fn retheme(ui: &Shell) {
     }
 }
 
-/// A widget's inputs: values, texts, step counts, waiting controls and the stop the cursor is on.
-type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, i32);
+/// A widget's inputs: values, texts, step counts, waiting controls, the stop the cursor is on and the selection's entry.
+type Inputs = (Vec<f64>, Vec<String>, Vec<i32>, Vec<f64>, i32, i32);
 
 /// A drawn widget's state, shared with its factory, its callbacks and its watch.
 struct Inner {
@@ -1188,8 +1209,8 @@ impl Inner {
                 *self.shadow.borrow_mut() = Some(Alone::new(&self.ready.definition, self.params, physical, scale)?);
             }
             if let Some(shadow) = self.shadow.borrow_mut().as_mut() {
-                let (v, t, s, w, f) = self.inputs.borrow().clone();
-                shadow.contract.update(&shadow.instance, &v, &t, &s, &w, f);
+                let (v, t, s, w, f, c) = self.inputs.borrow().clone();
+                shadow.contract.update(&shadow.instance, &v, &t, &s, &w, f, c);
                 #[cfg(test)]
                 SHADOW_FRAMES.with(|n| n.set(n.get() + 1));
                 shadow.checked_frame()?;
@@ -1224,7 +1245,7 @@ impl Live {
             at: RefCell::new(None),
             events: RefCell::default(),
             calling: Default::default(),
-            inputs: RefCell::default(),
+            inputs: RefCell::new((vec![], vec![], vec![], vec![], -1, -1)),
             drawn: std::cell::Cell::new(true),
             changed: std::cell::Cell::new(Instant::now()),
             shadow: RefCell::new(None),
@@ -1238,6 +1259,14 @@ impl Live {
             let widget = guard("instance", || {
                 let widget = inner.ready.definition.create_embedded(ctx).map_err(|e| e.to_string())?;
                 inner.contract.bind(&widget, Some(&ui));
+                // The cursor's stop and the selection's entry as the page last gave them (the page may have fed them before
+                // the instance was made).
+                let (.., focused, selected) = inner.inputs.borrow().clone();
+                for (name, n) in [("focused", focused), ("selected", selected)] {
+                    if inner.contract.has(name) {
+                        let _ = widget.set_property(name, Value::Number(n as f64));
+                    }
+                }
                 Ok(widget)
             });
             let widget = match widget {
@@ -1268,6 +1297,7 @@ impl Live {
                         ("begin", Some(i), _) if answering => Some(Event::Begin(i)),
                         ("end", Some(i), _) => Some(Event::End(i)),
                         ("select", Some(i), _) if answering => Some(Event::Select(i)),
+                        ("choose", Some(i), _) if answering => Some(Event::Choose(i)),
                         _ => None,
                     };
                     if let Some(e) = event {
@@ -1296,10 +1326,10 @@ impl Live {
         Live { key, factory, inner }
     }
 
-    /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), and the
-    /// stop the cursor is on (-1 none).
-    pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32) {
-        let inputs = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused);
+    /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), the
+    /// stop the cursor is on (-1 none) and the entry of the selection it shares (from 0; -1 none).
+    pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
+        let inputs = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused, selected);
         if *self.inner.inputs.borrow() != inputs {
             *self.inner.inputs.borrow_mut() = inputs;
             self.inner.drawn.set(false);
@@ -1308,7 +1338,7 @@ impl Live {
         let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
         let done = guard("update", || {
             match &instance {
-                Some(i) => self.inner.contract.update(i, values, texts, steps, waiting, focused),
+                Some(i) => self.inner.contract.update(i, values, texts, steps, waiting, focused, selected),
                 None => put(&self.inner.contract.values, values.iter().map(|v| Value::Number(*v)).collect()),
             }
             Ok(())
@@ -1470,6 +1500,30 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// The probe's steps, each run after the one before ends, on the UI thread (the compiler's definitions cannot leave it).
 pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
     eprintln!("widget-probe: set {set}, resident KiB before any widget={}", resident_kib());
+    // "play" (#734): the Play screen, once the shell has started, for the same frame statistics there.
+    if set == "play" {
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::SingleShot, Duration::from_secs(3), || crate::shell::goto(crate::shell::Screen::Play));
+        return timer;
+    }
+    // "edit:<plugin id>[#<page>]" (#734): no probe widgets; once the shell has its graph, Part Edit opens on that plugin's
+    // page (the first, or page <page> from 0), and is opened again if it is left, so a script measures it unattended.
+    if let Some(what) = set.strip_prefix("edit:") {
+        let (plugin, page) = what.split_once('#').map_or((what.to_string(), None), |(p, n)| (p.to_string(), n.parse().ok()));
+        // The page is chosen once, a tick after the plugin's page opened (its pages are known by then).
+        let (open, paged) = (Rc::new(std::cell::Cell::new(None)), Rc::new(std::cell::Cell::new(false)));
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            let page = page.filter(|_| open.get().is_some() && !paged.get());
+            let now = crate::shell::probe_edit(&plugin, page);
+            if now.is_some() && now != open.get() {
+                eprintln!("widget-probe: edit opened, node {}", now.unwrap_or_default());
+            }
+            paged.set(now.is_some() && (paged.get() || page.is_some()));
+            open.set(now);
+        });
+        return timer;
+    }
     let ui = ui.as_weak();
     let step = Rc::new(std::cell::Cell::new(0usize));
     type State = (Vec<ComponentDefinition>, Option<Shown>, Instant);
@@ -1693,8 +1747,8 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             .zip(&found)
             .filter_map(|((.., key), (_, w))| {
                 let key = key.clone().filter(|k| verdicts(|v| v.get(&verdict_key(k)).is_some_and(String::is_empty)))?;
-                let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
-                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params })
+                let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len).min(oscairn_layout::WIDGET_PARAMS);
+                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params, choices: choices_of(&doc, w) })
             })
             .collect()
     };
@@ -1717,7 +1771,12 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             refused.push(format!("{id} {version}: {source}: {why}"));
         }
         if let Some(key) = key {
-            verdicts(|v| v.insert(verdict_key(key), why));
+            verdicts(|v| {
+                let k = verdict_key(key);
+                if v.get(&k).is_none_or(String::is_empty) || !why.is_empty() {
+                    v.insert(k, why);
+                }
+            });
         }
     }
     (refused, true, passes(&widgets))
@@ -1857,10 +1916,14 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
             continue;
         };
         let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+        if params > oscairn_layout::WIDGET_PARAMS {
+            lines.push(format!("FAIL: {at}: binds {params} parameters, more than {}", oscairn_layout::WIDGET_PARAMS));
+            continue;
+        }
         let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
-        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params };
-        let outcome = compile_widget(&folder, file, component).and_then(|d| guard("trial", || trial(&d, &job)));
+        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, choices: choices_of(&doc, w) };
+        let outcome = compile_widget_for(&folder, file, component, params).and_then(|d| guard("trial", || trial(&d, &job)));
         match outcome {
             Err(why) => lines.push(format!("FAIL: {at}: {why}")),
             Ok(stops) => {
@@ -1872,6 +1935,26 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         }
     }
     (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
+}
+
+/// The entries of the selection (or rows of the table) a widget shares, as its layout gives them, at most
+/// `SELECTIONS` (0: none). An id is its page's: the most any page of the file gives it is tried.
+fn choices_of(doc: &serde_json::Value, w: &serde_json::Value) -> usize {
+    fn most(v: &serde_json::Value, id: &str) -> u64 {
+        match v {
+            serde_json::Value::Object(m) => {
+                let own = match (m.get("element").and_then(serde_json::Value::as_str), m.get("id").and_then(serde_json::Value::as_str)) {
+                    (Some("selection"), Some(i)) if i == id => m.get("count").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    (Some("table"), Some(i)) if i == id => m.get("rows").and_then(serde_json::Value::as_u64).unwrap_or(0),
+                    _ => 0,
+                };
+                m.values().map(|x| most(x, id)).fold(own, u64::max)
+            }
+            serde_json::Value::Array(a) => a.iter().map(|x| most(x, id)).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    w.get("selection").and_then(serde_json::Value::as_str).map_or(0, |id| most(doc, id).min(oscairn_layout::SELECTIONS as u64) as usize)
 }
 
 /// The size the check tries a widget at: its `place`'s share of `CHECK_SCREEN`, in the layout's grid.

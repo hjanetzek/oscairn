@@ -30,8 +30,8 @@ mod undo;
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
-    bank_kind, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Waiting, ENCODINGS, GROUP_ROLES,
-    MIDI_MESSAGES,
+    bank_kind, navigation_key, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Navigation,
+    NavigationAction, Waiting, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES,
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{
@@ -40,6 +40,57 @@ pub use parts::{
 };
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+
+/// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionStatus {
+    pub audio_ready: bool,
+    pub audio_device: String,
+    pub midi_inputs: Vec<MidiEndpoint>,
+    pub midi_outputs: Vec<MidiEndpoint>,
+    pub sample_rate: f64,
+    pub buffer_size: u32,
+    pub cpu_load: f64,
+    pub deadline_misses: u64,
+    pub late_blocks: u64,
+    pub silent_blocks: u64,
+    pub bad_output_blocks: u64,
+    pub audio_underruns: u64,
+    pub audio_device_list: u64,
+    pub midi_port_list: u64,
+    pub refused_loads: u64,
+    pub refusal: String,
+    pub graph_event_drops: u64,
+    pub midi_event_drops: u64,
+    pub notices: Vec<String>,
+}
+
+impl Session {
+    /// Session::sessionStatus: current status including controller MIDI drops (`midiEventDrops`).
+    pub fn session_status(&self) -> SessionStatus {
+        SessionStatus {
+            audio_ready: true,
+            audio_device: String::new(),
+            midi_inputs: self.midi_inputs.clone(),
+            midi_outputs: Vec::new(),
+            sample_rate: self.rate,
+            buffer_size: self.frames,
+            cpu_load: 0.0,
+            deadline_misses: 0,
+            late_blocks: 0,
+            silent_blocks: 0,
+            bad_output_blocks: 0,
+            audio_underruns: 0,
+            audio_device_list: 0,
+            midi_port_list: 0,
+            refused_loads: 0,
+            refusal: String::new(),
+            graph_event_drops: 0,
+            midi_event_drops: self.midi_event_drops(),
+            notices: Vec::new(),
+        }
+    }
+}
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource

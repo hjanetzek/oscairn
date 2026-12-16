@@ -23,6 +23,8 @@ pub enum Send {
     Choke { time: u32, id: i32, key: i16 },
     Volume { time: u32, id: i32, key: i16, value: f64 },
     Param { time: u32, id: u32, value: f64 },
+    /// A parameter value in a space other than CLAP_CORE_EVENT_SPACE_ID (ignored by the crate).
+    OtherSpaceParam { time: u32, id: u32, value: f64 },
     Midi { time: u32, data: [u8; 3] },
 }
 
@@ -69,6 +71,24 @@ impl Send {
             Send::Param { time, id, value } => Raw {
                 param: clap_event_param_value {
                     header: header(time, CLAP_EVENT_PARAM_VALUE, std::mem::size_of::<clap_event_param_value>()),
+                    param_id: id,
+                    cookie: null_mut(),
+                    note_id: -1,
+                    port_index: -1,
+                    channel: -1,
+                    key: -1,
+                    value,
+                },
+            },
+            Send::OtherSpaceParam { time, id, value } => Raw {
+                param: clap_event_param_value {
+                    header: clap_event_header {
+                        size: std::mem::size_of::<clap_event_param_value>() as u32,
+                        time,
+                        space_id: 42,
+                        type_: CLAP_EVENT_PARAM_VALUE,
+                        flags: 0,
+                    },
                     param_id: id,
                     cookie: null_mut(),
                     note_id: -1,

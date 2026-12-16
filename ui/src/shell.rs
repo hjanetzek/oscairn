@@ -344,6 +344,30 @@ thread_local! {
     static CURRENT: Cell<usize> = const { Cell::new(0) };
 }
 
+/// The measurement probe (`widget-probe` builds only, never a product's; #734): Part Edit on the first part whose chain
+/// holds plugin `plugin`, its page in the pane, as choosing its tile in the column does; then its page `page` (from 0)
+/// once the page knows its pages. The node, once Part Edit is open on it.
+#[cfg(any(test, feature = "widget-probe"))]
+pub fn probe_edit(plugin: &str, page: Option<i32>) -> Option<u64> {
+    let mut opened = None;
+    with_app(0, |a| {
+        let holds = |node: u64| a.last_graph["nodes"].as_array().into_iter().flatten().any(|n| n["id"].as_u64() == Some(node) && n["plugin"]["id"].as_str() == Some(plugin));
+        if a.screen == Screen::Params && a.edit.chosen().is_some_and(|t| t.node != 0 && holds(t.node)) {
+            if let Some(page) = page {
+                a.on_params(|p| p.show_page(page));
+            }
+            opened = a.edit.chosen().map(|t| t.node);
+            return;
+        }
+        let parts: Vec<u32> = a.last_graph["parts"].as_array().into_iter().flatten().filter_map(|p| p["id"].as_u64()).map(|i| i as u32).collect();
+        let Some((part, tile)) = parts.into_iter().find_map(|part| crate::edit::tiles(&a.last_graph, part).into_iter().find(|t| t.node != 0 && holds(t.node)).map(|t| (part, t))) else { return };
+        a.part_from = Screen::Play;
+        a.edit_open(part);
+        a.edit_open_node(tile.node, &tile.name, Screen::Part);
+    });
+    opened
+}
+
 /// Runs `f` on window `id`'s app, if it is made, and then shows the bar of what the screen's knobs do
 /// (issue #473) as the screen now stands.
 pub(crate) fn with_app(id: usize, f: impl FnOnce(&mut App)) {
@@ -805,8 +829,9 @@ pub fn knobs_again() {
     with_app(0, |_| {})
 }
 
-/// Shows `screen` at once, with whatever state it has: for the tests of what every screen has in common.
-#[cfg(test)]
+/// Shows `screen` at once, with whatever state it has: for the tests of what every screen has in common, and the
+/// measurement probe's `play` (#734).
+#[cfg(any(test, feature = "widget-probe"))]
 pub fn goto(screen: Screen) {
     with_app(0, |a| a.go(screen))
 }

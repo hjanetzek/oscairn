@@ -2280,7 +2280,8 @@ mod tests {
             ("lanes", scene("[]", "[]", lanes)),
         ] {
             std::fs::write(&file, doc).unwrap();
-            session.load_performance(&folder.path.to_string_lossy(), false).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let loaded = session.load_performance(&folder.path.to_string_lossy(), false);
+            assert!(loaded.is_ok(), "{what}: {loaded:?}");
             let s = &session.scenes()[0];
             let held = match what {
                 "off" => s.off.len(),

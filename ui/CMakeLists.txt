@@ -10,6 +10,10 @@ set(ui_features --no-default-features --features $<IF:$<OR:$<BOOL:${OSCAIRN_ROLA
 if(OSCAIRN_UI_WIDGETS)
     list(APPEND ui_features --features widgets)
 endif()
+# A measurement build (#734): the probe that opens screens for frame-time measurements on a device. Never a product's.
+if(OSCAIRN_UI_PROBE)
+    list(APPEND ui_features --features widget-probe)
+endif()
 set(ui_options "")
 # The release and the commit the programs are built with, which the Settings app's About page says (src/settings_keys.rs).
 set(ui_env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_RELEASE=${OSCAIRN_RELEASE}" "OSCAIRN_SOURCE_COMMIT=${OSCAIRN_SOURCE_COMMIT}")
@@ -64,6 +68,9 @@ install(PROGRAMS "${ui_binary}" DESTINATION bin)
 set(ui_test_env "")
 if(TARGET oscairn_engine_host)
     list(APPEND ui_test_env "OSCAIRN_ENGINE=$<TARGET_FILE:oscairn_engine_host>")
+endif()
+if(TARGET oscairn_basic_synth) # a plugin the tests install in a store (src/tests/widget_check.rs)
+    list(APPEND ui_test_env "OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth>")
 endif()
 if(TARGET oscairn_package_sign) # the Rust oscairn-sign (core/control), which packs the app the apps' host installs
     list(APPEND ui_test_env "OSCAIRN_SIGN=${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
