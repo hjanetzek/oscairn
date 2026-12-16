@@ -846,7 +846,7 @@ component Tile inherits Rectangle {
         width: self.side;
         height: self.side;
     }
-    Cursor {
+    if data.cursor || data.editing: Cursor {
         shown: data.cursor;
         editing: data.editing;
     }
