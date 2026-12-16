@@ -9,7 +9,8 @@
 // none until a state is loaded, as the host's asset store is set after a plugin is activated. Each names
 // the library OSCAIRN_SAMPLE_FIXTURE_LIBRARY names when the instance is made, and is optional when
 // OSCAIRN_SAMPLE_FIXTURE_OPTIONAL is set then. With OSCAIRN_SAMPLE_FIXTURE_INPUT set it
-// has an audio input too (its sound unchanged), as an effect that uses assets (a convolution reverb) has.
+// has an audio input too (its sound unchanged), as an effect that uses assets (a convolution reverb) has. With
+// OSCAIRN_SAMPLE_FIXTURE_TONE set when it is made, held notes sound the tone with no content, so a plain instrument plays.
 // Like a Sampler with no sound it is silent until content is loaded: once a state resolved and
 // decoded a sample, a held note sounds a tone; a state naming a sample the store lacks leaves it silent.
 #include <clap/clap.h>
@@ -57,6 +58,7 @@ namespace
         std::string library; // OSCAIRN_SAMPLE_FIXTURE_LIBRARY at init: the library each reference names
         bool optional = false; // OSCAIRN_SAMPLE_FIXTURE_OPTIONAL set at init: each reference optional
         bool ready = false;      // a sample decoded and none failed: held notes sound
+        bool tone = false;       // OSCAIRN_SAMPLE_FIXTURE_TONE: held notes sound without content
         int held = 0;            // note ons without their note off
         uint64_t phase = 0;
         std::unique_ptr<sp_flac_scratch> scratch = std::make_unique<sp_flac_scratch>();
@@ -124,6 +126,7 @@ namespace
                 auto& self = get(p);
                 if(const char* library = std::getenv("OSCAIRN_SAMPLE_FIXTURE_LIBRARY")) self.library = library;
                 self.optional = std::getenv("OSCAIRN_SAMPLE_FIXTURE_OPTIONAL") != nullptr;
+                self.tone = std::getenv("OSCAIRN_SAMPLE_FIXTURE_TONE") != nullptr;
                 if(const char* list = std::getenv("OSCAIRN_SAMPLE_FIXTURE_REFS"); list && *list)
                 {
                     for(std::string rest = list; !rest.empty();) { const auto comma = rest.find(','); self.refs.push_back(rest.substr(0, comma)); rest = comma == std::string::npos ? "" : rest.substr(comma + 1); }
@@ -145,7 +148,7 @@ namespace
                     else if((e->type == CLAP_EVENT_NOTE_OFF || e->type == CLAP_EVENT_NOTE_CHOKE) && self.held > 0) --self.held;
                 }
                 for(uint32_t o = 0; o < b->audio_outputs_count; ++o) for(uint32_t c = 0; c < b->audio_outputs[o].channel_count; ++c) std::memset(b->audio_outputs[o].data32[c], 0, b->frames_count * sizeof(float));
-                if(self.ready && self.held > 0 && b->audio_outputs_count)
+                if((self.ready || self.tone) && self.held > 0 && b->audio_outputs_count)
                     for(uint32_t i = 0; i < b->frames_count; ++i, ++self.phase)
                         for(uint32_t c = 0; c < b->audio_outputs[0].channel_count; ++c) b->audio_outputs[0].data32[c][i] = float(.2 * std::sin(double(self.phase) * 6.283185307179586 * 220 / 48000));
                 return CLAP_PROCESS_CONTINUE;
