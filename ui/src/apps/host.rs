@@ -642,7 +642,7 @@ fn exited(child: &Child) -> bool {
 
 /// What the process uses of the machine's memory now, in bytes (its footprint on macOS, its resident set on Linux), 0
 /// when it cannot be read.
-fn footprint(pid: u32) -> u64 {
+pub(crate) fn footprint(pid: u32) -> u64 {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: plain data, filled by the call for a process of this user's.
