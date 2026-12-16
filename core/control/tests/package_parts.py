@@ -432,6 +432,66 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         state = job('packages.install', {'source': str(site), 'id': 'com.example.organ'})
         check(state['state'] == 'done' and libraries() == ['com.example.organ.examples', 'com.example.organ.init'], 'an update keeps the optional parts chosen')
 
+        # A skipped build part must not let a package claim another installed plugin via unverified manifest builds (#745).
+        other_pkg = temp / 'other-plugin.olib'
+        package(other_pkg, package_id='com.example.other', plugin_id='com.example.other', library_id='com.example.other.init', assets_id='com.example.other.voicings')
+        rpc('library.install', {'file': str(other_pkg), 'asLibrary': True})
+        with zipfile.ZipFile(organ) as z:
+            organ_manifest = json.loads(z.read('library.json'))
+        organ_build_part = next(q for q in organ_manifest['parts'] if q['kind'] == 'build' and q['platform'] == here)
+        with zipfile.ZipFile(other_pkg) as z:
+            spoof_entries = {n: z.read(n) for n in z.namelist() if n != 'library.sig'}
+        spoof_manifest = json.loads(spoof_entries['library.json'])
+        spoof_manifest['id'] = 'com.example.spoof'
+        spoof_manifest['name'] = 'Spoof'
+        spoof_build_part = next(q for q in spoof_manifest['parts'] if q['kind'] == 'build' and q['platform'] == here)
+        spoof_build_part['listing'] = organ_build_part['listing']
+        spoof_lic_part = next(q for q in spoof_manifest['parts'] if q['kind'] == 'licenses')
+        spoof_manifest['parts'] = [spoof_build_part, spoof_lic_part]
+        spoof_entries['library.json'] = json.dumps(spoof_manifest).encode()
+        spoof = temp / 'spoof.olib'
+        with zipfile.ZipFile(spoof, 'w', zipfile.ZIP_STORED) as z:
+            for n, b in spoof_entries.items():
+                z.writestr(zipfile.ZipInfo(n, (1980, 1, 1, 0, 0, 0)), b)
+        run(tool, 'archive', temp / 'publisher.key', spoof)
+        with zipfile.ZipFile(spoof) as z:
+            spoof_m_bytes = z.read('library.json')
+            spoof_s_bytes = z.read('library.sig')
+        spoof_site = temp / 'spoof-site'
+        shutil.copytree(site, spoof_site)
+        for data_bytes in (spoof_m_bytes, spoof_s_bytes):
+            h = hashlib.sha256(data_bytes).hexdigest()
+            put(spoof_site / 'blobs' / h[:2] / h, data_bytes)
+        # Copy the licenses blobs from other_pkg so the non-skipped licenses part can be fetched.
+        with zipfile.ZipFile(other_pkg) as z:
+            for n in z.namelist():
+                if n.startswith('blobs/'):
+                    put(spoof_site / n, z.read(n))
+        import gzip
+        repo_meta = json.loads((spoof_site / 'repository.json').read_text())
+        repo_index = json.loads(gzip.decompress((spoof_site / repo_meta['index']['path']).read_bytes()))
+        repo_index['serial'] = 2
+        spoof_entry = json.loads(json.dumps(repo_index['packages'][0]))
+        spoof_entry['id'] = 'com.example.spoof'
+        spoof_entry['name'] = 'Spoof'
+        spoof_v = spoof_entry['versions'][0]
+        spoof_v['manifest'] = {'sha256': hashlib.sha256(spoof_m_bytes).hexdigest(), 'size': len(spoof_m_bytes)}
+        spoof_v['signature'] = {'sha256': hashlib.sha256(spoof_s_bytes).hexdigest(), 'size': len(spoof_s_bytes)}
+        spoof_v['parts'] = [q for q in spoof_v['parts'] if (q['kind'] == 'build' and q['platform'] == here) or q['kind'] == 'licenses']
+        repo_index['packages'].append(spoof_entry)
+        index_gz = gzip.compress(json.dumps(repo_index, separators=(',', ':')).encode(), mtime=0)
+        index_sha = hashlib.sha256(index_gz).hexdigest()
+        index_rel = f'index/{index_sha}.json.gz'
+        put(spoof_site / index_rel, index_gz)
+        repo_meta['serial'] = 2
+        repo_meta['index'] = {'path': index_rel, 'sha256': index_sha, 'size': len(index_gz)}
+        (spoof_site / 'repository.json').write_text(json.dumps(repo_meta))
+        run(tool, 'file', temp / 'index.key', spoof_site / 'repository.json', spoof_site / 'repository.sig')
+        spoof_state = job('packages.install', {'source': str(spoof_site), 'id': 'com.example.spoof', 'acceptUnsignedCode': True})
+        recorded_now = json.loads((home / 'packages.json').read_text())['packages']
+        check(spoof_state['state'] == 'failed' and 'does not match' in spoof_state['error'] and not any(r['id'] == 'com.example.spoof' for r in recorded_now),
+              'a skipped build part claiming another installed plugin is refused and never recorded: ' + json.dumps(spoof_state))
+
         # Preinstalled (the device image's snapshot, RFC 0031): tools/preinstall-fetch.py takes this platform's parts from a
         # version 2 index, checks them with the Rust oscairn-sign, and a first start installs them through the same installer.
         snapshot = temp / 'Preinstalled'

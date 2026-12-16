@@ -296,12 +296,14 @@ fn with_what(o: &Offer) -> String {
 /// A row's second line (Catalog.cpp `describe`): its state, then its publisher and summary; for what is installed and
 /// withdrawn since, who withdrew it and why, and Update to when there is a newer version.
 pub fn describe(o: &Offer) -> String {
-    let about = format!("{}{}", o.package.publisher, if o.package.summary.is_empty() { String::new() } else { format!("{SEPARATOR}{}", o.package.summary) });
+    let publisher = crate::apps::prompt::clean(&o.package.publisher);
+    let summary = crate::apps::prompt::clean(&o.package.summary);
+    let about = format!("{publisher}{}", if summary.is_empty() { String::new() } else { format!("{SEPARATOR}{summary}") });
     if let (Some(_), Some(w)) = (&o.installed, o.record.withdrawn.as_ref().filter(|w| !w.reason.is_empty())) {
-        return format!("Withdrawn by {}: {}{}", w.repository, w.reason, if o.update { format!("{SEPARATOR}Update to {}", o.version.version) } else { String::new() });
+        return format!("Withdrawn by {}: {}{}", crate::apps::prompt::clean(&w.repository), crate::apps::prompt::clean(&w.reason), if o.update { format!("{SEPARATOR}Update to {}", crate::apps::prompt::clean(&o.version.version)) } else { String::new() });
     }
     if o.update {
-        format!("Update to {}{SEPARATOR}{about}", o.version.version)
+        format!("Update to {}{SEPARATOR}{about}", crate::apps::prompt::clean(&o.version.version))
     } else if o.built_in {
         format!("Built in{SEPARATOR}{about}")
     } else if o.other_build {
@@ -318,13 +320,14 @@ pub fn describe(o: &Offer) -> String {
 /// A row in columns: the name, the version, the publisher, then the state and the summary (what `describe` says in a line).
 /// What has no publisher to say (withdrawn, cannot be installed here) says it all in the last.
 pub fn columns(o: &Offer) -> [String; 4] {
-    let version = o.installed.as_deref().filter(|_| o.installed.is_some()).unwrap_or(&o.version.version).to_string();
+    let title = crate::apps::prompt::clean(o.title());
+    let version = crate::apps::prompt::clean(o.installed.as_deref().filter(|_| o.installed.is_some()).unwrap_or(&o.version.version));
     let withdrawn = o.installed.is_some() && o.record.withdrawn.as_ref().is_some_and(|w| !w.reason.is_empty());
     if withdrawn || !(o.installable || o.installed.is_some()) {
-        return [o.title().to_string(), version, String::new(), describe(o)];
+        return [title, version, String::new(), describe(o)];
     }
     let state = if o.update {
-        format!("Update to {}", o.version.version)
+        format!("Update to {}", crate::apps::prompt::clean(&o.version.version))
     } else if o.built_in {
         "Built in".into()
     } else if o.other_build {
@@ -334,14 +337,15 @@ pub fn columns(o: &Offer) -> [String; 4] {
     } else {
         String::new()
     };
-    let last = [state.as_str(), o.package.summary.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(SEPARATOR);
-    [o.title().to_string(), version, o.package.publisher.clone(), last]
+    let summary = crate::apps::prompt::clean(&o.package.summary);
+    let last = [state.as_str(), summary.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(SEPARATOR);
+    [title, version, crate::apps::prompt::clean(&o.package.publisher), last]
 }
 
 /// "NAME VERSION was withdrawn by REPOSITORY: REASON" for what is installed and withdrawn since, else empty.
 pub fn withdrawn_saying(o: &Offer) -> String {
     match o.record.withdrawn.as_ref().filter(|w| !w.reason.is_empty()) {
-        Some(w) => format!("{} {} was withdrawn by {}: {}", o.title(), o.record.version, w.repository, w.reason),
+        Some(w) => format!("{} {} was withdrawn by {}: {}", crate::apps::prompt::clean(o.title()), crate::apps::prompt::clean(&o.record.version), crate::apps::prompt::clean(&w.repository), crate::apps::prompt::clean(&w.reason)),
         None => String::new(),
     }
 }
@@ -355,12 +359,13 @@ fn bytes(n: u64) -> String {
 pub fn facts(o: &Offer) -> Vec<(String, String)> {
     let v = &o.version;
     let needs: Vec<String> = v.dependencies.iter().map(|(id, least)| format!("{id} {least} or later")).collect();
+    let license = crate::apps::prompt::clean(&o.package.license);
     let mut out: Vec<(String, String)> = vec![
-        ("Summary".into(), o.package.summary.clone()),
-        ("Version".into(), format!("{}{}{}", v.version, if v.channel.is_empty() || v.channel == "stable" { String::new() } else { format!(" ({})", v.channel) }, if v.yanked.is_empty() { String::new() } else { format!(", yanked: {}", v.yanked) })),
-        ("License".into(), if o.package.license.is_empty() { "Not stated".into() } else { o.package.license.clone() }),
-        ("Publisher".into(), format!("{}, key {}", o.package.publisher, fingerprint(&o.package.publisher_key))),
-        ("Repository".into(), o.repository.clone()),
+        ("Summary".into(), crate::apps::prompt::clean(&o.package.summary)),
+        ("Version".into(), format!("{}{}{}", crate::apps::prompt::clean(&v.version), if v.channel.is_empty() || v.channel == "stable" { String::new() } else { format!(" ({})", crate::apps::prompt::clean(&v.channel)) }, if v.yanked.is_empty() { String::new() } else { format!(", yanked: {}", crate::apps::prompt::clean(&v.yanked)) })),
+        ("License".into(), if license.is_empty() { "Not stated".into() } else { license }),
+        ("Publisher".into(), format!("{}, key {}", crate::apps::prompt::clean(&o.package.publisher), fingerprint(&o.package.publisher_key))),
+        ("Repository".into(), crate::apps::prompt::clean(&o.repository)),
         ("Size".into(), format!("{} to download, {} installed", bytes(v.size), bytes(v.installed))),
         ("Needs".into(), if needs.is_empty() { "Nothing else".into() } else { needs.join(", ") }),
     ];
@@ -444,9 +449,10 @@ pub fn code_question(code: &[Signer], repository: &str, publisher: &str, publish
         if c.status != "unknown" && c.status != "unsigned" {
             continue; // trusted, or revoked (never installed)
         }
-        add(&mut all, format!("{} {}", c.name, c.version));
+        let plugin_label = format!("{} {}", crate::apps::prompt::clean(&c.name), crate::apps::prompt::clean(&c.version));
+        add(&mut all, plugin_label.clone());
         if c.status == "unsigned" {
-            add(&mut unsigned, format!("{} {}", c.name, c.version));
+            add(&mut unsigned, plugin_label);
         } else if publisher_key.is_empty() || c.key != publisher_key {
             add(&mut strangers, format!("key {}", fingerprint(&c.key)));
         }
@@ -454,8 +460,10 @@ pub fn code_question(code: &[Signer], repository: &str, publisher: &str, publish
             keys.push((c.public_key.clone(), c.key.clone()));
         }
     }
-    let who = if publisher.is_empty() { "this publisher".to_string() } else { publisher.to_string() };
-    let repository = if repository.is_empty() { "this repository".to_string() } else { repository.to_string() };
+    let publisher = crate::apps::prompt::clean(publisher);
+    let repository = crate::apps::prompt::clean(repository);
+    let who = if publisher.is_empty() { "this publisher".to_string() } else { publisher };
+    let repository = if repository.is_empty() { "this repository".to_string() } else { repository };
     let code_text = format!("The plugin code in this package ({})", all.join(", "));
     let risk = "\n\nA plugin runs as a program on this device, with your access to its files and network. Install it only if you know where it came from.";
     let mut q = CodeQuestion::default();
@@ -811,5 +819,26 @@ mod tests {
         assert_eq!((w.reason.as_str(), w.date.as_str()), ("", ""));
         let w = Withdrawn::from_json(&json!({ "repository": 5, "reason": true, "date": 9 })).unwrap();
         assert_eq!((w.repository.as_str(), w.reason.as_str(), w.date.as_str()), ("", "", ""));
+    }
+
+    #[test]
+    fn catalog_and_code_question_sanitize_control_bidi_and_invisible_characters() {
+        let signer = Signer { status: "unknown".into(), key: "0123456789abcdef".into(), public_key: "pk".into(), name: "Plug\n\u{202E}In\u{E0041}".into(), version: "1.0\u{200B}".into(), ..Default::default() };
+        let q = code_question(&[signer], "Repo\n\u{202E}One", "Pub\t\u{3164}Co", "0123456789abcdef");
+        assert_eq!(q.title, "Trust Pub Co to install plugins?");
+        assert!(q.message.contains("Plug In 1.0"), "{}", q.message);
+        assert!(q.message.contains("Repo One"), "{}", q.message);
+        assert!(!q.message.chars().any(|c| matches!(c, '\u{202E}' | '\u{E0041}' | '\u{200B}' | '\u{3164}')), "{}", q.message);
+
+        let mut o = Offer { package: package("a", "Pack\n\u{202E}Name\u{FE0F}", vec![]), installable: true, ..Default::default() };
+        o.package.publisher = "Pub\u{200B}\nCo".into();
+        o.package.summary = "Line1\n\u{202E}Line2\u{E0041}".into();
+        let cols = columns(&o);
+        assert_eq!(cols[0], "Pack Name");
+        assert_eq!(cols[2], "Pub Co");
+        assert_eq!(cols[3], "Line1 Line2");
+        assert_eq!(describe(&o), format!("Pub Co{SEPARATOR}Line1 Line2"));
+        let f = facts(&o);
+        assert_eq!(f[0].1, "Line1 Line2");
     }
 }

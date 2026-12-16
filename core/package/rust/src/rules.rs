@@ -23,33 +23,42 @@ pub fn plain_id(id: &str) -> bool {
         && b.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
 }
 
+/// Control (`Cc`), format (`Cf`), and default-ignorable/invisible characters that can hide,
+/// reorder, or forge text in names, tokens, or prompts.
+pub fn is_hidden_or_format(c: char) -> bool {
+    let cp = u32::from(c);
+    cp <= 0x1F
+        || (0x7F..=0x9F).contains(&cp)
+        || matches!(
+            cp,
+            0xAD | 0x34F | 0x61C | 0x6DD | 0x70F | 0x8E2 | 0x3164 | 0xFEFF | 0xFFA0 | 0x110BD | 0x110CD
+        )
+        || [
+            (0x600, 0x605),
+            (0x890, 0x891),
+            (0x115F, 0x1160),
+            (0x17B4, 0x17B5),
+            (0x180B, 0x180F),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x206F),
+            (0xFE00, 0xFE0F),
+            (0xFFF9, 0xFFFB),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0000, 0xE007F),
+            (0xE0100, 0xE01EF),
+        ]
+        .iter()
+        .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
 /// A plugin's ID or version, which become words in `oscairn-sign verify`'s lines (#505, #507):
-/// not empty, and no character of Unicode's Cc, Cf or White_Space (Unicode 15.1), which could
-/// split or forge a line. As core/control/src/package.cpp's plainToken.
+/// not empty, and no character of Unicode's Cc, Cf, default-ignorable/invisible or White_Space
+/// (Unicode 15.1), which could split or forge a line. As core/control/src/package.cpp's plainToken.
 pub fn plain_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(|c| {
-            let cp = u32::from(c);
-            let control = cp <= 0x1F || (0x7F..=0x9F).contains(&cp);
-            let space = matches!(cp, 0x20 | 0x85 | 0xA0 | 0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000) || (0x2000..=0x200A).contains(&cp);
-            let format = matches!(cp, 0xAD | 0x61C | 0x6DD | 0x70F | 0x8E2 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001)
-                || [
-                    (0x600, 0x605),
-                    (0x890, 0x891),
-                    (0x200B, 0x200F),
-                    (0x202A, 0x202E),
-                    (0x2060, 0x2064),
-                    (0x2066, 0x206F),
-                    (0xFFF9, 0xFFFB),
-                    (0x13430, 0x1343F),
-                    (0x1BCA0, 0x1BCA3),
-                    (0x1D173, 0x1D17A),
-                    (0xE0020, 0xE007F),
-                ]
-                .iter()
-                .any(|&(lo, hi)| (lo..=hi).contains(&cp));
-            !control && !space && !format
-        })
+    !s.is_empty() && !s.chars().any(|c| is_hidden_or_format(c) || c.is_whitespace())
 }
 
 pub const PLATFORMS: [&str; 5] = ["linux-arm64", "linux-x86_64", "macos-arm64", "macos-x86_64", "windows-x86_64"];

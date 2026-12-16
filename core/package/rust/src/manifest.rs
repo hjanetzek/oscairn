@@ -2,7 +2,7 @@
 //! The manifest, `library.json`, format `oscairn.package` version 4 (RFC 0050, "The manifest"):
 //! its fields and every rule on them that needs nothing but the manifest.
 use crate::json::{Obj, Value};
-use crate::rules::{copyleft, dotted_version, known_platform, license_ref, older_dotted, plain_id, plain_token, safe_path};
+use crate::rules::{copyleft, dotted_version, is_hidden_or_format, known_platform, license_ref, older_dotted, plain_id, plain_token, safe_path};
 use crate::signing::{self, Signature};
 use crate::{is_sha256, refused, Result};
 use std::collections::BTreeSet;
@@ -133,20 +133,7 @@ pub struct Manifest {
 }
 
 fn name_ok(name: &str) -> bool {
-    name.chars().count() <= 128
-        && !name.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                )
-        })
+    name.chars().count() <= 128 && !name.chars().any(|c| is_hidden_or_format(c) || (c != ' ' && c.is_whitespace()))
 }
 
 impl Manifest {
@@ -336,6 +323,9 @@ fn plugin(e: &Value, before: &[Plugin]) -> Result<Plugin> {
     };
     if !matches!(p.format.as_str(), "clap" | "lv2") || !plain_token(&p.id) || p.id.len() > 256 || !plain_token(&p.version) || p.version.len() > 128 {
         return Err(refused("a plugin's format, ID or version is wrong (an ID or version is empty or holds whitespace or a control character)"));
+    }
+    if !name_ok(&p.name) {
+        return Err(refused(format!("a plugin's name is wrong: {}", p.id)));
     }
     if before.iter().any(|q| (&q.format, &q.id, &q.version) == (&p.format, &p.id, &p.version)) {
         return Err(refused(format!("a plugin listed twice: {}", p.id)));
@@ -560,6 +550,9 @@ fn item(e: &Value) -> Result<Item> {
     // `<type folder>/<name>`; the type itself is checked against the part's files when it is read.
     if !plain_id(&item.kind) || !plain_id(&item.id) || !safe_path(&item.path) || item.path.split('/').count() != 2 {
         return Err(refused(format!("an item's kind, ID or path is wrong: {}", item.path)));
+    }
+    if !name_ok(&item.name) {
+        return Err(refused(format!("an item's name is wrong: {}", item.id)));
     }
     Ok(item)
 }

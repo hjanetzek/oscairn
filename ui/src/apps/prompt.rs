@@ -30,14 +30,46 @@ pub const ALONE: [&str; 3] = ["system", "network", "background"];
 /// The engine's words when an install waits for the person's yes (performance.cpp `installParts`).
 pub const WAITS: &str = "confirm what it may do";
 
+/// Format (`Cf`) and default-ignorable/invisible characters that can hide, reorder, or forge text
+/// in names or prompts. Matches `core/package/rust/src/rules.rs::is_hidden_or_format` (excluding
+/// `Cc` controls, which `clean` turns into spaces).
+fn is_hidden_or_format(c: char) -> bool {
+    let cp = u32::from(c);
+    matches!(
+        cp,
+        0xAD | 0x34F | 0x61C | 0x6DD | 0x70F | 0x8E2 | 0x3164 | 0xFEFF | 0xFFA0 | 0x110BD | 0x110CD
+    ) || [
+        (0x600, 0x605),
+        (0x890, 0x891),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0xFE00, 0xFE0F),
+        (0xFFF9, 0xFFFB),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE007F),
+        (0xE0100, 0xE01EF),
+    ]
+    .iter()
+    .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+/// Strips hidden/format characters and flattens control characters and whitespace into single ASCII spaces.
+pub fn clean(text: &str) -> String {
+    let flat: String = text.chars().filter(|c| !is_hidden_or_format(*c)).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
+    flat.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Text from a package as the prompt shows it: a name is not under the app's signature and may hold anything. Line breaks
 /// and other control characters become spaces, the characters that reorder or hide text (bidi overrides and isolates,
-/// zero-width marks) go, runs of spaces are one, and past `max` characters it is cut with an ellipsis.
+/// zero-width marks, format/invisible ranges) go, runs of spaces are one, and past `max` characters it is cut with an ellipsis.
 pub fn shown(text: &str, max: usize) -> String {
-    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}');
-    let flat: String = text.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
-    let words: Vec<&str> = flat.split(' ').filter(|w| !w.is_empty()).collect();
-    let one = words.join(" ");
+    let one = clean(text);
     if one.chars().count() <= max {
         return one;
     }
@@ -280,6 +312,11 @@ mod tests {
     fn names_are_flattened_stripped_of_hidden_characters_and_cut() {
         assert_eq!(shown("Gig\n\n\nFree\tSynth\r\u{7}", 40), "Gig Free Synth", "control characters are spaces, runs one");
         assert_eq!(shown("\u{202E}gnp.exe\u{202C} Gig\u{200B}\u{2066}x\u{2069}\u{FEFF}", 40), "gnp.exe Gigx", "bidi overrides, isolates and zero-width marks go");
+        assert_eq!(
+            shown("Gig\u{E0041}\u{FE0F}\u{E0100}\u{034F}\u{3164}\u{115F}\u{FFA0}\u{17B4}\u{180B}\u{0600}\u{13430}\u{1D173}x", 40),
+            "Gigx",
+            "tag characters, variation selectors, Hangul fillers, CGJ and other Cf/invisible characters go"
+        );
         assert_eq!(shown(&"long ".repeat(40), 12), "long long l…", "cut at the limit, with an ellipsis");
         assert_eq!(shown("é章🎹", 3), "é章🎹", "characters, not bytes");
         // On the page: the name flattened in the title and message, the key's name too, the ID shown beside the name.
