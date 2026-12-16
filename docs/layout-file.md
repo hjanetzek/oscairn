@@ -347,20 +347,21 @@ the JSON path and the problem, when:
 - a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, or a `detail` points to
   a `from` that is no table on the page;
 - an `image` lacks a nonempty `source`;
-- any object has a field the format does not define for it;
+- any object has a field the format does not define for it, or gives a key twice;
 - a `place` is not whole cells, has a `w` or `h` below one, or does not fit `screen.grid`;
 - a `visible` rule names a table the page lacks, or a row the table does not have.
 
 Each `widget` of a valid file is then compiled and tried by the widget check, the UI's own runtime run as
-`oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of data on Linux,
+`oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of memory,
 its stderr kept). It refuses, with a `FAIL:` naming the layout file, the element's JSON path, the widget file and the
 component:
 
 - a widget file (or a file it imports) over 16 KiB, a file outside its `widgets/` folder, a link, or one that does
   not compile or does not export `component`;
-- one that registers a font, runs a `Timer`, opens a popup, a menu or a URL, has a `TextInput`, a `FocusScope` or
-  drag and drop, takes the keyboard's focus, grows an array, or draws an image from a URL, from outside its folder,
-  over 2 MiB, or not a PNG or JPEG of at most 2048 by 2048 pixels (read from its header);
+- one made of an element or calling a function that is not on the allow list
+  ([the widgets guide](layout-widgets.md#what-a-widget-may-be-made-of): no timer, popup, text input, focus, drag and
+  drop, std-widgets' elements, fonts, URLs, endless animations), or that draws an image from a URL, from outside its
+  folder, over 2 MiB, or not a PNG or JPEG of at most 2048 by 2048 pixels (read from its header);
 - one that can make more than 1,000 elements, repeated ones counted through every level, or repeats over a count
   not written in the file;
 - one whose focus stops (`stops`) are more than 64, outside its rectangle, unlabeled, of a kind other than `value`

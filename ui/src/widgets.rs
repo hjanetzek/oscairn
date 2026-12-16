@@ -195,10 +195,10 @@ pub const ALLOWED_ELEMENTS: [(&str, &[&str]); 10] = [
     ("Path", &["Path"]),
     ("TouchArea", &["TouchArea"]),
     ("the layouts (HorizontalLayout, VerticalLayout, GridLayout) and elements of the widget's own", &["Empty"]),
-    ("clip", &["Clip"]),
-    ("opacity", &["Opacity"]),
-    ("drop-shadow", &["BoxShadow"]),
-    ("transform", &["Transform"]),
+    ("the clip property", &["Clip"]),
+    ("the opacity property", &["Opacity"]),
+    ("the drop-shadow properties", &["BoxShadow"]),
+    ("the transform properties (rotation, scale)", &["Transform"]),
 ];
 
 /// The built-in functions a widget may call (the compiler's names): math, colors, strings, reading arrays, the sizes and
