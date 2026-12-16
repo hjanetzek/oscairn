@@ -1099,7 +1099,7 @@ impl Session {
         let Some(bound) = self.controller.bindings.get(&source).cloned() else { return };
         let reach = Reach { graph: &self.graph, playing: self.shared.status_playing.load(SeqCst) };
         let shared = &self.shared;
-        let panic = || shared.panic.store(true, Release); // shortcut: the queue overflow's release; no allOff or ring-out yet
+        let panic = || super::all_notes_off(shared);
         let c = &mut self.controller;
         for (device, port) in &bound {
             let actions = {
