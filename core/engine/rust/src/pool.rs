@@ -1297,7 +1297,7 @@ impl PreparedInstrument {
         // Adopt pending plan if there is room in the retired queue.
         let head = self.retired_head.load(Relaxed);
         let tail = self.retired_tail.load(Acquire);
-        if head - tail < RETIRED_CAPACITY {
+        if head.wrapping_sub(tail) < RETIRED_CAPACITY {
             let next = self.pending.swap(null_mut(), AcqRel);
             if !next.is_null() {
                 self.retired[head % RETIRED_CAPACITY].store(a.current, Relaxed);

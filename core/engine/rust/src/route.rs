@@ -570,7 +570,7 @@ impl NoteRoute {
         match kind {
             NOTE_ON if e.size() == NOTE_SIZE => {
                 let (note_id, port, channel, key) = e.address(NOTE_ID);
-                if port < 0 || port >= 16 || port as u32 >= self.ports {
+                if !(0..16).contains(&port) || port as u32 >= self.ports {
                     return emit(&e);
                 }
                 let time = e.time();
