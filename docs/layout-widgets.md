@@ -1,0 +1,285 @@
+# Writing a widget
+
+A plugin's layout file ([layout-file.md](layout-file.md)) draws its parameters with the host's controls and views. When
+a picture is the plugin's identity (a vowel space, a wavetable's frames, an envelope with handles of its own), the
+plugin can ship a **widget**: a [Slint](https://slint.dev) file the host compiles and draws inside its own page, themed,
+reachable by the dial and the knobs, on a desktop and on a device alike ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md)).
+The widget is data the host interprets, never code it runs: it reads only its own folder, sees only the parameters it
+binds, and a widget that breaks a rule costs at most its own rectangle, which the host fills with its fallback.
+
+Reach for a vocabulary element first (`knob`, `range`, a `view`): those follow every host feature for free. Write a
+widget when none of them draws what the plugin is. A whole custom editor is the plugin's own window, a separate
+program ([RFC 0048](rfcs/0048-plugin-sdk.md#1-how-a-plugins-ui-runs-on-a-device)).
+
+## Where the files go
+
+```
+Layouts/
+  sine.json                 a layout file, "version": 2
+  widgets/
+    envelope.slint          a widget file
+    images/knob.png         its images, if any
+```
+
+`Layouts/widgets/` serves the plain layouts; a bundle of several plugins gives each its own
+`Layouts/<plugin id>/widgets/` beside `Layouts/<plugin id>/*.json`. A widget reads only files in that folder: its
+imports and its images. The files ship in the plugin's build, so they move with its version.
+
+## The element
+
+```json
+{ "element": "widget",
+  "label": "Envelope",
+  "source": "widgets/envelope.slint",
+  "component": "Envelope",
+  "api": 1,
+  "parameters": [
+    { "module": "Envelope", "field": "attack", "index": 0 },
+    { "module": "Envelope", "field": "release", "index": 0 } ],
+  "fallback": { "element": "view", "name": "envelope" },
+  "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }
+```
+
+`parameters` binds the widget's `values[0]`, `values[1]`... in order (at most 64). `fallback` is one control, a
+`label` or a `view`: the host draws it wherever the widget cannot be drawn (a host built without widgets, one that does
+not support `api`, a widget refused by the check or by a limit while drawn), so a widget never leaves a hole. Make it
+a fallback that still lets the person play the sound. The full format: [layout-file.md](layout-file.md#widgets).
+
+## The contract (widget API 1)
+
+A widget file imports the host's library and exports one component that inherits `OscairnWidget`:
+
+```slint
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Envelope inherits OscairnWidget { ... }
+```
+
+Declare in your component each name of the contract you use (`in property <[float]> values;`,
+`callback set(int, float);`): only a component's own declarations are public, and the host sets and handles only what
+the widget declares.
+
+### In
+
+What the host sets; the widget only reads them.
+
+| Property | Type | What |
+| --- | --- | --- |
+| `values` | `[float]` | each bound parameter's value, normalized 0 to 1, in `parameters` order |
+| `texts` | `[string]` | each one's value text, as the plugin writes it |
+| `steps` | `[int]` | each one's step count (0: continuous), so a widget can snap |
+| `waiting` | `[float]` | where a physical control that has not picked the value up sits (0 to 1), or -1 |
+| `data` | `[[float]]` | each of the element's `data` feeds; empty until the host feeds them (#626) |
+| `focused` | `int` | the focus stop the cursor is on, or -1 |
+
+The widget's `width` and `height` are the rectangle the host gives it: draw relative to them.
+
+### Out
+
+What the widget calls; the host acts on it.
+
+| Callback | What the host does |
+| --- | --- |
+| `set(int, float)` | sets bound parameter `index` to the normalized value, as a control's drag does (undo, automation) |
+| `begin(int)` | begins a gesture on bound parameter `index`: call it when a drag starts |
+| `end(int)` | ends that gesture: call it when the drag ends or is cancelled |
+| `select(int)` | moves the cursor to a focus stop (a touch on a handle) |
+
+The host takes `set`, `begin` and `select` only while the person is touching one of the widget's `TouchArea`s or while
+the host is calling `adjust` or `activate`: a widget never changes a parameter on its own. A value that is not a finite
+number is dropped, and a read-only parameter is never set.
+
+### Called by the host
+
+| Callback | When |
+| --- | --- |
+| `adjust(int, float)` | a knob turned on an `adjust` stop: the stop, and the steps turned |
+| `activate(int)` | a press (ENTER, the dial's push) on a stop |
+
+### Focus stops
+
+Without touch, the dial and the left screen knob move the cursor through the page and, inside a widget, through its
+**stops**, in the order the widget lists them; the right screen knob changes the stop's value. A widget lists them in
+`out property <[Stop]> stops`; the host draws the cursor around each (a widget draws no cursor of its own, but may
+highlight `focused`) and makes each an accessible node named by its label.
+
+| Field | Type | What |
+| --- | --- | --- |
+| `x` | `float` | the stop's left edge, a fraction of the widget's width (0 to 1) |
+| `y` | `float` | its top edge, a fraction of the height |
+| `w` | `float` | its width, a fraction of the widget's width |
+| `h` | `float` | its height, a fraction of the height |
+| `label` | `string` | its name, required: the top bar and a screen reader say it |
+| `kind` | `string` | `"value"`: the host steps bound parameter `index` itself; `"adjust"`: the host calls `adjust` |
+| `index` | `int` | the bound parameter it names |
+
+A widget that lists none is one stop, its whole rectangle, on its first parameter. A parameter no stop reaches is
+reached only on the generated editor; the check warns.
+
+### Theme
+
+`Theme` is a global the host keeps current with its theme and the device's density. Use it for every color and size
+that should follow the theme, and the widget looks right on every theme and screen without work of its own.
+
+| Name | Type |
+| --- | --- |
+| `background` | `color` |
+| `surface` | `color` |
+| `raised` | `color` |
+| `border` | `color` |
+| `ink` | `color` |
+| `muted` | `color` |
+| `accent` | `color` |
+| `on-accent` | `color` |
+| `focus` | `color` |
+| `positive` | `color` |
+| `danger` | `color` |
+| `operators` | `[color]` |
+| `stroke` | `length` |
+| `hair` | `length` |
+| `radius` | `length` |
+| `small` | `length` |
+| `body` | `length` |
+| `title` | `length` |
+| `gap` | `length` |
+| `pad` | `length` |
+| `font-scale` | `float` |
+| `spacing` | `float` |
+| `dark` | `bool` |
+
+## Limits
+
+The check refuses a widget past any of these, and the host draws its fallback.
+
+| Limit | At most |
+| --- | --- |
+| Bytes in a widget file, and in each file it imports | 16384 |
+| Widget files in a `widgets/` folder | 32 |
+| Bytes of other files (images) in a `widgets/` folder | 2097152 |
+| Bytes in one image | 2097152 |
+| Pixels in one image (PNG or JPEG, read from its header) | 4194304 |
+| Elements a widget can make, repeated ones counted through every level | 1000 |
+| Bound parameters | 64 |
+| Focus stops | 64 |
+| Milliseconds for a frame at the widget's size | 33 |
+| Widgets on one page | 8 |
+
+And a widget may not: register a font, run a `Timer`, open a popup, a menu or a URL, have a `TextInput`, a `FocusScope`,
+a `DragArea` or a `DropArea`, take the keyboard's focus, grow an array (`push`, `insert`), draw an image from a URL or
+from outside its folder, link out of its folder, or repeat over a count not written in the file (`for i in 10` is
+counted; `for i in some-property` is not, and is refused). Repeat over the contract's arrays (`for v in root.values`) or
+over arrays the file writes.
+
+## Testing a widget
+
+- **The check.** Build the UI with widgets (the default: `cmake -S . -B build -DOSCAIRN_UI=ON`, then
+  `ninja -C build oscairn_ui`) and run `build/ui-cargo/release/oscairn-ui --check-widgets Layouts/sine.json`: one line for
+  each widget, `ok:`, `FAIL:` with the reason, or `warning:`. It compiles the widget with the host's own loader, checks
+  what it compiled to, and draws it with every input the host gives it (each value changing, long value texts, the
+  cursor on each stop), at its place's share of a 1280 by 720 screen.
+- **The plugin check.** `oscairn-plugin-check <plugin> <id> synth|effect` runs the same check on every layout with a
+  widget, in a child process, and refuses the plugin when a widget fails ([layout-file.md](layout-file.md#what-the-check-refuses)).
+- **On the desktop.** Open the plugin in a part and its editor (Part Edit): the widget draws in place of its fallback a
+  moment after the page opens (it is compiled when the shell is idle, never as the page opens). If it shows its
+  fallback, the page says why under the controls.
+- **At install.** When a package installs, the host checks its widgets once and says which it refused; those show
+  their fallback.
+
+## Checklist
+
+- Every bound parameter is reachable from a stop, and every stop has a label.
+- Colors and sizes come from `Theme` (a fixed picture, such as a wood panel, may use its own).
+- Meaning is not carried by color alone: a selected handle is larger or outlined, not only brighter.
+- A drag calls `begin`, then `set`, then `end`, also when it is cancelled.
+- The fallback lets the person play the sound without the widget.
+- The widget draws sensibly at any size: Part Edit's pane, a full page, a desktop window.
+
+## The example
+
+The SDK's example instrument (`sdk/rust/examples/sine/`) ships this widget, an attack and release editor bound to its
+envelope's two parameters, with an `envelope` view as its fallback; the check and the tests load it.
+
+```slint
+// SPDX-License-Identifier: MIT
+// The example widget of the widgets guide (docs/layout-widgets.md): a small envelope editor. Bound, in the layout's
+// order: values[0] the attack, values[1] the release. The attack rises across the left half and the release falls
+// across the right half; a handle on each is dragged sideways, and each half is a focus stop, so the dial and the knobs
+// reach both without touch.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+
+export component Envelope inherits OscairnWidget {
+    // The contract's names this widget uses, declared here (only a widget's own declarations are public).
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.5, h: 1, label: "Attack", kind: "value", index: 0 },
+        { x: 0.5, y: 0, w: 0.5, h: 1, label: "Release", kind: "value", index: 1 },
+    ];
+    callback select(int);
+    callback begin(int);
+    callback set(int, float);
+    callback end(int);
+
+    property <length> half: root.width / 2;
+    property <length> inset: Theme.pad;
+    property <length> span: root.half - 2 * root.inset;
+    property <length> top: Theme.pad + Theme.small;
+    property <length> bottom: root.height - Theme.pad;
+    // The peak's x, and where the release ends.
+    property <length> peak: root.inset + root.values[0] * root.span;
+    property <length> stop: root.half + root.inset + root.values[1] * root.span;
+
+    Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    Path {
+        stroke: Theme.accent;
+        stroke-width: Theme.stroke;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: root.inset / 1px; y: root.bottom / 1px; }
+        LineTo { x: root.peak / 1px; y: root.top / 1px; }
+        LineTo { x: root.half / 1px; y: root.top / 1px; }
+        LineTo { x: root.stop / 1px; y: root.bottom / 1px; }
+    }
+    // The handles: a touch takes the cursor to its stop, and a drag sets the value in one gesture.
+    for h[i] in [{ x: root.peak, y: root.top }, { x: root.stop, y: root.bottom }]: Rectangle {
+        x: h.x - 8px;
+        y: h.y - 8px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        // The focused handle is larger as well as brighter: meaning not carried by color alone.
+        border-width: i == root.focused ? 3px : 0px;
+        border-color: Theme.ink;
+        background: i == root.focused ? Theme.accent : Theme.muted;
+        TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.select(i);
+                    root.begin(i);
+                } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                    root.end(i);
+                }
+            }
+            moved => {
+                root.set(i, max(0, min(1, root.values[i] + (self.mouse-x - self.pressed-x) / root.span)));
+            }
+        }
+    }
+    Text {
+        x: Theme.pad;
+        y: Theme.gap;
+        color: Theme.ink;
+        font-size: Theme.small;
+        text: root.focused >= 0 && root.focused < root.texts.length ? root.texts[root.focused] : "";
+    }
+}
+```
+
+## Versions
+
+`api` is the widget API version the widget was written for; the host draws the versions it supports (1 now) and the
+fallback for any other. A widget keeps importing the library of its version (`@oscairn/widget-1.slint`). The host pins
+its Slint version and checks every installed widget again when its own build changes. A widget several plugins want can
+become part of the host's vocabulary ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget)).
+
+Not yet: data feeds from the plugin (#626), widgets in the DAW plugin and in a plugin's own desktop window (#627).
