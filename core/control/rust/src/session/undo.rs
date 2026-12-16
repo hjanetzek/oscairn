@@ -485,7 +485,7 @@ impl Session {
         }
         if from.unlinked != to.unlinked {
             self.physical.unlinked.clone_from(&to.unlinked);
-            self.controller.set_unlinked();
+            self.controller.set_unlinked(&self.physical.unlinked);
         }
         if from.momentary != to.momentary {
             self.physical.momentary.clone_from(&to.momentary);

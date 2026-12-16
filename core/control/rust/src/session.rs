@@ -28,8 +28,10 @@ mod performance;
 mod scenes;
 mod undo;
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
+pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
-    bank_kind, ControlGroup, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Waiting, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES,
+    bank_kind, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Waiting, ENCODINGS, GROUP_ROLES,
+    MIDI_MESSAGES,
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{
@@ -1229,6 +1231,21 @@ impl Session {
             return Err("invalid controller, value or channel".into());
         }
         Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), BUILT_IN_SOURCE))
+    }
+
+    /// Session::pitchBend: a 14-bit pitch bend from the built-in source.
+    pub fn pitch_bend(&mut self, value: i32, channel: i32) -> Result<bool, String> {
+        if !(0..=16383).contains(&value) || !(0..=15).contains(&channel) {
+            return Err("invalid pitch bend or channel".into());
+        }
+        Ok(self.enqueue(&Event::midi(0xe0 | channel as u8, (value & 0x7f) as u8, (value >> 7) as u8, 0), BUILT_IN_SOURCE))
+    }
+    /// Session::channelPressure: channel pressure from the built-in source.
+    pub fn channel_pressure(&mut self, value: i32, channel: i32) -> Result<bool, String> {
+        if !(0..=127).contains(&value) || !(0..=15).contains(&channel) {
+            return Err("invalid pressure or channel".into());
+        }
+        Ok(self.enqueue(&Event::midi(0xd0 | channel as u8, value as u8, 0, 0), BUILT_IN_SOURCE))
     }
 
     /// RFC 0016's node roles (parts.h's nodeRoles): one or none per node; the converter sets it, the musician may

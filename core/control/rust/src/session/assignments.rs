@@ -739,7 +739,7 @@ impl Session {
             }
             _ => return Ok(()),
         }
-        self.controller.set_unlinked();
+        self.controller.set_unlinked(&self.physical.unlinked);
         Ok(())
     }
 
@@ -860,7 +860,7 @@ impl Session {
         self.physical.assignments.retain(|o| o.control != control);
         if let Some(at) = self.physical.unlinked.iter().position(|c| c == control) {
             self.physical.unlinked.remove(at);
-            self.controller.set_unlinked();
+            self.controller.set_unlinked(&self.physical.unlinked);
         }
         if press_control(control) {
             self.latch(control, true)?;

@@ -9,8 +9,10 @@
 //! the start of service(), or when a host wakes it) against the same snapshot, then applies the moves as the C++'s
 //! service() does.
 //!
-//! shortcut: no panel controls yet (ControllerInput::control and played: links, holding, sprung inputs, a control's
-//! standard function, navigation), so set_unlinked() has nothing to refresh; they come with the panel input.
+//! A panel's controls (a wheel, the lever, pedals) are played by identity (Session::controller_control): links, holding,
+//! sprung inputs and a control's standard function, from the built-in source.
+//!
+//! shortcut: no navigation (ControllerInput::control with a Navigation) and no ignored inputs from a host profile yet.
 
 use super::assignments::{resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
@@ -158,16 +160,36 @@ pub struct ControllerPort {
 /// ControlInput: a control's input without MIDI (a position, Absolute, 0 to 1, picked up; a change, Relative, in the same
 /// units; or a switch, 1 pressed and 0 released). The MIDI messages become these.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum InputKind {
+pub enum InputKind {
     Absolute,
     Relative,
     Switch,
 }
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ControlInput {
-    kind: InputKind,
-    value: f64,
+pub struct ControlInput {
+    pub kind: InputKind,
+    pub value: f64,
 }
+
+/// bendOf: a position, 0 to 1, as a 14-bit pitch bend.
+fn bend_of(v: f64) -> i32 {
+    ((v.clamp(0.0, 1.0) * 16383.0).round() as i32).clamp(0, 16383)
+}
+/// conditioned: a sprung input's position with a dead zone of 1% of its throw (to either side of its rest) about the
+/// rest position, the rest scaled to reach both ends: a panel's lever reads 512 of 1023 at rest, not 511.5, and its
+/// spring never lands on one value, so what the spring returns to is exactly the rest.
+fn conditioned(x: f64, rest: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let span = if x >= rest { 1.0 - rest } else { rest };
+    let (zone, distance) = (0.01 * span, (x - rest).abs());
+    if span <= 0.0 || distance <= zone {
+        return rest;
+    }
+    rest + ((distance - zone) / (span - zone) * span).copysign(x - rest)
+}
+/// The standard controllers a panel control's function sends from the built-in source (ControllerInput::played).
+const FUNCTION_CONTROLLERS: [(&str, i32); 8] =
+    [("modulation", 1), ("breath", 2), ("foot", 4), ("expression", 11), ("sustain", 64), ("portamento", 65), ("sostenuto", 66), ("soft", 67)];
 
 /// Control::Waiting: a target an absolute control plays now that it has not picked up, and where the control sits.
 #[derive(Clone, Debug, PartialEq)]
@@ -523,6 +545,24 @@ impl ControllerMapping {
         self.play(r, group.midi.latch, input, s, value, group.jump)
     }
 
+    /// ControllerMapping::handle for a control by identity (a panel's): what it plays at `input`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_control(
+        &mut self,
+        s: &AssignmentSource,
+        groups: &[ControlGroup],
+        part: u32,
+        positions: &[u32],
+        control: &str,
+        input: ControlInput,
+        value: &dyn Fn(&Assignment) -> f64,
+    ) -> Vec<Action> {
+        let resolved = resolve_controls(s, groups, part, positions);
+        let Some(r) = resolved.iter().find(|c| c.control == control) else { return Vec::new() };
+        let jump = groups.get(r.group).is_some_and(|g| g.jump);
+        self.play(r, false, input, s, value, jump)
+    }
+
     /// ControllerMapping::latest: each continuous target (a parameter, control or part level) once, at its last value
     /// where that came; mutes and scenes keep every action, in order.
     fn latest(actions: Vec<Action>) -> Vec<Action> {
@@ -717,6 +757,14 @@ pub(super) struct ControllerInput {
     inputs: Vec<MidiEndpoint>,
     live_seen: Option<LiveValues>,
     pub(super) midi: Arc<MidiQueue>,
+    // Panel controls (ControllerInput::control): each one's link (the logical control it follows, and its rest, NaN when
+    // unsprung), the Performance's unlinked ones, and by logical control the value held and the input holding it.
+    links: BTreeMap<String, (String, f64)>,
+    unlinked: BTreeSet<String>,
+    holding: BTreeMap<String, (f64, String)>,
+    // The app's groups and ports (controllers.set), and the host profile's, after them.
+    own: (Vec<ControlGroup>, Vec<ControllerPort>),
+    host: (Vec<ControlGroup>, Vec<ControllerPort>),
 }
 impl Default for ControllerInput {
     fn default() -> Self {
@@ -756,6 +804,11 @@ impl Default for ControllerInput {
             inputs: Vec::new(),
             live_seen: None,
             midi: Arc::new(MidiQueue::new()),
+            links: BTreeMap::new(),
+            unlinked: BTreeSet::new(),
+            holding: BTreeMap::new(),
+            own: Default::default(),
+            host: Default::default(),
         }
     }
 }
@@ -787,6 +840,12 @@ impl ControllerInput {
     fn set(&mut self, groups: Vec<ControlGroup>, ports: Vec<ControllerPort>) {
         self.positions = vec![0; groups.len()];
         (self.groups, self.ports) = (groups, ports);
+        self.holding.clear();
+        self.links = resolve_controls(&AssignmentSource::default(), &self.groups, 0, &[])
+            .into_iter()
+            .filter(|r| !r.follows.is_empty() || !r.rest.is_nan())
+            .map(|r| (r.control, (r.follows, r.rest)))
+            .collect();
         self.mapping = ControllerMapping::default();
         self.compiled = None;
     }
@@ -795,8 +854,11 @@ impl ControllerInput {
     pub(super) fn invalidate(&mut self) {
         self.compiled = None;
     }
-    /// ControllerInput::setUnlinked. shortcut: no panel input yet, so no links or holding to refresh.
-    pub(super) fn set_unlinked(&mut self) {}
+    /// ControllerInput::setUnlinked: the Performance's unlinked controls; what each held starts afresh.
+    pub(super) fn set_unlinked(&mut self, unlinked: &[String]) {
+        self.unlinked = unlinked.iter().cloned().collect();
+        self.holding.clear();
+    }
 
     /// ControllerInput::view.
     fn view(&mut self, view: ControlView) -> Result<(), String> {
@@ -1122,9 +1184,21 @@ impl Session {
         if groups.len() > 64 || ports.len() > 64 {
             return Err("at most 64 control groups and 64 ports".to_owned());
         }
-        // setHostControllers with no host groups, ports or ignored inputs. shortcut: no host profile yet.
+        self.controller.own = (groups, ports);
+        let host = self.controller.host.clone();
+        self.set_host_controllers(host.0, host.1)
+    }
+
+    /// Session::setHostControllers: the host profile's own groups (a panel's wheels, lever, pedals, with jump, follows
+    /// and rest, which only a profile gives) and ports, after the app's.
+    // shortcut: no ignored inputs yet (applyIgnored).
+    pub fn set_host_controllers(&mut self, groups: Vec<ControlGroup>, ports: Vec<ControllerPort>) -> Result<(), String> {
+        self.controller.host = (groups, ports);
+        let (mut all_groups, mut all_ports) = self.controller.own.clone();
+        all_groups.extend(self.controller.host.0.iter().cloned());
+        all_ports.extend(self.controller.host.1.iter().cloned());
         let heard: Vec<_> = self.parts.iter().map(|p| self.input_for(p, &self.physical.assignments)).collect();
-        self.controller.set(groups, ports);
+        self.controller.set(all_groups, all_ports);
         // Which controllers a Sound's assignment replaces follows the groups' functions.
         let changed = self.parts.iter().zip(&heard).any(|(p, h)| self.input_for(p, &self.physical.assignments) != *h);
         if changed {
@@ -1214,6 +1288,108 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// ControllerInput::control: a panel's control by identity. An input with a rest position (sprung) is conditioned about
+    /// it. An extra input that follows a logical control (a lever's axis, `follows`) while the Performance leaves it
+    /// linked drives that control, with the control's own input (a wheel) when it has one: the one holding the value is
+    /// the latest to move, except that a sprung input takes over only when its position reaches or crosses the value,
+    /// measured from its rest (so it does not drag back a value another input was left at), and then follows it, back to
+    /// its rest when released; an input that stays where it is left takes over at once. A control alone is played as it
+    /// came. Whether it played something.
+    // shortcut: on the control thread (the C++ plays it on the host's panel thread, under the controller input's lock);
+    // a host's panel thread hands its controls over as the MIDI threads do (MidiQueue) once a Rust host has a panel.
+    pub fn controller_control(&mut self, control: &str, mut input: ControlInput) -> bool {
+        let c = &mut self.controller;
+        let own = c.links.get(control).cloned();
+        let declared = own.is_some(); // it follows a control or has a rest position: a lever or wheel
+        let linked = own.as_ref().is_some_and(|(follows, _)| !follows.is_empty()) && !c.unlinked.contains(control);
+        let logical = match &own {
+            Some((follows, _)) if linked => follows.clone(),
+            _ => control.to_owned(),
+        };
+        let rest = own.as_ref().map_or(f64::NAN, |o| o.1);
+        if input.kind == InputKind::Absolute && !rest.is_nan() {
+            input.value = conditioned(input.value, rest);
+        }
+        let shared = linked || c.links.iter().any(|(k, (follows, _))| follows == control && !c.unlinked.contains(k));
+        if shared && input.kind == InputKind::Absolute {
+            let held = c.holding.entry(logical.clone()).or_insert((f64::NAN, String::new()));
+            let mut takes = held.0.is_nan() || held.1 == control || rest.is_nan();
+            if !takes {
+                let v = held.0;
+                takes = (v - rest).abs() < 1e-9 || if v >= rest { input.value >= v } else { input.value <= v };
+            }
+            if !takes {
+                control.clone_into(&mut c.touched);
+                return false;
+            }
+            *held = (input.value, control.to_owned());
+        }
+        let played = self.played_control(&logical, input, control);
+        if !played && declared {
+            // A lever or wheel that plays nothing is still the control moved last, for learn and for a client to see
+            // which one it is.
+            control.clone_into(&mut self.controller.touched);
+        }
+        played
+    }
+
+    /// ControllerInput::played: what the control is assigned plays; a panel control with a standard controller's
+    /// function (a hold jack: sustain; the lever: pitchBend, modulation) sends that controller to the parts from the
+    /// built-in source, as a MIDI controller's own message reaches them, unless the Performance has reassigned the
+    /// control itself. A Sound's own assignment of the control drives its target as well.
+    fn played_control(&mut self, control: &str, input: ControlInput, physical: &str) -> bool {
+        let (mut played, mut mapped) = (false, false);
+        let (mut controller, mut function) = (-1, String::new());
+        // input.controls off: the assignable control plays nothing; the standard function below still reaches the parts.
+        if self.input_controls() {
+            let reach = Reach { graph: &self.graph, playing: self.shared.status_playing.load(SeqCst) };
+            let shared = &self.shared;
+            let panic = || super::all_notes_off(shared);
+            let c = &mut self.controller;
+            let actions = {
+                let ControllerInput { mapping, source, groups, part, positions, values, macros, scene, .. } = &mut *c;
+                let value = |a: &Assignment| value_of(values, macros, *scene, a);
+                mapping.handle_control(source, groups, *part, positions, control, input, &value)
+            };
+            for action in actions {
+                // An error stops the control, as the C++'s exception does; what it played so far stays.
+                if c.play(&reach, &panic, action).is_err() {
+                    break;
+                }
+                (played, mapped) = (true, true);
+            }
+        }
+        let c = &self.controller;
+        for r in resolve_controls(&c.source, &c.groups, c.part, &c.positions) {
+            if r.control == control && (r.target.kind == AssignmentKind::None || r.passes) {
+                if let Some(&(_, n)) = FUNCTION_CONTROLLERS.iter().find(|f| f.0 == r.function) {
+                    controller = n;
+                } else if r.function == "pitchBend" || r.function == "aftertouch" {
+                    function = r.function;
+                }
+            }
+        }
+        if !function.is_empty() {
+            let v = input.value.clamp(0.0, 1.0);
+            let sent = if function == "pitchBend" { self.pitch_bend(bend_of(v), 0) } else { self.channel_pressure((v * 127.0).round() as i32, 0) };
+            played = sent.unwrap_or(played);
+        }
+        if controller >= 0 {
+            let v = if input.kind == InputKind::Switch { f64::from(u8::from(input.value >= 0.5)) } else { input.value.clamp(0.0, 1.0) };
+            played = self.controller(controller, (v * 127.0).round() as i32, 0).unwrap_or(played);
+        }
+        if played {
+            // Counted as any played control is: the control moved last (by the input's own identity, a lever's axis not
+            // the control it drove), and the moves so far.
+            let c = &mut self.controller;
+            physical.clone_into(&mut c.touched);
+            if !mapped && (controller >= 0 || !function.is_empty()) {
+                c.touches += 1;
+            }
+        }
+        played
     }
 
     /// ControllerInput::service: what the controls played applied to the model, then the snapshot compiled again
