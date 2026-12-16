@@ -1784,7 +1784,8 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     let ended = match status {
         None if big => Some(format!("the widget check used more than {} MiB", CHECK_MEMORY >> 20)),
         None => Some(format!("the widget check took longer than {} s", limit.as_secs())),
-        Some(s) if matches!(s.code(), Some(0 | 1)) => None,
+        // 1 is its answer only with a refusal in it (a child stopped by RLIMIT_DATA may end with 1 too).
+        Some(s) if s.code() == Some(0) || (s.code() == Some(1) && lines.iter().any(|l| l.starts_with("FAIL: "))) => None,
         Some(s) => Some(format!("the widget check ended abnormally ({s}): {}", tail.trim())),
     };
     (lines, ended)
