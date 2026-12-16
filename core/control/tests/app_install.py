@@ -66,12 +66,12 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         keys[name] = (key_id, public)
 
     def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n', permissions=('library',), cosigner=None,
-                    package_id='com.example.gig-package', examples=False):
+                    package_id='com.example.gig-package', examples=False, app_name='Gig'):
         """A package of the app, its builds for this platform and another, the app signed by `key` (or not), and by
         `cosigner` too when given."""
         for platform in (here, other):
             folder = temp / 'src' / name / platform
-            put(folder / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': app_id, 'appVersion': version, 'name': 'Gig',
+            put(folder / 'app.json', json.dumps({'format': 'oscairn.app', 'version': 1, 'id': app_id, 'appVersion': version, 'name': app_name,
                                                  'builds': {platform: 'bin/gig'}, 'permissions': list(permissions)}))
             put(folder / 'bin' / 'gig', program)
             put(folder / 'notes.txt', 'not a program')
@@ -117,6 +117,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     network_unsigned = app_package('network-unsigned', signed=False, permissions=('network',))
     v1_elsewhere = app_package('v1-elsewhere', key='plugins', package_id='com.example.another-package')
     with_system_examples = app_package('with-system-examples', app_id='com.example.sys', permissions=('library', 'system'), package_id='com.example.sys-package', examples=True)
+    named_confirm = app_package('named-confirm', app_name='confirm what it may do')
+    named_unknown = app_package('named-unknown', app_name='unknown source', app_id='com.example.unknown', package_id='com.example.unknown-package', signed=False)
 
     p = None
     home = None
@@ -195,6 +197,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check(versions() == ['com.example.gig@1.0.0'] and again['code'] == [], 'the same version again is left as it is')
         refused(v1_other_files, 'one version has one set of files', 'the same version with other files is refused')
         error = refused(v2_wider, 'confirm what it may do', 'an update asking for more permissions waits for the person\'s yes to them all')
+        check(error.get('data', {}).get('reason') == 'permissions', 'the refusal says permissions in data.reason: ' + json.dumps(error.get('data', {}).get('reason')))
         apps = [c for c in error.get('data', {}).get('code', []) if c['kind'] == 'app']
         check([(a['id'], a['permissions'], a['granted']) for a in apps] == [('com.example.gig', ['library', 'system'], ['library'])],
               'the refusal says what it asks for and what the version here was granted: ' + json.dumps(apps))
@@ -315,7 +318,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         # the person's yes nothing goes in, whoever signed it; with it (and the yes to its code) it does. An install an app
         # asks for carries no yes (an app's connection gives no grant), so it waits.
         start()
-        refused(system_unknown, 'confirm what it may do', 'an app of an unknown key asking for system waits for the yes, accepted or not', accept=True)
+        error = refused(system_unknown, 'confirm what it may do', 'an app of an unknown key asking for system waits for the yes, accepted or not', accept=True)
+        check(error.get('data', {}).get('reason') == 'permissions', 'its reason is permissions: ' + json.dumps(error.get('data', {}).get('reason')))
         refused(network_unsigned, 'confirm what it may do', 'an unsigned app asking for network waits for the yes', accept=True, grant={'com.example.gig': ['library']})
         check(versions() == [], 'nothing installed for them')
         p.stdin.write(f'!install-for-app {with_system}\n')  # asked for as an app asks: no grant
@@ -333,6 +337,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         for olib, status in ((by_plugins_key, 'unknown'), (unsigned, 'unsigned')):
             start()
             error = refused(olib, 'unknown source', f'an app {status} for apps asks first')
+            check(error.get('data', {}).get('reason') == 'unknown-source', f'its reason is unknown-source: ' + json.dumps(error.get('data', {}).get('reason')))
             check(versions() == [] and app_part() is None, 'nothing installed before the yes')
             result = install(olib, accept=True)
             check([(c['kind'], c['status']) for c in result['code']] == [('app', status)] and versions() == ['com.example.gig@1.0.0'], f'installed {status} once accepted')
@@ -352,6 +357,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         # Confirmed (#710): a first install waits for the person's yes to every permission it asks for, and says what they are.
         start()
         error = refused(v1, 'confirm what it may do', 'a first install without the person\'s yes is refused', grant=None)
+        check(error.get('data', {}).get('reason') == 'permissions', 'its reason is permissions: ' + json.dumps(error.get('data', {}).get('reason')))
         apps = [c for c in error.get('data', {}).get('code', []) if c['kind'] == 'app']
         check([(a['id'], a['name'], a['status'], a['keyName'], a['permissions'], a['granted']) for a in apps] == [('com.example.gig', 'Gig', 'trusted', 'Example', ['library'], None)],
               'its refusal names the app, its publisher and what it asks for, granted nothing yet: ' + json.dumps(apps))
@@ -362,6 +368,14 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         error = rpc('library.install', params(with_system, False, {'com.example.gig': ['library', 'flying']}), expect_error=True)
         check(error['code'] == -32602 and 'unknown permission' in error['message'], 'a yes naming an unknown permission is refused: ' + error['message'])
         check(versions() == [] and app_part() is None, 'nothing installed without the yes')
+        # Names holding the engine's prompt words do not change the reason the refusal carries.
+        error = refused(named_confirm, 'confirm what it may do', 'an app named after the prompt words waits for permissions', grant=None)
+        check(error.get('data', {}).get('reason') == 'permissions', 'its reason is permissions: ' + json.dumps(error.get('data', {}).get('reason')))
+        check([a['name'] for a in error['data']['code'] if a['kind'] == 'app'] == ['confirm what it may do'], 'the refusal names the app: ' + json.dumps(error['data']['code']))
+        error = refused(named_unknown, 'unknown source', 'an app named unknown source waits for permissions first', grant=None)
+        check(error.get('data', {}).get('reason') == 'permissions', 'its reason is permissions: ' + json.dumps(error.get('data', {}).get('reason')))
+        error = refused(named_unknown, 'unknown source', 'an app named unknown source waits for permissions first', grant={'com.example.unknown': consent(named_unknown, ['library'])})
+        check(error.get('data', {}).get('reason') == 'unknown-source', 'with its permissions confirmed, its code reason is unknown-source: ' + json.dumps(error.get('data', {}).get('reason')))
         install(with_system, grant={'com.example.gig': ['library', 'system']})
         record = json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())
         check(record['permissions'] == ['library', 'system'] and record['confirmed'] > 1700000000, 'with it, system goes in from a first install, the yes recorded with the grant: ' + json.dumps(record))
@@ -449,7 +463,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         start()
         rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
         state = job('packages.install', {'source': address, 'id': 'com.example.gig-package', 'version': '1.0.0'})
-        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [], 'without the yes it waits: ' + json.dumps(state)[:300])
+        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', '') and versions() == [], 'without the yes it waits with reason permissions: ' + json.dumps(state)[:300])
         check([(c['id'], c['permissions'], c['granted']) for c in state['installed']['code'] if c['kind'] == 'app'] == [('com.example.gig', ['library'], None)], 'the job says what it asks for')
         state = job('packages.install', {'source': address, 'id': 'com.example.gig-package', 'version': '1.0.0', 'grant': {'com.example.gig': consent(v1, ['library'])}})
         check(state['state'] == 'done' and versions() == ['com.example.gig@1.0.0'], 'an app installs from a repository: ' + json.dumps(state)[:300])
@@ -478,12 +492,15 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         p.stdin.flush()
         p.stdout.readline()
         state = job('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples'})
-        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', ''), 'packages.addPart from an app installs no app anew: ' + json.dumps(state)[:300])
+        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', ''), 'packages.addPart from an app installs no app anew: ' + json.dumps(state)[:300])
         start()
         rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
         rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['plugins']})
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'grant': {'com.example.sys': consent(with_system_examples, ['library', 'system'])}})
+        check(state['state'] == 'failed' and state.get('reason') == 'unknown-source' and versions() == [],
+              'from a repository, confirmed permissions still wait for the unknown code to be accepted, with reason unknown-source: ' + json.dumps(state)[:300])
         state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True})
-        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [],
+        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', '') and versions() == [],
               'from a repository, an app asking for system by a key not trusted for apps waits for the yes, accepted or not: ' + json.dumps(state)[:300])
         state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True, 'grant': {'com.example.sys': consent(with_system_examples, ['library', 'system'])}})
         check(state['state'] == 'done' and versions() == ['com.example.sys@1.0.0'], 'and with the yes it goes in: ' + json.dumps(state)[:300])

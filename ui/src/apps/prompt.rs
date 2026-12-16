@@ -27,8 +27,10 @@ pub const PERMISSIONS: [(&str, &str, &str); 10] = [
 /// Asked one by one after the list, each its own yes (RFC 0022).
 pub const ALONE: [&str; 3] = ["system", "network", "background"];
 
-/// The engine's words when an install waits for the person's yes (performance.cpp `installParts`).
-pub const WAITS: &str = "confirm what it may do";
+/// The engine's machine-readable reason in a code refusal's `data.reason` (performance.cpp `installParts`): code
+/// from an unknown source waits for the unsigned-code question, or an app waits for the install prompt's permissions.
+pub const REASON_UNKNOWN_SOURCE: &str = "unknown-source";
+pub const REASON_PERMISSIONS: &str = "permissions";
 
 /// Format (`Cf`) and default-ignorable/invisible characters that can hide, reorder, or forge text
 /// in names or prompts. Matches `core/package/rust/src/rules.rs::is_hidden_or_format` (excluding

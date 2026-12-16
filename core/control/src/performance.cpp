@@ -3148,7 +3148,7 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             }
         }
         if(!unknown.empty() && !acceptUnsignedCode)
-            throw CodeRefused("it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code); // said to the user as it is: no "Performance: "
+            throw CodeRefused("unknown-source","it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code); // said to the user as it is: no "Performance: "
         if(checkOnly)return out; // `into` stays for the install
         // Its samples and waveforms (the types the sample and waveform handlers keep), before anything
         // else: every one verified by the library and named by its id, or none is kept; the samples
@@ -3762,12 +3762,12 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     // marks an app's unknown publisher itself, so its yes is the yes to that app's code too (the client sends both).
     const bool unknownBuild=std::any_of(out.code.begin(),out.code.end(),[](const auto& s){return s.kind!="app" && (s.status=="unsigned" || s.status=="unknown");});
     if(!unconfirmed.empty() && (acceptUnsignedCode || !unknownBuild))
-        throw CodeRefused("the app "+unconfirmed+" waits for you to confirm what it may do; install it from the install prompt",out.code);
+        throw CodeRefused("permissions","the app "+unconfirmed+" waits for you to confirm what it may do; install it from the install prompt",out.code);
     if(unknownApp && !acceptUnsignedCode){
         std::string unknown;
         for(const auto& s:out.code)if(s.status=="unsigned" || s.status=="unknown")
             unknown+=(unknown.empty()?"":", ")+s.name+" "+s.version+" ("+s.platform+")"+(s.status=="unsigned"?" unsigned":" by an unknown key "+s.key);
-        throw CodeRefused("it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code);
+        throw CodeRefused("unknown-source","it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code);
     }
     if(checkOnly)return out;
     out.code.clear();out.notes=decided; // judged again as each build goes in

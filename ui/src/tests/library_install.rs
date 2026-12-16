@@ -7,6 +7,7 @@ use super::library::*;
 use super::library_items::options_for;
 use super::*;
 use crate::library::Outcome;
+use crate::client::Error;
 use crate::menu;
 
 /// The id of the choice at `path` in a menu's items, through its submenus.
@@ -192,6 +193,35 @@ fn an_app_in_an_archive_asks_what_it_may_do() {
             assert_eq!(footer(r.ui()).0, "Nothing installed.");
         }
     }
+}
+
+// A refusal is read by its structured reason, not by the app's name inside the words.
+#[test]
+fn an_install_refusal_reads_the_reason_not_the_words() {
+    let dir = folder("reason");
+    std::fs::write(dir.join("pack.olib"), b"x").unwrap();
+    let path = dir.join("pack.olib").display().to_string();
+    // An app named "unknown source" asking for permissions still brings the install prompt.
+    let app = json!({"kind": "app", "id": "com.example.unknown", "name": "unknown source", "version": "1.0.0", "platform": "macos-arm64", "status": "trusted", "key": "0123456789abcdef", "keyName": "Quill", "publicKey": "pub", "permissions": ["play"], "granted": null});
+    let mut r = Rig::new(library());
+    r.e.archives = vec![(path.clone(), archive("package", &[], json!([app])))];
+    open_chooser(&mut r, &dir);
+    r.press_row("pack.olib");
+    r.press_row("Install");
+    let (title, _, choices) = r.c.take_notice().expect("the install prompt");
+    assert_eq!((title.as_str(), choices.as_slice()), ("Install unknown source?", ["Install".to_string(), "Cancel".to_string()].as_slice()));
+    r.c.noticed(Some(1));
+    r.settle();
+    // An unknown-source refusal whose words contain "confirm what it may do" (the app's name) is not the install prompt.
+    let named = json!({"kind": "app", "id": "com.example.confirm", "name": "confirm what it may do", "version": "1.0.0", "platform": "macos-arm64", "status": "unsigned", "key": "", "keyName": "", "publicKey": "", "permissions": ["play"], "granted": null});
+    let mut r = Rig::new(library());
+    r.e.archives = vec![(path, archive("library", &[("performance", "x1", "Dawn Pad")], json!([])))];
+    r.e.install_error = Some(Error { code: -32005, message: "it runs code from an unknown source: confirm what it may do 1.0 (macos-arm64) unsigned; install it accepting unsigned code to go ahead".into(), data: json!({"reason": "unknown-source", "code": [named]}) });
+    open_chooser(&mut r, &dir);
+    r.press_row("pack.olib");
+    r.press_row("Install");
+    assert!(r.c.take_notice().is_none(), "an unknown-source refusal is not the app permissions prompt");
+    assert!(footer(r.ui()).0.contains("unknown source"), "{:?}", footer(r.ui()));
 }
 
 // A refusal of the engine, and an archive that cannot be read, are said in a question with one answer.
