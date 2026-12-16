@@ -397,6 +397,9 @@ int main( int argc, char** argv )
     fs::remove_all(data);
     fs::create_directories(data);
     ::setenv("OSCAIRN_DATA_HOME",data.string().c_str(),1);
+    // The renders are offline, timed by no device: the load guard, which gives notes up when a block nears its deadline in
+    // wall time, would make them depend on the machine's speed (under TSan, two runs differed: issue 350).
+    ::setenv("OSCAIRN_LOAD_GUARD","off",1);
     r.fixtures["data"] = data.generic_string();
     mark("! fixture data " + r.fixtures["data"]);
     r.live = std::strcmp(from,"-") == 0;

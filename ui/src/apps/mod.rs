@@ -7,6 +7,7 @@
 
 #[cfg(unix)]
 pub mod host;
+pub mod prompt;
 
 /// Held around every process this program starts (`spawn`) and, where recvmsg cannot mark a received descriptor
 /// close-on-exec itself (macOS), from an app's descriptor received to its mark (host.rs): no process started meanwhile
@@ -70,6 +71,9 @@ pub struct Manifest {
     /// Memory in MiB: its reservation and its maximum (0: none declared).
     pub reserve: u64,
     pub maximum: u64,
+    /// An update installed beside an earlier version that has not started once yet: its host says how its first start
+    /// goes (`apps.started`, `apps.failed`).
+    pub trial: bool,
 }
 
 /// 1 to 128 letters, digits, dots, hyphens and underscores: an action, a permission.
@@ -82,7 +86,14 @@ fn named(s: &str) -> bool {
 /// a dot, so never `.`, `..` or a hidden name.
 fn app_id(s: &str) -> bool {
     let b = s.as_bytes();
-    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s)
+    matches!(b.first(), Some(c) if c.is_ascii_alphanumeric()) && b.len() <= 64 && b.last() != Some(&b'.') && named(s) && !device_name(s)
+}
+
+/// Windows' device names (CON, NUL, COM1 ...), which name no folder there whatever follows the first dot: never an
+/// app's ID, which names its data folder and log (the engine refuses them at install too).
+fn device_name(s: &str) -> bool {
+    let first = s.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(first.as_str(), "con" | "prn" | "aux" | "nul") || (first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && matches!(first.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// This build's platform, as package builds are named (core/package/rust/src/rules.rs).
@@ -168,6 +179,74 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     out
 }
 
+/// Whether version `a` is older than `b`, as the engine compares them (core/plugin-host/src/assets.cpp's `older`): by
+/// the parts between dots, hyphens and pluses, numbers by value and before words, a missing part as 0.
+fn older(a: &str, b: &str) -> bool {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.split(['.', '-', '+']).collect(), b.split(['.', '-', '+']).collect());
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or("0"), y.get(i).copied().unwrap_or("0"));
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        match (number(p), number(q)) {
+            (true, true) => {
+                let (p, q) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
+                if p.len() != q.len() {
+                    return p.len() < q.len();
+                }
+                if p != q {
+                    return p < q;
+                }
+            }
+            (pn, qn) if pn != qn => return pn,
+            _ if p != q => return p < q,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The apps the engine installed from packages, as its package records name them (`packages.json` in the data folder
+/// `data`, RFC 0022 "Packaging"): each app part for this platform names a version, whose build is
+/// `Apps/<id>@<version>/<platform>/`, complete once the engine has written its `installed.json`. Where several
+/// packages carry one app, the newest version any of them names is the app (another package naming an older one takes
+/// nothing from an update), with that record's grants, never what its app.json asks (an update asking for more is
+/// refused at install until the person confirms); it is on trial while another complete version is kept. A version no
+/// record names is not an app; one whose app.json names another ID or version than its record is left out and said on
+/// stderr.
+pub fn installed(data: &Path) -> Vec<Manifest> {
+    let file = data.join("packages.json");
+    let doc = std::fs::metadata(&file).ok().filter(|m| m.len() <= 16 << 20).and_then(|_| std::fs::read_to_string(&file).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    // Each app's newest recorded version and its grants, by ID.
+    let mut newest: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+    let parts = doc.iter().flat_map(|d| d["packages"].as_array().into_iter().flatten()).flat_map(|r| r["parts"].as_array().into_iter().flatten());
+    for q in parts.filter(|q| q["kind"] == "app" && q["platform"].as_str() == Some(platform().as_str())).take(4096) {
+        let (Some(id), Some(version)) = (q["id"].as_str().filter(|i| app_id(i)), q["version"].as_str().filter(|v| app_id(v))) else { continue };
+        let granted: Vec<String> = q["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| named(p)).take(MAX_LIST).map(String::from).collect();
+        if newest.get(id).is_none_or(|(v, _)| older(v, version)) {
+            newest.insert(id.into(), (version.into(), granted));
+        }
+    }
+    let store = data.join("Apps");
+    let mut out: Vec<Manifest> = Vec::new();
+    for (id, (version, granted)) in newest {
+        if !store.join(format!("{id}@{version}")).join("installed.json").is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
+            continue;
+        }
+        let folder = store.join(format!("{id}@{version}")).join(platform());
+        // Another complete version of it kept: this one has not started once yet.
+        let trial = std::fs::read_dir(&store).into_iter().flatten().filter_map(Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.rsplit_once('@').is_some_and(|(i, v)| i == id && v != version) && e.path().join("installed.json").is_file()
+        });
+        match read(&folder) {
+            Ok(m) if m.id != id || m.version != version => eprintln!("oscairn-ui: the app in {} is not {id} {version}", folder.display()),
+            Ok(m) => out.push(Manifest { trial, permissions: granted, ..m }),
+            Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", folder.display()),
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
 /// Where apps are looked for: `OSCAIRN_APPS` when set (tests, a developer's folder), else `Apps/` beside this program,
 /// else `share/oscairn/apps` beside its `bin`, as hosts/common/AppManifest.cpp's `appsFolder`.
 pub fn folder() -> Option<PathBuf> {
@@ -225,9 +304,19 @@ impl Registry {
         Registry { apps: apps.map(find).unwrap_or_default(), defaults, file }
     }
 
-    /// As `load`, from where the shell finds them.
+    /// With the apps installed in the data folder `data` (see `installed`): one installed under an ID found in the
+    /// folder too (an update of a built-in app) is the one kept.
+    pub fn with_installed(mut self, data: Option<&Path>) -> Registry {
+        let mut apps = data.map(installed).unwrap_or_default();
+        apps.extend(self.apps.into_iter().filter(|m| !apps.iter().any(|i| i.id.eq_ignore_ascii_case(&m.id))).collect::<Vec<_>>());
+        apps.sort_by(|a, b| a.id.cmp(&b.id));
+        self.apps = apps;
+        self
+    }
+
+    /// As `load`, from where the shell finds them, with the apps installed in the data folder.
     pub fn found() -> Registry {
-        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref())
+        Registry::load(folder().as_deref(), crate::settings::config_dir().as_deref()).with_installed(crate::settings::data_dir().as_deref())
     }
 
     pub fn app(&self, id: &str) -> Option<&Manifest> {
@@ -315,6 +404,57 @@ mod tests {
         json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
             "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE, "name": "Add to setlist"}],
             "permissions": ["play", "library"], "memory": {"reserve": 40, "max": 120}})
+    }
+
+    /// The apps the engine installed, as its package records name them (`packages.json`), each from its version's
+    /// folder in the store (`Apps/<id>@<version>/<platform>/`, complete once `installed.json` is there): its grants are
+    /// the record's, never its app.json's; on trial while an earlier version is kept; it takes the place of a built-in
+    /// app of its ID. A version no record names, one cut short, or one whose app.json names another app is not an app.
+    #[test]
+    fn installed_apps_are_the_records_with_the_records_grants_and_take_a_built_in_apps_place() {
+        let root = temp("installed");
+        let store = root.join("Apps");
+        let version = |id: &str, v: &str, complete: bool| {
+            let mut m = setlist_app(id, "Gig");
+            m["appVersion"] = json!(v);
+            m["permissions"] = json!(["play", "library", "system"]);
+            let dir = app(&store.join(format!("{id}@{v}")), &platform(), m);
+            if complete {
+                std::fs::write(dir.parent().unwrap().join("installed.json"), "{}").unwrap();
+            }
+        };
+        let record = |apps: &[(&str, &str)]| {
+            let parts: Vec<Value> = apps.iter().map(|(id, v)| json!({"kind": "app", "id": id, "version": v, "platform": platform(), "permissions": ["library"]})).collect();
+            let doc = json!({"format": "oscairn.packages", "version": 2, "packages": [{"id": "p", "kind": "package", "parts": parts}]});
+            std::fs::write(root.join("packages.json"), doc.to_string()).unwrap();
+        };
+        version("com.example.gig", "1.9.0", true);
+        assert!(installed(&root).is_empty(), "no record names it");
+        record(&[("com.example.gig", "1.9.0")]);
+        assert_eq!(installed(&root).iter().map(|m| (m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("1.9.0", false)]);
+        version("com.example.gig", "1.10.0", true);
+        version("com.example.gig", "2.0.0", false); // cut short: no installed.json
+        version("com.example.unrecorded", "1.0.0", true);
+        app(&store.join("com.example.liar@1.0.0"), &platform(), setlist_app("com.example.other", "Liar"));
+        std::fs::write(store.join("com.example.liar@1.0.0/installed.json"), "{}").unwrap();
+        record(&[("com.example.gig", "1.10.0"), ("com.example.liar", "1.0.0")]);
+        let found = installed(&root);
+        assert_eq!(found.iter().map(|m| (m.id.as_str(), m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("com.example.gig", "1.10.0", true)]);
+        assert_eq!(found[0].folder, store.join("com.example.gig@1.10.0").join(platform()));
+        assert_eq!(found[0].permissions, ["library"], "the record's grants, not what its app.json asks");
+        // Two packages carrying the app, the one naming the older version first: the newest named is the app.
+        record(&[("com.example.gig", "1.9.0"), ("com.example.gig", "1.10.0")]);
+        assert_eq!(installed(&root).iter().map(|m| (m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("1.10.0", true)], "the newest any record names");
+        record(&[("com.example.gig", "2.0.0")]);
+        assert!(installed(&root).is_empty(), "a record naming a version cut short names no app");
+        record(&[("com.example.gig", "1.10.0")]);
+        // Beside the built-in folder: the installed one is the app of its ID.
+        let builtin = root.join("builtin");
+        app(&builtin, "gig", setlist_app("com.example.gig", "Built-in Gig"));
+        app(&builtin, "other", setlist_app("com.example.second", "Second"));
+        let r = Registry::load(Some(&builtin), None).with_installed(Some(&root));
+        assert_eq!(r.apps.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [("com.example.gig", "Gig"), ("com.example.second", "Second")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// What starts a process or makes a descriptor in two steps (macOS: made, then marked close-on-exec), each of which
@@ -467,6 +607,8 @@ mod tests {
             ("id", json!("..")),
             ("id", json!(".")),
             ("id", json!(".hidden")),
+            ("id", json!("nul.example")), // a device name on Windows
+            ("id", json!("COM1")),
             ("id", json!("com.example.")),
             ("id", json!("x".repeat(65))),
             ("id", json!(7)),

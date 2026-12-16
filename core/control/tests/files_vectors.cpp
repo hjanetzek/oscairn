@@ -1672,6 +1672,14 @@ namespace
                R"("added":[{"address":"https://repo.example/r","name":"o SCAIRN","key":")" + keyC + R"("},{"address":"/Volumes/Mine","name":"Mine","key":")" + keyB + R"("}],)"
                R"("enabled":{"https://packages.oscairn.org":false,"/Volumes/Mine":true}})";
     }
+    // A thousand repositories named alike, every other one at the same address (#685): read up to the limit, each
+    // address once, the names told apart within the time every case has (line()).
+    std::string manyKnown()
+    {
+        std::string added;
+        for(int i = 0; i < 1000; ++i) added += std::string(i ? "," : "") + R"({"address":")" + (i % 2 ? "/r" + std::to_string(i) : std::string("/same")) + R"(","name":"Oscairn","key":")" + keyA + R"("})";
+        return R"({"format":"oscairn.repositories","version":2,"seen":{},"added":[)" + added + R"(],"enabled":{}})";
+    }
     std::string preinstalledSeed()
     {
         return R"({"format":"oscairn.preinstalled","version":1,"releases":["2026.11"],"packages":[{"id":"org.example.piano","version":"1.2","release":"2026.11"},{"id":"org.example.organ","version":"3","release":"2026.11"}]})";
@@ -2095,6 +2103,7 @@ namespace
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());
+        out.push_back({"known", "", manyKnown()});
         for(auto& r : repositoriesCases()) out.push_back({"repositories", "", std::move(r)});
         out.push_back({"repositories", "", listedAgain()});
         all("preinstalled", "", "preinstalled", preinstalledSeed());
@@ -2131,7 +2140,12 @@ namespace
         if(c.seed.empty()) out += field("in", c.in);
         else out += ",\"seed\":" + detail::quote(c.seed) + ",\"target\":" + std::to_string(c.target) + ",\"change\":" + std::to_string(c.change);
         if(c.pad) out += ",\"pad\":" + std::to_string(c.pad);
-        return out + field("out", run(c)) + "}\n";
+        // repositories.json within a bound, however hostile (#685): a known case writes one small file and reads it, so
+        // its time is the readers'. Others, which set up many files, are not timed.
+        const auto start = std::chrono::steady_clock::now();
+        const auto got = run(c);
+        if(c.op == "known" && std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) throw std::logic_error("a known case took longer than 10 s: " + c.in.substr(0, 200));
+        return out + field("out", got) + "}\n";
     }
 }
 

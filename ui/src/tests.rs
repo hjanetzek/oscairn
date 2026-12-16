@@ -1367,6 +1367,11 @@ impl RealEngine {
 
     /// One request on a connection of its own, waiting up to 30 s for the engine to listen; its result.
     fn call(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.try_call(method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    /// As `call`, its error given back rather than failing the test.
+    fn try_call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
         use std::io::{BufRead, Write};
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let stream = loop {
@@ -1382,8 +1387,7 @@ impl RealEngine {
             let line = line.unwrap_or_else(|e| panic!("{method}: {e}; the engine's log:\n{}", self.log()));
             let doc: serde_json::Value = serde_json::from_str(&line).unwrap();
             if doc["id"] == 1 {
-                assert!(doc.get("error").is_none(), "{method}: {doc}");
-                return doc["result"].clone();
+                return doc.get("error").map_or_else(|| Ok(doc["result"].clone()), |e| Err(e.clone()));
             }
         }
         panic!("{method}: no answer; the engine's log:\n{}", self.log())

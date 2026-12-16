@@ -174,6 +174,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo_startup.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scenes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controls.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_graph_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/removed_service.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/assignments.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/physical_controls.txt"
@@ -362,6 +363,10 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME control-package-parts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_parts.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
             "${package_sign}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:kick-clap-fixture-normal>)
         set_tests_properties(control-package-parts PROPERTIES TIMEOUT 300)
+        # Apps in packages (RFC 0022 step 5): installed, updated, rolled back and removed, each rule, through RPC.
+        add_test(NAME control-app-install COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_install.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth> "${package_sign}"
+            "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
+        set_tests_properties(control-app-install PROPERTIES TIMEOUT 300)
     endif()
     # Installing from a repository that index builder made (RFC 0031 step 1), through RPC.
     add_test(NAME control-repository COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repository.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth>
@@ -744,7 +749,7 @@ endif()
 # profile's workerExtraBlock, the Sampler there, the Basic Synth here).
 foreach(variant IN ITEMS "" "-workers" "-hosts" "-chain")
     add_test(NAME control-performance-switch-steps${variant} COMMAND oscairn-performance-switch-test
-        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-sampler> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:kick-clap-fixture-normal>)
+        $<TARGET_FILE:oscairn_basic_synth> $<TARGET_FILE:oscairn-test-sampler> $<TARGET_FILE:oscairn_delay> $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:kick-clap-fixture-slow>)
     set(steps_env "OSCAIRN_SWITCH_STEPS=1")
     if(variant)
         string(APPEND steps_env ";OSCAIRN_PLUGIN_WORKER=$<TARGET_FILE:oscairn-plugin-worker>;OSCAIRN_PLUGIN_SCAN=$<TARGET_FILE:oscairn-plugin-scan>;OSCAIRN_WORKER_BUDGET_US=50000")

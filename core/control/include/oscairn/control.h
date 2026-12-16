@@ -518,7 +518,12 @@ namespace oscairn
         // (by a key trusted for it), "unknown" (signed, by no key trusted for it), "unsigned" or
         // "revoked"; key: the ID of the key that decided it (empty when unsigned), keyName
         // its name in the trust store and publicKey the key itself (hex), to trust.
-        struct Signer { std::string kind, name, version, platform, status, key, keyName, publicKey; };
+        // An app's (#710) also carries its ID, the permissions it asks for, and those the newest version here was granted
+        // (nullopt for a first install): what the install prompt shows.
+        struct Signer { std::string kind, name, version, platform, status, key, keyName, publicKey; std::string id = {}; std::vector<std::string> permissions = {}; std::optional<std::vector<std::string>> granted = {}; };
+        // An install refused for its code, with the signers judged: code from an unknown source, or an app whose permissions
+        // the person has not confirmed (the message says which).
+        struct CodeRefused : std::runtime_error { std::vector<Signer> code; CodeRefused(const std::string& why, std::vector<Signer> signers) : std::runtime_error(why), code(std::move(signers)) {} };
         // code: each plugin build's signer (each app's, when archives carry apps); signer: the
         // whole archive's. Signatures that do not verify refuse the archive. license: its SPDX
         // expression; sourceUrl and sourceRevision: where its source is, the commit or tag (empty
@@ -723,8 +728,25 @@ namespace oscairn
         // Removes it by its kind's removal (packages.uninstall), with those of `unused` named in
         // withUnused (or all), reckoned again now; refused, nothing removed, while it has
         // dependents unless evenIfUsed, and always while the open Performance or an instance kept
-        // warm uses it. Returns what was removed.
-        virtual std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed) = 0;
+        // warm uses it, or an app it carries runs (an unused one that runs is kept). An app's data
+        // folder (AppData/<id>/) stays unless withData. Returns what was removed.
+        virtual std::vector<PackagePart> uninstallPackage(const std::string& id, const std::string& version, const std::vector<std::string>& withUnused, bool allUnused, bool evenIfUsed, bool withData = false) = 0;
+        // An app installed beside its earlier version (RFC 0022, "Packaging") is on trial until it has started once: its
+        // host says how its first start went. Started: every other version of the app goes. Failed: this version goes,
+        // the newest left is the app again and its package's record names it. Each returns the version kept.
+        virtual std::string appStarted(const std::string& app, const std::string& version) = 0;
+        virtual std::string appFailed(const std::string& app, const std::string& version) = 0;
+        // An app's data folder kept after its removal, removed with the record of whose it was (apps.removeData): refused
+        // while the app is installed or runs. Until then the data is its publisher's, and no other key's app of that ID installs.
+        virtual void removeAppData(const std::string& app) = 0;
+        // What the person confirmed in the install prompt (#710) for the installs that follow (library.install and
+        // packages.install `grant`), by app ID: the transport sets it from the trusted client alone and clears it after.
+        // Each yes is bound to the version and the signing key the prompt showed (publicKey, empty when unsigned): a yes for
+        // one never installs another.
+        struct AppConsent { std::string version, key; std::vector<std::string> permissions; };
+        virtual void confirmApps(std::map<std::string, AppConsent>) {}
+        // Whether an app's process runs now (it holds a connection of its own): the transport's. Called on the control thread.
+        virtual void onAppRunning(std::function<bool(const std::string& app)> running) = 0;
         // The packages that come with this release (RFC 0031): the app ships a snapshot of a
         // repository (its signed root and index, and the archives of the packages it preinstalls),
         // and at the engine's first start with a data folder that has not run it for this release,

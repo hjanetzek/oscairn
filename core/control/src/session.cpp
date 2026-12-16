@@ -559,6 +559,13 @@ namespace oscairn
                                           st.lateBlocks - std::min(base.lateBlocks, st.lateBlocks), st.silentBlocks - std::min(base.silentBlocks, st.silentBlocks)});
             }
         }
+        // Ringing-out nodes still render in the graph: their missed deadlines are the session's too (issue 350).
+        for(const auto node : leaving_)
+            if(!nodes_.count(node) && graph_.contains(node))
+            {
+                const auto st = graph_.host(node).statistics();
+                result.deadlineMisses += st.deadlineMisses; result.lateBlocks += st.lateBlocks; result.silentBlocks += st.silentBlocks;
+            }
         result.notices.insert(result.notices.end(), notices_.begin(), notices_.end()); // the host's (the audio device's) first
         result.refusedLoads = refusedLoads_; result.refusal = refusal_; result.ringOut = ringOut_;
         // RFC 0043: a plugin played at two or more versions at once, each a library of its own (a stand-in plays nothing).

@@ -794,12 +794,19 @@ namespace oscairn
         for(auto x:array(field(r,"unused")))out.unused.push_back(part(x));
         return out;
     }
-    std::vector<Control::PackagePart> RemoteControl::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed) {
+    std::vector<Control::PackagePart> RemoteControl::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed,bool withData) {
         std::string with;for(const auto& u:withUnused)with+=(with.empty()?"":",")+quote(u);
-        auto d=impl_->call("packages.uninstall","{\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+",\"withUnused\":"+(allUnused?"true":"["+with+"]")+",\"evenIfUsed\":"+(evenIfUsed?"true":"false")+'}',120000);
+        auto d=impl_->call("packages.uninstall","{\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+",\"withUnused\":"+(allUnused?"true":"["+with+"]")+",\"evenIfUsed\":"+(evenIfUsed?"true":"false")+(withData?",\"withData\":true":"")+'}',120000);
         std::vector<PackagePart> out;
         for(auto x:array(field(field(d.get(),"result"),"removed")))out.push_back(part(x));
         return out;
+    }
+    std::string RemoteControl::appStarted(const std::string& app,const std::string& version) {
+        auto d=impl_->call("apps.started","{\"app\":"+quote(app)+",\"version\":"+quote(version)+'}',30000);return string(field(field(d.get(),"result"),"version"));
+    }
+    void RemoteControl::removeAppData(const std::string& app) { impl_->call("apps.removeData","{\"app\":"+quote(app)+'}',30000); }
+    std::string RemoteControl::appFailed(const std::string& app,const std::string& version) {
+        auto d=impl_->call("apps.failed","{\"app\":"+quote(app)+",\"version\":"+quote(version)+'}',30000);return string(field(field(d.get(),"result"),"version"));
     }
     Control::Preinstall RemoteControl::preinstalled() {
         auto d=impl_->call("packages.preinstalled","{}",120000);auto r=field(d.get(),"result"); // asking may move a finished install into place

@@ -1259,3 +1259,36 @@ fn appearance_and_top_bar_reachable_from_home_by_panel_moves() {
     assert_eq!(value_of(&ui, "Amber"), "In use");
     assert_eq!(rows(&ui).len(), was + 1, "the pages own count grew by the one theme installed: {:?}", labels(&ui));
 }
+
+// The install prompt on the shell from Settings' Available page (M1 of the #714 review): an app of an unknown publisher
+// opens the prompt with the unknown-publisher mark set on the notice itself, which is what the window draws.
+#[test]
+fn the_install_prompt_marks_an_unknown_publisher_on_the_shell() {
+    let official = "https://packages.oscairn.org".to_string();
+    let official_key = "6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841".to_string();
+    let mut e = Fake::new();
+    e.sources = vec![(official.clone(), super::settings_fake::Reads::Done("Oscairn".into(), official_key))];
+    e.offers = vec![(official.clone(), vec![offered_pkg("org.delta", "Delta Pack", "3.0.0", json!({"oscairn.asset": 1}))])];
+    e.installs = vec![(official.clone(), "org.delta".into(), "3.0.0".into(), json!({"added": 1, "skipped": 0, "notes": [], "code": [], "dependencies": []}), inst_pkg("org.delta", "Delta Pack", "3.0.0", "package", &official, &[]))];
+    e.install_code = vec![("org.delta".into(), json!([{"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": "unknown", "key": "1234abcd5678ef90", "keyName": "", "publicKey": "c0ffee", "permissions": ["play"], "granted": null}]))];
+    let mut s = Shelf::with("settings-app-prompt", e);
+    let ui = s.ui();
+    shell::goto(shell::Screen::Settings);
+    s.serve();
+    let pages: Vec<String> = ui.global::<crate::SettingsState>().get_pages().iter().map(|p| p.to_string()).collect();
+    ui.global::<crate::SettingsState>().invoke_show_page(pages.iter().position(|p| p == "Available").unwrap() as i32);
+    s.serve();
+    let at = labels(&ui).iter().position(|l| l == "Delta Pack").unwrap_or_else(|| panic!("{:?}", labels(&ui)));
+    ui.global::<PartState>().invoke_tapped(at as i32);
+    s.serve();
+    let action = ui.global::<crate::Bar>().get_actions().iter().position(|a| a.label == "Install").expect("Install on the bar");
+    ui.global::<crate::Bar>().invoke_action(action as i32);
+    s.serve();
+    let ns = ui.global::<NoticeState>();
+    assert!(ns.get_open(), "an install asks first");
+    ns.invoke_tapped(0); // Install
+    s.serve();
+    assert!(ns.get_open(), "the prompt is over the screen");
+    assert_eq!(ns.get_title().as_str(), "Install Gig?");
+    assert!(ns.get_warning().starts_with("Unknown publisher: this app is signed by a key you do not trust"), "the mark is on the notice: {:?}", ns.get_warning());
+}

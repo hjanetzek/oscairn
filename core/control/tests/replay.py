@@ -30,6 +30,7 @@ a request may hold any byte but LF (the transports' framing).
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their
                         answers must be the same each time (a recording has them written out)
   # TEXT                a comment
+  # within SECONDS      (a comment the replay reads) each driver's run of the transcript must end within SECONDS
 
 The C++ JsonRpc writes the client lines when OSCAIRN_TRANSCRIPT names a file; the host lines come from
 the host (oscairn-replay). Two transcripts are equal when they have the same lines in the same order:
@@ -277,6 +278,11 @@ def lines_of(path):
     return data.split(b'\n')[:-1] if data.endswith(b'\n') else data.split(b'\n') if data else []
 
 
+def bound(lines):
+    """The seconds a transcript's '# within' line gives each run, else 300."""
+    return next((float(l.split()[2]) for l in lines if l.startswith(b'# within ')), 300)
+
+
 def replay(driver, fixtures, transcript, socket=False):
     """The driver's transcript of a replay, and its stderr."""
     with tempfile.TemporaryDirectory() as folder:
@@ -284,8 +290,12 @@ def replay(driver, fixtures, transcript, socket=False):
         args = [driver] + (['--socket'] if socket else [])
         for f in fixtures:
             args += ['--fixture', f]
-        proc = subprocess.run(args + [transcript], env=dict(os.environ, OSCAIRN_TRANSCRIPT=out),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+        within = bound(lines_of(transcript))
+        try:
+            proc = subprocess.run(args + [transcript], env=dict(os.environ, OSCAIRN_TRANSCRIPT=out),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=within)
+        except subprocess.TimeoutExpired:
+            return [], f'{driver} did not end within {within:g} s\n'
         got = lines_of(out) if os.path.exists(out) else []
         # The Session's log lines ("oscairn: ...", what a switch could not ring out) are no failure; what they say reaches
         # clients through session.status.

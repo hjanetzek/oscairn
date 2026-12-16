@@ -15,6 +15,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -69,21 +70,38 @@ namespace
         check(why.find("too many") != std::string::npos, way + ": the load refused: " + why);
     }
 
-    // A request the worker never finishes answering ends within the reply timeout (1 s here), the worker failed; drip's
-    // under a ReplyBound (an open's), whose wait for each of the worker's requests must not start the clock again.
+    // A request the worker never finishes answering ends within the reply timeout (1 s here), the worker failed and
+    // restarted; drip's under a ReplyBound (an open's), whose wait for each of the worker's requests must not start the
+    // clock again.
     void bounded(const std::string& worker, const std::string& fixture, const std::string& way)
     {
         auto p = oscairn::loadPluginInWorker(worker, fixture, echo, 48000, frames, oscairn::ProcessingMode::Offline);
+        const auto pidBefore = p->workerPid();
+        const auto failuresBefore = oscairn::workerFailures();
+        std::string threw;
         const auto began = std::chrono::steady_clock::now();
         try
         {
             const oscairn::ReplyBound bound(std::chrono::milliseconds(way == "drip" ? 500 : 0));
             p->parameterText(0, 0);
         }
-        catch(const std::exception&) {}
+        catch(const std::exception& e) { threw = e.what(); }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-        check(seconds < 10, way + ": the request ended after " + std::to_string(seconds) + " s");
-        check(!p->failure().empty(), way + ": the worker failed");
+        // The supervisor restarts a failed worker on its own thread and clears failure() once it is back, so reading
+        // failure() alone races with recovery; wait for the restart instead (as worker_recovery's lostReply does).
+        for(int i = 0; i < 500 && p->statistics().restarts == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto failure = p->failure();
+        const auto restarts = p->statistics().restarts;
+        const auto failuresAfter = oscairn::workerFailures();
+        const auto pidAfter = p->workerPid();
+        const auto detail = "threw=\"" + threw + "\" failure=\"" + failure + "\" restarts=" + std::to_string(restarts) +
+            " workerFailures=" + std::to_string(failuresBefore) + "->" + std::to_string(failuresAfter) +
+            " pid=" + std::to_string(pidBefore) + "->" + std::to_string(pidAfter) +
+            " elapsed=" + std::to_string(seconds) + "s";
+        check(seconds < 10, way + ": the request ended after " + std::to_string(seconds) + " s (" + detail + ")");
+        check(threw.find("stopped answering") != std::string::npos, way + ": the request failed as a lost worker (" + detail + ")");
+        check(failuresAfter > failuresBefore, way + ": the worker failure was counted (" + detail + ")");
+        check(restarts >= 1, way + ": the worker restarted (" + detail + ")");
     }
 
     // A worker's asset is made only of a file in the temporary folder and of a bounded size: a file elsewhere and a huge
