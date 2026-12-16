@@ -961,17 +961,19 @@ fn graph_json(session: &mut Session) -> String {
     let mut nodes = Vec::new();
     for (id, n) in graph.nodes().filter(|(id, _)| !gone(*id)) {
         let h = &n.host;
-        let (plugin_id, path, name, lanes) = h.descriptor(|d| {
+        let (plugin_id, path, name, version, lanes) = h.descriptor(|d| {
             let lanes: Vec<String> =
                 d.lanes.iter().map(|(lane, name)| format!(r#"{{"lane":{lane},"name":{}}}"#, json::quote(&name.to_string_lossy()))).collect();
-            (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned(), d.name.to_string_lossy().into_owned(), join(&lanes))
+            let text = |s: &std::ffi::CString| s.to_string_lossy().into_owned();
+            (text(&d.id), text(&d.path), text(&d.name), text(&d.version), join(&lanes))
         });
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"version":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
             json::quote(&name),
+            json::quote(&version),
             h.ports(true, ports),
             h.ports(false, ports),
             h.note_input_ports(),

@@ -79,6 +79,7 @@ option(OSCAIRN_UI "Build the Rust UI, oscairn-ui (downloads its crates)" OFF)
 # Widgets compiled at run time (RFC 0051, the cargo feature widgets), and the widget check oscairn-plugin-check runs: on
 # in the desktop builds and the device's (os/buildroot/package/oscairn); off, every widget draws its fallback.
 option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" ON)
+option(OSCAIRN_UI_PROBE "Measurement builds only, never a product: the Rust UI's widget-probe feature (ui/src/widgets.rs `probe`)" OFF)
 add_subdirectory(core)
 if(OSCAIRN_POSIX_HOST)
     add_subdirectory(devices/roland-fantom0)

@@ -173,6 +173,19 @@ impl SoftwareRendererAdapter {
     }
 }
 
+/// Oscairn: the pixels the last frame repainted and the box round them (x, y, width, height, each 16 bits), for
+/// SLINT_KMS_FRAME_STATS.
+pub(crate) static PAINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PAINTED_BOX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_painted(region: i_slint_renderer_software::PhysicalRegion) {
+    use std::sync::atomic::Ordering::Relaxed;
+    PAINTED.store(region.iter().map(|(_, s)| u64::from(s.width) * u64::from(s.height)).sum(), Relaxed);
+    let (o, s) = (region.bounding_box_origin(), region.bounding_box_size());
+    let b = [o.x as u16, o.y as u16, s.width as u16, s.height as u16];
+    PAINTED_BOX.store(b.iter().fold(0u64, |a, v| a << 16 | u64::from(*v)), Relaxed);
+}
+
 impl crate::fullscreenwindowadapter::FullscreenRenderer for SoftwareRendererAdapter {
     fn as_core_renderer(&self) -> &dyn i_slint_core::renderer::Renderer {
         &self.renderer
@@ -215,20 +228,20 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for SoftwareRendererAdap
                 drm::buffer::DrmFourcc::Xrgb8888 | drm::buffer::DrmFourcc::Argb8888 => {
                     let stride = stride(std::mem::size_of::<DumbBufferPixelXrgb888>());
                     let buffer: &mut [DumbBufferPixelXrgb888] = bytemuck::cast_slice_mut(pixels);
-                    self.renderer.render(buffer, stride);
+                    note_painted(self.renderer.render(buffer, stride));
                 }
 
                 drm::buffer::DrmFourcc::Bgra8888 => {
                     let stride = stride(std::mem::size_of::<DumbBufferPixelBgra8888>());
                     let buffer: &mut [DumbBufferPixelBgra8888] = bytemuck::cast_slice_mut(pixels);
-                    self.renderer.render(buffer, stride);
+                    note_painted(self.renderer.render(buffer, stride));
                 }
                 drm::buffer::DrmFourcc::Rgb565 => {
                     let stride =
                         stride(std::mem::size_of::<i_slint_renderer_software::Rgb565Pixel>());
                     let buffer: &mut [i_slint_renderer_software::Rgb565Pixel] =
                         bytemuck::cast_slice_mut(pixels);
-                    self.renderer.render(buffer, stride);
+                    note_painted(self.renderer.render(buffer, stride));
                 }
                 _ => {
                     return Err(format!(
