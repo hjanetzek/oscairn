@@ -375,10 +375,6 @@ impl<'a> Forge<'a> {
         self.stack = None;
     }
 
-    /// The size of the atom written into the buffer (`atom->size` at the buffer's start).
-    pub(crate) fn atom_size(&self) -> u32 {
-        u32::from_ne_bytes(self.buf[0..4].try_into().unwrap())
-    }
 }
 
 struct Entry {

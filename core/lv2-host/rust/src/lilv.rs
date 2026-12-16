@@ -3,7 +3,7 @@
 //! layouts and the inline `lilv_instance_*` helpers implemented against the instance struct.
 #![allow(non_camel_case_types, non_snake_case)]
 
-use crate::state_bridge::{LilvInstance, LV2_Descriptor, LV2_Feature, LV2_State_Interface};
+use crate::state_bridge::{LilvInstance, LV2_Feature, LV2_State_Interface};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 pub type LilvWorld = c_void;
