@@ -134,6 +134,19 @@ pub struct Manifest {
 
 fn name_ok(name: &str) -> bool {
     name.chars().count() <= 128
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
 }
 
 impl Manifest {

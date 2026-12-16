@@ -3650,10 +3650,17 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     std::map<std::string,std::vector<std::string>> appGrants; // what the record says each app is granted
     for(size_t n=0;n<p.parts.size();++n){
         const auto& part=p.parts[n];
-        if(part.kind!="app" || part.platform!=platform() || part.root.empty() || part.root=="-")continue;
+        if(part.kind!="app" || part.platform!=platform())continue;
         auto s=judge("app",part.signatures);s.name=part.name;s.version=part.version;s.platform=part.platform;
         const auto what="the app "+part.name+" "+part.version;
         if(s.status=="revoked")refuse(what+" is signed by a revoked key ("+s.key+")");
+        if(part.root.empty() || part.root=="-"){
+            // Skipped as already held: it must actually be installed here with the same listing, and keeps its grants.
+            const auto here=appRecord(part.id,part.version);
+            if(!here.read || here.listing!=part.listing)refuse(what+" is not installed here");
+            appGrants[part.id]=here.permissions;
+            continue;
+        }
         if(deviceName(part.id))refuse("the app ID "+part.id+" names a device on Windows");
         if(const auto twin=appCaseTwin(part.id);!twin.empty())refuse("the app "+twin+" is installed or has kept data here, whose ID differs from "+part.id+" in case alone");
         std::vector<std::string> asked;
@@ -3871,9 +3878,15 @@ void Session::recordParts(const Package4& p,const std::vector<std::string>& opti
         if((part.kind=="build" || part.kind=="app") && part.platform!=platform())continue; // this device's builds are what it holds
         if(part.optional && !std::count(optional.begin(),optional.end(),part.id))continue;
         if(part.kind=="library" && !fs::is_directory(library().libraries()/part.id))continue; // copied into the user's own storage, or not chosen
+        std::vector<std::string> grants;
+        if(part.kind=="app"){
+            const auto here=appRecord(part.id,part.version);
+            if(!here.read || here.listing!=part.listing)continue; // never record an app part that is not installed with this listing
+            grants=appGrants.count(part.id)?appGrants.at(part.id):here.permissions;
+        }
         r.package.parts.push_back({part.kind,part.optional?"optional":"required",part.id,part.version,part.name,part.platform,uint32_t(part.items.size()),0,part.installed});
         r.listings.push_back(part.listing);
-        r.grants.push_back(part.kind=="app" && appGrants.count(part.id)?appGrants.at(part.id):std::vector<std::string>{});
+        r.grants.push_back(std::move(grants));
         for(const auto& b:part.builds)r.plugins.push_back({b.format,b.id,b.version});
     }
     r.optional=optional;
@@ -3886,18 +3899,18 @@ void Session::recordParts(const Package4& p,const std::vector<std::string>& opti
     writeRecorded(all);
 }
 
-std::vector<std::string> Session::heldListings() {
+std::vector<HeldPart> Session::heldListings() {
     const auto libraries=library().installed();
-    std::vector<std::string> out;
+    std::vector<HeldPart> out;
     std::lock_guard lock(recordedMutex);
     for(const auto& r:readRecorded())for(size_t i=0;i<r.package.parts.size() && i<r.listings.size();++i){
         const auto& q=r.package.parts[i];
         const bool here=q.kind=="library"?std::any_of(libraries.begin(),libraries.end(),[&](const auto& l){return l.id==q.id;}):
                         q.kind=="assets"?assets_.libraryVersion(q.id)==q.version:
                         q.kind=="build"?!r.package.otherBuild && q.platform==platform() && std::all_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();}):
-                        q.kind=="app"?q.platform==platform() && fs::exists(appFolder(q.id,q.version)/"installed.json"):
+                        q.kind=="app"?q.platform==platform() && [&]{const auto a=appRecord(q.id,q.version);return a.read && a.listing==r.listings[i];}():
                         false; // a licenses part goes beside each new build, so it is always read
-        if(here && !r.listings[i].empty())out.push_back(r.listings[i]);
+        if(here && !r.listings[i].empty())out.push_back({q.kind,q.id,q.version,q.platform,r.listings[i]});
     }
     return out;
 }
