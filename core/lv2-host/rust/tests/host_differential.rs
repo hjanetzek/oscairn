@@ -8,6 +8,7 @@
 use oscairn_lv2_urids::clap::*;
 use oscairn_lv2_urids::host::Host;
 use oscairn_lv2_urids::load::load_lv2_plugin;
+use oscairn_lv2_urids::patch::PropertyValue;
 use oscairn_lv2_urids::state_bridge::{AssetError, AssetReference, AssetResolver};
 use std::fmt::Write as _;
 use std::fs;
@@ -197,16 +198,18 @@ fn rust_lines(script: &str, work: &Path) -> String {
                 if number(tokens[1]) == 0 {
                     transport = None;
                 } else {
-                    let mut t = clap_event_transport_t::default();
-                    t.flags = hexnum(tokens[2]) as u32;
-                    t.song_pos_beats = hexnum(tokens[3]) as i64;
-                    t.song_pos_seconds = hexnum(tokens[4]) as i64;
-                    t.tempo = f64::from_bits(hexnum(tokens[5]));
-                    t.tempo_inc = f64::from_bits(hexnum(tokens[6]));
-                    t.bar_start = hexnum(tokens[7]) as i64;
-                    t.bar_number = tokens[8].parse::<i32>().expect("a bar number");
-                    t.tsig_num = number(tokens[9]) as u16;
-                    t.tsig_denom = number(tokens[10]) as u16;
+                    let t = clap_event_transport_t {
+                        flags: hexnum(tokens[2]) as u32,
+                        song_pos_beats: hexnum(tokens[3]) as i64,
+                        song_pos_seconds: hexnum(tokens[4]) as i64,
+                        tempo: f64::from_bits(hexnum(tokens[5])),
+                        tempo_inc: f64::from_bits(hexnum(tokens[6])),
+                        bar_start: hexnum(tokens[7]) as i64,
+                        bar_number: tokens[8].parse::<i32>().expect("a bar number"),
+                        tsig_num: number(tokens[9]) as u16,
+                        tsig_denom: number(tokens[10]) as u16,
+                        ..clap_event_transport_t::default()
+                    };
                     transport = Some(t);
                 }
             }
@@ -221,27 +224,29 @@ fn rust_lines(script: &str, work: &Path) -> String {
                 for c in 0..2 {
                     inbuf[c].resize(frames as usize, 0.0);
                     outbuf[c].resize(frames as usize, 7.0);
-                    for i in 0..frames as usize {
-                        inbuf[c][i] = (i as f32 * 0.5 - 3.0) * (c as f32 + 1.0);
+                    for (i, sample) in inbuf[c].iter_mut().enumerate() {
+                        *sample = (i as f32 * 0.5 - 3.0) * (c as f32 + 1.0);
                     }
                 }
                 let in_ptrs = [inbuf[0].as_ptr(), inbuf[1].as_ptr()];
                 let mut out_ptrs = [outbuf[0].as_mut_ptr(), outbuf[1].as_mut_ptr()];
-                let ret = host.process(
-                    in_ptrs.as_ptr(),
-                    ni,
-                    out_ptrs.as_mut_ptr(),
-                    no,
-                    frames,
-                    if pending.is_empty() { std::ptr::null() } else { pending.as_ptr() },
-                    pending.len() as u32,
-                    transport.as_ref().map_or(std::ptr::null(), |t| t as *const clap_event_transport_t),
-                );
+                let ret = unsafe {
+                    host.process(
+                        in_ptrs.as_ptr(),
+                        ni,
+                        out_ptrs.as_mut_ptr(),
+                        no,
+                        frames,
+                        if pending.is_empty() { std::ptr::null() } else { pending.as_ptr() },
+                        pending.len() as u32,
+                        transport.as_ref().map_or(std::ptr::null(), |t| t as *const clap_event_transport_t),
+                    )
+                };
                 writeln!(out, "block {slot} {} {frames} {ni} {no}", ret as u8).unwrap();
-                for c in 0..no as usize {
+                for (c, channel) in outbuf.iter().enumerate().take(no as usize) {
                     write!(out, "audio {c}").unwrap();
-                    for i in 0..frames as usize {
-                        write!(out, " {}", f32hex(outbuf[c][i])).unwrap();
+                    for &sample in channel.iter().take(frames as usize) {
+                        write!(out, " {}", f32hex(sample)).unwrap();
                     }
                     out.push('\n');
                 }
@@ -325,6 +330,57 @@ fn rust_lines(script: &str, work: &Path) -> String {
                 match host.load_state(directory.to_str().expect("a UTF-8 path")) {
                     Ok(()) => writeln!(out, "loadstate {slot} ok").unwrap(),
                     Err(e) => writeln!(out, "loadstate {slot} err {}", hex(e.as_bytes())).unwrap(),
+                }
+            }
+            "props" => {
+                let slot: usize = tokens[1].parse().unwrap();
+                let host = slots[slot].as_ref().expect("a loaded slot");
+                let mut list = host.properties();
+                list.sort_by(|a, b| a.uri.cmp(&b.uri));
+                writeln!(out, "props {slot} {}", list.len()).unwrap();
+                for p in list {
+                    writeln!(out, "prop {} {} {} {} {}", hex(p.uri.as_bytes()), hex(p.name.as_bytes()), p.type_ as u8, p.readable as u8, p.writable as u8).unwrap();
+                }
+            }
+            "setprop" => {
+                let slot: usize = tokens[1].parse().unwrap();
+                let uri_hex = tokens[2];
+                let uri = String::from_utf8(unhex(uri_hex)).unwrap();
+                let pv = match tokens[3] {
+                    "float" => PropertyValue::Float(f32::from_bits(hexnum(tokens[4]) as u32)),
+                    "string" => PropertyValue::String(String::from_utf8(unhex(tokens[4])).unwrap()),
+                    "int" => PropertyValue::Int(tokens[4].parse().unwrap()),
+                    other => panic!("unknown prop kind: {other}"),
+                };
+                let host = slots[slot].as_mut().expect("a loaded slot");
+                let ok = host.set_property(&uri, &pv);
+                writeln!(out, "setprop {slot} {uri_hex} {}", ok as u8).unwrap();
+            }
+            "reqprop" => {
+                let slot: usize = tokens[1].parse().unwrap();
+                let uri_hex = tokens[2];
+                let uri = String::from_utf8(unhex(uri_hex)).unwrap();
+                let host = slots[slot].as_mut().expect("a loaded slot");
+                let ok = host.request_property(&uri);
+                writeln!(out, "reqprop {slot} {uri_hex} {}", ok as u8).unwrap();
+            }
+            "service" => {
+                let slot: usize = tokens[1].parse().unwrap();
+                let host = slots[slot].as_mut().expect("a loaded slot");
+                host.service();
+                writeln!(out, "service {slot} ok").unwrap();
+            }
+            "propval" => {
+                let slot: usize = tokens[1].parse().unwrap();
+                let uri_hex = tokens[2];
+                let uri = String::from_utf8(unhex(uri_hex)).unwrap();
+                let host = slots[slot].as_ref().expect("a loaded slot");
+                match host.property_value(&uri) {
+                    None => writeln!(out, "propval {slot} {uri_hex} none").unwrap(),
+                    Some(PropertyValue::Float(f)) => writeln!(out, "propval {slot} {uri_hex} float {}", f32hex(f)).unwrap(),
+                    Some(PropertyValue::String(s)) => writeln!(out, "propval {slot} {uri_hex} string {}", hex(s.as_bytes())).unwrap(),
+                    Some(PropertyValue::Path(p)) => writeln!(out, "propval {slot} {uri_hex} path {}", hex(p.value.as_bytes())).unwrap(),
+                    Some(other) => panic!("unexpected propval variant: {other:?}"),
                 }
             }
             _ => panic!("unknown script command: {}", tokens[0]),
@@ -471,14 +527,14 @@ fn scenario(bundle: &str, empty_bundle: &str) -> String {
     let flags = (CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | CLAP_TRANSPORT_IS_PLAYING) as u64;
     let beats = (8.9999 * CLAP_BEATTIME_FACTOR as f64) as i64 as u64;
     let seconds = CLAP_SECTIME_FACTOR as u64;
-    let bar_start = (6 * CLAP_BEATTIME_FACTOR) as i64 as u64;
+    let bar_start = (6 * CLAP_BEATTIME_FACTOR) as u64;
     writeln!(s, "transport 1 {flags:x} {beats:x} {seconds:x} {:x} {:x} {bar_start:x} 42 6 8", bits(120.0), bits(0.1)).unwrap();
     event_lines(&mut s, &[Event::note(true, 60, 1.0, 0, 0, 0, -1), param_event(0, 0.5, 17), Event::note(false, 60, 0.5, 30, 0, 0, -1)]);
     writeln!(s, "block 3 64 1 1").unwrap();
     let flags = (CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE) as u64;
     let beats = (-1.5 * CLAP_BEATTIME_FACTOR as f64) as i64 as u64;
     let seconds = (-0.25 * CLAP_SECTIME_FACTOR as f64) as i64 as u64;
-    let bar_start = (-2 * CLAP_BEATTIME_FACTOR) as i64 as u64;
+    let bar_start = (-2 * CLAP_BEATTIME_FACTOR) as u64;
     writeln!(s, "transport 1 {flags:x} {beats:x} {seconds:x} {:x} {:x} {bar_start:x} -3 4 4", bits(90.0), bits(0.0)).unwrap();
     writeln!(s, "block 3 8 1 1").unwrap();
     writeln!(s, "block 3 0 1 1").unwrap();
@@ -579,7 +635,7 @@ fn scenario_rest(bundle: &str) -> String {
     let flags = (CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | CLAP_TRANSPORT_IS_PLAYING) as u64;
     let beats = (2.5 * CLAP_BEATTIME_FACTOR as f64) as i64 as u64;
     let seconds = (0.5 * CLAP_SECTIME_FACTOR as f64) as i64 as u64;
-    let bar_start = (0 * CLAP_BEATTIME_FACTOR) as i64 as u64;
+    let bar_start = 0u64;
     writeln!(s, "transport 1 {flags:x} {beats:x} {seconds:x} {:x} {:x} {bar_start:x} 7 6 8", bits(120.0), bits(0.1)).unwrap();
     writeln!(s, "block 16 8 1 1").unwrap();
     writeln!(s, "load 17 {b} {} 96000 512 0 16384 1048576 4194304", id("urn:oscairn:test:audit")).unwrap();
@@ -672,4 +728,113 @@ fn the_host_matches_the_cpp() {
         assert!(expected.lines().any(|l| l == line), "the transcript has {line}");
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+fn run_script_pair(tag: &str, script: &str) -> (String, String) {
+    let Some(oracle) = std::env::var_os("OSCAIRN_LV2_HOST_ORACLE") else {
+        return (String::new(), String::new());
+    };
+    let oracle = PathBuf::from(oracle);
+    let root = std::env::temp_dir().join(format!("oscairn-lv2-host-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cpp = root.join("cpp");
+    let rust = root.join("rust");
+    fs::create_dir_all(&cpp).expect("cpp work directory");
+    fs::create_dir_all(&rust).expect("rust work directory");
+    let expected = run_oracle(&oracle, &cpp, script);
+    let actual = rust_lines(script, &rust);
+    let _ = fs::remove_dir_all(&root);
+    (expected, actual)
+}
+
+/// Patch properties: properties(), requestProperty(), setProperty(), service(), propertyValue().
+#[test]
+fn patch_properties_match_the_cpp() {
+    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let b = hex(bundle.as_bytes());
+    let val_uri = id("urn:oscairn:test:value");
+    let text_uri = id("urn:oscairn:test:text");
+    let missing_uri = id("urn:oscairn:test:unknown");
+    let mut s = String::new();
+    writeln!(s, "load 0 {b} {} 48000 512 0 16384 1048576 4194304", id("urn:oscairn:test:patch")).unwrap();
+    writeln!(s, "props 0").unwrap();
+    writeln!(s, "propval 0 {val_uri}").unwrap();
+    writeln!(s, "propval 0 {text_uri}").unwrap();
+    // Request initial values via patch:Get.
+    writeln!(s, "reqprop 0 {val_uri}").unwrap();
+    writeln!(s, "reqprop 0 {text_uri}").unwrap();
+    writeln!(s, "reqprop 0 {missing_uri}").unwrap();
+    writeln!(s, "block 0 16 1 1").unwrap();
+    writeln!(s, "service 0").unwrap();
+    writeln!(s, "propval 0 {val_uri}").unwrap();
+    writeln!(s, "propval 0 {text_uri}").unwrap();
+    // Set new values via patch:Set (and reject mismatched type / unknown URI).
+    writeln!(s, "setprop 0 {val_uri} int 7").unwrap();
+    writeln!(s, "setprop 0 {missing_uri} float {:08x}", 2.5f32.to_bits()).unwrap();
+    writeln!(s, "setprop 0 {val_uri} float {:08x}", 3.75f32.to_bits()).unwrap();
+    writeln!(s, "setprop 0 {text_uri} string {}", hex(b"hello-patch")).unwrap();
+    writeln!(s, "block 0 16 1 1").unwrap();
+    writeln!(s, "service 0").unwrap();
+    writeln!(s, "propval 0 {val_uri}").unwrap();
+    writeln!(s, "propval 0 {text_uri}").unwrap();
+    let (expected, actual) = run_script_pair("patch", &s);
+    if expected.is_empty() {
+        return;
+    }
+    assert!(expected == actual, "{}", first_difference(&expected, &actual));
+    assert!(expected.contains(&format!("propval 0 {val_uri} float {:08x}", 1.25f32.to_bits())));
+    assert!(expected.contains(&format!("propval 0 {val_uri} float {:08x}", 3.75f32.to_bits())));
+    assert!(expected.contains(&format!("propval 0 {text_uri} string {}", hex(b"hello-patch"))));
+}
+
+/// Transport with CLAP_TRANSPORT_HAS_BEATS_TIMELINE and NO tempo, at start == 0 and mid-block start > 0.
+#[test]
+fn transport_without_tempo_matches_the_cpp() {
+    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let b = hex(bundle.as_bytes());
+    let mut s = String::new();
+    writeln!(s, "load 0 {b} {} 48000 512 0 16384 1048576 4194304", id("urn:oscairn:test:audit")).unwrap();
+    // 1. start == 0, playing, beats timeline + time signature, NO tempo: beat/bar/barBeat MUST be sent.
+    let no_tempo_flags = (CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | CLAP_TRANSPORT_IS_PLAYING) as u64;
+    let beats1 = (5.5 * CLAP_BEATTIME_FACTOR as f64) as i64 as u64;
+    let seconds1 = CLAP_SECTIME_FACTOR as u64;
+    let bar_start1 = (4 * CLAP_BEATTIME_FACTOR) as u64;
+    writeln!(s, "transport 1 {no_tempo_flags:x} {beats1:x} {seconds1:x} {:x} {:x} {bar_start1:x} 2 4 4", bits(0.0), bits(0.0)).unwrap();
+    writeln!(s, "block 0 64 1 1").unwrap();
+    // 2. Mid-block split (start == 0 and start == 17) without tempo: beat sent at start == 0, NOT re-sent at start == 17.
+    let beats2 = (9.25 * CLAP_BEATTIME_FACTOR as f64) as i64 as u64;
+    let bar_start2 = (8 * CLAP_BEATTIME_FACTOR) as u64;
+    writeln!(s, "transport 1 {no_tempo_flags:x} {beats2:x} {seconds1:x} {:x} {:x} {bar_start2:x} 3 4 4", bits(0.0), bits(0.0)).unwrap();
+    event_lines(&mut s, &[param_event(0, 1.0, 17)]);
+    writeln!(s, "block 0 64 1 1").unwrap();
+    let (expected, actual) = run_script_pair("notempo", &s);
+    if expected.is_empty() {
+        return;
+    }
+    assert!(expected == actual, "{}", first_difference(&expected, &actual));
+    // Verify the fixture actually observed beat == 5.5 on block 1 and beat == 9.25 on block 2.
+    assert!(expected.contains(&format!("value 0 7 {}", f64hex(5.5))));
+    assert!(expected.contains(&format!("value 0 7 {}", f64hex(9.25))));
+}
+
+/// Emitting > 512 MIDI events in a single block must drop past 512 and set outputPanic, matching C++.
+#[test]
+fn emitted_midi_overflow_matches_the_cpp() {
+    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
+    let b = hex(bundle.as_bytes());
+    let mut s = String::new();
+    writeln!(s, "load 0 {b} {} 48000 512 0 16384 1048576 4194304", id("urn:oscairn:test:synth")).unwrap();
+    // 520 MIDI CC events in one block; synth echoes all 520 to events_out, exceeding maxBlockEvents (512).
+    for i in 0..520u32 {
+        let e = Event::midi(0xb0, (i % 120) as u8, 64, i % 64, 0);
+        writeln!(s, "event {}", hex(&e.bytes)).unwrap();
+    }
+    writeln!(s, "block 0 64 1 1").unwrap();
+    let (expected, actual) = run_script_pair("midioverflow", &s);
+    if expected.is_empty() {
+        return;
+    }
+    assert!(expected == actual, "{}", first_difference(&expected, &actual));
+    // C++ drops the 8 excess events and sets outputPanic (so emitted count is 512, dropped_events == 8).
+    assert!(expected.contains("events 512\n"));
 }

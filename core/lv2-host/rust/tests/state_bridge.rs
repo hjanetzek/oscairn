@@ -479,7 +479,7 @@ unsafe fn execute_op(
             let value_ptr = if op.null {
                 std::ptr::null()
             } else if op.bytes.is_empty() {
-                b"\0".as_ptr() as *const c_void
+                c"".as_ptr() as *const c_void
             } else {
                 op.bytes.as_ptr() as *const c_void
             };
@@ -852,7 +852,7 @@ fn run_rust(script: &str) -> String {
                 emit(&format!(
                     "proxy handle={} descriptor={} pimpl={} uri={}",
                     flag(proxy.lv2_handle == bridge_ptr),
-                    flag(proxy.lv2_descriptor == &bridge.descriptor as *const LV2_Descriptor),
+                    flag(std::ptr::eq(proxy.lv2_descriptor, &bridge.descriptor)),
                     flag(proxy.pimpl == pimpl_ptr),
                     bstr_opt(uri.as_deref())
                 ));

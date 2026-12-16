@@ -210,8 +210,8 @@ impl Host {
 
     /// `Lv2Host::presets` (`Host.cpp:621-632`).
     pub fn presets(&mut self) -> Vec<PresetInfo> {
-        let type_node = OwnedNode::uri(self.world, PRESETS__PRESET);
-        let label = OwnedNode::uri(self.world, RDFS__LABEL);
+        let type_node = unsafe { OwnedNode::uri(self.world, PRESETS__PRESET) };
+        let label = unsafe { OwnedNode::uri(self.world, RDFS__LABEL) };
         let related = OwnedNodes(unsafe { lilv_plugin_get_related(self.plugin, type_node.as_ptr()) });
         let mut result = Vec::new();
         if related.0.is_null() {
@@ -236,7 +236,7 @@ impl Host {
         if !available.iter().any(|p| p.uri == id) {
             return Err("Unknown LV2 preset".to_string());
         }
-        let node = OwnedNode::uri(self.world, id);
+        let node = unsafe { OwnedNode::uri(self.world, id) };
         let state = OwnedState(unsafe { lilv_state_new_from_world(self.world, &mut self.map, node.as_ptr()) });
         if state.0.is_null() {
             return Err("Cannot read LV2 preset".to_string());

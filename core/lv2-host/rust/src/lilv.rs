@@ -188,6 +188,9 @@ extern "C" {
 }
 
 /// `lilv_instance_get_handle` (`lilv.h:1900`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid pointer to a `LilvInstance`.
 pub unsafe fn instance_get_handle(instance: *mut LilvInstance) -> *mut c_void {
     if instance.is_null() {
         return std::ptr::null_mut();
@@ -196,6 +199,10 @@ pub unsafe fn instance_get_handle(instance: *mut LilvInstance) -> *mut c_void {
 }
 
 /// `lilv_instance_connect_port` (`lilv.h:1916`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid `LilvInstance` pointer, and `data_location` must be valid
+/// for the plugin's port `port_index`.
 pub unsafe fn instance_connect_port(instance: *mut LilvInstance, port_index: u32, data_location: *mut c_void) {
     if instance.is_null() {
         return;
@@ -210,6 +217,9 @@ pub unsafe fn instance_connect_port(instance: *mut LilvInstance, port_index: u32
 }
 
 /// `lilv_instance_activate` (`lilv.h:1932`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid pointer to a `LilvInstance`.
 pub unsafe fn instance_activate(instance: *mut LilvInstance) {
     if instance.is_null() {
         return;
@@ -224,6 +234,10 @@ pub unsafe fn instance_activate(instance: *mut LilvInstance) {
 }
 
 /// `lilv_instance_run` (`lilv.h:1946`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid, activated `LilvInstance` with connected ports for
+/// `sample_count` frames.
 pub unsafe fn instance_run(instance: *mut LilvInstance, sample_count: u32) {
     if instance.is_null() {
         return;
@@ -238,6 +252,9 @@ pub unsafe fn instance_run(instance: *mut LilvInstance, sample_count: u32) {
 }
 
 /// `lilv_instance_deactivate` (`lilv.h:1958`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid pointer to a `LilvInstance`.
 pub unsafe fn instance_deactivate(instance: *mut LilvInstance) {
     if instance.is_null() {
         return;
@@ -252,6 +269,10 @@ pub unsafe fn instance_deactivate(instance: *mut LilvInstance) {
 }
 
 /// `lilv_instance_get_extension_data` (`lilv.h:1972`, inline).
+///
+/// # Safety
+/// `instance` must be null or a valid `LilvInstance` pointer, and `uri` must be a valid
+/// NUL-terminated C string.
 pub unsafe fn instance_get_extension_data(instance: *const LilvInstance, uri: *const c_char) -> *const c_void {
     if instance.is_null() {
         return std::ptr::null();
@@ -268,6 +289,9 @@ pub unsafe fn instance_get_extension_data(instance: *const LilvInstance, uri: *c
 }
 
 /// The LV2 state interface pointer for an instance, or null.
+///
+/// # Safety
+/// `instance` must be null or a valid pointer to a `LilvInstance`.
 pub unsafe fn instance_state_interface(instance: *const LilvInstance) -> *const LV2_State_Interface {
     instance_get_extension_data(instance, c"http://lv2plug.in/ns/ext/state#interface".as_ptr()).cast()
 }
@@ -335,9 +359,13 @@ pub mod uri {
 /// An owned `LilvNode` (the C++'s `own(lilv_new_uri(...))`).
 pub struct OwnedNode(pub *mut LilvNode);
 impl OwnedNode {
-    pub fn uri(world: *mut LilvWorld, value: &str) -> Self {
+    /// Create an owned URI node in `world`.
+    ///
+    /// # Safety
+    /// `world` must be a valid pointer to a `LilvWorld`.
+    pub unsafe fn uri(world: *mut LilvWorld, value: &str) -> Self {
         let text = std::ffi::CString::new(value).unwrap_or_default();
-        OwnedNode(unsafe { lilv_new_uri(world, text.as_ptr()) })
+        OwnedNode(lilv_new_uri(world, text.as_ptr()))
     }
     pub fn as_ptr(&self) -> *const LilvNode {
         self.0 as *const LilvNode
@@ -395,6 +423,9 @@ impl Drop for OwnedState {
 }
 
 /// `text(const LilvNode*)` (`Host.cpp:43`): the node's string, or empty for null.
+///
+/// # Safety
+/// `node` must be null or a valid pointer to a `LilvNode`.
 pub unsafe fn node_text(node: *const LilvNode) -> String {
     if node.is_null() {
         return String::new();
@@ -407,6 +438,9 @@ pub unsafe fn node_text(node: *const LilvNode) -> String {
 }
 
 /// `lilv_node_as_uri` as a byte string (for the patch property URI).
+///
+/// # Safety
+/// `node` must be null or a valid pointer to a `LilvNode`.
 pub unsafe fn node_uri(node: *const LilvNode) -> Vec<u8> {
     if node.is_null() {
         return Vec::new();

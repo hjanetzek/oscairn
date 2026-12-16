@@ -102,6 +102,9 @@ fn parse_minimum_size(lexical: &str) -> Option<u64> {
 }
 
 /// `Host.cpp:429-518`: build the port list, parameters and budgets. Does not construct `Patch`.
+///
+/// # Safety
+/// `world` and `plugin` must be valid Lilv pointers for the duration of this call.
 pub unsafe fn setup(
     world: *mut LilvWorld,
     plugin: *const LilvPlugin,
@@ -210,7 +213,7 @@ pub unsafe fn setup(
             let mut valid_minimum = true;
             if !minimum.0.is_null() {
                 let lexical = node_text(minimum.as_ptr());
-                valid_minimum = lilv_node_is_int(minimum.as_ptr()) && parse_minimum_size(&lexical).map_or(false, |v| { requested = v; true });
+                valid_minimum = lilv_node_is_int(minimum.as_ptr()) && parse_minimum_size(&lexical).is_some_and(|v| { requested = v; true });
             }
             if !valid_minimum {
                 if port.optional {

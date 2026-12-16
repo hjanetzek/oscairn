@@ -39,7 +39,7 @@ pub struct Host {
     pub(crate) scratch: TemporaryDirectory,
     pub(crate) assets: Option<*mut dyn AssetResolver>,
     pub(crate) state_assets: BTreeMap<Vec<u8>, AssetReference>,
-    pub(crate) patch: Option<Patch>,
+    pub(crate) patch: Option<Box<Patch>>,
     pub(crate) patch_input: u32,
     pub(crate) atom_object: u32,
     pub(crate) atom_blank: u32,
@@ -90,7 +90,7 @@ pub struct Host {
     pub(crate) head: AtomicUsize,
     pub(crate) tail: AtomicUsize,
     pub(crate) ordered: Vec<Timed>,
-    pub(crate) emitted: [Event; MAX_EVENTS],
+    pub(crate) emitted: [Event; MAX_BLOCK_EVENTS],
     pub(crate) emitted_count: u32,
     pub(crate) input_panic: bool,
     pub(crate) output_panic: bool,
@@ -219,7 +219,7 @@ impl Host {
     pub fn parameter_text(&self, _id: clap_id, value: f64) -> String {
         let mut buffer = [0u8; 512];
         unsafe {
-            snprintf(buffer.as_mut_ptr().cast::<c_char>(), buffer.len(), b"%.6f\0".as_ptr().cast::<c_char>(), value);
+            snprintf(buffer.as_mut_ptr().cast::<c_char>(), buffer.len(), c"%.6f".as_ptr(), value);
             CStr::from_ptr(buffer.as_ptr().cast::<c_char>()).to_string_lossy().into_owned()
         }
     }
@@ -236,16 +236,17 @@ impl Host {
         &self.emitted[..self.emitted_count as usize]
     }
     pub fn statistics(&self) -> Statistics {
-        let mut s = Statistics::default();
-        s.blocks = self.blocks.load(Ordering::SeqCst);
-        s.dropped_events = self.drops.load(Ordering::SeqCst) + self.worker.drops();
-        s.process_errors = self.errors.load(Ordering::SeqCst) + self.worker.errors();
-        s.last_microseconds = Self::f64_atomic(&self.last_us);
-        s.maximum_microseconds = Self::f64_atomic(&self.max_us);
-        s.deadline_misses = self.deadlines.load(Ordering::SeqCst);
-        s.control_silences = self.state_silences.load(Ordering::SeqCst);
-        s.cpu_microseconds = Self::f64_atomic(&self.total_us);
-        s
+        Statistics {
+            blocks: self.blocks.load(Ordering::SeqCst),
+            dropped_events: self.drops.load(Ordering::SeqCst) + self.worker.drops(),
+            process_errors: self.errors.load(Ordering::SeqCst) + self.worker.errors(),
+            last_microseconds: Self::f64_atomic(&self.last_us),
+            maximum_microseconds: Self::f64_atomic(&self.max_us),
+            deadline_misses: self.deadlines.load(Ordering::SeqCst),
+            control_silences: self.state_silences.load(Ordering::SeqCst),
+            cpu_microseconds: Self::f64_atomic(&self.total_us),
+            ..Statistics::default()
+        }
     }
     pub fn panic(&self) {
         self.resume_panic.store(true, Ordering::SeqCst);

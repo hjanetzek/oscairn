@@ -139,13 +139,10 @@ impl Host {
         }
         if port < -1
             || (port >= 0 && port as u32 >= self.note_inputs)
-            || channel < -1
-            || channel > 15
-            || key < -1
-            || key > 127
+            || !(-1..=15).contains(&channel)
+            || !(-1..=127).contains(&key)
             || !value.is_finite()
-            || value < 0.0
-            || value > 1.0
+            || !(0.0..=1.0).contains(&value)
             || (on && (key < 0 || channel < 0 || port < 0))
         {
             self.drops.fetch_add(1, Ordering::Relaxed);
@@ -222,7 +219,7 @@ impl Host {
                 forge.key(frame);
                 forge.long((t.song_pos_seconds as f64 / CLAP_SECTIME_FACTOR as f64 * rate).round() as i64 + if playing { start as i64 } else { 0 });
             }
-            if t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 && (elapsed != 0.0 || has_tempo) {
+            if t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE != 0 && (elapsed == 0.0 || has_tempo) {
                 let quarter = t.song_pos_beats as f64 / CLAP_BEATTIME_FACTOR as f64
                     + if has_tempo { (elapsed * t.tempo + elapsed * (elapsed - 1.0) * 0.5 * t.tempo_inc) / rate / 60.0 } else { 0.0 };
                 let beat_value = quarter * beat_scale;
@@ -284,8 +281,8 @@ impl Host {
                 break;
             }
             if patch && (body_type == self.atom_object || body_type == self.atom_blank) {
-                let slice = unsafe { std::slice::from_raw_parts(seq.add(offset + 16), 8 + body_size as usize) };
-                let collected = self.patch.as_ref().map_or(true, |p| p.collect(slice));
+                let slice = unsafe { std::slice::from_raw_parts(seq.add(offset + 8), 8 + body_size as usize) };
+                let collected = self.patch.as_ref().is_none_or(|p| p.collect(slice));
                 if !collected {
                     self.drops.fetch_add(1, Ordering::Relaxed);
                 }
@@ -294,15 +291,12 @@ impl Host {
                 let bytes = unsafe { std::slice::from_raw_parts(seq.add(offset + 16), body_size as usize) };
                 if time_frames < 0
                     || time_frames >= frames as i64
-                    || body_size < 1
-                    || body_size > 3
+                    || !(1..=3).contains(&body_size)
                     || midi_size(bytes[0]) != body_size
                     || (body_size > 1 && bytes[1] > 127)
                     || (body_size > 2 && bytes[2] > 127)
+                    || self.emitted_count as usize == self.emitted.len()
                 {
-                    self.drops.fetch_add(1, Ordering::Relaxed);
-                    self.output_panic = true;
-                } else if self.emitted_count as usize == self.emitted.len() {
                     self.drops.fetch_add(1, Ordering::Relaxed);
                     self.output_panic = true;
                 } else {

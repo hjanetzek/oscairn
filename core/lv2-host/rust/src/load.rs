@@ -35,6 +35,7 @@ extern "C" {
     fn strdup(s: *const c_char) -> *mut c_char;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn empty_host(world: *mut LilvWorld, urids: Box<Urids>, worker: Box<Worker>, map: LV2_URID_Map, unmap: LV2_URID_Unmap, mode: ProcessingMode, rate: f64, frames: u32, scratch: TemporaryDirectory) -> Host {
     Host {
         world,
@@ -97,7 +98,7 @@ fn empty_host(world: *mut LilvWorld, urids: Box<Urids>, worker: Box<Worker>, map
         head: AtomicUsize::new(0),
         tail: AtomicUsize::new(0),
         ordered: vec![crate::host::Timed::default(); MAX_BLOCK_EVENTS + MAX_PROCESS_EVENTS],
-        emitted: [Event::default(); MAX_EVENTS],
+        emitted: [Event::default(); MAX_BLOCK_EVENTS],
         emitted_count: 0,
         input_panic: false,
         output_panic: false,
@@ -205,8 +206,7 @@ unsafe extern "C" fn make_path(handle: *mut c_void, relative: *const c_char) -> 
         use std::os::unix::ffi::OsStrExt;
         let text = path.as_os_str().as_bytes();
         let copy = crate::host::cstring(&String::from_utf8_lossy(text));
-        let out = strdup(copy.as_ptr());
-        out
+        strdup(copy.as_ptr())
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -316,16 +316,15 @@ impl Host {
         let bundle_uri = OwnedNode(lilv_new_file_uri(self.world, std::ptr::null(), path_c.as_ptr()));
         lilv_world_load_bundle(self.world, bundle_uri.as_ptr());
         let plugins = lilv_world_get_all_plugins(self.world);
-        let plugin: *const LilvPlugin;
-        if id.is_empty() {
+        let plugin: *const LilvPlugin = if id.is_empty() {
             if lilv_plugins_size(plugins) != 1 {
                 return Err(format!("LV2 bundle must contain one plugin, or supply pluginId as its URI: {bundle}"));
             }
-            plugin = lilv_plugins_get(plugins, lilv_plugins_begin(plugins));
+            lilv_plugins_get(plugins, lilv_plugins_begin(plugins))
         } else {
             let key = OwnedNode::uri(self.world, id);
-            plugin = lilv_plugins_get_by_uri(plugins, key.as_ptr());
-        }
+            lilv_plugins_get_by_uri(plugins, key.as_ptr())
+        };
         if plugin.is_null() || !lilv_plugin_verify(plugin) {
             return Err(format!("No valid matching LV2 plugin in {bundle}"));
         }
@@ -419,16 +418,14 @@ impl Host {
         self.values = setup.values.into_iter().map(|v| AtomicU64::new(v.to_bits())).collect();
         let mut patch_needed = false;
         for i in 0..self.ports.len() {
-            if self.ports[i].kind == crate::ports::Kind::Atom && self.ports[i].patch {
-                if self.patch.is_none() {
-                    patch_needed = true;
-                    break;
-                }
+            if self.ports[i].kind == crate::ports::Kind::Atom && self.ports[i].patch && self.patch.is_none() {
+                patch_needed = true;
+                break;
             }
         }
         if patch_needed {
             let properties = read_patch_properties(self.world, plugin)?;
-            let patch = Patch::new(properties, &self.urids);
+            let patch = Box::new(Patch::new(properties, &self.urids));
             self.atom_object = self.urids.urid(ATOM__OBJECT);
             self.atom_blank = self.urids.urid(ATOM__BLANK);
             self.patch = Some(patch);
