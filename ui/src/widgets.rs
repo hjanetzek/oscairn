@@ -1981,6 +1981,7 @@ mod tests {
     /// drop_frees -- --ignored --nocapture`.
     #[test]
     #[ignore]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))] // in_use reads the allocator, which only these have
     fn drop_frees() {
         #[cfg(target_os = "macos")]
         fn in_use() -> u64 {
