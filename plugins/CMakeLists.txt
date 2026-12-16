@@ -22,6 +22,9 @@ install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
 oscairn_add_plugin(oscairn_delay oscairn-delay delay/delay.cpp)
 # A modulator with no sound: sends on a param-target lane (RFC 0002) to parameters and controls.
 oscairn_add_plugin(oscairn_lfo oscairn-lfo lfo/lfo.cpp)
+# Keep the LFO's arithmetic unfused like Rust's default, so the Rust differential compares exact bits
+# on clang and GCC alike (lfo.cpp has multiply-adds in wave/blep).
+target_compile_options(oscairn_lfo PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
 # Split and Join, the nodes at either end of a part's left/right, mid/side and band lanes.
 oscairn_add_plugin(oscairn_splitters oscairn-splitters splitters/splitters.cpp)
 
@@ -114,6 +117,11 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME splitters-rust-cargo COMMAND ${splitters_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline --target-dir "${splitters_rust_target}"
         WORKING_DIRECTORY "${splitters_rust_dir}")
     set_tests_properties(splitters-rust-cargo PROPERTIES TIMEOUT 300)
+endif()
+
+# The Rust LFO (issue #452) and its differential against the C++ build, for the build computer only.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(lfo/rust)
 endif()
 
 # Modular instrument (plugins/modular): downloads JUCE, so only when asked for.
