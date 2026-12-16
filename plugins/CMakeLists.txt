@@ -83,6 +83,11 @@ add_library(oscairn-test-sampler MODULE ../core/engine/tests/test_sampler.cpp)
 target_link_libraries(oscairn-test-sampler PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-test-sampler PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
+# The Rust LFO (issue #452) and its differential against the C++ build, for the build computer only.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(lfo/rust)
+endif()
+
 # Modular instrument (plugins/modular): downloads JUCE, so only when asked for.
 if(OSCAIRN_MODULAR)
     add_subdirectory(modular)
