@@ -12,7 +12,7 @@
 //! A panel's controls (a wheel, the lever, pedals) are played by identity (Session::controller_control): links, holding,
 //! sprung inputs and a control's standard function, from the built-in source.
 //!
-//! shortcut: no navigation (ControllerInput::control with a Navigation) and no ignored inputs from a host profile yet.
+//! shortcut: no ignored inputs from a host profile yet.
 
 use super::assignments::{resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
@@ -22,8 +22,8 @@ use super::{Session, WireOwner, MASTER_SLOTS};
 use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_engine_core::graph::Graph;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, OnceLock};
 
 /// BankKind: a part's Assign banks, the role banks, and its effects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,6 +235,8 @@ pub struct MidiQueue {
     epoch: AtomicU64,                   // the table the MIDI threads write: tables[epoch % 2]
     writers: [AtomicU64; 2],            // the MIDI threads writing each table now
     dropped: AtomicU64,
+    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    woken: AtomicBool,
 }
 pub const MIDI_QUEUE: usize = 1024;
 /// The controls' edges one table keeps between two drains: a controller's knobs, faders, buttons and pads, many times.
@@ -262,6 +264,19 @@ impl MidiQueue {
             epoch: AtomicU64::new(0),
             writers: [AtomicU64::new(0), AtomicU64::new(0)],
             dropped: AtomicU64::new(0),
+            wake: OnceLock::new(),
+            woken: AtomicBool::new(false),
+        }
+    }
+    /// Sets the lock-free wake callback called once per drain when a MIDI thread pushes a message.
+    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.wake.set(wake);
+    }
+    fn notify(&self) {
+        if self.woken.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
+            if let Some(w) = self.wake.get() {
+                w();
+            }
         }
     }
     /// Any thread: a message from the input numbered `source`. False: neither the queue nor the table could hold it, so
@@ -282,6 +297,7 @@ impl MidiQueue {
                     Ok(_) => {
                         slot[1].store(word, Relaxed);
                         slot[0].store(at + 1, Release);
+                        self.notify();
                         return true;
                     }
                     Err(now) => at = now,
@@ -289,6 +305,7 @@ impl MidiQueue {
             } else if turn < at {
                 // A lap behind: full.
                 if self.keep(source, bytes, number) {
+                    self.notify();
                     return true;
                 }
                 self.dropped.fetch_add(1, Relaxed);
@@ -398,6 +415,7 @@ impl MidiQueue {
     /// The control thread only: every message waiting, the queue's and the table's, in the order they came. The table the
     /// MIDI threads wrote is taken whole once none is writing it, its keys freed.
     fn drain(&self) -> Vec<(u8, [u8; 3], usize)> {
+        self.woken.store(false, Release);
         let mut all = Vec::new();
         while let Some(m) = self.pop() {
             all.push(m);
@@ -1346,6 +1364,11 @@ impl Session {
     pub fn controller_midi_input(&self) -> ControllerMidi {
         ControllerMidi(self.controller.midi.clone())
     }
+    /// Registers a callback invoked once per drain when a MIDI input thread pushes a controller message,
+    /// so the host can wake the control thread immediately instead of waiting for the next 5 ms tick.
+    pub fn set_controller_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.controller.midi.set_wake(Arc::new(wake));
+    }
     /// The controllers' MIDI messages dropped: neither the queue nor its table of each control's latest could hold
     /// them. The host adds them to the session status's midiEventDrops.
     pub fn midi_event_drops(&self) -> u64 {
@@ -1427,6 +1450,22 @@ impl Session {
             // A lever or wheel that plays nothing is still the control moved last, for learn and for a client to see
             // which one it is.
             control.clone_into(&mut self.controller.touched);
+        }
+        played
+    }
+
+    /// ControllerInput::control(name, input, navigation): in list mode (`controllers.view` `lists: true`) the control
+    /// does not play and always records its navigation; outside list mode it plays first and records navigation only if
+    /// nothing played it.
+    pub fn controller_control_with_navigation(&mut self, control: &str, input: ControlInput, navigation: Navigation) -> bool {
+        let lists = self.controller.lists;
+        let played = if lists { false } else { self.controller_control(control, input) };
+        if !played || lists {
+            let delta = match navigation.action {
+                NavigationAction::Move | NavigationAction::Step => i64::from(navigation.steps),
+                NavigationAction::Confirm | NavigationAction::Cancel => 1,
+            };
+            *self.controller.navigation.entry(navigation_key(navigation.action, navigation.pane)).or_insert(0) += delta;
         }
         played
     }
@@ -1970,5 +2009,89 @@ mod tests {
         assert_eq!(relative_steps(Encoding::SignMagnitude, 0x41, [0, 0]), -1);
         assert_eq!(relative_steps(Encoding::Steps, 9, [8, 9]), -1);
         assert_eq!(relative_steps(Encoding::Absolute, 9, [8, 9]), 0);
+    }
+
+    #[test]
+    fn navigation_records_moves_in_list_mode_and_when_unmapped() {
+        assert_eq!(navigation_key(NavigationAction::Move, -1), "move");
+        assert_eq!(navigation_key(NavigationAction::Move, 0), "move:0");
+        assert_eq!(navigation_key(NavigationAction::Confirm, 1), "confirm:1");
+        assert_eq!(navigation_key(NavigationAction::Cancel, -1), "cancel");
+        assert_eq!(navigation_key(NavigationAction::Step, 2), "step:2");
+
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let turn = ControlInput { kind: InputKind::Relative, value: 0.1 };
+        let mv = Navigation { action: NavigationAction::Move, pane: 0, steps: 3 };
+        // Outside list mode, an unmapped control records navigation.
+        assert!(!session.controller_control_with_navigation("dial", turn, mv));
+        assert_eq!(session.controller_state().navigation.get("move:0"), Some(&3));
+        // Confirm and cancel increment by 1 regardless of steps.
+        assert!(!session.controller_control_with_navigation("ok", turn, Navigation { action: NavigationAction::Confirm, pane: -1, steps: 5 }));
+        assert!(!session.controller_control_with_navigation("esc", turn, Navigation { action: NavigationAction::Cancel, pane: 1, steps: 9 }));
+        assert!(!session.controller_control_with_navigation("inc", turn, Navigation { action: NavigationAction::Step, pane: 0, steps: -2 }));
+        let nav = session.controller_state().navigation;
+        assert_eq!(nav.get("confirm"), Some(&1));
+        assert_eq!(nav.get("cancel:1"), Some(&1));
+        assert_eq!(nav.get("step:0"), Some(&-2));
+        // In list mode, navigation is always recorded and the control does not play.
+        session.set_control_view(ControlView { lists: Some(true), ..ControlView::default() }).unwrap();
+        assert!(!session.controller_control_with_navigation("dial", turn, mv));
+        assert_eq!(session.controller_state().navigation.get("move:0"), Some(&6));
+    }
+
+    #[test]
+    fn controller_midi_push_wakes_once_per_drain() {
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let w = wakes.clone();
+        session.set_controller_wake(move || {
+            w.fetch_add(1, Relaxed);
+        });
+        let midi = session.controller_midi_input();
+        assert!(midi.push(1, &[0xB0, 1, 64]));
+        assert!(midi.push(1, &[0xB0, 1, 65]));
+        assert_eq!(wakes.load(Relaxed), 1, "multiple pushes before drain wake once");
+        session.take_controller_midi();
+        assert!(midi.push(1, &[0xB0, 1, 66]));
+        assert_eq!(wakes.load(Relaxed), 2, "next push after drain wakes again");
+    }
+}
+
+/// Physical panel navigation action (physical_controls.h's Navigation::Action).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavigationAction {
+    #[default]
+    Move,
+    Confirm,
+    Cancel,
+    Step,
+}
+
+/// Physical panel navigation in list views (physical_controls.h's Navigation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Navigation {
+    pub action: NavigationAction,
+    pub pane: i32,
+    pub steps: i32,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        Self { action: NavigationAction::Move, pane: -1, steps: 1 }
+    }
+}
+
+/// A navigation's key in ControllerState::navigation (physical_controls.h's navigationKey).
+pub fn navigation_key(action: NavigationAction, pane: i32) -> String {
+    let name = match action {
+        NavigationAction::Move => "move",
+        NavigationAction::Confirm => "confirm",
+        NavigationAction::Cancel => "cancel",
+        NavigationAction::Step => "step",
+    };
+    if pane < 0 {
+        name.to_owned()
+    } else {
+        format!("{name}:{pane}")
     }
 }
