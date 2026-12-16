@@ -124,6 +124,48 @@ if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
     add_subdirectory(lfo/rust)
 endif()
 
+# The Rust port of Basic Synth (plugins/basic-synth/rust), built beside the C++ plugin without replacing it, and
+# compared to it sample by sample and state by state. Only where a POSIX host can dlopen both.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    set(basic_synth_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/basic-synth/rust")
+    set(basic_synth_rust_target "${CMAKE_BINARY_DIR}/basic-synth-rust")
+    set(basic_synth_rust_built "${basic_synth_rust_target}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_basic_synth${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${basic_synth_rust_built}"
+        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO}
+            build --release --locked --offline --target-dir "${basic_synth_rust_target}"
+        WORKING_DIRECTORY "${basic_synth_rust_dir}"
+        DEPENDS
+            "${basic_synth_rust_dir}/Cargo.toml"
+            "${basic_synth_rust_dir}/Cargo.lock"
+            "${basic_synth_rust_dir}/rust-toolchain.toml"
+            "${basic_synth_rust_dir}/src/lib.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
+            "${CMAKE_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs"
+            "${CMAKE_SOURCE_DIR}/core/clap-host/rust/vendor/oscairn-clap-sys/src/bindings.rs"
+        COMMENT "cargo build the Rust Basic Synth"
+        VERBATIM)
+    add_custom_target(oscairn_rust_basic_synth ALL DEPENDS "${basic_synth_rust_built}")
+    add_executable(oscairn-basic-synth-rust-differential basic-synth/rust/tests/differential.cpp)
+    target_include_directories(oscairn-basic-synth-rust-differential PRIVATE
+        "${CMAKE_SOURCE_DIR}/core/clap-ext/include"
+        "${CMAKE_SOURCE_DIR}/core/clap-host/third_party/clap/include"
+        "${CMAKE_SOURCE_DIR}/core/clap-host/tests")
+    target_link_libraries(oscairn-basic-synth-rust-differential PRIVATE ${CMAKE_DL_LIBS})
+    add_dependencies(oscairn-basic-synth-rust-differential oscairn_basic_synth oscairn_rust_basic_synth)
+    add_test(NAME basic-synth-rust-differential
+        COMMAND oscairn-basic-synth-rust-differential $<TARGET_FILE:oscairn_basic_synth> "${basic_synth_rust_built}")
+    set_tests_properties(basic-synth-rust-differential PROPERTIES TIMEOUT 300)
+    add_test(NAME basic-synth-rust-cargo
+        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO}
+            test --release --locked --offline --target-dir "${basic_synth_rust_target}"
+        WORKING_DIRECTORY "${basic_synth_rust_dir}")
+    set_tests_properties(basic-synth-rust-cargo PROPERTIES TIMEOUT 300)
+endif()
+
 # Modular instrument (plugins/modular): downloads JUCE, so only when asked for.
 if(OSCAIRN_MODULAR)
     add_subdirectory(modular)
