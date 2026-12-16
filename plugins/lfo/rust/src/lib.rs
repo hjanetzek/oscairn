@@ -367,8 +367,9 @@ fn apply_param(params: &Params, h: &clap_event_header) {
     if e.param_id < 1 || e.param_id > COUNT as u32 || !e.value.is_finite() {
         return;
     }
-    // Params::set clamps to the table's range and rounds stepped parameters, as plugins/lfo/lfo.cpp applyParam.
-    params.set(e.param_id, e.value);
+    // Clamp, then round when stepped, as plugins/lfo/lfo.cpp applyParam (Params::set rounds first, which
+    // leaves -0.0 where the C++ gives 0.0 for a stepped value in (-0.5, 0)).
+    params.set_exact(e.param_id, params_table()[e.param_id as usize - 1].clamp(e.value));
 }
 
 // The Lfo pointer behind a host's clap_plugin pointer, or None for null inputs.
