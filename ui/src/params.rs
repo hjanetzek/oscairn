@@ -1419,6 +1419,7 @@ impl Screen {
             Edit::List(e) if e == k => (true, 0),
             _ => (false, 0),
         };
+        let is_stop = t.control == Control::Stop;
         let from = if p.bipolar() { 0.5 } else { 0. };
         GridTile {
             x: t.rect.x,
@@ -1428,15 +1429,15 @@ impl Screen {
             kind: t.control as i32,
             name: name.as_str().into(),
             value: value.into(),
-            norm: norm as f32,
+            norm: if is_stop { 0. } else { norm as f32 },
             high,
-            bipolar: p.bipolar(),
-            arc: grid::arc(from, norm).into(),
+            bipolar: !is_stop && p.bipolar(),
+            arc: if is_stop { Default::default() } else { grid::arc(from, norm).into() },
             choices: ModelRc::new(VecModel::from(choices)),
             icons: ModelRc::new(VecModel::from(icons)),
             icon,
-            chosen: (v - p.min).round() as i32,
-            on: v > p.min,
+            chosen: if is_stop { 0 } else { (v - p.min).round() as i32 },
+            on: !is_stop && v > p.min,
             cursor: self.cursor == Some(k),
             editing,
             part,
@@ -1449,11 +1450,11 @@ impl Screen {
             op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
             // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
             // values have no plugin default to differ from: it says which differ from their reference (#531).
-            default: if t.control == Control::Stop || t.param >= self.own {
+            default: if is_stop || t.param >= self.own {
                 false
             } else if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
             // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
-            ghost: self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32),
+            ghost: if is_stop { -1. } else { self.waiting.iter().find(|w| w.0 == self.node && w.1 == p.id).map_or(-1., |w| w.2 as f32) },
         }
     }
 

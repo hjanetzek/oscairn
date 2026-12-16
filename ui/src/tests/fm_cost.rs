@@ -342,3 +342,259 @@ fn part_edit_while_playing_costs() {
     // made anew (85 kpx here before #733; on the unit the whole page with it, 60 ms a frame while chords played).
     assert!(worst_meter < window / 20, "a meter tick repainted {worst_meter} px of {window}");
 }
+
+/// Option B-style widgets on Part Edit at the FANTOM's 1280x720 at scale 1.55, drawn into the device's two buffers a
+/// quarter turn round: changing one parameter of an 8-row operator table repaints that cell/row, not all 8 rows or
+/// every sibling widget; changing a non-widget parameter or ticking meters/CPU does not repaint idle widgets.
+#[cfg(feature = "widgets")]
+#[test]
+fn widget_repaint_costs() {
+    use slint::platform::software_renderer::{RenderingRotation, RepaintBufferType};
+    crate::widgets::reset();
+    let dir = std::env::temp_dir().join(format!("oscairn-widget-repaint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("widgets")).unwrap();
+
+    // 8-row, 40-param table widget (modeled on fm#21 operators.slint).
+    let operators_slint = r#"import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Operators inherits OscairnWidget {
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <[int]> steps;
+    in property <int> selected: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0.1111, w: 1, h: 0.1111, label: "Operator 1", kind: "adjust", index: 0 },
+        { x: 0, y: 0.2222, w: 1, h: 0.1111, label: "Operator 2", kind: "adjust", index: 5 },
+        { x: 0, y: 0.3333, w: 1, h: 0.1111, label: "Operator 3", kind: "adjust", index: 10 },
+        { x: 0, y: 0.4444, w: 1, h: 0.1111, label: "Operator 4", kind: "adjust", index: 15 },
+        { x: 0, y: 0.5556, w: 1, h: 0.1111, label: "Operator 5", kind: "adjust", index: 20 },
+        { x: 0, y: 0.6667, w: 1, h: 0.1111, label: "Operator 6", kind: "adjust", index: 25 },
+        { x: 0, y: 0.7778, w: 1, h: 0.1111, label: "Operator 7", kind: "adjust", index: 30 },
+        { x: 0, y: 0.8889, w: 1, h: 0.1111, label: "Operator 8", kind: "adjust", index: 35 }
+    ];
+    property <[float]> colx: [0.0, 0.1, 0.4, 0.56, 0.72, 0.86];
+    property <[float]> colw: [0.1, 0.3, 0.16, 0.16, 0.14, 0.14];
+    property <length> rowh: root.height / 9;
+    Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    for n in 8: Rectangle {
+        y: (n + 1) * root.rowh; width: root.width; height: root.rowh;
+        Text { x: 0; width: root.colw[0] * root.width; color: Theme.operators[n]; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; text: n + 1; }
+        Rectangle { x: root.colx[1] * root.width + 2px; y: 2px; width: (root.colw[1] * root.width - 4px) * root.values[n * 5]; height: root.rowh - 4px; background: Theme.operators[n].with-alpha(0.6); }
+        Text { x: root.colx[1] * root.width; width: root.colw[1] * root.width; color: Theme.ink; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; text: root.texts[n * 5]; }
+        for k in 4: Text { x: root.colx[k + 2] * root.width; width: root.colw[k + 2] * root.width; color: Theme.ink; font-size: Theme.small; horizontal-alignment: center; vertical-alignment: center; text: root.texts[n * 5 + k + 1]; }
+    }
+}
+"#;
+    // 8-path, 72-param envelope widget (modeled on fm#21 envelopes.slint).
+    let envelopes_slint = r#"import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Envelopes inherits OscairnWidget {
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <int> selected: -1;
+    out property <[Stop]> stops: [];
+    property <int> sel: max(root.selected, 0);
+    property <length> pt: 6px;
+    property <length> ph: root.height - root.pt - 14px;
+    property <length> pw: root.width;
+    property <length> hold: root.pw * 0.14;
+    property <length> seg: (root.pw - root.hold) / 4;
+    property <length> least: min(20px, root.seg / 4);
+    Rectangle { y: root.pt; width: root.pw; height: root.ph; background: Theme.surface; border-width: Theme.hair; border-color: Theme.border; }
+    for m in 2: Path {
+        property <int> n: m;
+        property <int> b: n * 9;
+        property <float> lv: root.values[b + 8];
+        property <length> x1: root.least + root.values[b] * (root.seg - root.least);
+        property <length> x2: root.seg + root.least + root.values[b + 2] * (root.seg - root.least);
+        property <length> x3: 2 * root.seg + root.least + root.values[b + 4] * (root.seg - root.least);
+        property <length> x4: 3 * root.seg + root.hold + root.least + root.values[b + 6] * (root.seg - root.least);
+        x: 0; y: root.pt; width: root.pw; height: root.ph;
+        stroke: n == root.sel ? Theme.operators[n] : Theme.operators[n].with-alpha(0.45);
+        stroke-width: n == root.sel ? Theme.stroke * 1.5 : Theme.hair;
+        viewbox-width: root.pw / 1px;
+        viewbox-height: root.ph / 1px;
+        MoveTo { x: 0; y: root.ph / 1px; }
+        LineTo { x: x1 / 1px; y: (root.ph * (1 - lv * root.values[b + 1])) / 1px; }
+        LineTo { x: x2 / 1px; y: (root.ph * (1 - lv * root.values[b + 3])) / 1px; }
+        LineTo { x: x3 / 1px; y: (root.ph * (1 - lv * root.values[b + 5])) / 1px; }
+        LineTo { x: (3 * root.seg + root.hold) / 1px; y: (root.ph * (1 - lv * root.values[b + 5])) / 1px; }
+        LineTo { x: x4 / 1px; y: (root.ph * (1 - lv * root.values[b + 7])) / 1px; }
+    }
+    Text { x: 0; y: root.height - 14px; width: root.pw; height: 14px; color: Theme.ink; font-size: Theme.small; vertical-alignment: center;
+           text: "Operator " + (root.sel + 1) + "  output level " + root.texts[root.sel * 9 + 8]; }
+}
+"#;
+    std::fs::write(dir.join("widgets/operators.slint"), operators_slint).unwrap();
+    std::fs::write(dir.join("widgets/envelopes.slint"), envelopes_slint).unwrap();
+
+    // 104 params: 40 for operators (id 1..=40), 64 more for envelopes (id 41..=104; op level shared from operators).
+    let mut params_json = Vec::new();
+    for id in 1u32..=104 {
+        params_json.push(json!({
+            "id": id, "name": format!("P{id}"), "module": "FM", "field": "", "index": id - 1,
+            "minimum": 0., "maximum": 100., "defaultValue": 50., "stepped": false, "flags": 0,
+            "widget": "auto", "priority": 0, "group": 0
+        }));
+    }
+    let op_refs: Vec<serde_json::Value> = (0..40).map(|i| json!({"module": "FM", "field": "", "index": i})).collect();
+    let mut env_refs = Vec::new();
+    for op in 0..8 {
+        for s in 0..8 {
+            env_refs.push(json!({"module": "FM", "field": "", "index": 40 + op * 8 + s}));
+        }
+        env_refs.push(json!({"module": "FM", "field": "", "index": op * 5})); // shared output level
+    }
+    let layout = json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Operators", "elements": [
+            {"element": "widget", "source": "widgets/operators.slint", "component": "Operators", "api": 1,
+                "parameters": op_refs,
+                "fallback": {"element": "knob", "label": "Op 1", "parameter": {"module": "FM", "field": "", "index": 0}},
+                "place": {"x": 0, "y": 0, "w": 6, "h": 3}},
+            {"element": "widget", "source": "widgets/envelopes.slint", "component": "Envelopes", "api": 1,
+                "parameters": env_refs,
+                "fallback": {"element": "knob", "label": "Env 1", "parameter": {"module": "FM", "field": "", "index": 40}},
+                "place": {"x": 6, "y": 0, "w": 6, "h": 3}}
+        ]}]
+    })
+    .to_string();
+
+    fit_to_window();
+    let mut s = Screen::sized(1280, 720);
+    s.set_scale(1.55);
+    let tiles: Vec<crate::EditTile> = ["PART", "FM"]
+        .iter()
+        .enumerate()
+        .map(|(k, n)| crate::EditTile { name: (*n).into(), kind: k as i32, ..Default::default() })
+        .collect();
+    s.ui.global::<crate::EditState>().set_tiles(slint::ModelRc::new(slint::VecModel::from(tiles)));
+    s.ui.set_screen(7);
+    let mut p = crate::params::Screen::new(&s.ui);
+    p.open(3, "FM");
+    p.set_plugin("org.oscairn.fm.test", "0.6.8", Some(dir.clone()));
+    p.set_layouts(vec![layout]);
+    p.shown();
+    p.reply(Request::List, Ok(json!({"parameters": params_json})));
+    let vals: Vec<serde_json::Value> = (1u32..=104).map(|id| json!({"node": 3, "param": id, "value": 50.})).collect();
+    p.reply(Request::Values, Ok(json!({"values": vals})));
+    s.frame();
+    p.shown();
+    s.frame();
+    while crate::widgets::idle() {}
+    p.shown();
+    s.frame();
+    s.frame();
+    assert_eq!(s.ui.global::<crate::WidgetState>().get_places().row_count(), 2, "both widgets drawn (msg: {})", s.ui.global::<crate::GridState>().get_message());
+
+    let window = s.w * s.h;
+    let (mut buffers, mut ages, mut back) = ([vec![Rgb8Pixel::default(); window], vec![Rgb8Pixel::default(); window]], [0u8, 0u8], 0);
+    type Rect = (i32, i32, u32, u32);
+    let mut device_frame = |screen: &mut super::Screen| -> Option<(usize, Vec<Rect>)> {
+        slint::platform::update_timers_and_animations();
+        let mut painted = None;
+        screen.window.draw_if_needed(|renderer| {
+            renderer.set_repaint_buffer_type(match ages[back] {
+                1 => RepaintBufferType::ReusedBuffer,
+                2 => RepaintBufferType::SwappedBuffers,
+                _ => RepaintBufferType::NewBuffer,
+            });
+            renderer.set_rendering_rotation(RenderingRotation::Rotate90);
+            let region = renderer.render(&mut buffers[back], super::H);
+            let rects: Vec<(i32, i32, u32, u32)> = region.iter().map(|(o, sz)| (o.x, o.y, sz.width, sz.height)).collect();
+            let px: usize = rects.iter().map(|&(_, _, w, h)| w as usize * h as usize).sum();
+            painted = Some((px, rects));
+        });
+        painted.as_ref()?;
+        let (a, b) = ages.split_at_mut(1);
+        if back == 0 { super::age::presented(&mut a[0], &mut b[0]) } else { super::age::presented(&mut b[0], &mut a[0]) }
+        back = 1 - back;
+        painted
+    };
+    for _ in 0..4 {
+        s.window.request_redraw();
+        device_frame(&mut s);
+    }
+
+    // 1. Change 1 non-shared, non-stop param in operators.slint (id 2 = Op 1 Coarse).
+    let mut op_coarse_px = 0usize;
+    let mut op_coarse_frames = 0usize;
+    let mut sample_rects = vec![];
+    for k in 1..=20 {
+        p.changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 2, "value": 10. + k as f64 * 3.}]}));
+        p.shown();
+        if let Some((px, rects)) = device_frame(&mut s) {
+            op_coarse_px += px;
+            op_coarse_frames += 1;
+            sample_rects = rects;
+        }
+    }
+    let avg_op_coarse = op_coarse_px / op_coarse_frames.max(1);
+    println!("widget_repaint: 1 op coarse param: {op_coarse_frames} frames, avg {avg_op_coarse} px/frame of {window}, rects={sample_rects:?}");
+
+    // 2. Change 1 non-stop param in envelopes.slint (id 50 = Op 2 Attack Time).
+    let mut env_px = 0usize;
+    let mut env_frames = 0usize;
+    for k in 1..=20 {
+        p.changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 50, "value": 10. + k as f64 * 3.}]}));
+        p.shown();
+        if let Some((px, rects)) = device_frame(&mut s) {
+            env_px += px;
+            env_frames += 1;
+            sample_rects = rects;
+        }
+    }
+    let avg_env = env_px / env_frames.max(1);
+    println!("widget_repaint: 1 env param (op 2): {env_frames} frames, avg {avg_env} px/frame of {window}, rects={sample_rects:?}");
+
+    // 3. Change 1 stop-bound param in operators.slint (id 1 = Op 1 Level, shared with envelopes + stop 0).
+    let mut op_level_px = 0usize;
+    let mut op_level_frames = 0usize;
+    for k in 1..=20 {
+        p.changed(&json!({"changes": [{"node": 3, "kind": "value", "param": 1, "value": 10. + k as f64 * 3.}]}));
+        p.shown();
+        if let Some((px, rects)) = device_frame(&mut s) {
+            op_level_px += px;
+            op_level_frames += 1;
+            sample_rects = rects;
+        }
+    }
+    let avg_op_level = op_level_px / op_level_frames.max(1);
+    println!("widget_repaint: 1 op level param (shared+stop): {op_level_frames} frames, avg {avg_op_level} px/frame of {window}, rects={sample_rects:?}");
+
+    // 4. Zero param changes, p.shown() called repeatedly: must draw 0 frames.
+    let mut idle_frames = 0usize;
+    for _ in 0..10 {
+        p.shown();
+        if device_frame(&mut s).is_some() {
+            idle_frames += 1;
+        }
+    }
+    println!("widget_repaint: idle shown() x10: {idle_frames} frames");
+
+    // 5. Top-bar CPU tick with zero param changes: must repaint only the top-bar CPU readout (~2 kpx), not the widgets.
+    // Flush the 2-buffer swap history from step 3 first.
+    for _ in 0..2 {
+        super::meters(&s.ui, 25, 40);
+        device_frame(&mut s);
+    }
+    let mut cpu_px = 0usize;
+    let mut cpu_frames = 0usize;
+    let mut cpu_rects = vec![];
+    for k in 1..=10 {
+        super::meters(&s.ui, 30 + (k * 13) % 60, 40);
+        if let Some((px, rects)) = device_frame(&mut s) {
+            cpu_px += px;
+            cpu_frames += 1;
+            cpu_rects = rects;
+        }
+    }
+    let avg_cpu = cpu_px / cpu_frames.max(1);
+    println!("widget_repaint: top-bar cpu tick with widgets active: {cpu_frames} frames, avg {avg_cpu} px/frame of {window}, rects={cpu_rects:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(idle_frames, 0, "unchanged widget inputs must not repaint");
+    assert!(avg_cpu < 10_000, "CPU tick with widgets active repainted {avg_cpu} px/frame");
+    // Changing one cell in operators.slint must repaint only that cell (well under 30 kpx), not the whole 240+ kpx widget!
+    assert!(avg_op_coarse < 30_000, "changing 1 cell in Operators repainted {avg_op_coarse} px/frame (whole widget blowup)");
+}
