@@ -14,7 +14,8 @@
 //!
 //! Any refusal is `{"error":"<why>"}`. Packages are untrusted; the reader checks them.
 use oscairn_package::container::Container;
-use oscairn_package::read::{missing, read, read_manifest, PartState, Selection};
+use oscairn_package::manifest::Kind;
+use oscairn_package::read::{missing, read, read_manifest, PartState, Selection, SkipPart};
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -35,11 +36,35 @@ fn container(r: &Value) -> Result<Container, String> {
     Ok(c)
 }
 
+fn kind_of(name: &str) -> Option<Kind> {
+    match name {
+        "build" => Some(Kind::Build),
+        "assets" => Some(Kind::Assets),
+        "library" => Some(Kind::Library),
+        "licenses" => Some(Kind::Licenses),
+        "app" => Some(Kind::App),
+        _ => None,
+    }
+}
+
 fn selection(r: &Value) -> Selection {
     Selection {
         platform: r["platform"].as_str().map(str::to_owned),
         optional: r["optional"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
-        skip: r["skip"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+        skip: r["skip"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                Some(SkipPart {
+                    kind: kind_of(x["kind"].as_str()?)?,
+                    id: x["id"].as_str().unwrap_or_default().to_owned(),
+                    version: x["version"].as_str().unwrap_or_default().to_owned(),
+                    platform: x["platform"].as_str().unwrap_or_default().to_owned(),
+                    listing: x["listing"].as_str()?.to_owned(),
+                })
+            })
+            .collect(),
         ..Selection::default()
     }
 }

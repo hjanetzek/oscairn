@@ -19,6 +19,7 @@ mod notes;
 #[cfg(feature = "package")]
 mod package;
 mod plan;
+pub mod pool;
 mod route;
 mod run;
 #[cfg(test)]
