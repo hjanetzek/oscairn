@@ -635,7 +635,7 @@ fn a_widgets_resources_stay_in_its_folder() {
     {
         let e = widgets::compile_widget(&dir, "outside.slint", "Outside").err().expect("a source linked out of the folder");
         assert!(e.contains("outside the widget's folder"), "{e}");
-        let w = crate::plugin_layout::Widget { source: "widgets/outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0, tab: None };
+        let w = crate::plugin_layout::Widget { source: "widgets/outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], selection: None, data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0, tab: None };
         match widgets::look("p", "1", Some(&dir), &w) {
             widgets::Look::Fallback(why) => assert!(why.contains("outside the widget's folder"), "{why}"),
             _ => panic!("a source linked out of the folder was read"),
@@ -760,6 +760,7 @@ fn a_widget_loads_no_other_plugins_widget_files() {
         component: component.into(),
         api: 1,
         params: vec![],
+        selection: None,
         data: vec![],
         place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
         items: 0..0,
@@ -786,4 +787,164 @@ fn a_widget_loads_no_other_plugins_widget_files() {
     let e = widgets::compile_widget(&folder, &key.file, "Mine").err().expect("the import is refused");
     assert!(e.contains("outside the widget's folder"), "{e}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Four operators' level, attack and release (OP1 to OP4, index 0, 1, 2; ids 10n, 10n + 1, 10n + 2).
+fn operators() -> serde_json::Value {
+    let p = |id: u32, name: String, module: String, index: u64| {
+        json!({"id": id, "name": name, "module": module, "field": "", "index": index, "minimum": 0., "maximum": 1.,
+            "defaultValue": 0., "stepped": false, "flags": 0, "widget": "auto", "priority": 0, "group": 0})
+    };
+    let all: Vec<serde_json::Value> = (1..=4u32)
+        .flat_map(|n| [(0, "Level"), (1, "Attack"), (2, "Release")].map(|(k, what)| p(10 * n + k, format!("{what} {n}"), format!("OP{n}"), k as u64)))
+        .collect();
+    json!({ "parameters": all })
+}
+
+fn op(n: u64, k: u64) -> serde_json::Value {
+    json!({"module": format!("OP{n}"), "field": "", "index": k})
+}
+
+/// A page sharing a selection of the four operators (#716): the host's row of it, a widget of their levels and one of
+/// the chosen operator's attack and release (ops.slint, openv.slint), and a detail of its attack, which the knobs play.
+fn shared_layout() -> String {
+    json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Operators", "elements": [
+            {"element": "selection", "id": "operator", "count": 4, "label": "Operator", "place": {"x": 0, "y": 0, "w": 12, "h": 1}},
+            {"element": "widget", "source": "widgets/ops.slint", "component": "Ops", "api": 1, "selection": "operator",
+                "parameters": (1..=4).map(|n| op(n, 0)).collect::<Vec<_>>(),
+                "fallback": {"element": "knob", "label": "Level", "parameter": op(1, 0)}, "place": {"x": 0, "y": 1, "w": 6, "h": 5}},
+            {"element": "widget", "source": "widgets/openv.slint", "component": "OpEnv", "api": 1, "selection": "operator",
+                "parameters": (1..=4).flat_map(|n| [op(n, 1), op(n, 2)]).collect::<Vec<_>>(),
+                "fallback": {"element": "label", "text": "Envelope"}, "place": {"x": 6, "y": 1, "w": 6, "h": 5}},
+            {"element": "detail", "from": "operator", "elements": [
+                {"element": "knob", "label": "Attack", "parameter": {"module": "OP{i}", "field": "", "index": 1}}]}]}]
+    })
+    .to_string()
+}
+
+/// `shared_layout` opened, each operator n's level 0.2n, attack 0.1n and release 0.05n.
+fn open_shared(s: &mut Screen, part_edit: bool) -> Page {
+    let p = open_with(s, &layouts(), "1.0", shared_layout(), part_edit, operators());
+    let v = |param: u32, value: f64| json!({"node": 3, "param": param, "value": value});
+    let values: Vec<serde_json::Value> = (1..=4u32).flat_map(|n| [v(10 * n, 0.2 * n as f64), v(10 * n + 1, 0.1 * n as f64), v(10 * n + 2, 0.05 * n as f64)]).collect();
+    p.borrow_mut().reply(Request::Values, Ok(json!({ "values": values })));
+    s.frame();
+    p.borrow_mut().out.clear();
+    p
+}
+
+/// The selection's own tile: a row of buttons, one per entry, and the one chosen (from 0).
+fn selection_tile(ui: &Shell) -> (usize, Vec<String>, i32) {
+    let (k, t) = tiles(ui).into_iter().enumerate().find(|(_, t)| t.name == "Operator").expect("the selection's row");
+    assert_eq!(t.kind, 2, "drawn as a row of buttons");
+    (k, t.choices.iter().map(|c| c.to_string()).collect(), t.chosen)
+}
+
+/// What the page told the engine, but texts and values asked for: a selection is the page's own, so a choice sends nothing
+/// but the page published to the screen knobs.
+fn told(p: &Page) -> Vec<(&'static str, serde_json::Value)> {
+    std::mem::take(&mut p.borrow_mut().out).into_iter().map(|o| (o.1, o.2)).filter(|o| o.0 != "params.text" && o.0 != "params.get").collect()
+}
+
+/// A shared selection (#716) is drawn once by the host, a row of buttons the cursor reaches and a press then the dial,
+/// or a touch, chooses on;
+/// choosing sends the engine nothing (no parameter, no gesture, no text), and the page's detail and the knobs under the
+/// screen follow it.
+#[test]
+fn a_selection_is_drawn_once_and_chosen_without_touch() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open_shared(&mut s, false);
+    let (k, choices, chosen) = selection_tile(&s.ui);
+    assert_eq!((choices, chosen), (vec!["1".to_string(), "2".into(), "3".into(), "4".into()], 0), "four entries, the first chosen");
+    assert_eq!(tiles(&s.ui).iter().filter(|t| t.name == "Operator").count(), 1, "shown once");
+    assert!(p.borrow().knob_labels(1)[0].starts_with("Attack 1 "), "the knobs play the first operator's detail: {:?}", p.borrow().knob_labels(2));
+    // The dial's first move shows the cursor on the first tile, the selection; a press, then the dial changes it.
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Operator"));
+    told(&p);
+    p.borrow_mut().act(Action::Confirm(None));
+    p.borrow_mut().act(Action::Move { pane: None, by: 2 });
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).2, 2, "the dial chose the third");
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Operator"), "the cursor stays on it");
+    assert!(p.borrow().knob_labels(1)[0].starts_with("Attack 3 "), "the knobs follow the selection: {:?}", p.borrow().knob_labels(2));
+    let sent = told(&p);
+    assert!(sent.iter().all(|o| o.0 == "controllers.view"), "a choice tells the engine nothing but the knobs' page: {sent:?}");
+    let published: Vec<u64> = sent.last().map_or(vec![], |o| o.1["screen"]["params"].as_array().unwrap().iter().map(|e| e["param"].as_u64().unwrap()).collect());
+    assert_eq!(published.first(), Some(&31), "the third operator's attack on the first knob: {published:?}");
+    assert!(published.iter().all(|id| *id < 100), "no knob plays the selection: {published:?}");
+    // Past the last entry it stays; a press ends the edit.
+    p.borrow_mut().act(Action::Move { pane: None, by: 5 });
+    p.borrow_mut().act(Action::Confirm(None));
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).2, 3, "the dial chose the last");
+    // A touch on a button chooses it.
+    p.borrow_mut().tap(k as i32, 1);
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).2, 1, "a touch chose the second");
+    assert!(told(&p).iter().all(|o| o.0 == "controllers.view"));
+}
+
+/// Two widgets share the selection (#716): both are told the entry chosen (from 0); the host's row, a press on a
+/// widget's stop and a touch on a widget choose it for all; the widget's knob then changes the chosen operator's value;
+/// and a widget's `choose` that answers no input is dropped. Pictures at a desktop's and the FANTOM's sizes.
+#[test]
+#[cfg(feature = "widgets")]
+fn widgets_share_a_selection() {
+    for (w, h, scale, name) in [(1440, 900, 1.0, "widget-selection-desktop"), (1280, 720, 1.55, "widget-selection-fantom")] {
+        let mut s = Screen::sized(w, h);
+        s.set_scale(scale);
+        let p = open_shared(&mut s, false);
+        idle(&mut s);
+        idle(&mut s);
+        assert_eq!(stops(&s.ui), ["Level 1", "Level 2", "Level 3", "Level 4", "Attack", "Release"], "{name}: both drawn");
+        let selected = |w: usize| p.borrow().widget_instance(w).and_then(|i| i.get_property("selected").ok());
+        let at = |n: f64| Some(slint_interpreter::Value::Number(n));
+        assert_eq!((selected(0), selected(1)), (at(0.), at(0.)), "{name}: the first entry");
+        // The host's row: both follow.
+        let (k, ..) = selection_tile(&s.ui);
+        p.borrow_mut().tap(k as i32, 2);
+        s.frame();
+        assert_eq!((selected(0), selected(1)), (at(2.), at(2.)), "{name}: the row chose the third for both");
+        // A press on the levels widget's second stop: its activate chooses the second, for both and the row.
+        while cursor(&s.ui).as_deref() != Some("Level 2") {
+            p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        }
+        p.borrow_mut().act(Action::Confirm(None));
+        s.frame();
+        s.frame();
+        assert_eq!((selected(0), selected(1), selection_tile(&s.ui).2), (at(1.), at(1.), 1), "{name}: a stop chose the second");
+        p.borrow_mut().act(Action::Cancel(None));
+        // The envelope widget's knob changes the chosen operator's attack.
+        while cursor(&s.ui).as_deref() != Some("Attack") {
+            p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        }
+        p.borrow_mut().out.clear();
+        p.borrow_mut().act(Action::Move { pane: Some(1), by: 10 });
+        s.frame();
+        let out = sets(&p);
+        assert_eq!(out.len(), 1, "{name}: {out:?}");
+        assert_eq!(out[0].0, 21, "{name}: the second operator's attack");
+        assert!((out[0].1 - 0.3).abs() < 1e-9, "{name}: {out:?}");
+        // A choice the widget makes on its own is dropped.
+        let called = p.borrow().widget_instance(0).unwrap().invoke("choose", &[slint_interpreter::Value::Number(3.)]);
+        assert!(called.is_ok(), "{name}: {called:?}");
+        s.frame();
+        s.frame();
+        assert_eq!((selected(0), selection_tile(&s.ui).2), (at(1.), 1), "{name}: no choice without the person");
+        // A touch on the levels widget's fourth bar chooses the fourth.
+        let (_, _, (x, y, w, h)) = sliders(&s.ui).into_iter().find(|n| n.0 == "Level 4").expect("the fourth bar's node");
+        touch(&s, "down", x + w / 2., y + h / 2.);
+        touch(&s, "up", x + w / 2., y + h / 2.);
+        s.frame();
+        s.frame();
+        assert_eq!((selected(0), selected(1), selection_tile(&s.ui).2), (at(3.), at(3.), 3), "{name}: a touch chose the fourth");
+        assert!(told(&p).iter().all(|o| o.0 == "controllers.view" || o.0 == "params.gesture"), "{name}: choosing sets nothing");
+        p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        s.frame();
+        png(&s, name);
+    }
 }
