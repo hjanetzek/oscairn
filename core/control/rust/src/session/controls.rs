@@ -12,8 +12,7 @@
 
 use super::Session;
 use clap_sys::ext::params::{CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
-use oscairn_clap_host::Instance;
-use oscairn_engine_core::graph::{ControlCurve, ControlTarget, ControlTargets, Graph, GRAPH_INPUT, GRAPH_OUTPUT};
+use oscairn_engine_core::graph::{ControlCurve, ControlTarget, ControlTargets, Graph, Host, GRAPH_INPUT, GRAPH_OUTPUT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 
@@ -196,7 +195,7 @@ impl Sum {
 
 /// Session::SentModulation: by plugin instance, so a new one starts unmodulated.
 pub(super) struct SentModulation {
-    host: Weak<Instance>,
+    host: Weak<Host>,
     param: u32,
     amount: f64,
 }
@@ -762,7 +761,7 @@ impl Session {
             }
         }
         // Anything not planned waits for its commit.
-        let node_of: BTreeMap<*const Instance, u32> =
+        let node_of: BTreeMap<*const Host, u32> =
             self.nodes.keys().filter(|&&id| self.graph.planned(id)).filter_map(|&id| Some((std::sync::Arc::as_ptr(&self.graph.node(id)?.host), id))).collect();
         // What was sent: kept, sent again, or taken back to 0; a plugin gone takes its modulation with it.
         let mut sent = std::mem::take(&mut self.controls.modulation);

@@ -1,0 +1,1587 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! PreparedInstrument (core/engine/src/PreparedInstrument.cpp): a pool of up to eight plugin instances behind one graph
+//! host for a plain instrument (no audio input, audio output, 1 to 16 note inputs, no note output, no native sound
+//! contexts). Each slot owns a `NoteRoute` ledger, per-channel selection routes new notes on the audio thread with no
+//! allocations or locks, and snapshots store the pool ("pool 1", each slot's name and inner snapshot, per-channel
+//! selection) in the exact layout the C++ reads and writes.
+
+use crate::event::{Event, CORE_SPACE, GESTURE_BEGIN, GESTURE_END, MIDI, NOTE_CHOKE, NOTE_END, NOTE_ID, NOTE_ON, NOTE_SIZE, PARAM_MOD, PARAM_NOTE, PARAM_VALUE};
+use crate::route::{NoteRoute, Slot};
+use clap_sys::events::clap_event_transport;
+use oscairn_clap_host::state::{self, Bundle};
+use oscairn_clap_host::{
+    oscairn_clap_assets, Descriptor, Failure, Instance, Parameter, Port, Statistics,
+};
+use oscairn_clap_sys::{
+    oscairn_effect_resources_t, oscairn_memory_t, oscairn_sound_context_info_t,
+    oscairn_sound_parameter_t, oscairn_voice_budget_context_t, oscairn_voice_budget_importance_t,
+    oscairn_voice_budget_note_t,
+};
+use std::cell::UnsafeCell;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::Arc;
+
+pub use oscairn_clap_sys::oscairn_sound_parameter_t as SoundParameter;
+
+/// PreparedInstrument's slot capacity.
+pub const CAPACITY: usize = 8;
+/// kick::clap::Host::maxProcessEvents: a graph block's notes plus its beat and harmony.
+const EVENT_CAPACITY: usize = 2 * 512 + 1 + 32;
+/// Bounded retired-plan queue capacity (BoundedQueue<Plan*, 32>).
+const RETIRED_CAPACITY: usize = 32;
+const CLAP_INVALID_ID: u32 = u32::MAX;
+const PARAM_IS_READONLY: u32 = 1 << 2;
+
+/// Whether `PreparedInstrument` wraps this plugin (PreparedInstrument.cpp's preparedInstrument).
+pub fn should_pool(h: &Instance) -> bool {
+    let inputs = h.ports(true, <[_]>::len);
+    let outputs = h.ports(false, <[_]>::len);
+    h.failure().is_empty()
+        && h.sound_context_capacity() == 0
+        && inputs == 0
+        && outputs != 0
+        && (1..=16).contains(&h.note_input_ports())
+        && h.note_output_ports() == 0
+}
+
+/// A graph node's host: either a plugin instance directly (effects, native sound-context instruments, stand-ins) or a
+/// plain instrument wrapped in a `PreparedInstrument` pool.
+pub enum Host {
+    Direct(Instance),
+    Pool(Box<PreparedInstrument>),
+}
+
+impl Host {
+    /// Wrap a plain instrument in a `PreparedInstrument` pool when it qualifies (PreparedInstrument.cpp's
+    /// `preparedInstrument`); otherwise keep it direct.
+    pub fn wrap(instance: Instance, rate: f64, frames: u32) -> Host {
+        if should_pool(&instance) {
+            Host::Pool(Box::new(PreparedInstrument::new(instance, rate, frames)))
+        } else {
+            Host::Direct(instance)
+        }
+    }
+
+    /// Keep an instance direct without wrapping (used for stand-ins and plugins already held directly).
+    pub fn direct(instance: Instance) -> Host {
+        Host::Direct(instance)
+    }
+
+    pub fn is_pooled(&self) -> bool {
+        matches!(self, Host::Pool(_))
+    }
+
+    pub fn failure(&self) -> String {
+        match self {
+            Host::Direct(h) => h.failure().to_owned(),
+            Host::Pool(p) => p.failure(),
+        }
+    }
+
+    pub fn descriptor<R>(&self, f: impl FnOnce(&Descriptor) -> R) -> R {
+        match self {
+            Host::Direct(h) => h.descriptor(f),
+            Host::Pool(p) => p.base().descriptor(f),
+        }
+    }
+
+    pub fn parameters<R>(&self, f: impl FnOnce(&[Parameter]) -> R) -> R {
+        match self {
+            Host::Direct(h) => h.parameters(f),
+            Host::Pool(p) => p.base().parameters(f),
+        }
+    }
+
+    pub fn ports<R>(&self, input: bool, f: impl FnOnce(&[Port]) -> R) -> R {
+        match self {
+            Host::Direct(h) => h.ports(input, f),
+            Host::Pool(p) => p.base().ports(input, f),
+        }
+    }
+
+    pub fn note_input_ports(&self) -> u32 {
+        match self {
+            Host::Direct(h) => h.note_input_ports(),
+            Host::Pool(p) => p.note_ports,
+        }
+    }
+
+    pub fn note_output_ports(&self) -> u32 {
+        match self {
+            Host::Direct(h) => h.note_output_ports(),
+            Host::Pool(_) => 0,
+        }
+    }
+
+    pub fn uses_clap_notes(&self, port: u32) -> bool {
+        match self {
+            Host::Direct(h) => h.uses_clap_notes(port),
+            Host::Pool(p) => port < p.note_ports,
+        }
+    }
+
+    pub fn takes_sysex(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.takes_sysex(),
+            Host::Pool(p) => p.base().takes_sysex(),
+        }
+    }
+
+    pub fn emits_sysex(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.emits_sysex(),
+            Host::Pool(_) => false,
+        }
+    }
+
+    pub fn supports_state(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.supports_state(),
+            Host::Pool(p) => p.selected_host().supports_state(),
+        }
+    }
+
+    pub fn sound_context_mode(&self) -> &'static str {
+        match self {
+            Host::Direct(h) => {
+                if h.sound_context_capacity() != 0 {
+                    "native"
+                } else {
+                    "unsupported"
+                }
+            }
+            Host::Pool(_) => "instances",
+        }
+    }
+
+    pub fn sound_context_capacity(&self) -> u32 {
+        match self {
+            Host::Direct(h) => h.sound_context_capacity(),
+            Host::Pool(_) => CAPACITY as u32,
+        }
+    }
+
+    pub fn has_window(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.has_window(),
+            Host::Pool(p) => p.selected_host().has_window(),
+        }
+    }
+
+    pub fn prepares_snapshots(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.prepares_snapshots(),
+            Host::Pool(_) => false,
+        }
+    }
+
+    pub fn rings_out(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.rings_out(),
+            Host::Pool(_) => false,
+        }
+    }
+
+    pub fn saves_sounds(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.saves_sounds(),
+            Host::Pool(_) => false,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            Host::Direct(h) => h.revision(),
+            Host::Pool(p) => p.base().revision(),
+        }
+    }
+
+    pub fn value_rescans(&self) -> u64 {
+        match self {
+            Host::Direct(h) => h.value_rescans(),
+            Host::Pool(p) => p.selected_host().value_rescans(),
+        }
+    }
+
+    pub fn service(&self) {
+        match self {
+            Host::Direct(h) => h.service(),
+            Host::Pool(p) => p.service(),
+        }
+    }
+
+    pub fn reset(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.reset(),
+            Host::Pool(p) => p.reset(),
+        }
+    }
+
+    pub fn reconfigure(&self, rate: f64, frames: u32) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.reconfigure(rate, frames),
+            Host::Pool(p) => p.reconfigure(rate, frames),
+        }
+    }
+
+    pub fn set_memory_room(&self, bytes: u64) {
+        match self {
+            Host::Direct(h) => h.set_memory_room(bytes),
+            Host::Pool(p) => p.set_memory_room(bytes),
+        }
+    }
+
+    pub fn set_active_outputs(&self, ports: u64) {
+        match self {
+            Host::Direct(h) => h.set_active_outputs(ports),
+            Host::Pool(p) => p.set_active_outputs(ports),
+        }
+    }
+
+    pub fn set_assets(&self, assets: Option<oscairn_clap_assets>) {
+        match self {
+            Host::Direct(h) => h.set_assets(assets),
+            Host::Pool(p) => p.set_assets(assets),
+        }
+    }
+
+    pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.show_window(show, title),
+            Host::Pool(p) => p.show_window(show, title),
+        }
+    }
+
+    pub fn declared_memory(&self) -> Option<oscairn_memory_t> {
+        match self {
+            Host::Direct(h) => h.declared_memory(),
+            Host::Pool(p) => p.declared_memory(),
+        }
+    }
+
+    pub fn effect_resources(&self) -> Option<oscairn_effect_resources_t> {
+        match self {
+            Host::Direct(h) => h.effect_resources(),
+            Host::Pool(_) => None,
+        }
+    }
+
+    pub fn parameter_value(&self, id: u32) -> f64 {
+        match self {
+            Host::Direct(h) => h.parameter_value(id),
+            Host::Pool(p) => p.selected_host().parameter_value(id),
+        }
+    }
+
+    pub fn parameter_text(&self, id: u32, value: f64) -> Vec<u8> {
+        match self {
+            Host::Direct(h) => h.parameter_text(id, value),
+            Host::Pool(p) => p.selected_host().parameter_text(id, value),
+        }
+    }
+
+    pub fn set_parameter(&self, id: u32, value: f64) -> bool {
+        match self {
+            Host::Direct(h) => h.set_parameter(id, value),
+            Host::Pool(p) => p.selected_call(|h| h.set_parameter(id, value)),
+        }
+    }
+
+    pub fn parameter_gesture(&self, id: u32, begin: bool) -> bool {
+        match self {
+            Host::Direct(h) => h.parameter_gesture(id, begin),
+            Host::Pool(p) => p.selected_call(|h| h.parameter_gesture(id, begin)),
+        }
+    }
+
+    pub fn pop_output(&self) -> Option<oscairn_clap_host::event::Event> {
+        match self {
+            Host::Direct(h) => h.pop_output(),
+            Host::Pool(p) => p.pop_output(),
+        }
+    }
+
+    pub fn save_state(&self, path: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.save_state(path),
+            Host::Pool(p) => p.selected_host().save_state(path),
+        }
+    }
+
+    pub fn load_state(&self, path: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.load_state(path),
+            Host::Pool(p) => {
+                let id = p.prepare_sound("Restored", &[], path, "", "", "", "")?;
+                let _ = p.select_sound(id, -1)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn load_preset(&self, uri: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.load_preset(uri),
+            Host::Pool(p) => {
+                let id = p.prepare_sound("Preset", &[], "", uri, "", "", "")?;
+                let _ = p.select_sound(id, -1)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
+        match self {
+            Host::Direct(h) => h.asset_dependencies(),
+            Host::Pool(p) => p.asset_dependencies(),
+        }
+    }
+
+    pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
+        match self {
+            Host::Direct(h) => h.sound_contexts(),
+            Host::Pool(p) => p.sound_contexts(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_sound(
+        &self,
+        name: &str,
+        values: &[oscairn_sound_parameter_t],
+        state: &str,
+        preset: &str,
+        sfz: &str,
+        library: &str,
+        directory: &str,
+    ) -> Result<u32, Failure> {
+        match self {
+            Host::Direct(h) => h.prepare_sound(name, values, state, preset, sfz, library, directory),
+            Host::Pool(p) => p.prepare_sound(name, values, state, preset, sfz, library, directory),
+        }
+    }
+
+    pub fn select_sound(&self, id: u32, channel: i16) -> Result<bool, Failure> {
+        match self {
+            Host::Direct(h) => h.select_sound(id, channel),
+            Host::Pool(p) => p.select_sound(id, channel),
+        }
+    }
+
+    pub fn discard_sound(&self, id: u32, cut_tail: bool) -> Result<bool, Failure> {
+        match self {
+            Host::Direct(h) => h.discard_sound(id),
+            Host::Pool(p) => p.discard_sound(id, cut_tail),
+        }
+    }
+
+    pub fn choke_retiring(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.choke_retiring(),
+            Host::Pool(_) => false,
+        }
+    }
+
+    pub fn prepare_snapshot(&self, directory: &str) -> Result<[u32; 16], Failure> {
+        match self {
+            Host::Direct(h) => h.prepare_snapshot(directory),
+            Host::Pool(_) => Err(Failure::invalid("Plugin cannot prepare a snapshot beside its sounds")),
+        }
+    }
+
+    pub fn save_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.save_snapshot(directory),
+            Host::Pool(p) => p.save_snapshot(directory),
+        }
+    }
+
+    pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.load_snapshot(directory),
+            Host::Pool(p) => p.load_snapshot(directory),
+        }
+    }
+
+    // --- Audio thread methods (zero allocation, zero locks) ---
+
+    pub fn panic(&self) {
+        match self {
+            Host::Direct(h) => h.panic(),
+            Host::Pool(p) => p.panic.store(true, Relaxed),
+        }
+    }
+
+    pub fn output_events(&self) -> &[Event] {
+        match self {
+            Host::Direct(h) => {
+                let ev = h.output_events();
+                // SAFETY: oscairn_clap_host::event::Event and crate::event::Event are both #[repr(C, align(8))] [u8; 64].
+                unsafe { std::slice::from_raw_parts(ev.as_ptr().cast::<Event>(), ev.len()) }
+            }
+            Host::Pool(p) => p.output_events(),
+        }
+    }
+
+    pub fn output_event_drops(&self) -> u64 {
+        match self {
+            Host::Direct(h) => h.output_event_drops(),
+            Host::Pool(p) => p.output_event_drops(),
+        }
+    }
+
+    pub fn statistics(&self) -> Statistics {
+        match self {
+            Host::Direct(h) => h.statistics(),
+            Host::Pool(p) => p.statistics(),
+        }
+    }
+
+    pub fn asleep(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.asleep(),
+            Host::Pool(p) => p.asleep(),
+        }
+    }
+
+    pub fn was_reset(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.was_reset(),
+            Host::Pool(p) => p.was_reset(),
+        }
+    }
+
+    pub fn voice_budget(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.voice_budget(),
+            Host::Pool(p) => p.playing().voice_budget(),
+        }
+    }
+
+    pub fn honors_volume(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.honors_volume(),
+            Host::Pool(p) => p.playing().honors_volume(),
+        }
+    }
+
+    pub fn set_voice_limits(&self, limit: u32, contexts: &[oscairn_voice_budget_context_t]) {
+        match self {
+            Host::Direct(h) => h.set_voice_limits(limit, contexts),
+            Host::Pool(p) => p.playing().set_voice_limits(limit, contexts),
+        }
+    }
+
+    pub fn voice_report(&self) -> (u32, f64, *const oscairn_voice_budget_note_t, u32) {
+        match self {
+            Host::Direct(h) => h.voice_report(),
+            Host::Pool(p) => p.playing().voice_report(),
+        }
+    }
+
+    pub fn importance_report(&self) -> (*const oscairn_voice_budget_importance_t, u32) {
+        match self {
+            Host::Direct(h) => h.importance_report(),
+            Host::Pool(p) => p.playing().importance_report(),
+        }
+    }
+
+    pub fn block_microseconds(&self) -> f64 {
+        match self {
+            Host::Direct(h) => h.statistics().last_microseconds,
+            Host::Pool(p) => p.block_microseconds(),
+        }
+    }
+
+    /// # Safety
+    /// Called on the audio thread only; `inputs`, `outputs`, `events`, and `transport` obey `Instance::process`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn process(
+        &self,
+        inputs: *const *const f32,
+        ni: u32,
+        outputs: *const *mut f32,
+        no: u32,
+        frames: u32,
+        events: *const Event,
+        count: u32,
+        transport: *const clap_event_transport,
+    ) -> bool {
+        match self {
+            Host::Direct(h) => {
+                // SAFETY: caller's contract; crate::event::Event and oscairn_clap_host::event::Event share layout.
+                unsafe { h.process(inputs, ni, outputs, no, frames, events.cast(), count, transport) }
+            }
+            Host::Pool(p) => {
+                // SAFETY: caller's contract.
+                unsafe { p.process(outputs, no, frames, events, count, transport) }
+            }
+        }
+    }
+}
+
+/// Audio-thread-only state for one slot instance.
+struct SlotAudio {
+    notes: NoteRoute,
+    _audio: Box<[f32]>,
+    outputs: Box<[*mut f32]>,
+    events: Box<[Event]>,
+    count: u32,
+    running: bool,
+}
+
+/// One pooled plugin instance and its per-instance audio/control bookkeeping.
+struct SlotInstance {
+    host: Arc<Instance>,
+    id: u32,
+    name: String,
+    last_selection: AtomicU64,
+    selected: AtomicU32,
+    owned: AtomicU32,
+    rendered: AtomicBool,
+    audio: UnsafeCell<SlotAudio>,
+}
+
+// SAFETY: `SlotAudio` is only accessed on the audio thread; `host` is Send+Sync; remaining fields are immutable or atomic.
+unsafe impl Send for SlotInstance {}
+// SAFETY: as Send.
+unsafe impl Sync for SlotInstance {}
+
+impl SlotInstance {
+    fn new(host: Arc<Instance>, id: u32, name: String, frames: u32) -> SlotInstance {
+        let channels: usize = host.ports(false, |ps| ps.iter().map(|p| p.channels as usize).sum());
+        let mut audio = vec![0.0f32; channels * frames as usize].into_boxed_slice();
+        let base = audio.as_mut_ptr();
+        let outputs: Box<[*mut f32]> = (0..channels).map(|c| base.wrapping_add(c * frames as usize)).collect();
+        let clap = (0..16).fold(0u16, |m, p| m | u16::from(host.uses_clap_notes(p)) << p);
+        let notes = NoteRoute::new(host.note_input_ports(), clap, 0);
+        let events = vec![Event::default(); EVENT_CAPACITY].into_boxed_slice();
+        SlotInstance {
+            host,
+            id,
+            name,
+            last_selection: AtomicU64::new(0),
+            selected: AtomicU32::new(0),
+            owned: AtomicU32::new(0),
+            rendered: AtomicBool::new(false),
+            audio: UnsafeCell::new(SlotAudio { notes, _audio: audio, outputs, events, count: 0, running: false }),
+        }
+    }
+
+    /// # Safety
+    /// Audio thread only.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn audio_mut(&self) -> &mut SlotAudio {
+        // SAFETY: audio-thread exclusive access (PreparedInstrument's contract).
+        unsafe { &mut *self.audio.get() }
+    }
+}
+
+#[derive(Clone)]
+struct Plan {
+    instances: [Option<Arc<SlotInstance>>; CAPACITY],
+    selected: [u8; 16],
+    revision: u64,
+}
+
+impl Plan {
+    fn empty() -> Plan {
+        Plan { instances: std::array::from_fn(|_| None), selected: [0; 16], revision: 0 }
+    }
+}
+
+struct ControlState {
+    desired: Plan,
+    next_context: u32,
+    rate: f64,
+    room: u64,
+    assets: Option<oscairn_clap_assets>,
+    active_outputs: Option<u64>,
+}
+
+struct AudioState {
+    current: *mut Plan,
+    output: Box<[Event]>,
+    output_count: u32,
+    next_note: u32,
+    pedal: [[u8; 16]; 16],
+    asleep: bool,
+    reset: bool,
+}
+
+/// PreparedInstrument (core/engine/src/PreparedInstrument.cpp).
+pub struct PreparedInstrument {
+    control: UnsafeCell<ControlState>,
+    audio: UnsafeCell<AudioState>,
+    pending: AtomicPtr<Plan>,
+    retired: [AtomicPtr<Plan>; RETIRED_CAPACITY],
+    retired_head: AtomicUsize,
+    retired_tail: AtomicUsize,
+    applied: AtomicU64,
+    panic: AtomicBool,
+    drops: AtomicU64,
+    errors: AtomicU64,
+    frames: u32,
+    note_ports: u32,
+}
+
+// SAFETY: control methods run exclusively on the control thread; audio methods run exclusively on the audio thread;
+// shared state crosses threads only through atomics and Box<Plan> handoff.
+unsafe impl Send for PreparedInstrument {}
+// SAFETY: as Send.
+unsafe impl Sync for PreparedInstrument {}
+
+impl Drop for PreparedInstrument {
+    fn drop(&mut self) {
+        let pending = self.pending.swap(null_mut(), AcqRel);
+        if !pending.is_null() {
+            // SAFETY: Box::into_raw allocated this plan and nothing else frees it.
+            drop(unsafe { Box::from_raw(pending) });
+        }
+        let current = self.audio.get_mut().current;
+        if !current.is_null() {
+            // SAFETY: as pending.
+            drop(unsafe { Box::from_raw(current) });
+        }
+        self.collect();
+    }
+}
+
+impl PreparedInstrument {
+    pub fn new(h: Instance, rate: f64, frames: u32) -> PreparedInstrument {
+        let note_ports = h.note_input_ports();
+        let slot0 = Arc::new(SlotInstance::new(Arc::new(h), 0, "Default".to_owned(), frames));
+        slot0.selected.store(0xffff, Relaxed);
+        let mut desired = Plan::empty();
+        desired.instances[0] = Some(slot0);
+        let current = Box::into_raw(Box::new(desired.clone()));
+        PreparedInstrument {
+            control: UnsafeCell::new(ControlState { desired, next_context: 1, rate, room: 0, assets: None, active_outputs: None }),
+            audio: UnsafeCell::new(AudioState {
+                current,
+                output: vec![Event::default(); EVENT_CAPACITY].into_boxed_slice(),
+                output_count: 0,
+                next_note: 0,
+                pedal: [[0; 16]; 16],
+                asleep: false,
+                reset: false,
+            }),
+            pending: AtomicPtr::new(null_mut()),
+            retired: std::array::from_fn(|_| AtomicPtr::new(null_mut())),
+            retired_head: AtomicUsize::new(0),
+            retired_tail: AtomicUsize::new(0),
+            applied: AtomicU64::new(0),
+            panic: AtomicBool::new(false),
+            drops: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            frames,
+            note_ports,
+        }
+    }
+
+    fn ctrl(&self) -> &ControlState {
+        // SAFETY: control-thread only.
+        unsafe { &*self.control.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn ctrl_mut(&self) -> &mut ControlState {
+        // SAFETY: control-thread exclusive access (single control thread).
+        unsafe { &mut *self.control.get() }
+    }
+
+    fn audio_ref(&self) -> &AudioState {
+        // SAFETY: audio-thread only.
+        unsafe { &*self.audio.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn audio_mut(&self) -> &mut AudioState {
+        // SAFETY: audio-thread exclusive access (single audio thread).
+        unsafe { &mut *self.audio.get() }
+    }
+
+    fn base(&self) -> &Instance {
+        let c = self.ctrl();
+        // Slot 0 is always present by invariant.
+        &c.desired.instances[0].as_ref().expect("default pool slot").host
+    }
+
+    fn selected_host(&self) -> &Instance {
+        let c = self.ctrl();
+        let idx = usize::from(c.desired.selected[0]);
+        &c.desired.instances[idx].as_ref().or(c.desired.instances[0].as_ref()).expect("selected pool slot").host
+    }
+
+    fn playing(&self) -> &Instance {
+        let a = self.audio_ref();
+        // SAFETY: audio thread owns `current`, which is non-null.
+        let plan = unsafe { &*a.current };
+        let idx = usize::from(plan.selected[0]);
+        &plan.instances[idx].as_ref().or(plan.instances[0].as_ref()).expect("playing pool slot").host
+    }
+
+    fn collect(&self) {
+        loop {
+            let tail = self.retired_tail.load(Relaxed);
+            if tail == self.retired_head.load(Acquire) {
+                break;
+            }
+            let p = self.retired[tail % RETIRED_CAPACITY].swap(null_mut(), Relaxed);
+            self.retired_tail.store(tail + 1, Release);
+            if !p.is_null() {
+                // SAFETY: Box::into_raw allocated this plan and audio thread retired it once.
+                drop(unsafe { Box::from_raw(p) });
+            }
+        }
+    }
+
+    fn publish(&self, mut next: Plan) {
+        let c = self.ctrl_mut();
+        next.revision = c.desired.revision + 1;
+        c.desired = next.clone();
+        let old = self.pending.swap(Box::into_raw(Box::new(next)), AcqRel);
+        if !old.is_null() {
+            // SAFETY: plan never adopted by the audio thread.
+            drop(unsafe { Box::from_raw(old) });
+        }
+        self.collect();
+    }
+
+    fn index_of(&self, id: u32) -> Option<usize> {
+        self.ctrl().desired.instances.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    fn selected_call(&self, mut call: impl FnMut(&Instance) -> bool) -> bool {
+        let c = self.ctrl();
+        let mut seen = [false; CAPACITY];
+        let mut ok = true;
+        for &i in &c.desired.selected {
+            let idx = usize::from(i);
+            if idx < CAPACITY && !seen[idx] {
+                seen[idx] = true;
+                if let Some(s) = &c.desired.instances[idx] {
+                    ok = call(&s.host) && ok;
+                }
+            }
+        }
+        ok
+    }
+
+    fn check_layout(base: &Instance, h: &Instance) -> Result<(), Failure> {
+        let same_ports = |input: bool| {
+            base.ports(input, |a| {
+                h.ports(input, |b| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.channels == y.channels && x.flags == y.flags))
+            })
+        };
+        if !same_ports(true) || !same_ports(false) || base.note_input_ports() != h.note_input_ports() || base.note_output_ports() != h.note_output_ports() {
+            return Err(Failure::runtime("Prepared sound changed the plugin port layout"));
+        }
+        for p in 0..h.note_input_ports() {
+            if base.uses_clap_notes(p) != h.uses_clap_notes(p) {
+                return Err(Failure::runtime("Prepared sound changed note dialects"));
+            }
+        }
+        let same_params = base.parameters(|a| {
+            h.parameters(|b| {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.minimum == y.minimum && x.maximum == y.maximum && x.flags == y.flags)
+            })
+        });
+        if !same_params {
+            return Err(Failure::runtime("Prepared sound changed parameter metadata"));
+        }
+        Ok(())
+    }
+
+    pub fn service(&self) {
+        self.collect();
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            s.host.service();
+        }
+    }
+
+    pub fn failure(&self) -> String {
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            let f = s.host.failure();
+            if !f.is_empty() {
+                return f.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    pub fn reset(&self) -> bool {
+        let mut ok = true;
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            ok = s.host.reset() && ok;
+        }
+        ok
+    }
+
+    pub fn reconfigure(&self, rate: f64, frames: u32) -> Result<(), Failure> {
+        if frames != self.frames {
+            return Err(Failure::invalid("A prepared instrument keeps its block size"));
+        }
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            s.host.reconfigure(rate, frames)?;
+        }
+        self.ctrl_mut().rate = rate;
+        Ok(())
+    }
+
+    pub fn set_memory_room(&self, bytes: u64) {
+        self.ctrl_mut().room = bytes;
+    }
+
+    pub fn set_active_outputs(&self, ports: u64) {
+        let c = self.ctrl_mut();
+        c.active_outputs = Some(ports);
+        for s in c.desired.instances.iter().flatten() {
+            s.host.set_active_outputs(ports);
+        }
+    }
+
+    pub fn set_assets(&self, assets: Option<oscairn_clap_assets>) {
+        let c = self.ctrl_mut();
+        c.assets = assets;
+        for s in c.desired.instances.iter().flatten() {
+            s.host.set_assets(assets);
+        }
+    }
+
+    pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {
+        if show {
+            return self.selected_host().show_window(true, title);
+        }
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            let _ = s.host.show_window(false, "");
+        }
+        Ok(())
+    }
+
+    pub fn declared_memory(&self) -> Option<oscairn_memory_t> {
+        let mut sum: Option<oscairn_memory_t> = None;
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            if let Some(m) = s.host.declared_memory() {
+                let acc = sum.get_or_insert(oscairn_memory_t { shared_bytes: 0, context_bytes: 0, asset_bytes: 0 });
+                acc.shared_bytes += m.shared_bytes;
+                acc.context_bytes += m.context_bytes;
+                acc.asset_bytes += m.asset_bytes;
+            }
+        }
+        sum
+    }
+
+    pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
+        let mut out: Vec<(String, String, String, bool)> = Vec::new();
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            for r in s.host.asset_dependencies()? {
+                if !out.iter().any(|o| o.0 == r.0 && o.1 == r.1 && o.2 == r.2) {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn pop_output(&self) -> Option<oscairn_clap_host::event::Event> {
+        let selected_ptr = std::ptr::from_ref(self.selected_host());
+        let mut found = None;
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            if std::ptr::eq(std::ptr::from_ref(&*s.host), selected_ptr) {
+                if found.is_none() {
+                    found = s.host.pop_output();
+                }
+            } else {
+                while s.host.pop_output().is_some() {}
+            }
+        }
+        found
+    }
+
+    pub fn output_event_drops(&self) -> u64 {
+        let mut n = self.drops.load(Relaxed);
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            n += s.host.output_event_drops();
+        }
+        n
+    }
+
+    pub fn statistics(&self) -> Statistics {
+        let mut r = Statistics::default();
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            let v = s.host.statistics();
+            r.blocks = r.blocks.max(v.blocks);
+            r.dropped_events += v.dropped_events;
+            r.process_errors += v.process_errors;
+            r.last_microseconds += v.last_microseconds;
+            r.maximum_microseconds += v.maximum_microseconds;
+            r.deadline_misses += v.deadline_misses;
+            r.control_silences += v.control_silences;
+            r.idle_blocks += v.idle_blocks;
+        }
+        r.dropped_events += self.drops.load(Relaxed);
+        r.process_errors += self.errors.load(Relaxed);
+        r
+    }
+
+    pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
+        let applied = self.applied.load(Acquire);
+        let mut result = Vec::new();
+        for s in self.ctrl().desired.instances.iter().flatten() {
+            let mut name = [0 as std::ffi::c_char; 64];
+            for (dst, &src) in name.iter_mut().zip(s.name.as_bytes()).take(63) {
+                *dst = src as std::ffi::c_char;
+            }
+            let selected_channels = s.selected.load(Relaxed);
+            let active_voices = s.owned.load(Relaxed);
+            let idle = selected_channels == 0 && active_voices == 0 && !s.rendered.load(Relaxed) && applied >= s.last_selection.load(Relaxed);
+            result.push(oscairn_sound_context_info_t { id: s.id, name, selected_channels, active_voices, idle });
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_sound(
+        &self,
+        name: &str,
+        patch: &[oscairn_sound_parameter_t],
+        state_path: &str,
+        preset: &str,
+        sfz: &str,
+        library: &str,
+        directory: &str,
+    ) -> Result<u32, Failure> {
+        if !sfz.is_empty() || !library.is_empty() || !directory.is_empty() {
+            return Err(Failure::invalid("Hosted instruments do not accept SFZ patches"));
+        }
+        if name.is_empty() || name.len() > 63 || name.as_bytes().contains(&0) || patch.len() > 128 || (!state_path.is_empty() && !preset.is_empty()) {
+            return Err(Failure::invalid("Invalid prepared sound name, patch, or state/preset combination"));
+        }
+        let (slot, next_context, rate, room, assets, active_outputs, path, plugin_id) = {
+            let c = self.ctrl();
+            let Some(slot) = c.desired.instances.iter().position(Option::is_none) else {
+                return Err(Failure::runtime("Prepared instrument capacity exhausted"));
+            };
+            if c.next_context == CLAP_INVALID_ID {
+                return Err(Failure::runtime("Prepared instrument capacity exhausted"));
+            }
+            let base = self.base();
+            base.parameters(|parameters| -> Result<(), Failure> {
+                for (i, v) in patch.iter().enumerate() {
+                    let Some(p) = parameters.iter().find(|p| p.id == v.id) else {
+                        return Err(Failure::invalid("Invalid prepared sound parameter"));
+                    };
+                    if (p.flags & PARAM_IS_READONLY) != 0
+                        || !v.value.is_finite()
+                        || v.value < p.minimum
+                        || v.value > p.maximum
+                        || patch[..i].iter().any(|x| x.id == v.id)
+                    {
+                        return Err(Failure::invalid("Invalid prepared sound parameter"));
+                    }
+                }
+                Ok(())
+            })?;
+            let (path, plugin_id) = base.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
+            (slot, c.next_context, c.rate, c.room, c.assets, c.active_outputs, path, plugin_id)
+        };
+        let h = Instance::load(&path, &plugin_id, rate, self.frames, false, room)?;
+        h.set_assets(assets);
+        if let Some(mask) = active_outputs {
+            h.set_active_outputs(mask);
+        }
+        if !state_path.is_empty() {
+            h.set_memory_room(room);
+            let res = h.load_state(state_path);
+            h.set_memory_room(0);
+            res?;
+        }
+        if !preset.is_empty() {
+            h.load_preset(preset)?;
+        }
+        Self::check_layout(self.base(), &h)?;
+        for p in patch {
+            if !h.set_parameter(p.id, p.value) {
+                return Err(Failure::runtime("Prepared parameter queue full"));
+            }
+        }
+        h.service();
+        let mut next = self.ctrl().desired.clone();
+        next.instances[slot] = Some(Arc::new(SlotInstance::new(Arc::new(h), next_context, name.to_owned(), self.frames)));
+        self.publish(next);
+        self.ctrl_mut().next_context = next_context + 1;
+        Ok(next_context)
+    }
+
+    pub fn select_sound(&self, id: u32, channel: i16) -> Result<bool, Failure> {
+        if !(-1..=15).contains(&channel) {
+            return Err(Failure::invalid("Invalid sound channel"));
+        }
+        let Some(i) = self.index_of(id) else {
+            return Ok(false);
+        };
+        let mut next = self.ctrl().desired.clone();
+        if channel < 0 {
+            next.selected.fill(i as u8);
+        } else {
+            next.selected[channel as usize] = i as u8;
+        }
+        if let Some(inst) = &next.instances[i] {
+            inst.last_selection.store(next.revision + 1, Relaxed);
+        }
+        self.publish(next);
+        Ok(true)
+    }
+
+    pub fn discard_sound(&self, id: u32, cut_tail: bool) -> Result<bool, Failure> {
+        let Some(i) = self.index_of(id) else {
+            return Ok(false);
+        };
+        if i == 0 {
+            return Ok(false);
+        }
+        let c = self.ctrl();
+        let Some(s) = &c.desired.instances[i] else {
+            return Ok(false);
+        };
+        if c.desired.selected.contains(&(i as u8))
+            || self.applied.load(Acquire) < s.last_selection.load(Relaxed)
+            || s.selected.load(Relaxed) != 0
+            || s.owned.load(Relaxed) != 0
+            || (!cut_tail && s.rendered.load(Relaxed))
+        {
+            return Ok(false);
+        }
+        let mut next = c.desired.clone();
+        next.instances[i] = None;
+        self.publish(next);
+        Ok(true)
+    }
+
+    pub fn save_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        let c = self.ctrl();
+        let bundle = Bundle::new(directory)?;
+        let mut text = String::from("pool 1\n");
+        for (i, slot) in c.desired.instances.iter().enumerate() {
+            match slot {
+                Some(inst) => {
+                    text.push_str("1 ");
+                    write_quoted(&mut text, &inst.name);
+                    text.push('\n');
+                    inst.host.save_snapshot(&bundle.temporary.join(i.to_string()).to_string_lossy())?;
+                }
+                None => text.push_str("0\n"),
+            }
+        }
+        for &slot in &c.desired.selected {
+            text.push_str(&slot.to_string());
+            text.push(' ');
+        }
+        text.push('\n');
+        state::write(&bundle.temporary.join("snapshot"), text.as_bytes())?;
+        bundle.publish()
+    }
+
+    pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        let data = state::read(&Path::new(directory).join("snapshot"), 4096)?;
+        let mut r = Reader { text: &data, at: 0 };
+        let bad = |m: &str| Failure::runtime(m);
+        if r.word().as_deref() != Some(b"pool".as_slice()) || r.unsigned() != Some(1) {
+            return Err(bad("Invalid instrument pool snapshot"));
+        }
+        let (have, rate, room, assets, active_outputs, base_path, base_id) = {
+            let c = self.ctrl();
+            let have: Vec<Arc<Instance>> = c.desired.instances.iter().flatten().map(|s| s.host.clone()).collect();
+            let (path, id) = self.base().descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
+            (have, c.rate, c.room, c.assets, c.active_outputs, path, id)
+        };
+        let mut next = Plan::empty();
+        let mut reused = 0usize;
+        let mut context = 1u32;
+        for i in 0..CAPACITY {
+            match r.unsigned() {
+                Some(0) => continue,
+                Some(1) => {}
+                _ => return Err(bad("Invalid pool slot")),
+            }
+            let name_bytes = match r.quoted() {
+                Some(b) if b.len() <= 63 && !b.contains(&0) => b,
+                _ => return Err(bad("Invalid pool sound name")),
+            };
+            let name = String::from_utf8_lossy(&name_bytes).into_owned();
+            let h = if reused < have.len() {
+                let h = have[reused].clone();
+                reused += 1;
+                h
+            } else {
+                let loaded = Instance::load(&base_path, &base_id, rate, self.frames, false, room)?;
+                if let Some(mask) = active_outputs {
+                    loaded.set_active_outputs(mask);
+                }
+                Arc::new(loaded)
+            };
+            h.set_assets(assets);
+            h.set_memory_room(room);
+            let res = h.load_snapshot(&Path::new(directory).join(i.to_string()).to_string_lossy());
+            h.set_memory_room(0);
+            res?;
+            Self::check_layout(self.base(), &h)?;
+            h.service();
+            let id = if i != 0 {
+                let id = context;
+                context += 1;
+                id
+            } else {
+                0
+            };
+            next.instances[i] = Some(Arc::new(SlotInstance::new(h, id, name, self.frames)));
+        }
+        if next.instances[0].is_none() {
+            return Err(bad("Missing default pool sound"));
+        }
+        for slot in &mut next.selected {
+            match r.unsigned() {
+                Some(n) if (n as usize) < CAPACITY && next.instances[n as usize].is_some() => *slot = n as u8,
+                _ => return Err(bad("Invalid pool selection")),
+            }
+        }
+        r.skip_space();
+        if r.at < r.text.len() {
+            return Err(bad("Trailing pool data"));
+        }
+        self.ctrl_mut().next_context = context;
+        self.publish(next);
+        Ok(())
+    }
+
+    // --- Audio thread implementation ---
+
+    fn output_events(&self) -> &[Event] {
+        let a = self.audio_ref();
+        &a.output[..a.output_count as usize]
+    }
+
+    fn asleep(&self) -> bool {
+        self.audio_ref().asleep
+    }
+
+    fn was_reset(&self) -> bool {
+        self.audio_ref().reset
+    }
+
+    fn block_microseconds(&self) -> f64 {
+        let a = self.audio_ref();
+        // SAFETY: audio thread owns `current`.
+        let plan = unsafe { &*a.current };
+        plan.instances.iter().flatten().map(|s| s.host.statistics().last_microseconds).sum()
+    }
+
+    fn append(sa: &mut SlotAudio, e: &Event) -> bool {
+        let idx = sa.count as usize;
+        if idx >= sa.events.len() {
+            return false;
+        }
+        sa.events[idx] = *e;
+        sa.count += 1;
+        true
+    }
+
+    fn ended(&self, a: &mut AudioState, slot: &Slot, time: u32) {
+        let idx = a.output_count as usize;
+        if idx < a.output.len() {
+            a.output[idx] = slot.note_end(time);
+            a.output_count += 1;
+        } else {
+            self.drops.fetch_add(1, Relaxed);
+            self.panic.store(true, Relaxed);
+        }
+    }
+
+    fn silence(&self, a: &mut AudioState, plan: &Plan) {
+        for s in plan.instances.iter().flatten() {
+            s.host.panic();
+            // SAFETY: audio thread only.
+            let sa = unsafe { s.audio_mut() };
+            sa.notes.clear();
+            sa.count = 0;
+            s.owned.store(0, Relaxed);
+        }
+        a.pedal = [[0; 16]; 16];
+        let mut e = Event::note(false, -1, 0.0, 0, -1, -1);
+        e.set_kind(NOTE_END);
+        a.output[0] = e;
+        a.output_count = 1;
+    }
+
+    fn route(&self, a: &mut AudioState, s: &SlotInstance, e: &Event) -> bool {
+        // SAFETY: audio thread only.
+        let sa = unsafe { s.audio_mut() };
+        if e.space() == CORE_SPACE && e.kind() == NOTE_CHOKE && e.size() == NOTE_SIZE && e.valid() {
+            let addr = e.address(NOTE_ID);
+            let mut channels = [[false; 16]; 16];
+            for i in sa.notes.used.iter() {
+                let n = sa.notes.slot(i);
+                if !sa.notes.takes_clap(n) && sa.notes.matches_slot(i, addr) {
+                    channels[usize::from(n.port & 15)][(n.channel & 15) as usize] = true;
+                }
+            }
+            for (p, row) in channels.iter().enumerate() {
+                for (c, &hit) in row.iter().enumerate() {
+                    if hit {
+                        if !Self::append(sa, &Event::midi_at(0xb0 | c as u8, 120, 0, e.time(), p as u16)) {
+                            return false;
+                        }
+                        for i in sa.notes.used.iter() {
+                            if sa.notes.matches_slot(i, (-1, p as i16, c as i16, -1)) {
+                                let n = *sa.notes.slot(i);
+                                self.ended(a, &n, e.time());
+                                sa.notes.drop_slot(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut next_note = a.next_note;
+        let ok = sa.notes.route_pool(
+            e,
+            &mut next_note,
+            &mut |out| {
+                let idx = sa.count as usize;
+                if idx >= sa.events.len() {
+                    return false;
+                }
+                sa.events[idx] = *out;
+                sa.count += 1;
+                true
+            },
+            &mut |n, t| self.ended(a, n, t),
+        );
+        a.next_note = next_note;
+        ok
+    }
+
+    /// # Safety
+    /// Audio thread only; `outputs`, `events`, and `transport` obey `Instance::process`.
+    unsafe fn process(
+        &self,
+        outputs: *const *mut f32,
+        no: u32,
+        frames: u32,
+        events: *const Event,
+        count: u32,
+        transport: *const clap_event_transport,
+    ) -> bool {
+        let a = self.audio_mut();
+        a.output_count = 0;
+        a.reset = false;
+        if !outputs.is_null() {
+            // SAFETY: caller provides `no` output channel pointers, each null or `frames` writable floats.
+            let outs = unsafe { std::slice::from_raw_parts(outputs, no as usize) };
+            for &ch in outs {
+                if !ch.is_null() {
+                    // SAFETY: `frames` writable floats.
+                    unsafe { std::slice::from_raw_parts_mut(ch, frames as usize) }.fill(0.0);
+                }
+            }
+        }
+        if frames > self.frames || (count != 0 && events.is_null()) || count as usize > EVENT_CAPACITY {
+            self.errors.fetch_add(1, Relaxed);
+            self.panic.store(true, Relaxed);
+            return false;
+        }
+        // Adopt pending plan if there is room in the retired queue.
+        let head = self.retired_head.load(Relaxed);
+        let tail = self.retired_tail.load(Acquire);
+        if head - tail < RETIRED_CAPACITY {
+            let next = self.pending.swap(null_mut(), AcqRel);
+            if !next.is_null() {
+                self.retired[head % RETIRED_CAPACITY].store(a.current, Relaxed);
+                self.retired_head.store(head + 1, Release);
+                a.current = next;
+            }
+        }
+        // SAFETY: audio thread owns `a.current` until retired or dropped.
+        let plan = unsafe { &*a.current };
+        for (i, slot) in plan.instances.iter().enumerate() {
+            let Some(s) = slot else { continue };
+            let mut mask = 0u32;
+            for (c, &sel) in plan.selected.iter().enumerate() {
+                if usize::from(sel) == i {
+                    mask |= 1u32 << c;
+                }
+            }
+            s.selected.store(mask, Relaxed);
+            // SAFETY: audio thread only.
+            let sa = unsafe { s.audio_mut() };
+            sa.count = 0;
+            if mask != 0 && !sa.running {
+                sa.running = true;
+                let ports = sa.notes.ports().min(16) as usize;
+                for p in 0..ports {
+                    for c in 0..16 {
+                        let val = a.pedal[p][c];
+                        if val != 0 {
+                            let _ = self.route(a, s, &Event::midi_at(0xb0 | c as u8, 64, val, 0, p as u16));
+                        }
+                    }
+                }
+            }
+        }
+        if self.panic.swap(false, AcqRel) {
+            self.silence(a, plan);
+        }
+        let mut ok = true;
+        // SAFETY: caller provides `count` readable events (non-null checked above when count > 0).
+        let evs = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(events, count as usize) } };
+        for event in evs {
+            if !ok {
+                break;
+            }
+            let size = event.size();
+            let valid = (16..=64).contains(&size) && (event.space() != CORE_SPACE || event.valid());
+            if !valid || event.time() >= frames {
+                self.drops.fetch_add(1, Relaxed);
+                ok = false;
+                break;
+            }
+            // Non-core events (beat, harmony) go to every running instance.
+            if event.space() != CORE_SPACE {
+                for s in plan.instances.iter().flatten() {
+                    // SAFETY: audio thread only.
+                    if unsafe { s.audio_mut() }.running {
+                        ok = self.route(a, s, event) && ok;
+                    }
+                }
+                continue;
+            }
+            let kind = event.kind();
+            if kind == NOTE_ON {
+                let (_, port, channel, _) = event.address(NOTE_ID);
+                if !(0..16).contains(&channel) || port < 0 || (port as u32) >= self.note_ports {
+                    self.drops.fetch_add(1, Relaxed);
+                    ok = false;
+                    break;
+                }
+                let sel = usize::from(plan.selected[channel as usize]);
+                if let Some(s) = &plan.instances[sel] {
+                    ok = self.route(a, s, event);
+                }
+                continue;
+            }
+            if kind == MIDI {
+                let (port, d) = event.midi_bytes();
+                if port < 16 && (d[0] & 0xf0) == 0xb0 && d[1] == 64 {
+                    a.pedal[usize::from(port)][usize::from(d[0] & 15)] = d[2];
+                }
+            }
+            let mut channel: i16 = -1;
+            let mut global_parameter = false;
+            if kind == PARAM_VALUE || kind == PARAM_MOD {
+                let (note_id, _, ch, key) = event.address(PARAM_NOTE);
+                global_parameter = note_id < 0 && key < 0;
+                channel = ch;
+            }
+            if kind == GESTURE_BEGIN || kind == GESTURE_END {
+                global_parameter = true;
+            }
+            for (i, slot) in plan.instances.iter().enumerate() {
+                let Some(s) = slot else { continue };
+                // SAFETY: audio thread only.
+                if !unsafe { s.audio_mut() }.running {
+                    continue;
+                }
+                if global_parameter {
+                    let selected = if channel < 0 {
+                        s.selected.load(Relaxed) != 0
+                    } else if (0..16).contains(&channel) {
+                        usize::from(plan.selected[channel as usize]) == i
+                    } else {
+                        false
+                    };
+                    if !selected {
+                        continue;
+                    }
+                }
+                ok = self.route(a, s, event) && ok;
+            }
+        }
+        if !ok {
+            self.drops.fetch_add(1, Relaxed);
+            self.silence(a, plan);
+        }
+        a.asleep = true;
+        let (mut ran, mut resets) = (0u32, 0u32);
+        for s in plan.instances.iter().flatten() {
+            // SAFETY: audio thread only.
+            let sa = unsafe { s.audio_mut() };
+            if !sa.running {
+                continue;
+            }
+            s.rendered.store(true, Relaxed);
+            // SAFETY: audio thread, pre-allocated outputs and events, caller's transport.
+            let rendered = unsafe {
+                s.host.process(null(), 0, sa.outputs.as_ptr(), sa.outputs.len() as u32, frames, sa.events.as_ptr().cast(), sa.count, transport)
+            };
+            let lost = !rendered;
+            if lost {
+                s.host.panic();
+            }
+            let reset = lost || s.host.was_reset();
+            ran += 1;
+            if reset {
+                resets += 1;
+                for i in sa.notes.used.iter() {
+                    let n = *sa.notes.slot(i);
+                    self.ended(a, &n, 0);
+                }
+                sa.notes.clear();
+            }
+            if !outputs.is_null() {
+                let mix_channels = (no as usize).min(sa.outputs.len());
+                // SAFETY: caller's output pointers, `no` channels.
+                let outs = unsafe { std::slice::from_raw_parts(outputs, mix_channels) };
+                for (c, &dst_ptr) in outs.iter().enumerate() {
+                    if !dst_ptr.is_null() {
+                        // SAFETY: `frames` floats in caller's output.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, frames as usize) };
+                        // SAFETY: `frames` floats in `sa.outputs[c]`.
+                        let src = unsafe { std::slice::from_raw_parts(sa.outputs[c], frames as usize) };
+                        for (d, &x) in dst.iter_mut().zip(src) {
+                            *d += x;
+                        }
+                    }
+                }
+            }
+            let emitted_raw = s.host.output_events();
+            // SAFETY: both Event types are #[repr(C, align(8))] [u8; 64].
+            let emitted = unsafe { std::slice::from_raw_parts(emitted_raw.as_ptr().cast::<Event>(), emitted_raw.len()) };
+            for ev in emitted {
+                if ev.space() == CORE_SPACE && ev.kind() == NOTE_END && ev.size() == NOTE_SIZE && ev.valid() {
+                    let (end_id, end_port, end_ch, end_key) = ev.address(NOTE_ID);
+                    for i in sa.notes.used.iter() {
+                        let note = *sa.notes.slot(i);
+                        if (end_id < 0 || end_id == note.id)
+                            && (end_port < 0 || end_port == i16::from(note.port))
+                            && (end_ch < 0 || end_ch == note.channel)
+                            && (end_key < 0 || end_key == note.address_key)
+                        {
+                            self.ended(a, &note, ev.time());
+                        }
+                    }
+                    sa.notes.ended(ev);
+                }
+            }
+            s.owned.store(sa.notes.live(), Relaxed);
+            a.asleep = a.asleep && s.host.asleep();
+        }
+        a.reset = ran != 0 && resets == ran;
+        self.applied.store(plan.revision, Release);
+        ok
+    }
+}
+
+/// std::quoted in the classic locale: wrapped in double quotes, escaping `"` and `\`.
+fn write_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+}
+
+/// isspace in the classic locale: space, tab, LF, VT, FF or CR.
+fn space(c: &u8) -> bool {
+    matches!(c, b' ' | b'\t'..=b'\r')
+}
+
+/// What an istream in the classic locale reads, as PreparedInstrument::loadSnapshot reads it: words, unsigned numbers
+/// and std::quoted strings, each after white space.
+pub struct Reader<'a> {
+    pub text: &'a [u8],
+    pub at: usize,
+}
+impl Reader<'_> {
+    pub fn skip_space(&mut self) {
+        while self.text.get(self.at).is_some_and(space) {
+            self.at += 1;
+        }
+    }
+    pub fn word(&mut self) -> Option<Vec<u8>> {
+        self.skip_space();
+        let start = self.at;
+        while self.text.get(self.at).is_some_and(|c| !space(c)) {
+            self.at += 1;
+        }
+        (self.at > start).then(|| self.text[start..self.at].to_vec())
+    }
+    pub fn unsigned(&mut self) -> Option<u32> {
+        self.skip_space();
+        let negative = match self.text.get(self.at) {
+            Some(b'-') => {
+                self.at += 1;
+                true
+            }
+            Some(b'+') => {
+                self.at += 1;
+                false
+            }
+            _ => false,
+        };
+        let start = self.at;
+        let mut n: u32 = 0;
+        let mut overflow = false;
+        while let Some(d) = self.text.get(self.at).filter(|c| c.is_ascii_digit()) {
+            match n.checked_mul(10).and_then(|n| n.checked_add(u32::from(d - b'0'))) {
+                Some(v) => n = v,
+                None => overflow = true,
+            }
+            self.at += 1;
+        }
+        if self.at == start || overflow {
+            return None;
+        }
+        Some(if negative { n.wrapping_neg() } else { n })
+    }
+    pub fn quoted(&mut self) -> Option<Vec<u8>> {
+        self.skip_space();
+        if self.text.get(self.at) != Some(&b'"') {
+            return self.word();
+        }
+        self.at += 1;
+        let mut out = Vec::new();
+        loop {
+            let c = *self.text.get(self.at)?;
+            self.at += 1;
+            match c {
+                b'"' => return Some(out),
+                b'\\' => {
+                    out.push(*self.text.get(self.at)?);
+                    self.at += 1;
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{write_quoted, Reader};
+
+    #[test]
+    fn quoted_round_trip() {
+        let mut s = String::new();
+        write_quoted(&mut s, r#"De"f \ault"#);
+        assert_eq!(s, r#""De\"f \\ault""#);
+        let mut r = Reader { text: s.as_bytes(), at: 0 };
+        assert_eq!(r.quoted().as_deref(), Some(b"De\"f \\ault".as_slice()));
+    }
+}
