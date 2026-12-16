@@ -335,14 +335,22 @@ event loop compiles one queued widget a tick (every 100 ms), tries it (below) an
 widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
 of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session.
 
-**At install (#625).** When the Library or Settings installs a package, the shell checks the widgets in the plugin store
-that have no verdict yet, off the UI thread: each layout with a widget by its own `--check-widgets` (the check of
-[the layout check](#the-layout-check)) in a child process, 5 s a widget file, 256 MiB of data on Linux, its stderr kept.
-The verdicts are kept in the data folder's `widget-checks.json`, by plugin id, version, file, digest, component and the
-host's build, so a widget is checked once and again only when one of those changes. A refused widget is said once, in a
-notice naming it and why, and from then on is its fallback without being compiled in the shell (so a widget that would
-crash the interpreter does so in the child, not the shell); one that passed is compiled when its page first opens, as
-above, because a compiled definition cannot outlive its process.
+**At install (#625).** The shell checks the widgets in the plugin store that have no verdict yet, off the UI thread:
+each layout with a widget by its own `--check-widgets` (the check of [the layout check](#the-layout-check)) in a child
+process, 5 s a widget file, 256 MiB of memory (RLIMIT_DATA on Linux, the child's footprint read every 20 ms on macOS
+and Linux), its stderr kept. It runs after the Library or Settings installs a package, at the first moment after the
+shell starts that the person has paused for a second (so a new host build checks every widget again), and when a page
+meets a widget with no verdict. The verdicts are kept in the data folder's `widget-checks.json`, by plugin id, version,
+file, digest, component and the host's build. A refused widget is said once, in a notice naming it and why, and is its
+fallback from then on.
+
+**The compile rule (the owner, 2026-12-15), as built.** A widget is compiled in the shell only with the check's pass for
+its exact file and this host's build; without one (a host update not yet checked, a plugin outside the store such as a
+built-in one, a check still running) it is its fallback and is never compiled. What passed is compiled ahead of its
+page while the shell is idle, up to the cache's 8, so its page draws it at once. The idle compile runs only once the
+person has paused for a second (a key, the dial, a knob or a press counts; a touch on a page does not yet). What remains:
+a page whose widget was not compiled ahead (a ninth widget) shows the fallback until the next pause, when it is
+compiled; it is never compiled while input goes on.
 
 **As built (step 4, #624).** What the first version of the runtime does, beyond the paragraphs above:
 
