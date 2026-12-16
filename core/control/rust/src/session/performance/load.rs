@@ -1824,7 +1824,11 @@ impl Session {
             std::mem::replace(&mut self.rung_out, p.disabled.clone()),
             std::mem::replace(&mut self.off_modes, p.off_modes.clone()),
         );
-        let compiled = self.compile(false); // without live gains, the master baked (compileWires on next)
+        let compiled = self.compile(false).and_then(|()| {
+            // without live gains, the master baked (compileWires on next); and the parts' harmonies with the read key
+            let harmonies = self.harmonies(&self.parts, p.key);
+            self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())
+        });
         (self.disabled, self.rung_out, self.off_modes) = was_off;
         (self.master_level, self.master_pan) = master;
         std::mem::swap(&mut self.graph, &mut p.next);
