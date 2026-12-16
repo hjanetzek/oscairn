@@ -135,6 +135,41 @@ fn the_example_widget_passes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A widget binds up to 128 parameters (#716): the check tries one at the edge, and refuses one past it by name. A widget
+/// that is slow only while the selection it shares is on one entry is caught: the trial chooses each entry.
+#[test]
+fn the_check_takes_128_parameters_and_tries_each_entry_of_a_selection() {
+    let dir = scratch("edge");
+    std::fs::write(dir.join("widgets/ops.slint"), fixture("ops.slint")).unwrap();
+    let bound = |n: usize, selection: Option<u64>| {
+        let mut widget = json!({"element": "widget", "source": "widgets/ops.slint", "component": "Ops", "api": 1,
+            "parameters": vec![json!({"id": 1}); n], "fallback": {"element": "knob", "parameter": {"id": 1}}, "place": {"x": 0, "y": 1, "w": 12, "h": 4}});
+        let mut elements = vec![];
+        if let Some(count) = selection {
+            widget["selection"] = json!("op");
+            elements.push(json!({"element": "selection", "id": "op", "count": count, "place": {"x": 0, "y": 0, "w": 12, "h": 1}}));
+        }
+        elements.push(widget);
+        let text = json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 300, "height": 150}}, "pages": [{"id": "p", "elements": elements}]});
+        std::fs::write(dir.join("edge.json"), text.to_string()).unwrap();
+        widgets::check_layout(&dir.join("edge.json"))
+    };
+    let (passed, lines) = bound(128, Some(4));
+    assert!(passed, "128 parameters pass: {lines:#?}");
+    let (passed, lines) = bound(129, None);
+    assert!(!passed && lines.iter().any(|l| l.contains("binds 129 parameters, more than 128")), "{lines:#?}");
+    // 400 translucent layers (slowtrial.slint's) only while the third entry is chosen.
+    let slow = format!(
+        "{HEAD}export component Ops inherits OscairnWidget {{ in property <int> selected: -1; if root.selected == 2: Rectangle {{ for i in 400: Rectangle {{ opacity: 0.99; background: @linear-gradient(i * 1deg, Theme.accent, Theme.surface); }} }} }}\n"
+    );
+    std::fs::write(dir.join("widgets/ops.slint"), slow).unwrap();
+    let (passed, lines) = bound(4, Some(4));
+    assert!(!passed && lines.iter().any(|l| l.contains("a frame took")), "the third entry tried: {lines:#?}");
+    let (passed, lines) = bound(4, Some(2));
+    assert!(passed, "two entries never reach the third: {lines:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Step 3: an install's widgets are checked once, in a child process (here a stand-in for this program's widget check,
 /// which the tests above cover): a refused widget is said, kept with its plugin version, file and the host's build, and
 /// drawn as its fallback without being compiled; one that passed waits for the idle compile as before; a layout whose
@@ -176,6 +211,7 @@ fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
         component: "W".into(),
         api: 1,
         params: vec![],
+        selection: None,
         data: vec![],
         place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
         items: 0..0,
@@ -311,6 +347,7 @@ fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
         component: "W".into(),
         api: 1,
         params: vec![],
+        selection: None,
         data: vec![],
         place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
         items: 0..0,
@@ -339,4 +376,43 @@ fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
     std::fs::write(build.join("Layouts/widgets/w.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n// changed\n")).unwrap();
     assert!(matches!(widgets::look(&id, "2", Some(&layouts), &widget), widgets::Look::Fallback(_)));
     std::fs::remove_dir_all(data).unwrap();
+}
+
+/// Repeating over `root.values` is counted by the widget's bound parameter count, not the 128 cap (#716): a widget that
+/// makes 8 elements per value passes when bound to 4 parameters (33 <= 1000) and is refused when bound to 128 (1025 > 1000).
+#[test]
+fn for_values_counts_by_bound_parameters() {
+    let dir = scratch("bound-count");
+    let w = dir.join("widgets");
+    let slint = format!(
+        "{HEAD}export component RepeatEight inherits OscairnWidget {{\n\
+            in property <[float]> values;\n\
+            for v in root.values: Rectangle {{\n\
+                Rectangle {{ }} Rectangle {{ }} Rectangle {{ }} Rectangle {{ }}\n\
+                Rectangle {{ }} Rectangle {{ }} Rectangle {{ }}\n\
+            }}\n\
+        }}\n"
+    );
+    std::fs::write(w.join("eight.slint"), slint).unwrap();
+    let make_layout = |name: &str, count: usize| {
+        let params: Vec<_> = (1..=count).map(|id| json!({"id": id})).collect();
+        let text = json!({
+            "format": "oscairn.layout", "version": 2,
+            "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+            "pages": [{"id": "p", "elements": [{
+                "element": "widget", "source": "widgets/eight.slint", "component": "RepeatEight", "api": 1,
+                "parameters": params,
+                "fallback": {"element": "knob", "parameter": {"id": 1}},
+                "place": {"x": 0, "y": 0, "w": 12, "h": 4}
+            }]}]
+        });
+        let file = dir.join(name);
+        std::fs::write(&file, text.to_string()).unwrap();
+        file
+    };
+    let (ok_small, lines_small) = widgets::check_layout(&make_layout("small.json", 4));
+    assert!(ok_small, "4 bound params * 8 elements passes: {lines_small:#?}");
+    let (ok_big, lines_big) = widgets::check_layout(&make_layout("big.json", 128));
+    assert!(!ok_big && lines_big.iter().any(|l| l.contains("more than 1000")), "128 bound params * 8 elements refused: {lines_big:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

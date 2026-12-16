@@ -79,10 +79,11 @@ assert refused({**nested, 'version': 1, 'pages': [leaf]}), 'a version 1 file wit
 assert refused({**base, 'pages': [{'id': 'a', 'pages': [leaf]}]}), 'a version 1 file with nested pages is refused'
 assert refused({**base, 'version': 3, 'pages': [leaf]}), 'version 3 is refused'
 
-# The widget element (RFC 0051, format version 2, #625): the schema accepts and refuses exactly what the check does, on the
-# check's own widget cases (core/control/tests/files_vectors.cpp widgetLayout and widgetCases, whose answers files.txt
-# records and oscairn_layout gives again, core/control/rust/tests/files_vectors.rs), but for what only the check can
-# know (a reference resolving, {i} bound, a place fitting the grid, a whole-number parameter).
+# The widget and selection elements (RFC 0051, format version 2, #625, #716): the schema accepts and refuses exactly what
+# the check does, on the check's own cases (core/control/tests/files_vectors.cpp widgetLayout, widgetCases,
+# selectionLayout and selectionCases, whose answers files.txt records and oscairn_layout gives again,
+# core/control/rust/tests/files_vectors.rs), but for what only the check can know (a reference resolving, {i} bound, a
+# place fitting the grid, a whole-number parameter, an id given twice or naming what the page lacks, a table's rows).
 class KeyTwice(ValueError):
     pass
 
@@ -94,12 +95,13 @@ def once(pairs):
     return dict(pairs)
 
 
-needs_parameters = ('resolves to no parameter', 'uses {i}', "does not fit the screen's grid", 'needs a whole-number parameter', 'matches ')
+needs_parameters = ('resolves to no parameter', 'uses {i}', "does not fit the screen's grid", 'needs a whole-number parameter', 'matches ',
+                    'points to no', 'uses id', 'is not a row of table')
 compared = 0
 for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='utf-8').splitlines():
     case = json.loads(line)
     text = case.get('in', '')
-    if case.get('op') != 'layout' and case.get('seed') != 'layout-widget' or '"element":"widget"' not in text:
+    if case.get('op') != 'layout' and case.get('seed') not in ('layout-widget', 'layout-selection') or ('"element":"widget"' not in text and '"element":"selection"' not in text):
         continue
     if any(n in case.get('out', '') for n in needs_parameters):
         continue
