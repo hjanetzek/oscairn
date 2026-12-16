@@ -184,45 +184,112 @@ pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<Comp
     .map_err(local)
 }
 
-/// What a widget may not do, read from what it compiled to (RFC 0051, Security; until step 5's check refuses it at
-/// install): register a font (that is the whole process's, the host's text too), draw an image from outside its folder
-/// or a URL, run a timer, open a popup, a menu or a URL, take the keyboard's focus or text, or repeat an element over
-/// a count that is not a whole number of at most `MOST_ELEMENTS` written in the file (an array it repeats over is
-/// counted when it is drawn).
+/// What a widget may be made of (RFC 0051, Security, the allow list): as a widget writes it, and the items the compiler
+/// makes of it. Anything else is refused, wherever it comes from (the widget's own files, Slint's std-widgets), checked
+/// on what it compiled to (every element, those a condition or an empty repeater would leave out too) and on its
+/// instance's items. The widgets guide (docs/layout-widgets.md) lists the same; a test holds them together.
+pub const ALLOWED_ELEMENTS: [(&str, &[&str]); 10] = [
+    ("Rectangle", &["Rectangle", "BasicBorderRectangle", "BorderRectangle"]),
+    ("Image", &["ImageItem", "ClippedImage"]),
+    ("Text", &["SimpleText", "ComplexText"]),
+    ("Path", &["Path"]),
+    ("TouchArea", &["TouchArea"]),
+    ("the layouts (HorizontalLayout, VerticalLayout, GridLayout) and elements of the widget's own", &["Empty"]),
+    ("clip", &["Clip"]),
+    ("opacity", &["Opacity"]),
+    ("drop-shadow", &["BoxShadow"]),
+    ("transform", &["Transform"]),
+];
+
+/// The built-in functions a widget may call (the compiler's names): math, colors, strings, reading arrays, the sizes and
+/// layouts the compiler asks for itself. Not: timers, popups, focus, fonts, URLs, the clock, `debug`, `animation-tick`,
+/// growing an array.
+pub const ALLOWED_CALLS: [&str; 53] = [
+    "GetWindowScaleFactor", "GetWindowDefaultFontSize", "DefaultWindowTitle", "ImplicitLayoutInfo", "ItemFontMetrics", "ImageSize", "Mod", "Round", "Ceil",
+    "Floor", "Abs", "Sqrt", "Cos", "Sin", "Tan", "ACos", "ASin", "ATan", "ATan2", "Log", "Ln", "Pow", "Exp", "ToFixed", "ToPrecision",
+    "ToStringUnlocalized", "StringToFloat", "StringIsFloat", "StringIsEmpty", "StringCharacterCount", "StringToLowercase",
+    "StringToUppercase", "StringStartsWith", "StringEndsWith", "StringReplaceAll", "ColorRgbaStruct", "ColorHsvaStruct",
+    "ColorOklchStruct", "ColorBrighter", "ColorDarker", "ColorTransparentize", "ColorMix", "ColorWithAlpha", "Rgb", "Hsv", "Oklch",
+    "ArrayLength", "ArrayAny", "ArrayAll", "ArrayFindIndex", "Translate", "PathPointAt", "PathAngleAt",
+];
+
+/// The item types `ALLOWED_ELEMENTS` names, for the instance: `root` is the widget's own window, the one window allowed.
+fn allowed_item(item: &i_slint_core::item_tree::ItemRc, root: bool) -> bool {
+    use i_slint_core::items::*;
+    (root && item.downcast::<WindowItem>().is_some())
+        || item.downcast::<Empty>().is_some()
+        || item.downcast::<Rectangle>().is_some()
+        || item.downcast::<BasicBorderRectangle>().is_some()
+        || item.downcast::<BorderRectangle>().is_some()
+        || item.downcast::<ImageItem>().is_some()
+        || item.downcast::<ClippedImage>().is_some()
+        || item.downcast::<SimpleText>().is_some()
+        || item.downcast::<ComplexText>().is_some()
+        || item.downcast::<i_slint_core::items::Path>().is_some()
+        || item.downcast::<TouchArea>().is_some()
+        || item.downcast::<Clip>().is_some()
+        || item.downcast::<Opacity>().is_some()
+        || item.downcast::<BoxShadow>().is_some()
+        || item.downcast::<Transform>().is_some()
+}
+
+/// An item of the instance that the allow list does not name, if any (its items made as the walk goes, at most
+/// `MOST_ELEMENTS + 1`).
+fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
+    let mut stack: Vec<_> = root.first_child().into_iter().collect();
+    if !allowed_item(&root, true) {
+        return true;
+    }
+    let mut n = 1;
+    while let Some(item) = stack.pop() {
+        n += 1;
+        if n > MOST_ELEMENTS + 1 {
+            break;
+        }
+        if !allowed_item(&item, false) {
+            return true;
+        }
+        stack.extend(item.first_child());
+        stack.extend(item.next_sibling());
+    }
+    false
+}
+
+/// What a widget compiled to, checked before it is drawn (RFC 0051, Security): every element of the allow list
+/// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
+/// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
+/// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn).
 fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
-    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component};
-    const ELEMENTS: [&str; 13] = ["Timer", "TextInput", "PopupWindow", "PopupMenu", "ContextMenuArea", "ContextMenuInternal", "MenuBar", "MenuItem", "SystemTrayIcon", "Dialog", "FocusScope", "DragArea", "DropArea"];
-    const CALLS: [&str; 19] = [
-        "ArrayPush",
-        "ArrayInsert",
-        "RegisterCustomFontByPath",
-        "RegisterCustomFontByMemory",
-        "RegisterBitmapFont",
-        "OpenUrl",
-        "StartTimer",
-        "StopTimer",
-        "RestartTimer",
-        "ShowPopupWindow",
-        "ClosePopupWindow",
-        "ShowPopupMenu",
-        "ShowPopupMenuInternal",
-        "SetupMenuBar",
-        "SetupSystemTrayIcon",
-        "MacosBringAllWindowsToFront",
-        "SetFocusItem",
-        "SetTextInputFocused",
-        "SetSelectionOffsets",
-    ];
+    use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component, ElementRc, PropertyAnimation};
     let root = definition.root_component();
-    let mut elements = vec![];
-    recurse_elem_including_sub_components(&root, &(), &mut |e, _| elements.push(e.clone()));
-    let mut components: Vec<Rc<Component>> = vec![root.clone()];
-    for e in &elements {
-        let c = e.borrow().enclosing_component.upgrade();
-        if let Some(c) = c.filter(|c| !components.iter().any(|x| Rc::ptr_eq(x, c))) {
-            components.push(c);
+    // Every component it is made of: its own, those its elements are (a std-widget is one the compiler leaves whole), its
+    // popups', and every element of each.
+    let (mut components, mut elements): (Vec<Rc<Component>>, Vec<ElementRc>) = (vec![root.clone()], vec![]);
+    let mut k = 0;
+    while let Some(c) = components.get(k).cloned() {
+        k += 1;
+        let mut found = vec![];
+        recurse_elem_including_sub_components(&c, &(), &mut |e: &ElementRc, _| found.push(e.clone()));
+        let mut more: Vec<Rc<Component>> = c.popup_windows.borrow().iter().map(|p| p.component.clone()).collect();
+        for e in &found {
+            more.extend(e.borrow().enclosing_component.upgrade());
+            let mut base = e.borrow().base_type.clone();
+            while let ElementType::Component(b) = base {
+                base = b.root_element.borrow().base_type.clone();
+                more.push(b);
+            }
+        }
+        for m in more {
+            if !components.iter().any(|x| Rc::ptr_eq(x, &m)) {
+                components.push(m);
+            }
+        }
+        for e in found {
+            if !elements.iter().any(|x| Rc::ptr_eq(x, &e)) {
+                elements.push(e);
+            }
         }
     }
     let mut refused: Option<String> = None;
@@ -233,8 +300,9 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
         match x {
             Expression::FunctionCall { function: Callable::Builtin(b), .. } => {
                 let name = format!("{b:?}");
-                if let Some(c) = CALLS.iter().find(|c| name == **c || name.starts_with(&format!("{c}(")) || name.starts_with(&format!("{c} "))) {
-                    refused = Some(format!("a widget may not call {c}"));
+                let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
+                if !ALLOWED_CALLS.contains(&name) {
+                    refused = Some(format!("a widget may not call {name}"));
                 }
             }
             Expression::ImageReference { resource_ref, .. } => match resource_ref {
@@ -283,25 +351,46 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
     if made > MOST_ELEMENTS as f64 {
         return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
+    // An animation ends: its iteration count is a number of zero or more written in the file (-1 runs for ever, and
+    // would redraw the shell as long as the page is shown).
+    let ends = |a: &ElementRc| match a.borrow().binding("iteration-count").map(|b| b.expression.clone()) {
+        None => true,
+        Some(mut x) => {
+            while let Expression::Cast { from, .. } = x {
+                x = *from;
+            }
+            matches!(x, Expression::NumberLiteral(n, _) if n >= 0.)
+        }
+    };
+    let allowed: Vec<&str> = ALLOWED_ELEMENTS.iter().flat_map(|(_, names)| names.iter().copied()).collect();
     for e in &elements {
-        // What it is made of: its builtin, through the components it inherits, or the native class the compiler resolved
-        // it to (as an element is by the time it is read here) and that class's parents.
-        let mut names: Vec<String> = e.borrow().builtin_type().map(|b| b.name.to_string()).into_iter().collect();
+        // What it is made of: the native class the compiler resolved it to (through the components it inherits) and that
+        // class's parents; an element of a component is checked as that component's elements are.
         let mut base = e.borrow().base_type.clone();
         while let ElementType::Component(c) = base {
             base = c.root_element.borrow().base_type.clone();
         }
-        let mut native = match base {
-            ElementType::Native(n) => Some(n),
-            _ => None,
-        };
-        while let Some(n) = native {
-            names.push(n.class_name.to_string());
-            native = n.parent.clone();
+        let window_root = e.borrow().enclosing_component.upgrade().is_some_and(|c| Rc::ptr_eq(&c.root_element, e) && (Rc::ptr_eq(&c, &root) || c.id == "OscairnWidget"));
+        match base {
+            ElementType::Native(n) if n.class_name == "WindowItem" && window_root => {}
+            ElementType::Native(n) if !allowed.contains(&n.class_name.as_str()) => return Err(format!("a widget may not have a {}", n.class_name)),
+            ElementType::Builtin(b) => return Err(format!("a widget may not have a {}", b.name)),
+            _ => {}
         }
-        if let Some(name) = names.iter().find(|n| ELEMENTS.contains(&n.as_str())) {
-            return Err(format!("a widget may not have a {name}"));
+        let el = e.borrow();
+        let animations: Vec<ElementRc> = el
+            .bindings_including_synthetic()
+            .filter_map(|(_, b)| b.borrow().animation.clone())
+            .flat_map(|a| match a {
+                PropertyAnimation::Static(a) => vec![a],
+                PropertyAnimation::Transition { animations, .. } => animations.into_iter().map(|t| t.animation).collect(),
+            })
+            .chain(el.transitions.iter().flat_map(|t| t.property_animations.iter().map(|(_, _, a)| a.clone())))
+            .collect();
+        if !animations.iter().all(ends) {
+            return Err("a widget may not run an animation that never ends".into());
         }
+        drop(el);
         visit_element_expressions(e, |x, _, _| x.visit_recursive(&mut check));
     }
     refused.map_or(Ok(()), Err)
@@ -705,6 +794,10 @@ impl Alone {
 /// counted and its frames timed after each change. Its stops, or why it shows its fallback.
 fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, String> {
     let mut alone = Alone::new(definition, job.params, job.size, job.scale)?;
+    let instance_items = |a: &Alone| i_slint_core::window::WindowInner::from_pub(slint::platform::WindowAdapter::window(&*a.window)).try_component().map(i_slint_core::item_tree::ItemRc::new_root);
+    if instance_items(&alone).is_some_and(foreign_item) {
+        return Err("an element the widget API does not allow".into());
+    }
     alone.checked_frame()?;
     let texts = vec![TRIAL_TEXT.to_string(); job.params];
     let steps = vec![128; job.params];

@@ -63,6 +63,19 @@ fn the_check_refuses_each_denied_item_and_limit() {
         ("grow.slint".into(), "W", body("property <[int]> a; TouchArea { clicked => { a.push(1); } }"), "ArrayPush"),
         ("large.slint".into(), "W", body(&format!("/* {} */", "x".repeat(17 * 1024))), "larger than 16384"),
         ("absent.slint".into(), "W", String::new(), "Cannot find requested import"),
+        // The allow list (#722): Slint's std-widgets, which carry text input, focus and popups inside; input beyond a touch;
+        // a second window; animations that never end; the clock and the log.
+        ("lineedit.slint".into(), "W", format!("import {{ LineEdit }} from \"std-widgets.slint\";\n{}", body("LineEdit { }")), "may not have a"),
+        ("combobox.slint".into(), "W", format!("import {{ ComboBox }} from \"std-widgets.slint\";\n{}", body("ComboBox { model: [\"a\"]; }")), "may not"),
+        ("button.slint".into(), "W", format!("import {{ Button }} from \"std-widgets.slint\";\n{}", body("b := Button { clicked => { b.focus(); } }")), "may not"),
+        ("slider.slint".into(), "W", format!("import {{ Slider }} from \"std-widgets.slint\";\n{}", body("Slider { }")), "may not have a"),
+        ("move.slint".into(), "W", body("WindowMoveArea { }"), "may not have a WindowMoveArea"),
+        ("window.slint".into(), "W", body("Window { }"), "may not have a WindowItem"),
+        ("flick.slint".into(), "W", body("Flickable { }"), "may not have a Flickable"),
+        ("swipe.slint".into(), "W", body("SwipeGestureHandler { }"), "may not have a SwipeGestureHandler"),
+        ("forever.slint".into(), "W", body("r := Rectangle { x: 10px; animate x { duration: 1s; iteration-count: -1; } }"), "an animation that never ends"),
+        ("tick.slint".into(), "W", body("Rectangle { x: mod(animation-tick() / 1ms, 100) * 1px; }"), "may not call AnimationTick"),
+        ("debug.slint".into(), "W", body("TouchArea { clicked => { debug(\"x\"); } }"), "may not call Debug"),
         ("named.slint".into(), "Other", body(""), "No exported type called 'Other'"),
     ];
     std::fs::write(w.join("face.ttf"), b"not really a font").unwrap();
