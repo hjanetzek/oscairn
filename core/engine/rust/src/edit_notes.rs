@@ -68,16 +68,16 @@ pub struct Tap {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HarmonyStaged {
-    key: u32,
-    input: bool,
-    root: u8,
-    scale: u16,
-    zones: *const Zone,
-    zone_count: u32,
-    nodes: *const u32,
-    node_count: u32,
-    ledger: *mut NoteRoute,
-    last: *mut c_void,
+    pub(crate) key: u32,
+    pub(crate) input: bool,
+    pub(crate) root: u8,
+    pub(crate) scale: u16,
+    pub(crate) zones: *const Zone,
+    pub(crate) zone_count: u32,
+    pub(crate) nodes: *const u32,
+    pub(crate) node_count: u32,
+    pub(crate) ledger: *mut NoteRoute,
+    pub(crate) last: *mut c_void,
 }
 
 /// A harmony as set, its zones and nodes, and its held keys.
@@ -177,7 +177,7 @@ pub(crate) unsafe extern "C" fn disconnect(n: *mut Notes, from: u32, to: u32) {
     n.draining.remove(&(from, to));
     n.listed();
 }
-unsafe extern "C" fn set_draining(n: *mut Notes, from: u32, to: u32, draining: bool) {
+pub(crate) unsafe extern "C" fn set_draining(n: *mut Notes, from: u32, to: u32, draining: bool) {
     // SAFETY: graph_edit.h's contract.
     let n = unsafe { &mut *n };
     if draining {
@@ -268,7 +268,7 @@ unsafe extern "C" fn set_taps(n: *mut Notes, taps: *const Tap, count: u32, kept:
     n.taps = taken;
     n.listed();
 }
-unsafe extern "C" fn set_harmonies(n: *mut Notes, harmonies: *const HarmonyStaged, count: u32, kept: *const i32) {
+pub(crate) unsafe extern "C" fn set_harmonies(n: *mut Notes, harmonies: *const HarmonyStaged, count: u32, kept: *const i32) {
     // SAFETY: graph_edit.h's contract, each harmony's zones and nodes included.
     let (n, harmonies, kept) = unsafe { (&mut *n, copied(harmonies, count), copied(kept, count)) };
     let taken = harmonies
@@ -300,7 +300,7 @@ unsafe extern "C" fn taps(n: *const Notes, data: *mut *const Tap) -> u32 {
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).tap_list }, data)
 }
-unsafe extern "C" fn harmonies(n: *const Notes, data: *mut *const HarmonyStaged) -> u32 {
+pub(crate) unsafe extern "C" fn harmonies(n: *const Notes, data: *mut *const HarmonyStaged) -> u32 {
     // SAFETY: graph_edit.h's contract.
     listed(unsafe { &(*n).harmony_list }, data)
 }
