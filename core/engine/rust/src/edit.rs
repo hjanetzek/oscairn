@@ -73,10 +73,10 @@ pub struct Tap {
 }
 #[repr(C)]
 pub struct Harmony {
-    key: u32,
-    input: bool,
-    zones: *const Zone,
-    zone_count: u32,
+    pub(crate) key: u32,
+    pub(crate) input: bool,
+    pub(crate) zones: *const Zone,
+    pub(crate) zone_count: u32,
 }
 
 // The graph's answers; each callback is the graph's own, safe to call with any node.
@@ -426,7 +426,7 @@ fn carries(r: &Route, e: &Route) -> bool {
 /// Before a commit at frame `now`: the ending routes past their frame or carried again go; for a played change
 /// (`ramped`), each channel the last plan carried and the routes no longer do ends at `until`, and the nodes a route
 /// new, changed or ending goes into ramp until then (`ramping`). Whether any is ending.
-unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
+pub(crate) unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, until: u64) -> bool {
     // SAFETY: graph_edit.h's contract.
     let t = unsafe { &mut *routes };
     let staged = &t.routes;
@@ -456,7 +456,7 @@ unsafe extern "C" fn end_routes(routes: *mut Routes, ramped: bool, now: u64, unt
     !t.ending.is_empty()
 }
 /// What a plan is compiled from: the routes, then those ending at gain 0 (valid until the next change).
-unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u32 {
+pub(crate) unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const Route) -> u32 {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let t = &mut *routes;
@@ -473,7 +473,7 @@ unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
     unsafe { (*routes).ramping.iter().any(|(n, _)| *n == node) }
 }
 /// A plan compiled from the routes: the next played change ends what they carry and its routes do not.
-unsafe extern "C" fn committed(routes: *mut Routes) {
+pub(crate) unsafe extern "C" fn committed(routes: *mut Routes) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).last = (*routes).routes.clone() };
 }
@@ -571,7 +571,7 @@ unsafe extern "C" fn check_tap(facts: *const Facts, from: u32, zones: *const Zon
         () => Ok(()),
     }))
 }
-unsafe extern "C" fn check_harmony(zones: *const Zone, count: u32, root: u8, scale: u16) -> i32 {
+pub(crate) unsafe extern "C" fn check_harmony(zones: *const Zone, count: u32, root: u8, scale: u16) -> i32 {
     // SAFETY: graph_edit.h's contract.
     let zones = unsafe { slice(zones, count) };
     if !Zone::all_valid(zones) || root > 11 || scale >= 4096 || scale & 1 == 0 {
@@ -592,7 +592,7 @@ unsafe extern "C" fn keep_taps(old: *const Tap, no: u32, next: *const Tap, nn: u
         };
     }
 }
-unsafe extern "C" fn keep_harmonies(old: *const Harmony, no: u32, next: *const Harmony, nn: u32, kept: *mut i32) {
+pub(crate) unsafe extern "C" fn keep_harmonies(old: *const Harmony, no: u32, next: *const Harmony, nn: u32, kept: *mut i32) {
     // SAFETY: graph_edit.h's contract, the zones included.
     let (old, next, kept) = unsafe { (slice(old, no), slice(next, nn), std::slice::from_raw_parts_mut(kept, nn as usize)) };
     // SAFETY: as above.

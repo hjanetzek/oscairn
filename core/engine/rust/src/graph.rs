@@ -5,8 +5,8 @@
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
 //! shortcut: in-process CLAP plugins only, with notes, audio routes and parameter lanes (mappings and controls); no worker
-//! placement, shared engines or effect contexts, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
-//! that first needs it (the #23 plan for step 4).
+//! placement, shared engines or effect contexts, MIDI taps, listener or audio helpers yet. Each comes with the Session
+//! section that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -141,6 +141,16 @@ pub struct Hosted {
     pub audio_outputs: u32,
 }
 
+/// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
+pub struct Harmony {
+    pub key: u32,
+    pub nodes: Vec<u32>,
+    pub input: bool,
+    pub zones: Vec<Zone>,
+    pub root: u8,
+    pub scale: u16,
+}
+
 /// The ports' channels, checked as countChannels: none empty, at most 256 in all, no ID twice.
 fn count_channels(host: &Instance, input: bool) -> Result<u32, Refused> {
     host.ports(input, |ports| {
@@ -169,6 +179,7 @@ struct Plan {
     steps: Vec<Step>,
     held: *mut Hold,
     replacement: u64, // Graph::Plan::replacementSerial: a plan from publish_replacement differs from the one before
+    ramp_gains: bool, // a played change: the gains of routes in both plans, and those ending, ramp over 5 ms
 }
 struct Step {
     host: Arc<Instance>,
@@ -211,6 +222,7 @@ struct Exchange {
     queued: [[AtomicU64; 3]; QUEUED_PARAMETERS], // node, param (bit 32: a modulation), the value's or amount's bits
     queue_head: AtomicUsize,
     queue_tail: AtomicUsize,
+    frames: AtomicU64, // the frames processed, written by the audio thread alone (Graph::frames_)
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -251,6 +263,7 @@ pub struct Graph {
     param_targets: BTreeMap<(u32, u32), (u32, u32)>, // (source, lane) -> (target, param)
     control_targets: ControlTargets,
     planned: BTreeMap<u32, *const Instance>, // the nodes at the last commit, by their plugin (Graph::planned_)
+    settle_at: u64,                          // the frame a played change's ramp is over by, or 0 (settled)
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -273,6 +286,8 @@ pub struct GraphAudio {
     midi: [oscairn_midi; MAX_MIDI_OUT],
     midi_count: u32,
     params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued values and modulation (Graph::blockParameters_)
+    panic_input: bool,                          // the next block releases the graph input's notes (Graph::panicInput)
+    panic_notes: bool,                          // the next block resets every plugin that takes notes (Graph::panicNotes)
     deadlines: bool,
     low_slack: f32,
     worker_budget_us: f32,
@@ -322,6 +337,7 @@ impl Graph {
             queued: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             queue_head: AtomicUsize::new(0),
             queue_tail: AtomicUsize::new(0),
+            frames: AtomicU64::new(0),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -342,6 +358,8 @@ impl Graph {
             midi: [oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
             midi_count: 0,
             params: std::array::from_fn(|_| oscairn_param { node: 0, event: Event([0; 64]) }),
+            panic_input: false,
+            panic_notes: false,
             deadlines: env("OSCAIRN_WORKER_DEADLINE").is_some_and(|v| v != "0"),
             low_slack: env("OSCAIRN_DEADLINE_SLACK_US").map_or(0.0, |us| us.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1e6)),
             worker_budget_us,
@@ -362,6 +380,7 @@ impl Graph {
             param_targets: BTreeMap::new(),
             control_targets: BTreeMap::new(),
             planned: BTreeMap::new(),
+            settle_at: 0,
         };
         Ok((graph, audio))
     }
@@ -547,6 +566,76 @@ impl Graph {
         refused(unsafe { edit::disconnect(self.routes, &facts, &route, true) })
     }
 
+    /// Graph::setHarmonies: each part's harmony (RFC 0033) for the plugins of its chain, with the chord held at its note
+    /// input through its zones, staged. Held keys came through the old input and zones: a harmony whose either changed
+    /// starts fresh.
+    pub fn set_harmonies(&mut self, harmonies: &[Harmony]) -> Result<(), Refused> {
+        for h in harmonies {
+            // SAFETY: the zones, read during the call.
+            refused(unsafe { edit::check_harmony(h.zones.as_ptr(), h.zones.len() as u32, h.root, h.scale) })?;
+        }
+        let old: Vec<edit::Harmony> =
+            self.staged_harmonies().iter().map(|h| edit::Harmony { key: h.key, input: h.input, zones: h.zones, zone_count: h.zone_count }).collect();
+        let next: Vec<edit::Harmony> =
+            harmonies.iter().map(|h| edit::Harmony { key: h.key, input: h.input, zones: h.zones.as_ptr(), zone_count: h.zones.len() as u32 }).collect();
+        let mut kept = vec![-1i32; next.len()];
+        // SAFETY: the lists above (the old ones the table's, alive until its next edit, below), read during the call.
+        unsafe { edit::keep_harmonies(old.as_ptr(), old.len() as u32, next.as_ptr(), next.len() as u32, kept.as_mut_ptr()) };
+        let set: Vec<edit_notes::HarmonyStaged> = harmonies
+            .iter()
+            .map(|h| edit_notes::HarmonyStaged {
+                key: h.key,
+                input: h.input,
+                root: h.root,
+                scale: h.scale,
+                zones: h.zones.as_ptr(),
+                zone_count: h.zones.len() as u32,
+                nodes: h.nodes.as_ptr(),
+                node_count: h.nodes.len() as u32,
+                ledger: null_mut(),
+                last: null_mut(),
+            })
+            .collect();
+        // SAFETY: this graph's table; the harmonies, their zones and nodes read during the call.
+        unsafe { edit_notes::set_harmonies(self.notes, set.as_ptr(), set.len() as u32, kept.as_ptr()) };
+        Ok(())
+    }
+    fn staged_harmonies(&self) -> &[edit_notes::HarmonyStaged] {
+        let mut data = std::ptr::null();
+        // SAFETY: this graph's table; the list lives until its next edit, after this borrow of self.
+        unsafe {
+            let n = edit_notes::harmonies(self.notes, &mut data);
+            edit::slice(data, n)
+        }
+    }
+
+    /// Graph::setDraining: the note connection takes no new notes (its held ones play out), staged.
+    pub fn set_draining(&mut self, from: u32, to: u32, draining: bool) {
+        // SAFETY: this graph's table.
+        unsafe { edit_notes::set_draining(self.notes, from, to, draining) };
+    }
+    /// The staged note connections that drain (Graph::describe's draining).
+    pub fn draining(&self) -> Vec<(u32, u32)> {
+        let mut data = std::ptr::null();
+        // SAFETY: this graph's table, its pairs alive until its next edit.
+        unsafe {
+            let n = edit_notes::draining(self.notes, &mut data);
+            edit::slice(data, n * 2).chunks_exact(2).map(|p| (p[0], p[1])).collect()
+        }
+    }
+    /// Graph::setRetiring: the node counts the notes it holds (for ring-out) from the next plan; counting starts afresh,
+    /// and it is not idle until it has been counted.
+    pub fn set_retiring(&mut self, node: u32, retiring: bool) {
+        let Some(n) = self.hosts.get_mut(&node) else { return };
+        if n.retiring == retiring {
+            return;
+        }
+        n.retiring = retiring;
+        let activity = Activity::default();
+        activity.sounding.store(u32::MAX, Relaxed);
+        n.activity = Arc::new(activity);
+    }
+
     /// Graph::disconnectNotes: the note connection and its zones, staged.
     pub fn disconnect_notes(&mut self, from: u32, to: u32) {
         // SAFETY: this graph's table.
@@ -584,9 +673,31 @@ impl Graph {
         }
     }
 
-    /// Graph::commit: the staged graph compiled and handed to the audio thread; a cycle changes nothing.
-    pub fn commit(&mut self, ramped: bool) -> Result<(), Refused> {
-        let plan = self.compile(ramped)?;
+    /// Graph::commit: the staged graph compiled and handed to the audio thread; a cycle changes nothing. A played change
+    /// (`ramp_gains`): the routes taken out stay a ramp's length at gain 0, from wherever the audio thread is now to past
+    /// the block that takes the plan up, so they fade as the gains of routes in both plans do (issue 477).
+    pub fn commit(&mut self, ramp_gains: bool) -> Result<(), Refused> {
+        let now = self.exchange.frames.load(Relaxed);
+        let until = now + 2 * u64::from(self.max_frames) + u64::from(self.ramp_frames());
+        let mut ramp = ramp_gains || (self.settle_at != 0 && now < self.settle_at); // a commit during a played change's ramp carries it on
+                                                                                    // SAFETY: this graph's table.
+        let mut ending = unsafe { edit::end_routes(self.routes, ramp, now, until) };
+        let mut plan = match self.compile() {
+            Ok(plan) => plan,
+            Err(e) if !ending => return Err(e),
+            Err(_) => {
+                // A route ending closed a cycle: cut instead.
+                // SAFETY: this graph's table.
+                unsafe { edit::end_routes(self.routes, false, u64::MAX, 0) };
+                ending = false;
+                self.compile()?
+            }
+        };
+        // SAFETY: this graph's table.
+        unsafe { edit::committed(self.routes) };
+        ramp = ramp || ending;
+        self.settle_at = if ramp { until } else { 0 };
+        plan.ramp_gains = ramp;
         self.collect();
         self.planned = self.hosts.iter().map(|(&id, n)| (id, Arc::as_ptr(&n.host))).collect();
         let old = self.exchange.pending.swap(Box::into_raw(plan), AcqRel);
@@ -595,6 +706,15 @@ impl Graph {
             drop(unsafe { Box::from_raw(old) });
         }
         Ok(())
+    }
+
+    /// Graph::settled: false once a played change's ramp is over (then a commit leaves its faded routes out).
+    pub fn settled(&self) -> bool {
+        self.settle_at == 0 || self.exchange.frames.load(Relaxed) < self.settle_at
+    }
+    /// Graph::rampFrames: a played change's ramp, 5 ms.
+    fn ramp_frames(&self) -> u32 {
+        ((self.rate * 0.005) as u32).max(1)
     }
 
     /// Graph::planned: whether the plan last committed has this node's plugin (anything else waits for its commit).
@@ -796,7 +916,7 @@ impl Graph {
             return Err(Refused("Replacement device layout mismatch"));
         }
         next.replacement = self.replacement + 1;
-        let plan = next.compile(false)?;
+        let plan = next.compile()?;
         let staying: Vec<*const Instance> = next.hosts.values().map(|n| Arc::as_ptr(&n.host)).collect();
         on_publish();
         let gone = self.hosts.values().filter(|n| !staying.contains(&Arc::as_ptr(&n.host))).map(|n| n.host.clone());
@@ -828,9 +948,9 @@ impl Graph {
     }
 
     /// Graph::compile, for what this graph holds so far.
-    fn compile(&self, ramped: bool) -> Result<Box<Plan>, Refused> {
+    fn compile(&self) -> Result<Box<Plan>, Refused> {
         let mut input = plan::Input {
-            ramped,
+            ramped: false, // a played change keeps the nodes it reaches out of plugin groups instead (end_routes' ramping)
             worker_groups: env("OSCAIRN_WORKER_GROUPS").is_none_or(|v| v != "0"),
             worker_rest: worker_rest(),
             max_frames: self.max_frames,
@@ -881,7 +1001,15 @@ impl Graph {
                 ..Default::default()
             });
         }
-        for r in self.staged_routes() {
+        let planned = {
+            let mut data = std::ptr::null();
+            // SAFETY: this graph's table; the list lives until its next edit, after this compile.
+            unsafe {
+                let n = edit::planned(self.routes, &mut data); // with a played change's routes ending
+                edit::slice(data, n)
+            }
+        };
+        for r in planned {
             input.routes.push(plan::Route {
                 from: plan::Endpoint { node: r.from.node, port: r.from.port, channel: r.from.channel },
                 to: plan::Endpoint { node: r.to.node, port: r.to.port, channel: r.to.channel },
@@ -891,14 +1019,7 @@ impl Graph {
             });
         }
         let edges = self.note_edges();
-        let draining = {
-            let mut data = std::ptr::null();
-            // SAFETY: this graph's table, its pairs alive until its next edit.
-            unsafe {
-                let n = edit_notes::draining(self.notes, &mut data); // pairs, two IDs each
-                edit::slice(data, n * 2).chunks_exact(2).map(|p| (p[0], p[1])).collect::<Vec<_>>()
-            }
-        };
+        let draining = self.draining();
         let mut route_ids: Vec<*mut crate::route::NoteRoute> = Vec::new();
         for e in edges {
             let route = match route_ids.iter().position(|&r| r == e.ledger) {
@@ -919,6 +1040,9 @@ impl Graph {
                 draining: draining.binary_search(&(e.from, e.to)).is_ok(),
             });
         }
+        let harmony_list = self.staged_harmonies();
+        // SAFETY: each harmony's nodes, alive with the table.
+        input.harmonies = harmony_list.iter().map(|h| unsafe { edit::slice(h.nodes, h.node_count) }.to_vec()).collect();
         input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
         let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
         input.controls = self
@@ -937,7 +1061,8 @@ impl Graph {
         // The ledgers first, so the plan frees them after what names them.
         // SAFETY: this graph's table.
         let held = unsafe { edit_notes::hold(self.notes) };
-        let mut plan = Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement });
+        let mut plan =
+            Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement, ramp_gains: false });
         let mut audio_steps = Vec::new();
         for s in &out.steps {
             let n = hosted(s.node)?;
@@ -1089,6 +1214,14 @@ impl Graph {
             .zip(&paths)
             .map(|(c, p)| oscairn_control { path: p.as_ptr(), count: p.len() as u32, origin: c.origin, modulate: c.modulate })
             .collect();
+        // Each part's harmony: its held chord's ledger and zones (at most eight, as NoteZones holds), its key.
+        // SAFETY: each harmony's zones, alive with the table.
+        let harmony_zones: Vec<Zones> = harmony_list.iter().map(|h| Zones::of(unsafe { edit::slice(h.zones, h.zone_count) })).collect();
+        let harmonies: Vec<oscairn_harmony_source> = harmony_list
+            .iter()
+            .zip(&harmony_zones)
+            .map(|(h, z)| oscairn_harmony_source { route: h.ledger, zones: z, input: h.input, root: h.root, scale: h.scale, last: h.last.cast() })
+            .collect();
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -1101,8 +1234,8 @@ impl Graph {
                 core_steps.len() as u32,
                 out.waves.as_ptr(),
                 out.waves.len() as u32,
-                std::ptr::null(),
-                0,
+                harmonies.as_ptr(),
+                harmonies.len() as u32,
                 std::ptr::null(),
                 0,
                 controls.as_ptr(),
@@ -1343,7 +1476,7 @@ impl GraphAudio {
                 crate::rust_core_run_adopt(
                     (*plan).run,
                     (*self.current).run,
-                    false,
+                    (*plan).ramp_gains,
                     ((self.rate * 0.005) as u32).max(1),
                     self.midi.as_mut_ptr(),
                     &mut self.midi_count,
@@ -1357,6 +1490,15 @@ impl GraphAudio {
         }
         self.current = plan;
         replacement
+    }
+
+    /// Graph::panicInput: the next block releases every note the graph input holds (audio thread).
+    pub fn panic_input(&mut self) {
+        self.panic_input = true;
+    }
+    /// Graph::panicNotes: the next block resets every plugin that takes notes too (audio thread).
+    pub fn panic_notes(&mut self) {
+        self.panic_notes = true;
     }
 
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
@@ -1379,6 +1521,9 @@ impl GraphAudio {
             clear(outputs);
             return false;
         }
+        let x = &*self.exchange;
+        x.frames.store(x.frames.load(Relaxed) + u64::from(frames), Relaxed); // this thread's alone
+        let (panic_input, panic_notes) = (std::mem::take(&mut self.panic_input), std::mem::take(&mut self.panic_notes));
         for i in 1..LIVE_GAINS {
             let x = &*self.exchange;
             let jump = x.live_jump.get(i).is_some_and(|j| j.load(Relaxed) && j.swap(false, Acquire));
@@ -1436,8 +1581,8 @@ impl GraphAudio {
             params: self.params.as_ptr(),
             param_count: param_count as u32,
             beat: &beat,
-            panic_input: false,
-            panic_notes: false,
+            panic_input,
+            panic_notes,
             listening: false,
             parallel: false, // shortcut: no audio helpers yet; a wave's steps render here in turn, which sounds the same
             deadlines: self.deadlines,

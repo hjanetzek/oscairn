@@ -3,7 +3,7 @@
 //! keeps each part's own wires, built from its chain, and compiles them with the user's into the graph's routes and
 //! note connections, each part's fader and pan as live gains.
 
-use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, RouteKey, Session, Wire, WireKind, WireOwner};
+use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, OffMode, RouteKey, Session, Wire, WireKind, WireOwner};
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, MASTER_SLOTS};
 use oscairn_engine_core::graph::{self, Connection, Zone};
 use std::collections::{BTreeMap, BTreeSet};
@@ -425,15 +425,35 @@ impl Session {
     pub fn key(&self) -> MusicalKey {
         self.key
     }
-    /// Session::setKey. shortcut: the Rust graph has no harmonies yet (Graph::setHarmonies), so the key reaches no
-    /// plugin; it is staged, as the C++'s is.
+    /// Session::setKey: the parts' harmonies with it, staged.
     pub fn set_key(&mut self, key: MusicalKey) -> Result<(), String> {
         if !key.valid() {
             return Err(INVALID_KEY.to_owned());
         }
         self.key = key;
+        let harmonies = self.harmonies(&self.parts, self.key);
+        self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
         Ok(())
+    }
+
+    /// Session::harmonies: each part's harmony (RFC 0033), its key or the Performance's, for every plugin in its chain,
+    /// with the chord held at its note input, through its zones.
+    // shortcut: no splits yet, so no lanes' plugins or ports splitters.
+    pub(super) fn harmonies(&self, parts: &[Part], key: MusicalKey) -> Vec<graph::Harmony> {
+        parts
+            .iter()
+            .map(|part| {
+                let k = part.key.unwrap_or(key);
+                let input = part.input.kind == InputKind::Notes;
+                let zones = if input {
+                    input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, 0).iter().map(NoteZone::engine).collect()
+                } else {
+                    Vec::new()
+                };
+                graph::Harmony { key: part.id, nodes: part.chain.clone(), input, zones, root: k.root, scale: k.scale }
+            })
+            .collect()
     }
     /// Session::setPartKey: a part's own key, or none for the Performance's.
     pub fn set_part_key(&mut self, id: u32, key: Option<MusicalKey>) -> Result<(), String> {
@@ -569,8 +589,8 @@ impl Session {
     /// Session::buildPart: the part's own wires built again, its input into the first box, box to box, and the last
     /// boxes to its output through its fader. A rebuilt wire keeps the Mix settings of the one it replaces, and a note
     /// wire its zones unless the part's input sets them.
-    // shortcut: no splits, buses, sends or off plugins yet, so each box passes one end on, the one destination is the
-    // part's output, and no two ways reach one place (merge); they come with their sections.
+    // shortcut: no splits, buses or sends yet, so each box passes one end on (an off one bypassed adds its own), the one
+    // destination is the part's output, and no two ways reach one place (merge); they come with their sections.
     fn build_part(&mut self, part: &Part) -> Result<(), String> {
         let mut previous = Vec::new();
         self.wires.retain(|w| {
@@ -612,7 +632,14 @@ impl Session {
             }
             let (audio, notes) = (sends_audio(&self.graph, node), sends_notes(&self.graph, node));
             let port = if audio { main_port(&self.graph, node, false)? } else { 0 };
-            ends = vec![End { node, audio, notes, port, zones: Vec::new(), zoned: false }];
+            let next = End { node, audio, notes, port, zones: Vec::new(), zoned: false };
+            // An off plugin does what its OffMode says (issue 477): what reached it passes around it (with its tail
+            // ringing out on top, or cut at once by compile), or nothing does.
+            if self.disabled.contains(&node) && self.off_mode(node) != OffMode::Silent {
+                ends.push(next);
+            } else {
+                ends = vec![next];
+            }
         }
         let (unheard, mute) = (!self.heard(part), part.mute || !self.heard(part));
         for e in ends.iter().filter(|e| e.audio) {
@@ -692,8 +719,7 @@ impl Session {
 
     /// Session::compileWires: the wires compiled into the graph's routes and note connections, changing only what
     /// differs, each wire marked connected or not; each part's fader and pan and the master as live gains.
-    // shortcut: no off or rung-out plugins, sends, empty buses or static faders yet (disabled_, rungOut_, sendSlots_,
-    // staticFaders_), so every note connection is live and none drains; they come with their sections.
+    // shortcut: no sends, empty buses or static faders yet (sendSlots_, staticFaders_); they come with their sections.
     pub(super) fn compile_wires(&mut self) -> Result<(), String> {
         self.compile(true)
     }
@@ -708,9 +734,13 @@ impl Session {
         let stereo_out = outputs.first().is_some_and(|p| p.channels == 2);
         // Each route by its channels and its live gains; ways through the same ones sum.
         let mut audio: BTreeMap<RouteKey, f64> = BTreeMap::new();
-        // Note connections and their zones: none when any wire on the connection passes every note.
+        // Note connections and their zones: none when any wire on the connection passes every note. Live: a connection
+        // with a wire that takes new notes; the others drain.
         let mut notes: BTreeMap<(u32, u32), Vec<NoteZone>> = BTreeMap::new();
-        let mut pass_all = BTreeSet::new();
+        let (mut pass_all, mut live_notes) = (BTreeSet::new(), BTreeSet::new());
+        let (off, rung_out) = (&self.disabled, &self.rung_out);
+        // Whether a wire from this node is cut: it has rung out, or it is off with no trails.
+        let cut = |n: u32| rung_out.contains(&n) || (off.contains(&n) && self.off_modes.get(&n) == Some(&OffMode::BypassNoTrails));
         // Each input's implicit Mix: a soloed source silences the unsoloed ones.
         let soloed: BTreeSet<(u32, u32)> = self.wires.iter().filter(|w| w.kind == WireKind::Audio && w.solo).map(|w| (w.to, w.to_port)).collect();
         for w in &mut self.wires {
@@ -720,6 +750,9 @@ impl Session {
                     continue;
                 }
                 let zones = notes.entry((w.from, w.to)).or_default();
+                if w.enabled && !off.contains(&w.from) && !off.contains(&w.to) {
+                    live_notes.insert((w.from, w.to));
+                }
                 if w.zones.is_empty() {
                     pass_all.insert((w.from, w.to));
                 } else if zones.len() + w.zones.len() > ZONE_CAPACITY {
@@ -756,7 +789,7 @@ impl Session {
             } else {
                 None
             };
-            let structural = (soloed.contains(&(w.to, w.to_port)) && !w.solo) || !w.enabled;
+            let structural = (soloed.contains(&(w.to, w.to_port)) && !w.solo) || !w.enabled || off.contains(&w.to) || cut(w.from);
             // A part's send at level 0 carries nothing: it is left out.
             let unsent_send = own && w.send != 0 && w.level == 0.0;
             let silent = structural || unsent_send || if live_wire { w.fixed_mute } else { w.mute };
@@ -829,10 +862,14 @@ impl Session {
                 self.graph.disconnect_notes(from, to);
             }
         }
+        let draining = self.graph.draining();
         for (&(from, to), zones) in &notes {
             let zones: Vec<Zone> = zones.iter().map(NoteZone::engine).collect();
             if !present.contains(&(from, to)) || self.graph.note_zones(from, to) != zones {
                 self.graph.connect_notes(from, to, &zones).map_err(|r| r.0.to_owned())?;
+            }
+            if draining.contains(&(from, to)) == live_notes.contains(&(from, to)) {
+                self.graph.set_draining(from, to, !live_notes.contains(&(from, to)));
             }
         }
         if !live {

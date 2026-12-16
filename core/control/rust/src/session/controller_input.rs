@@ -9,8 +9,10 @@
 //! the start of service(), or when a host wakes it) against the same snapshot, then applies the moves as the C++'s
 //! service() does.
 //!
-//! shortcut: no panel controls yet (ControllerInput::control and played: links, holding, sprung inputs, a control's
-//! standard function, navigation), so set_unlinked() has nothing to refresh; they come with the panel input.
+//! A panel's controls (a wheel, the lever, pedals) are played by identity (Session::controller_control): links, holding,
+//! sprung inputs and a control's standard function, from the built-in source.
+//!
+//! shortcut: no navigation (ControllerInput::control with a Navigation) and no ignored inputs from a host profile yet.
 
 use super::assignments::{resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
@@ -158,16 +160,36 @@ pub struct ControllerPort {
 /// ControlInput: a control's input without MIDI (a position, Absolute, 0 to 1, picked up; a change, Relative, in the same
 /// units; or a switch, 1 pressed and 0 released). The MIDI messages become these.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum InputKind {
+pub enum InputKind {
     Absolute,
     Relative,
     Switch,
 }
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ControlInput {
-    kind: InputKind,
-    value: f64,
+pub struct ControlInput {
+    pub kind: InputKind,
+    pub value: f64,
 }
+
+/// bendOf: a position, 0 to 1, as a 14-bit pitch bend.
+fn bend_of(v: f64) -> i32 {
+    ((v.clamp(0.0, 1.0) * 16383.0).round() as i32).clamp(0, 16383)
+}
+/// conditioned: a sprung input's position with a dead zone of 1% of its throw (to either side of its rest) about the
+/// rest position, the rest scaled to reach both ends: a panel's lever reads 512 of 1023 at rest, not 511.5, and its
+/// spring never lands on one value, so what the spring returns to is exactly the rest.
+fn conditioned(x: f64, rest: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let span = if x >= rest { 1.0 - rest } else { rest };
+    let (zone, distance) = (0.01 * span, (x - rest).abs());
+    if span <= 0.0 || distance <= zone {
+        return rest;
+    }
+    rest + ((distance - zone) / (span - zone) * span).copysign(x - rest)
+}
+/// The standard controllers a panel control's function sends from the built-in source (ControllerInput::played).
+const FUNCTION_CONTROLLERS: [(&str, i32); 8] =
+    [("modulation", 1), ("breath", 2), ("foot", 4), ("expression", 11), ("sustain", 64), ("portamento", 65), ("sostenuto", 66), ("soft", 67)];
 
 /// Control::Waiting: a target an absolute control plays now that it has not picked up, and where the control sits.
 #[derive(Clone, Debug, PartialEq)]
@@ -196,21 +218,58 @@ pub struct ControlView {
 
 /// The MIDI threads' hand-over: each message (its input, size and first three bytes, all a controller's message has) a
 /// word in a fixed slot, Vyukov's bounded queue, so any number of threads push without a lock or an allocation and the
-/// control thread takes them in order. A message that finds it full is dropped.
+/// control thread takes them in order. When it is full (a control thread busy for seconds, a Performance loading), a
+/// channel message goes to a fixed table instead, keyed by its control and its edge (a switch's press, or its release):
+/// each edge's latest message and how many came, so the control thread plays every press and release pair again in
+/// order, a press before its release, and a knob or fader ends at its last value. There are two tables: the control
+/// thread takes one whole, keys and all, while the MIDI threads write the other, so each drain frees every key. A
+/// message neither holds (a system message, or a control past one table's keys between two drains) is dropped and
+/// counted (midi_event_drops). Each message carries its number, so the control thread plays the queue and the table
+/// together in the order they came.
 pub struct MidiQueue {
     slots: Box<[[AtomicU64; 2]]>, // each slot's turn and its word
     head: AtomicU64,
     tail: AtomicU64,
+    sequence: AtomicU64,
+    tables: [Box<[[AtomicU64; 2]]>; 2], // each entry's key (0: free) and its edge's latest message with its count (0: none)
+    epoch: AtomicU64,                   // the table the MIDI threads write: tables[epoch % 2]
+    writers: [AtomicU64; 2],            // the MIDI threads writing each table now
+    dropped: AtomicU64,
 }
 pub const MIDI_QUEUE: usize = 1024;
+/// The controls' edges one table keeps between two drains: a controller's knobs, faders, buttons and pads, many times.
+pub const MIDI_LATEST: usize = 2048;
+const SEQUENCE: u64 = (1 << 24) - 1; // a message's number, as the words carry it
+const PRESENT: u64 = 1 << 63;
+const COUNT: u64 = (1 << 13) - 1; // how many of an edge a table entry counts, saturating
+/// A message's number's age, counted back from `now` (wrapping as the numbers do).
+fn age(now: u64, sequence: u64) -> u64 {
+    now.wrapping_sub(sequence) & SEQUENCE
+}
+/// A table entry's message: present, its count, number, size and bytes.
+fn entry(count: u64, number: u64, size: u64, status: u8, data1: u8, data2: u8) -> u64 {
+    PRESENT | count.min(COUNT) << 50 | number << 26 | size << 24 | u64::from(status) << 16 | u64::from(data1) << 8 | u64::from(data2)
+}
 impl MidiQueue {
     fn new() -> MidiQueue {
-        MidiQueue { slots: (0..MIDI_QUEUE as u64).map(|i| [AtomicU64::new(i), AtomicU64::new(0)]).collect(), head: AtomicU64::new(0), tail: AtomicU64::new(0) }
+        let table = || (0..MIDI_LATEST).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
+        MidiQueue {
+            slots: (0..MIDI_QUEUE as u64).map(|i| [AtomicU64::new(i), AtomicU64::new(0)]).collect(),
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            sequence: AtomicU64::new(0),
+            tables: [table(), table()],
+            epoch: AtomicU64::new(0),
+            writers: [AtomicU64::new(0), AtomicU64::new(0)],
+            dropped: AtomicU64::new(0),
+        }
     }
-    /// Any thread: a message from the input numbered `source`. False: the queue is full and it is dropped.
+    /// Any thread: a message from the input numbered `source`. False: neither the queue nor the table could hold it, so
+    /// it is dropped and counted.
     pub fn push(&self, source: u8, bytes: &[u8]) -> bool {
+        let number = self.sequence.fetch_add(1, Relaxed) & SEQUENCE;
         // Bytes past the third never matter to a controller (midiControl reads three; a longer size counts as three).
-        let mut word = u64::from(source) | (bytes.len().min(3) as u64) << 8;
+        let mut word = u64::from(source) | (bytes.len().min(3) as u64) << 8 | number << 40;
         for (i, b) in bytes.iter().take(3).enumerate() {
             word |= u64::from(*b) << (16 + 8 * i);
         }
@@ -228,14 +287,103 @@ impl MidiQueue {
                     Err(now) => at = now,
                 }
             } else if turn < at {
-                return false; // a lap behind: full
+                // A lap behind: full.
+                if self.keep(source, bytes, number) {
+                    return true;
+                }
+                self.dropped.fetch_add(1, Relaxed);
+                return false;
             } else {
                 at = self.head.load(Relaxed);
             }
         }
     }
-    /// The control thread only: the next message, its input, bytes and size.
-    fn pop(&self) -> Option<(u8, [u8; 3], usize)> {
+    /// The full queue's table: a channel message kept as its control's edge's latest, counted. A note's on and a CC at
+    /// 64 or more are presses, a note's off and a CC below 64 releases; pressure, pitch bend and program change have one
+    /// entry per channel. The table written is the one the control thread is not taking.
+    fn keep(&self, source: u8, bytes: &[u8], number: u64) -> bool {
+        let (Some(&status), data1, data2) = (bytes.first(), bytes.get(1).copied().unwrap_or(0), bytes.get(2).copied().unwrap_or(0)) else {
+            return false;
+        };
+        if !(0x80..0xF0).contains(&status) {
+            return false; // system messages: no control's value
+        }
+        let kind = status & 0xF0;
+        let class = if kind == 0x80 { 0x90 | (status & 15) } else { status };
+        let numbered = matches!(kind, 0x80 | 0x90 | 0xA0 | 0xB0);
+        let edge = match kind {
+            0x90 => u64::from(data2 > 0) + 1,
+            0x80 => 1,
+            0xB0 => u64::from(data2 >= 64) + 1,
+            _ => 0, // 1 a release, 2 a press, 0 no edges
+        };
+        let key = edge << 32 | 1 << 24 | u64::from(source) << 16 | u64::from(class) << 8 | if numbered { u64::from(data1) } else { 0 };
+        let size = bytes.len().min(3) as u64;
+        loop {
+            let e = self.epoch.load(SeqCst);
+            let writers = &self.writers[(e % 2) as usize];
+            writers.fetch_add(1, SeqCst);
+            if self.epoch.load(SeqCst) != e {
+                writers.fetch_sub(1, SeqCst); // the control thread took this table meanwhile: the other one
+                continue;
+            }
+            let sibling = if edge == 0 { 0 } else { (3 - edge) << 32 | (key & 0xFFFF_FFFF) };
+            let kept = Self::keep_in(&self.tables[(e % 2) as usize], key, sibling, number, size, status, data1, data2);
+            writers.fetch_sub(1, SeqCst);
+            return kept;
+        }
+    }
+    /// The latest number of `key`'s edge in `table`, if it has one.
+    fn latest(table: &[[AtomicU64; 2]], key: u64) -> Option<u64> {
+        let start = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
+        for i in 0..MIDI_LATEST {
+            let slot = table.get((start + i) % MIDI_LATEST)?;
+            match slot[0].load(Acquire) {
+                0 => return None,
+                k if k == key => {
+                    let v = slot[1].load(Acquire);
+                    return (v & PRESENT != 0).then_some(v >> 26 & SEQUENCE);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    /// `key`'s edge kept in `table`: its latest bytes, and counted unless the control's last message was on this edge too
+    /// (a fader moving on one side of the middle is no new press or release). `sibling`: the other edge's key (0: none).
+    #[allow(clippy::too_many_arguments)]
+    fn keep_in(table: &[[AtomicU64; 2]], key: u64, sibling: u64, number: u64, size: u64, status: u8, data1: u8, data2: u8) -> bool {
+        let start = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
+        for i in 0..MIDI_LATEST {
+            let Some(slot) = table.get((start + i) % MIDI_LATEST) else { return false };
+            let mut k = slot[0].load(Acquire);
+            if k == 0 {
+                k = match slot[0].compare_exchange(0, key, AcqRel, Acquire) {
+                    Ok(_) => key,
+                    Err(other) => other,
+                };
+            }
+            if k != key {
+                continue;
+            }
+            let mut now = slot[1].load(Acquire);
+            loop {
+                let mine = now >> 26 & SEQUENCE;
+                let repeat = now & PRESENT != 0 && sibling != 0 && Self::latest(table, sibling).is_none_or(|other| age(number, other) > age(number, mine));
+                let count = if now & PRESENT == 0 { 1 } else { (now >> 50 & COUNT) + u64::from(!repeat) };
+                // Of two threads' messages for one edge, the later one's bytes stay; both are counted.
+                let newer = now & PRESENT == 0 || age(number, now >> 26 & SEQUENCE) <= SEQUENCE / 2;
+                let next = if newer { entry(count, number, size, status, data1, data2) } else { (now & !(COUNT << 50)) | count.min(COUNT) << 50 };
+                match slot[1].compare_exchange_weak(now, next, AcqRel, Acquire) {
+                    Ok(_) => return true,
+                    Err(other) => now = other,
+                }
+            }
+        }
+        false // every key taken
+    }
+    /// The control thread only: the next message in the queue, its input, bytes, size and number.
+    fn pop(&self) -> Option<(u8, [u8; 3], usize, u64)> {
         let at = self.tail.load(Relaxed);
         let slot = self.slots.get((at % MIDI_QUEUE as u64) as usize)?;
         if slot[0].load(Acquire) != at + 1 {
@@ -245,7 +393,72 @@ impl MidiQueue {
         slot[0].store(at + MIDI_QUEUE as u64, Release);
         self.tail.store(at + 1, Relaxed);
         let [s, n, a, b, c, ..] = word.to_le_bytes();
-        Some((s, [a, b, c], usize::from(n)))
+        Some((s, [a, b, c], usize::from(n), word >> 40))
+    }
+    /// The control thread only: every message waiting, the queue's and the table's, in the order they came. The table the
+    /// MIDI threads wrote is taken whole once none is writing it, its keys freed.
+    fn drain(&self) -> Vec<(u8, [u8; 3], usize)> {
+        let mut all = Vec::new();
+        while let Some(m) = self.pop() {
+            all.push(m);
+        }
+        let e = self.epoch.fetch_add(1, SeqCst);
+        let at = (e % 2) as usize;
+        while self.writers[at].load(SeqCst) != 0 {
+            std::hint::spin_loop(); // a MIDI thread finishing its write: a few instructions
+        }
+        // By control: each edge's latest and count (press and release apart).
+        let mut edges: BTreeMap<u64, [(u64, u64); 3]> = BTreeMap::new();
+        let mut messages: BTreeMap<(u64, u64), (u8, [u8; 3], usize)> = BTreeMap::new();
+        for slot in self.tables[at].iter() {
+            let key = slot[0].swap(0, AcqRel);
+            let v = slot[1].swap(0, AcqRel);
+            if key == 0 || v & PRESENT == 0 {
+                continue;
+            }
+            let [data2, data1, status, ..] = v.to_le_bytes();
+            let (control, edge) = (key & 0xFFFF_FFFF, key >> 32);
+            if let Some(e) = edges.entry(control).or_default().get_mut(edge as usize) {
+                *e = (v >> 50 & COUNT, v >> 26 & SEQUENCE);
+            }
+            messages.insert((control, edge), ((key >> 16) as u8, [status, data1, data2], (v >> 24 & 3) as usize));
+        }
+        let now = self.sequence.load(Relaxed);
+        for (control, [single, release, press]) in edges {
+            if single.0 != 0 {
+                if let Some(&(s, b, n)) = messages.get(&(control, 0)) {
+                    all.push((s, b, n, single.1));
+                }
+                continue;
+            }
+            // A switch's presses and releases alternate, ending with the edge that came last; a surplus of one edge
+            // comes first. Each but the last is numbered as the older edge's latest, to play before it.
+            let press_last = press.0 != 0 && (release.0 == 0 || age(now, press.1) < age(now, release.1));
+            let (mut left, mut newest_first, mut is_press) = ([release.0, press.0], Vec::new(), press_last);
+            while left[usize::from(is_press)] > 0 {
+                newest_first.push(is_press);
+                left[usize::from(is_press)] -= 1;
+                if left[usize::from(!is_press)] > 0 {
+                    is_press = !is_press;
+                }
+            }
+            let (newest, older) = if press_last {
+                (press.1, if release.0 == 0 { press.1 } else { release.1 })
+            } else {
+                (release.1, if press.0 == 0 { release.1 } else { press.1 })
+            };
+            let last = newest_first.len();
+            for (i, is_press) in newest_first.into_iter().rev().enumerate() {
+                let Some(&(s, b, n)) = messages.get(&(control, if is_press { 2 } else { 1 })) else { continue };
+                all.push((s, b, n, if i + 1 == last { newest } else { older }));
+            }
+        }
+        all.sort_by_key(|m| std::cmp::Reverse(age(now, m.3))); // stable: a control's pairs keep their order
+        all.into_iter().map(|(s, b, n, _)| (s, b, n)).collect()
+    }
+    /// The messages neither the queue nor the table could hold (the host adds them to midi_event_drops).
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Relaxed)
     }
 }
 /// What a MIDI input thread holds: its way into the controller input (Session::controller_midi_input).
@@ -426,6 +639,24 @@ impl ControllerMapping {
             ControlInput { kind: InputKind::Absolute, value: v }
         };
         self.play(r, group.midi.latch, input, s, value, group.jump)
+    }
+
+    /// ControllerMapping::handle for a control by identity (a panel's): what it plays at `input`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_control(
+        &mut self,
+        s: &AssignmentSource,
+        groups: &[ControlGroup],
+        part: u32,
+        positions: &[u32],
+        control: &str,
+        input: ControlInput,
+        value: &dyn Fn(&Assignment) -> f64,
+    ) -> Vec<Action> {
+        let resolved = resolve_controls(s, groups, part, positions);
+        let Some(r) = resolved.iter().find(|c| c.control == control) else { return Vec::new() };
+        let jump = groups.get(r.group).is_some_and(|g| g.jump);
+        self.play(r, false, input, s, value, jump)
     }
 
     /// ControllerMapping::latest: each continuous target (a parameter, control or part level) once, at its last value
@@ -622,6 +853,14 @@ pub(super) struct ControllerInput {
     inputs: Vec<MidiEndpoint>,
     live_seen: Option<LiveValues>,
     pub(super) midi: Arc<MidiQueue>,
+    // Panel controls (ControllerInput::control): each one's link (the logical control it follows, and its rest, NaN when
+    // unsprung), the Performance's unlinked ones, and by logical control the value held and the input holding it.
+    links: BTreeMap<String, (String, f64)>,
+    unlinked: BTreeSet<String>,
+    holding: BTreeMap<String, (f64, String)>,
+    // The app's groups and ports (controllers.set), and the host profile's, after them.
+    own: (Vec<ControlGroup>, Vec<ControllerPort>),
+    host: (Vec<ControlGroup>, Vec<ControllerPort>),
 }
 impl Default for ControllerInput {
     fn default() -> Self {
@@ -661,6 +900,11 @@ impl Default for ControllerInput {
             inputs: Vec::new(),
             live_seen: None,
             midi: Arc::new(MidiQueue::new()),
+            links: BTreeMap::new(),
+            unlinked: BTreeSet::new(),
+            holding: BTreeMap::new(),
+            own: Default::default(),
+            host: Default::default(),
         }
     }
 }
@@ -692,6 +936,12 @@ impl ControllerInput {
     fn set(&mut self, groups: Vec<ControlGroup>, ports: Vec<ControllerPort>) {
         self.positions = vec![0; groups.len()];
         (self.groups, self.ports) = (groups, ports);
+        self.holding.clear();
+        self.links = resolve_controls(&AssignmentSource::default(), &self.groups, 0, &[])
+            .into_iter()
+            .filter(|r| !r.follows.is_empty() || !r.rest.is_nan())
+            .map(|r| (r.control, (r.follows, r.rest)))
+            .collect();
         self.mapping = ControllerMapping::default();
         self.compiled = None;
     }
@@ -700,8 +950,11 @@ impl ControllerInput {
     pub(super) fn invalidate(&mut self) {
         self.compiled = None;
     }
-    /// ControllerInput::setUnlinked. shortcut: no panel input yet, so no links or holding to refresh.
-    pub(super) fn set_unlinked(&mut self) {}
+    /// ControllerInput::setUnlinked: the Performance's unlinked controls; what each held starts afresh.
+    pub(super) fn set_unlinked(&mut self, unlinked: &[String]) {
+        self.unlinked = unlinked.iter().cloned().collect();
+        self.holding.clear();
+    }
 
     /// ControllerInput::view.
     fn view(&mut self, view: ControlView) -> Result<(), String> {
@@ -1027,9 +1280,21 @@ impl Session {
         if groups.len() > 64 || ports.len() > 64 {
             return Err("at most 64 control groups and 64 ports".to_owned());
         }
-        // setHostControllers with no host groups, ports or ignored inputs. shortcut: no host profile yet.
+        self.controller.own = (groups, ports);
+        let host = self.controller.host.clone();
+        self.set_host_controllers(host.0, host.1)
+    }
+
+    /// Session::setHostControllers: the host profile's own groups (a panel's wheels, lever, pedals, with jump, follows
+    /// and rest, which only a profile gives) and ports, after the app's.
+    // shortcut: no ignored inputs yet (applyIgnored).
+    pub fn set_host_controllers(&mut self, groups: Vec<ControlGroup>, ports: Vec<ControllerPort>) -> Result<(), String> {
+        self.controller.host = (groups, ports);
+        let (mut all_groups, mut all_ports) = self.controller.own.clone();
+        all_groups.extend(self.controller.host.0.iter().cloned());
+        all_ports.extend(self.controller.host.1.iter().cloned());
         let heard: Vec<_> = self.parts.iter().map(|p| self.input_for(p, &self.physical.assignments)).collect();
-        self.controller.set(groups, ports);
+        self.controller.set(all_groups, all_ports);
         // Which controllers a Sound's assignment replaces follows the groups' functions.
         let changed = self.parts.iter().zip(&heard).any(|(p, h)| self.input_for(p, &self.physical.assignments) != *h);
         if changed {
@@ -1081,11 +1346,16 @@ impl Session {
     pub fn controller_midi_input(&self) -> ControllerMidi {
         ControllerMidi(self.controller.midi.clone())
     }
+    /// The controllers' MIDI messages dropped: neither the queue nor its table of each control's latest could hold
+    /// them. The host adds them to the session status's midiEventDrops.
+    pub fn midi_event_drops(&self) -> u64 {
+        self.controller.midi.dropped()
+    }
 
     /// The messages the MIDI threads handed over, mapped and played into the snapshot in order (what
     /// ControllerInput::midi does on the MIDI thread in the C++); service() applies them to the model.
     pub fn take_controller_midi(&mut self) {
-        while let Some((source, bytes, size)) = self.controller.midi.pop() {
+        for (source, bytes, size) in self.controller.midi.drain() {
             self.controller_message(source, bytes.get(..size).unwrap_or_default());
         }
     }
@@ -1099,7 +1369,7 @@ impl Session {
         let Some(bound) = self.controller.bindings.get(&source).cloned() else { return };
         let reach = Reach { graph: &self.graph, playing: self.shared.status_playing.load(SeqCst) };
         let shared = &self.shared;
-        let panic = || shared.panic.store(true, Release); // shortcut: the queue overflow's release; no allOff or ring-out yet
+        let panic = || super::all_notes_off(shared);
         let c = &mut self.controller;
         for (device, port) in &bound {
             let actions = {
@@ -1114,6 +1384,108 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// ControllerInput::control: a panel's control by identity. An input with a rest position (sprung) is conditioned about
+    /// it. An extra input that follows a logical control (a lever's axis, `follows`) while the Performance leaves it
+    /// linked drives that control, with the control's own input (a wheel) when it has one: the one holding the value is
+    /// the latest to move, except that a sprung input takes over only when its position reaches or crosses the value,
+    /// measured from its rest (so it does not drag back a value another input was left at), and then follows it, back to
+    /// its rest when released; an input that stays where it is left takes over at once. A control alone is played as it
+    /// came. Whether it played something.
+    // shortcut: on the control thread (the C++ plays it on the host's panel thread, under the controller input's lock);
+    // a host's panel thread hands its controls over as the MIDI threads do (MidiQueue) once a Rust host has a panel.
+    pub fn controller_control(&mut self, control: &str, mut input: ControlInput) -> bool {
+        let c = &mut self.controller;
+        let own = c.links.get(control).cloned();
+        let declared = own.is_some(); // it follows a control or has a rest position: a lever or wheel
+        let linked = own.as_ref().is_some_and(|(follows, _)| !follows.is_empty()) && !c.unlinked.contains(control);
+        let logical = match &own {
+            Some((follows, _)) if linked => follows.clone(),
+            _ => control.to_owned(),
+        };
+        let rest = own.as_ref().map_or(f64::NAN, |o| o.1);
+        if input.kind == InputKind::Absolute && !rest.is_nan() {
+            input.value = conditioned(input.value, rest);
+        }
+        let shared = linked || c.links.iter().any(|(k, (follows, _))| follows == control && !c.unlinked.contains(k));
+        if shared && input.kind == InputKind::Absolute {
+            let held = c.holding.entry(logical.clone()).or_insert((f64::NAN, String::new()));
+            let mut takes = held.0.is_nan() || held.1 == control || rest.is_nan();
+            if !takes {
+                let v = held.0;
+                takes = (v - rest).abs() < 1e-9 || if v >= rest { input.value >= v } else { input.value <= v };
+            }
+            if !takes {
+                control.clone_into(&mut c.touched);
+                return false;
+            }
+            *held = (input.value, control.to_owned());
+        }
+        let played = self.played_control(&logical, input, control);
+        if !played && declared {
+            // A lever or wheel that plays nothing is still the control moved last, for learn and for a client to see
+            // which one it is.
+            control.clone_into(&mut self.controller.touched);
+        }
+        played
+    }
+
+    /// ControllerInput::played: what the control is assigned plays; a panel control with a standard controller's
+    /// function (a hold jack: sustain; the lever: pitchBend, modulation) sends that controller to the parts from the
+    /// built-in source, as a MIDI controller's own message reaches them, unless the Performance has reassigned the
+    /// control itself. A Sound's own assignment of the control drives its target as well.
+    fn played_control(&mut self, control: &str, input: ControlInput, physical: &str) -> bool {
+        let (mut played, mut mapped) = (false, false);
+        let (mut controller, mut function) = (-1, String::new());
+        // input.controls off: the assignable control plays nothing; the standard function below still reaches the parts.
+        if self.input_controls() {
+            let reach = Reach { graph: &self.graph, playing: self.shared.status_playing.load(SeqCst) };
+            let shared = &self.shared;
+            let panic = || super::all_notes_off(shared);
+            let c = &mut self.controller;
+            let actions = {
+                let ControllerInput { mapping, source, groups, part, positions, values, macros, scene, .. } = &mut *c;
+                let value = |a: &Assignment| value_of(values, macros, *scene, a);
+                mapping.handle_control(source, groups, *part, positions, control, input, &value)
+            };
+            for action in actions {
+                // An error stops the control, as the C++'s exception does; what it played so far stays.
+                if c.play(&reach, &panic, action).is_err() {
+                    break;
+                }
+                (played, mapped) = (true, true);
+            }
+        }
+        let c = &self.controller;
+        for r in resolve_controls(&c.source, &c.groups, c.part, &c.positions) {
+            if r.control == control && (r.target.kind == AssignmentKind::None || r.passes) {
+                if let Some(&(_, n)) = FUNCTION_CONTROLLERS.iter().find(|f| f.0 == r.function) {
+                    controller = n;
+                } else if r.function == "pitchBend" || r.function == "aftertouch" {
+                    function = r.function;
+                }
+            }
+        }
+        if !function.is_empty() {
+            let v = input.value.clamp(0.0, 1.0);
+            let sent = if function == "pitchBend" { self.pitch_bend(bend_of(v), 0) } else { self.channel_pressure((v * 127.0).round() as i32, 0) };
+            played = sent.unwrap_or(played);
+        }
+        if controller >= 0 {
+            let v = if input.kind == InputKind::Switch { f64::from(u8::from(input.value >= 0.5)) } else { input.value.clamp(0.0, 1.0) };
+            played = self.controller(controller, (v * 127.0).round() as i32, 0).unwrap_or(played);
+        }
+        if played {
+            // Counted as any played control is: the control moved last (by the input's own identity, a lever's axis not
+            // the control it drove), and the moves so far.
+            let c = &mut self.controller;
+            physical.clone_into(&mut c.touched);
+            if !mapped && (controller >= 0 || !function.is_empty()) {
+                c.touches += 1;
+            }
+        }
+        played
     }
 
     /// ControllerInput::service: what the controls played applied to the model, then the snapshot compiled again
@@ -1236,14 +1608,14 @@ impl Session {
     }
 
     /// ControllerInput::liveScene: whether selecting the scene now changes only what blend() plays, and at once.
-    // shortcut: no disabled plugins, static faders or pans, sends or splits yet: those checks have nothing to find.
+    // shortcut: no static faders or pans, sends or splits yet: those checks have nothing to find.
     fn live_scene(&self, s: &Scene) -> bool {
         if s.glide != 0 || self.staged {
             return false;
         }
         let has = |kind: u32| s.scope & kind != 0;
         if has(ENABLED) {
-            if self.nodes.keys().any(|n| s.off.contains(n)) {
+            if self.nodes.keys().any(|n| s.off.contains(n) != self.disabled.contains(n)) {
                 return false;
             }
             if self.wires.iter().any(|w| w.enabled == s.off_wires.contains(&WireRef::of(w))) {
@@ -1386,21 +1758,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_midi_queue_hands_over_in_order_and_drops_when_full() {
+    fn the_midi_queue_hands_over_in_order() {
         let q = MidiQueue::new();
-        assert!(q.pop().is_none());
+        assert!(q.drain().is_empty());
         for lap in 0..3u8 {
             for i in 0..MIDI_QUEUE {
                 assert!(q.push(lap, &[0xB0, (i % 128) as u8, 7, 9]), "slot {i} of lap {lap}");
             }
-            assert!(!q.push(lap, &[0xB0, 1, 2]), "full");
-            for i in 0..MIDI_QUEUE {
-                assert_eq!(q.pop(), Some((lap, [0xB0, (i % 128) as u8, 7], 3)));
+            let taken = q.drain();
+            assert_eq!(taken.len(), MIDI_QUEUE);
+            for (i, m) in taken.iter().enumerate() {
+                assert_eq!(*m, (lap, [0xB0, (i % 128) as u8, 7], 3));
             }
-            assert!(q.pop().is_none());
         }
         assert!(q.push(5, &[0xD0, 64]));
-        assert_eq!(q.pop(), Some((5, [0xD0, 64, 0], 2)));
+        assert_eq!(q.drain(), vec![(5, [0xD0, 64, 0], 2)]);
+        assert_eq!(q.dropped(), 0);
+    }
+
+    // A queue filled by a control thread busy for seconds: past it, every press and release pair of a switch is kept in
+    // order (a release never before its press), a fader ends at its last value, and they come after the queue's in the
+    // order they were played; a system message is dropped and counted.
+    #[test]
+    fn the_full_midi_queue_keeps_presses_releases_and_latest_values() {
+        let q = MidiQueue::new();
+        let fill = |q: &MidiQueue| {
+            for i in 0..MIDI_QUEUE {
+                assert!(q.push(1, &[0xB0, 1, (i % 128) as u8]));
+            }
+        };
+        fill(&q);
+        for v in 0..100u8 {
+            assert!(q.push(1, &[0xB0, 7, v])); // a fader moved on: it ends at its last value
+        }
+        for _ in 0..3 {
+            assert!(q.push(1, &[0xB0, 60, 127])); // a toggle button pressed and let go three times
+            assert!(q.push(1, &[0xB0, 60, 0]));
+        }
+        assert!(q.push(2, &[0x90, 36, 100])); // a pad struck and let go on another input
+        assert!(q.push(2, &[0x80, 36, 0]));
+        assert!(q.push(2, &[0x90, 38, 90])); // a pad still held
+        assert!(q.push(1, &[0xE2, 0, 80])); // pitch bend, its two bytes
+        assert!(q.push(1, &[0xE2, 5, 90]));
+        assert!(!q.push(1, &[0xF8]), "a clock tick holds no control's value");
+        assert!(q.push(1, &[0xB0, 7, 101])); // the fader again, after the others
+        assert_eq!(q.dropped(), 1);
+        let taken = q.drain();
+        assert_eq!(taken.get(MIDI_QUEUE - 1), Some(&(1, [0xB0, 1, ((MIDI_QUEUE - 1) % 128) as u8], 3)));
+        let rest = taken.get(MIDI_QUEUE..).unwrap_or_default();
+        let of = |bytes: [u8; 2]| rest.iter().filter(|m| m.1[0] == bytes[0] && m.1[1] == bytes[1]).map(|m| m.1[2]).collect::<Vec<_>>();
+        assert_eq!(of([0xB0, 60]), [127, 0, 127, 0, 127, 0], "each press before its release, none lost");
+        assert_eq!(of([0x90, 36]), [100], "the pad's press");
+        assert_eq!(of([0x80, 36]), [0], "and its release");
+        assert!(rest.iter().position(|m| m.1 == [0x90, 36, 100]) < rest.iter().position(|m| m.1 == [0x80, 36, 0]));
+        assert_eq!(of([0x90, 38]), [90]);
+        assert_eq!(of([0xE2, 5]), [90], "pitch bend's latest");
+        assert_eq!(of([0xB0, 7]), [63, 101], "the fader: its last value below the middle, then its last");
+        assert_eq!(rest.last(), Some(&(1, [0xB0, 7, 101], 3)), "played in the order they came");
+        // The queue and the table taken, both hold messages again; a release whose press was played before comes alone.
+        fill(&q);
+        assert!(q.push(2, &[0x80, 38, 0]));
+        let taken = q.drain();
+        assert_eq!(taken.last(), Some(&(2, [0x80, 38, 0], 3)));
+    }
+
+    // Each drain frees the table's keys: more controls than one table holds, over two overflows, lose nothing; within one
+    // overflow, a control past the table is dropped and counted.
+    #[test]
+    fn the_full_midi_queue_frees_its_keys_at_each_drain() {
+        let q = MidiQueue::new();
+        let controls = |q: &MidiQueue, first: usize, count: usize| {
+            let mut kept = 0;
+            for i in first..first + count {
+                let (source, channel, number) = (1 + (i / 2048) as u8, ((i / 128) % 16) as u8, (i % 128) as u8);
+                kept += usize::from(q.push(source, &[0x90 | channel, number, 0]));
+            }
+            kept
+        };
+        for round in 0..3 {
+            for i in 0..MIDI_QUEUE {
+                assert!(q.push(9, &[0xB0, (i % 128) as u8, 1]));
+            }
+            assert_eq!(controls(&q, round * MIDI_LATEST, MIDI_LATEST), MIDI_LATEST, "round {round}: every release kept");
+            assert_eq!(q.drain().len(), MIDI_QUEUE + MIDI_LATEST);
+        }
+        assert_eq!(q.dropped(), 0);
+        for i in 0..MIDI_QUEUE {
+            assert!(q.push(9, &[0xB0, (i % 128) as u8, 1]));
+        }
+        assert_eq!(controls(&q, 0, MIDI_LATEST + 10), MIDI_LATEST);
+        assert_eq!(q.dropped(), 10);
+    }
+
+    // Of two threads' messages for one control, the later one's bytes stay whichever is written last; both are counted.
+    #[test]
+    fn the_table_keeps_the_later_message() {
+        let q = MidiQueue::new();
+        let table = &q.tables[0];
+        assert!(MidiQueue::keep_in(table, 5, 0, 20, 3, 0xB0, 7, 100));
+        assert!(MidiQueue::keep_in(table, 5, 0, 19, 3, 0xB0, 7, 50)); // older, written after
+        let v = table.iter().find(|s| s[0].load(Relaxed) == 5).map_or(0, |s| s[1].load(Relaxed));
+        assert_eq!((v & 0xFF, v >> 26 & SEQUENCE, v >> 50 & COUNT), (100, 20, 2));
     }
 
     #[test]
@@ -1415,13 +1873,93 @@ mod tests {
         let pushed: usize = threads.into_iter().map(|t| t.join().unwrap_or(0)).sum();
         let mut last = [None::<u8>; 4];
         let mut taken = 0;
-        while let Some((s, b, _)) = q.pop() {
+        for (s, b, _) in q.drain() {
             let Some(l) = last.get_mut(s as usize) else { continue };
             assert!(l.is_none_or(|l| b[1] == l + 1), "each thread's messages in its order");
             *l = Some(b[1]);
             taken += 1;
         }
         assert_eq!((pushed, taken), (480, 480));
+    }
+
+    // #667 item 14, measured off the device: the Rust maps a controller's message on the control thread, the C++ on the
+    // MIDI thread at once; both queue the parameter for the next block. The difference is the hand-over: the control
+    // thread woken (or its next 5 ms tick) and the message mapped there. This measures both parts on this machine:
+    //   cargo test --release -p oscairn-control --lib mapping_latency -- --ignored --nocapture
+    // (OSCAIRN_TEST_PLUGIN: a plugin with a parameter 1, the Basic Synth). What a FANTOM's cores, its MIDI and panel
+    // threads' priorities and the audio buffer add, knob to sound, needs the keyboard.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn mapping_latency() -> Result<(), String> {
+        use crate::session::{EndpointKind, MidiEndpoint, PartInput};
+        use std::time::{Duration, Instant};
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
+        let node = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, 0)?;
+        session.commit()?;
+        let midi = GroupMidi { device: "smk".into(), numbers: vec![21], ..GroupMidi::default() };
+        let knobs = ControlGroup { kind: "knobs".into(), count: 1, midi, ..ControlGroup::default() };
+        session.set_controllers(vec![knobs], vec![ControllerPort { input: "SMK".into(), device: "smk".into(), port: 1 }])?;
+        session.set_midi_inputs(vec![MidiEndpoint { kind: EndpointKind::Usb, source: 3, name: "SMK".into(), port: 0 }]);
+        session.assign("knob:1", Assignment { kind: AssignmentKind::Parameter, node, param: 1, id: 0 }, 0, false)?;
+        for _ in 0..4 {
+            session.service()?;
+            audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+        }
+        let percentiles = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            let at = |q: f64| v.get(((v.len() - 1) as f64 * q) as usize).copied().unwrap_or(0.0);
+            format!("median {:.1} us, p99 {:.1} us, max {:.1} us", at(0.5), at(0.99), at(1.0))
+        };
+        // The mapping on the control thread: a knob's message taken and played into the snapshot and the graph's queue.
+        let input = session.controller_midi_input();
+        let mut mapped = Vec::new();
+        for i in 0..2000u32 {
+            input.push(3, &[0xB0, 21, (i % 128) as u8]);
+            let t = Instant::now();
+            session.take_controller_midi();
+            mapped.push(t.elapsed().as_secs_f64() * 1e6);
+            if i % 8 == 0 {
+                session.service()?;
+                audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+            }
+        }
+        let state = session.controller_state();
+        assert!(state.touched == "knob:1" && state.touches > 1000, "the knob played its parameter");
+        // The hand-over: a MIDI thread pushes and wakes the control thread, which takes it.
+        let woken = std::sync::Arc::new((std::sync::Mutex::new(None::<Instant>), std::sync::Condvar::new()));
+        let mut handed = Vec::new();
+        for _ in 0..2000 {
+            let w = woken.clone();
+            let waiter = std::thread::spawn(move || {
+                let (lock, ready) = &*w;
+                let mut at = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while at.is_none() {
+                    at = ready.wait(at).unwrap_or_else(|e| e.into_inner());
+                }
+                at.map(|t| t.elapsed())
+            });
+            std::thread::sleep(Duration::from_micros(200));
+            {
+                let (lock, ready) = &*woken;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                ready.notify_one();
+            }
+            if let Ok(Some(d)) = waiter.join() {
+                handed.push(d.as_secs_f64() * 1e6);
+            }
+            *woken.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        eprintln!("mapping on the control thread: {}", percentiles(mapped));
+        eprintln!("waking the control thread: {}", percentiles(handed));
+        Ok(())
     }
 
     #[test]

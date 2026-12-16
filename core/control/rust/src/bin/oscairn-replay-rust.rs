@@ -8,10 +8,9 @@
 //! With --socket each client is a connection of its own to a LocalServer in this process, as
 //! replay.cpp's --socket (which says what a socket cannot carry and how replay.py compares it).
 
-
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
-use oscairn_control::session::{EndpointKind, MidiEndpoint, SessionAudio};
+use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, EndpointKind, MidiEndpoint, SessionAudio, GROUP_ROLES};
 use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -82,6 +81,7 @@ struct Replay {
     sockets: Option<Sockets>,
     live: bool,
     inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
+    panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
 }
 
 impl Replay {
@@ -260,6 +260,65 @@ impl Replay {
                 session.controller_midi_input().push(source, &bytes);
                 session.take_controller_midi();
                 mark(text);
+            }
+            "panel" => {
+                // A host profile's group of panel controls, added to those before (none: no groups); replay.cpp's panel.
+                let fields: Vec<&str> = words.by_ref().collect();
+                if fields.is_empty() {
+                    self.panel.clear();
+                } else {
+                    let bad = || "panel KIND COUNT ROLE FUNCTIONS FOLLOWS REST JUMP".to_owned();
+                    let [kind, count, role, functions, follows, rest, jump] = fields.as_slice() else { return Err(bad()) };
+                    let list = |text: &str| -> Vec<String> {
+                        if text == "-" {
+                            Vec::new()
+                        } else {
+                            text.split(',').map(str::to_owned).collect()
+                        }
+                    };
+                    let count: u32 = count.parse().ok().filter(|&c| c != 0).ok_or_else(bad)?;
+                    let role = GROUP_ROLES.iter().find(|r| r.0 == *role).map(|r| r.1).ok_or_else(bad)?;
+                    let jump = match *jump {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(bad()),
+                    };
+                    let mut rests = Vec::new();
+                    for r in list(rest) {
+                        rests.push(if r == "x" { f64::NAN } else { r.parse().map_err(|_| bad())? });
+                    }
+                    self.panel.push(ControlGroup {
+                        role,
+                        jump,
+                        kind: (*kind).to_owned(),
+                        count,
+                        functions: list(functions),
+                        follows: list(follows),
+                        rest: rests,
+                        ..ControlGroup::default()
+                    });
+                }
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.set_host_controllers(self.panel.clone(), Vec::new())?;
+                mark(text);
+            }
+            "control" => {
+                // A panel's control by identity, as the host's panel plays it (replay.cpp's control).
+                let bad = || "control NAME KIND VALUE, KIND absolute, relative or switch".to_owned();
+                let (name, kind, value) = (words.next().ok_or_else(bad)?, words.next().ok_or_else(bad)?, words.next().ok_or_else(bad)?);
+                let kind = match kind {
+                    "absolute" => ControlInputKind::Absolute,
+                    "relative" => ControlInputKind::Relative,
+                    "switch" => ControlInputKind::Switch,
+                    _ => return Err(bad()),
+                };
+                let value: f64 = value.parse().map_err(|_| bad())?;
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let played = session.controller_control(name, ControlInput { kind, value });
+                mark(text);
+                let reply = format!(r#"{{"played":{played}}}"#);
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
             }
             "files" => {
                 // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.

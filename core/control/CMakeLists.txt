@@ -185,17 +185,23 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_save_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/off_modes.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_off.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panic.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/controller_channels.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/panel.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt")
 endif()
-# tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample fixture, core/CMakeLists.txt).
+# tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
 set(control_posix_fixtures "")
 if(OSCAIRN_POSIX_HOST)
-    set(control_posix_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/performance_save_assets.txt")
-    set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture>)
+    set(control_posix_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/performance_save_assets.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/instrument_pool.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/key_harmony.txt")
+    set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture> --fixture follower=$<TARGET_FILE:oscairn-follower-fixture>)
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         list(APPEND control_rust_transcripts ${control_posix_transcripts})
     endif()
@@ -218,6 +224,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     set(control_rust_env "")
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth> OSCAIRN_TEST_EFFECT=$<TARGET_FILE:oscairn_delay>)
+        if(OSCAIRN_POSIX_HOST)
+            list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture>) # a plain instrument, for pool.rs
+        endif()
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     set_tests_properties(control-rust PROPERTIES TIMEOUT 300)
