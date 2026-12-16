@@ -769,6 +769,73 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                 i.unsaved
             ))
         }
+        "sounds.get" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let s = session.sounds(n).map_err(|e| invalid(&e))?;
+            let contexts: Vec<String> = s
+                .contexts
+                .iter()
+                .map(|v| {
+                    format!(
+                        r#"{{"id":{},"name":{},"selectedChannels":{},"activeVoices":{},"idle":{}}}"#,
+                        v.id,
+                        json::quote(&v.name),
+                        v.selected_channels,
+                        v.active_voices,
+                        v.idle
+                    )
+                })
+                .collect();
+            Ok(format!(r#"{{"capacity":{},"mode":{},"contexts":{}}}"#, s.capacity, json::quote(&s.mode), join(&contexts)))
+        }
+        "sounds.prepare" => {
+            fields(p, &["node", "name", "parameters", "state", "preset", "sfz", "library", "directory"])?;
+            let n = node(session, p.member("node"))?;
+            let name = string(p.member("name"))?;
+            let optional = |k: &str| -> Result<&str> { p.member(k).map_or(Ok(""), |v| string(Some(v))) };
+            let (state, preset, sfz, library, directory) =
+                (optional("state")?, optional("preset")?, optional("sfz")?, optional("library")?, optional("directory")?);
+            let mut patch = Vec::new();
+            if p.member("parameters").is_some() {
+                for v in array(p.member("parameters"), 128, 0)? {
+                    fields(v, &["id", "value"])?;
+                    patch.push((integer(v.member("id"), u32::MAX)?, number(v.member("value"))?));
+                }
+            }
+            let id = session.prepare_sound(n, name, &patch, state, preset, sfz, library, directory).map_err(|f| {
+                if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+                    invalid(&f.message)
+                } else {
+                    Failure::new(-32005, f.message)
+                }
+            })?;
+            Ok(format!(r#"{{"context":{id}}}"#))
+        }
+        "sounds.select" | "sounds.discard" => {
+            if method == "sounds.select" {
+                fields(p, &["node", "context", "channel"])?;
+            } else {
+                fields(p, &["node", "context", "cutTail"])?;
+            }
+            let n = node(session, p.member("node"))?;
+            let id = integer(p.member("context"), u32::MAX)?;
+            let channel = if p.member("channel").is_some() { number(p.member("channel"))? } else { -1.0 };
+            if !(-1.0..=15.0).contains(&channel) || channel.floor() != channel {
+                return Err(invalid("Invalid sound channel"));
+            }
+            let ok = if method == "sounds.select" {
+                session.select_sound(n, id, channel as i16)
+            } else {
+                let cut_tail = p.member("cutTail").is_some() && boolean(p.member("cutTail"))?;
+                session.discard_sound(n, id, cut_tail)
+            }
+            .map_err(|f| if f.kind == oscairn_clap_host::INVALID_ARGUMENT { invalid(&f.message) } else { Failure::new(-32005, f.message) })?;
+            if !ok {
+                return Err(Failure::new(-32005, "Context unknown, busy, or selection queue full"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
@@ -1954,7 +2021,7 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["record"]}}"#)
             .unwrap()
             .contains("record needs the library permission"));
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"sounds.get"}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"presets.list"}"#).unwrap().contains("-32601"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         for method in ["library.install", "packages.install"] {

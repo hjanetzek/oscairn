@@ -10,8 +10,8 @@ pub const NOTE_END: u16 = 3;
 pub const NOTE_EXPRESSION: u16 = 4;
 pub const PARAM_VALUE: u16 = 5;
 pub const PARAM_MOD: u16 = 6;
-const GESTURE_BEGIN: u16 = 7;
-const GESTURE_END: u16 = 8;
+pub const GESTURE_BEGIN: u16 = 7;
+pub const GESTURE_END: u16 = 8;
 pub const MIDI: u16 = 10;
 const MIDI2: u16 = 12;
 pub const VOLUME: i32 = 0; // CLAP_NOTE_EXPRESSION_VOLUME
@@ -116,7 +116,11 @@ impl Event {
     }
     /// Event::midi: a MIDI 1.0 message at sample 0.
     pub fn midi(status: u8, a: u8, b: u8, port: u16) -> Event {
-        let mut e = Event::header(MIDI_SIZE, 0, CORE_SPACE, MIDI, 0);
+        Event::midi_at(status, a, b, 0, port)
+    }
+    /// Event::midi: a MIDI 1.0 message at `time`.
+    pub fn midi_at(status: u8, a: u8, b: u8, time: u32, port: u16) -> Event {
+        let mut e = Event::header(MIDI_SIZE, time, CORE_SPACE, MIDI, 0);
         e.set_u16(16, port);
         e.0[18..21].copy_from_slice(&[status, a, b]);
         e
