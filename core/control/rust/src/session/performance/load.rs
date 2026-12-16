@@ -1912,7 +1912,7 @@ impl Session {
         self.key = p.key;
         self.roles = std::mem::take(&mut p.roles);
         self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
-        self.controller.set_unlinked();
+        self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();
         self.set_poly_aftertouch(x.poly_aftertouch);
         self.set_input_controls(x.controls);
