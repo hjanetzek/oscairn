@@ -21,6 +21,7 @@ mod package;
 mod plan;
 mod route;
 mod run;
+#[cfg(test)]
 mod samples;
 mod work;
 mod worker;

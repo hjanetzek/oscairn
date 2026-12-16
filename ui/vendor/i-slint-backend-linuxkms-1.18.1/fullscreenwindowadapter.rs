@@ -42,8 +42,9 @@ pub struct FullscreenWindowAdapter {
     min_frame_interval: Option<std::time::Duration>,
     last_frame_start: Cell<Option<std::time::Instant>>,
     cap_timer_armed: Cell<bool>,
-    /// SLINT_KMS_FRAME_STATS: per-frame (start, render+present duration) of the current burst of frames.
-    frame_log: RefCell<Option<Vec<(std::time::Instant, std::time::Duration)>>>,
+    /// SLINT_KMS_FRAME_STATS: per-frame (start, render+present duration, pixels repainted, the box round them) of the
+    /// current burst of frames.
+    frame_log: RefCell<Option<Vec<(std::time::Instant, std::time::Duration, u64, u64)>>>,
     frame_log_timer: i_slint_core::timers::Timer,
 }
 
@@ -249,7 +250,14 @@ impl FullscreenWindowAdapter {
         });
         let mut log = self.frame_log.borrow_mut();
         let Some(log) = log.as_mut() else { return };
-        log.push((start, start.elapsed()));
+        #[cfg(feature = "renderer-software")]
+        let painted = {
+            use std::sync::atomic::Ordering::Relaxed;
+            (crate::renderer::sw::PAINTED.load(Relaxed), crate::renderer::sw::PAINTED_BOX.load(Relaxed))
+        };
+        #[cfg(not(feature = "renderer-software"))]
+        let painted = (0, 0);
+        log.push((start, start.elapsed(), painted.0, painted.1));
         let self_weak = Rc::downgrade(self);
         // A burst ends when no frame follows for 400 ms: print its numbers then.
         self.frame_log_timer.start(
@@ -267,7 +275,7 @@ impl FullscreenWindowAdapter {
     }
 }
 
-fn print_frame_stats(log: &[(std::time::Instant, std::time::Duration)]) {
+fn print_frame_stats(log: &[(std::time::Instant, std::time::Duration, u64, u64)]) {
     if log.len() < 2 {
         return;
     }
@@ -278,15 +286,19 @@ fn print_frame_stats(log: &[(std::time::Instant, std::time::Duration)]) {
     };
     let mut gaps: Vec<f64> = log.windows(2).map(|w| ms(w[1].0 - w[0].0)).collect();
     let mut work: Vec<f64> = log.iter().map(|f| ms(f.1)).collect();
+    let mut painted: Vec<f64> = log.iter().map(|f| f.2 as f64 / 1000.).collect();
+    let largest = log.iter().max_by_key(|f| f.2).map_or(0, |f| f.3);
+    let b = |k: u32| (largest >> (48 - 16 * k)) & 0xffff;
     let span = (log[log.len() - 1].0 - log[0].0).as_secs_f64();
     let n = log.len() as f64;
     let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
     let sd = (gaps.iter().map(|g| (g - mean) * (g - mean)).sum::<f64>() / gaps.len() as f64).sqrt();
     eprintln!(
-        "kms-frames: {} frames in {:.2} s ({:.1}/s); interval ms mean {:.1} sd {:.1} p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}; render+present ms p50 {:.1} p90 {:.1} max {:.1}",
+        "kms-frames: {} frames in {:.2} s ({:.1}/s); interval ms mean {:.1} sd {:.1} p50 {:.1} p90 {:.1} p99 {:.1} max {:.1}; render+present ms p50 {:.1} p90 {:.1} max {:.1}; repainted kpx p50 {:.0} p90 {:.0} max {:.0}, the largest's box {}x{} at {},{}",
         log.len(), span, (n - 1.) / span.max(1e-9), mean, sd,
         pct(&mut gaps, 0.5), pct(&mut gaps, 0.9), pct(&mut gaps, 0.99), pct(&mut gaps, 1.0),
         pct(&mut work, 0.5), pct(&mut work, 0.9), pct(&mut work, 1.0),
+        pct(&mut painted, 0.5), pct(&mut painted, 0.9), pct(&mut painted, 1.0), b(2), b(3), b(0), b(1),
     );
 }
 

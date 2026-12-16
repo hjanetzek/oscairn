@@ -1,0 +1,46 @@
+// Two widgets sharing a selection (#716), the second: the chosen operator's attack and release, two per operator in
+// `values` (operator k's at 2k and 2k + 1). Its two stops are `adjust`, so a knob changes the chosen operator's value.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component OpEnv inherits OscairnWidget {
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <int> focused: -1;
+    in property <int> selected: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.5, h: 1, label: "Attack", kind: "adjust", index: 0 },
+        { x: 0.5, y: 0, w: 0.5, h: 1, label: "Release", kind: "adjust", index: 1 },
+    ];
+    callback set(int, float);
+    callback adjust(int, int);
+    property <int> op: max(0, root.selected);
+    adjust(stop, delta) => {
+        root.set(root.op * 2 + stop, max(0, min(1, root.values[root.op * 2 + stop] + delta / 100)));
+    }
+    property <length> half: root.width / 2;
+    property <length> top: Theme.pad + Theme.body;
+    property <length> bottom: root.height - Theme.pad;
+    property <length> peak: Theme.pad + root.values[root.op * 2] * (root.half - 2 * Theme.pad);
+    property <length> end: root.half + Theme.pad + root.values[root.op * 2 + 1] * (root.half - 2 * Theme.pad);
+    Rectangle { background: Theme.surface; border-radius: Theme.radius; }
+    Path {
+        stroke: Theme.operators[root.op];
+        stroke-width: Theme.stroke * 2;
+        viewbox-width: root.width / 1px;
+        viewbox-height: root.height / 1px;
+        MoveTo { x: Theme.pad / 1px; y: root.bottom / 1px; }
+        LineTo { x: root.peak / 1px; y: root.top / 1px; }
+        LineTo { x: root.half / 1px; y: root.top / 1px; }
+        LineTo { x: root.end / 1px; y: root.bottom / 1px; }
+    }
+    Text { x: Theme.pad; y: Theme.gap; text: "Operator " + (root.op + 1); color: Theme.ink; font-size: Theme.body; }
+    for h[i] in [root.peak, root.end]: Rectangle {
+        x: h - 8px;
+        y: (i == 0 ? root.top : root.bottom) - 8px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        border-width: i == root.focused ? 3px : 0px;
+        border-color: Theme.ink;
+        background: i == root.focused ? Theme.operators[root.op] : Theme.muted;
+    }
+}

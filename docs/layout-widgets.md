@@ -41,7 +41,7 @@ allow list below, so a widget that uses one is refused). The files ship in the p
   "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }
 ```
 
-`parameters` binds the widget's `values[0]`, `values[1]`... in order (at most 64). `fallback` is one control, a
+`parameters` binds the widget's `values[0]`, `values[1]`... in order (at most 128). `fallback` is one control, a
 `label` or a `view`: the host draws it wherever the widget cannot be drawn (a host built without widgets, one that does
 not support `api`, a widget refused by the check or by a limit while drawn), so a widget never leaves a hole. Make it
 a fallback that still lets the person play the sound. The full format: [layout-file.md](layout-file.md#widgets).
@@ -71,6 +71,7 @@ What the host sets; the widget only reads them.
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits (0 to 1), or -1 |
 | `data` | `[[float]]` | each of the element's `data` feeds; empty until the host feeds them (#626) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
+| `selected` | `int` | the entry chosen of the page's selection the widget shares, from 0, or -1 when it shares none ([A shared selection](#a-shared-selection)) |
 
 The widget's `width` and `height` are the rectangle the host gives it: draw relative to them.
 
@@ -84,9 +85,10 @@ What the widget calls; the host acts on it.
 | `begin(int)` | begins a gesture on bound parameter `index`: call it when a drag starts |
 | `end(int)` | ends that gesture: call it when the drag ends or is cancelled |
 | `select(int)` | moves the cursor to a focus stop (a touch on a handle) |
+| `choose(int)` | chooses entry `index` (from 0) of the selection the widget shares, for the whole page; one it lacks is dropped |
 
-The host takes `set`, `begin` and `select` only while the person is touching one of the widget's `TouchArea`s or while
-the host is calling `adjust` or `activate`: a widget never changes a parameter on its own. A value that is not a finite
+The host takes `set`, `begin`, `select` and `choose` only while the person is touching one of the widget's `TouchArea`s
+or while the host is calling `adjust` or `activate`: a widget never changes a parameter or the selection on its own. A value that is not a finite
 number is dropped, and a read-only parameter is never set.
 
 ### Called by the host
@@ -115,6 +117,32 @@ highlight `focused`) and makes each an accessible node named by its label.
 
 A widget that lists none is one stop, its whole rectangle, on its first parameter. A parameter no stop reaches is
 reached only on the generated editor; the check warns.
+
+### A shared selection
+
+Several widgets of a page can show one choice: which operator an FM plugin's operator table and its envelope widget
+show. The layout declares it once, as a `selection` element (`id`, `count`, `label`), and each widget that shares it
+names it in its `selection` ([layout-file.md](layout-file.md#a-shared-selection)):
+
+```json
+{ "element": "selection", "id": "operator", "count": 8, "label": "Operator", "place": { "x": 0, "y": 0, "w": 12, "h": 1 } },
+{ "element": "widget", "source": "widgets/envelope.slint", "component": "Envelope", "api": 1, "selection": "operator",
+  "parameters": [ /* every operator's envelope, eight values each */ ], "fallback": { "element": "view", "name": "envelope" },
+  "place": { "x": 0, "y": 1, "w": 12, "h": 6 } }
+```
+
+- The host draws the selection, once, as a row of numbered buttons where the element is placed (a list past eight
+  entries). The cursor reaches it as any control, and a press then the dial, or a touch, chooses, so the choice works
+  without touch and without any widget.
+- A widget reads `selected` (from 0) and draws the entry chosen: bind every entry's parameters and index into `values`
+  by it (`values[selected * 8 + k]`). Its `adjust` stops then change the chosen entry's parameters: a knob on the
+  stop calls `adjust`, and the widget sets the parameter of the entry chosen.
+- A widget may choose: `choose(n)` in a touch or in `activate` (a press on a stop), so a press on an operator's stop
+  can choose that operator. The choice reaches the host's row and every widget sharing it.
+- The selection is not a parameter: not saved with the sound, not automated, and no screen knob plays it. A `detail`
+  from it (`"from": "operator"`, its controls bound with `{i}`) shows the chosen entry's controls, and the knobs under
+  the screen play those first, so they follow the selection.
+- The check tries the widget with each entry chosen, as it does with each stop focused.
 
 ### Theme
 
@@ -159,7 +187,7 @@ The check refuses a widget past any of these, and the host draws its fallback.
 | Bytes in one image | 2097152 |
 | Pixels in one image (PNG or JPEG, read from its header) | 4194304 |
 | Elements a widget can make, repeated ones counted through every level | 1000 |
-| Bound parameters | 64 |
+| Bound parameters | 128 |
 | Focus stops | 64 |
 | Milliseconds for a frame at the widget's size | 33 |
 | Widgets on one page | 8 |
@@ -270,6 +298,7 @@ is refused). Repeat over the contract's arrays (`for v in root.values`) or over 
 - A drag calls `begin`, then `set`, then `end`, also when it is cancelled.
 - The fallback lets the person play the sound without the widget.
 - The widget draws sensibly at any size: Part Edit's pane, a full page, a desktop window.
+- A widget that shows one of several entries shares the page's `selection` rather than drawing a choice of its own.
 
 ## The example
 

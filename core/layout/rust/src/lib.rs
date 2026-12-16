@@ -43,6 +43,18 @@ pub struct Layout {
     /// The `tabs` block's placement of each level (format version 2, RFC 0051 step 3): -1 the host's, 0 top, 1 left,
     /// 2 bottom, 3 right (the numbers the UI's TabPages draws by).
     pub places: [i32; 3],
+    /// The `selection` elements, in the file's order (RFC 0051, #716). Selection `k`'s own control is the item whose
+    /// `param` is the plugin's parameter count plus `k`: the host draws it with a choice of its own, never a plugin's.
+    pub selections: Vec<Selection>,
+}
+
+/// A `selection` element: its id (shared with the page's tables: details, rules and widgets name either), how many
+/// entries it has, and its name (its `label`, else its id).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Selection {
+    pub id: String,
+    pub count: u64,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +85,8 @@ pub struct Widget {
     pub api: u32,
     /// Its bound parameters, in order: the widget's `values[0]`, `values[1]`...
     pub params: Vec<usize>,
+    /// The page's selection or table it shares (its `selected` and `choose`), by id.
+    pub selection: Option<String>,
     /// The `data` feeds it names.
     pub data: Vec<String>,
     pub place: Place,
@@ -83,8 +97,12 @@ pub struct Widget {
     pub tab: Option<usize>,
 }
 
-/// The most parameters a widget binds (RFC 0051, the widget element).
-pub const WIDGET_PARAMS: usize = 64;
+/// The most parameters a widget binds (RFC 0051, the widget element; 128 since #716, for FM's envelopes with their scaling).
+pub const WIDGET_PARAMS: usize = 128;
+
+/// The most entries a `selection` has (as a detail's table has rows), and the check's words past it.
+pub const SELECTIONS: usize = 64;
+const SELECTION_COUNT: &str = "\"count\" is not a whole number from 1 to 64";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
@@ -541,14 +559,18 @@ impl Walk<'_> {
         if rows.is_none() {
             for (i, e) in raw.iter().enumerate() {
                 let here = format!("{path}/{i}");
-                if string_member(e, "element", file, &here).ok() != Some("table") {
+                // A selection (format version 2) is a table's row choice without its columns: details, rules and widgets
+                // name either.
+                let kind = string_member(e, "element", file, &here).ok();
+                if kind != Some("table") && kind != Some("selection") {
                     continue;
                 }
                 let Ok(id) = string_member(e, "id", file, &here) else { continue }; // no detail can point to it
-                let Some(Value::Number(n)) = e.member("rows") else { return Err(missing(file, &here, "rows")) };
+                let key = if kind == Some("table") { "rows" } else { "count" };
+                let Some(Value::Number(n)) = e.member(key) else { return Err(missing(file, &here, key)) };
                 let count = strtoll(n).0;
                 if count < 1 {
-                    return Err(problem(file, &here, "\"rows\" is not a whole number of rows"));
+                    return Err(problem(file, &here, if key == "rows" { "\"rows\" is not a whole number of rows" } else { SELECTION_COUNT }));
                 }
                 if self.tables.iter().any(|t| t.0 == id) {
                     return Err(problem(file, &here, &format!("uses id \"{id}\" twice")));
@@ -569,8 +591,10 @@ impl Walk<'_> {
                 "view" => allowed.push("name"),
                 "table" => allowed.extend(["rows", "columns"]),
                 "detail" => allowed.extend(["from", "elements"]),
-                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "data", "fallback"]),
+                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "data", "selection", "fallback"]),
                 "widget" => return Err(problem(file, &here, "is a widget, which needs format version 2")),
+                "selection" if self.two => allowed.push("count"),
+                "selection" => return Err(problem(file, &here, "is a selection, which needs format version 2")),
                 _ => return Err(problem(file, &here, &format!("has an element type the format does not know: \"{kind}\""))),
             }
             if let Value::Object(members) = el {
@@ -603,6 +627,18 @@ impl Walk<'_> {
                         for k in 1..=last {
                             resolve(&r, Some(k), file, &at, self.ps)?;
                         }
+                    }
+                }
+                "selection" => {
+                    // A selection (RFC 0051, #716): a named choice of one of `count` on its page, which the host draws once
+                    // and its widgets, details and rules share; on a page itself, not in a detail.
+                    string_member(el, "id", file, &format!("{here}/id"))?;
+                    if rows.is_some() {
+                        return Err(problem(file, &here, "is a selection inside a detail (a selection belongs on its page)"));
+                    }
+                    let count = whole_member(el, "count", file, &here)?;
+                    if !(1..=SELECTIONS as i64).contains(&count) {
+                        return Err(problem(file, &here, SELECTION_COUNT));
                     }
                 }
                 "detail" => {
@@ -661,8 +697,8 @@ impl Walk<'_> {
     }
 
     /// A widget: its file under its layout folder's `widgets/` (`widget_file`), its component, API version, bound
-    /// parameters (at most `WIDGET_PARAMS`), data feeds, place and fallback (one control, label or view; required, so a
-    /// widget never leaves a hole).
+    /// parameters (at most `WIDGET_PARAMS`), data feeds, the page's selection it shares, place and fallback (one control,
+    /// label or view; required, so a widget never leaves a hole).
     fn widget(&mut self, el: &Value, here: &str, rows: Option<i64>) -> Check {
         let file = self.file;
         let source = string_member(el, "source", file, &format!("{here}/source"))?;
@@ -695,6 +731,12 @@ impl Walk<'_> {
             None => {}
             Some(Value::Array(list)) if list.iter().all(|d| matches!(d, Value::String(_))) => {}
             Some(_) => return Err(problem(file, &format!("{here}/data"), "is not an array of feed names")),
+        }
+        if el.member("selection").is_some() {
+            let name = string_member(el, "selection", file, &format!("{here}/selection"))?;
+            if !self.tables.iter().any(|t| t.0 == name) {
+                return Err(problem(file, &format!("{here}/selection"), &format!("points to no selection or table on the page: \"{name}\"")));
+            }
         }
         let Some(fallback) = el.member("fallback") else { return Err(missing(file, here, "fallback")) };
         let kind = fallback.member("element").and_then(as_str).unwrap_or_default();
@@ -734,7 +776,7 @@ pub fn check(text: &[u8], file: &str, ps: &[Param]) -> Result<(), String> {
 fn twice(v: &Value, path: String) -> Option<(String, String)> {
     match v {
         Value::Object(members) => {
-            if let Some((k, _)) = members.iter().enumerate().find(|(i, (k, _))| members[..*i].iter().any(|(e, _)| e == k)).map(|(_, m)| m) {
+            if let Some((k, _)) = members.iter().enumerate().find(|(i, (k, _))| members.get(..*i).is_some_and(|prev| prev.iter().any(|(e, _)| e == k))).map(|(_, m)| m) {
                 return Some((path, k.clone()));
             }
             members.iter().find_map(|(k, x)| twice(x, format!("{path}/{k}")))
@@ -889,7 +931,7 @@ fn tabs_block(tabs: &Value, file: &str) -> Check<usize> {
 /// draws (`file` names it in the words).
 pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
     let (doc, grid) = checked(text, file, ps)?;
-    let mut drawn = Drawn { ps, count: 0, file };
+    let mut drawn = Drawn { ps, count: 0, file, selections: vec![] };
     let screen = doc.member("screen");
     let min = screen.and_then(|s| s.member("min"));
     let size = |k: &str| min.and_then(|m| m.member(k)).and_then(as_number).unwrap_or(0.) as f32;
@@ -908,7 +950,7 @@ pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
         }
     }
     let cells = |n: i64| u32::try_from(n).unwrap_or(0);
-    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places })
+    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places, selections: drawn.selections })
 }
 
 fn as_str(v: &Value) -> Option<&str> {
@@ -951,6 +993,7 @@ struct Drawn<'a> {
     ps: &'a [Param],
     count: usize,
     file: &'a str,
+    selections: Vec<Selection>,
 }
 
 impl Drawn<'_> {
@@ -1039,14 +1082,14 @@ impl Drawn<'_> {
             }
         }
         let elements = expanded.as_slice();
-        // The page's tables wherever they are on it, as the check reads them: id, rows, name.
+        // The page's tables and selections wherever they are on it, as the check reads them: id, rows, name.
         let tables: Vec<(String, i64, String)> = elements
             .iter()
-            .filter(|e| text_of(e, "element") == Some("table"))
+            .filter(|e| matches!(text_of(e, "element"), Some("table" | "selection")))
             .filter_map(|e| {
                 Some((
                     text_of(e, "id")?.to_owned(),
-                    strtoll(as_number_text(e.member("rows")?)?).0,
+                    strtoll(as_number_text(e.member("rows").or(e.member("count"))?)?).0,
                     text_of(e, "label").or(text_of(e, "id")).unwrap_or_default().to_owned(),
                 ))
             })
@@ -1140,6 +1183,28 @@ impl Drawn<'_> {
                         }
                     }
                 }
+                "selection" => {
+                    let id = text_of(e, "id").unwrap_or_default().to_owned();
+                    let count = e.member("count").and_then(as_number).unwrap_or(1.) as u64;
+                    let name = label_of(e).unwrap_or_else(|| id.clone());
+                    let item = Item {
+                        heading: heading.clone(),
+                        param: self.ps.len() + self.selections.len(),
+                        high: None,
+                        widget: "buttons",
+                        visible,
+                        rows,
+                        table: None,
+                        detail: None,
+                        label: Some(name.clone()),
+                        place: at,
+                        text: None,
+                        icon: 0,
+                        tab: None,
+                    };
+                    self.push(&mut out.items, item)?;
+                    self.selections.push(Selection { id, count, name });
+                }
                 "detail" => {
                     let from = text_of(e, "from").unwrap_or_default();
                     let Some((_, count, name)) = tables.iter().find(|t| t.0 == from) else { continue };
@@ -1220,6 +1285,7 @@ impl Drawn<'_> {
                         component: text_of(e, "component").unwrap_or_default().to_owned(),
                         api: e.member("api").and_then(as_number).unwrap_or(0.) as u32,
                         params,
+                        selection: text_of(e, "selection").map(String::from),
                         data,
                         place: at,
                         items: out.items.len()..out.items.len(),
