@@ -507,6 +507,8 @@ fn scenario_rest(bundle: &str) -> String {
     // State: presets, save/load, queued edit discarded on restore, failure propagation and recovery.
     writeln!(s, "load 7 {b} {} {defaults}", id("urn:oscairn:test:state")).unwrap();
     writeln!(s, "info 7").unwrap();
+    writeln!(s, "loadstate 7 empty-state").unwrap();
+    writeln!(s, "loadstate 7 oversized-state").unwrap();
     writeln!(s, "presets 7").unwrap();
     writeln!(s, "values 7").unwrap();
     writeln!(s, "save 7 state_initial").unwrap();
@@ -648,6 +650,11 @@ fn the_host_matches_the_cpp() {
     }
     for dir in [&cpp, &rust] {
         fs::write(dir.join("asset-file.txt"), "3.25\n").expect("the resolved asset file");
+        fs::create_dir_all(dir.join("empty-state")).expect("an empty state directory");
+        fs::write(dir.join("empty-state/state.ttl"), b"").expect("an empty state file");
+        fs::create_dir_all(dir.join("oversized-state")).expect("an oversized state directory");
+        let file = fs::File::create(dir.join("oversized-state/state.ttl")).expect("an oversized state file");
+        file.set_len(MAX_STATE_BYTES + 1).expect("the oversized state file length");
     }
     let mut script = scenario(&bundle, empty.to_str().expect("a UTF-8 path"));
     script.push_str(&scenario_rest(&bundle));
@@ -656,7 +663,12 @@ fn the_host_matches_the_cpp() {
     assert!(expected == actual, "{}", first_difference(&expected, &actual));
     let lines = expected.lines().count();
     assert!(lines > 2500, "the script produced its transcript: {lines} lines");
+    let empty_state = format!("loadstate 7 err {}", hex(b"Cannot read LV2 state"));
+    let oversized_state = format!("loadstate 7 err {}", hex(b"LV2 state file exceeds size limit"));
     for line in ["load 1 ok", "load 3 ok", "load 4 ok", "preset 7 ok", "save 10 ok", "loadstate 12 ok", "block 16 1 64 1 1", "block 17 1 16 1 1"] {
+        assert!(expected.lines().any(|l| l == line), "the transcript has {line}");
+    }
+    for line in [empty_state.as_str(), oversized_state.as_str()] {
         assert!(expected.lines().any(|l| l == line), "the transcript has {line}");
     }
     let _ = fs::remove_dir_all(&root);
