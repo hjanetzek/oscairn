@@ -11,14 +11,14 @@ on devices (`ui/Cargo.toml`'s feature `kms`, through `[patch.crates-io]`).
   SHA-256 `0f519a8611a4982921e46e391015e5e40ceac5cc63813333ef91ada77df180d8`), from Slint's
   repository `https://github.com/slint-ui/slint` at commit
   `372cf0ee5577c3dfec309a45e7b778ba4e81b734`, `internal/backends/linuxkms`
-  (`.cargo_vcs_info.json`). Every file is as published except the three the patch changes and
+  (`.cargo_vcs_info.json`). Every file is as published except the four the patch changes and
   the one it adds.
 - **License:** `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`
   (its `Cargo.toml`; the texts in `LICENSES/`, kept as they are). Oscairn, AGPL-3.0-or-later,
   uses it, as all of Slint, under its GPLv3 option (the Setlist prototype's README, branch
   `experiment/rust-setlist`, on combining the two).
 - **The patch:** `frame-cap.patch` (apply with `patch -p1` inside the crate's folder), in
-  `fullscreenwindowadapter.rs`, and one line in `display/swdisplay.rs`:
+  `fullscreenwindowadapter.rs` and `renderer/sw.rs`, and one line in `display/swdisplay.rs`:
   - A first-frame watch (`fullscreenwindowadapter.rs`): with no frame presented within
     `OSCAIRN_FIRST_FRAME_SECS` seconds (8; 0 turns it off) the UI exits with status 4, and the
     start script's keeper starts it again. At a cold start on the FANTOM-07 the UI once opened the
@@ -30,8 +30,10 @@ on devices (`ui/Cargo.toml`'s feature `kms`, through `[patch.crates-io]`).
     scrolling: 92% of a core uncapped, 57% at 30. `oscairn-ui` sets it from the profile
     (`screens[].frameRate`, docs/rust-ui.md), so it is a setting, not only a variable.
   - `SLINT_KMS_FRAME_STATS` (any value): after each burst of frames (400 ms without one), one
-    line on stderr: the frames, their rate, the gaps between them and the time each took to
-    render and present. For measuring on a unit; nothing is kept when it is unset.
+    line on stderr: the frames, their rate, the gaps between them, the time each took to
+    render and present, and the pixels each repainted (`renderer/sw.rs` notes the software
+    renderer's region), with the box round the largest repaint in the buffer's coordinates. For
+    measuring on a unit; nothing is kept when it is unset.
   - Not taken over from the experiment: a shadow buffer in cached memory (`SLINT_KMS_SHADOW`),
     which measured slower frames and brought the audio misses back on the unit.
   - `display/swdisplay.rs`: `is_write_combined_memory` allowed to be unused without the Skia

@@ -1470,6 +1470,24 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// The probe's steps, each run after the one before ends, on the UI thread (the compiler's definitions cannot leave it).
 pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
     eprintln!("widget-probe: set {set}, resident KiB before any widget={}", resident_kib());
+    // "edit:<plugin id>[#<page>]" (#734): no probe widgets; once the shell has its graph, Part Edit opens on that plugin's
+    // page (the first, or page <page> from 0), and is opened again if it is left, so a script measures it unattended.
+    if let Some(what) = set.strip_prefix("edit:") {
+        let (plugin, page) = what.split_once('#').map_or((what.to_string(), None), |(p, n)| (p.to_string(), n.parse().ok()));
+        // The page is chosen once, a tick after the plugin's page opened (its pages are known by then).
+        let (open, paged) = (Rc::new(std::cell::Cell::new(None)), Rc::new(std::cell::Cell::new(false)));
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+            let page = page.filter(|_| open.get().is_some() && !paged.get());
+            let now = crate::shell::probe_edit(&plugin, page);
+            if now.is_some() && now != open.get() {
+                eprintln!("widget-probe: edit opened, node {}", now.unwrap_or_default());
+            }
+            paged.set(now.is_some() && (paged.get() || page.is_some()));
+            open.set(now);
+        });
+        return timer;
+    }
     let ui = ui.as_weak();
     let step = Rc::new(std::cell::Cell::new(0usize));
     type State = (Vec<ComponentDefinition>, Option<Shown>, Instant);

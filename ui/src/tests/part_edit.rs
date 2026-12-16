@@ -536,3 +536,27 @@ fn part_edit_tiles_show_the_parts_meters_one_bar_per_channel() {
     assert_ne!(ui.get_screen(), 7, "Home leaves Part Edit");
     assert!(!meters(&mut f, &graph, json!([0.5, 0.25])), "the meters stop once Part Edit is hidden");
 }
+
+// The measurement probe's `edit:<plugin>` (#734): with no one at the keys, Part Edit opens on the first part whose chain
+// holds that plugin, its page in the pane, and is opened again after it is left; a plugin no part holds opens nothing.
+#[test]
+fn the_probe_opens_part_edit_on_a_plugins_page() {
+    let mut graph = super::part::part_graph();
+    graph["nodes"][0]["plugin"]["id"] = json!("org.example.rhodes");
+    let mut f = super::bar::play_on_the_shell("part-edit-probe", json!({"id": "p1", "name": "Grand", "unsaved": false}), graph.clone());
+    quiet(&mut f, &graph);
+    let ui = f.screen.ui.clone_strong();
+    assert_eq!(shell::probe_edit("org.example.absent", None), None);
+    assert_eq!(ui.get_screen(), 3, "Play stays");
+    assert_eq!(shell::probe_edit("org.example.rhodes", None), None, "opening");
+    quiet(&mut f, &graph);
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", false));
+    assert_eq!(shell::probe_edit("org.example.rhodes", None), Some(1), "open on its node");
+    // Left for Play, it opens again.
+    shell::act(Action::Cancel(None));
+    shell::act(Action::Cancel(None));
+    assert_eq!(ui.get_screen(), 3);
+    shell::probe_edit("org.example.rhodes", None);
+    quiet(&mut f, &graph);
+    assert_eq!(at(&ui), s(7, "Part 1 · Keys › Rhodes", "Rhodes", false));
+}

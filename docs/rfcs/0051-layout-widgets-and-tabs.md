@@ -421,8 +421,11 @@ compiled; it is never compiled while input goes on.
   step 5's check runs every widget in a child process before it is installed. A product turns widgets off by building
   without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, on by default and in the device build since #625): then no
   widget code is in the shell and every widget is its fallback.
-- The step 1 probe is built only with the `widget-probe` cargo feature, for measurement builds; a widgets build
-  without it does not read the `widget-probe` file.
+- The step 1 probe is built only with the `widget-probe` cargo feature, for measurement builds (CMake's
+  `OSCAIRN_UI_PROBE`, off by default); a widgets build without it does not read the `widget-probe` file. Its set
+  `edit:<plugin id>[#<page>]` (#734) opens Part Edit on the first part holding that plugin, on its page (the first,
+  or `<page>` from 0), and opens it again if it is left, so a script measures a page's frames unattended (values
+  change through the control socket's `params.set`). The file is in the UI's config folder, which no app reaches.
 
 ### Data from the plugin
 
