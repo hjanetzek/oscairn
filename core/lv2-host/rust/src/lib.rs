@@ -10,9 +10,21 @@
 //! `LV2_URID_Unmap`'s `unmap`, so a `Urids` can be handed to a plugin as the feature's handle. They
 //! never unwind: a panic is caught and turned into the C++ failure value (0, or a null pointer).
 
+pub mod clap;
+pub mod events;
+pub mod host;
+pub mod lilv;
+pub mod load;
 pub mod patch;
+pub mod ports;
+pub mod run;
+pub mod state;
 pub mod state_bridge;
+pub mod state_files;
 pub mod worker;
+
+pub use host::Host;
+pub use load::load_lv2_plugin;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};

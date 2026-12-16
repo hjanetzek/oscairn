@@ -46,6 +46,17 @@ add_test(NAME lv2-host-state-bridge-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-state-bridge-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
 set_tests_properties(lv2-host-state-bridge-rust PROPERTIES TIMEOUT 300)
 
+# The LV2 host's Rust port (issue #23) against Host.cpp (../Host.cpp, through tests/host_oracle.cpp):
+# the same scripted loads, blocks with MIDI/atom/transport events, worker requests, state saves and
+# restores, parameter calls and hostile inputs, every output at full precision. Nothing opens a device.
+add_executable(oscairn-lv2-host-oracle ../rust/tests/host_oracle.cpp)
+target_link_libraries(oscairn-lv2-host-oracle PRIVATE oscairn_plugin_host PkgConfig::LILV)
+target_compile_options(oscairn-lv2-host-oracle PRIVATE -Wall -Wextra)
+add_dependencies(oscairn-lv2-host-oracle oscairn-lv2-fixture)
+add_test(NAME lv2-host-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_LV2_INCLUDE=${lv2_urids_include}" "OSCAIRN_LV2_LIB=${LILV_LIBRARY_DIRS}" "OSCAIRN_LV2_LIBS=${lv2_lilv_libs}" "OSCAIRN_LV2_HOST_ORACLE=$<TARGET_FILE:oscairn-lv2-host-oracle>" "OSCAIRN_LV2_TEST_BUNDLE=${bundle}" ${SAMPLEPACK_CARGO} test --offline --test host_differential
+    --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lv2-host-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../rust)
+set_tests_properties(lv2-host-rust PROPERTIES TIMEOUT 300)
+
 add_executable(oscairn-lv2-worker-test worker.cpp)
 target_include_directories(oscairn-lv2-worker-test PRIVATE ../../clap-host/tests)
 target_link_libraries(oscairn-lv2-worker-test PRIVATE oscairn_plugin_host PkgConfig::LILV)

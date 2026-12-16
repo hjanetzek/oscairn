@@ -170,19 +170,19 @@ impl Queue {
 
 /// The URIDs `lv2_atom_forge_init` maps, in its order (`forge.h:152-170`). The host maps its own URIs
 /// after them, so the IDs it gets depend on this order.
-struct ForgeUris {
-    object: u32,
-    vector: u32,
-    bool_: u32,
-    int: u32,
-    long: u32,
-    float: u32,
-    double: u32,
-    urid: u32,
+pub(crate) struct ForgeUris {
+    pub(crate) object: u32,
+    pub(crate) vector: u32,
+    pub(crate) bool_: u32,
+    pub(crate) int: u32,
+    pub(crate) long: u32,
+    pub(crate) float: u32,
+    pub(crate) double: u32,
+    pub(crate) urid: u32,
 }
 
 impl ForgeUris {
-    fn new(urids: &Urids) -> Self {
+    pub(crate) fn new(urids: &Urids) -> Self {
         let map = |uri: &str| urids.urid(uri);
         map(LV2_ATOM__Blank);
         map(LV2_ATOM__Bool);
@@ -236,7 +236,7 @@ fn path_bytes(path: &std::path::Path) -> Vec<u8> {
 
 /// `lv2_atom_forge` writing into a fixed buffer (`forge.h`): the same `raw`/`pad`/`write` sequence,
 /// the same 64-bit padding and the same `size` updates, so the bytes are the C++'s.
-struct Forge<'a> {
+pub(crate) struct Forge<'a> {
     buf: &'a mut [u8],
     offset: usize,
     stack: Option<usize>,
@@ -244,7 +244,7 @@ struct Forge<'a> {
 }
 
 impl<'a> Forge<'a> {
-    fn new(buf: &'a mut [u8], uris: &'a ForgeUris) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8], uris: &'a ForgeUris) -> Self {
         Forge { buf, offset: 0, stack: None, uris }
     }
 
@@ -296,7 +296,7 @@ impl<'a> Forge<'a> {
     }
 
     /// `lv2_atom_forge_object`.
-    fn object(&mut self, id: u32, otype: u32) -> Option<usize> {
+    pub(crate) fn object(&mut self, id: u32, otype: u32) -> Option<usize> {
         let body = [8u32, self.uris.object, id, otype];
         let out = self.raw(bytes(&body));
         self.stack = out;
@@ -304,7 +304,7 @@ impl<'a> Forge<'a> {
     }
 
     /// `lv2_atom_forge_key`.
-    fn key(&mut self, key: u32) -> Option<usize> {
+    pub(crate) fn key(&mut self, key: u32) -> Option<usize> {
         let body = [key, 0];
         self.write(bytes(&body))
     }
@@ -322,25 +322,25 @@ impl<'a> Forge<'a> {
     }
 
     /// `lv2_atom_forge_int`.
-    fn int(&mut self, value: i32) -> Option<usize> {
+    pub(crate) fn int(&mut self, value: i32) -> Option<usize> {
         let body = [4u32, self.uris.int, value as u32];
         self.primitive(bytes(&body))
     }
 
     /// `lv2_atom_forge_long`.
-    fn long(&mut self, value: i64) -> Option<usize> {
+    pub(crate) fn long(&mut self, value: i64) -> Option<usize> {
         let body = [8u32, self.uris.long, value as u32, (value >> 32) as u32];
         self.primitive(bytes(&body))
     }
 
     /// `lv2_atom_forge_float`.
-    fn float(&mut self, value: f32) -> Option<usize> {
+    pub(crate) fn float(&mut self, value: f32) -> Option<usize> {
         let body = [4u32, self.uris.float, value.to_bits()];
         self.primitive(bytes(&body))
     }
 
     /// `lv2_atom_forge_double`.
-    fn double(&mut self, value: f64) -> Option<usize> {
+    pub(crate) fn double(&mut self, value: f64) -> Option<usize> {
         let body = [8u32, self.uris.double, value.to_bits() as u32, (value.to_bits() >> 32) as u32];
         self.primitive(bytes(&body))
     }
@@ -371,8 +371,13 @@ impl<'a> Forge<'a> {
     }
 
     /// `lv2_atom_forge_pop`.
-    fn pop(&mut self) {
+    pub(crate) fn pop(&mut self) {
         self.stack = None;
+    }
+
+    /// The size of the atom written into the buffer (`atom->size` at the buffer's start).
+    pub(crate) fn atom_size(&self) -> u32 {
+        u32::from_ne_bytes(self.buf[0..4].try_into().unwrap())
     }
 }
 
