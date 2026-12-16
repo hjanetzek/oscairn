@@ -213,10 +213,21 @@ impl Params {
     pub fn at(&self, index: usize) -> f64 {
         f64::from_bits(self.values[index].load(Relaxed))
     }
-    /// Sets parameter `id`, clamped to its range; false for an unknown id.
+    /// Sets parameter `id`, rounded first when stepped then clamped to its range (the order
+    /// splitters.cpp's parameter events use); false for an unknown id.
     pub fn set(&self, id: u32, value: f64) -> bool {
         let Some(i) = self.index(id) else { return false };
-        self.values[i].store(self.table[i].clamp(value).to_bits(), Relaxed);
+        let p = &self.table[i];
+        let value = if p.is_stepped() { value.round() } else { value };
+        let value = if value.is_nan() { p.default } else { value.clamp(p.min, p.max) };
+        self.values[i].store(value.to_bits(), Relaxed);
+        true
+    }
+    /// Sets parameter `id` to `value` exactly, without clamping or step rounding (a state that
+    /// already checked its range); false for an unknown id.
+    pub fn set_exact(&self, id: u32, value: f64) -> bool {
+        let Some(i) = self.index(id) else { return false };
+        self.values[i].store(value.to_bits(), Relaxed);
         true
     }
     /// Every parameter back at its default.
@@ -370,6 +381,22 @@ impl<'a> Block<'a> {
     /// Output `port`'s channel count (0 for no such port).
     pub fn channels(&self, port: usize) -> usize {
         self.outputs.get(port).map_or(0, |b| b.channel_count as usize)
+    }
+    /// Input `port`'s channel count (0 for no such port).
+    pub fn input_channels(&self, port: usize) -> usize {
+        self.inputs.get(port).map_or(0, |b| b.channel_count as usize)
+    }
+    fn has_channel(buffer: &clap_sys::audio_buffer::clap_audio_buffer, channel: usize) -> bool {
+        // SAFETY: data32 holds channel_count channel pointers (CLAP).
+        !buffer.data32.is_null() && channel < buffer.channel_count as usize && !unsafe { *buffer.data32.add(channel) }.is_null()
+    }
+    /// Whether input `port` has a non-null `channel` pointer.
+    pub fn input_has_channel(&self, port: usize, channel: usize) -> bool {
+        self.inputs.get(port).is_some_and(|b| Self::has_channel(b, channel))
+    }
+    /// Whether output `port` has a non-null `channel` pointer.
+    pub fn output_has_channel(&self, port: usize, channel: usize) -> bool {
+        self.outputs.get(port).is_some_and(|b| Self::has_channel(b, channel))
     }
     fn channel(&self, buffer: &clap_sys::audio_buffer::clap_audio_buffer, channel: usize) -> Option<*mut f32> {
         if buffer.data32.is_null() || channel >= buffer.channel_count as usize {
@@ -581,10 +608,18 @@ pub trait Plugin: Sized + Send + 'static {
     const VOICE_IMPORTANCE: bool = false;
     /// Every voice follows CLAP_NOTE_EXPRESSION_VOLUME, so the host's own fade before a choke works.
     const HONORS_VOLUME: bool = false;
+    /// Apply every event before rendering the block, ignoring CLAP event times (the C++ Split and
+    /// Join do: a parameter change inside the block applies to the whole block). `render` is called
+    /// once for the whole block; `event` receives every event first with an empty run.
+    const EVENTS_BEFORE_RENDER: bool = false;
 
     /// [main-thread] A new instance with every parameter at its default. Allocate here or in `activate`, never in
     /// `render`.
     fn new(host: Host) -> Self;
+    /// [main-thread] Whether this plugin accepts activation at `rate`.
+    fn accepts_rate(_rate: f64) -> bool {
+        true
+    }
     /// [main-thread] Size rate-dependent buffers and clear voices and tails: a host activates again at a new rate,
     /// and an instance that has played must sound as a fresh one.
     fn activate(&mut self, _rate: f64, _max_frames: u32) {}
@@ -595,6 +630,11 @@ pub trait Plugin: Sized + Send + 'static {
     fn event(&mut self, _event: &Event, _block: &mut Block) {}
     /// [audio-thread] Renders one run of samples between two events.
     fn render(&mut self, block: &mut Block);
+    /// [audio-thread] Whether the host's audio buffers fit this plugin; false makes `process` return
+    /// CLAP_PROCESS_ERROR without touching the outputs.
+    fn buffers_ok(&self, _block: &Block) -> bool {
+        true
+    }
     /// [audio-thread] After the block: [`Status::Sleep`] when the plugin makes no sound until something comes for it
     /// (no voice, no tail). `input_silent`: every input sample of the block was zero (true with no inputs).
     fn status(&self, _input_silent: bool) -> Status {
@@ -603,6 +643,12 @@ pub trait Plugin: Sized + Send + 'static {
     /// [main-thread] What [`Plugin::request_callback`](Host::request_callback) asked for.
     fn on_main_thread(&mut self) {}
 
+    /// [main-thread] Writes the whole saved state in this plugin's own format (for a plugin whose
+    /// non-SDK build saved its own format), from the current parameter values. Return false to let
+    /// the crate save the parameters and [`Plugin::save`]'s body in its own format.
+    fn save_state(&self, _params: &Params, _out: &mut Vec<u8>) -> bool {
+        false
+    }
     /// [main-thread] The state beyond the parameter values (which the crate saves itself), in this plugin's own
     /// format, version [`Plugin::STATE_VERSION`]. Deterministic, the same on every CPU architecture.
     fn save(&self, _body: &mut Vec<u8>) {}
@@ -623,9 +669,13 @@ pub trait Plugin: Sized + Send + 'static {
     fn param_default(&self, _id: u32) -> Option<f64> {
         None
     }
-    /// [main-thread] A value's text when [`Param::text`]'s is not right for it.
-    fn value_to_text(_id: u32, _value: f64) -> Option<String> {
-        None
+    /// [main-thread] A value's text; the default is [`Param::text`]. Return Err(()) to refuse the value.
+    fn value_to_text(id: u32, value: f64) -> Result<String, ()> {
+        Self::PARAMS.iter().find(|p| p.id == id).map(|p| p.text(value)).ok_or(())
+    }
+    /// [main-thread] Parameter `id`'s value from `text`; the default is [`Param::parse`]. Return Err(()) to refuse.
+    fn text_to_value(id: u32, text: &str) -> Result<f64, ()> {
+        Self::PARAMS.iter().find(|p| p.id == id).and_then(|p| p.parse(text)).ok_or(())
     }
 
     /// [main-thread] What activating at this rate and block size would allocate for the current state, without
