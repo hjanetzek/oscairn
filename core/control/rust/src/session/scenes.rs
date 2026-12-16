@@ -2,9 +2,9 @@
 //! Scenes (parts.cpp's scene half, parts.h's Scene) and the master (setMaster): a scene records what plays, and
 //! selecting it gives that back for the kinds in its scope, at once or over its glide, now or at the next beat or bar.
 //!
-//! shortcut: no off plugins (graph.enable), wires.enable or wires.mix, splits, sends, static faders or the controller
-//! input's scene playing yet. So a scene's `off`, lanes and sends stay empty and every fader and pan with a slot is
-//! live; each comes with its section. Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the
+//! shortcut: no wires.mix, splits, sends or static faders yet. So a scene captures no lanes or sends (one read from a
+//! file keeps its own, which apply to nothing here), and every fader and pan with a slot is live; each comes with its
+//! section. Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the
 //! Performance section.
 
 use super::{NoteZone, Part, Session, Wire, WireKind, WireOwner};
@@ -73,7 +73,7 @@ impl WireRef {
     }
 }
 
-/// Scene::PartState. shortcut: no sends or splits yet, so no sends or lanes.
+/// Scene::PartState: a part's fader, its sends by bus, and its splits' lanes.
 #[derive(Clone, PartialEq, Debug)]
 pub struct PartState {
     pub part: u32,
@@ -81,7 +81,19 @@ pub struct PartState {
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    pub sends: Vec<(u32, f64)>, // (bus, level)
+    pub lanes: Vec<LaneState>,
     pub zones: Option<Vec<NoteZone>>, // Zones: the part's input zones; none: this scene leaves them alone
+}
+/// Scene::LaneState: a split lane's Mix.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LaneState {
+    pub split: u32,
+    pub lane: u32,
+    pub level: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
 }
 /// Scene::WireMix: a user wire's Mix row.
 #[derive(Clone, PartialEq, Debug)]
@@ -246,7 +258,7 @@ impl Session {
     /// Session::capture: all of it as it is now, pending edits included. The tempo is not captured: a scene carries
     /// one only when the user asks it to (scenes.tempo), so recalling a stored scene leaves the tempo alone (#471).
     fn capture(&self, scene: &mut Scene) {
-        scene.off.clear(); // shortcut: no off plugins yet (disabled_)
+        scene.off = self.disabled.iter().copied().collect();
         scene.off_wires.clear();
         scene.wires.clear();
         for w in &self.wires {
@@ -266,6 +278,8 @@ impl Session {
                 pan: p.pan,
                 mute: p.mute,
                 solo: p.solo,
+                sends: Vec::new(), // shortcut: no sends or splits yet (p.sends, p.splits' lanes)
+                lanes: Vec::new(),
                 zones: (scene.scope & ZONES != 0).then(|| p.input.zones.clone()),
             })
             .collect();
@@ -321,9 +335,18 @@ impl Session {
         if has(PARAMETERS) {
             self.drive_scene_controls(&scene.macros, &mut faders)?;
         }
-        // shortcut: no off plugins to switch yet (enable), so nothing switches and the wires compile only when the mix
-        // needs it.
-        let switched = false;
+        let mut switched = false; // a plugin on or off: its wires compile
+        if has(ENABLED) {
+            let nodes: Vec<u32> = self.nodes.keys().copied().collect();
+            for node in nodes {
+                let on = !scene.off.contains(&node);
+                if on == self.disabled.contains(&node) {
+                    self.enable(node, on);
+                    switched = true;
+                }
+            }
+        }
+        // shortcut: no sends or splits yet, so a scene's sends and lanes apply to nothing.
         self.edit_mix(switched, |s| {
             if has(MIX) {
                 (s.master_level, s.master_pan) = (scene.master_level, scene.master_pan);
@@ -545,6 +568,21 @@ impl Session {
                 p.solo = f.solo;
             }
             p.pan = mix(f.pan, p.pan);
+            for s in &mut p.sends {
+                for was in f.sends.iter().filter(|x| x.0 == s.0) {
+                    s.1 = gain(was.1, s.1);
+                }
+            }
+            for l in &mut p.lanes {
+                for was in f.lanes.iter().filter(|x| (x.split, x.lane) == (l.split, l.lane)) {
+                    l.level = gain(if was.mute { 0.0 } else { was.level }, if l.mute { 0.0 } else { l.level });
+                    l.mute = was.mute && l.mute;
+                    if !switched {
+                        l.solo = was.solo;
+                    }
+                    l.pan = mix(was.pan, l.pan);
+                }
+            }
         }
         for w in &mut mid.wires {
             for was in from.wires.iter().filter(|x| x.wire == w.wire) {

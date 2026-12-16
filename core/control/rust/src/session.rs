@@ -28,8 +28,10 @@ mod performance;
 mod scenes;
 mod undo;
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
+pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
-    bank_kind, ControlGroup, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Waiting, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES,
+    bank_kind, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Waiting, ENCODINGS, GROUP_ROLES,
+    MIDI_MESSAGES,
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use parts::{
@@ -37,7 +39,7 @@ pub use parts::{
     DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
-pub use scenes::{Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
@@ -109,12 +111,20 @@ struct Shared {
     note_head: AtomicU64,
     note_tail: AtomicU64,
     panic: AtomicBool,
+    all_off: AtomicBool,     // all_notes_off, not a queue overflow: plugins behind note effects are reset too
+    end_ringing: AtomicBool, // all_notes_off: ring_out ends the last Performance's plugins at once
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
     input_controls: AtomicBool,
+}
+
+fn all_notes_off(s: &Shared) {
+    s.all_off.store(true, Relaxed);
+    s.panic.store(true, Release);
+    s.end_ringing.store(true, Release);
 }
 
 fn curve_number(c: TempoCurve) -> u8 {
@@ -301,6 +311,10 @@ pub struct Session {
     pads: PadMap,
     // Each node's stored mode when off (graph.offMode, issue 477); absent: the default where it is placed (off_mode).
     off_modes: BTreeMap<u32, OffMode>,
+    // Plugins switched off (graph.enable, scenes), and those of them that have rung out since (Session::disabled_,
+    // rungOut_): an off plugin's sound goes on until it has rung out.
+    disabled: BTreeSet<u32>,
+    rung_out: BTreeSet<u32>,
     // Undo (undo.rs): the steps either way, the model as the last step left it, and how they are being made.
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
@@ -457,6 +471,8 @@ impl Session {
             note_head: AtomicU64::new(0),
             note_tail: AtomicU64::new(0),
             panic: AtomicBool::new(false),
+            all_off: AtomicBool::new(false),
+            end_ringing: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
             poly_aftertouch: AtomicBool::new(true),
@@ -508,6 +524,8 @@ impl Session {
             info_reserved: 0,
             pads: PadMap::default(),
             off_modes: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+            rung_out: BTreeSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
@@ -591,6 +609,8 @@ impl Session {
         self.nodes.remove(&node);
         self.roles.remove(&node);
         self.off_modes.remove(&node);
+        self.disabled.remove(&node);
+        self.rung_out.remove(&node);
         self.output_drops.remove(&node);
         self.parameter_revisions.remove(&node);
         self.value_revisions.remove(&node);
@@ -773,13 +793,69 @@ impl Session {
         self.edit_wires(|s| {
             s.off_modes.insert(node, mode);
             s.build_parts()
+        })?;
+        self.ramp_gains = true; // as set_node_enabled
+        Ok(())
+    }
+
+    /// Session::allNotesOff: every note released at the next block, every plugin taking notes reset, and the last
+    /// Performance's plugins still ringing out ended. Atomic flags only: a controller's panic button plays it at once.
+    pub fn all_notes_off(&self) {
+        all_notes_off(&self.shared);
+    }
+
+    /// Whether a plugin is switched off, and whether it still rings out (graph.get's enabled and ringing).
+    pub fn enabled(&self, node: u32) -> bool {
+        !self.disabled.contains(&node)
+    }
+    pub fn ringing(&self, node: u32) -> bool {
+        self.disabled.contains(&node) && !self.rung_out.contains(&node)
+    }
+
+    /// Session::enable: on, or off (counting the notes it holds, for ring-out).
+    pub(super) fn enable(&mut self, node: u32, enabled: bool) {
+        if enabled {
+            self.disabled.remove(&node);
+            self.rung_out.remove(&node);
+        } else {
+            self.disabled.insert(node);
+        }
+        self.graph.set_retiring(node, !enabled);
+    }
+
+    /// Session::setNodeEnabled: a plugin switched on or off, staged; played, so what goes or comes fades over the
+    /// engine's ramp, no click (issue 477).
+    pub fn set_node_enabled(&mut self, node: u32, enabled: bool) -> Result<(), String> {
+        if !self.graph.contains(node) {
+            return Err("unknown node".into());
+        }
+        if enabled != self.disabled.contains(&node) {
+            return Ok(());
+        }
+        self.enable(node, enabled);
+        if let Err(e) = self.edit_wires(|s| s.build_parts()) {
+            self.enable(node, !enabled);
+            return Err(e);
+        }
+        self.ramp_gains = true;
+        Ok(())
+    }
+
+    /// Session::setWireEnabled: a wire on or off, staged.
+    pub fn set_wire_enabled(&mut self, id: u32, enabled: bool) -> Result<(), String> {
+        self.edit_wires(|s| {
+            let w = s.wires.iter_mut().find(|w| w.id == id).ok_or("unknown wire")?;
+            w.enabled = enabled;
+            Ok(())
         })
     }
 
-    /// Session::syncWires: the wires compiled into the graph, staged.
-    // shortcut: no MIDI taps or harmonies yet (midiTaps, harmonies); they come with MIDI out and keys.
+    /// Session::syncWires: the wires compiled into the graph, with the parts' harmonies, staged.
+    // shortcut: no MIDI taps yet (midiTaps); they come with MIDI out.
     fn sync_wires(&mut self) -> Result<(), String> {
         self.compile_wires()?;
+        let harmonies = self.harmonies(&self.parts, self.key);
+        self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
         Ok(())
     }
@@ -1157,6 +1233,21 @@ impl Session {
         Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), BUILT_IN_SOURCE))
     }
 
+    /// Session::pitchBend: a 14-bit pitch bend from the built-in source.
+    pub fn pitch_bend(&mut self, value: i32, channel: i32) -> Result<bool, String> {
+        if !(0..=16383).contains(&value) || !(0..=15).contains(&channel) {
+            return Err("invalid pitch bend or channel".into());
+        }
+        Ok(self.enqueue(&Event::midi(0xe0 | channel as u8, (value & 0x7f) as u8, (value >> 7) as u8, 0), BUILT_IN_SOURCE))
+    }
+    /// Session::channelPressure: channel pressure from the built-in source.
+    pub fn channel_pressure(&mut self, value: i32, channel: i32) -> Result<bool, String> {
+        if !(0..=127).contains(&value) || !(0..=15).contains(&channel) {
+            return Err("invalid pressure or channel".into());
+        }
+        Ok(self.enqueue(&Event::midi(0xd0 | channel as u8, value as u8, 0, 0), BUILT_IN_SOURCE))
+    }
+
     /// RFC 0016's node roles (parts.h's nodeRoles): one or none per node; the converter sets it, the musician may
     /// change it.
     pub const NODE_ROLES: [&'static str; 8] = ["insertion-a", "insertion-b", "part-eq", "reverb", "variation", "master-effect", "master-eq", "arpeggiator"];
@@ -1340,13 +1431,18 @@ impl SessionAudio {
             }
             self.transport.set_playing(s.playing.load(Relaxed));
         }
-        // The queued notes; after a lost one, the burst is dropped.
-        // shortcut: no emergency release to the graph input yet (Graph::panicInput); the queue is only emptied.
+        // The queued notes. The overflow flag is taken before the queue's head, so the burst dropped holds every note
+        // published before it. After a lost one, or a panic: the burst is dropped and the graph input's destinations
+        // released (Graph::panicInput); a panic resets every plugin that takes notes too (Graph::panicNotes).
         let mut count = 0usize;
         let mut tail = s.note_tail.load(Relaxed);
         let panic = s.panic.swap(false, Acquire);
         let head = s.note_head.load(Acquire);
         if panic {
+            self.graph.panic_input();
+            if s.all_off.swap(false, Acquire) {
+                self.graph.panic_notes();
+            }
             tail = head;
         } else {
             while tail != head {
@@ -1398,6 +1494,41 @@ mod tests {
     fn block(audio: &mut SessionAudio) {
         let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
         assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // A note lost to the full queue drops the burst and releases what the graph input holds (Graph::panicInput), as the
+    // C++ does: no transcript can fill the queue, which a client's notes reach one request at a time.
+    #[test]
+    fn a_lost_note_releases_the_held_ones() -> Result<(), String> {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
+        let mut render = |session: &mut Session, blocks: u32| -> Result<f32, String> {
+            let mut peak = 0f32;
+            for _ in 0..blocks {
+                session.service()?;
+                audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+                peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
+            }
+            Ok(peak)
+        };
+        let node = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, 0)?;
+        session.commit()?;
+        session.note(true, 60, 0.8, 0)?;
+        assert!(render(&mut session, 8)? > 0.0, "the held note sounds");
+        let mut queued = 0;
+        while session.note(false, 99, 0.0, 0)? {
+            queued += 1;
+        }
+        assert_eq!(queued, NOTE_QUEUE);
+        assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
+        Ok(())
     }
 
     // input.aftertouch channel: key pressure folds into its channel's, the highest key's, sent only on change

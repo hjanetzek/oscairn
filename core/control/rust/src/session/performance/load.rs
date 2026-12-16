@@ -16,8 +16,8 @@
 use super::super::assignments::{press_control, valid_physical_control};
 use super::super::{functions_from, pedals_from, DeviceRule, InputKind, NoteZone, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS};
 use super::super::{
-    Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene, SceneCurve,
-    Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
+    Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene,
+    SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
@@ -30,7 +30,7 @@ use oscairn_engine_core::graph::Graph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{Acquire, SeqCst};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -106,6 +106,7 @@ struct Prepared {
     beside: Vec<Beside>,
     held: Vec<(u32, u32)>,
     off_modes: BTreeMap<u32, OffMode>,
+    disabled: BTreeSet<u32>,
     key: MusicalKey,
     master: (f64, f64),
     roles: BTreeMap<u32, String>,
@@ -916,9 +917,6 @@ impl Session {
             if !empty(node.member("assets")) {
                 return Err(unheld("sound assets"));
             }
-            if !boolean(field(node, "enabled")?)? {
-                return Err(unheld("a plugin switched off"));
-            }
         }
         let refs = parameter_refs(d)?;
         let no_refs = BTreeSet::new();
@@ -943,7 +941,7 @@ impl Session {
         let mut later: Vec<(u32, String, usize)> = Vec::new(); // playing instances taken over: their state last
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
-        let (mut off_modes, mut roles) = (BTreeMap::new(), BTreeMap::new());
+        let (mut off_modes, mut roles, mut disabled) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let mut holders = BTreeSet::new();
         for node in nodes {
             let key = text(node.member("key"))?;
@@ -1102,6 +1100,9 @@ impl Session {
                 // Its stored mode when off (issue 477), read as part of the node.
                 let runtime = one
                     .and_then(|n| {
+                        if !boolean(field(node, "enabled")?)? {
+                            disabled.insert(n); // off, and never sounded here
+                        }
                         if let Some(m) = node.member("offMode") {
                             off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
                         }
@@ -1122,7 +1123,7 @@ impl Session {
             Ok(())
         })();
         let put_back = |s: &Saved| {
-            if let Err(e) = s.host.load_snapshot(&s.folder.path.join("was").to_string_lossy()) {
+            if let Err(e) = super::pool::load(&s.host, &s.folder.path.join("was").to_string_lossy()) {
                 eprintln!("oscairn: {} not given its own state back: {}", s.host.descriptor(|d| d.id.to_string_lossy().into_owned()), e.message);
             }
         };
@@ -1299,6 +1300,7 @@ impl Session {
             beside,
             held,
             off_modes,
+            disabled,
             key,
             master,
             roles,
@@ -1367,7 +1369,6 @@ impl Session {
                     fields(r, &["kind", "part", "from", "to", "fromPort", "toPort", "send", "split", "lane", "fader"])?;
                     scene.off_wires.push(wire_ref(r, node)?);
                 }
-                let mut sends_or_lanes = false;
                 for p in array(field(s, "parts")?, 256)? {
                     fields(p, &["part", "level", "pan", "mute", "solo", "sends", "lanes", "zones"])?;
                     let mut st = PartState {
@@ -1376,6 +1377,8 @@ impl Session {
                         pan: number(field(p, "pan")?)?,
                         mute: boolean(field(p, "mute")?)?,
                         solo: boolean(field(p, "solo")?)?,
+                        sends: Vec::new(),
+                        lanes: Vec::new(),
                         zones: None,
                     };
                     if st.level < 0.0 || !(-1.0..=1.0).contains(&st.pan) || !part_is(st.part) {
@@ -1383,23 +1386,25 @@ impl Session {
                     }
                     for x in array(field(p, "sends")?, 256)? {
                         fields(x, &["bus", "level"])?;
-                        integer(field(x, "bus")?, u32::MAX)?;
-                        if number(field(x, "level")?)? < 0.0 {
+                        st.sends.push((integer(field(x, "bus")?, u32::MAX)?, number(field(x, "level")?)?));
+                        if st.sends.last().is_some_and(|s| s.1 < 0.0) {
                             return Err(bad("invalid scene send"));
                         }
-                        sends_or_lanes = true;
                     }
                     for l in array(field(p, "lanes")?, 4096)? {
                         fields(l, &["split", "lane", "level", "pan", "mute", "solo"])?;
-                        integer(field(l, "split")?, u32::MAX)?;
-                        integer(field(l, "lane")?, u32::MAX)?;
-                        let (level, pan) = (number(field(l, "level")?)?, number(field(l, "pan")?)?);
-                        boolean(field(l, "mute")?)?;
-                        boolean(field(l, "solo")?)?;
-                        if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
+                        let lane = LaneState {
+                            split: integer(field(l, "split")?, u32::MAX)?,
+                            lane: integer(field(l, "lane")?, u32::MAX)?,
+                            level: number(field(l, "level")?)?,
+                            pan: number(field(l, "pan")?)?,
+                            mute: boolean(field(l, "mute")?)?,
+                            solo: boolean(field(l, "solo")?)?,
+                        };
+                        if lane.level < 0.0 || !(-1.0..=1.0).contains(&lane.pan) {
                             return Err(bad("invalid scene lane"));
                         }
-                        sends_or_lanes = true;
+                        st.lanes.push(lane);
                     }
                     if p.member("zones").is_some() {
                         st.zones = Some(zones_from(field(p, "zones")?)?);
@@ -1434,13 +1439,6 @@ impl Session {
                 }
                 (scene.master_level, scene.master_pan) = master_from(field(s, "master")?)?;
                 scene_tempo(s, &mut scene)?;
-                // What the Rust Session cannot do yet: switch plugins or wires off, or hold sends and lanes.
-                if !scene.off.is_empty() || !scene.off_wires.is_empty() {
-                    return Err(unheld("a plugin or wire a scene switches off"));
-                }
-                if sends_or_lanes {
-                    return Err(unheld("a scene's sends or lanes"));
-                }
                 out.next_scene = out.next_scene.max(scene.id + 1);
                 out.scenes.push(scene);
             }
@@ -1688,7 +1686,7 @@ impl Session {
     fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        h.load_snapshot(&root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
+        super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
@@ -1751,7 +1749,7 @@ impl Session {
         if entry.loaded.source == source {
             if let Ok(now) = TemporaryDirectory::new() {
                 let at = now.path.join("now");
-                if h.save_snapshot(&at.to_string_lossy()).is_ok()
+                if super::pool::save(&h, &at.to_string_lossy()).is_ok()
                     && same_tree(&at, &root.join("nodes").join(key))
                     && h.reset()
                     && check_host_ports(node, &h).is_ok()
@@ -1764,7 +1762,7 @@ impl Session {
         if entry.node != 0 {
             savable = false;
             if let (Some(host), Ok(folder)) = (self.graph.node(entry.node).map(|x| x.host.clone()), TemporaryDirectory::new()) {
-                if h.save_snapshot(&folder.path.join("was").to_string_lossy()).is_ok() {
+                if super::pool::save(&h, &folder.path.join("was").to_string_lossy()).is_ok() {
                     saved.push(Saved { node: entry.node, host, folder });
                     savable = true;
                 }
@@ -1823,7 +1821,18 @@ impl Session {
         let slots = (std::mem::take(&mut self.fader_slots), std::mem::take(&mut self.pan_slots), std::mem::take(&mut self.fresh_slots));
         let master = (self.master_level, self.master_pan);
         (self.master_level, self.master_pan) = p.master;
-        let compiled = self.compile(false); // without live gains, the master baked (compileWires on next)
+        // Its off plugins never sounded here: off and rung out (compileWires(..., disabled, disabled, ...)).
+        let was_off = (
+            std::mem::replace(&mut self.disabled, p.disabled.clone()),
+            std::mem::replace(&mut self.rung_out, p.disabled.clone()),
+            std::mem::replace(&mut self.off_modes, p.off_modes.clone()),
+        );
+        let compiled = self.compile(false).and_then(|()| {
+            // without live gains, the master baked (compileWires on next); and the parts' harmonies with the read key
+            let harmonies = self.harmonies(&self.parts, p.key);
+            self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())
+        });
+        (self.disabled, self.rung_out, self.off_modes) = was_off;
         (self.master_level, self.master_pan) = master;
         std::mem::swap(&mut self.graph, &mut p.next);
         std::mem::swap(&mut self.wires, &mut p.wires);
@@ -1893,6 +1902,8 @@ impl Session {
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         self.nodes = std::mem::take(&mut p.names);
         self.off_modes = std::mem::take(&mut p.off_modes);
+        self.rung_out.clone_from(&p.disabled);
+        self.disabled = std::mem::take(&mut p.disabled);
         // The read scenes, controls, master, key, roles, assignments, unlinked and momentary controls and input settings
         // in place of the last Performance's (the controller input compiles its snapshot again at the new revision).
         let x = std::mem::take(&mut p.sections);
@@ -1904,7 +1915,7 @@ impl Session {
         self.key = p.key;
         self.roles = std::mem::take(&mut p.roles);
         self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
-        self.controller.set_unlinked();
+        self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();
         self.set_poly_aftertouch(x.poly_aftertouch);
         self.set_input_controls(x.controls);
@@ -2056,21 +2067,31 @@ impl Session {
         self.retire_sounds();
     }
 
-    /// parts.cpp's Session::ringOut, for the last Performance's nodes: each goes once rung out (silent three seconds or
-    /// asleep, 30 s after the change, or 2 minutes with a note held), kept warm when silent.
-    // shortcut: no plugins off (disabled_), panics, fades or evictions yet.
+    /// parts.cpp's Session::ringOut: an off plugin stops sounding once it has rung out (no note sounding through it, and
+    /// asleep or silent three seconds; 30 s after it was switched off with no note held; or two minutes after); the
+    /// last Performance's nodes go the same way, kept warm when silent, and all at once on a panic (all_notes_off). One
+    /// cut short while it still sounds is removed, not kept warm.
+    // shortcut: no fades or evictions yet.
     fn ring_out(&mut self) {
-        if self.staged || self.performance.leaving.is_empty() {
+        // A panic is taken now, staged edits or not: kept for a later tick, it ended the tail of a change made since.
+        let panic = self.shared.end_ringing.swap(false, Acquire);
+        if self.staged {
             return;
         }
         let (quiet, limit, held) = ((self.rate * 3.0) as u64, (self.rate * 30.0) as u64, (self.rate * 120.0) as u64);
-        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| self.graph.idle(n, quiet, limit, held)).collect();
-        if gone.is_empty() {
+        let rung: Vec<u32> = self.disabled.iter().copied().filter(|n| !self.rung_out.contains(n) && self.graph.idle(*n, quiet, limit, held)).collect();
+        self.rung_out.extend(&rung);
+        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| panic || self.graph.idle(n, quiet, limit, held)).collect();
+        if gone.is_empty() && rung.is_empty() {
+            // A played change's ramp over: its plan again, without the routes it faded out.
+            if !self.graph.settled() {
+                let _ = self.graph.commit(false);
+            }
             return;
         }
         let mut limited = false;
         for n in gone {
-            limited |= !self.graph.silent(n, (self.rate / 10.0) as u64);
+            limited |= !panic && !self.graph.silent(n, (self.rate / 10.0) as u64);
             if self.graph.silent(n, quiet) {
                 self.keep_warm(n);
             } else {
@@ -2208,8 +2229,7 @@ mod tests {
         .unwrap();
         session.load_performance(&folder.path.to_string_lossy(), false).unwrap();
         assert_eq!((session.master(), session.key().root), ((0.5, 0.0), 2));
-        // What the Rust Session cannot hold yet is refused, never opened with it lost: a scene switching a plugin or a
-        // wire off, and a scene's sends (the C++ opens these).
+        // A scene switching a plugin or a wire off, and a scene part's sends and lanes: opened and held, as the C++ does.
         let part = r#"{"id":1,"name":"P","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[],"splits":[],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}"#;
         let scene = |off: &str, off_wires: &str, parts: &str| {
             let s = format!(
@@ -2260,8 +2280,15 @@ mod tests {
             ("lanes", scene("[]", "[]", lanes)),
         ] {
             std::fs::write(&file, doc).unwrap();
-            let refused = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
-            assert!(refused.contains("not in the Rust control layer yet"), "{what}: {refused}");
+            session.load_performance(&folder.path.to_string_lossy(), false).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let s = &session.scenes()[0];
+            let held = match what {
+                "off" => s.off.len(),
+                "offWires" => s.off_wires.len(),
+                "sends" => s.parts[0].sends.len(),
+                _ => s.parts[0].lanes.len(),
+            };
+            assert_eq!(held, 1, "{what}");
         }
     }
 }

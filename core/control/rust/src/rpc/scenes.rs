@@ -163,13 +163,31 @@ pub(super) fn scenes_json(session: &Session) -> String {
             .iter()
             .map(|p| {
                 let zones = p.zones.as_ref().map_or(String::new(), |z| format!(r#","zones":{}"#, zones_json(z)));
+                let sends: Vec<String> = p.sends.iter().map(|&(bus, level)| format!(r#"{{"bus":{bus},"level":{}}}"#, encode(level))).collect();
+                let lanes: Vec<String> = p
+                    .lanes
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            r#"{{"split":{},"lane":{},"level":{},"pan":{},"mute":{},"solo":{}}}"#,
+                            l.split,
+                            l.lane,
+                            encode(l.level),
+                            encode(l.pan),
+                            flag(l.mute),
+                            flag(l.solo)
+                        )
+                    })
+                    .collect();
                 format!(
-                    r#"{{"part":{},"level":{},"pan":{},"mute":{},"solo":{},"sends":[],"lanes":[]{zones}}}"#,
+                    r#"{{"part":{},"level":{},"pan":{},"mute":{},"solo":{},"sends":{},"lanes":{}{zones}}}"#,
                     p.part,
                     encode(p.level),
                     encode(p.pan),
                     flag(p.mute),
-                    flag(p.solo)
+                    flag(p.solo),
+                    join(&sends),
+                    join(&lanes)
                 )
             })
             .collect();
