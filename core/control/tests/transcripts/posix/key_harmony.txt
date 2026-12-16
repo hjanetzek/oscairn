@@ -1,7 +1,7 @@
 # The key reaches the plugins (RFC 0033, #667 item 17): each part's harmony, its own key or the Performance's, goes to
 # every plugin in its chain with the chord held at its input, through its zones. The follower fixture plays what it
 # hears as its output, so the render hashes show it. Set, changed, a part's own key, a chord, a zone, saved and loaded.
-# Recorded from the C++ Session.
+# Recorded from the C++ Session. Under posix/: the follower fixture is not built on Windows.
 ! fixture follower <follower>
 ! session 48000 512
 > {"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"name":"a","path":"<follower>"}}
