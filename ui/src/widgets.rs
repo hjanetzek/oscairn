@@ -516,6 +516,8 @@ pub enum Look {
 }
 
 struct Job {
+    /// Queued by the install check, not by a page: kept when a page opens.
+    pre: bool,
     key: Key,
     folder: PathBuf,
     /// The size it is drawn at, in physical pixels, and the window's scale.
@@ -600,8 +602,55 @@ pub fn page_opened() {
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         r.compiled.clear();
-        r.queue.clear();
+        r.queue.retain(|j| j.pre);
     });
+}
+
+/// How long the shell must have had no input before it compiles a widget (the owner, 2026-12-15: never when a page
+/// opens, only while the shell is idle).
+const QUIET_INPUT: Duration = Duration::from_secs(1);
+
+thread_local! {
+    /// The person's last input (a key, the dial, a knob, a press).
+    static LAST_INPUT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// A check of the installed widgets is running (`check_installed` on a thread of its own).
+    static CHECKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The widgets a page asked for that had no verdict: a check is asked once for each.
+    static ASKED: RefCell<std::collections::HashSet<Key>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The runtime tests' widgets are fixtures nobody installed: drawn without a verdict unless a test says otherwise.
+    pub static UNCHECKED_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The person did something: the idle compile waits.
+pub fn input() {
+    LAST_INPUT.with(|l| l.set(Some(Instant::now())));
+}
+
+/// Whether the shell has had no input for `QUIET_INPUT`.
+pub fn quiet() -> bool {
+    LAST_INPUT.with(|l| l.get().is_none_or(|t| t.elapsed() >= QUIET_INPUT))
+}
+
+/// Whether a check of the installed widgets is running, and marks one started or ended.
+pub fn checking() -> bool {
+    CHECKING.with(|c| c.get())
+}
+
+pub fn set_checking(on: bool) {
+    CHECKING.with(|c| c.set(on));
+}
+
+/// Whether a widget may be compiled in the shell: the install check passed it, this file and this build.
+fn passed(key: &Key) -> bool {
+    #[cfg(test)]
+    if UNCHECKED_ALLOWED.with(|u| u.get()) && verdicts(|v| !v.contains_key(&verdict_key(key))) {
+        return true;
+    }
+    verdicts(|v| v.get(&verdict_key(key)).is_some_and(String::is_empty))
 }
 
 /// What `widget` of a plugin's layout draws now. Reads the file (a regular file in the folder, at most `MOST_BYTES`);
@@ -627,6 +676,14 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
     let key = Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
     if let Some(why) = refused_at_install(&key) {
         return Look::Fallback(format!("refused when it was installed: {why}"));
+    }
+    // Never compiled in the shell without the check's pass for this file and this host: a host update, a plugin placed
+    // by hand, a check still running. Its fallback, and a check asked (once).
+    if !passed(&key) {
+        if ASKED.with(|a| a.borrow_mut().insert(key.clone())) {
+            installed();
+        }
+        return Look::Fallback("not checked yet; it is drawn once the host has checked it".into());
     }
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
@@ -655,18 +712,47 @@ pub fn want(ui: &Shell, key: Key, folder: PathBuf, size: (f32, f32), params: usi
         let mut r = r.borrow_mut();
         r.ui = Some(ui.as_weak());
         if !r.queue.iter().any(|j| j.key == key) && !r.compiled.contains(&key) {
-            r.queue.push_back(Job { key, folder, size, scale, params });
+            r.queue.push_back(Job { pre: false, key, folder, size, scale, params });
         }
     });
+    start_idle();
+}
+
+/// The idle compile's timer: a tick compiles the next queued widget once the shell has had no input for `QUIET_INPUT`.
+fn start_idle() {
     TIMER.with(|t| {
         if !t.running() {
             t.start(slint::TimerMode::Repeated, IDLE, || {
-                if !idle() {
+                if quiet() && !idle() {
                     TIMER.with(|t| t.stop());
                 }
             });
         }
     });
+}
+
+/// A widget the install check passed, which the shell may compile ahead of its page (`precompile`).
+#[derive(Debug)]
+pub struct Passed {
+    pub key: Key,
+    pub folder: PathBuf,
+    pub size: (u32, u32),
+    pub params: usize,
+}
+
+/// Widgets the install check passed, compiled while the shell is idle, up to the cache's `CACHED`, so their pages draw
+/// them at once. shortcut: in the order the check found them, not the open Performance's first.
+pub fn precompile(ui: &Shell, passed: Vec<Passed>) {
+    RUNTIME.with(|r| {
+        let mut r = r.borrow_mut();
+        r.ui = Some(ui.as_weak());
+        let room = CACHED.saturating_sub(r.cache.len() + r.queue.len());
+        let new: Vec<Passed> = passed.into_iter().filter(|p| !r.cache.iter().any(|(k, _)| *k == p.key) && !r.queue.iter().any(|j| j.key == p.key)).take(room).collect();
+        for p in new {
+            r.queue.push_back(Job { pre: true, key: p.key, folder: p.folder, size: p.size, scale: 1., params: p.params });
+        }
+    });
+    start_idle();
 }
 
 /// What the runtime has finished so far (see `Runtime::epoch`).
@@ -681,9 +767,11 @@ pub fn idle() -> bool {
     let done = RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         let done = r.cache.iter().any(|(k, _)| *k == job.key) || r.failed.contains_key(&job.key) || r.compiled.contains(&job.key);
-        r.compiled.insert(job.key.clone());
+        if !job.pre {
+            r.compiled.insert(job.key.clone());
+        }
         done
-    });
+    }) || !passed(&job.key);
     if !done {
         let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
             let stops = guard("trial", || trial(&definition, &job))?;
@@ -1539,9 +1627,10 @@ fn key_in(plugin: &str, version: &str, folder: &Path, file: &str, component: &st
 /// checked yet: each layout with a widget by `program --check-widgets` (this program) in a child process, 5 s a widget
 /// file, at most 256 MiB of data on Linux, its stderr kept for the reason when it ends otherwise. Off the UI thread: it
 /// blocks. The verdicts are kept (`widget-checks.json`), and a refused widget is its fallback from then on, never
-/// compiled in the shell. Returns what was refused now, one line each ("<plugin> <version>: <source>: <why>").
-pub fn check_installed(data: &Path, program: &Path) -> Vec<String> {
-    let mut refused = vec![];
+/// compiled in the shell. Returns what was refused now, one line each ("<plugin> <version>: <source>: <why>"), and every
+/// widget that has passed, for `precompile`.
+pub fn check_installed(data: &Path, program: &Path) -> (Vec<String>, Vec<Passed>) {
+    let (mut refused, mut passes) = (vec![], vec![]);
     let mut changed = false;
     for format in ["clap", "lv2"] {
         let Ok(plugins) = std::fs::read_dir(data.join("Plugins").join(format)) else { continue };
@@ -1561,9 +1650,10 @@ pub fn check_installed(data: &Path, program: &Path) -> Vec<String> {
                         continue;
                     }
                     for layout in oscairn_layout::files(&build, id) {
-                        let (more, now) = check_layout_installed(id, version, &folder, &layout, program);
+                        let (more, now, passed) = check_layout_installed(id, version, &folder, &layout, program);
                         changed |= now;
                         refused.extend(more);
+                        passes.extend(passed);
                     }
                     folders.push(folder);
                 }
@@ -1577,13 +1667,14 @@ pub fn check_installed(data: &Path, program: &Path) -> Vec<String> {
             let _ = std::fs::remove_file(&part);
         }
     }
-    refused
+    (refused, passes)
 }
 
-/// One layout file's widgets checked, unless each has its verdict: what was refused, and whether a verdict was added.
-fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path, program: &Path) -> (Vec<String>, bool) {
+/// One layout file's widgets checked, unless each has its verdict: what was refused, whether a verdict was added, and
+/// the widgets that have passed.
+fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path, program: &Path) -> (Vec<String>, bool, Vec<Passed>) {
     // A file with a key twice is refused by the layout check, so the shell never draws it: nothing to check.
-    let Some(doc) = std::fs::read(layout).ok().filter(|b| oscairn_layout::key_twice(b).is_none()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false) };
+    let Some(doc) = std::fs::read(layout).ok().filter(|b| oscairn_layout::key_twice(b).is_none()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false, vec![]) };
     let mut found = vec![];
     find_widgets(&doc, String::new(), &mut found);
     let widgets: Vec<(String, String, String, Option<Key>)> = found
@@ -1595,15 +1686,27 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             (path.clone(), source, component, key)
         })
         .collect();
+    let widgets_folder = folder.join(oscairn_layout::WIDGETS).canonicalize().unwrap_or_else(|_| folder.join(oscairn_layout::WIDGETS));
+    let passes = |widgets: &[(String, String, String, Option<Key>)]| -> Vec<Passed> {
+        widgets
+            .iter()
+            .zip(&found)
+            .filter_map(|((.., key), (_, w))| {
+                let key = key.clone().filter(|k| verdicts(|v| v.get(&verdict_key(k)).is_some_and(String::is_empty)))?;
+                let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+                Some(Passed { key, folder: widgets_folder.clone(), size: check_size(&doc, w), params })
+            })
+            .collect()
+    };
     if widgets.iter().all(|(.., key)| key.as_ref().is_none_or(|k| verdicts(|v| v.contains_key(&verdict_key(k))))) {
-        return (vec![], false);
+        return (vec![], false, passes(&widgets));
     }
     let files = std::fs::read_dir(folder.join(oscairn_layout::WIDGETS)).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "slint")).count();
     let limit = Duration::from_secs(5 * files.clamp(1, MOST_FILES) as u64);
     let (lines, ended) = run_check(program, layout, limit);
     let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let mut refused = vec![];
-    for (path, source, component, key) in widgets {
+    for (path, source, component, key) in &widgets {
         let at = format!("widget {name}{path} {source} ({component})");
         let why = match lines.iter().find(|l| l.starts_with(&format!("FAIL: {at}: "))) {
             Some(l) => l[format!("FAIL: {at}: ").len()..].to_string(),
@@ -1614,10 +1717,10 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             refused.push(format!("{id} {version}: {source}: {why}"));
         }
         if let Some(key) = key {
-            verdicts(|v| v.insert(verdict_key(&key), why));
+            verdicts(|v| v.insert(verdict_key(key), why));
         }
     }
-    (refused, true)
+    (refused, true, passes(&widgets))
 }
 
 /// `program --check-widgets layout` in a child process within `limit`: its lines, and why it ended otherwise than with
@@ -1655,11 +1758,15 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     let start = Instant::now();
     // Its memory read each tick and the child killed past the limit: RLIMIT_DATA holds on Linux only, so on macOS this
     // is the limit (its footprint; its resident set on Linux), as the apps host watches an app's.
-    let mut big = false;
+    let mut big;
     let status = loop {
         #[cfg(unix)]
         {
             big = crate::apps::host::footprint(child.id()) > CHECK_MEMORY;
+        }
+        #[cfg(not(unix))]
+        {
+            big = false;
         }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -1735,8 +1842,6 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
             alone.frame();
         }
     }
-    let grid = |k: &str, default: f64| doc.pointer(&format!("/screen/grid/{k}")).and_then(serde_json::Value::as_f64).filter(|n| *n >= 1.).unwrap_or(default);
-    let (columns, rows) = (grid("columns", 12.), grid("rows", 8.));
     for (path, w) in found {
         let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default();
         let (source, component) = (text("source"), text("component"));
@@ -1751,10 +1856,9 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
             continue;
         };
         let params = w.get("parameters").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
-        let place = |k: &str, whole: f64| w.pointer(&format!("/place/{k}")).and_then(serde_json::Value::as_f64).unwrap_or(whole);
-        let size = (((CHECK_SCREEN.0 * place("w", columns) / columns).round() as u32).max(1), ((CHECK_SCREEN.1 * place("h", rows) / rows).round() as u32).max(1));
+        let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
-        let job = Job { key, folder: folder.clone(), size, scale: 1., params };
+        let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params };
         let outcome = compile_widget(&folder, file, component).and_then(|d| guard("trial", || trial(&d, &job)));
         match outcome {
             Err(why) => lines.push(format!("FAIL: {at}: {why}")),
@@ -1767,6 +1871,14 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         }
     }
     (!lines.iter().any(|l| l.starts_with("FAIL: ")), lines)
+}
+
+/// The size the check tries a widget at: its `place`'s share of `CHECK_SCREEN`, in the layout's grid.
+fn check_size(doc: &serde_json::Value, w: &serde_json::Value) -> (u32, u32) {
+    let grid = |k: &str, default: f64| doc.pointer(&format!("/screen/grid/{k}")).and_then(serde_json::Value::as_f64).filter(|n| *n >= 1.).unwrap_or(default);
+    let (columns, rows) = (grid("columns", 12.), grid("rows", 8.));
+    let place = |k: &str, whole: f64| w.pointer(&format!("/place/{k}")).and_then(serde_json::Value::as_f64).unwrap_or(whole);
+    (((CHECK_SCREEN.0 * place("w", columns) / columns).round() as u32).max(1), ((CHECK_SCREEN.1 * place("h", rows) / rows).round() as u32).max(1))
 }
 
 /// Every `widget` element under `v`, with its JSON path.

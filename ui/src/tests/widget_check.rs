@@ -161,9 +161,12 @@ fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
         runs.display()
     )).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let refused = widgets::check_installed(&data, &program);
+    widgets::UNCHECKED_ALLOWED.with(|u| u.set(false));
+    let (refused, passed) = widgets::check_installed(&data, &program);
     assert_eq!(refused, vec![format!("{id} 1.2: widgets/bad.slint: a widget may not run a timer")]);
-    assert_eq!(widgets::check_installed(&data, &program), Vec::<String>::new(), "checked once");
+    assert_eq!(passed.iter().map(|p| p.key.file.as_str()).collect::<Vec<_>>(), ["good.slint"], "what passed, to compile while idle");
+    let (again, passed) = widgets::check_installed(&data, &program);
+    assert!(again.is_empty() && passed.len() == 1, "checked once; what passed is still offered");
     assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
     let kept: std::collections::HashMap<String, String> = serde_json::from_slice(&std::fs::read(data.join("widget-checks.json")).unwrap()).unwrap();
     let bad = kept.iter().find(|(k, _)| k.starts_with(&format!("{id}\t1.2\tbad.slint\tW\t"))).map(|(_, why)| why.as_str());
@@ -188,7 +191,7 @@ fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
     // The file changed: checked again. A check that ends otherwise (a crash) refuses what it did not answer.
     std::fs::write(build.join("Layouts/widgets/good.slint"), format!("{one}// changed\n")).unwrap();
     std::fs::write(&program, "#!/bin/sh\necho 'something went wrong' >&2\nkill -SEGV $$\n").unwrap();
-    let refused = widgets::check_installed(&data, &program);
+    let (refused, _) = widgets::check_installed(&data, &program);
     assert_eq!(refused.len(), 2, "{refused:#?}");
     assert!(refused.iter().all(|r| r.contains("the widget check ended abnormally") && r.contains("something went wrong")), "{refused:#?}");
     std::fs::remove_dir_all(data).unwrap();
@@ -263,8 +266,60 @@ fn an_install_check_over_its_memory_is_stopped() {
     std::fs::write(&program, "#!/bin/sh\nexec python3 -c 'import time; x = bytearray(600 << 20); x[::4096] = b\"1\" * len(x[::4096]); time.sleep(30)'\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let t = std::time::Instant::now();
-    let refused = widgets::check_installed(&data, &program);
+    let (refused, _) = widgets::check_installed(&data, &program);
     assert_eq!(refused, vec![format!("{id} 1: widgets/w.slint: the widget check used more than 256 MiB")]);
     assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+/// The owner's compile rule (RFC 0051, 2026-12-15): a widget is never compiled in the shell without the install check's
+/// pass for its file and this host's build (its page shows the fallback and asks for a check); one that passed is
+/// compiled while the shell is idle, ahead of its page, up to the cache's eight; the idle compile waits for the person to
+/// pause.
+#[test]
+#[cfg(unix)]
+fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = crate::tests::Screen::new();
+    widgets::reset();
+    widgets::UNCHECKED_ALLOWED.with(|u| u.set(false));
+    let data = scratch("rule");
+    let id = format!("org.example.rule{}", std::process::id());
+    let build = data.join("Plugins/clap").join(format!("{id}@2")).join("macos");
+    std::fs::create_dir_all(build.join("Layouts/widgets")).unwrap();
+    std::fs::write(build.join("Layouts/widgets/w.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n")).unwrap();
+    layout(&build.join("Layouts"), &[("w.slint", "W")]);
+    let widget = crate::plugin_layout::Widget {
+        source: "widgets/w.slint".into(),
+        component: "W".into(),
+        api: 1,
+        params: vec![],
+        data: vec![],
+        place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
+        items: 0..0,
+        labels: 0..0,
+        tab: None,
+    };
+    let layouts = build.join("Layouts");
+    // Unchecked: its fallback, and a check asked for.
+    let _ = widgets::take_installed();
+    match widgets::look(&id, "2", Some(&layouts), &widget) {
+        widgets::Look::Fallback(why) => assert!(why.starts_with("not checked yet"), "{why}"),
+        _ => panic!("an unchecked widget was offered to compile"),
+    }
+    assert!(widgets::take_installed(), "the page asked for a check");
+    // Checked: it passed, and is compiled ahead of its page while the shell is idle.
+    let program = data.join("check.sh");
+    std::fs::write(&program, "#!/bin/sh\necho 'ok: widget check.json/pages/0/elements/0 widgets/w.slint (W) compiles'\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, passed) = widgets::check_installed(&data, &program);
+    widgets::precompile(&s.ui, passed);
+    widgets::input();
+    assert!(!widgets::quiet(), "the idle compile waits while the person acts");
+    assert!(widgets::idle(), "one compiled");
+    assert!(matches!(widgets::look(&id, "2", Some(&layouts), &widget), widgets::Look::Ready(_)), "drawn at once when its page opens");
+    // Changed since its check: not compiled again until checked again.
+    std::fs::write(build.join("Layouts/widgets/w.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n// changed\n")).unwrap();
+    assert!(matches!(widgets::look(&id, "2", Some(&layouts), &widget), widgets::Look::Fallback(_)));
     std::fs::remove_dir_all(data).unwrap();
 }
