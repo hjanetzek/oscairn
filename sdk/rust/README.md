@@ -71,12 +71,14 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
 - **Ports:** `AUDIO_INPUTS`, `AUDIO_OUTPUTS` (the first of each is the main port), `NOTE_INPUTS`, `NOTE_OUTPUTS`.
   `Block::input_channels`, `Block::input_has_channel` and `Block::output_has_channel` report the host's channel
   counts and non-null channel pointers.
-- **Processing, sample-accurate:** the crate splits each block at every event: `event` gets the event at its
-  sample, `render` the run of samples up to the next one. Each input port is copied into the output port of the same
+- **Processing, sample-accurate:** the crate splits each block at every event: `event` gets the event at its own
+  sample (even when it follows a later-timed event), `render` the run of samples up to the next one. Events in
+  another event space are ignored without splitting the render, and `render` is called once at the end of every
+  block for the remaining run, possibly with zero frames. Each input port is copied into the output port of the same
   index first (and outputs without an input are zeroed), so an effect works in place on `block.outputs`. MIDI note
   on and off arrive as `Event::NoteOn` and `Event::NoteOff` (note id -1), so a plugin handles notes once in both
-  dialects. `block.note_end` sends a CLAP_EVENT_NOTE_END. `status` returns `Status::Sleep` when nothing sounds:
-  Oscairn then stops calling the plugin until something comes for it. `Plugin::accepts_rate` refuses an activation
+  dialects. `block.note_end` sends a CLAP_EVENT_NOTE_END at `start + at`, capped at the block's frames. `status` returns `Status::Sleep` when nothing sounds:
+  Oscairn then stops calling the plugin until something comes for it. `CLAMP_BEFORE_ROUND` makes a parameter event clamp a stepped value before rounding it (`Params::set_clamped`), not after. `Plugin::accepts_rate` refuses an activation
   rate before `activate`; `Plugin::buffers_ok` refuses a block whose audio buffers lack the channels the plugin
   needs (CLAP_PROCESS_ERROR, outputs untouched); and `EVENTS_BEFORE_RENDER` delivers every event first, with an
   empty run, then calls `render` once for the whole block (the C++ Split and Join apply a mid-block change to the

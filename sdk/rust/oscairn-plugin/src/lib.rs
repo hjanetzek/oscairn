@@ -223,6 +223,13 @@ impl Params {
         self.values[i].store(value.to_bits(), Relaxed);
         true
     }
+    /// Sets parameter `id` clamped to its range first, then rounded when stepped ([`Param::clamp`]; the order the
+    /// C++ Basic Synth's parameter events use, which differs from `set` only in the sign of a zero).
+    pub fn set_clamped(&self, id: u32, value: f64) -> bool {
+        let Some(i) = self.index(id) else { return false };
+        self.values[i].store(self.table[i].clamp(value).to_bits(), Relaxed);
+        true
+    }
     /// Sets parameter `id` to `value` exactly, without clamping or step rounding (a state that
     /// already checked its range); false for an unknown id.
     pub fn set_exact(&self, id: u32, value: f64) -> bool {
@@ -440,15 +447,15 @@ impl<'a> Block<'a> {
         // SAFETY: the host's channel, this run's frames, written by no output slice (checked above).
         (!shared).then(|| unsafe { std::slice::from_raw_parts(p.cast_const(), self.frames()) })
     }
-    /// Tells the host a note and its tail have finished (CLAP_EVENT_NOTE_END), `at` samples into this run. An
-    /// instrument sends one for every note it ends, so the host stops charging it for the voice. False when the host's
-    /// queue is full.
+    /// Tells the host a note and its tail have finished (CLAP_EVENT_NOTE_END) at `start + at`, capped at the block's
+    /// frames (it may be the block's end). An instrument sends one for every note it ends, so the host stops
+    /// charging it for the voice. False when the host's queue is full.
     pub fn note_end(&mut self, note: Note, at: u32) -> bool {
         let Some(out) = self.out else { return false };
         let event = clap_sys::events::clap_event_note {
             header: clap_sys::events::clap_event_header {
                 size: std::mem::size_of::<clap_sys::events::clap_event_note>() as u32,
-                time: (self.start + at).min(self.end.saturating_sub(1).max(self.start)).min(self.frames.saturating_sub(1)),
+                time: self.start.saturating_add(at).min(self.frames),
                 space_id: clap_sys::events::CLAP_CORE_EVENT_SPACE_ID,
                 type_: clap_sys::events::CLAP_EVENT_NOTE_END,
                 flags: 0,
@@ -612,6 +619,9 @@ pub trait Plugin: Sized + Send + 'static {
     /// Join do: a parameter change inside the block applies to the whole block). `render` is called
     /// once for the whole block; `event` receives every event first with an empty run.
     const EVENTS_BEFORE_RENDER: bool = false;
+    /// Apply a parameter event's value with [`Params::set_clamped`] (clamp, then round a stepped value) rather than
+    /// [`Params::set`] (round, then clamp).
+    const CLAMP_BEFORE_ROUND: bool = false;
 
     /// [main-thread] A new instance with every parameter at its default. Allocate here or in `activate`, never in
     /// `render`.
@@ -626,9 +636,11 @@ pub trait Plugin: Sized + Send + 'static {
     fn deactivate(&mut self) {}
     /// [audio-thread] End every voice at once, keep the parameter values; a note in the next block must sound.
     fn reset(&mut self) {}
-    /// [audio-thread] An event at its sample, before the run of samples that follows it.
+    /// [audio-thread] An event at its own sample time (even when it comes after a later-timed event), before the
+    /// run of samples that follows it.
     fn event(&mut self, _event: &Event, _block: &mut Block) {}
-    /// [audio-thread] Renders one run of samples between two events.
+    /// [audio-thread] Renders one run of samples between two events. The crate calls it once at the end of every
+    /// block for the remaining run, possibly with zero frames; events outside the core event space are ignored.
     fn render(&mut self, block: &mut Block);
     /// [audio-thread] Whether the host's audio buffers fit this plugin; false makes `process` return
     /// CLAP_PROCESS_ERROR without touching the outputs.
