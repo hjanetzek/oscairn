@@ -825,6 +825,9 @@ namespace
         for(const std::string& data : {std::string(R"("data":[])"), std::string(R"("data":["a","b"])"), std::string(R"("data":[5])"), std::string(R"("data":"a")")})
             out.push_back(file("2", widget(base + "," + data)));
         out.push_back(file("2", widget(base + R"(,"look":1)")));
+        // A key twice: refused, so no reader takes another widget than the check did (#722).
+        out.push_back(file("2", widget(R"("source":"widgets/evil.slint",)" + base)));
+        out.push_back(file("2", widget(base + R"(,"component":"Other")")));
         const std::string head = R"("source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1})";
         out.push_back(file("2", widget(head)));
         for(const std::string& f : {std::string(R"({"element":"label","text":"No widgets here"})"), std::string(R"({"element":"view","name":"fm"})"),

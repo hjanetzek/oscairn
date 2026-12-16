@@ -458,6 +458,29 @@ namespace oscairn
             return {};
         }
 
+        // The first object in `v` (in document order, an object before what it holds) with a key given twice: its path
+        // and the key. oscairn_layout's `twice` is the same walk.
+        std::optional<std::pair<std::string, std::string>> twice(V v, const std::string& path)
+        {
+            if(v->type == json_type_object)
+            {
+                const auto* o = static_cast<const json_object_s*>(v->payload);
+                for(auto* m = o->start; m; m = m->next)
+                    for(auto* e = o->start; e != m; e = e->next)
+                        if(e->name->string_size == m->name->string_size && std::memcmp(e->name->string, m->name->string, m->name->string_size) == 0)
+                            return std::make_pair(path, std::string(m->name->string, m->name->string_size));
+                for(auto* m = o->start; m; m = m->next)
+                    if(auto t = twice(m->value, path + "/" + std::string(m->name->string, m->name->string_size)); t) return t;
+            }
+            else if(v->type == json_type_array)
+            {
+                std::size_t i = 0;
+                for(auto* e = static_cast<const json_array_s*>(v->payload)->start; e; e = e->next, ++i)
+                    if(auto t = twice(e->value, path + "/" + std::to_string(i)); t) return t;
+            }
+            return {};
+        }
+
         // The `tabs` block: at most three levels, each with an optional placement of the five; its level count.
         Opt tabsBlock(V tabs, const std::string& file, std::size_t& count)
         {
@@ -492,6 +515,9 @@ namespace oscairn
         if(!doc) return fail("", "is not valid JSON");
         const V root = doc.get();
         if(!root || root->type != json_type_object) return fail("", "is not a JSON object");
+        // A key given twice is refused: readers that take the first and readers that take the last would see different
+        // files (the widget check and the shell, #722).
+        if(auto e = twice(root, ""); e) return file + e->first + " has \"" + e->second + "\" twice";
         if(auto e = onlyKeys(root, {"format", "version", "screen", "name", "logo", "palette", "tabs", "pages"}, file, ""); e) return *e;
         std::string f;
         if(auto e = stringMember(root, "format", file, "", f); e) return *e;
