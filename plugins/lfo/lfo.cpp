@@ -43,7 +43,7 @@ namespace
         "https://github.com/oscairn/oscairn",
         "",
         "",
-        "0.1.0",
+        "0.1.1",
         "A low-frequency oscillator that modulates other plugins' parameters and controls",
         features,
     };
