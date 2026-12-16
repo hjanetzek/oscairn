@@ -130,8 +130,8 @@ fn the_example_widget_passes() {
 #[cfg(unix)]
 fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
     use std::os::unix::fs::PermissionsExt;
-    let _s = crate::tests::Screen::new(); // the tests' own data folder
-    let data = crate::settings::data_dir().unwrap();
+    let _s = crate::tests::Screen::new();
+    let data = scratch("installed"); // a data folder of this test's own: the tests run at once
     let id = format!("org.example.check{}", std::process::id());
     let build = data.join("Plugins/clap").join(format!("{id}@1.2")).join("macos");
     std::fs::create_dir_all(build.join("Layouts/widgets")).unwrap();
@@ -178,9 +178,7 @@ fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
     let refused = widgets::check_installed(&data, &program);
     assert_eq!(refused.len(), 2, "{refused:#?}");
     assert!(refused.iter().all(|r| r.contains("the widget check ended abnormally") && r.contains("something went wrong")), "{refused:#?}");
-    std::fs::remove_dir_all(data.join("Plugins/clap").join(format!("{id}@1.2"))).unwrap();
-    let _ = std::fs::remove_file(runs);
-    let _ = std::fs::remove_file(program);
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 /// The widgets guide (docs/layout-widgets.md) says what the code does: its In, Out and Called tables name the
@@ -234,4 +232,26 @@ fn the_check_refuses_a_key_given_twice() {
     let (passed, lines) = widgets::check_layout(&file);
     assert!(!passed && lines == ["FAIL: widgets of check.json: the layout cannot be read: /pages/0/elements/0 has \"source\" twice"], "{lines:#?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The install check's child is stopped at its memory limit on every platform (RLIMIT_DATA holds on Linux only).
+#[test]
+#[cfg(unix)]
+fn an_install_check_over_its_memory_is_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let _s = crate::tests::Screen::new();
+    let data = scratch("memory");
+    let id = format!("org.example.memory{}", std::process::id());
+    let build = data.join("Plugins/clap").join(format!("{id}@1")).join("macos");
+    std::fs::create_dir_all(build.join("Layouts/widgets")).unwrap();
+    std::fs::write(build.join("Layouts/widgets/w.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n")).unwrap();
+    layout(&build.join("Layouts"), &[("w.slint", "W")]);
+    let program = data.join(format!("hog-{id}.sh"));
+    std::fs::write(&program, "#!/bin/sh\nexec python3 -c 'import time; x = bytearray(600 << 20); x[::4096] = b\"1\" * len(x[::4096]); time.sleep(30)'\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let t = std::time::Instant::now();
+    let refused = widgets::check_installed(&data, &program);
+    assert_eq!(refused, vec![format!("{id} 1: widgets/w.slint: the widget check used more than 256 MiB")]);
+    assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
+    std::fs::remove_dir_all(data).unwrap();
 }

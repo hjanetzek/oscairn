@@ -42,7 +42,15 @@ if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS)
 endif()
 set(layout_kinds own hostile case)
 if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS)
-    list(APPEND layout_kinds widget) # a widget that runs a timer, refused by the widget check
+    list(APPEND layout_kinds widget memory) # a widget the check refuses, one that runs it out of memory
+    # A widget check that crashes: the plugin check refuses what it could not check.
+    if(NOT WIN32)
+        add_test(NAME control-plugin-check-widget-crash COMMAND ${CMAKE_COMMAND} -E env
+            OSCAIRN_WIDGET_CHECK=${PROJECT_SOURCE_DIR}/core/control/tests/widget-check/crashes.sh
+            $<TARGET_FILE:oscairn-plugin-check> "${sdk_example_sine}" org.oscairn.example.sine synth)
+        set_tests_properties(control-plugin-check-widget-crash PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "FAIL: widgets of sine.json: the widget check ended abnormally \\(signal")
+    endif()
 endif()
 if(NOT WIN32) # making a link there needs a privilege
     list(APPEND layout_kinds link)
@@ -65,6 +73,10 @@ set_tests_properties(control-plugin-check-layouts-case PROPERTIES PASS_REGULAR_E
 if(TEST control-plugin-check-layouts-widget)
     set_tests_properties(control-plugin-check-layouts-widget PROPERTIES PASS_REGULAR_EXPRESSION
         "FAIL: widget gain.json/pages/0/elements/0 widgets/ticks.slint \\(Ticks\\): a widget may not run a timer")
+endif()
+if(TEST control-plugin-check-layouts-memory)
+    set_tests_properties(control-plugin-check-layouts-memory PROPERTIES PASS_REGULAR_EXPRESSION
+        "FAIL: widgets of gain.json: the widget check (used more than 256 MiB|ended abnormally)")
 endif()
 if(TEST control-plugin-check-layouts-link)
     set_tests_properties(control-plugin-check-layouts-link PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout entry [^\n]*Layouts.org.oscairn.example.gain is a link")

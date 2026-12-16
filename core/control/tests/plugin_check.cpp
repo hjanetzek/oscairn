@@ -67,6 +67,10 @@
 #else
 #include <dlfcn.h>
 #include <poll.h>
+#include <cerrno>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -286,8 +290,8 @@ namespace
             dup2(err[1], 2);
             close(out[0]); close(out[1]); close(err[0]); close(err[1]);
 #ifdef __linux__
-            const rlimit most{256u << 20, 256u << 20};
-            setrlimit(RLIMIT_DATA, &most);
+            const rlimit limit{256u << 20, 256u << 20};
+            setrlimit(RLIMIT_DATA, &limit);
 #endif
             execl(ui.c_str(), ui.c_str(), "--check-widgets", layout.c_str(), static_cast<char*>(nullptr));
             _exit(127);
@@ -296,13 +300,24 @@ namespace
         close(err[1]);
         std::string said, errors;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-        bool late = false;
+        bool late = false, big = false;
+        constexpr uint64_t most = 256u << 20;
         pollfd fds[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
         while(fds[0].fd >= 0 || fds[1].fd >= 0)
         {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             if(left <= 0) { late = true; kill(pid, SIGKILL); break; }
-            if(poll(fds, 2, int(left)) < 0) break;
+#ifdef __APPLE__
+            // RLIMIT_DATA does not hold on macOS: its footprint is read every 20 ms and the child killed past the limit.
+            rusage_info_v4 info{};
+            if(proc_pid_rusage(pid, RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&info)) == 0 && info.ri_phys_footprint > most) { big = true; kill(pid, SIGKILL); break; }
+#endif
+            if(poll(fds, 2, int(std::min<long long>(left, 20))) < 0)
+            {
+                if(errno == EINTR) continue;
+                kill(pid, SIGKILL); // never left running while waitpid waits for it
+                break;
+            }
             for(auto& f : fds)
                 if(f.fd >= 0 && f.revents)
                 {
@@ -317,17 +332,19 @@ namespace
         int status = 0;
         waitpid(pid, &status, 0);
         std::istringstream lines(said);
-        bool failed = false;
+        bool failed = false, answered = false;
         for(std::string line; std::getline(lines, line);)
         {
-            if(line.rfind("ok: ", 0) == 0) check(true, line.substr(4));
-            else if(line.rfind("FAIL: ", 0) == 0) { check(false, line.substr(6)); failed = true; }
-            else if(line.rfind("warning: ", 0) == 0) std::printf("%s\n", line.c_str());
+            if(line.rfind("ok: ", 0) == 0) { check(true, line.substr(4)); answered = true; }
+            else if(line.rfind("FAIL: ", 0) == 0) { check(false, line.substr(6)); failed = answered = true; }
+            else if(line.rfind("warning: ", 0) == 0) { std::printf("%s\n", line.c_str()); answered = true; }
         }
         const auto tail = errors.substr(errors.size() > 600 ? errors.size() - 600 : 0);
-        if(late) check(false, "widgets of " + name + ": the widget check took longer than " + std::to_string(seconds) + " s");
+        if(big) check(false, "widgets of " + name + ": the widget check used more than 256 MiB");
+        else if(late) check(false, "widgets of " + name + ": the widget check took longer than " + std::to_string(seconds) + " s");
         else if(!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && !failed))
             check(false, "widgets of " + name + ": the widget check ended abnormally (" + (WIFSIGNALED(status) ? "signal " + std::to_string(WTERMSIG(status)) : "status " + std::to_string(WEXITSTATUS(status))) + "): " + tail);
+        else if(!answered) check(false, "widgets of " + name + ": the widget check said nothing of them");
 #endif
     }
     // A plugin's layout files (RFC 0048, "Layout files: a plugin's screen as data";

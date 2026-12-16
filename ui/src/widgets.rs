@@ -1538,7 +1538,7 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     unsafe {
         use std::os::unix::process::CommandExt;
         command.pre_exec(|| {
-            let most = libc::rlimit { rlim_cur: 256 << 20, rlim_max: 256 << 20 };
+            let most = libc::rlimit { rlim_cur: CHECK_MEMORY, rlim_max: CHECK_MEMORY };
             libc::setrlimit(libc::RLIMIT_DATA, &most);
             Ok(())
         });
@@ -1560,10 +1560,17 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let start = Instant::now();
+    // Its memory read each tick and the child killed past the limit: RLIMIT_DATA holds on Linux only, so on macOS this
+    // is the limit (its footprint; its resident set on Linux), as the apps host watches an app's.
+    let mut big = false;
     let status = loop {
+        #[cfg(unix)]
+        {
+            big = crate::apps::host::footprint(child.id()) > CHECK_MEMORY;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if start.elapsed() < limit && !big => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1575,6 +1582,7 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     let lines: Vec<String> = said.lines().map(str::to_string).collect();
     let tail: String = errors.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
     let ended = match status {
+        None if big => Some(format!("the widget check used more than {} MiB", CHECK_MEMORY >> 20)),
         None => Some(format!("the widget check took longer than {} s", limit.as_secs())),
         Some(s) if matches!(s.code(), Some(0 | 1)) => None,
         Some(s) => Some(format!("the widget check ended abnormally ({s}): {}", tail.trim())),
@@ -1582,6 +1590,8 @@ fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Op
     (lines, ended)
 }
 
+/// The most memory the widget check's child process may use (RFC 0051, Security).
+const CHECK_MEMORY: u64 = 256 << 20;
 /// The most widget files a plugin's layout folder holds (RFC 0051, Security).
 pub const MOST_FILES: usize = 32;
 /// The most bytes of images (every file in `widgets/` that is not a `.slint` file) a plugin's layout folder holds.
