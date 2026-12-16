@@ -199,9 +199,33 @@ plugin declares.
 | `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
 | `table` | `id`, `rows`, `columns` | a table with one row per `rows`-numbered index (an FM plugin's operators, a sampler's elements or zones); each `columns` entry (`label`, `parameter`) a parameter column bound by `{i}` |
 | `detail` | `from` (a `table`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
+| `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `data`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
 
 A `table`'s `columns` are parameter references (with `{i}`), one per row. A `detail`'s `elements`
 are elements of any kind, shown for the selected row, their `{i}` naming that row.
+
+### Widgets
+
+A version 2 file may draw a widget the plugin ships: a `.slint` file the host compiles and draws inside its own page
+([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#the-widget-element); writing one: [the widgets guide](layout-widgets.md)).
+
+```json
+{ "element": "widget",
+  "source": "widgets/envelope.slint",      // a .slint file under this layout folder's widgets/
+  "component": "Envelope",                 // the component it exports: letters, digits, '-' and '_'
+  "api": 1,                                // the widget API version it was written for (a whole number from 1)
+  "parameters": [                          // optional, at most 64: its values[0], values[1]... in this order
+    { "module": "Envelope", "field": "attack", "index": 0 },
+    { "module": "Envelope", "field": "release", "index": 0 } ],
+  "data": [],                              // optional: the names of plugin-computed feeds (not drawn yet, #626)
+  "fallback": { "element": "view", "name": "envelope" },  // required: drawn wherever the widget cannot be
+  "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }           // required
+```
+
+`parameters` are references as anywhere else (`{i}` inside a `detail`). `fallback` is one control (`knob`, `slider`,
+`drawbar`, `switch`, `list`, `stepper`, `button`, `range`), a `label` or a `view`, checked as that element is (its
+JSON path is `.../fallback/0`); a widget never leaves a hole. A host built without widgets, a host that does not
+support `api`, and a widget that fails the check or a limit while drawn all draw the fallback.
 
 ### Visibility rules
 
@@ -307,7 +331,11 @@ the JSON path and the problem, when:
   not `top`, `bottom`, `left`, `right` or `host`, or `levels` has more than three entries or more than
   the file's pages have levels;
 - an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `button`, `range`,
-  `label`, `image`, `table`, `detail`, `view`;
+  `label`, `image`, `table`, `detail`, `view`, or `widget` in a version 2 file;
+- a `widget`'s `source` is not a `.slint` file under its layout folder's `widgets/` of plain names, its `component`
+  is not a name, its `api` is not a whole number from 1, it lacks a `place` or a `fallback`, it binds more than 64
+  `parameters`, `data` is not a list of names, or its `fallback` is not a control, a `label` or a `view` (or fails as
+  that element would);
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
   index, or (with `{i}`) one of the table's rows misses it; more than one parameter has that
@@ -319,9 +347,33 @@ the JSON path and the problem, when:
 - a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, or a `detail` points to
   a `from` that is no table on the page;
 - an `image` lacks a nonempty `source`;
-- any object has a field the format does not define for it;
+- any object has a field the format does not define for it, or gives a key twice;
 - a `place` is not whole cells, has a `w` or `h` below one, or does not fit `screen.grid`;
 - a `visible` rule names a table the page lacks, or a row the table does not have.
+
+Each `widget` of a valid file is then compiled and tried by the widget check, the UI's own runtime run as
+`oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of memory,
+its stderr kept). It refuses, with a `FAIL:` naming the layout file, the element's JSON path, the widget file and the
+component:
+
+- a widget file (or a file it imports) over 16 KiB, a file outside its `widgets/` folder, a link, or one that does
+  not compile or does not export `component`;
+- one made of an element or calling a function that is not on the allow list
+  ([the widgets guide](layout-widgets.md#what-a-widget-may-be-made-of): no timer, popup, text input, focus, drag and
+  drop, std-widgets' elements, fonts, URLs, endless animations), or that draws an image from a URL, from outside its
+  folder, over 2 MiB, or not a PNG or JPEG of at most 2048 by 2048 pixels (read from its header);
+- one that can make more than 1,000 elements, repeated ones counted through every level, or repeats over a count
+  not written in the file;
+- one whose focus stops (`stops`) are more than 64, outside its rectangle, unlabeled, of a kind other than `value`
+  or `adjust`, or name no bound parameter;
+- one whose frame, given every input the host gives it (each value changing, long value texts, the cursor on each
+  stop), takes more than 33 ms at its place's share of a 1280 by 720 screen on the computer running the check;
+- a `widgets/` folder of more than 32 widget files or 2 MiB of other files (images), or with a link in it.
+
+It warns when a widget binds more parameters than it has focus stops (the rest are reached only on the generated
+editor), and when its `api` is one the host does not draw (its fallback is drawn). Without an `oscairn-ui` built
+with widgets (this build's, or `OSCAIRN_WIDGET_CHECK` naming one) it warns that the widgets were not checked; on
+Windows it does not run them yet.
 
 The schema below is the same set, machine-readable; the check enforces it directly (and the
 resolution, which the schema cannot, because it depends on the plugin's parameters), so a plugin

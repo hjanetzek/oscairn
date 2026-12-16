@@ -26,12 +26,19 @@ Checked when built and tested; the sections below say how.
       (`ui/src/params.rs`), behind the `widgets` feature, tested by `ui/src/tests/widget_runtime.rs` (the `ui-widgets`
       ctest); `data` is bound but empty until step 6 feeds it
 - [ ] 5. The widget check and the rest of layout format version 2: the `widget` element in the schema, `layout.cpp` and
-      `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625)
+      `layout-file.md`; the Rust widget checker run by `oscairn-plugin-check`; widgets in the build part (#625). Built:
+      the element in the schema, `layout.cpp` and `oscairn_layout`, one set of cases all three answer alike
+      (`files.txt`, `layout_docs.py`); the check is the runtime's own compile, audit and trial, run as
+      `oscairn-ui --check-widgets` in a child process ([As built](#the-contract-widget-api-version-1)); the deny list
+      now also catches elements the compiler resolved to native classes (a `FocusScope`, a `TextInput`, drag and drop,
+      which it had passed). Left: the allow list, the warnings on color literals and whole-rectangle repaints
 - [ ] 6. Plugin-computed data for widgets: the `oscairn.widget-data` extension (draft) and its plumbing through
       workers; live positions through RFC 0048's UI channel (#626)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
-      example widget, drift tests (#628)
+      example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
+      "Custom widgets", the example in the SDK's example instrument (`sdk/rust/examples/sine/Layouts/`), the drift
+      test (`ui/src/tests/widget_check.rs`). Left: the porting guide's "Tabs", the SDK template's `Layouts/`
 - [ ] 9. Upstreaming a widget into the host's vocabulary: the process, and the first one done (#629)
 
 ## Problem
@@ -326,8 +333,24 @@ lives while its page is shown. The compiler runs on the UI thread, because a com
 and never when a page opens: the page draws each widget's fallback and queues the widget, and a timer of the shell's
 event loop compiles one queued widget a tick (every 100 ms), tries it (below) and lays the page out again with the
 widget in the fallback's place. The timer does not yet wait for input to stop: a compile may fall between two turns
-of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session. Compiling the
-installed plugins' widgets at install is not built (the idle queue is enough for a cache of 8).
+of the dial (about 21 ms for the sample on the unit). A widget that fails is its fallback for the rest of the session.
+
+**At install (#625).** The shell checks the widgets in the plugin store that have no verdict yet, off the UI thread:
+each layout with a widget by its own `--check-widgets` (the check of [the layout check](#the-layout-check)) in a child
+process, 5 s a widget file, 256 MiB of memory (RLIMIT_DATA on Linux, the child's footprint read every 20 ms on macOS
+and Linux), its stderr kept. It runs after the Library or Settings installs a package, at the first moment after the
+shell starts that the person has paused for a second (so a new host build checks every widget again), and when a page
+meets a widget with no verdict. The verdicts are kept in the data folder's `widget-checks.json`, by plugin id, version,
+file, digest, component and the host's build. A refused widget is said once, in a notice naming it and why, and is its
+fallback from then on.
+
+**The compile rule (the owner, 2026-12-15), as built.** A widget is compiled in the shell only with the check's pass for
+its exact file and this host's build; without one (a host update not yet checked, a plugin outside the store such as a
+built-in one, a check still running) it is its fallback and is never compiled. What passed is compiled ahead of its
+page while the shell is idle, up to the cache's 8, so its page draws it at once. The idle compile runs only once the
+person has paused for a second (a key, the dial, a knob or a press counts; a touch on a page does not yet). What remains:
+a page whose widget was not compiled ahead (a ninth widget) shows the fallback until the next pause, when it is
+compiled; it is never compiled while input goes on.
 
 **As built (step 4, #624).** What the first version of the runtime does, beyond the paragraphs above:
 
@@ -368,8 +391,7 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   `widgets/` folder is the widget's folder: the loader and the source read serve only regular files whose canonical
   path is in it, so a symbolic link out of it (to another plugin's widgets or anything else), a device or a pipe is
   refused, and an import cannot reach another plugin's files. The Rust layout reader (`oscairn_layout`) reads the
-  `widget` element in version 2 files; layout.cpp does not know it yet, so the plugin check refuses such a file until
-  step 5.
+  `widget` element in version 2 files, and layout.cpp checks it the same (#625).
 - A widget changes a parameter only in answer to the person: its `set`, `begin` and `select` are taken while the host
   calls its `adjust` or `activate`, or while one of its own touch areas is pressed (`pressed` is the touch's, which
   the widget cannot set); otherwise they are dropped (`end` always closes a gesture it began). A value that is not a
@@ -397,7 +419,7 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   the shell has no boundary there short of the whole loop, after which its state could not be trusted. Such a panic
   ends the shell (the engine, a process apart, keeps playing). The audit and the limits keep known causes out, and
   step 5's check runs every widget in a child process before it is installed. A product turns widgets off by building
-  without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, off by default and in the device build): then no
+  without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, on by default and in the device build since #625): then no
   widget code is in the shell and every widget is its fallback.
 - The step 1 probe is built only with the `widget-probe` cargo feature, for measurement builds; a widgets build
   without it does not read the `widget-probe` file.
