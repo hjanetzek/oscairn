@@ -162,8 +162,15 @@ pub fn compile(source: &str, folder: Option<PathBuf>) -> Result<ComponentDefinit
 
 /// Compiles `component` of the widget file `file` in `folder`: through a host file of its own that exports the
 /// component and the library's `Theme`, so the host can keep each instance's `Theme` current (an instance's globals
-/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`).
+/// are its own, and only an exported global can be set). Then checks what it compiled to (`audit`), assuming up to
+/// `WIDGET_PARAMS` bound parameters when checked standalone.
+#[cfg(test)]
 pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<ComponentDefinition, String> {
+    compile_widget_for(folder, file, component, oscairn_layout::WIDGET_PARAMS)
+}
+
+/// Compiles and audits `component` of `file` in `folder` for a widget binding `params` parameters.
+fn compile_widget_for(folder: &Path, file: &str, component: &str, params: usize) -> Result<ComponentDefinition, String> {
     let folder = folder.canonicalize().map_err(|e| format!("the widget's folder: {e}"))?;
     let quoted = |s: &str| s.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
     if !quoted(file) || !component.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
@@ -178,7 +185,7 @@ pub fn compile_widget(folder: &Path, file: &str, component: &str) -> Result<Comp
     guard("compile", || {
         let result = block_on(compiler(Some(folder.clone())).build_from_source(host, folder.join("oscairn-widget-host.slint")));
         let d = definition(result, Some(component))?;
-        audit(&d, &folder)?;
+        audit(&d, &folder, params)?;
         Ok(d)
     })
     .map_err(local)
@@ -259,7 +266,7 @@ fn foreign_item(root: i_slint_core::item_tree::ItemRc) -> bool {
 /// (`ALLOWED_ELEMENTS`), every built-in function call of `ALLOWED_CALLS`, no timer, popup or font, no animation that never
 /// ends, images only from files of the widget's folder (PNG or JPEG within the limits), and no more elements than
 /// `MOST_ELEMENTS` with repeaters counted (an array it repeats over is counted when it is drawn).
-fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> {
+fn audit(definition: &ComponentDefinition, folder: &Path, params: usize) -> Result<(), String> {
     use i_slint_compiler::expression_tree::{Callable, Expression, ImageReference};
     use i_slint_compiler::langtype::ElementType;
     use i_slint_compiler::object_tree::{recurse_elem_including_sub_components, visit_element_expressions, Component, ElementRc, PropertyAnimation};
@@ -347,7 +354,7 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
         });
         most
     });
-    let made = weight(&root.root_element, 1., longest);
+    let made = weight(&root.root_element, 1., longest, params);
     if made > MOST_ELEMENTS as f64 {
         return Err(format!("it can make about {made:.0} elements, more than {MOST_ELEMENTS}"));
     }
@@ -397,9 +404,9 @@ fn audit(definition: &ComponentDefinition, folder: &Path) -> Result<(), String> 
 }
 
 /// How many times a repeater makes its element, at most: a count written in the file, an array's length, the
-/// contract's arrays' (64 parameters, 4,096 numbers a feed), or for any other array the longest the file writes (an
-/// array cannot grow: `ArrayPush` and `ArrayInsert` are refused).
-fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize) -> f64 {
+/// contract's arrays' (`params` bound parameters, 4,096 numbers a feed), or for any other array the longest the file
+/// writes (an array cannot grow: `ArrayPush` and `ArrayInsert` are refused).
+fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize, params: usize) -> f64 {
     use i_slint_compiler::expression_tree::Expression;
     let mut model = model;
     while let Expression::Cast { from, .. } = model {
@@ -416,7 +423,7 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
                 Expression::Array { values, .. } => most = most.max(values.len()),
                 Expression::PropertyReference(r) => {
                     most = most.max(match r.name().as_str() {
-                        "values" | "texts" | "steps" | "waiting" => oscairn_layout::WIDGET_PARAMS,
+                        "values" | "texts" | "steps" | "waiting" => params,
                         "data" => 4096,
                         _ => longest,
                     })
@@ -429,11 +436,11 @@ fn repeats(model: &i_slint_compiler::expression_tree::Expression, longest: usize
 }
 
 /// The elements `e` and what it holds can make, `times` over (its repeaters' counts multiplied through the levels).
-fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize) -> f64 {
-    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest) });
+fn weight(e: &i_slint_compiler::object_tree::ElementRc, times: f64, longest: usize, params: usize) -> f64 {
+    let times = times * e.borrow().repeated.as_ref().map_or(1., |r| if r.is_conditional_element { 1. } else { repeats(&r.model, longest, params) });
     let mut made = times;
     for c in held(e) {
-        made += weight(&c, times, longest);
+        made += weight(&c, times, longest, params);
         if made > MOST_ELEMENTS as f64 {
             break;
         }
@@ -776,7 +783,7 @@ pub fn idle() -> bool {
         done
     }) || !passed(&job.key);
     if !done {
-        let outcome = compile_widget(&job.folder, &job.key.file, &job.key.component).and_then(|definition| {
+        let outcome = compile_widget_for(&job.folder, &job.key.file, &job.key.component, job.params).and_then(|definition| {
             let stops = guard("trial", || trial(&definition, &job))?;
             Ok(Rc::new(Ready { key: job.key.clone(), definition, stops }))
         });
@@ -1740,7 +1747,12 @@ fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path,
             refused.push(format!("{id} {version}: {source}: {why}"));
         }
         if let Some(key) = key {
-            verdicts(|v| v.insert(verdict_key(key), why));
+            verdicts(|v| {
+                let k = verdict_key(key);
+                if v.get(&k).is_none_or(String::is_empty) || !why.is_empty() {
+                    v.insert(k, why);
+                }
+            });
         }
     }
     (refused, true, passes(&widgets))
@@ -1887,7 +1899,7 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
         let size = check_size(&doc, w);
         let key = Key { plugin: String::new(), version: String::new(), file: file.into(), digest: 0, component: component.into(), build: BUILD };
         let job = Job { pre: false, key, folder: folder.clone(), size, scale: 1., params, choices: choices_of(&doc, w) };
-        let outcome = compile_widget(&folder, file, component).and_then(|d| guard("trial", || trial(&d, &job)));
+        let outcome = compile_widget_for(&folder, file, component, params).and_then(|d| guard("trial", || trial(&d, &job)));
         match outcome {
             Err(why) => lines.push(format!("FAIL: {at}: {why}")),
             Ok(stops) => {
