@@ -220,6 +220,11 @@ int main( int argc, char** argv )
                 for( uint32_t i = 0; i < blocks; ++i ) { f.render(); f.session.service(); }
                 std::cout << "{}\n";
             }
+            else if( line.starts_with("!restrict ") )
+            {
+                f.rpc.restrict(uint32_t(std::stoul(line.substr(10)))); // from here on an app's connection with these grants
+                std::cout << "{}\n";
+            }
             else if( line.starts_with("!install-for-app ") )
             {
                 // An archive installed as an app's request would be: with no grant (json_rpc.cpp refuses one from an app),
