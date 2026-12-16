@@ -38,7 +38,6 @@ static std::string unhex(const std::string& token) {
     for (size_t i = 0; i + 1 < token.size(); i += 2) out.push_back(char(std::stoi(token.substr(i, 2), nullptr, 16)));
     return out;
 }
-static uint64_t number(const std::string& token) { return std::stoull(token, nullptr, 0); }
 static std::string u64hex(uint64_t v) { char b[32]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 static std::string f32hex(float v) { uint32_t b; std::memcpy(&b, &v, 4); char s[16]; std::snprintf(s, sizeof s, "%08x", b); return s; }
 static std::string f64hex(double v) { uint64_t b; std::memcpy(&b, &v, 8); return u64hex(b); }
@@ -206,6 +205,12 @@ int main() {
         } else if (command == "presets") {
             size_t slot; in >> slot;
             auto list = slots[slot]->presets();
+            // Lilv returns related nodes in Sord's hash order, which changes with the process's heap
+            // layout (the same C++ binary lists the same presets in another order in a shorter
+            // script). Sort both sides' harness output so the comparison is about the host's values.
+            std::sort(list.begin(), list.end(), [](const PresetInfo& a, const PresetInfo& b) {
+                return a.uri != b.uri ? a.uri < b.uri : a.name < b.name;
+            });
             std::printf("presets %zu %zu\n", slot, list.size());
             for (const auto& p : list) std::printf("presetinfo %s %s\n", hex(p.uri).c_str(), hex(p.name).c_str());
             std::fflush(stdout);

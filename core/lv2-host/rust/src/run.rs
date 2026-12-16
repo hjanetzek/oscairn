@@ -185,7 +185,7 @@ impl Host {
                 }
             }
         }
-        self.ordered[..total].sort_by(|a, b| {
+        self.ordered[..total].sort_unstable_by(|a, b| {
             let at = a.event.header().time;
             let bt = b.event.header().time;
             if at != bt { at.cmp(&bt) } else { a.order.cmp(&b.order) }

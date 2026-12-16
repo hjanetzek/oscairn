@@ -261,7 +261,10 @@ fn rust_lines(script: &str, work: &Path) -> String {
             "presets" => {
                 let slot: usize = tokens[1].parse().unwrap();
                 let host = slots[slot].as_mut().expect("a loaded slot");
-                let list = host.presets();
+                let mut list = host.presets();
+                // Same harness canonicalization as host_oracle.cpp: Lilv's related-node order is
+                // Sord hash order, which varies with the process's heap layout.
+                list.sort_by(|a, b| (&a.uri, &a.name).cmp(&(&b.uri, &b.name)));
                 writeln!(out, "presets {slot} {}", list.len()).unwrap();
                 for p in list {
                     writeln!(out, "presetinfo {} {}", hex(p.uri.as_bytes()), hex(p.name.as_bytes())).unwrap();

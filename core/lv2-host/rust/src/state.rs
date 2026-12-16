@@ -214,10 +214,18 @@ impl Host {
         let label = OwnedNode::uri(self.world, RDFS__LABEL);
         let related = OwnedNodes(unsafe { lilv_plugin_get_related(self.plugin, type_node.as_ptr()) });
         let mut result = Vec::new();
-        for node in related.items() {
-            unsafe { lilv_world_load_resource(self.world, node) };
-            let name = OwnedNode(unsafe { lilv_world_get(self.world, node, label.as_ptr(), std::ptr::null()) });
-            result.push(PresetInfo { uri: unsafe { node_text(node) }, name: unsafe { node_text(name.as_ptr()) } });
+        if related.0.is_null() {
+            return result;
+        }
+        unsafe {
+            let mut i = lilv_nodes_begin(related.0);
+            while !lilv_nodes_is_end(related.0, i) {
+                let node = lilv_nodes_get(related.0, i);
+                lilv_world_load_resource(self.world, node);
+                let name = OwnedNode(lilv_world_get(self.world, node, label.as_ptr(), std::ptr::null()));
+                result.push(PresetInfo { uri: node_text(node), name: node_text(name.as_ptr()) });
+                i = lilv_nodes_next(related.0, i);
+            }
         }
         result
     }
