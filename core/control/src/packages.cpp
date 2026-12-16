@@ -763,7 +763,7 @@ Control::PackageJob Session::packageJob(uint64_t id){
             // needs, then the package, each part by its own rule, each recorded with its parts and the optional ones chosen.
             auto& top=parts.back();
             try{installParts(top.package,top.staged,true,{},top.optional,w.acceptUnsignedCode,true,w.replace,std::nullopt,w.consent);}
-            catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.installed.code=e.code;}
+            catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.reason=e.reason;done.installed.code=e.code;}
             catch(const std::exception& e){done.state="failed";done.error=e.what();}
             for(auto& x:parts){
                 if(done.state!="failed")try{
@@ -773,18 +773,18 @@ Control::PackageJob Session::packageJob(uint64_t id){
                     done.installed.added+=installed.added;done.installed.skipped+=installed.skipped;
                     done.installed.notes.insert(done.installed.notes.end(),installed.notes.begin(),installed.notes.end());
                     done.installed.code.insert(done.installed.code.end(),installed.code.begin(),installed.code.end());
-                }catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.installed.code=e.code;}
+                }catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.reason=e.reason;done.installed.code=e.code;}
                 catch(const std::exception& e){done.state="failed";done.error=e.what();}
                 std::error_code e;fs::remove_all(x.into,e);
             }
             std::error_code e;
             if(done.state=="done")fs::remove_all(downloads(),e); // the cache is cleared once the install succeeds; kept to resume otherwise
-            std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.installed=done.installed;
+            std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.reason=done.reason;w.job.installed=done.installed;
             return w.job;
         }
         // The package's code is acceptable before anything goes in: a refusal installs none of the libraries it needs either.
         try{installUnpacked(packages.back().first,packages.back().second,true,{},w.acceptUnsignedCode,true,true,false,w.replace);}
-        catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.installed.code=e.code;} // its signers' keys, to trust
+        catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.reason=e.reason;done.installed.code=e.code;} // its signers' keys, to trust
         catch(const std::exception& e){done.state="failed";done.error=e.what();}
         // Each package it needs, then the package; installUnpacked removes each folder either way.
         for(auto& [package,into]:packages){
@@ -804,9 +804,10 @@ Control::PackageJob Session::packageJob(uint64_t id){
                 done.installed.added+=installed.added;done.installed.skipped+=installed.skipped;
                 done.installed.notes.insert(done.installed.notes.end(),installed.notes.begin(),installed.notes.end());
                 done.installed.code.insert(done.installed.code.end(),installed.code.begin(),installed.code.end());
-            }catch(const std::exception& e){done.state="failed";done.error=e.what();}
+            }catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.reason=e.reason;done.installed.code=e.code;}
+            catch(const std::exception& e){done.state="failed";done.error=e.what();}
         }
-        std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.installed=done.installed;
+        std::lock_guard lock(w.mutex);w.job.state=done.state;w.job.error=done.error;w.job.reason=done.reason;w.job.installed=done.installed;
     }
     std::lock_guard lock(w.mutex);
     return w.job;

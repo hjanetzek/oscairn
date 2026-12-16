@@ -85,7 +85,7 @@ impl Screen {
             Ok(r) => r,
             Err(e) => {
                 // An app waiting for the person's yes: the install prompt, then the same install with it (#710).
-                if kind == Kind::Install && e.message.contains(crate::apps::prompt::WAITS) {
+                if kind == Kind::Install && e.data["reason"].as_str() == Some(crate::apps::prompt::REASON_PERMISSIONS) {
                     if let Some(p) = crate::apps::prompt::Prompt::from_code(&e.data["code"]) {
                         self.say("");
                         self.ask_apps(AppsAfter::Archive(job.params), p);

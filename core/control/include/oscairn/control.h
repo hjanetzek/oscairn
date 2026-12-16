@@ -522,8 +522,8 @@ namespace oscairn
         // (nullopt for a first install): what the install prompt shows.
         struct Signer { std::string kind, name, version, platform, status, key, keyName, publicKey; std::string id = {}; std::vector<std::string> permissions = {}; std::optional<std::vector<std::string>> granted = {}; };
         // An install refused for its code, with the signers judged: code from an unknown source, or an app whose permissions
-        // the person has not confirmed (the message says which).
-        struct CodeRefused : std::runtime_error { std::vector<Signer> code; CodeRefused(const std::string& why, std::vector<Signer> signers) : std::runtime_error(why), code(std::move(signers)) {} };
+        // the person has not confirmed. reason is "unknown-source" or "permissions".
+        struct CodeRefused : std::runtime_error { std::string reason; std::vector<Signer> code; CodeRefused(const std::string& reason, const std::string& why, std::vector<Signer> signers) : std::runtime_error(why), reason(reason), code(std::move(signers)) {} };
         // code: each plugin build's signer (each app's, when archives carry apps); signer: the
         // whole archive's. Signatures that do not verify refuse the archive. license: its SPDX
         // expression; sourceUrl and sourceRevision: where its source is, the commit or tag (empty
@@ -679,7 +679,8 @@ namespace oscairn
         // so a refusal for an untrusted one can offer to trust it by its key's fingerprint beside
         // "it calls itself ...". packages: a listing's;
         // package and version: what an install installed, and installed what installArchive returns.
-        struct PackageJob { uint64_t id = 0; std::string state, error, repository, name, rootKey; uint64_t serial = 0; std::vector<RepositoryPackage> packages; std::string package, version; Installed installed; std::string claimedName; };
+        // reason: a failed code refusal's "unknown-source" or "permissions", empty otherwise.
+        struct PackageJob { uint64_t id = 0; std::string state, error, reason, repository, name, rootKey; uint64_t serial = 0; std::vector<RepositoryPackage> packages; std::string package, version; Installed installed; std::string claimedName; };
         virtual uint64_t listRepository(const std::string& source) = 0;
         // optional (RFC 0050): the optional parts of a format 4 package to install, by ID; when not
         // given, the choice remembered from its last install (a part new since then left out), or

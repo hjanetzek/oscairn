@@ -1612,7 +1612,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   for all) and `acceptUnsignedCode`, and returns `{added,skipped,notes,code}`. When a plugin
   build the items use, not already in the store, is unsigned or by an unknown key, the install is
   refused, naming each, unless `acceptUnsignedCode` is true: the user saw `library.contents`'
-  `code` and said yes. A build signed by a revoked key is never installed (noted; what uses it
+  `code` and said yes. A refusal for its code carries `reason` `unknown-source` or `permissions` in
+  `data` beside `code`. A build signed by a revoked key is never installed (noted; what uses it
   opens with a stand-in where it is not installed otherwise). Sounds, Performances and samples
   install whether signed or not. The archive is checked against the revocation list last kept
   from each repository that is on, with no network
@@ -1826,9 +1827,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   is kept and noted, unless `replace` is true: the user chose to install the repository's build
   over it, which nothing does on its own. That is refused while the open Performance plays the
   build, as `plugins.remove` is. One job runs at a time; another is refused with reason `busy`.
-- `packages.job` takes `{job}` and returns `{job,state,error,repository,name,claimedName,rootKey,serial,
+- `packages.job` takes `{job}` and returns `{job,state,error,reason,repository,name,claimedName,rootKey,serial,
   packages,package,version,installed}`. `state` is `running`, `done` or `failed`, `error`
-  saying why. `rootKey` is the repository's root key once read. `name` is this device's name for
+  saying why; `reason` is `unknown-source` or `permissions` when `state` is `failed` for its code,
+  empty otherwise. `rootKey` is the repository's root key once read. `name` is this device's name for
   the repository read, as `packages.repositories` gives it: the one at `source`'s address, or for
   a folder the one with the verified root key; empty when the device knows none. Show a
   repository by `name` alone. `claimedName` is the name its root gives itself, once its
@@ -1989,8 +1991,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   (`version`, and `publicKey`, empty when unsigned): a yes for one version or key installs no other;
   otherwise the install is refused, nothing installed: "the app <name> <version> waits for
   you to confirm what it may do; install it from the install prompt" (`-32005` from `library.install`
-  with `data` `{code}`; a `packages.job` failed with `installed.code`), unless code of an unknown source
-  other than the app's waits for its own yes first. `code` then lists each app as `kind` `app` with `id`,
+  with `data` `{reason,code}`; a `packages.job` failed with `reason` and `installed.code`), unless code
+  of an unknown source other than the app's waits for its own yes first. `reason` is `permissions` for
+  that refusal and `unknown-source` when code from an unknown source (unsigned or by a key not trusted)
+  must be accepted first. `code` then lists each app as `kind` `app` with `id`,
   `permissions` (what it asks for) and `granted` (what the newest version here was granted; `null` for a
   first install). Only the trusted client gives a `grant`: from an app's connection it is refused
   (`-32008`), so no app consents for itself or another. The Rust UI asks before such an install with
