@@ -191,16 +191,19 @@ namespace oscairn
     // not one (a version 3 archive), and a refusal when it is one whose manifest does not hold.
     // A part whose listing the container lacks has the root "-"; the others none.
     std::optional<Package4> openPackage4(const std::filesystem::path& container);
+    // A part already held on this device (or superseded), matched by its full identity so a
+    // listing held under one part never skips a different part reusing the same listing hash.
+    struct HeldPart { std::string kind, id, version, platform, listing; };
     // The blobs a download must still fetch to read the parts this device needs (its platform's
     // builds, every other required part and the optional parts named), by SHA-256 and size: the
     // listings first, then once they are there what they name.
-    // skip: parts the device has already, by listing SHA-256: not needed.
-    std::vector<std::pair<std::string, uint64_t>> missingBlobs(const PackageSource& source, const std::string& device, const std::vector<std::string>& optional, const std::vector<std::string>& skip = {});
+    // skip: parts the device has already, by full part identity: not needed.
+    std::vector<std::pair<std::string, uint64_t>> missingBlobs(const PackageSource& source, const std::string& device, const std::vector<std::string>& optional, const std::vector<HeldPart>& skip = {});
     // Reads and checks the package whole and stages each part it holds into `into` (which must not
     // exist), its kept listing written to `keep` as <sha256>.json. The parts this device needs must
     // be there; another platform's build or an optional part not named may be absent, and is
     // checked whole when it is there. On refusal `into` is removed.
-    Package4 readPackage4(const PackageSource& source, const std::filesystem::path& into, const std::string& device, const std::vector<std::string>& optional, const std::filesystem::path& keep = {}, const std::vector<std::string>& skip = {});
+    Package4 readPackage4(const PackageSource& source, const std::filesystem::path& into, const std::string& device, const std::vector<std::string>& optional, const std::filesystem::path& keep = {}, const std::vector<HeldPart>& skip = {});
     // A staged library part as the version 3 package its install takes (kind "library"): its
     // items, the item types it declares under Types/, the files of handler-kept types and every
     // file's SHA-256, each item checked as readPackage checks one: in its type's folder, its
