@@ -281,7 +281,7 @@ fs::path downloads(){return dataHome()/".download";}
 // for what is left to fetch and what it installs, then the blobs, each checked as it lands, one at a time; then the
 // Rust reader checks it all and stages the parts. A folder repository's blobs are read in place. `skip`: parts this device has;
 // assetVersions: the asset libraries here, by ID.
-Package4 restore4(repository::Source& from,const repository::Package& package,const repository::Version& pick,const fs::path& into,const std::vector<std::string>& optional,std::vector<std::string> skip,
+Package4 restore4(repository::Source& from,const repository::Package& package,const repository::Version& pick,const fs::path& into,const std::vector<std::string>& optional,std::vector<HeldPart> skip,
                   const std::map<std::string,std::string>& assetVersions){
     const auto what=package.id+" "+pick.version;
     const auto manifestBytes=blobBytes(from,pick.manifestSha256,pick.manifestSize,what),signatureBytes=blobBytes(from,pick.signatureSha256,pick.signatureSize,what);
@@ -301,7 +301,10 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
     if(!manifest)throw std::runtime_error("refused: "+what+" is not a package with parts, though its index says so");
     // An asset library newer here than the one it carries stays (RFC 0050, decision 7): that part is not fetched.
     for(const auto& q:manifest->parts)
-        if(const auto a=assetVersions.find(q.id);q.kind=="assets" && a!=assetVersions.end() && repository::older(q.version,a->second))skip.push_back(q.listing);
+        if(const auto a=assetVersions.find(q.id);q.kind=="assets" && a!=assetVersions.end() && repository::older(q.version,a->second))skip.push_back({q.kind,q.id,q.version,q.platform,q.listing});
+    auto isSkipped=[&](const Package4::Part& q){
+        return std::any_of(skip.begin(),skip.end(),[&](const HeldPart& h){return h.kind==q.kind && h.id==q.id && h.version==q.version && h.platform==q.platform && h.listing==q.listing;});
+    };
     for(int round=0;;++round){
         const auto missing=missingBlobs(source,platform(),optional,skip);
         if(missing.empty())break;
@@ -311,7 +314,7 @@ Package4 restore4(repository::Source& from,const repository::Package& package,co
             uint64_t bytes=0;
             for(const auto& m:missing)bytes+=m.second;
             for(const auto& q:manifest->parts)
-                if(!std::count(skip.begin(),skip.end(),q.listing) && (q.kind=="build"?q.platform==platform():!q.optional || std::count(optional.begin(),optional.end(),q.id)))bytes+=q.installed;
+                if(!isSkipped(q) && ((q.kind=="build" || q.kind=="app")?q.platform==platform():!q.optional || std::count(optional.begin(),optional.end(),q.id)))bytes+=q.installed;
             if(fs::space(cache).available<bytes)
                 throw std::runtime_error("not a usable Oscairn package: there is not room for it on this device: it needs "+std::to_string(bytes>>20)+" MiB");
         }
@@ -564,7 +567,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                 // Packages with parts (RFC 0050): each fetched and staged with the optional parts chosen for it, a part this
                 // device has (the same listing) or an asset library newer here left out; then what it needs, depth first.
                 auto fetch=[&](const repository::Package& p,const repository::Version& v,const std::optional<std::vector<std::string>>& named){
-                    std::vector<std::string> picked,skip=held;
+                    std::vector<std::string> picked;auto skip=held;
                     if(named)picked=*named;
                     else{
                         const auto there=std::find_if(have.begin(),have.end(),[&](const auto& x){return x.id==p.id && x.kind=="package";});
