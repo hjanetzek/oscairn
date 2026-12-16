@@ -91,6 +91,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     v1_theirs = app_package('v1-theirs', key='other')
     device_name = app_package('device-name', app_id='nul.example')
     with_system = app_package('with-system', permissions=('library', 'system'))
+    system_unknown = app_package('system-unknown', key='plugins', permissions=('library', 'system'))
+    network_unsigned = app_package('network-unsigned', signed=False, permissions=('network',))
 
     p = None
     home = None
@@ -259,6 +261,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check(sorted(f.name for f in (home / 'Apps').iterdir()) == ['com.example.gig@1.0.0'], 'the store keeps only what its records name: ' + json.dumps(sorted(f.name for f in (home / 'Apps').iterdir())))
         # An ID that is a device name on Windows is refused.
         refused(device_name, 'Windows', 'an app ID that names a Windows device is refused')
+
+        # Sensitive permissions (system, network, background) go through the install prompt like any other (#710): without
+        # the person's yes nothing goes in, whoever signed it; with it (and the yes to its code) it does. An install an app
+        # asks for carries no yes (an app's connection gives no grant), so it waits.
+        start()
+        refused(system_unknown, 'confirm what it may do', 'an app of an unknown key asking for system waits for the yes, accepted or not', accept=True)
+        refused(network_unsigned, 'confirm what it may do', 'an unsigned app asking for network waits for the yes', accept=True, grant={'com.example.gig': ['library']})
+        check(versions() == [], 'nothing installed for them')
+        p.stdin.write(f'!install-for-app {with_system}\n')  # asked for as an app asks: no grant
+        p.stdin.flush()
+        error = json.loads(p.stdout.readline()).get('error', 'installed, not refused')
+        check('confirm what it may do' in error, 'an app asking for system waits for the yes when an app asks to install it: ' + error)
+        check(versions() == [], 'nothing installed for an app')
+        install(system_unknown, accept=True, grant={'com.example.gig': ['library', 'system']})
+        check(versions() == ['com.example.gig@1.0.0'], 'with the yes, system goes in even from a key not trusted for apps')
+        start()
+        install(network_unsigned, accept=True, grant={'com.example.gig': ['network']})
+        check(versions() == ['com.example.gig@1.0.0'], 'and network from an unsigned app')
 
         # Asks: a key trusted for plugins only is unknown for apps, as no signature is; with the user's yes it goes in.
         for olib, status in ((by_plugins_key, 'unknown'), (unsigned, 'unsigned')):
