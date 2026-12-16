@@ -41,6 +41,7 @@ static std::string unhex(const std::string& token) {
 static std::string u64hex(uint64_t v) { char b[32]; std::snprintf(b, sizeof b, "%016llx", (unsigned long long)v); return b; }
 static std::string f32hex(float v) { uint32_t b; std::memcpy(&b, &v, 4); char s[16]; std::snprintf(s, sizeof s, "%08x", b); return s; }
 static std::string f64hex(double v) { uint64_t b; std::memcpy(&b, &v, 8); return u64hex(b); }
+static float bits_f32(uint32_t b) { float v; std::memcpy(&v, &b, 4); return v; }
 static double bits_f64(uint64_t b) { double v; std::memcpy(&v, &b, 8); return v; }
 static std::string error_text(const std::exception& e) { return hex(std::string(e.what())); }
 
@@ -265,6 +266,45 @@ int main() {
             } catch (const std::exception& e) {
                 std::printf("loadstate %zu err %s\n", slot, error_text(e).c_str());
             }
+            std::fflush(stdout);
+        } else if (command == "props") {
+            size_t slot; in >> slot;
+            auto list = slots[slot]->properties();
+            std::sort(list.begin(), list.end(), [](const PropertyInfo& a, const PropertyInfo& b) {
+                return a.uri < b.uri;
+            });
+            std::printf("props %zu %zu\n", slot, list.size());
+            for (const auto& p : list)
+                std::printf("prop %s %s %d %d %d\n", hex(p.uri).c_str(), hex(p.name).c_str(), int(p.type), p.readable ? 1 : 0, p.writable ? 1 : 0);
+            std::fflush(stdout);
+        } else if (command == "setprop") {
+            size_t slot; std::string uri_hex, kind, val; in >> slot >> uri_hex >> kind >> val;
+            PropertyValue pv;
+            if (kind == "float") pv = bits_f32(uint32_t(std::stoul(val, nullptr, 16)));
+            else if (kind == "string") pv = unhex(val);
+            else if (kind == "int") pv = int32_t(std::stol(val));
+            else throw std::runtime_error("unknown prop kind: " + kind);
+            const bool ok = slots[slot]->setProperty(unhex(uri_hex), pv);
+            std::printf("setprop %zu %s %d\n", slot, uri_hex.c_str(), ok ? 1 : 0);
+            std::fflush(stdout);
+        } else if (command == "reqprop") {
+            size_t slot; std::string uri_hex; in >> slot >> uri_hex;
+            const bool ok = slots[slot]->requestProperty(unhex(uri_hex));
+            std::printf("reqprop %zu %s %d\n", slot, uri_hex.c_str(), ok ? 1 : 0);
+            std::fflush(stdout);
+        } else if (command == "service") {
+            size_t slot; in >> slot;
+            slots[slot]->service();
+            std::printf("service %zu ok\n", slot);
+            std::fflush(stdout);
+        } else if (command == "propval") {
+            size_t slot; std::string uri_hex; in >> slot >> uri_hex;
+            const auto v = slots[slot]->propertyValue(unhex(uri_hex));
+            if (!v) std::printf("propval %zu %s none\n", slot, uri_hex.c_str());
+            else if (const auto* f = std::get_if<float>(&*v)) std::printf("propval %zu %s float %s\n", slot, uri_hex.c_str(), f32hex(*f).c_str());
+            else if (const auto* s = std::get_if<std::string>(&*v)) std::printf("propval %zu %s string %s\n", slot, uri_hex.c_str(), hex(*s).c_str());
+            else if (const auto* p = std::get_if<FilePath>(&*v)) std::printf("propval %zu %s path %s\n", slot, uri_hex.c_str(), hex(p->value).c_str());
+            else std::printf("propval %zu %s other %zu\n", slot, uri_hex.c_str(), v->index());
             std::fflush(stdout);
         } else {
             throw std::runtime_error("unknown script command: " + command);

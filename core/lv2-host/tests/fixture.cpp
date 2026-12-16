@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <lv2/core/lv2.h>
 #include <lv2/atom/atom.h>
+#include <lv2/atom/forge.h>
 #include <lv2/atom/util.h>
 #include <lv2/midi/midi.h>
+#include <lv2/patch/patch.h>
 #include <lv2/time/time.h>
 #include <lv2/urid/urid.h>
 #include <lv2/options/options.h>
@@ -239,4 +241,82 @@ const LV2_Descriptor stereo{"urn:oscairn:test:stereo",
     [](LV2_Handle h,uint32_t n){auto& p=static_cast<Stereo*>(h)->ports;for(uint32_t i=0;i<n;++i){p[2][i]=p[0][i];p[3][i]=p[1][i];}},
     nullptr,[](LV2_Handle h){delete static_cast<Stereo*>(h);},nullptr};
 }
-LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index){return index==0?&synth:index==1?&effect:index==2?&audit:index==3?&worker:index==4?&brokenWorker:index==5?&large:index==6?&state:index==7?&stereo:index==8?&instrument:nullptr;}
+namespace {
+struct PatchFixture {
+    void* ports[5]{};
+    LV2_Atom_Forge forge{};
+    LV2_URID object=0,patchSet=0,patchGet=0,patchProperty=0,patchValue=0;
+    LV2_URID valueKey=0,textKey=0,atomFloat=0,atomString=0;
+    float propFloat=1.25f;
+    std::string propText="init";
+};
+LV2_Handle patchInstantiate(const LV2_Descriptor*,double,const char*,const LV2_Feature* const* features)
+{
+    LV2_URID_Map* map=nullptr;
+    for(auto f=features;*f;++f)if(!std::strcmp((*f)->URI,LV2_URID__map))map=static_cast<LV2_URID_Map*>((*f)->data);
+    if(!map)return nullptr;
+    auto* s=new PatchFixture;
+    lv2_atom_forge_init(&s->forge,map);
+    auto id=[&](const char* uri){return map->map(map->handle,uri);};
+    s->object=id(LV2_ATOM__Object);s->patchSet=id(LV2_PATCH__Set);s->patchGet=id(LV2_PATCH__Get);
+    s->patchProperty=id(LV2_PATCH__property);s->patchValue=id(LV2_PATCH__value);
+    s->valueKey=id("urn:oscairn:test:value");s->textKey=id("urn:oscairn:test:text");
+    s->atomFloat=id(LV2_ATOM__Float);s->atomString=id(LV2_ATOM__String);
+    return s;
+}
+void patchRun(LV2_Handle instance,uint32_t frames)
+{
+    auto& s=*static_cast<PatchFixture*>(instance);
+    auto* out=static_cast<float*>(s.ports[2]);
+    std::fill_n(out,frames,0.f);
+    auto* events=static_cast<LV2_Atom_Sequence*>(s.ports[3]);
+    auto* echo=static_cast<LV2_Atom_Sequence*>(s.ports[4]);
+    const uint32_t capacity=echo->atom.size;
+    lv2_atom_forge_set_buffer(&s.forge,reinterpret_cast<uint8_t*>(echo),capacity+sizeof(LV2_Atom));
+    LV2_Atom_Forge_Frame seqFrame;
+    lv2_atom_forge_sequence_head(&s.forge,&seqFrame,0);
+    auto emitSet=[&](LV2_URID key){
+        lv2_atom_forge_frame_time(&s.forge,0);
+        LV2_Atom_Forge_Frame objFrame;
+        lv2_atom_forge_object(&s.forge,&objFrame,0,s.patchSet);
+        lv2_atom_forge_key(&s.forge,s.patchProperty);
+        lv2_atom_forge_urid(&s.forge,key);
+        lv2_atom_forge_key(&s.forge,s.patchValue);
+        if(key==s.valueKey)lv2_atom_forge_float(&s.forge,s.propFloat);
+        else if(key==s.textKey)lv2_atom_forge_string(&s.forge,s.propText.c_str(),static_cast<uint32_t>(s.propText.size()));
+        lv2_atom_forge_pop(&s.forge,&objFrame);
+    };
+    LV2_ATOM_SEQUENCE_FOREACH(events,e)
+    {
+        if(e->body.type!=s.object)continue;
+        const auto* obj=reinterpret_cast<const LV2_Atom_Object*>(&e->body);
+        const LV2_Atom *prop=nullptr,*val=nullptr;
+        if(obj->body.otype==s.patchSet)
+        {
+            lv2_atom_object_get(obj,s.patchProperty,&prop,s.patchValue,&val,0);
+            if(prop && prop->type==s.forge.URID)
+            {
+                const LV2_URID key=reinterpret_cast<const LV2_Atom_URID*>(prop)->body;
+                if(key==s.valueKey && val && val->type==s.atomFloat)
+                {s.propFloat=reinterpret_cast<const LV2_Atom_Float*>(val)->body;emitSet(s.valueKey);}
+                else if(key==s.textKey && val && val->type==s.atomString)
+                {s.propText=reinterpret_cast<const char*>(val+1);emitSet(s.textKey);}
+            }
+        }
+        else if(obj->body.otype==s.patchGet)
+        {
+            lv2_atom_object_get(obj,s.patchProperty,&prop,0);
+            if(prop && prop->type==s.forge.URID)
+            {
+                const LV2_URID key=reinterpret_cast<const LV2_Atom_URID*>(prop)->body;
+                if(key==s.valueKey || key==s.textKey)emitSet(key);
+            }
+        }
+    }
+    lv2_atom_forge_pop(&s.forge,&seqFrame);
+}
+const LV2_Descriptor patch{"urn:oscairn:test:patch",patchInstantiate,
+    [](LV2_Handle h,uint32_t i,void* p){if(i<5)static_cast<PatchFixture*>(h)->ports[i]=p;},
+    nullptr,patchRun,nullptr,[](LV2_Handle h){delete static_cast<PatchFixture*>(h);},nullptr};
+}
+LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index){return index==0?&synth:index==1?&effect:index==2?&audit:index==3?&worker:index==4?&brokenWorker:index==5?&large:index==6?&state:index==7?&stereo:index==8?&instrument:index==9?&patch:nullptr;}

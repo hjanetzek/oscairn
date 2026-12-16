@@ -124,7 +124,12 @@ impl Host {
     }
 
     /// `Lv2Host::process` (`Host.cpp:719-742`).
-    pub fn process(
+    ///
+    /// # Safety
+    /// `inputs` (if `ni > 0`), `outputs` (if `no > 0`), `events` (if `count > 0`), and `t` (if
+    /// non-null) must point to valid memory for `frames` samples / `count` events.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn process(
         &mut self,
         inputs: *const *const f32,
         ni: u32,
