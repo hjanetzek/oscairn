@@ -10,7 +10,8 @@
 //! works on every row: its question opens at once ("Checking what uses it..."), `packages.removal` is asked, and its
 //! answer words the questions: what uses the package
 //! (Cancel / Remove anyway), else the plain Remove?; then, when it has dependencies nothing else uses, whether those
-//! go too, each with its size. One `packages.uninstall` follows, and the lists are read until the package is gone.
+//! go too, each with its size; then, for a package carrying an app, whether its data goes too (RFC 0022: kept unless
+//! asked). One `packages.uninstall` follows, and the lists are read until the package is gone.
 
 use crate::client::Error;
 use crate::library::files::size_text;
@@ -54,6 +55,8 @@ pub struct Item {
     pub items: Option<u64>,
     /// `packages.installed` lists it, so where it came from is known.
     pub package: bool,
+    /// It carries an app, whose data folder stays unless the removal says otherwise.
+    pub app: bool,
 }
 
 impl Item {
@@ -81,6 +84,9 @@ struct Asking {
     unused: Vec<(String, String)>,
     /// The second question is the one open.
     second: bool,
+    /// The question about an app's data is the one open, and what was answered: its data goes too.
+    third: bool,
+    data: bool,
 }
 
 #[derive(Default)]
@@ -159,7 +165,17 @@ impl Installed {
             self.asking = Some(a);
             return;
         }
+        if a.item.app && !a.third {
+            let message = format!("{} keeps its settings and files in a folder of its own, which stays unless it is removed too.", a.item.name);
+            c.notice = Some(("Remove its data too?".into(), message, vec!["Keep its data".into(), "Remove its data too".into(), "Cancel".into()]));
+            a.third = true;
+            self.asking = Some(a);
+            return;
+        }
         let mut params = a.item.params();
+        if a.data {
+            params["withData"] = json!(true);
+        }
         if a.used {
             params["evenIfUsed"] = json!(true);
         }
@@ -180,7 +196,8 @@ impl Installed {
                     .map(|x| {
                         let text = |k: &str| x[k].as_str().unwrap_or_default().to_string();
                         let name = if text("name").is_empty() { text("id") } else { text("name") };
-                        Item { id: text("id"), version: text("version"), kind: text("kind"), name, repository: text("repository"), signers: x["signers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(), items: None, package: true }
+                        let app = x["parts"].as_array().is_some_and(|p| p.iter().any(|q| q["kind"] == "app"));
+                        Item { id: text("id"), version: text("version"), kind: text("kind"), name, repository: text("repository"), signers: x["signers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(), items: None, package: true, app }
                     })
                     .collect();
                 // Removed is not always gone at once: the lists are read again until the package no longer shows.
@@ -241,7 +258,7 @@ impl Installed {
                     true => (title, "It is removed from this device.".into(), vec!["Remove".into(), "Cancel".into()]),
                     false => (title, format!("Used by: {}. What uses it will not work until it is installed again.", dependents.join(", ")), vec!["Cancel".into(), "Remove anyway".into()]),
                 });
-                self.asking = Some(Asking { item, used: !dependents.is_empty(), unused, second: false });
+                self.asking = Some(Asking { item, used: !dependents.is_empty(), unused, second: false, third: false, data: false });
             }
             (Step::Removal(item), Err(e)) => {
                 self.rest();
@@ -348,6 +365,14 @@ impl Page for Installed {
         }
         let Some(mut a) = self.asking.take() else { return };
         // Cancel, or the question closed: nothing happens.
+        if a.third {
+            match choice {
+                Some(0) => {}
+                Some(1) => a.data = true,
+                _ => return,
+            }
+            return self.go_on(a, c);
+        }
         match (a.second, a.used, choice) {
             (false, true, Some(1)) | (false, false, Some(0)) | (true, _, Some(1)) => {}
             (true, _, Some(0)) => a.unused.clear(), // Keep them
@@ -460,7 +485,7 @@ mod tests {
 
     #[test]
     fn panel_shows_a_libraries_detail_in_full() {
-        let i = Item { id: "p1".into(), version: "".into(), kind: "plugin".into(), name: "MyPack".into(), repository: String::new(), signers: vec!["abcdefgh".into(), "ijkl".into()], items: None, package: true };
+        let i = Item { id: "p1".into(), version: "".into(), kind: "plugin".into(), name: "MyPack".into(), repository: String::new(), signers: vec!["abcdefgh".into(), "ijkl".into()], items: None, package: true, app: false };
         let lines = item_lines(&i, true);
         let line_text = |n: usize| lines[n].text.as_str();
         assert!(lines[0].head && line_text(0) == "Plugin");

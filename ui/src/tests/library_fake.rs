@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 const BUSY: i64 = -32009;
 
 fn refused(code: i64, message: &str) -> Error {
-    Error { code, message: message.into() }
+    Error { code, message: message.into(), data: Default::default() }
 }
 
 /// An item of the library as the fake keeps it.
@@ -368,7 +368,7 @@ impl Library {
             "packages.list" | "packages.install" => {
                 let install = method == "packages.install";
                 if install {
-                    self.fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace"], &["source", "id"])?;
+                    self.fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace", "grant"], &["source", "id"])?;
                 } else {
                     self.fields(p, &["source"], &["source"])?;
                 }
@@ -419,6 +419,14 @@ impl Library {
                 };
                 let code = package["_code"].clone();
                 let accept = params["acceptUnsignedCode"] == true;
+                // An app waits for the person's yes, given for its version and key (performance.cpp `installParts`).
+                let yes = |a: &Value| Some(&params["grant"][a["id"].as_str().unwrap_or_default()]).filter(|g| g["version"] == a["version"] && g["key"] == a["publicKey"]).and_then(|g| g["permissions"].as_array()).is_some_and(|g| a["permissions"].as_array().into_iter().flatten().all(|x| g.contains(x)));
+                if code.as_array().is_some_and(|c| c.iter().any(|a| a["kind"] == "app" && !yes(a))) {
+                    doc["state"] = json!("failed");
+                    doc["error"] = json!("the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
+                    doc["installed"]["code"] = code;
+                    return Ok(doc);
+                }
                 // Code from a key not trusted, or unsigned, is refused unless the user said yes (RFC 0006, RFC 0031).
                 let blocked = code.as_array().is_some_and(|c| c.iter().any(|s| s["status"] == "unsigned" || (s["status"] == "unknown" && !self.trusted.iter().any(|t| t["key"] == s["publicKey"]))));
                 if blocked && !accept {
@@ -462,11 +470,18 @@ impl Library {
                 self.archives.iter().find(|a| a.0 == file).map(|a| a.1.clone()).ok_or_else(|| refused(-32005, &format!("Cannot read {file}: no such archive")))
             }
             "library.install" => {
-                self.fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode"], &["file"])?;
+                self.fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "grant"], &["file"])?;
                 let file = p["file"].as_str().unwrap_or_default();
                 let contents = self.archives.iter().find(|a| a.0 == file).map(|a| a.1.clone()).ok_or_else(|| refused(-32005, "no such archive"))?;
                 let accept = p["acceptUnsignedCode"] == true;
                 let code: Vec<Value> = contents["code"].as_array().cloned().unwrap_or_default();
+                // An app waits for the person's yes to every permission it asks for, its signers in `data` (json_rpc.cpp).
+                let yes = |a: &Value| Some(&p["grant"][a["id"].as_str().unwrap_or_default()]).filter(|g| g["version"] == a["version"] && g["key"] == a["publicKey"]).and_then(|g| g["permissions"].as_array()).is_some_and(|g| a["permissions"].as_array().into_iter().flatten().all(|x| g.contains(x)));
+                if code.iter().any(|a| a["kind"] == "app" && !yes(a)) {
+                    let mut e = refused(-32005, "the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
+                    e.data = json!({"code": code});
+                    return Err(e);
+                }
                 // Plugin code from a key not trusted, or unsigned, is refused unless the user saw it and said yes (RFC 0006).
                 if !accept && code.iter().any(|c| c["status"] == "unknown" || c["status"] == "unsigned") {
                     return Err(refused(-32005, "The plugins in this archive run code from an unknown source"));

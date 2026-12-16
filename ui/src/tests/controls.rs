@@ -1348,7 +1348,7 @@ fn the_page_asks_and_sets_the_performances_controls_switch() {
     let sent: Vec<_> = std::mem::take(&mut c.out).into_iter().map(|o| (o.0, o.1, o.2)).collect();
     assert_eq!(sent.iter().map(|o| (o.1, o.2.clone())).collect::<Vec<_>>(), [("input.set", json!({"controls": true}))], "a press sends the other value");
     // Refused: the page does not know the setting now, and says why.
-    c.reply(sent[0].0.clone(), Err(crate::client::Error { code: 4, message: "no".into() }));
+    c.reply(sent[0].0.clone(), Err(crate::client::Error { code: 4, message: "no".into(), data: Default::default() }));
     assert_eq!(labels(ui).iter().map(|t| t.1).collect::<Vec<_>>(), [false, true, false], "unknown again: the default");
     assert!(!ui.global::<ControlsState>().get_message().is_empty(), "the refusal is said");
 }

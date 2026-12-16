@@ -40,6 +40,8 @@ pub struct Ctx {
     pub replace: bool,
     /// Whether this attempt says yes to code from an unknown source.
     pub accept: bool,
+    /// The person's yes to what its apps may do, from the install prompt (apps/prompt.rs): sent as `grant` unless null.
+    pub grant: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -398,7 +400,7 @@ impl Screen {
                     self.notice = Some(("Install the repository's build?".into(), catalog::replace_question(&o), vec!["Install the repository's build".into(), "Cancel".into()]));
                     self.notice_for = Some(NoticeFor::Replace(Box::new(o)));
                 } else {
-                    let ctx = Ctx { source: o.source.clone(), id: o.package.id.clone(), version: o.version.version.clone(), publisher: o.package.publisher.clone(), publisher_key: o.package.publisher_key.clone(), replace: false, accept: false };
+                    let ctx = Ctx { source: o.source.clone(), id: o.package.id.clone(), version: o.version.version.clone(), publisher: o.package.publisher.clone(), publisher_key: o.package.publisher_key.clone(), replace: false, accept: false, grant: Value::Null };
                     self.install_package(ctx);
                 }
             }
@@ -409,7 +411,7 @@ impl Screen {
     /// The question about replacing a different build, answered.
     pub(super) fn replace_answer(&mut self, o: Offer, choice: Option<usize>) {
         if choice == Some(0) {
-            let ctx = Ctx { source: o.source.clone(), id: o.package.id.clone(), version: o.version.version.clone(), publisher: o.package.publisher.clone(), publisher_key: o.package.publisher_key.clone(), replace: true, accept: false };
+            let ctx = Ctx { source: o.source.clone(), id: o.package.id.clone(), version: o.version.version.clone(), publisher: o.package.publisher.clone(), publisher_key: o.package.publisher_key.clone(), replace: true, accept: false, grant: Value::Null };
             self.install_package(ctx);
         }
     }
@@ -435,6 +437,10 @@ impl Screen {
                 self.say("");
                 self.notice = Some((q.title.clone(), q.message.clone(), q.buttons.clone()));
                 self.notice_for = Some(NoticeFor::Code(ctx, q));
+            }
+            Ended::Apps(p) => {
+                self.say("");
+                self.ask_apps(super::AppsAfter::Catalog(ctx), *p);
             }
             Ended::Failed(error) => {
                 self.say("");
@@ -493,6 +499,9 @@ pub fn install_params(ctx: &Ctx) -> Value {
     if !ctx.version.is_empty() {
         params["version"] = json!(ctx.version);
     }
+    if !ctx.grant.is_null() {
+        params["grant"] = ctx.grant.clone();
+    }
     params
 }
 
@@ -504,6 +513,9 @@ pub enum Ended {
     /// Refused for code this device does not trust: the question to ask (its answer goes to `trust_params` or an
     /// install again with `accept`).
     Code(Box<CodeQuestion>),
+    /// Refused until the person confirms what its apps may do: the install prompt (its yes goes to an install again with
+    /// `grant`).
+    Apps(Box<crate::apps::prompt::Prompt>),
     /// Failed: the engine's words.
     Failed(String),
     /// Done: "ID VERSION installed." and the notes.
@@ -519,6 +531,11 @@ pub fn install_ended(state: &Value, ctx: &Ctx) -> Ended {
         // Code this device does not trust asks first, as installing an archive does.
         let code: Vec<Signer> = state["installed"]["code"].as_array().into_iter().flatten().map(Signer::from_json).collect();
         return Ended::Code(Box::new(code_question(&code, state["name"].as_str().unwrap_or_default(), &ctx.publisher, &ctx.publisher_key)));
+    }
+    if state["state"] == "failed" && error.contains(crate::apps::prompt::WAITS) {
+        if let Some(p) = crate::apps::prompt::Prompt::from_code(&state["installed"]["code"]) {
+            return Ended::Apps(Box::new(p));
+        }
     }
     if state["state"] == "failed" {
         return Ended::Failed(error);
@@ -647,7 +664,7 @@ mod tests {
 
     #[test]
     fn install_params_carry_the_id_the_source_and_the_choices() {
-        let ctx = Ctx { source: "https://repo.example".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false };
+        let ctx = Ctx { source: "https://repo.example".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         assert_eq!(install_params(&ctx), json!({"source": "https://repo.example", "id": "a", "version": "1.0", "acceptUnsignedCode": false, "replace": false}));
         // An install over a build, trusting code, with no version learnable: replace on, accept on, no version.
         let ctx = Ctx { version: String::new(), replace: true, accept: true, ..ctx };
@@ -658,7 +675,7 @@ mod tests {
 
     #[test]
     fn ended_tells_running_a_question_a_failure_or_done() {
-        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false };
+        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         assert_eq!(install_ended(&json!({"state": "running"}), &ctx), Ended::Running);
         // Not run but not failed either: done, even when a field is missing or wrong-typed. (The blank
         // phrase "  installed." it shows there is pinned as a decision, not intent.)
@@ -670,8 +687,20 @@ mod tests {
     }
 
     #[test]
+    fn an_app_waiting_for_the_persons_yes_brings_the_install_prompt_and_its_yes_goes_as_grant() {
+        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
+        let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0", "status": "trusted", "permissions": ["play"], "granted": null});
+        let state = json!({"state": "failed", "error": "the app Gig 1.0 waits for you to confirm what it may do; install it from the install prompt", "installed": {"code": [app]}});
+        assert!(matches!(install_ended(&state, &ctx), Ended::Apps(p) if p.page().title == "Install Gig?"));
+        // Without an app that waits, the words are only a failure.
+        let state = json!({"state": "failed", "error": "the app Gig 1.0 waits for you to confirm what it may do", "installed": {"code": []}});
+        assert!(matches!(install_ended(&state, &ctx), Ended::Failed(_)));
+        assert_eq!(install_params(&Ctx { grant: json!({"com.example.gig": ["play"]}), ..ctx })["grant"], json!({"com.example.gig": ["play"]}));
+    }
+
+    #[test]
     fn code_the_device_does_not_trust_asks() {
-        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false };
+        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         let state = json!({"state": "failed", "error": "code from an unknown source", "name": "a", "installed": {"code": [{"publicKey": "ffff", "key": "1111222233334444", "status": "unknown", "name": "Fuzz", "version": "1.0", "kind": "clap", "platform": "linux-arm64"}]}});
         match install_ended(&state, &ctx) {
             Ended::Code(q) => {
@@ -686,7 +715,7 @@ mod tests {
 
     #[test]
     fn trust_params_name_the_publishers_key_and_keep_what_was_trusted() {
-        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false };
+        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         assert_eq!(trust_params(&ctx, &[("pub1".into(), "0123456789abcdef".into()), ("pub2".into(), "ffee".into())], &[]), vec![
             json!({"key": "pub1", "name": "Quill", "scope": ["plugins"], "revoked": false}),
             json!({"key": "pub2", "name": "Key ffee", "scope": ["plugins"], "revoked": false}),
@@ -695,7 +724,7 @@ mod tests {
         let had = vec![json!({"key": "pub1", "name": "Q the publisher", "scope": ["clap"]})];
         assert_eq!(trust_params(&ctx, &[("pub1".into(), "0123456789abcdef".into())], &had)[0], json!({"key": "pub1", "name": "Q the publisher", "scope": ["clap", "plugins"], "revoked": false}));
         // The publisher's name is used only where the repository vouches for the key.
-        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: String::new(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false };
+        let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: String::new(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         assert_eq!(trust_params(&ctx, &[("pub1".into(), "0123456789abcdef".into())], &[])[0]["name"], "Key 0123456789abcdef");
     }
 

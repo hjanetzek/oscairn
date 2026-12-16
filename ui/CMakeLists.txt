@@ -66,6 +66,9 @@ set(ui_test_env "")
 if(TARGET oscairn_engine_host)
     list(APPEND ui_test_env "OSCAIRN_ENGINE=$<TARGET_FILE:oscairn_engine_host>")
 endif()
+if(TARGET oscairn_package_sign) # the Rust oscairn-sign (core/control), which packs the app the apps' host installs
+    list(APPEND ui_test_env "OSCAIRN_SIGN=${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
+endif()
 add_test(NAME ui-rust COMMAND ${CMAKE_COMMAND} -E env ${ui_env} ${ui_test_env}
     ${SAMPLEPACK_CARGO} test --release --locked ${ui_options} ${ui_features} --target-dir "${ui_dir}"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

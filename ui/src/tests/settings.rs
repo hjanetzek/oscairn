@@ -42,6 +42,8 @@ pub struct Rig {
     /// The menu the screen has open, the question and the keyboard's prompt.
     pub menu: Option<(String, Vec<menu::Item>)>,
     pub notice: Option<(String, String, Vec<String>)>,
+    /// The open question's warning, said apart (empty: none).
+    pub warning: String,
     pub prompt: Option<(String, String)>,
 }
 
@@ -56,7 +58,7 @@ impl Rig {
         c.set_folders(Some(config.clone()), crate::theme::Places { built_in: None, installed: Some(config.join("themes")) });
         c.open();
         c.shown();
-        let mut r = Rig { s, c, e, config, delayed: vec![], waiting: vec![], menu: None, notice: None, prompt: None };
+        let mut r = Rig { s, c, e, config, delayed: vec![], waiting: vec![], menu: None, notice: None, warning: String::new(), prompt: None };
         r.settle();
         r
     }
@@ -82,6 +84,7 @@ impl Rig {
         }
         if let Some(n) = self.c.take_notice() {
             self.notice = Some(n);
+            self.warning = self.c.take_notice_warning();
         }
     }
 

@@ -180,13 +180,31 @@ namespace
         f.session.recordStop(take2);
         std::cout << "ok: the record lamp follows a take\n";
     }
+    // Only the person confirms what an app may do (#710): an app's connection, whatever it was granted, gives no grant for
+    // an install, its own or another's; the trusted client may.
+    void appGrant( const char* path )
+    {
+        Fixture f(path);
+        oscairn::JsonRpc app(f.session);
+        app.restrict(~0u);
+        for( const std::string method : {"library.install","packages.install"} )
+        {
+            const auto params = method == "library.install" ? R"({"file":"x.olib","grant":{"com.example.gig":["system"]}})" : R"({"source":"https://example.com","id":"a","grant":{"com.example.gig":["system"]}})";
+            const auto refused = app.dispatch(R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}");
+            if( !refused || refused->find("-32008") == std::string::npos || refused->find("takes no grant from an app") == std::string::npos )
+                throw std::runtime_error("an app gave a grant to " + method + ": " + refused.value_or(""));
+        }
+        const auto trusted = f.rpc.dispatch(R"({"jsonrpc":"2.0","id":1,"method":"library.install","params":{"file":"/nonexistent.olib","grant":{"com.example.gig":{"version":"1.0","key":"","permissions":["system"]}}}})");
+        if( !trusted || trusted->find("takes no grant") != std::string::npos || trusted->find("-32602") != std::string::npos ) throw std::runtime_error("the trusted client's grant was refused: " + trusted.value_or(""));
+        std::cout << "ok: only the trusted client gives a grant\n";
+    }
 }
 int main( int argc, char** argv )
 {
     if( argc < 2 ) return 2;
     try
     {
-        if( argc == 2 ) { equivalence(argv[1]); sources(argv[1]); lamps(argv[1]); recordLamp(argv[1]); return 0; }
+        if( argc == 2 ) { equivalence(argv[1]); sources(argv[1]); lamps(argv[1]); recordLamp(argv[1]); appGrant(argv[1]); return 0; }
         // Test-only line driver. Blank output represents no JSON-RPC response. After --stdio, a
         // repository snapshot preinstalled from as the engine does at start (preinstall.py), and
         // the address and root key of the repository the device ships it from, set first as an
@@ -201,6 +219,21 @@ int main( int argc, char** argv )
                 const auto blocks = line == "!drain" ? (oscairn::Session::commandCapacity + kick::clap::Host::maxEvents) / kick::clap::Host::maxBlockEvents + 2 : 1;
                 for( uint32_t i = 0; i < blocks; ++i ) { f.render(); f.session.service(); }
                 std::cout << "{}\n";
+            }
+            else if( line.starts_with("!restrict ") )
+            {
+                f.rpc.restrict(uint32_t(std::stoul(line.substr(10)))); // from here on an app's connection with these grants
+                std::cout << "{}\n";
+            }
+            else if( line.starts_with("!install-for-app ") )
+            {
+                // An archive installed as an app's request would be: with no grant (json_rpc.cpp refuses one from an app),
+                // unsigned code accepted: what it refuses, or {} once installed. An app's own connection takes no file path at all.
+                std::string error;
+                try { f.session.installArchive(line.substr(17), true, {}, true); } catch( const std::exception& e ) { error = e.what(); }
+                std::string quoted;
+                for( const char ch : error ) { if( ch == '"' || ch == '\\' ) quoted += '\\'; if( static_cast<unsigned char>(ch) >= 0x20 ) quoted += ch; }
+                std::cout << (error.empty() ? std::string("{}") : "{\"error\":\"" + quoted + "\"}") << '\n';
             }
             else if( line.starts_with("!poll ") )
             {

@@ -137,7 +137,7 @@ fn plugins_are_marked_by_role_off_and_failure() {
     assert_eq!(info(ui).iter().filter(|l| l.failed).map(|l| l.text.to_string()).collect::<Vec<_>>(), ["2. Rhodes"]);
     assert_eq!(message(ui), "Rhodes is silent: it crashed");
     // A refused edit is said first; the next edit that is not refused clears it and the failure shows again.
-    assert!(c.reply(Request::Edit, Err(Error { code: -32602, message: "no room".into() })));
+    assert!(c.reply(Request::Edit, Err(Error { code: -32602, message: "no room".into(), data: Default::default() })));
     assert_eq!(message(ui), "The engine refused: no room");
     c.act(Action::Move { pane: None, by: 1 });
     c.act(Action::Move { pane: None, by: 1 });
