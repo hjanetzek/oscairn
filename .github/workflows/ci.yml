@@ -182,6 +182,11 @@ jobs:
         working-directory: core/engine/rust
         run: cargo fetch --locked
 
+      - name: Clippy (core Rust workspace)
+        if: runner.os == 'Linux' && matrix.shard == 0
+        working-directory: core
+        run: cargo clippy --locked --no-deps --all-targets -p oscairn-layout -p oscairn-package -p oscairn-control -p oscairn-engine-core -p oscairn-clap-host -- -D warnings
+
       - name: Test
         run: tools/ci-ctest-shard.sh build ${{ matrix.shards }} ${{ matrix.shard }} "" tools/ci-costs/release.txt
 

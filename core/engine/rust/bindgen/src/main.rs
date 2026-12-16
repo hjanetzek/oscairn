@@ -17,7 +17,7 @@ fn main() {
             .use_core()
             .formatter(bindgen::Formatter::Rustfmt)
     };
-    let allow = "#![allow(non_camel_case_types, non_snake_case, dead_code, clippy::all, clippy::undocumented_unsafe_blocks, unpredictable_function_pointer_comparisons)]\n";
+    let allow = "#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, clippy::all, clippy::undocumented_unsafe_blocks, unpredictable_function_pointer_comparisons)]\n";
 
     let header = format!("{root}/core/engine/src/engine_core.h");
     let worker = format!("{root}/core/plugin-host/src/worker_shared.h"); // the engine-worker shared block

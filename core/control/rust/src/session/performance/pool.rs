@@ -119,7 +119,7 @@ impl Reader<'_> {
         while self.text.get(self.at).is_some_and(|c| !space(c)) {
             self.at += 1;
         }
-        (self.at > start).then(|| self.text[start..self.at].to_vec())
+        self.text.get(start..self.at).filter(|s| !s.is_empty()).map(<[u8]>::to_vec)
     }
     /// operator>>(unsigned): an optional sign and digits, a minus taken modulo 2^32; none when no digit follows or it
     /// overflows.
