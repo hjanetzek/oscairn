@@ -132,8 +132,14 @@ fn fm_page_costs() {
 
 /// The FM page on the shell through the fake engine, answered to the end: params.list, the values (`fm_n_values`), the texts.
 fn page_on_the_shell() -> Fixture {
+    page_on_the_shell_at("fm-cost", 1.)
+}
+
+/// `page_on_the_shell` at a window scale (the FANTOM's is 1.55).
+fn page_on_the_shell_at(name: &str, scale: f32) -> Fixture {
     use super::fm::{fm_n, fm_n_values, parallel};
-    let mut f = Fixture::new("fm-cost");
+    let mut f = Fixture::new(name);
+    f.screen.set_scale(scale);
     f.engine.answer(); // session.hello
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(0); // Performance: Play
@@ -222,4 +228,86 @@ fn a_burst_of_drag_events_is_one_update_a_frame() {
     assert!(frames <= 12, "{frames} frames for a burst of 60 events");
     assert!(sets <= 12, "{sets} params.set for a burst of 60 events");
     assert!(sets >= 1);
+}
+
+/// What one frame of Part Edit costs while a Performance plays (#733): the FM page in the pane at the FANTOM's 1280x720
+/// at scale 1.55, the part's level bars changing at the meters' rate, eight values changing a tick, and both. Each frame's
+/// time in the software renderer and the pixels it repainted. A level bar repaints the bars, not the pane.
+#[test]
+fn part_edit_while_playing_costs() {
+    let mut f = page_on_the_shell_at("part-edit-cost", 1.55);
+    let ui = f.screen.ui.clone_strong();
+    assert_eq!(ui.get_screen(), 7, "Part Edit");
+    assert!(ui.get_edit_column_w() > 0., "the chain column beside the page");
+    let graph = super::part::part_graph();
+    // Answers the shell's requests for up to `wait`: the meters with `peak`, the rest as an engine would at rest.
+    let answer = |f: &mut Fixture, peak: f64, wait: u64| -> bool {
+        let mut metered = false;
+        while let Some(r) = f.engine.try_request(Duration::from_millis(wait)) {
+            let result = match r["method"].as_str().unwrap_or_default() {
+                "parts.meters" => {
+                    metered = true;
+                    json!({"meters": [{"part": 10, "peak": peak, "channels": [peak, peak * 0.8]}]})
+                }
+                "graph.get" => graph.clone(),
+                "performance.info" => json!({"id": "p1", "name": "Grand", "unsaved": false}),
+                "params.text" => json!({"text": "t"}),
+                _ => json!({}),
+            };
+            f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "id": r["id"], "result": result})));
+            f.drain();
+            if metered {
+                break;
+            }
+        }
+        metered
+    };
+    for _ in 0..3 {
+        answer(&mut f, 0., 60);
+        f.screen.frame();
+    }
+    let window = f.screen.w * f.screen.h;
+    let mut worst_meter = 0;
+    for phase in ["meters", "values", "both"] {
+        let (mut ms, mut painted, mut frames, mut handled) = (vec![], 0, 0, 0.);
+        for k in 0..40 {
+            if phase != "values" {
+                slint::platform::update_timers_and_animations();
+                answer(&mut f, 0.2 + 0.6 * ((k as f64) * 0.7).sin().abs(), 80);
+            }
+            if phase != "meters" {
+                let changes: Vec<serde_json::Value> =
+                    (0..8).flat_map(|j| [1, 2].map(|node| json!({"node": node, "kind": "value", "param": 101 + j, "value": 40. + ((k * 7 + j) % 50) as f64}))).collect();
+                f.engine.send(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "params.changed", "params": {"changes": changes}})));
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(2));
+                    let t = Instant::now();
+                    f.drain();
+                    handled += t.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            let t = Instant::now();
+            if f.screen.frame().is_some() {
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                painted += f.screen.painted;
+                frames += 1;
+                if phase == "meters" {
+                    worst_meter = worst_meter.max(f.screen.painted);
+                }
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let at = |q: f64| ms.get(((ms.len() as f64 - 1.) * q) as usize).copied().unwrap_or(0.);
+        println!(
+            "part edit, {phase}: {frames} frames, ms p50 {:.2} p90 {:.2} max {:.2}, {} px repainted a frame of {window}; the shell's handling {:.2} ms a tick",
+            at(0.5),
+            at(0.9),
+            at(1.),
+            painted / frames.max(1),
+            handled / 40.
+        );
+    }
+    // A meter tick repaints the level bars (thin, at the foot of each tile carrying the part's sound), not the column
+    // made anew (85 kpx here before #733; on the unit the whole page with it, 60 ms a frame while chords played).
+    assert!(worst_meter < window / 20, "a meter tick repainted {worst_meter} px of {window}");
 }

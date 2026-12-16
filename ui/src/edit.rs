@@ -344,9 +344,23 @@ impl Column {
             branch: t.branch.as_str().into(),
             peaks: ModelRc::new(VecModel::from(self.bars(t))),
         }).collect();
+        // Tiles as they were but for their level bars: the bars' values written into their own rows, so a meter tick
+        // repaints the bars and not the column (#733).
         let model = state.get_tiles();
-        let same = model.row_count() == rows.len() && rows.iter().enumerate().all(|(i, r)| model.row_data(i).as_ref() == Some(r));
-        if !same {
+        let bars_only = model.row_count() == rows.len()
+            && rows.iter().enumerate().all(|(i, r)| {
+                model.row_data(i).is_some_and(|old| old.peaks.row_count() == r.peaks.row_count() && EditTile { peaks: old.peaks.clone(), ..r.clone() } == old)
+            });
+        if bars_only {
+            for (i, r) in rows.iter().enumerate() {
+                let old = model.row_data(i).map(|t| t.peaks).unwrap_or_default();
+                for (k, peak) in r.peaks.iter().enumerate() {
+                    if old.row_data(k) != Some(peak) {
+                        old.set_row_data(k, peak);
+                    }
+                }
+            }
+        } else {
             state.set_tiles(ModelRc::new(VecModel::from(rows)));
         }
         state.set_chosen(self.at as i32);
