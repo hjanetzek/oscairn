@@ -264,7 +264,11 @@ Layout format version 2 adds one element (version 1 files still read, unchanged)
 ```
 
 - `parameters` are ordinary parameter references, resolved and checked as now, `{i}` included inside a table
-  or detail; at most 64.
+  or detail; at most 128 (64 until #716: FM's envelopes with their scaling bind 72).
+- `selection` (optional, #716) names a `selection` element (or a table) of the page, whose choice the widget shares:
+  a `selection` (`id`, `count` from 1 to 64, `label`) is drawn by the host once, as a row of numbered buttons the
+  cursor reaches and a press then the dial, or a touch, chooses on, and is no parameter (not saved, not automated, played by no screen
+  knob). A `detail` from it shows the chosen entry's controls, which the knobs under the screen play first.
 - `fallback` is any vocabulary element (or a `label`): it is drawn where widgets are compiled out, where the
   host does not support `api`, where the file fails to compile or breaks its limits at run time. Required, so
   a widget never leaves a hole.
@@ -288,6 +292,7 @@ import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
 | `waiting` | `[float]` | where a physical control that has not picked the value up sits, or -1 (the hollow handle, [layout-file.md](../layout-file.md#a-physical-control-waiting-to-take-over)) |
 | `data` | `[[float]]` | each `data` feed's latest numbers ([below](#data-from-the-plugin)) |
 | `focused` | `int` | the focus stop the cursor is on, or -1 |
+| `selected` | `int` | the entry chosen of the selection the widget shares, from 0, or -1 (#716) |
 | `width`, `height` | `length` | the rectangle the host gives it; a widget is responsive within it |
 
 `Theme` is a global the library exports and the host keeps current: the tab family's and the grid's colors
@@ -302,6 +307,7 @@ device's density without work.
 | `set(index, value)` | sets bound parameter `index` to the normalized `value`, through the same path a tile's drag uses (live gains, undo, automation) |
 | `begin(index)`, `end(index)` | the parameter's gesture begin and end (`CLAP_EVENT_PARAM_GESTURE_BEGIN/END`) |
 | `select(stop)` | moves the cursor to a focus stop (a touch on a handle) |
+| `choose(entry)` | chooses an entry of the shared selection for the whole page (#716); taken only in answer to the person, as `set` is |
 
 **Focus stops.** `out property <[Stop]> stops` lists where the cursor can rest: each a rectangle in fractions of the
 widget's width and height (0 to 1, so it holds at every size), a label (for the top bar and for accessibility), and what turning a knob on it does: `value`

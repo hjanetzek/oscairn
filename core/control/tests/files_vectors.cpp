@@ -796,10 +796,10 @@ namespace
         const auto widget = [&](const std::string& fields) { return R"({"element":"widget",)" + fields + "}"; };
         const std::string base = R"("source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback;
         std::string many = R"("parameters":[)";
-        for(int i = 0; i < 65; ++i) many += (i ? "," : "") + std::string(R"({"id":1})");
+        for(int i = 0; i < 129; ++i) many += (i ? "," : "") + std::string(R"({"id":1})");
         many += "]";
         std::string most = R"("parameters":[)";
-        for(int i = 0; i < 64; ++i) most += (i ? "," : "") + std::string(R"({"id":1})");
+        for(int i = 0; i < 128; ++i) most += (i ? "," : "") + std::string(R"({"id":1})");
         most += "]";
         std::vector<std::string> out;
         out.push_back(file("2", widget(base)));
@@ -838,6 +838,45 @@ namespace
                                     std::string(R"({"element":"knob","parameter":{"id":1},"look":1})"), std::string(R"({"parameter":{"id":1}})"),
                                     std::string(R"({"element":5})"), std::string("5"), std::string("null"), std::string("[]")})
             out.push_back(file("2", widget(head + R"(,"fallback":)" + f)));
+        return out;
+    }
+    // The selection element and a widget sharing it (RFC 0051, #716), against the set "check": a selection of the
+    // operators with its place, a widget, a detail and a rule naming it.
+    std::string selectionLayout()
+    {
+        return R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"s","elements":[)"
+               R"({"element":"selection","id":"op","count":2,"label":"Operator","place":{"x":0,"y":0,"w":6,"h":1}},)"
+               R"({"element":"widget","source":"widgets/ops.slint","component":"Ops","api":1,"selection":"op",)"
+               R"("parameters":[{"module":"OP1","field":"operatorLevel","index":1},{"module":"OP2","field":"operatorLevel","index":2}],)"
+               R"("fallback":{"element":"knob","parameter":{"id":2}},"place":{"x":0,"y":1,"w":6,"h":4}},)"
+               R"({"element":"detail","from":"op","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]},)"
+               R"({"element":"knob","parameter":{"id":1},"visible":{"table":"op","rows":[2]}})"
+               R"(]}]})";
+    }
+    // Each rule of the selection broken, and its edges.
+    std::vector<std::string> selectionCases()
+    {
+        const auto file = [](const std::string& version, const std::string& elements) {
+            return R"({"format":"oscairn.layout","version":)" + version + R"(,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"s","elements":[)" + elements + "]}]}";
+        };
+        const std::string widget = R"({"element":"widget","source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},"fallback":{"element":"knob","parameter":{"id":1}})";
+        std::vector<std::string> out;
+        for(const std::string& count : {std::string("1"), std::string("64"), std::string("0"), std::string("65"), std::string("-1"), std::string("1.5"), std::string("\"2\""), std::string("null")})
+            out.push_back(file("2", R"({"element":"selection","id":"op","count":)" + count + "}"));
+        out.push_back(file("1", R"({"element":"selection","id":"op","count":2})"));
+        out.push_back(file("2", R"({"element":"selection","count":2})"));
+        out.push_back(file("2", R"({"element":"selection","id":5,"count":2})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op"})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2,"rows":2})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"table","id":"op","rows":2,"columns":[]})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"selection","id":"op","count":3})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"detail","from":"op","elements":[{"element":"selection","id":"in","count":2}]})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"knob","parameter":{"id":1},"visible":{"table":"op","rows":[3]}})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"detail","from":"op","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]})"));
+        out.push_back(file("2", R"({"element":"selection","id":"op","count":3},{"element":"detail","from":"op","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"attack","index":"{i}"}}]})"));
+        for(const std::string& name : {std::string(R"("op")"), std::string(R"("t")"), std::string(R"("none")"), std::string("5"), std::string(R"("")")})
+            out.push_back(file("2", R"({"element":"selection","id":"op","count":2},{"element":"table","id":"t","rows":1,"columns":[{"parameter":{"id":2}}]},)" + widget + R"(,"selection":)" + name + "}"));
+        out.push_back(file("2", widget + R"(,"selection":"op"},{"element":"selection","id":"op","count":2})"));
         return out;
     }
     int64_t stampOf(const fs::path& f)
@@ -2170,6 +2209,9 @@ namespace
         // The widget element (#625), after them.
         all("layout", "check", "layout-widget", widgetLayout());
         for(auto& text : widgetCases()) out.push_back({"layout", "check", std::move(text)});
+        // The selection (#716), after them.
+        all("layout", "check", "layout-selection", selectionLayout());
+        for(auto& text : selectionCases()) out.push_back({"layout", "check", std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());

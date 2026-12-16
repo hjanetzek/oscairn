@@ -1,0 +1,46 @@
+// Two widgets sharing a selection (#716), the first: one bar per operator's level, the chosen operator outlined. A
+// touch on a bar chooses it; a press on a bar's stop chooses it, so the dial reaches the choice.
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+export component Ops inherits OscairnWidget {
+    in property <[float]> values;
+    in property <int> focused: -1;
+    in property <int> selected: -1;
+    out property <[Stop]> stops: [
+        { x: 0, y: 0, w: 0.25, h: 1, label: "Level 1", kind: "value", index: 0 },
+        { x: 0.25, y: 0, w: 0.25, h: 1, label: "Level 2", kind: "value", index: 1 },
+        { x: 0.5, y: 0, w: 0.25, h: 1, label: "Level 3", kind: "value", index: 2 },
+        { x: 0.75, y: 0, w: 0.25, h: 1, label: "Level 4", kind: "value", index: 3 },
+    ];
+    callback choose(int);
+    callback select(int);
+    callback activate(int);
+    activate(stop) => { root.choose(stop); }
+    property <length> cell: root.width / 4;
+    for v[i] in root.values: Rectangle {
+        x: i * root.cell + Theme.gap;
+        y: Theme.gap;
+        width: root.cell - 2 * Theme.gap;
+        height: root.height - 2 * Theme.gap;
+        background: Theme.surface;
+        border-radius: Theme.radius;
+        // The chosen one is outlined as well as colored: meaning not carried by color alone.
+        border-width: i == root.selected ? 3px : 0px;
+        border-color: Theme.ink;
+        Rectangle {
+            y: parent.height * (1 - v);
+            height: parent.height * v;
+            background: i == root.selected ? Theme.operators[i] : Theme.muted;
+            border-radius: Theme.radius;
+        }
+        Text { y: Theme.pad; text: i + 1; color: Theme.ink; font-size: Theme.body; }
+        // Chosen as the touch lands (the host takes `choose` only while one of the widget's touch areas is pressed).
+        TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.choose(i);
+                    root.select(i);
+                }
+            }
+        }
+    }
+}

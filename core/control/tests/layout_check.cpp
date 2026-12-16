@@ -267,6 +267,35 @@ int main()
         expect(v1 + R"("pages":[{"id":"a","pages":[)" + leaf("b") + "]}]}", "v1p.json", "/pages/0/pages needs format version 2");
         check(layoutError(v1 + R"("pages":[)" + leaf("a") + "]}", "v1.json", ps).empty(), "a version 1 file of elements passes");
     }
+    // A shared selection and a widget's 128 parameters (RFC 0051, #716): a selection of the operators that a widget, a
+    // detail and a rule share passes; each rule broken is refused by name; a widget binds 128 parameters, not 129.
+    {
+        const std::string head = R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"s","elements":[)";
+        const std::string tail = "]}]}";
+        const std::string sel = R"({"element":"selection","id":"op","count":2,"label":"Operator"})";
+        const auto widget = [](const std::string& fields) {
+            return R"({"element":"widget","source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},"fallback":{"element":"knob","parameter":)" +
+                   ref("Master", "", "0") + "}" + fields + "}";
+        };
+        const std::string detail = R"({"element":"detail","from":"op","elements":[{"element":"knob","parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]})";
+        const std::string rule = R"({"element":"knob","parameter":)" + ref("Master", "", "0") + R"(,"visible":{"table":"op","rows":[2]}})";
+        const std::string e = layoutError(head + sel + "," + widget(R"(,"selection":"op")") + "," + detail + "," + rule + tail, "sel.json", ps);
+        check(e.empty(), "a selection a widget, a detail and a rule share passes" + (e.empty() ? "" : ": " + e));
+        expect(head + widget(R"(,"selection":"ops")") + "," + sel + tail, "sw.json", "/selection points to no selection or table on the page: \"ops\"");
+        expect(head + R"({"element":"selection","id":"op","count":65})" + tail, "sc.json", "\"count\" is not a whole number from 1 to 64");
+        expect(head + R"({"element":"selection","id":"op"})" + tail, "sn.json", "needs a \"count\"");
+        expect(head + sel + R"(,{"element":"detail","from":"op","elements":[{"element":"selection","id":"in","count":2}]})" + tail, "sd.json", "is a selection inside a detail");
+        expect(head + sel + "," + sel + tail, "s2.json", "uses id \"op\" twice");
+        expect(R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"s","elements":[)" + sel + tail, "s1.json",
+               "is a selection, which needs format version 2");
+        const auto bound = [&](int n) {
+            std::string list = R"(,"parameters":[)";
+            for(int i = 0; i < n; ++i) list += (i ? "," : "") + ref("Master", "", "0");
+            return head + widget(list + "]") + tail;
+        };
+        check(layoutError(bound(128), "p128.json", ps).empty(), "a widget binds 128 parameters");
+        expect(bound(129), "p129.json", "/parameters binds more than 128 parameters");
+    }
     // Not JSON at all.
     check(layoutError("not json", "x.json", ps).find("not valid JSON") != std::string::npos, "a file that is not JSON is refused");
 

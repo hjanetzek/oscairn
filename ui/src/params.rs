@@ -220,7 +220,11 @@ pub struct Screen {
     ui: slint::Weak<Shell>,
     node: u64,
     name: String,
+    /// The plugin's parameters, then the host's own of the layout drawn: one for each of its `selection` elements
+    /// (#716), which only this page reads and sets.
     params: Vec<Param>,
+    /// How many of `params` are the plugin's.
+    own: usize,
     /// The pages and their tabs, from the module paths or the plugin's declaration (src/tabs.rs).
     model: Model,
     /// What the page keys step through: a page, or a tab of one.
@@ -377,7 +381,7 @@ impl Screen {
     pub fn local(&mut self, list: &Value, values: &[(u32, f64)], texts: HashMap<(u32, u64), String>, edited: std::collections::HashSet<u32>, message: &str) {
         self.message = message.to_string();
         self.edited = edited;
-        if editor_parameters(grid::parse(list)) != self.params {
+        if editor_parameters(grid::parse(list)) != self.params[..self.own] {
             let entry = self.entry;
             self.listed(list);
             self.out.clear();
@@ -404,6 +408,7 @@ impl Screen {
             node: 0,
             name: String::new(),
             params: vec![],
+            own: 0,
             model: Model::default(),
             entries: vec![],
             entry: 0,
@@ -566,7 +571,8 @@ impl Screen {
         let widgets = self.page_widgets().to_vec();
         for (w, widget) in widgets.iter().enumerate() {
             if let (Some((key, folder)), Some(r)) = (self.waits.get(w).cloned().flatten(), self.laid.widgets.get(w)) {
-                crate::widgets::want(&ui, key, folder, (r.w, r.h), widget.params.len());
+                let choices = widget.selection.as_deref().and_then(|id| self.entries_of(id)).unwrap_or(0) as usize;
+                crate::widgets::want(&ui, key, folder, (r.w, r.h), widget.params.len(), choices);
             }
         }
         let places: Vec<crate::WidgetPlace> = self
@@ -583,9 +589,45 @@ impl Screen {
         }
     }
 
-    /// The selected row (from 1) of a table of the layout.
+    /// The selected row (from 1) of a table of the layout, or the entry of a selection.
     fn selected_row(&self, table: &str) -> u64 {
         self.selected.get(table).copied().unwrap_or(1)
+    }
+
+    /// The layout's selection a parameter of the host's own stands for (#716).
+    fn selection_of(&self, id: u32) -> Option<&plugin_layout::Selection> {
+        let k = self.params.get(self.own..)?.iter().position(|p| p.id == id)?;
+        self.layouts.get(self.picked?)?.selections.get(k)
+    }
+
+    /// Whether a parameter is the host's own (a selection's), which the engine never hears of.
+    fn host_param(&self, id: u32) -> bool {
+        self.params.get(self.own..).is_some_and(|ps| ps.iter().any(|p| p.id == id))
+    }
+
+    /// A selection (or a table) set to its entry `row` (from 1; one it does not have is dropped): the page laid out again
+    /// for what follows it, the cursor and an edit staying on the tile they were on.
+    fn choose_entry(&mut self, id: &str, row: u64) {
+        let Some(count) = self.entries_of(id) else { return };
+        if !(1..=count).contains(&row) || self.selected_row(id) == row {
+            return;
+        }
+        let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
+        self.selected.insert(id.to_owned(), row);
+        let old = self.cursor;
+        self.relayout();
+        self.cursor = at.and_then(|at| self.laid.tiles.iter().position(|t| (t.param, t.stop) == at));
+        self.edit = match self.edit {
+            Edit::Value(e, part) if Some(e) == old => self.cursor.map_or(Edit::None, |c| Edit::Value(c, part)),
+            Edit::List(e) if Some(e) == old => self.cursor.map_or(Edit::None, Edit::List),
+            edit => edit,
+        };
+    }
+
+    /// How many entries a selection of the layout drawn has, or rows a table, by its id.
+    fn entries_of(&self, id: &str) -> Option<u64> {
+        let l = self.layouts.get(self.picked?)?;
+        l.selections.iter().find(|s| s.id == id).map(|s| s.count).or_else(|| l.pages.iter().flat_map(|p| &p.items).filter_map(|i| i.table.as_ref()).filter(|(t, _)| t == id).map(|(_, r)| *r).max())
     }
 
     /// The table row the cursor is on, with its table: the row selected follows the cursor onto a table's tile, and stays
@@ -621,6 +663,16 @@ impl Screen {
         }
         self.picked = pick;
         self.ranges.clear();
+        // The layout's selections, each a parameter of the host's own after the plugin's (`Layout::selections`), with an
+        // id no parameter of the plugin has.
+        self.params.truncate(self.own);
+        let selections = pick.map_or(vec![], |k| self.layouts[k].selections.clone());
+        let used: Vec<u32> = self.params.iter().map(|p| p.id).collect();
+        let mut free = (0..u32::MAX).rev().filter(move |id| !used.contains(id));
+        for s in selections {
+            let Some(id) = free.next() else { break };
+            self.params.push(Param { id, name: s.name, min: 1., max: s.count as f64, default: 1., stepped: true, widget: "buttons".into(), ..Param::default() });
+        }
         if let Some(k) = pick {
             for item in self.layouts[k].pages.iter().flat_map(|p| &p.items) {
                 if let Some(high) = item.high {
@@ -1013,7 +1065,8 @@ impl Screen {
         }
         let detail = self.laid.detail.as_ref().map_or(0, |d| d.tiles);
         // A button is pressed, not turned: no knob plays it.
-        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).filter(|t| t.control != Control::Button).map(|t| t.param).collect();
+        // A selection is the host's own (no screen knob plays it: the engine does not know it).
+        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).filter(|t| t.control != Control::Button && t.param < self.own).map(|t| t.param).collect();
         by_priority(&self.params, &mut shown);
         // A layout's selected table row and its detail come first, so the knobs play the row in view.
         if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
@@ -1089,7 +1142,8 @@ impl Screen {
     fn ask_values(&mut self) {
         let mut ids: Vec<u32> = Vec::new();
         for (_, members) in self.groups() {
-            for i in members {
+            let own = self.own;
+            for i in members.into_iter().filter(|&i| i < own) {
                 let p = self.params[i].clone();
                 // A layout range's high end is no group member: its value and texts are asked here too.
                 let high = self.high(&p).cloned();
@@ -1124,7 +1178,7 @@ impl Screen {
     pub fn values_again(&mut self) {
         // Every parameter of the plugin, not only those with a tile: a view (an envelope, an operator table) holds the rest.
         // (The engine takes 128 values to a request: `limits.parameterChanges`.)
-        let values: Vec<Value> = self.params.iter().map(|p| json!({"node": self.node, "param": p.id})).collect();
+        let values: Vec<Value> = self.params[..self.own].iter().map(|p| json!({"node": self.node, "param": p.id})).collect();
         for chunk in values.chunks(128) {
             self.out.push((Request::Values, "params.get", json!({"values": chunk})));
         }
@@ -1139,6 +1193,7 @@ impl Screen {
     /// params.list's answer: the pages, and the values of the first.
     fn listed(&mut self, list: &Value) {
         self.params = editor_parameters(grid::parse(list));
+        self.own = self.params.len();
         if self.shared {
             for p in self.params.iter_mut().filter(|p| p.role == "outputBus") {
                 p.flags |= grid::FLAG_READONLY;
@@ -1211,6 +1266,9 @@ impl Screen {
     }
 
     fn ask_text(&mut self, param: u32, value: f64) {
+        if self.host_param(param) {
+            return;
+        }
         let key = (param, value.to_bits());
         let request = Request::Text(param, value.to_bits());
         if !self.texts.contains_key(&key) && !self.out.iter().chain(&self.backlog).any(|o| o.0 == request) {
@@ -1245,10 +1303,16 @@ impl Screen {
     }
 
     fn value(&self, p: &Param) -> f64 {
+        if let Some(s) = self.selection_of(p.id) {
+            return self.selected_row(&s.id) as f64;
+        }
         self.values.get(&p.id).copied().unwrap_or_else(|| default_of(p))
     }
 
     fn value_text(&self, p: &Param) -> String {
+        if let Some(s) = self.selection_of(p.id) {
+            return self.selected_row(&s.id).to_string();
+        }
         match self.values.get(&p.id) {
             Some(v) => self.texts.get(&(p.id, v.to_bits())).cloned().unwrap_or_else(|| tidy(*v)),
             None => String::new(),
@@ -1373,7 +1437,7 @@ impl Screen {
             op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
             // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
             // values have no plugin default to differ from: it says which differ from their reference (#531).
-            default: if t.control == Control::Stop {
+            default: if t.control == Control::Stop || t.param >= self.own {
                 false
             } else if self.local { self.edited.contains(&p.id) } else { differs_from_default(p, v) || (t.control == Control::Range && self.high(p).is_some_and(|h| differs_from_default(h, self.value(h)))) },
             // A physical control waiting to pick this parameter up: where it sits, on the value's scale.
@@ -1639,6 +1703,11 @@ impl Screen {
                         self.out.push((Request::Gesture, "params.gesture", json!({"node": self.node, "param": id, "begin": false})));
                     }
                 }
+                Event::Choose(k) => {
+                    if let Some(id) = self.page_widgets().get(w).and_then(|x| x.selection.clone()) {
+                        self.choose_entry(&id, k as u64 + 1);
+                    }
+                }
                 Event::Select(k) => {
                     if let Some(c) = self.laid.tiles.iter().position(|t| t.stop == Some((w, k))) {
                         self.end_gestures();
@@ -1664,12 +1733,14 @@ impl Screen {
             let steps: Vec<i32> = ps.iter().map(|p| if p.stepped { p.values() as i32 } else { 0 }).collect();
             let waiting: Vec<f64> = ps.iter().map(|p| self.waiting.iter().find(|x| x.0 == self.node && x.1 == p.id).map_or(-1., |x| x.2)).collect();
             let focused = self.cursor.and_then(|c| self.laid.tiles.get(c)?.stop).filter(|s| s.0 == w).map_or(-1, |s| s.1 as i32);
-            live.update(&values, &texts, &steps, &waiting, focused);
+            // The entry of the selection it shares, from 0 (-1: it shares none).
+            let selected = widget.selection.as_deref().map_or(-1, |id| self.selected_row(id) as i32 - 1);
+            live.update(&values, &texts, &steps, &waiting, focused, selected);
         }
     }
 
     fn begin(&mut self, id: u32) {
-        if !self.gestures.contains(&id) {
+        if !self.gestures.contains(&id) && !self.host_param(id) {
             self.gestures.push(id);
             self.out.push((Request::Gesture, "params.gesture", json!({"node": self.node, "param": id, "begin": true})));
         }
@@ -1683,6 +1754,11 @@ impl Screen {
     }
 
     fn set(&mut self, p: &Param, to: f64) {
+        // A selection is the page's own: chosen here, never sent.
+        if let Some(id) = self.selection_of(p.id).map(|s| s.id.clone()) {
+            self.choose_entry(&id, to.round().max(1.) as u64);
+            return;
+        }
         self.values.insert(p.id, to);
         self.message.clear();
         self.out.push((Request::Set, "params.set", json!({"values": [{"node": self.node, "param": p.id, "value": to}]})));
