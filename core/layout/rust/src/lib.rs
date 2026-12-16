@@ -729,6 +729,27 @@ pub fn check(text: &[u8], file: &str, ps: &[Param]) -> Result<(), String> {
     checked(text, file, ps).map(|_| ())
 }
 
+/// The first object in `v` (in document order, an object before what it holds) with a key given twice: its path and
+/// the key. layout.cpp's `twice` is the same walk.
+fn twice(v: &Value, path: String) -> Option<(String, String)> {
+    match v {
+        Value::Object(members) => {
+            if let Some((k, _)) = members.iter().enumerate().find(|(i, (k, _))| members[..*i].iter().any(|(e, _)| e == k)).map(|(_, m)| m) {
+                return Some((path, k.clone()));
+            }
+            members.iter().find_map(|(k, x)| twice(x, format!("{path}/{k}")))
+        }
+        Value::Array(items) => items.iter().enumerate().find_map(|(i, x)| twice(x, format!("{path}/{i}"))),
+        _ => None,
+    }
+}
+
+/// Whether a JSON text gives a key twice in any object, and where (`<path> has "<key>" twice`): the widget check reads
+/// layouts with another JSON reader, and refuses such a file as the check does.
+pub fn key_twice(text: &[u8]) -> Option<String> {
+    json::parse(text).and_then(|v| twice(&v, String::new())).map(|(path, key)| format!("{path} has \"{key}\" twice"))
+}
+
 /// The document `check` passed, and its grid.
 fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
     let fail = |path: &str, what: &str| problem(file, path, what);
@@ -738,6 +759,11 @@ fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
     let root = json::parse(text).ok_or_else(|| fail("", "is not valid JSON"))?;
     if !matches!(root, Value::Object(_)) {
         return Err(fail("", "is not a JSON object"));
+    }
+    // A key given twice is refused: readers that take the first and readers that take the last would see different
+    // files (the widget check and the shell, #722).
+    if let Some((path, key)) = twice(&root, String::new()) {
+        return Err(fail(&path, &format!("has \"{key}\" twice")));
     }
     only_keys(&root, &["format", "version", "screen", "name", "logo", "palette", "tabs", "pages"], file, "")?;
     if string_member(&root, "format", file, "")? != "oscairn.layout" {

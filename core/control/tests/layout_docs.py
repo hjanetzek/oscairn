@@ -83,6 +83,17 @@ assert refused({**base, 'version': 3, 'pages': [leaf]}), 'version 3 is refused'
 # check's own widget cases (core/control/tests/files_vectors.cpp widgetLayout and widgetCases, whose answers files.txt
 # records and oscairn_layout gives again, core/control/rust/tests/files_vectors.rs), but for what only the check can
 # know (a reference resolving, {i} bound, a place fitting the grid, a whole-number parameter).
+class KeyTwice(ValueError):
+    pass
+
+
+def once(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise KeyTwice()
+    return dict(pairs)
+
+
 needs_parameters = ('resolves to no parameter', 'uses {i}', "does not fit the screen's grid", 'needs a whole-number parameter', 'matches ')
 compared = 0
 for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='utf-8').splitlines():
@@ -93,11 +104,13 @@ for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='
     if any(n in case.get('out', '') for n in needs_parameters):
         continue
     try:
-        layout = json.loads(text)
+        layout = json.loads(text, object_pairs_hook=once)
+    except KeyTwice:
+        layout = None  # refused as the check refuses it (#722): a schema validator reads one value of a key given twice
     except ValueError:
         continue
     check_refuses = case.get('out', '') != '' if case.get('op') else False
-    schema_refuses = bool(refused(layout))
+    schema_refuses = layout is None or bool(refused(layout))
     assert schema_refuses == check_refuses, f'the schema {"refuses" if schema_refuses else "accepts"} what the check ' \
         f'{"refuses" if check_refuses else "accepts"} ({case.get("out")!r}): {text[:300]} {refused(layout)[:2]}'
     compared += 1

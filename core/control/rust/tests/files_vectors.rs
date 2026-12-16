@@ -1714,11 +1714,10 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     let (twice, refused_now, drawn_now, drawn_failures) = layouts_drawn(file.parent().unwrap(), &layouts, &sets);
     assert!(drawn_failures.is_empty(), "{} layouts draw otherwise than before:\n{}", drawn_failures.len(), drawn_failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
     // The listed differences of what the UI draws (each kind in the pull request, #23): the check refuses what the old
-    // reader drew (a field the format does not define, a value of the wrong type, a row a table lacks); the check passes
-    // what it refused (an empty page, a detail before its table, 1.0, 1e0, -0, "", " 0" read as whole numbers, a key
-    // twice whose last value named nothing, a version 2 file since version 2 came in, #623); a key twice where both draw,
-    // the first value counting now.
-    assert_eq!((twice, refused_now, drawn_now), (24, 742, 22), "the layouts drawn otherwise, by kind");
+    // reader drew (a field the format does not define, a value of the wrong type, a row a table lacks, a key given twice
+    // since #722); the check passes what it refused (an empty page, a detail before its table, 1.0, 1e0, -0, "", " 0"
+    // read as whole numbers, a version 2 file since version 2 came in, #623).
+    assert_eq!((twice, refused_now, drawn_now), (0, 782, 20), "the layouts drawn otherwise, by kind");
     assert_eq!(split, 4, "the names the C++ splits");
     assert_eq!(small_order, 6, "the signatures by a small-order key the C++ takes");
     assert_eq!(not_utf8_rows, 1, "the index rows not UTF-8 the C++ takes");

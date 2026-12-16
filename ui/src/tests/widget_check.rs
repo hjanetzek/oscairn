@@ -221,3 +221,17 @@ fn the_widgets_guide_matches_the_widget_contract() {
     let example = std::fs::read_to_string(root.join("sdk/rust/examples/sine/Layouts/widgets/envelope.slint")).unwrap();
     assert!(guide.contains(&format!("```slint\n{example}```")), "the guide's example is the SDK's envelope.slint");
 }
+
+/// A layout that gives a key twice is refused by the widget check as the layout check refuses it: no reader takes
+/// another widget than the one checked (serde_json takes the last of a key, the shell's reader the first, #722).
+#[test]
+fn the_check_refuses_a_key_given_twice() {
+    let dir = scratch("twice");
+    std::fs::write(dir.join("widgets/ok.slint"), format!("{HEAD}export component W inherits OscairnWidget {{ }}\n")).unwrap();
+    let file = layout(&dir, &[("ok.slint", "W")]);
+    let text = std::fs::read_to_string(&file).unwrap().replace("\"source\":", "\"source\":\"widgets/evil.slint\",\"source\":");
+    std::fs::write(&file, text).unwrap();
+    let (passed, lines) = widgets::check_layout(&file);
+    assert!(!passed && lines == ["FAIL: widgets of check.json: the layout cannot be read: /pages/0/elements/0 has \"source\" twice"], "{lines:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

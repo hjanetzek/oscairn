@@ -1489,7 +1489,8 @@ pub fn check_installed(data: &Path, program: &Path) -> Vec<String> {
 
 /// One layout file's widgets checked, unless each has its verdict: what was refused, and whether a verdict was added.
 fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path, program: &Path) -> (Vec<String>, bool) {
-    let Some(doc) = std::fs::read(layout).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false) };
+    // A file with a key twice is refused by the layout check, so the shell never draws it: nothing to check.
+    let Some(doc) = std::fs::read(layout).ok().filter(|b| oscairn_layout::key_twice(b).is_none()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false) };
     let mut found = vec![];
     find_widgets(&doc, String::new(), &mut found);
     let widgets: Vec<(String, String, String, Option<Key>)> = found
@@ -1607,7 +1608,12 @@ pub fn check_layout(layout: &Path) -> (bool, Vec<String>) {
     let _ = slint::platform::set_platform(Box::new(Checking)); // the tests have set theirs
     let mut lines = vec![];
     let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let doc: serde_json::Value = match std::fs::read(layout).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+    // A key given twice is refused, as the layout check refuses it: serde_json takes the last, the shell the first.
+    let read = std::fs::read(layout).map_err(|e| e.to_string()).and_then(|b| match oscairn_layout::key_twice(&b) {
+        Some(twice) => Err(twice),
+        None => Ok(b),
+    });
+    let doc: serde_json::Value = match read.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
         Ok(d) => d,
         Err(e) => return (false, vec![format!("FAIL: widgets of {name}: the layout cannot be read: {e}")]),
     };
