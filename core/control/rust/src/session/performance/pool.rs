@@ -57,6 +57,7 @@ pub(super) fn load(h: &Instance, directory: &str) -> Result<(), Failure> {
         return Err(bad("Invalid instrument pool snapshot"));
     }
     let mut used = [false; SLOTS];
+    let mut loaded = false;
     for (i, slot) in used.iter_mut().enumerate() {
         match r.unsigned() {
             Some(0) => continue,
@@ -67,10 +68,11 @@ pub(super) fn load(h: &Instance, directory: &str) -> Result<(), Failure> {
             Some(name) if name.len() <= 63 && !name.contains(&0) => *slot = true,
             _ => return Err(bad("Invalid pool sound name")),
         }
-        // Each slot's instance is loaded as it is read, the pool's own taking the first.
-        if i == 0 {
-            h.load_snapshot(&Path::new(directory).join("0").to_string_lossy())?;
+        // Each slot's instance is loaded as it is read, the pool's own taking the first used slot's.
+        if !loaded {
+            h.load_snapshot(&Path::new(directory).join(i.to_string()).to_string_lossy())?;
             h.service();
+            loaded = true;
         }
     }
     if !used[0] {
@@ -176,7 +178,55 @@ impl Reader<'_> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::Reader;
+    use super::{load, pooled, save, Reader};
+    use oscairn_clap_host::Instance;
+
+    // The refusals no transcript can reach (`! replace` takes no spaces or line ends), each as loadSnapshot refuses it,
+    // and the pool with sounds beside its default, which the C++ opens and the Rust refuses. OSCAIRN_TEST_INSTRUMENT: a
+    // plain instrument (the sample fixture, which ctest's control-rust gives where it is built).
+    #[test]
+    fn damaged_and_unheld_pools_are_refused() -> Result<(), String> {
+        let Some(path) = std::env::var("OSCAIRN_TEST_INSTRUMENT").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_INSTRUMENT not set: skipped");
+            return Ok(());
+        };
+        let h = Instance::load(&path, "", 48000.0, 256, false, 0).map_err(|f| f.message)?;
+        assert!(pooled(&h), "a plain instrument");
+        let root = std::env::temp_dir().join(format!("oscairn-pool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saved = root.join("saved");
+        save(&h, &saved.to_string_lossy()).map_err(|f| f.message)?;
+        let text = std::fs::read_to_string(saved.join("snapshot")).map_err(|e| e.to_string())?;
+        assert_eq!(text, format!("pool 1\n1 \"Default\"\n{}{}\n", "0\n".repeat(7), "0 ".repeat(16)));
+        load(&h, &saved.to_string_lossy()).map_err(|f| f.message)?;
+        let selection = |s: &str| format!("pool 1\n1 \"Default\"\n{}{s}\n", "0\n".repeat(7));
+        let second = format!("pool 1\n1 \"Default\"\n1 \"Other\"\n{}{}\n", "0\n".repeat(6), "0 ".repeat(16));
+        let cases = [
+            ("trailing", format!("{text}x"), "Trailing pool data"),
+            ("short", selection(&"0 ".repeat(15)), "Invalid pool selection"),
+            ("past the slots", selection(&format!("{}9", "0 ".repeat(15))), "Invalid pool selection"),
+            ("an empty slot", selection(&format!("{}1", "0 ".repeat(15))), "Invalid pool selection"),
+            ("no default", format!("pool 1\n0\n1 \"Other\"\n{}{}\n", "0\n".repeat(6), "1 ".repeat(16)), "Missing default pool sound"),
+            ("a sound beside", second.clone(), "an instrument pool with sounds prepared beside its own: not in the Rust control layer yet"),
+            (
+                "selected beside",
+                selection(&format!("{}0", "0 ".repeat(15))).replacen("0\n", "1 \"Other\"\n", 1).replace(" 0\n", " 1\n"),
+                "an instrument pool with sounds prepared beside its own: not in the Rust control layer yet",
+            ),
+        ];
+        for (what, snapshot, refusal) in cases {
+            let at = root.join(what);
+            std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+            for slot in ["0", "1"] {
+                let _ = std::process::Command::new("cp").arg("-R").arg(saved.join("0")).arg(at.join(slot)).status();
+            }
+            std::fs::write(at.join("snapshot"), &snapshot).map_err(|e| e.to_string())?;
+            let refused = load(&h, &at.to_string_lossy()).err().map(|f| f.message);
+            assert_eq!(refused.as_deref(), Some(refusal), "{what}: {snapshot:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 
     // The istream reads the pool's snapshot as loadSnapshot does: numbers glued to what follows, a minus wrapped, a
     // quoted name's escapes, an unquoted name as a word, and an unterminated quote read as nothing.
