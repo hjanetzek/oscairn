@@ -128,6 +128,24 @@ pub struct Changes {
 /// A parameter as params.list describes it (control.h's ParamInfo).
 pub type ParamInfo = Parameter;
 
+/// One sound context reported by `sounds.get`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoundContext {
+    pub id: u32,
+    pub name: String,
+    pub selected_channels: u32,
+    pub active_voices: u32,
+    pub idle: bool,
+}
+
+/// Control::Sounds: a node's sound contexts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sounds {
+    pub capacity: u32,
+    pub mode: String,
+    pub contexts: Vec<SoundContext>,
+}
+
 /// An f64 in an atomic, as the C++ std::atomic<double>.
 struct AtomicF64(AtomicU64);
 impl AtomicF64 {
@@ -1128,6 +1146,64 @@ impl Session {
             return Err("parameter value must be finite".into());
         }
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
+    }
+    /// Session::sounds: a node's sound context capacity, mode and current contexts.
+    pub fn sounds(&self, node: u32) -> Result<Sounds, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        let contexts = n
+            .host
+            .sound_contexts()
+            .into_iter()
+            .map(|c| {
+                let len = c.name.iter().position(|&b| b == 0).unwrap_or(c.name.len());
+                let bytes: Vec<u8> = c.name.iter().take(len).map(|&b| b as u8).collect();
+                SoundContext {
+                    id: c.id,
+                    name: String::from_utf8_lossy(&bytes).into_owned(),
+                    selected_channels: c.selected_channels,
+                    active_voices: c.active_voices,
+                    idle: c.idle,
+                }
+            })
+            .collect();
+        Ok(Sounds { capacity: n.host.sound_context_capacity(), mode: n.host.sound_context_mode().to_owned(), contexts })
+    }
+    /// Session::prepareSound: prepare a sound on a node (marks the node edited).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_sound(
+        &mut self,
+        node: u32,
+        name: &str,
+        parameters: &[(u32, f64)],
+        state: &str,
+        preset: &str,
+        sfz: &str,
+        library: &str,
+        directory: &str,
+    ) -> Result<u32, oscairn_clap_host::Failure> {
+        let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else {
+            return Err(oscairn_clap_host::Failure::invalid(format!("no node {node}")));
+        };
+        self.performance.edited.insert(node);
+        let patch: Vec<oscairn_engine_core::pool::SoundParameter> =
+            parameters.iter().map(|&(id, value)| oscairn_engine_core::pool::SoundParameter { id, value }).collect();
+        host.prepare_sound(name, &patch, state, preset, sfz, library, directory)
+    }
+    /// Session::selectSound: select a prepared sound on a channel (-1 for all).
+    pub fn select_sound(&mut self, node: u32, id: u32, channel: i16) -> Result<bool, oscairn_clap_host::Failure> {
+        let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else {
+            return Err(oscairn_clap_host::Failure::invalid(format!("no node {node}")));
+        };
+        self.performance.edited.insert(node);
+        host.select_sound(id, channel)
+    }
+    /// Session::discardSound: discard an idle prepared sound.
+    pub fn discard_sound(&mut self, node: u32, id: u32, cut_tail: bool) -> Result<bool, oscairn_clap_host::Failure> {
+        let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else {
+            return Err(oscairn_clap_host::Failure::invalid(format!("no node {node}")));
+        };
+        self.performance.edited.insert(node);
+        host.discard_sound(id, cut_tail)
     }
     /// Session::applyParameter: clamped to its range and stepped, then queued; not an edit. False: the queue is full.
     /// Also the value applied.
