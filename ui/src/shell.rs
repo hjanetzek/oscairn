@@ -829,8 +829,9 @@ pub fn knobs_again() {
     with_app(0, |_| {})
 }
 
-/// Shows `screen` at once, with whatever state it has: for the tests of what every screen has in common.
-#[cfg(test)]
+/// Shows `screen` at once, with whatever state it has: for the tests of what every screen has in common, and the
+/// measurement probe's `play` (#734).
+#[cfg(any(test, feature = "widget-probe"))]
 pub fn goto(screen: Screen) {
     with_app(0, |a| a.go(screen))
 }
