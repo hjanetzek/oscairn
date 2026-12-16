@@ -354,7 +354,8 @@ if(Python3_Interpreter_FOUND)
             "${package_sign}" "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py" $<TARGET_FILE:kick-clap-fixture-normal>)
         set_tests_properties(control-package-parts PROPERTIES TIMEOUT 300)
         # Apps in packages (RFC 0022 step 5): installed, updated, rolled back and removed, each rule, through RPC.
-        add_test(NAME control-app-install COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_install.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth> "${package_sign}")
+        add_test(NAME control-app-install COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/app_install.py" $<TARGET_FILE:oscairn-json-rpc-test> $<TARGET_FILE:oscairn_basic_synth> "${package_sign}"
+            "${PROJECT_SOURCE_DIR}/tools/package-repository/template/scripts/build-index.py")
         set_tests_properties(control-app-install PROPERTIES TIMEOUT 300)
     endif()
     # Installing from a repository that index builder made (RFC 0031 step 1), through RPC.

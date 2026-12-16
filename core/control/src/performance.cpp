@@ -4323,28 +4323,29 @@ std::string Session::appFailed(const std::string& app,const std::string& version
 }
 
 void Session::removeAppData(const std::string& app) {
-    if(!appVersions(app,true).empty())bad("the app "+app+" is installed; remove its package with its data instead");
+    // By the exact ID only: on a volume that ignores case another case would name an installed app's folder.
+    std::error_code e;
+    for(const auto& entry:fs::directory_iterator(dataHome()/"Apps",e)){
+        const auto name=entry.path().filename().string();
+        if(lowered(name.substr(0,name.rfind('@')))==lowered(app))bad("the app "+name.substr(0,name.rfind('@'))+" is installed; remove its package with its data instead");
+    }
+    for(const auto& entry:fs::directory_iterator(dataHome()/"AppData",e))
+        if(const auto name=entry.path().filename().string();name!=app && lowered(name)==lowered(app))bad("no data is kept under exactly the ID "+app+"; it is "+name+"'s");
     if(appRunning_ && appRunning_(app))bad("the app "+app+" is running; close it first");
     deleteAppData(app);
 }
 
-// What an install or removal cut short is swept: versions being removed, versions without their record, and versions
-// packages.json names for no package or that are newer than the version it names (an update whose record was never
-// written). Older ones stay: an update on trial keeps them. Nothing is swept while packages.json cannot be read.
+// What an install or removal cut short is swept: versions being removed, and versions without their record. A complete
+// version is never swept, whatever packages.json names (another package may name an older one), so no update and no
+// running app loses its files here; and nothing is swept while packages.json is missing or cannot be read.
 void Session::settleApps() {
-    bool ok=true;std::vector<Recorded> records;
-    {std::lock_guard lock(recordedMutex);records=readRecorded(&ok);}
+    bool ok=true;std::error_code e;
+    {std::lock_guard lock(recordedMutex);if(!fs::exists(recordedFile(),e))return;readRecorded(&ok);}
     if(!ok)return;
-    std::map<std::string,std::string> named;
-    for(const auto& r:records)for(const auto& q:r.package.parts)if(q.kind=="app" && q.platform==platform())named[q.id]=q.version;
-    std::error_code e;std::vector<fs::path> going;
+    std::vector<fs::path> going;
     for(const auto& entry:fs::directory_iterator(dataHome()/"Apps",e)){
         const auto name=entry.path().filename().string();
-        if(name.starts_with(".")){if(name.ends_with(".removing"))going.push_back(entry.path());continue;}
-        const auto at=name.rfind('@');
-        const auto id=name.substr(0,at==std::string::npos?0:at),version=at==std::string::npos?std::string():name.substr(at+1);
-        const auto recorded=named.find(id);
-        if(!fs::exists(entry.path()/"installed.json",e) || recorded==named.end() || assets::older(recorded->second,version) || (version!=recorded->second && sameVersion(version,recorded->second)))going.push_back(entry.path());
+        if(name.starts_with(".")?name.ends_with(".removing"):!fs::exists(entry.path()/"installed.json",e))going.push_back(entry.path());
     }
     for(const auto& f:going)removeApp(f);
 }
