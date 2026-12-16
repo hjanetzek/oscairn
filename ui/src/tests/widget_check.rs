@@ -232,6 +232,20 @@ fn the_widgets_guide_matches_the_widget_contract() {
     ] {
         assert!(guide.contains(&format!("\n| {limit} | {most} |\n")), "the guide's limits: {limit} is {most}");
     }
+    let allowed: Vec<String> = widgets::ALLOWED_ELEMENTS.iter().map(|(name, _)| name.to_string()).collect();
+    let listed: Vec<String> = guide
+        .split("\n### What a widget may be made of\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .find(|t| t.starts_with("- "))
+        .unwrap()
+        .lines()
+        .map(|l| l.trim_start_matches("- ").trim_matches('`').to_string())
+        .collect();
+    assert_eq!(listed, allowed, "the guide's allowed elements");
+    let calls = guide.split("\n### What a widget may be made of\n").nth(1).unwrap().split("```\n").nth(1).unwrap();
+    assert_eq!(calls.lines().collect::<Vec<_>>(), widgets::ALLOWED_CALLS, "the guide's allowed functions");
     let example = std::fs::read_to_string(root.join("sdk/rust/examples/sine/Layouts/widgets/envelope.slint")).unwrap();
     assert!(guide.contains(&format!("```slint\n{example}```")), "the guide's example is the SDK's envelope.slint");
 }

@@ -22,8 +22,9 @@ Layouts/
 ```
 
 `Layouts/widgets/` serves the plain layouts; a bundle of several plugins gives each its own
-`Layouts/<plugin id>/widgets/` beside `Layouts/<plugin id>/*.json`. A widget reads only files in that folder: its
-imports and its images. The files ship in the plugin's build, so they move with its version.
+`Layouts/<plugin id>/widgets/` beside `Layouts/<plugin id>/*.json`. A widget imports only the host's library and files in
+that folder, and draws images only from it (Slint's own `std-widgets.slint` compiles, but its elements are not on the
+allow list below, so a widget that uses one is refused). The files ship in the plugin's build, so they move with its version.
 
 ## The element
 
@@ -163,11 +164,86 @@ The check refuses a widget past any of these, and the host draws its fallback.
 | Milliseconds for a frame at the widget's size | 33 |
 | Widgets on one page | 8 |
 
-And a widget may not: register a font, run a `Timer`, open a popup, a menu or a URL, have a `TextInput`, a `FocusScope`,
-a `DragArea` or a `DropArea`, take the keyboard's focus, grow an array (`push`, `insert`), draw an image from a URL or
-from outside its folder, link out of its folder, or repeat over a count not written in the file (`for i in 10` is
-counted; `for i in some-property` is not, and is refused). Repeat over the contract's arrays (`for v in root.values`) or
-over arrays the file writes.
+### What a widget may be made of
+
+The check allows only these, wherever they come from, and refuses anything else (a `Timer`, a popup, text input,
+focus, drag and drop, a second window, gesture handlers, a `Flickable`, std-widgets' elements):
+
+- `Rectangle`
+- `Image`
+- `Text`
+- `Path`
+- `TouchArea`
+- the layouts (HorizontalLayout, VerticalLayout, GridLayout) and elements of the widget's own
+- the clip property
+- the opacity property
+- the drop-shadow properties
+- the transform properties (rotation, scale)
+
+And it may call only these built-in functions (the compiler's names for them: the math functions, colors, strings,
+reading arrays, translations, and what the compiler adds for sizes and layouts):
+
+```
+GetWindowScaleFactor
+GetWindowDefaultFontSize
+DefaultWindowTitle
+ImplicitLayoutInfo
+ItemFontMetrics
+ImageSize
+Mod
+Round
+Ceil
+Floor
+Abs
+Sqrt
+Cos
+Sin
+Tan
+ACos
+ASin
+ATan
+ATan2
+Log
+Ln
+Pow
+Exp
+ToFixed
+ToPrecision
+ToStringUnlocalized
+StringToFloat
+StringIsFloat
+StringIsEmpty
+StringCharacterCount
+StringToLowercase
+StringToUppercase
+StringStartsWith
+StringEndsWith
+StringReplaceAll
+ColorRgbaStruct
+ColorHsvaStruct
+ColorOklchStruct
+ColorBrighter
+ColorDarker
+ColorTransparentize
+ColorMix
+ColorWithAlpha
+Rgb
+Hsv
+Oklch
+ArrayLength
+ArrayAny
+ArrayAll
+ArrayFindIndex
+Translate
+PathPointAt
+PathAngleAt
+```
+
+So a widget may not register a font, open a URL, read the clock, write to the log (`debug`), redraw for ever
+(`animation-tick()`, or an animation whose `iteration-count` is not a number of zero or more written in the file), or
+grow an array (`push`, `insert`). It may not draw an image from a URL or from outside its folder, link out of its
+folder, or repeat over a count not written in the file (`for i in 10` is counted; `for i in some-property` is not, and
+is refused). Repeat over the contract's arrays (`for v in root.values`) or over arrays the file writes.
 
 ## Testing a widget
 
@@ -178,11 +254,13 @@ over arrays the file writes.
   cursor on each stop), at its place's share of a 1280 by 720 screen.
 - **The plugin check.** `oscairn-plugin-check <plugin> <id> synth|effect` runs the same check on every layout with a
   widget, in a child process, and refuses the plugin when a widget fails ([layout-file.md](layout-file.md#what-the-check-refuses)).
-- **On the desktop.** Open the plugin in a part and its editor (Part Edit): the widget draws in place of its fallback a
-  moment after the page opens (it is compiled when the shell is idle, never as the page opens). If it shows its
-  fallback, the page says why under the controls.
-- **At install.** When a package installs, the host checks its widgets once and says which it refused; those show
-  their fallback.
+- **On the desktop.** Install the plugin's package (the Library's Install), then open it in a part and its editor
+  (Part Edit). The host draws a widget only once its check has passed for that file and this host, and compiles it
+  only while the shell is idle (a second without a key, a dial turn or a knob), ahead of its page where it can: until
+  then the page shows the fallback and says why under the controls. A plugin loaded from outside the store (a build
+  folder, the app's own plugins) is not checked, so its widgets show their fallback.
+- **At install and at start.** When a package installs, and once after the shell starts, the host checks the widgets
+  that have no verdict yet and says which it refused; those show their fallback.
 
 ## Checklist
 
@@ -279,7 +357,7 @@ export component Envelope inherits OscairnWidget {
 
 `api` is the widget API version the widget was written for; the host draws the versions it supports (1 now) and the
 fallback for any other. A widget keeps importing the library of its version (`@oscairn/widget-1.slint`). The host pins
-its Slint version and checks every installed widget again when its own build changes. A widget several plugins want can
+its Slint version, and a new host build checks every installed widget again after it starts. A widget several plugins want can
 become part of the host's vocabulary ([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget)).
 
 Not yet: data feeds from the plugin (#626), widgets in the DAW plugin and in a plugin's own desktop window (#627).
