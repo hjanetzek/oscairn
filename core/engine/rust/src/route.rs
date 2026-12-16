@@ -65,19 +65,28 @@ impl Bits {
 #[derive(Clone, Copy, Default)]
 pub struct Slot {
     pub id: i32,
-    note_id: i32,
-    flags: u32, // the note-on's header flags, which its release keeps
+    pub(crate) note_id: i32,
+    pub(crate) flags: u32, // the note-on's header flags, which its release keeps
     pub fade_at: i32,
     pub velocity: f32,
     pub key: i16,
-    address_key: i16,
-    channel: i16,
-    port: u8,
+    pub(crate) address_key: i16,
+    pub(crate) channel: i16,
+    pub(crate) port: u8,
     zone: i8,
     source: u8,
     pub faded: u8,
     midi: bool,
     born: u64, // the route's frames at its note-on, for its age
+}
+
+impl Slot {
+    /// A NOTE_END for the caller's address of this note, at `time`.
+    pub(crate) fn note_end(&self, time: u32) -> Event {
+        let mut e = Event::header(NOTE_SIZE, time, CORE_SPACE, NOTE_END, self.flags);
+        e.set_address(NOTE_ID, self.note_id, i16::from(self.port), self.channel, self.address_key);
+        e
+    }
 }
 
 /// NoteZone (note_zone.h).
@@ -300,12 +309,18 @@ impl NoteRoute {
         }
         self.held.unset(i);
     }
-    fn drop_slot(&mut self, i: usize) {
+    pub(crate) fn drop_slot(&mut self, i: usize) {
         self.lift(i);
         self.used.unset(i);
         self.stolen.unset(i);
         self.fading.unset(i);
         self.ended.unset(i);
+    }
+    pub(crate) fn ports(&self) -> u32 {
+        self.ports
+    }
+    pub(crate) fn matches_slot(&self, i: usize, addr: (i32, i16, i16, i16)) -> bool {
+        self.matches(i, addr)
     }
     fn set_fade(&mut self, i: usize, at: i32) {
         self.slots[i % SLOTS].fade_at = at;
@@ -499,6 +514,141 @@ impl NoteRoute {
         }
         self.clear();
     }
+    /// NoteRoute::route for a pool instance (PreparedInstrument.cpp): no zones, peers or budget, reporting notes this
+    /// route ends itself (MIDI note-off/choke/pedal-up, overflow) through `end`.
+    pub(crate) fn route_pool(&mut self, e: &Event, next_id: &mut u32, emit: &mut impl FnMut(&Event) -> bool, end: &mut impl FnMut(&Slot, u32)) -> bool {
+        if !e.valid() || e.space() != CORE_SPACE {
+            return emit(e);
+        }
+        let mut e = *e;
+        let mut midi = false;
+        if e.kind() == MIDI && e.size() == MIDI_SIZE {
+            let (port, d) = e.midi_bytes();
+            if u32::from(port) >= self.ports || port >= 16 {
+                return emit(&e);
+            }
+            let (kind, channel, time) = (d[0] & 0xf0, d[0] & 15, e.time());
+            if let Some(p) = match (kind, d[1]) {
+                (0xb0, 64) => Some(0),
+                (0xb0, 66) => Some(1),
+                (0xb0, 67) => Some(2),
+                _ => None,
+            } {
+                self.pedals_by[p][usize::from(channel)][usize::from(MAX_SOURCES)] = d[2];
+                self.pedals_sent[p][usize::from(channel)] = d[2];
+            }
+            let (port16, channel16) = (port as i16, i16::from(channel));
+            if kind == 0x90 || kind == 0x80 {
+                e = Event::note(kind == 0x90 && d[2] != 0, i16::from(d[1]), f64::from(d[2]) / 127.0, time, channel16, port16);
+                midi = true;
+            } else if kind == 0xb0 && d[1] == 64 {
+                self.pedal[usize::from(port)][usize::from(channel)] = d[2];
+                if !self.clap[usize::from(port)] && d[2] < 64 {
+                    for i in self.used.and_not(self.held).iter() {
+                        let s = *self.slot(i);
+                        if u16::from(s.port) == port && s.channel == channel16 {
+                            end(&s, time);
+                            self.drop_slot(i);
+                        }
+                    }
+                }
+                return emit(&e);
+            } else if kind == 0xb0 && (d[1] == 120 || d[1] == 123) {
+                let mut n = Event::note(false, -1, 0.0, time, channel16, port16);
+                if d[1] == 120 {
+                    n.set_kind(NOTE_CHOKE);
+                }
+                return self.route_pool(&n, next_id, emit, end);
+            } else if kind == 0xa0 || kind == 0xd0 {
+                let (key, value) = if kind == 0xd0 { (-1, d[1]) } else { (i16::from(d[1]), d[2]) };
+                return self.route_pool(&Event::pressure(time, port16, channel16, key, value), next_id, emit, end);
+            } else {
+                return emit(&e);
+            }
+        }
+        let kind = e.kind();
+        match kind {
+            NOTE_ON if e.size() == NOTE_SIZE => {
+                let (note_id, port, channel, key) = e.address(NOTE_ID);
+                if port < 0 || port >= 16 || port as u32 >= self.ports {
+                    return emit(&e);
+                }
+                let time = e.time();
+                let velocity = e.f64_at(NOTE_VELOCITY);
+                if self.used.full() {
+                    if let Some(i) = self.used.and(self.ended).iter().next() {
+                        if emit(&self.release(i, time, false)) {
+                            self.drop_slot(i);
+                        }
+                    }
+                }
+                if self.used.full() {
+                    if let Some(i) = self.used.and_not(self.held).iter().min_by_key(|&i| self.slot(i).id) {
+                        let s = *self.slot(i);
+                        end(&s, time);
+                        self.drop_slot(i);
+                    }
+                }
+                let Some(i) = self.used.first_free() else { return false };
+                if *next_id > i32::MAX as u32 {
+                    return false;
+                }
+                let id = *next_id as i32;
+                *next_id += 1;
+                self.slots[i % SLOTS] = Slot {
+                    id,
+                    note_id,
+                    flags: e.flags(),
+                    fade_at: -1,
+                    velocity: velocity as f32,
+                    key,
+                    address_key: key,
+                    channel,
+                    port: port as u8,
+                    zone: -1,
+                    source: UNTAGGED,
+                    faded: 0,
+                    midi,
+                    born: self.frames,
+                };
+                self.volume[i % SLOTS] = 1.0;
+                self.used.set(i);
+                self.hold(i);
+                let mut copy = e;
+                copy.set_i32(NOTE_ID, if self.clap[port as usize % 16] { id } else { -1 });
+                emit(&copy)
+            }
+            NOTE_OFF | NOTE_CHOKE if e.size() == NOTE_SIZE => note_off(self, &e, midi, kind == NOTE_CHOKE, emit, end, UNTAGGED),
+            NOTE_EXPRESSION if e.size() == NOTE_SIZE => {
+                let address = e.address(EXPR_NOTE);
+                let volume = e.i32_at(EXPR_ID) == VOLUME;
+                let mut ok = true;
+                for i in self.used.iter() {
+                    if !self.matches(i, address) || (volume && self.stolen.has(i)) {
+                        continue;
+                    }
+                    if volume {
+                        self.volume[i % SLOTS] = e.f64_at(EXPR_VALUE);
+                    }
+                    ok = emit(&renote(self, i, &e, EXPR_NOTE)) && ok;
+                }
+                ok
+            }
+            PARAM_VALUE | PARAM_MOD if e.size() == PARAM_SIZE => {
+                let address = e.address(PARAM_NOTE);
+                if address.0 < 0 && address.3 < 0 {
+                    return emit(&e);
+                }
+                let mut ok = true;
+                for i in self.used.iter().filter(|&i| self.matches(i, address)) {
+                    ok = emit(&renote(self, i, &e, PARAM_NOTE)) && ok;
+                }
+                ok
+            }
+            NOTE_END => true,
+            _ => emit(&e),
+        }
+    }
 }
 
 /// NoteRoute::route for route `me`: zones decide which notes pass and how they change; each zone that
@@ -623,7 +773,7 @@ pub fn route(rs: &mut Routes, me: Route, e: &Event, next_id: &mut u32, emit: &mu
     let kind = e.kind();
     match kind {
         NOTE_ON if e.size() == NOTE_SIZE => note_on(rs, me, &e, midi, next_id, emit, cx),
-        NOTE_OFF | NOTE_CHOKE if e.size() == NOTE_SIZE => note_off(&mut rs[me], &e, midi, kind == NOTE_CHOKE, emit, cx.source),
+        NOTE_OFF | NOTE_CHOKE if e.size() == NOTE_SIZE => note_off(&mut rs[me], &e, midi, kind == NOTE_CHOKE, emit, &mut |_, _| {}, cx.source),
         NOTE_EXPRESSION if e.size() == NOTE_SIZE => {
             // Pressure this part's receive setting does not take (note_zone.h Function::Aftertouch): a keyboard's
             // channel and key pressure arrive as this expression (midiToClap), not as MIDI.
@@ -821,7 +971,15 @@ fn play(
     emit(&copy)
 }
 
-fn note_off(r: &mut NoteRoute, e: &Event, midi: bool, choke: bool, emit: &mut impl FnMut(&Event) -> bool, source: u8) -> bool {
+fn note_off(
+    r: &mut NoteRoute,
+    e: &Event,
+    midi: bool,
+    choke: bool,
+    emit: &mut impl FnMut(&Event) -> bool,
+    end: &mut impl FnMut(&Slot, u32),
+    source: u8,
+) -> bool {
     let (id, port, channel, key) = e.address(NOTE_ID);
     // A repeated MIDI key releases its oldest note, in each zone that played it.
     let mut oldest = [None::<usize>; 9];
@@ -855,7 +1013,10 @@ fn note_off(r: &mut NoteRoute, e: &Event, midi: bool, choke: bool, emit: &mut im
         out.set_f64(NOTE_VELOCITY, e.f64_at(NOTE_VELOCITY));
         out.set_flags(e.flags());
         ok = emit(&out) && ok;
-        if ended || choke || (!r.takes_clap(&s) && !sustained) {
+        if ended {
+            r.drop_slot(i);
+        } else if choke || (!r.takes_clap(&s) && !sustained) {
+            end(&s, e.time());
             r.drop_slot(i);
         }
     }

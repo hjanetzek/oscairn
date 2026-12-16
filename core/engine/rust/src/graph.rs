@@ -17,6 +17,7 @@ use crate::event::Event;
 use crate::math;
 use crate::notes::Notes;
 use crate::plan;
+pub use crate::pool::Host;
 pub use crate::route::Zone;
 use crate::route::Zones;
 use crate::run::Run;
@@ -133,7 +134,7 @@ pub struct Mapping {
 /// A node: its plugin, and what the plans share of it. A copy is the same node (Graph::Node), as the undo history holds it.
 #[derive(Clone)]
 pub struct Hosted {
-    pub host: Arc<Instance>,
+    pub host: Arc<Host>,
     activity: Arc<Activity>,
     peaks: Arc<Peaks>,
     retiring: bool,
@@ -152,7 +153,7 @@ pub struct Harmony {
 }
 
 /// The ports' channels, checked as countChannels: none empty, at most 256 in all, no ID twice.
-fn count_channels(host: &Instance, input: bool) -> Result<u32, Refused> {
+fn count_channels(host: &Host, input: bool) -> Result<u32, Refused> {
     host.ports(input, |ports| {
         let mut count = 0u32;
         for (i, p) in ports.iter().enumerate() {
@@ -166,7 +167,7 @@ fn count_channels(host: &Instance, input: bool) -> Result<u32, Refused> {
 }
 
 /// PluginHost::mainAudioPorts: the port flagged main, else the only one; none when that is ambiguous.
-pub fn main_ports(host: &Instance, input: bool) -> Option<u32> {
+pub fn main_ports(host: &Host, input: bool) -> Option<u32> {
     host.ports(input, |p| p.iter().find(|p| p.flags & AUDIO_PORT_IS_MAIN != 0).or(if p.len() == 1 { p.first() } else { None }).map(|p| p.id))
 }
 
@@ -182,7 +183,7 @@ struct Plan {
     ramp_gains: bool, // a played change: the gains of routes in both plans, and those ending, ramp over 5 ms
 }
 struct Step {
-    host: Arc<Instance>,
+    host: Arc<Host>,
     _activity: Arc<Activity>,
     _peaks: Arc<Peaks>,
     inputs: u32,
@@ -256,13 +257,13 @@ pub struct Graph {
     routes: *mut Routes,
     notes: *mut NoteTable,
     hosts: BTreeMap<u32, Hosted>,
-    removed: Vec<Arc<Instance>>, // plugins taken out that a plan may still play: serviced until let go
+    removed: Vec<Arc<Host>>, // plugins taken out that a plan may still play: serviced until let go
     next_id: u32,
     replacement: u64, // Graph::replacementSerial_
     exchange: Arc<Exchange>,
     param_targets: BTreeMap<(u32, u32), (u32, u32)>, // (source, lane) -> (target, param)
     control_targets: ControlTargets,
-    planned: BTreeMap<u32, *const Instance>, // the nodes at the last commit, by their plugin (Graph::planned_)
+    planned: BTreeMap<u32, *const Host>, // the nodes at the last commit, by their plugin (Graph::planned_)
     settle_at: u64,                          // the frame a played change's ramp is over by, or 0 (settled)
 }
 
@@ -404,12 +405,13 @@ impl Graph {
         self.hosts.iter().map(|(id, h)| (*id, h))
     }
 
-    /// Graph::add: a CLAP plugin loaded in this process, a node of its own.
+    /// Graph::add: a CLAP plugin loaded in this process, a node of its own; plain instruments are wrapped in a pool.
     pub fn add(&mut self, path: &str, plugin_id: &str) -> Result<u32, String> {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let host = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let instance = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let host = Host::wrap(instance, self.rate, self.max_frames);
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         let id = self.next_id;
         self.next_id += 1;
@@ -421,7 +423,7 @@ impl Graph {
 
     /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
     /// counted afresh.
-    pub fn add_host(&mut self, host: Arc<Instance>) -> Result<u32, String> {
+    pub fn add_host(&mut self, host: Arc<Host>) -> Result<u32, String> {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
@@ -437,12 +439,12 @@ impl Graph {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let host = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
-        self.set_host(id, Arc::new(host))
+        let instance = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        self.set_host(id, Arc::new(Host::wrap(instance, self.rate, self.max_frames)))
     }
 
     /// Graph::setHost: node `id` played by another plugin (a stand-in in its place), the node's counters kept.
-    pub fn set_host(&mut self, id: u32, host: Arc<Instance>) -> Result<(), String> {
+    pub fn set_host(&mut self, id: u32, host: Arc<Host>) -> Result<(), String> {
         let Some(mut node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
         (node.audio_inputs, node.audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         node.host = host;
@@ -454,7 +456,7 @@ impl Graph {
 
     /// Graph::release: the node taken out as remove does, its plugin handed to the caller instead of the removed list
     /// (the plan playing it holds its own reference until it is let go).
-    pub fn release(&mut self, node: u32) -> Option<Arc<Instance>> {
+    pub fn release(&mut self, node: u32) -> Option<Arc<Host>> {
         let host = self.hosts.get(&node)?.host.clone();
         self.remove(node);
         if let Some(at) = self.removed.iter().rposition(|h| Arc::ptr_eq(h, &host)) {
@@ -781,8 +783,8 @@ impl Graph {
     pub fn collect(&mut self) {
         while self.exchange.pop().is_some() {}
         // A plugin may be listed more than once: each entry is one of the list's own holds.
-        let listed = |h: &Arc<Instance>| self.removed.iter().filter(|r| Arc::ptr_eq(r, h)).count();
-        let alone: Vec<*const Instance> = self.removed.iter().filter(|h| Arc::strong_count(h) == listed(h)).map(Arc::as_ptr).collect();
+        let listed = |h: &Arc<Host>| self.removed.iter().filter(|r| Arc::ptr_eq(r, h)).count();
+        let alone: Vec<*const Host> = self.removed.iter().filter(|h| Arc::strong_count(h) == listed(h)).map(Arc::as_ptr).collect();
         self.removed.retain(|h| !alone.contains(&Arc::as_ptr(h)));
     }
 
@@ -917,7 +919,7 @@ impl Graph {
         }
         next.replacement = self.replacement + 1;
         let plan = next.compile()?;
-        let staying: Vec<*const Instance> = next.hosts.values().map(|n| Arc::as_ptr(&n.host)).collect();
+        let staying: Vec<*const Host> = next.hosts.values().map(|n| Arc::as_ptr(&n.host)).collect();
         on_publish();
         let gone = self.hosts.values().filter(|n| !staying.contains(&Arc::as_ptr(&n.host))).map(|n| n.host.clone());
         self.removed.extend(gone.collect::<Vec<_>>());
@@ -959,20 +961,20 @@ impl Graph {
             ..Default::default()
         };
         // Hosts and note routes numbered by first appearance; every node here is its own group (none) and lane (none).
-        let mut host_ids: Vec<*const Instance> = Vec::new();
-        let number = |ids: &mut Vec<*const Instance>, p: *const Instance| match ids.iter().position(|&q| q == p) {
+        let mut host_ids: Vec<*const Host> = Vec::new();
+        let number = |ids: &mut Vec<*const Host>, p: *const Host| match ids.iter().position(|&q| q == p) {
             Some(i) => i as u32,
             None => {
                 ids.push(p);
                 ids.len() as u32 - 1
             }
         };
-        let ports = |h: &Instance, input: bool| h.ports(input, |p| p.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect());
+        let ports = |h: &Host, input: bool| h.ports(input, |p| p.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect());
         // The parameters lanes target, sorted: a node's are listed in its plugin's order.
         let mut targets: Vec<(u32, u32)> = self.param_targets.values().copied().collect();
         targets.extend(self.control_targets.values().flatten().map(|t| (t.target, t.param)));
         targets.sort_unstable();
-        let params = |id: u32, h: &Instance| -> Vec<plan::Param> {
+        let params = |id: u32, h: &Host| -> Vec<plan::Param> {
             h.parameters(|ps| {
                 ps.iter()
                     .filter(|p| targets.binary_search(&(id, p.id)).is_ok())
@@ -1367,7 +1369,7 @@ unsafe extern "C" fn p_missed(_: *mut c_void, _: u32) -> u64 {
     0
 }
 unsafe extern "C" fn p_took(c: *mut c_void, s: u32) -> f64 {
-    step(c, s).map_or(0.0, |st| st.host.statistics().last_microseconds)
+    step(c, s).map_or(0.0, |st| st.host.block_microseconds())
 }
 unsafe extern "C" fn p_voices(c: *mut c_void, s: u32, cost: *mut f64, notes: *mut *const oscairn_voice_budget_note_t, count: *mut u32) -> u32 {
     let Some(st) = step(c, s) else { return 0 };
