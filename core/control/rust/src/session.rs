@@ -848,10 +848,12 @@ impl Session {
         })
     }
 
-    /// Session::syncWires: the wires compiled into the graph, staged.
-    // shortcut: no MIDI taps or harmonies yet (midiTaps, harmonies); they come with MIDI out and keys.
+    /// Session::syncWires: the wires compiled into the graph, with the parts' harmonies, staged.
+    // shortcut: no MIDI taps yet (midiTaps); they come with MIDI out.
     fn sync_wires(&mut self) -> Result<(), String> {
         self.compile_wires()?;
+        let harmonies = self.harmonies(&self.parts, self.key);
+        self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
         Ok(())
     }

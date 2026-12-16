@@ -5,8 +5,8 @@
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
 //! shortcut: in-process CLAP plugins only, with notes, audio routes and parameter lanes (mappings and controls); no worker
-//! placement, shared engines or effect contexts, MIDI taps, harmonies, listener or audio helpers yet. Each comes with the Session section
-//! that first needs it (the #23 plan for step 4).
+//! placement, shared engines or effect contexts, MIDI taps, listener or audio helpers yet. Each comes with the Session
+//! section that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -139,6 +139,16 @@ pub struct Hosted {
     retiring: bool,
     pub audio_inputs: u32,
     pub audio_outputs: u32,
+}
+
+/// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
+pub struct Harmony {
+    pub key: u32,
+    pub nodes: Vec<u32>,
+    pub input: bool,
+    pub zones: Vec<Zone>,
+    pub root: u8,
+    pub scale: u16,
 }
 
 /// The ports' channels, checked as countChannels: none empty, at most 256 in all, no ID twice.
@@ -554,6 +564,49 @@ impl Graph {
         let facts = self.facts();
         // SAFETY: this graph's table and facts, the route read during the call.
         refused(unsafe { edit::disconnect(self.routes, &facts, &route, true) })
+    }
+
+    /// Graph::setHarmonies: each part's harmony (RFC 0033) for the plugins of its chain, with the chord held at its note
+    /// input through its zones, staged. Held keys came through the old input and zones: a harmony whose either changed
+    /// starts fresh.
+    pub fn set_harmonies(&mut self, harmonies: &[Harmony]) -> Result<(), Refused> {
+        for h in harmonies {
+            // SAFETY: the zones, read during the call.
+            refused(unsafe { edit::check_harmony(h.zones.as_ptr(), h.zones.len() as u32, h.root, h.scale) })?;
+        }
+        let old: Vec<edit::Harmony> =
+            self.staged_harmonies().iter().map(|h| edit::Harmony { key: h.key, input: h.input, zones: h.zones, zone_count: h.zone_count }).collect();
+        let next: Vec<edit::Harmony> =
+            harmonies.iter().map(|h| edit::Harmony { key: h.key, input: h.input, zones: h.zones.as_ptr(), zone_count: h.zones.len() as u32 }).collect();
+        let mut kept = vec![-1i32; next.len()];
+        // SAFETY: the lists above (the old ones the table's, alive until its next edit, below), read during the call.
+        unsafe { edit::keep_harmonies(old.as_ptr(), old.len() as u32, next.as_ptr(), next.len() as u32, kept.as_mut_ptr()) };
+        let set: Vec<edit_notes::HarmonyStaged> = harmonies
+            .iter()
+            .map(|h| edit_notes::HarmonyStaged {
+                key: h.key,
+                input: h.input,
+                root: h.root,
+                scale: h.scale,
+                zones: h.zones.as_ptr(),
+                zone_count: h.zones.len() as u32,
+                nodes: h.nodes.as_ptr(),
+                node_count: h.nodes.len() as u32,
+                ledger: null_mut(),
+                last: null_mut(),
+            })
+            .collect();
+        // SAFETY: this graph's table; the harmonies, their zones and nodes read during the call.
+        unsafe { edit_notes::set_harmonies(self.notes, set.as_ptr(), set.len() as u32, kept.as_ptr()) };
+        Ok(())
+    }
+    fn staged_harmonies(&self) -> &[edit_notes::HarmonyStaged] {
+        let mut data = std::ptr::null();
+        // SAFETY: this graph's table; the list lives until its next edit, after this borrow of self.
+        unsafe {
+            let n = edit_notes::harmonies(self.notes, &mut data);
+            edit::slice(data, n)
+        }
     }
 
     /// Graph::setDraining: the note connection takes no new notes (its held ones play out), staged.
@@ -987,6 +1040,9 @@ impl Graph {
                 draining: draining.binary_search(&(e.from, e.to)).is_ok(),
             });
         }
+        let harmony_list = self.staged_harmonies();
+        // SAFETY: each harmony's nodes, alive with the table.
+        input.harmonies = harmony_list.iter().map(|h| unsafe { edit::slice(h.nodes, h.node_count) }.to_vec()).collect();
         input.mappings = self.param_targets.iter().map(|(&(source, lane), &(target, param))| plan::Mapping { source, lane, target, param }).collect();
         let lanes: Vec<&Vec<ControlTarget>> = self.control_targets.values().collect();
         input.controls = self
@@ -1158,6 +1214,14 @@ impl Graph {
             .zip(&paths)
             .map(|(c, p)| oscairn_control { path: p.as_ptr(), count: p.len() as u32, origin: c.origin, modulate: c.modulate })
             .collect();
+        // Each part's harmony: its held chord's ledger and zones (at most eight, as NoteZones holds), its key.
+        // SAFETY: each harmony's zones, alive with the table.
+        let harmony_zones: Vec<Zones> = harmony_list.iter().map(|h| Zones::of(unsafe { edit::slice(h.zones, h.zone_count) })).collect();
+        let harmonies: Vec<oscairn_harmony_source> = harmony_list
+            .iter()
+            .zip(&harmony_zones)
+            .map(|(h, z)| oscairn_harmony_source { route: h.ledger, zones: z, input: h.input, root: h.root, scale: h.scale, last: h.last.cast() })
+            .collect();
         let mut budgeted = vec![false; core_steps.len()];
         // SAFETY: the arrays above, read during the calls; the routes and activities they name live as long as the plan.
         unsafe {
@@ -1170,8 +1234,8 @@ impl Graph {
                 core_steps.len() as u32,
                 out.waves.as_ptr(),
                 out.waves.len() as u32,
-                std::ptr::null(),
-                0,
+                harmonies.as_ptr(),
+                harmonies.len() as u32,
                 std::ptr::null(),
                 0,
                 controls.as_ptr(),

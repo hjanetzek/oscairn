@@ -73,10 +73,10 @@ pub struct Tap {
 }
 #[repr(C)]
 pub struct Harmony {
-    key: u32,
-    input: bool,
-    zones: *const Zone,
-    zone_count: u32,
+    pub(crate) key: u32,
+    pub(crate) input: bool,
+    pub(crate) zones: *const Zone,
+    pub(crate) zone_count: u32,
 }
 
 // The graph's answers; each callback is the graph's own, safe to call with any node.
@@ -571,7 +571,7 @@ unsafe extern "C" fn check_tap(facts: *const Facts, from: u32, zones: *const Zon
         () => Ok(()),
     }))
 }
-unsafe extern "C" fn check_harmony(zones: *const Zone, count: u32, root: u8, scale: u16) -> i32 {
+pub(crate) unsafe extern "C" fn check_harmony(zones: *const Zone, count: u32, root: u8, scale: u16) -> i32 {
     // SAFETY: graph_edit.h's contract.
     let zones = unsafe { slice(zones, count) };
     if !Zone::all_valid(zones) || root > 11 || scale >= 4096 || scale & 1 == 0 {
@@ -592,7 +592,7 @@ unsafe extern "C" fn keep_taps(old: *const Tap, no: u32, next: *const Tap, nn: u
         };
     }
 }
-unsafe extern "C" fn keep_harmonies(old: *const Harmony, no: u32, next: *const Harmony, nn: u32, kept: *mut i32) {
+pub(crate) unsafe extern "C" fn keep_harmonies(old: *const Harmony, no: u32, next: *const Harmony, nn: u32, kept: *mut i32) {
     // SAFETY: graph_edit.h's contract, the zones included.
     let (old, next, kept) = unsafe { (slice(old, no), slice(next, nn), std::slice::from_raw_parts_mut(kept, nn as usize)) };
     // SAFETY: as above.

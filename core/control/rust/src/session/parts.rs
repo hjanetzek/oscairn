@@ -425,15 +425,35 @@ impl Session {
     pub fn key(&self) -> MusicalKey {
         self.key
     }
-    /// Session::setKey. shortcut: the Rust graph has no harmonies yet (Graph::setHarmonies), so the key reaches no
-    /// plugin; it is staged, as the C++'s is.
+    /// Session::setKey: the parts' harmonies with it, staged.
     pub fn set_key(&mut self, key: MusicalKey) -> Result<(), String> {
         if !key.valid() {
             return Err(INVALID_KEY.to_owned());
         }
         self.key = key;
+        let harmonies = self.harmonies(&self.parts, self.key);
+        self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
         self.staged = true;
         Ok(())
+    }
+
+    /// Session::harmonies: each part's harmony (RFC 0033), its key or the Performance's, for every plugin in its chain,
+    /// with the chord held at its note input, through its zones.
+    // shortcut: no splits yet, so no lanes' plugins or ports splitters.
+    pub(super) fn harmonies(&self, parts: &[Part], key: MusicalKey) -> Vec<graph::Harmony> {
+        parts
+            .iter()
+            .map(|part| {
+                let k = part.key.unwrap_or(key);
+                let input = part.input.kind == InputKind::Notes;
+                let zones = if input {
+                    input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, 0).iter().map(NoteZone::engine).collect()
+                } else {
+                    Vec::new()
+                };
+                graph::Harmony { key: part.id, nodes: part.chain.clone(), input, zones, root: k.root, scale: k.scale }
+            })
+            .collect()
     }
     /// Session::setPartKey: a part's own key, or none for the Performance's.
     pub fn set_part_key(&mut self, id: u32, key: Option<MusicalKey>) -> Result<(), String> {
