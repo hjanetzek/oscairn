@@ -8530,6 +8530,9 @@
             "name": {
               "type": "string"
             },
+            "version": {
+              "type": "string"
+            },
             "lanes": {
               "type": "array",
               "maxItems": 64,
@@ -8558,6 +8561,7 @@
             "id",
             "path",
             "name",
+            "version",
             "lanes"
           ],
           "additionalProperties": false
