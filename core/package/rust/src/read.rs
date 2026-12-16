@@ -21,6 +21,28 @@ pub const MAX_CHUNKS: u64 = 262_144;
 const ROOM_PER_FILE: u64 = 4096;
 const ROOM_MARGIN: u64 = 64 << 20;
 
+/// A part to skip (already held on this device or superseded), matched by its full identity
+/// (kind, ID, version, platform and listing SHA-256) so a listing held under one part never
+/// skips a different part reusing the same listing hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkipPart {
+    pub kind: Kind,
+    pub id: String,
+    pub version: String,
+    pub platform: String,
+    pub listing: String,
+}
+
+impl SkipPart {
+    pub fn matches(&self, part: &Part) -> bool {
+        self.kind == part.kind
+            && self.id == part.id
+            && self.version == part.version
+            && self.platform == part.platform
+            && self.listing == part.listing
+    }
+}
+
 /// Which parts must be there: the build and app parts of one platform and the optional parts chosen.
 /// Every other part may be absent (an archive made for one device, a drive prepared for one, an
 /// export without examples); when its listing is there, it is read and checked whole all the same.
@@ -30,8 +52,8 @@ pub struct Selection {
     pub platform: Option<String>,
     /// The IDs of the optional library parts that must be there.
     pub optional: Vec<String>,
-    /// Parts not needed, by listing SHA-256: those the device has already (RFC 0050, "Download behavior").
-    pub skip: Vec<String>,
+    /// Parts not needed, by full part identity: those the device has already (RFC 0050, "Download behavior").
+    pub skip: Vec<SkipPart>,
     /// The bytes free where they are staged; None when not known. Refused before anything is staged when the
     /// parts take more than this, their files' blocks and the margin included (the installers' free space check).
     pub room: Option<u64>,
@@ -87,8 +109,12 @@ pub fn read(c: &Container, into: &Path, selection: &Selection) -> Result<Package
     result
 }
 
+fn skipped(part: &Part, s: &Selection) -> bool {
+    s.skip.iter().any(|x| x.matches(part))
+}
+
 fn needed(part: &Part, s: &Selection) -> bool {
-    if s.skip.contains(&part.listing) {
+    if skipped(part, s) {
         return false;
     }
     match part.kind {
@@ -109,7 +135,7 @@ fn read_into(c: &Container, into: &Path, selection: &Selection) -> Result<Packag
     // Every listing first, small, so that a malformed or oversized part is refused before any blob is fetched.
     let mut listings = Vec::new();
     for part in &manifest.parts {
-        if !needed(part, selection) && (!c.has(&part.listing) || selection.skip.contains(&part.listing)) {
+        if !needed(part, selection) && (!c.has(&part.listing) || skipped(part, selection)) {
             listings.push(None);
             continue;
         }

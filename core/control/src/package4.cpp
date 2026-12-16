@@ -61,10 +61,18 @@ namespace oscairn
             }
             return doc;
         }
-        std::string request(const char* op, const PackageSource& s, const std::string& device, const std::vector<std::string>& optional, const std::vector<std::string>& skip)
+        std::string heldJson(const std::vector<HeldPart>& list)
+        {
+            std::string out;
+            for(const auto& h : list)
+                out += (out.empty() ? "" : ",") + std::string("{\"kind\":") + detail::quote(h.kind) + ",\"id\":" + detail::quote(h.id) +
+                       ",\"version\":" + detail::quote(h.version) + ",\"platform\":" + detail::quote(h.platform) + ",\"listing\":" + detail::quote(h.listing) + '}';
+            return "[" + out + "]";
+        }
+        std::string request(const char* op, const PackageSource& s, const std::string& device, const std::vector<std::string>& optional, const std::vector<HeldPart>& skip)
         {
             return "{\"op\":\"" + std::string(op) + "\",\"container\":" + detail::quote(s.container.string()) + ",\"stores\":" + paths(s.stores) + ",\"trees\":" + paths(s.trees) +
-                   ",\"platform\":" + detail::quote(device) + ",\"optional\":" + quoted(optional) + ",\"skip\":" + quoted(skip);
+                   ",\"platform\":" + detail::quote(device) + ",\"optional\":" + quoted(optional) + ",\"skip\":" + heldJson(skip);
         }
         std::vector<signing::Signature> signaturesOf(V list)
         {
@@ -146,7 +154,7 @@ namespace oscairn
         return p;
     }
 
-    std::vector<std::pair<std::string, uint64_t>> missingBlobs(const PackageSource& source, const std::string& device, const std::vector<std::string>& optional, const std::vector<std::string>& skip)
+    std::vector<std::pair<std::string, uint64_t>> missingBlobs(const PackageSource& source, const std::string& device, const std::vector<std::string>& optional, const std::vector<HeldPart>& skip)
     {
         const auto doc = call(request("missing", source, device, optional, skip) + '}');
         std::vector<std::pair<std::string, uint64_t>> out;
@@ -154,7 +162,7 @@ namespace oscairn
         return out;
     }
 
-    Package4 readPackage4(const PackageSource& source, const fs::path& into, const std::string& device, const std::vector<std::string>& optional, const fs::path& keep, const std::vector<std::string>& skip)
+    Package4 readPackage4(const PackageSource& source, const fs::path& into, const std::string& device, const std::vector<std::string>& optional, const fs::path& keep, const std::vector<HeldPart>& skip)
     {
         if(into.has_parent_path()) fs::create_directories(into.parent_path());
         const auto doc = call(request("read", source, device, optional, skip) + ",\"into\":" + detail::quote(into.string()) + (keep.empty() ? std::string() : ",\"keep\":" + detail::quote(keep.string())) + '}');

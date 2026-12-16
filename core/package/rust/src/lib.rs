@@ -23,7 +23,7 @@ mod tests;
 pub use container::Container;
 pub use listing::Listing;
 pub use manifest::Manifest;
-pub use read::{read, Package, Selection};
+pub use read::{read, Package, Selection, SkipPart};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
