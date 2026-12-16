@@ -32,11 +32,8 @@ export struct GridTile {
     editing: bool,
     part: int, // a range being changed: 0 its low end, 1 its high end
     linked: bool,
-    cell: bool, // a compact knob too small to be one (src/grid.rs `knob_is_cell`): a value and a thin bar instead
-    compact: bool, // a compact control of a master's detail (Theme.compact-height): the name over a small control and its value
     line: bool, // a layout's control on one line (src/grid.rs `LINE`): its name at the left, the control beside it
     symbol: int, // a button's icon: 0 none, 1 power, 2 edit (src/plugin_layout.rs `ICONS`)
-    op: int, // the operator whose color the control's fill takes (a master's detail follows the one in front), -1 the accent
     default: bool, // the value differs from the parameter's reported default (`params.list` `defaultValue`): a marker on a list row (#511)
     ghost: float, // where a physical control waiting to pick the value up sits, 0 to 1 as `norm` (-1: none): a hollow handle (#545)
 }
@@ -88,19 +85,6 @@ export struct GridLabel {
     align: int, // 0 from the left, 1 centered, 2 from the right
 }
 
-export struct GridBox {
-    x: length,
-    y: length,
-    w: length,
-    h: length,
-    fill: int,
-    edge: int, // -1 none
-    text: string,
-    text-ink: int,
-    bold: bool,
-    mark: bool, // drawn with a mark's corners (the theme's mute and solo mark)
-}
-
 export struct GridPanel {
     x: length,
     y: length,
@@ -110,8 +94,6 @@ export struct GridPanel {
     shapes: [GridShape],
     points: [GridPoint],
     labels: [GridLabel],
-    boxes: [GridBox],
-    node: int, // the ink of the handles' edge (src/views.rs `Ink`): the accent, or the operator in front's color
 }
 
 export global GridState {
@@ -450,20 +432,17 @@ component Tile inherits Rectangle {
     callback release(int);
     callback tap(int, int);
     // A tile's insides (ParameterGrid's): the name line, the control under it, a knob at most 76 wide, a drag of 150 for the whole range.
-    // A compact tile (a master's detail, Theme.compact-height): tight paddings, the name line as high as its type, the
-    // control as high as what is left, a knob at the left with its value beside it.
-    property <bool> compact: data.compact;
     // On one line (a layout's row that would not fit as tiles): the name at the left as wide as it needs (at most 45%,
     // 60% beside a switch or a stepper, whose value is short),
     // the control beside it, a slider's or range's value at the right; a button has no name line either way.
     property <bool> line: data.line && data.kind != 10;
     property <length> name-w: root.line ? min(name-measure.preferred-width, self.width * (data.kind == 3 || data.kind == 9 ? 0.6 : 0.45)) : 0px;
     property <length> value-w: root.line && (data.kind == 0 || data.kind == 5) ? min(value-measure.preferred-width, self.width * 0.3) + Theme.pad-narrow : 0px;
-    property <length> pad: compact ? Theme.pad-tight : Theme.pad;
-    property <length> name-y: compact ? Theme.pad-tight : Theme.pad-narrow;
+    property <length> pad: Theme.pad;
+    property <length> name-y: Theme.pad-narrow;
     property <length> line-h: min(Theme.touch, self.height - 2 * Theme.pad-tight);
-    property <length> control-y: root.line ? (self.height - root.line-h) / 2 : compact ? Theme.pad-tight + Theme.compact-name : Theme.pad-narrow + Theme.small + Theme.pad-narrow;
-    property <length> control-h: root.line ? root.line-h : compact ? self.height - self.control-y - Theme.pad-tight : min(Theme.touch, self.height - self.control-y - Theme.pad-narrow);
+    property <length> control-y: root.line ? (self.height - root.line-h) / 2 : Theme.pad-narrow + Theme.small + Theme.pad-narrow;
+    property <length> control-h: root.line ? root.line-h : min(Theme.touch, self.height - self.control-y - Theme.pad-narrow);
     // Where the control is across: under the name, or beside it on a line.
     property <length> cx: root.line ? root.pad + root.name-w + Theme.pad-narrow : root.pad;
     property <length> cw: root.line ? max(0px, self.width - root.cx - root.pad - root.value-w) : self.width - 2 * root.pad;
@@ -479,12 +458,12 @@ component Tile inherits Rectangle {
         font-size: data.kind == 6 ? Theme.body : Theme.small;
         font-weight: data.kind == 6 ? 700 : 400;
     }
-    property <length> knob-max: compact ? Theme.touch : 76px;
+    property <length> knob-max: 76px;
     property <length> drag-span: 150px;
     property <length> reach: Theme.thumb / 2; // a slider's thumb reaches past its ends
     property <bool> lit: data.editing || data.cursor;
-    property <color> ink: data.op >= 0 ? Theme.operators[data.op] : Theme.accent;
-    property <color> ink-dim: data.op >= 0 ? Theme.operators[data.op].with-alpha(0.75) : Theme.accent-dim;
+    property <color> ink: Theme.accent;
+    property <color> ink-dim: Theme.accent-dim;
     // A split button of icons says the chosen one's name at the top right.
     property <bool> says: data.kind == 2 && data.chosen >= 0 && data.chosen < data.icons.length && data.icons[data.chosen] > 0;
     // An upright slider or a drawbar: its name across the top over the column, its value under it (the foot).
@@ -494,7 +473,7 @@ component Tile inherits Rectangle {
     // row): the name across the top and the value under the knob, shrunk to 70% before it is cut. Decided by the name and
     // the tile, never the value, so turning a knob does not move its tile's text.
     property <length> value-room: Theme.small * 4.5;
-    property <bool> stacked: data.kind == 1 && !root.compact && !root.line && !root.cell && name-measure.preferred-width + root.value-room + 2 * root.pad + Theme.pad-narrow > self.width;
+    property <bool> stacked: data.kind == 1 && !root.line && name-measure.preferred-width + root.value-room + 2 * root.pad + Theme.pad-narrow > self.width;
     // The value beside the name: all the name leaves, and at least the value room (at most 45% of the tile), whatever
     // the value says.
     property <length> beside-w: max(self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow, min(root.value-room, (self.width - 2 * root.pad) * 0.45));
@@ -527,10 +506,10 @@ component Tile inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if !root.compact && !root.line && data.kind != 10 && data.kind != 11: Text {
+    if !root.line && data.kind != 10 && data.kind != 11: Text {
         x: root.pad;
         y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || root.stacked || (root.compact && data.kind == 1) ? parent.width - 2 * root.pad : parent.width - 2 * root.pad - root.beside-w;
+        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || root.stacked ? parent.width - 2 * root.pad : parent.width - 2 * root.pad - root.beside-w;
         text: data.name;
         color: Theme.muted;
         font-size: Theme.small;
@@ -538,20 +517,8 @@ component Tile inherits Rectangle {
         horizontal-alignment: root.upright ? center : left;
         overflow: elide;
     }
-    // A compact control's name: shrunk to 70% before it is cut.
-    if root.compact: FitText {
-        x: root.pad;
-        y: root.name-y;
-        width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || data.kind == 1 ? parent.width - 2 * root.pad : parent.width * 0.55 - root.pad;
-        height: Theme.compact-name;
-        text: data.name;
-        ink: Theme.muted;
-        size: Theme.small;
-        bold: true;
-        align: TextHorizontalAlignment.left;
-    }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !(root.compact && data.kind == 1) && !root.line && !root.upright && !root.stacked: Text {
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !root.line && !root.upright && !root.stacked: Text {
         x: parent.width - root.pad - root.beside-w;
         y: root.name-y;
         width: root.beside-w;
@@ -608,45 +575,9 @@ component Tile inherits Rectangle {
         lit: root.lit;
         ghost: data.ghost;
     }
-    property <length> knob-side: min(min(self.height - self.control-y - (self.compact ? Theme.pad-tight : Theme.margin) - (self.stacked ? Theme.small * 1.5 : 0px), self.width - 2 * self.pad), self.knob-max);
-    property <length> knob-x: self.compact ? self.pad : (self.width - self.knob-side) / 2;
-    // A compact knob under 28 px is a value cell instead: the value and a thin bar of where it stands (the operator table's
-    // level bar); the whole tile stays the touch target.
-    property <bool> cell: data.cell;
-    property <length> cell-bar: Theme.pad-tight;
-    if root.cell: FitText {
-        x: root.pad;
-        y: root.control-y;
-        width: parent.width - 2 * root.pad;
-        height: max(0px, root.control-h - root.cell-bar - Theme.hair);
-        text: data.value;
-        ink: data.editing ? Theme.accent : Theme.text;
-        size: Theme.small;
-        bold: true;
-        align: TextHorizontalAlignment.left;
-    }
-    if root.cell: Rectangle {
-        x: root.pad;
-        y: root.control-y + root.control-h - root.cell-bar;
-        width: parent.width - 2 * root.pad;
-        height: root.cell-bar;
-        border-radius: root.cell-bar / 2;
-        background: Theme.slider-track;
-        Rectangle {
-            x: data.bipolar ? min(parent.width / 2, parent.width * data.norm) : 0px;
-            width: data.bipolar ? abs(data.norm - 0.5) * parent.width : parent.width * data.norm;
-            border-radius: parent.border-radius;
-            background: root.lit ? root.ink : root.ink-dim;
-        }
-        if data.ghost >= 0: Thumb {
-            size: Theme.thumb * 0.75;
-            bar-cap: false;
-            hollow: true;
-            x: parent.width * data.ghost - self.width / 2;
-            y: (parent.height - self.height) / 2;
-        }
-    }
-    if data.kind == 1 && !root.cell: Knob {
+    property <length> knob-side: min(min(self.height - self.control-y - Theme.margin - (self.stacked ? Theme.small * 1.5 : 0px), self.width - 2 * self.pad), self.knob-max);
+    property <length> knob-x: (self.width - self.knob-side) / 2;
+    if data.kind == 1: Knob {
         ink: root.ink;
         ink-dim: root.ink-dim;
         x: root.knob-x;
@@ -667,18 +598,6 @@ component Tile inherits Rectangle {
         ink: data.editing ? Theme.accent : Theme.text;
         size: Theme.small;
     }
-    // A compact knob's value beside it, shrunk to 70% before it is cut.
-    if data.kind == 1 && root.compact && !root.cell: FitText {
-        x: root.knob-x + root.knob-side + root.pad;
-        y: root.control-y;
-        width: max(0px, parent.width - self.x - root.pad);
-        height: root.control-h;
-        text: data.value;
-        ink: data.editing ? Theme.accent : Theme.text;
-        size: Theme.small;
-        bold: true;
-        align: TextHorizontalAlignment.left;
-    }
     // A switch is a button, on in the accent.
     if data.kind == 3: Button {
         x: root.cx;
@@ -687,7 +606,7 @@ component Tile inherits Rectangle {
         height: root.control-h;
         text: data.value;
         on: data.on;
-        size: root.compact ? Theme.small : Theme.button;
+        size: Theme.button;
     }
     if data.kind == 4: Field {
         x: root.cx;
@@ -703,7 +622,7 @@ component Tile inherits Rectangle {
             text: data.value;
             icon: data.icon;
             room: self.width;
-            size: root.compact ? Theme.small : Theme.button;
+            size: Theme.button;
             left: true;
         }
         Image {
@@ -861,17 +780,7 @@ component ViewPanel inherits Section {
     property <length> last;
     // The theme's color for a view's ink (src/views.rs `Ink`).
     pure function ink(i: int) -> color {
-        // 32 and up: an operator's color dimmed; 24 and up: the text on it; 16 and up: the color (src/palette.rs).
-        if (i >= 32) {
-            return Theme.operators[i - 32].with-alpha(Theme.dim);
-        }
-        if (i >= 24) {
-            return Theme.operators-on[i - 24];
-        }
-        if (i >= 16) {
-            return Theme.operators[i - 16];
-        }
-        return i == 0 ? Theme.accent : i == 1 ? Theme.muted : i == 2 ? Theme.border : i == 3 ? Theme.text : i == 4 ? Theme.raised : i == 5 ? Theme.track : i == 6 ? Theme.background : i == 7 ? Theme.accent.with-alpha(Theme.wash-light) : i == 8 ? Theme.keys-white : i == 9 ? Theme.wash-color : i == 10 ? Theme.zone-faint : i == 12 ? Theme.focus : i == 13 ? transparent : i == 14 ? Theme.danger : i == 15 ? Theme.mark-off : Theme.on-accent;
+        return i == 0 ? Theme.accent : i == 1 ? Theme.muted : i == 2 ? Theme.border : i == 5 ? Theme.track : i == 6 ? Theme.background : i == 7 ? Theme.accent.with-alpha(Theme.wash-light) : i == 8 ? Theme.keys-white : i == 9 ? Theme.wash-color : i == 10 ? Theme.zone-faint : Theme.on-accent;
     }
     pure function stroke(w: int) -> length {
         return w == 0 ? Theme.hair : w == 1 ? Theme.thin : Theme.cursor-width;
@@ -894,34 +803,6 @@ component ViewPanel inherits Section {
         stroke: s.fill ? transparent : root.ink(s.ink); // a fill keeps the stroke width of a line, so both are placed alike
         stroke-width: root.stroke(s.width);
         commands: s.local;
-    }
-    for b in data.boxes: Rectangle {
-        x: b.x;
-        y: b.y;
-        width: b.w;
-        height: b.h;
-        border-radius: b.mark ? Theme.mark-radius(min(b.w, b.h)) : (b.h < Theme.touch ? Theme.scaled-radius(b.h) : Theme.radius / 2);
-        background: root.ink(b.fill);
-        border-width: b.edge >= 0 ? Theme.hair : 0px;
-        border-color: b.edge >= 0 ? root.ink(b.edge) : transparent;
-        // As drawFittedText with a least scale of 0.7: a text too wide for its box shrinks to 70% before it is cut.
-        measure := Text {
-            visible: false;
-            text: b.text;
-            font-size: Theme.small;
-            font-weight: b.bold ? 700 : 400;
-        }
-        Text {
-            width: parent.width;
-            height: parent.height;
-            text: b.text;
-            color: root.ink(b.text-ink);
-            font-size: Theme.small * max(0.7, min(1.0, (parent.width - 2 * Theme.pad-tight) / max(1px, measure.preferred-width), (parent.height - 2 * Theme.hair) / max(1px, Theme.small * 1.25)));
-            font-weight: b.bold ? 700 : 400;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            overflow: elide;
-        }
     }
     // A label too wide for its box shrinks to 70% before it is cut.
     for l in data.labels: Rectangle {
@@ -955,7 +836,7 @@ component ViewPanel inherits Section {
         border-radius: Theme.node / 2;
         background: Theme.text;
         border-width: p.lit || p.held ? 1.5 * Theme.cursor-width : Theme.cursor-width;
-        border-color: p.lit ? Theme.focus : root.ink(data.node);
+        border-color: p.lit ? Theme.focus : Theme.accent;
     }
     // Touch: a handle is taken and dragged; a drag elsewhere scrolls the page.
     TouchArea {

@@ -273,52 +273,14 @@ fn bottom_tabs_by_touch() {
     }
 }
 
-/// The FM plugin (recorded `params.list` and layout files, as tests/fm_layout.rs uses them).
-fn fm() -> (serde_json::Value, Vec<String>) {
-    (serde_json::from_str(&fixture("fm-0.6.7-params.json")).unwrap(), vec![fixture("fm-layout-compact.json"), fixture("fm-layout.json")])
-}
-
-// FM's view in Part Edit's pane: its pages along the bottom, the operator view's panels drawn above the strips (none
-// under them), and the dial still walks the view's own row over the tiles (its top) and reaches the strips after the
-// last tile.
-#[test]
-fn fms_view_in_part_edit() {
-    let (list, layouts) = fm();
-    for size in [FANTOM, DESKTOP] {
-        let (s, mut p) = open(&list, layouts.clone(), size, true);
-        let ui = s.ui.clone_strong();
-        let g = ui.global::<GridState>();
-        assert_eq!(g.get_layout(), 2, "{size:?}");
-        assert_eq!(g.get_pages().row_data(0).as_deref(), Some("Operators"), "{size:?}: the layout's pages");
-        let panels = super::shots::panels(&ui);
-        assert!(!panels.is_empty(), "{size:?}: the operator view is drawn");
-        let view = g.get_view_height();
-        for q in &panels {
-            assert!(q.y + q.h <= view + 0.5, "{size:?}: a panel ends over the strips: {} + {} in {view}", q.y, q.h);
-        }
-        p.act(Action::Move { pane: None, by: 1 });
-        p.act(Action::Move { pane: None, by: -1 });
-        assert_eq!(on(&ui), On::Nothing, "{size:?}: back from the first tile: the view's own row, over the tiles");
-        assert!(p.at_top(), "{size:?}: which is the top");
-        let n = g.get_tiles().row_count();
-        let mut moves = 0;
-        while !matches!(on(&ui), On::Page(_)) && moves < 400 {
-            p.act(Action::Move { pane: None, by: 1 });
-            moves += 1;
-        }
-        assert_eq!(on(&ui), On::Page(0), "{size:?}: the dial reaches the pages' strip after the {n} tiles");
-    }
-}
-
-// Pictures: FM, the organ and a generic page in Part Edit at the FANTOM's size and in a desktop window's, and each in a
+// Pictures: the organ and a generic page in Part Edit at the FANTOM's size and in a desktop window's, and each in a
 // desktop window outside Part Edit (automatic), in the keyboard's theme, in target/screens as tab-placement-*.png.
 #[test]
 fn tab_placement_pictures() {
-    let (fm_list, fm_layouts) = fm();
     let organ: serde_json::Value = super::drawbars::organ();
     let organ_layouts = vec![fixture("organ-layout.json"), fixture("organ-layout-compact.json")];
     let generic = super::tabs::five_pages();
-    for (name, list, layouts) in [("fm", &fm_list, &fm_layouts), ("organ", &organ, &organ_layouts), ("generic", &generic, &vec![])] {
+    for (name, list, layouts) in [("organ", &organ, &organ_layouts), ("generic", &generic, &vec![])] {
         for (place, size, pane) in [("fantom-part-edit", FANTOM, true), ("desktop-part-edit", DESKTOP, true), ("desktop-window", DESKTOP, false)] {
             let (s, _p) = open(list, layouts.clone(), size, pane);
             assert_eq!(s.ui.global::<GridState>().get_layout() == 2, pane, "{name} {place}");

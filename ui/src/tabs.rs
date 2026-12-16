@@ -27,9 +27,6 @@ pub struct Page {
     pub tabs: Vec<String>,
     /// The page's parameters in the plugin's order.
     pub params: Vec<Placed>,
-    /// The page's tabs were the indexes of one view: they are not tabs, the view shows its siblings as a master and
-    /// a detail (`Model::fold_indexed`), and these are what its indexes were called.
-    pub indexed: Option<Indexed>,
     /// A third level (a layout file's nested pages, RFC 0051 step 3): the second level's names, each with the range of
     /// `tabs` under it (one tab, of its own name, for an entry of elements). Empty: `tabs` are the second level.
     pub groups: Vec<(String, std::ops::Range<usize>)>,
@@ -50,13 +47,6 @@ impl Page {
     pub fn third(&self, tab: usize) -> std::ops::Range<usize> {
         self.groups.get(self.group_of(tab)).filter(|g| g.1.len() > 1).map_or(0..0, |g| g.1.clone())
     }
-}
-
-/// The view a page's former tabs were the indexes of, and the tabs' names by index ("Operator 3" for 3).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Indexed {
-    pub view: u64,
-    pub names: Vec<(u64, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,28 +90,9 @@ pub struct Entry {
 impl Model {
     /// The model a plugin gets: its declared pages and tabs where it declares any, else the inferred ones.
     pub fn build(params: &[Param], declared: Option<&Declared>) -> Model {
-        let mut model = match declared {
+        match declared {
             Some(d) => Model::declared(params, d),
             None => Model::inferred(params),
-        };
-        model.fold_indexed(params);
-        model
-    }
-
-    /// A page whose tabs are exactly the indexes of one view that has an overview is not a page of tabs: the tabs go
-    /// and the view shows its indexes as a master and detail (ui/TABS.md "Tabs that are indexes"). The rule: two or
-    /// more tabs; every tab but at most one with no name (the page's own, which keeps its parameters above where
-    /// the tabs were) is a name ending in a number, all with the same words before it and no number twice; every
-    /// parameter on such a tab is of one and the same view and carries the tab's number as its index; and that view
-    /// has an overview (an algorithm: `grid::master_view`). Anything else stays tabs.
-    pub fn fold_indexed(&mut self, params: &[Param]) {
-        for page in &mut self.pages {
-            let Some(found) = indexed_view(params, page) else { continue };
-            page.tabs.clear();
-            for x in &mut page.params {
-                x.tab = None;
-            }
-            page.indexed = Some(found);
         }
     }
 
@@ -144,7 +115,7 @@ impl Model {
                         }
                     })
                     .collect();
-                Page { name, tabs, params: placed, indexed: None, groups: vec![] }
+                Page { name, tabs, params: placed, groups: vec![] }
             })
             .collect();
         Model { pages }
@@ -221,7 +192,7 @@ impl Model {
                 })
                 .collect();
             if !params_on.is_empty() {
-                model.pages.push(Page { name, tabs: page_tabs, params: params_on, indexed: None, groups: vec![] });
+                model.pages.push(Page { name, tabs: page_tabs, params: params_on, groups: vec![] });
             }
         }
         model
@@ -251,42 +222,6 @@ impl Model {
         }
         groups
     }
-}
-
-/// The view a page's tabs are the indexes of, with their names, when they are (`Model::fold_indexed`).
-pub fn indexed_view(params: &[Param], page: &Page) -> Option<Indexed> {
-    if page.tabs.len() < 2 {
-        return None;
-    }
-    let mut stem: Option<String> = None;
-    let mut view: Option<u64> = None;
-    let mut names: Vec<(u64, String)> = Vec::new();
-    let mut numbered_tabs = 0;
-    for (t, name) in page.tabs.iter().enumerate() {
-        let on: Vec<&Param> = page.params.iter().filter(|x| x.tab == Some(t)).map(|x| &params[x.param]).collect();
-        if on.is_empty() {
-            return None;
-        }
-        if name.is_empty() {
-            continue; // the page's own tab ("General"): kept above where the tabs were
-        }
-        let (words, number) = crate::params::numbered(name);
-        if number < 1 || stem.as_ref().is_some_and(|s| *s != words) || names.iter().any(|n| n.0 == number as u64) {
-            return None;
-        }
-        stem = Some(words);
-        for p in &on {
-            if p.view == 0 || p.index != number as u64 || view.is_some_and(|v| v != p.view) {
-                return None;
-            }
-            view = Some(p.view);
-        }
-        names.push((number as u64, name.clone()));
-        numbered_tabs += 1;
-    }
-    let view = view?;
-    let members: Vec<usize> = page.params.iter().map(|x| x.param).collect();
-    (numbered_tabs >= 2 && crate::grid::master_view(params, &members) == Some(view)).then_some(Indexed { view, names })
 }
 
 /// What is left of a module path below a declared page and tab: the page's name and the tab's name drop off its
@@ -356,79 +291,10 @@ pub fn two_lines(label: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grid::Param;
     use serde_json::json;
 
     fn placed(param: usize, tab: Option<usize>, heading: &str) -> Placed {
         Placed { param, tab, heading: heading.into() }
-    }
-
-    /// A page whose tabs are exactly the indexes of one view (all of its parameters are of that view, each on the
-    /// tab carrying its index, with an algorithm field for the view's overview).
-    fn voices(params: &[Param], tabs: &[&str]) -> Model {
-        let params_on: Vec<Placed> = params.iter().enumerate().map(|(i, _)| placed(i, Some(i), "")).collect();
-        Model { pages: vec![Page { name: "Voices".into(), tabs: tabs.iter().map(|t| t.to_string()).collect(), params: params_on, indexed: None, groups: vec![] }] }
-    }
-
-    /// The model folds the two tabs (each the whole of one view's parameters, named "N", carrying index N) into a
-    /// master and a detail; the tabs go and every parameter sits above.
-    #[test]
-    fn a_pages_tabs_that_are_one_views_indexes_fold_into_a_master_and_detail() {
-        let params = vec![
-            Param { id: 0, view: 7, index: 1, field: "algorithm".into(), ..Default::default() },
-            Param { id: 1, view: 7, index: 2, field: "algorithm".into(), ..Default::default() },
-        ];
-        let mut model = voices(&params, &["Voices 1", "Voices 2"]);
-        model.fold_indexed(&params);
-        assert_eq!(model.pages[0].tabs, Vec::<String>::new());
-        assert!(model.pages[0].params.iter().all(|x| x.tab.is_none()), "a folded view's parameters sit above the tabs");
-        assert_eq!(model.pages[0].indexed, Some(Indexed { view: 7, names: vec![(1, "Voices 1".into()), (2, "Voices 2".into())] }));
-    }
-
-    /// A page whose own unnamed tab ("General", see `Declared`) is among the others still folds when two named
-    /// tabs are whole views; the unnamed tab's parameters have no index and stay above like the rest.
-    #[test]
-    fn the_pages_own_unnamed_tab_stays_above_a_folded_view() {
-        let params = vec![
-            Param { id: 0, view: 9, index: 1, field: "algorithm".into(), ..Default::default() },
-            Param { id: 1, view: 9, index: 2, field: "algorithm".into(), ..Default::default() },
-            Param { id: 2, ..Default::default() },
-        ];
-        let mut model = voices(&params, &["Voices 1", "Voices 2", ""]);
-        model.fold_indexed(&params);
-        assert_eq!(model.pages[0].indexed, Some(Indexed { view: 9, names: vec![(1, "Voices 1".into()), (2, "Voices 2".into())] }));
-        assert!(model.pages[0].params.iter().all(|x| x.tab.is_none()));
-    }
-
-    /// Tabs that are not each a whole of one view stay tabs: a parameter carrying the wrong index, parameters of
-    /// different views, and a tab whose name has no number.
-    #[test]
-    fn tabs_that_are_not_one_views_indexes_stay_tabs() {
-        // The second tab's parameter carries the wrong index.
-        let wrong_index = vec![
-            Param { id: 0, view: 7, index: 1, field: "algorithm".into(), ..Default::default() },
-            Param { id: 1, view: 7, index: 5, field: "algorithm".into(), ..Default::default() },
-        ];
-        let mut a = voices(&wrong_index, &["Voices 1", "Voices 2"]);
-        a.fold_indexed(&wrong_index);
-        assert_eq!(a.pages[0].indexed, None);
-        assert_eq!(a.pages[0].tabs, ["Voices 1", "Voices 2"]);
-        // The two tabs carry different views.
-        let mixed_views = vec![
-            Param { id: 0, view: 7, index: 1, field: "algorithm".into(), ..Default::default() },
-            Param { id: 1, view: 8, index: 2, field: "algorithm".into(), ..Default::default() },
-        ];
-        let mut b = voices(&mixed_views, &["Voices 1", "Voices 2"]);
-        b.fold_indexed(&mixed_views);
-        assert_eq!(b.pages[0].indexed, None);
-        // A tab whose name has no trailing number.
-        let unnamed = vec![
-            Param { id: 0, view: 7, index: 1, field: "algorithm".into(), ..Default::default() },
-            Param { id: 1, view: 7, index: 2, field: "algorithm".into(), ..Default::default() },
-        ];
-        let mut c = voices(&unnamed, &["Voices 1", "Mixed"]);
-        c.fold_indexed(&unnamed);
-        assert_eq!(c.pages[0].indexed, None);
     }
 
     /// `declared_in` reads nothing when a `params.list` answer declares no tabs: `uiTabs`
@@ -451,7 +317,6 @@ mod tests {
             name: "Env".into(),
             tabs: vec!["A".into(), "B".into()],
             params: vec![placed(0, None, "h1"), placed(1, Some(0), "h1"), placed(2, Some(1), "h2"), placed(3, Some(0), "h2")],
-            indexed: None,
             groups: vec![],
         }] };
         assert_eq!(model.groups(0, Some(0)), vec![("h1".to_string(), vec![0, 1]), ("h2".to_string(), vec![3])]);
