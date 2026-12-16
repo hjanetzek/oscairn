@@ -634,8 +634,10 @@ fn first_difference(expected: &str, actual: &str) -> String {
 /// The whole host script through Host.cpp and the Rust port: every output at full precision.
 #[test]
 fn the_host_matches_the_cpp() {
-    let oracle = PathBuf::from(std::env::var_os("OSCAIRN_LV2_HOST_ORACLE").expect("OSCAIRN_LV2_HOST_ORACLE is set by ctest"));
-    let bundle = std::env::var("OSCAIRN_LV2_TEST_BUNDLE").expect("OSCAIRN_LV2_TEST_BUNDLE is set by ctest");
+    // Other ctests run `cargo test` without a filter; only the lv2-host-rust test sets these.
+    let Some(oracle) = std::env::var_os("OSCAIRN_LV2_HOST_ORACLE") else { return };
+    let oracle = PathBuf::from(oracle);
+    let Ok(bundle) = std::env::var("OSCAIRN_LV2_TEST_BUNDLE") else { return };
     let root = std::env::temp_dir().join(format!("oscairn-lv2-host-diff-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let cpp = root.join("cpp");
