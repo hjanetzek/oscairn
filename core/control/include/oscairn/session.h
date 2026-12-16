@@ -1061,7 +1061,7 @@ namespace oscairn
                                bool acceptUnsignedCode, bool checkOnly, bool replace, const std::optional<std::string>& recordAs = std::nullopt, bool trustedRequest = true);
         // Records a format 4 package as kind "package" with its parts and the optional ones chosen (packages.json version 2).
         void recordParts(const Package4& package, const std::vector<std::string>& optional, const std::string& repository, bool otherBuild, const std::map<std::string, std::vector<std::string>>& appGrants = {}); // appGrants: each app's permissions granted, by ID
-        void settleApps(); // the app store as packages.json records it: what an install or removal cut short is swept
+        void settleApps(); // what an install or removal cut short is swept from the app store; a complete version never
         // The listings of the parts recorded as installed that are still here as recorded (a library part's library, an asset
         // part's library at its version, a build part's plugins in the store), which a repository install neither fetches nor installs again.
         std::vector<std::string> heldListings();

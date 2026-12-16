@@ -178,25 +178,59 @@ pub fn find(folder: &Path) -> Vec<Manifest> {
     out
 }
 
+/// Whether version `a` is older than `b`, as the engine compares them (core/plugin-host/src/assets.cpp's `older`): by
+/// the parts between dots, hyphens and pluses, numbers by value and before words, a missing part as 0.
+fn older(a: &str, b: &str) -> bool {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.split(['.', '-', '+']).collect(), b.split(['.', '-', '+']).collect());
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or("0"), y.get(i).copied().unwrap_or("0"));
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        match (number(p), number(q)) {
+            (true, true) => {
+                let (p, q) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
+                if p.len() != q.len() {
+                    return p.len() < q.len();
+                }
+                if p != q {
+                    return p < q;
+                }
+            }
+            (pn, qn) if pn != qn => return pn,
+            _ if p != q => return p < q,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The apps the engine installed from packages, as its package records name them (`packages.json` in the data folder
 /// `data`, RFC 0022 "Packaging"): each app part for this platform names a version, whose build is
-/// `Apps/<id>@<version>/<platform>/`, complete once the engine has written its `installed.json`. Its grants are the
-/// record's, never what its app.json asks (an update asking for more is refused at install until the person confirms);
-/// it is on trial while an earlier complete version is kept. A version no record names is not an app; one whose
-/// app.json names another ID or version than its record is left out and said on stderr.
+/// `Apps/<id>@<version>/<platform>/`, complete once the engine has written its `installed.json`. Where several
+/// packages carry one app, the newest version any of them names is the app (another package naming an older one takes
+/// nothing from an update), with that record's grants, never what its app.json asks (an update asking for more is
+/// refused at install until the person confirms); it is on trial while another complete version is kept. A version no
+/// record names is not an app; one whose app.json names another ID or version than its record is left out and said on
+/// stderr.
 pub fn installed(data: &Path) -> Vec<Manifest> {
     let file = data.join("packages.json");
     let doc = std::fs::metadata(&file).ok().filter(|m| m.len() <= 16 << 20).and_then(|_| std::fs::read_to_string(&file).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let mut out: Vec<Manifest> = Vec::new();
+    // Each app's newest recorded version and its grants, by ID.
+    let mut newest: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     let parts = doc.iter().flat_map(|d| d["packages"].as_array().into_iter().flatten()).flat_map(|r| r["parts"].as_array().into_iter().flatten());
     for q in parts.filter(|q| q["kind"] == "app" && q["platform"].as_str() == Some(platform().as_str())).take(4096) {
         let (Some(id), Some(version)) = (q["id"].as_str().filter(|i| app_id(i)), q["version"].as_str().filter(|v| app_id(v))) else { continue };
-        let store = data.join("Apps");
-        if !store.join(format!("{id}@{version}")).join("installed.json").is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(id)) {
+        let granted: Vec<String> = q["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| named(p)).take(MAX_LIST).map(String::from).collect();
+        if newest.get(id).is_none_or(|(v, _)| older(v, version)) {
+            newest.insert(id.into(), (version.into(), granted));
+        }
+    }
+    let store = data.join("Apps");
+    let mut out: Vec<Manifest> = Vec::new();
+    for (id, (version, granted)) in newest {
+        if !store.join(format!("{id}@{version}")).join("installed.json").is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
             continue;
         }
         let folder = store.join(format!("{id}@{version}")).join(platform());
-        let granted: Vec<String> = q["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| named(p)).take(MAX_LIST).map(String::from).collect();
         // Another complete version of it kept: this one has not started once yet.
         let trial = std::fs::read_dir(&store).into_iter().flatten().filter_map(Result::ok).any(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -407,6 +441,9 @@ mod tests {
         assert_eq!(found.iter().map(|m| (m.id.as_str(), m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("com.example.gig", "1.10.0", true)]);
         assert_eq!(found[0].folder, store.join("com.example.gig@1.10.0").join(platform()));
         assert_eq!(found[0].permissions, ["library"], "the record's grants, not what its app.json asks");
+        // Two packages carrying the app, the one naming the older version first: the newest named is the app.
+        record(&[("com.example.gig", "1.9.0"), ("com.example.gig", "1.10.0")]);
+        assert_eq!(installed(&root).iter().map(|m| (m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("1.10.0", true)], "the newest any record names");
         record(&[("com.example.gig", "2.0.0")]);
         assert!(installed(&root).is_empty(), "a record naming a version cut short names no app");
         record(&[("com.example.gig", "1.10.0")]);
