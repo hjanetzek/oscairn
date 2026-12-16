@@ -30,6 +30,7 @@ from pathlib import Path
 
 server, plugin, tool, builder = (Path(a).resolve() for a in sys.argv[1:5])
 machine = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x86_64', 'AMD64': 'x86_64'}[host.machine()]
+posix = os.name != 'nt'  # Windows has no execute bits or read-only folders as POSIX has, and links need a privilege
 here = ('macos' if sys.platform == 'darwin' else 'windows' if sys.platform == 'win32' else 'linux') + '-' + machine
 other = 'linux-arm64' if here != 'linux-arm64' else 'linux-x86_64'
 failures = 0
@@ -180,10 +181,11 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         build = home / 'Apps' / 'com.example.gig@1.0.0' / here
         check(versions() == ['com.example.gig@1.0.0'] and (build / 'app.json').is_file() and not (build.parent / other).exists(),
               'this platform\'s build alone, in Apps/<id>@<version>/<platform>/')
-        check(not os.access(build / 'bin' / 'gig', os.W_OK) and not os.access(build / 'bin', os.W_OK) and os.access(build / 'bin' / 'gig', os.X_OK),
-              'read-only to the app, still runnable')
-        check(all(not os.access(f, os.X_OK) for f in build.rglob('*') if f.is_file() and f != build / 'bin' / 'gig'), 'no file but its program is runnable')
-        check(not os.access(build.parent / 'installed.json', os.W_OK) and not os.access(build.parent, os.W_OK), 'its record and version folder are read-only too')
+        if posix:
+            check(not os.access(build / 'bin' / 'gig', os.W_OK) and not os.access(build / 'bin', os.W_OK) and os.access(build / 'bin' / 'gig', os.X_OK),
+                  'read-only to the app, still runnable')
+            check(all(not os.access(f, os.X_OK) for f in build.rglob('*') if f.is_file() and f != build / 'bin' / 'gig'), 'no file but its program is runnable')
+            check(not os.access(build.parent / 'installed.json', os.W_OK) and not os.access(build.parent, os.W_OK), 'its record and version folder are read-only too')
         record = json.loads((home / 'packages.json').read_text())
         granted = [q.get('permissions') for r in record['packages'] for q in r.get('parts', []) if q['kind'] == 'app']
         check(granted == [['library']], 'the permissions granted are in its package record: ' + json.dumps(granted))
@@ -258,18 +260,19 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         put(home / 'AppData' / 'com.example.gig' / 'state.txt', 'someone else\'s')
         refused(v1, 'kept data', 'data no install recorded is handed to no one')
         # A link at the data folder is removed, never followed.
-        start()
-        install(v1)
-        outside = temp / 'outside'
-        put(outside / 'keep' / 'file', 'outside')
-        (outside / 'keep' / 'file').chmod(0o444)
-        (outside / 'keep').chmod(0o555)
-        os.rename(home / 'AppData' / 'com.example.gig', temp / 'moved-data')
-        os.symlink(outside, home / 'AppData' / 'com.example.gig')
-        rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
-        check(not os.path.lexists(home / 'AppData' / 'com.example.gig') and (outside / 'keep' / 'file').is_file()
-              and not os.access(outside / 'keep' / 'file', os.W_OK) and not os.access(outside / 'keep', os.W_OK), 'a link at the data folder goes, what it points at untouched')
-        (outside / 'keep').chmod(0o755)
+        if posix:
+            start()
+            install(v1)
+            outside = temp / 'outside'
+            put(outside / 'keep' / 'file', 'outside')
+            (outside / 'keep' / 'file').chmod(0o444)
+            (outside / 'keep').chmod(0o555)
+            os.rename(home / 'AppData' / 'com.example.gig', temp / 'moved-data')
+            os.symlink(outside, home / 'AppData' / 'com.example.gig')
+            rpc('packages.uninstall', {'id': 'com.example.gig-package', 'withData': True})
+            check(not os.path.lexists(home / 'AppData' / 'com.example.gig') and (outside / 'keep' / 'file').is_file()
+                  and not os.access(outside / 'keep' / 'file', os.W_OK) and not os.access(outside / 'keep', os.W_OK), 'a link at the data folder goes, what it points at untouched')
+            (outside / 'keep').chmod(0o755)
         # An installed version whose record cannot be read holds every update back.
         start()
         install(v1)
