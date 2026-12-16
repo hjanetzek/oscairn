@@ -109,12 +109,20 @@ struct Shared {
     note_head: AtomicU64,
     note_tail: AtomicU64,
     panic: AtomicBool,
+    all_off: AtomicBool,     // all_notes_off, not a queue overflow: plugins behind note effects are reset too
+    end_ringing: AtomicBool, // all_notes_off: ring_out ends the last Performance's plugins at once
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
     input_controls: AtomicBool,
+}
+
+fn all_notes_off(s: &Shared) {
+    s.all_off.store(true, Relaxed);
+    s.panic.store(true, Release);
+    s.end_ringing.store(true, Release);
 }
 
 fn curve_number(c: TempoCurve) -> u8 {
@@ -461,6 +469,8 @@ impl Session {
             note_head: AtomicU64::new(0),
             note_tail: AtomicU64::new(0),
             panic: AtomicBool::new(false),
+            all_off: AtomicBool::new(false),
+            end_ringing: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
             poly_aftertouch: AtomicBool::new(true),
@@ -784,6 +794,12 @@ impl Session {
         })?;
         self.ramp_gains = true; // as set_node_enabled
         Ok(())
+    }
+
+    /// Session::allNotesOff: every note released at the next block, every plugin taking notes reset, and the last
+    /// Performance's plugins still ringing out ended. Atomic flags only: a controller's panic button plays it at once.
+    pub fn all_notes_off(&self) {
+        all_notes_off(&self.shared);
     }
 
     /// Whether a plugin is switched off, and whether it still rings out (graph.get's enabled and ringing).
@@ -1396,13 +1412,18 @@ impl SessionAudio {
             }
             self.transport.set_playing(s.playing.load(Relaxed));
         }
-        // The queued notes; after a lost one, the burst is dropped.
-        // shortcut: no emergency release to the graph input yet (Graph::panicInput); the queue is only emptied.
+        // The queued notes. The overflow flag is taken before the queue's head, so the burst dropped holds every note
+        // published before it. After a lost one, or a panic: the burst is dropped and the graph input's destinations
+        // released (Graph::panicInput); a panic resets every plugin that takes notes too (Graph::panicNotes).
         let mut count = 0usize;
         let mut tail = s.note_tail.load(Relaxed);
         let panic = s.panic.swap(false, Acquire);
         let head = s.note_head.load(Acquire);
         if panic {
+            self.graph.panic_input();
+            if s.all_off.swap(false, Acquire) {
+                self.graph.panic_notes();
+            }
             tail = head;
         } else {
             while tail != head {
@@ -1454,6 +1475,41 @@ mod tests {
     fn block(audio: &mut SessionAudio) {
         let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
         assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 64));
+    }
+
+    // A note lost to the full queue drops the burst and releases what the graph input holds (Graph::panicInput), as the
+    // C++ does: no transcript can fill the queue, which a client's notes reach one request at a time.
+    #[test]
+    fn a_lost_note_releases_the_held_ones() -> Result<(), String> {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
+        let mut render = |session: &mut Session, blocks: u32| -> Result<f32, String> {
+            let mut peak = 0f32;
+            for _ in 0..blocks {
+                session.service()?;
+                audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+                peak = left.iter().chain(&right).fold(0f32, |m, x| m.max(x.abs()));
+            }
+            Ok(peak)
+        };
+        let node = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, 0)?;
+        session.commit()?;
+        session.note(true, 60, 0.8, 0)?;
+        assert!(render(&mut session, 8)? > 0.0, "the held note sounds");
+        let mut queued = 0;
+        while session.note(false, 99, 0.0, 0)? {
+            queued += 1;
+        }
+        assert_eq!(queued, NOTE_QUEUE);
+        assert!(render(&mut session, 400)? == 0.0, "released by the lost note's panic");
+        Ok(())
     }
 
     // input.aftertouch channel: key pressure folds into its channel's, the highest key's, sent only on change

@@ -438,6 +438,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "transport.set" => transport_set(session, p),
         "notes.send" => notes_send(session, p),
+        "notes.panic" => {
+            fields(p, &[])?;
+            session.all_notes_off();
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
         "notes.controller" => {
             fields(p, &["controller", "value", "channel", "input"])?;
             let controller = integer(p.member("controller"), 119)?;

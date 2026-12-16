@@ -30,7 +30,7 @@ use oscairn_engine_core::graph::Graph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{Acquire, SeqCst};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2062,16 +2062,19 @@ impl Session {
 
     /// parts.cpp's Session::ringOut: an off plugin stops sounding once it has rung out (no note sounding through it, and
     /// asleep or silent three seconds; 30 s after it was switched off with no note held; or two minutes after); the
-    /// last Performance's nodes go the same way, kept warm when silent.
-    // shortcut: no panics, fades or evictions yet.
+    /// last Performance's nodes go the same way, kept warm when silent, and all at once on a panic (all_notes_off). One
+    /// cut short while it still sounds is removed, not kept warm.
+    // shortcut: no fades or evictions yet.
     fn ring_out(&mut self) {
+        // A panic is taken now, staged edits or not: kept for a later tick, it ended the tail of a change made since.
+        let panic = self.shared.end_ringing.swap(false, Acquire);
         if self.staged {
             return;
         }
         let (quiet, limit, held) = ((self.rate * 3.0) as u64, (self.rate * 30.0) as u64, (self.rate * 120.0) as u64);
         let rung: Vec<u32> = self.disabled.iter().copied().filter(|n| !self.rung_out.contains(n) && self.graph.idle(*n, quiet, limit, held)).collect();
         self.rung_out.extend(&rung);
-        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| self.graph.idle(n, quiet, limit, held)).collect();
+        let gone: Vec<u32> = self.performance.leaving.iter().copied().filter(|&n| panic || self.graph.idle(n, quiet, limit, held)).collect();
         if gone.is_empty() && rung.is_empty() {
             // A played change's ramp over: its plan again, without the routes it faded out.
             if !self.graph.settled() {
@@ -2081,7 +2084,7 @@ impl Session {
         }
         let mut limited = false;
         for n in gone {
-            limited |= !self.graph.silent(n, (self.rate / 10.0) as u64);
+            limited |= !panic && !self.graph.silent(n, (self.rate / 10.0) as u64);
             if self.graph.silent(n, quiet) {
                 self.keep_warm(n);
             } else {

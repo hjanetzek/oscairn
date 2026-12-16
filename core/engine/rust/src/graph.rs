@@ -276,6 +276,8 @@ pub struct GraphAudio {
     midi: [oscairn_midi; MAX_MIDI_OUT],
     midi_count: u32,
     params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued values and modulation (Graph::blockParameters_)
+    panic_input: bool,                          // the next block releases the graph input's notes (Graph::panicInput)
+    panic_notes: bool,                          // the next block resets every plugin that takes notes (Graph::panicNotes)
     deadlines: bool,
     low_slack: f32,
     worker_budget_us: f32,
@@ -346,6 +348,8 @@ impl Graph {
             midi: [oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
             midi_count: 0,
             params: std::array::from_fn(|_| oscairn_param { node: 0, event: Event([0; 64]) }),
+            panic_input: false,
+            panic_notes: false,
             deadlines: env("OSCAIRN_WORKER_DEADLINE").is_some_and(|v| v != "0"),
             low_slack: env("OSCAIRN_DEADLINE_SLACK_US").map_or(0.0, |us| us.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1e6)),
             worker_budget_us,
@@ -1424,6 +1428,15 @@ impl GraphAudio {
         replacement
     }
 
+    /// Graph::panicInput: the next block releases every note the graph input holds (audio thread).
+    pub fn panic_input(&mut self) {
+        self.panic_input = true;
+    }
+    /// Graph::panicNotes: the next block resets every plugin that takes notes too (audio thread).
+    pub fn panic_notes(&mut self) {
+        self.panic_notes = true;
+    }
+
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
     /// `events` entering at the graph input, tagged with their sources. False: invalid arguments, outputs silenced.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32, transport: Option<&clap_event_transport>, events: &[Event], tags: Option<&[u8]>) -> bool {
@@ -1446,6 +1459,7 @@ impl GraphAudio {
         }
         let x = &*self.exchange;
         x.frames.store(x.frames.load(Relaxed) + u64::from(frames), Relaxed); // this thread's alone
+        let (panic_input, panic_notes) = (std::mem::take(&mut self.panic_input), std::mem::take(&mut self.panic_notes));
         for i in 1..LIVE_GAINS {
             let x = &*self.exchange;
             let jump = x.live_jump.get(i).is_some_and(|j| j.load(Relaxed) && j.swap(false, Acquire));
@@ -1503,8 +1517,8 @@ impl GraphAudio {
             params: self.params.as_ptr(),
             param_count: param_count as u32,
             beat: &beat,
-            panic_input: false,
-            panic_notes: false,
+            panic_input,
+            panic_notes,
             listening: false,
             parallel: false, // shortcut: no audio helpers yet; a wave's steps render here in turn, which sounds the same
             deadlines: self.deadlines,
