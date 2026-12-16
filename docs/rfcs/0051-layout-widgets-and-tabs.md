@@ -401,7 +401,7 @@ installed plugins' widgets at install is not built (the idle queue is enough for
   the shell has no boundary there short of the whole loop, after which its state could not be trusted. Such a panic
   ends the shell (the engine, a process apart, keeps playing). The audit and the limits keep known causes out, and
   step 5's check runs every widget in a child process before it is installed. A product turns widgets off by building
-  without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, off by default and in the device build): then no
+  without the `widgets` cargo feature (CMake's `OSCAIRN_UI_WIDGETS`, on by default and in the device build since #625): then no
   widget code is in the shell and every widget is its fallback.
 - The step 1 probe is built only with the `widget-probe` cargo feature, for measurement builds; a widgets build
   without it does not read the `widget-probe` file.

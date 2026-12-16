@@ -85,6 +85,8 @@ endif
 ifeq ($(BR2_PACKAGE_OSCAIRN_UI),y)
 OSCAIRN_DEPENDENCIES += udev libinput libxkbcommon fontconfig
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI=ON
+# Widgets a plugin ships in its layout files (RFC 0051), drawn on the device too (+5.7 MB, the owner's gate).
+OSCAIRN_CONF_OPTS += -DOSCAIRN_UI_WIDGETS=ON
 else
 OSCAIRN_CONF_OPTS += -DOSCAIRN_UI=OFF
 endif

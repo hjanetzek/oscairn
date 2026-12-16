@@ -76,8 +76,9 @@ endif()
 # The UI in Rust (docs/rust-ui.md), the desktop app and the device's screens. Off by default:
 # cargo downloads its crates (Slint) on the first build.
 option(OSCAIRN_UI "Build the Rust UI, oscairn-ui (downloads its crates)" OFF)
-# Widgets compiled at run time (RFC 0051, the cargo feature widgets), and the widget check oscairn-plugin-check runs.
-option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" OFF)
+# Widgets compiled at run time (RFC 0051, the cargo feature widgets), and the widget check oscairn-plugin-check runs: on
+# in the desktop builds and the device's (os/buildroot/package/oscairn); off, every widget draws its fallback.
+option(OSCAIRN_UI_WIDGETS "Build the Rust UI with run-time widgets (slint-interpreter)" ON)
 add_subdirectory(core)
 if(OSCAIRN_POSIX_HOST)
     add_subdirectory(devices/roland-fantom0)
