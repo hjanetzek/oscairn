@@ -10,6 +10,10 @@ set(ui_features --no-default-features --features $<IF:$<OR:$<BOOL:${OSCAIRN_ROLA
 if(OSCAIRN_UI_WIDGETS)
     list(APPEND ui_features --features widgets)
 endif()
+# A measurement build (#734): the probe that opens screens for frame-time measurements on a device. Never a product's.
+if(OSCAIRN_UI_PROBE)
+    list(APPEND ui_features --features widget-probe)
+endif()
 set(ui_options "")
 # The release and the commit the programs are built with, which the Settings app's About page says (src/settings_keys.rs).
 set(ui_env RUSTUP_AUTO_INSTALL=0 "OSCAIRN_RELEASE=${OSCAIRN_RELEASE}" "OSCAIRN_SOURCE_COMMIT=${OSCAIRN_SOURCE_COMMIT}")
