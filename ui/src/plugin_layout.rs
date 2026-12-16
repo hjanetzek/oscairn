@@ -53,7 +53,6 @@ pub fn model(layout: &Layout) -> Model {
             name: p.title.clone(),
             tabs: p.tabs.clone(),
             params: p.items.iter().map(|i| Placed { param: i.param, tab: i.tab, heading: i.heading.clone() }).collect(),
-            indexed: None,
             groups: p.groups.clone(),
         })
         .collect();

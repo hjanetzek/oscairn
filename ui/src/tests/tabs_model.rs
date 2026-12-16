@@ -62,7 +62,6 @@ fn fixtures() -> Vec<(&'static str, serde_json::Value)> {
         ("two pages", super::grid::every_kind()),
         ("search's three pages", super::search::big_plugin()),
         ("the basic synth", super::grid::basic_synth()),
-        ("the fm plugin", super::fm::fm_n(&[super::fm::parallel()])),
         ("no modules", json!({ "parameters": words })),
         ("numbered pages", json!({ "parameters": numbered })),
     ]

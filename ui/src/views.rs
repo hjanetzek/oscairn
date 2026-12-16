@@ -14,8 +14,8 @@ use crate::grid::{self, Envelope, Param};
 /// How near a touch must be to take a handle (ParameterGrid.cpp `reach`, touch mode).
 pub const REACH: f32 = 24.;
 
-/// The theme color a shape, label or box is drawn in (slint/grid.slint maps each to the theme): a number the
-/// widget decodes, 0 to 12 the theme's colors by role, 16 to 39 the FM view's operator colors.
+/// The theme color a shape or label is drawn in (slint/grid.slint maps each to the theme): a number the
+/// widget decodes, the theme's colors by role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ink(pub i32);
 
@@ -24,8 +24,6 @@ impl Ink {
     pub const Accent: Ink = Ink(0);
     pub const Muted: Ink = Ink(1);
     pub const Border: Ink = Ink(2);
-    pub const Text: Ink = Ink(3);
-    pub const Raised: Ink = Ink(4);
     /// The border faintly: a plot's frame and baselines.
     pub const Frame: Ink = Ink(5);
     pub const Background: Ink = Ink(6);
@@ -36,24 +34,6 @@ impl Ink {
     /// The zone a key map is for, and the others.
     pub const Zone: Ink = Ink(9);
     pub const ZoneFaint: Ink = Ink(10);
-    /// The cursor's color (the theme's `focus`).
-    pub const Focus: Ink = Ink(12);
-    /// Nothing: a box with no fill.
-    pub const Clear: Ink = Ink(13);
-    /// A mute's color when on, and a mark that is off (mute and solo, as Play's and the mixer's are drawn).
-    pub const Danger: Ink = Ink(14);
-    pub const MarkOff: Ink = Ink(15);
-
-    /// The color of operator `n` (0 to 7: src/palette.rs), the text that reads on it, and the color dimmed.
-    pub fn operator(n: usize) -> Ink {
-        Ink(16 + n.min(7) as i32)
-    }
-    pub fn on_operator(n: usize) -> Ink {
-        Ink(24 + n.min(7) as i32)
-    }
-    pub fn dim_operator(n: usize) -> Ink {
-        Ink(32 + n.min(7) as i32)
-    }
 }
 
 /// A path in the panel's pixels: stroked (`width`: 0 a hairline, 1 thin, 2 the cursor's) or filled.
@@ -85,33 +65,16 @@ pub struct Label {
     pub align: i32,
 }
 
-/// A rounded box with a text in it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BoxDraw {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub fill: Ink,
-    pub edge: Option<Ink>,
-    pub text: String,
-    pub text_ink: Ink,
-    pub bold: bool,
-    /// Drawn with a mark's corners (the theme's mute and solo mark: square or round).
-    pub mark: bool,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Drawn {
     pub title: String,
     pub shapes: Vec<Shape>,
     pub handles: Vec<Handle>,
     pub labels: Vec<Label>,
-    pub boxes: Vec<BoxDraw>,
 }
 
 /// A view and the parameters it reads. Envelope, filter and LFO shapes index into the panel's `params`;
-/// a map's and an operator view's into the grid's.
+/// a map's into the grid's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
     Envelope(Envelope),
@@ -119,42 +82,6 @@ pub enum View {
     Lfo(LfoShape),
     /// A key or velocity map, and the index (zone, element) it is for.
     Map(MapShape, u64),
-    Fm(FmShape),
-    /// The heading of a master and detail page's detail pane (ui/GRID.md "Master and detail").
-    Detail(DetailHead),
-    /// The selected operator's envelope in the detail, larger, over the rows of its stages' controls (the panel
-    /// holds the graph and the rows' labels; the controls are tiles over it).
-    Stages(StagesShape),
-}
-
-/// The detail's envelope panel: the FM view whose selected operator it shows, and the rows of controls under the
-/// graph (their height, `grid::compact_height`, and the gap between them), where the graph is `graph` high (0: none).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StagesShape {
-    pub fm: FmShape,
-    pub graph: f32,
-    pub row: f32,
-    pub gap: f32,
-    /// The left edge of the rows' controls and of the graph's plot: the labels "Time" and "Level" are before it.
-    pub label: f32,
-    /// Whether the Time row and the Level row are there (the envelope has stages).
-    pub rows: bool,
-}
-
-/// The detail pane's heading: a bar in the selected one's color with its name; when the detail has more rows of
-/// tiles than it shows, which rows these are, and two arrows that page them one row at a time.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DetailHead {
-    /// The color (0 to 7) of the one selected, as the overview draws it.
-    pub color: usize,
-    pub title: String,
-    /// How many there are to select, which of them (0 to count - 1) is: the heading's selector steps the choice.
-    pub count: usize,
-    pub index: usize,
-    /// Rows of tiles in all, the first one shown, and how many are.
-    pub rows: usize,
-    pub row: usize,
-    pub per: usize,
 }
 
 /// What a view reads: the grid's parameters and their values, the panel's size, and the parameter the
@@ -171,45 +98,13 @@ pub struct Ctx<'a> {
     pub h: f32,
     /// Where the plot starts down the panel: under the title, with room for a handle's radius.
     pub top: f32,
-    /// The theme's type scale and spacing (the FM view sizes its boxes and wires from them).
-    pub scale: f32,
-    pub spacing: f32,
-    /// The FM view's selected operator (0 to 7): the one the cursor is on, else the last touched.
-    pub selected: usize,
-    /// The table cell the cursor is on, as (operator 0 to 7, column among `FmShape::columns`): `over` is then its row.
-    pub cell: Option<(usize, usize)>,
-    /// The dial has the parameter `focus` is, or the cell `cell` is on (a press, then the dial): its ring is the accent's.
-    pub editing: bool,
-    /// Which operators are soloed by the host (a solo the plugin has no field for: `fm::SoloFrom::Others`).
-    pub soloed: &'a [bool],
-    /// Where each operator's most recent voice is on its envelope, when the plugin says (`None`: no dot).
-    pub positions: &'a [Option<Along>],
 }
 
-/// A handle taken by touch, and what it set at the start.
+/// A handle taken by touch.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Held {
     /// A handle (an envelope's point, a map's edge).
     Node(usize),
-    /// An FM view's algorithm: dragged across the routing, a step per 24 px; its value and where the touch began.
-    Algorithm { param: usize, start: f64, from: (f32, f32) },
-    /// An operator's level bar.
-    Level { param: usize },
-    /// A tap on an operator (its box, cell or line): selects it.
-    Select(usize),
-    /// An operator's ratio: dragged up or down, a step per 12 px.
-    Ratio { param: usize, start: f64, from: (f32, f32) },
-    /// One of the view's own parameters named at the top (the algorithm, the feedback): a tap on its left half steps it
-    /// back, on its right half on (`mid` is the cell's middle).
-    Nudge { param: usize, start: f64, from: (f32, f32), mid: f32 },
-    /// The detail's rows paged by this many (a tap on its heading's arrows).
-    Rows(i32),
-    /// The selected operator stepped by this many (a tap on the heading's selector).
-    Operator(i32),
-    /// A tap on a table cell of operator `row` (0 to 7) in the column `col` of the table's: selects the operator.
-    Cell { row: usize, col: usize },
-    /// The same on a switched cell (mute, solo, mode): letting go on it switches it.
-    Mark { row: usize, col: usize },
 }
 
 fn nearest(handles: &[Handle], at: (f32, f32)) -> Option<usize> {
@@ -231,73 +126,7 @@ pub fn draw(view: &View, c: &Ctx) -> Drawn {
         View::Filter(f) => draw_filter(f, c),
         View::Lfo(l) => draw_lfo(l, c),
         View::Map(m, index) => draw_map(m, *index, c),
-        View::Fm(f) => crate::fm::draw(f, c),
-        View::Detail(h) => draw_detail(h, c),
-        View::Stages(s) => crate::fm::draw_stages(s, c),
     }
-}
-
-/// The detail heading's height (a heading of the grid, a little less: it is a bar).
-pub const DETAIL_HEAD: f32 = 26.;
-
-/// A heading's arrow is a touch target wide (the heading is not as high as one).
-fn arrow_width(c: &Ctx) -> f32 {
-    c.h.max(grid::TOUCH)
-}
-
-/// The heading's row arrows: the (up, down) boxes at its right, each a touch target wide.
-fn detail_arrows(c: &Ctx) -> (Area, Area) {
-    let side = arrow_width(c);
-    ((c.w - 2. * side, 0., c.w - side, c.h), (c.w - side, 0., c.w, c.h))
-}
-
-/// The heading's selector: the (previous, next) boxes at its left.
-fn detail_selector(c: &Ctx) -> (Area, Area) {
-    let side = arrow_width(c);
-    ((0., 0., side, c.h), (side, 0., 2. * side, c.h))
-}
-
-fn draw_detail(h: &DetailHead, c: &Ctx) -> Drawn {
-    let mut d = Drawn::default();
-    let (fill, text) = (Ink::operator(h.color), Ink::on_operator(h.color));
-    // A shape, not a box: shapes are drawn before boxes and labels, and the arrows are shapes too.
-    d.shapes.push(Shape { ink: fill, fill: true, width: 0, commands: rect_path(1., 1., c.w - 2., c.h - 2.) });
-    let small = 13. * c.scale;
-    let pad = 8. * c.spacing;
-    let mid = |a: Area| ((a.0 + a.2) / 2., (a.1 + a.3) / 2.);
-    let r = (c.h * 0.22).max(3.);
-    // The selector: previous and next, which the operator's number between them says (an arrow that cannot go
-    // further is a hairline outline).
-    let selector = h.count > 1;
-    let left = if selector { 2. * arrow_width(c) } else { 0. };
-    if selector {
-        let (prev, next) = detail_selector(c);
-        for (a, dir, on) in [(prev, -1., h.index > 0), (next, 1., h.index + 1 < h.count)] {
-            let (x, y) = mid(a);
-            let tip = (x + dir * r * 0.8, y);
-            let base = x - dir * r * 0.8;
-            let tri = poly(&[tip, (base, y - r), (base, y + r)]) + " Z";
-            d.shapes.push(Shape { ink: text, fill: on, width: 1, commands: tri });
-        }
-    }
-    let paged = h.rows > h.per;
-    let right = if paged { c.w - 2. * arrow_width(c) - pad } else { c.w - pad };
-    d.labels.push(Label { x: left + pad, y: 1., w: (right - left - pad).max(0.), h: c.h - 2., text: h.title.clone(), ink: text, bold: true, align: 0 });
-    if paged {
-        let shown = if h.per == 1 { format!("Row {} of {}", h.row + 1, h.rows) } else { format!("Rows {} to {} of {}", h.row + 1, h.row + h.per, h.rows) };
-        let room = 0.6 * small * 1.06 * shown.chars().count() as f32;
-        let from = (right - room).max(left + c.w * 0.3);
-        d.labels.push(Label { x: from, y: 1., w: (right - from).max(0.), h: c.h - 2., text: shown, ink: text, bold: false, align: 2 });
-        let (up, down) = detail_arrows(c);
-        for (a, dir, on) in [(up, -1., h.row > 0), (down, 1., h.row + h.per < h.rows)] {
-            let (x, y) = mid(a);
-            let tip = (x, y + dir * r * 0.8);
-            let base = y - dir * r * 0.8;
-            let tri = poly(&[tip, (x - r, base), (x + r, base)]) + " Z";
-            d.shapes.push(Shape { ink: text, fill: on, width: 1, commands: tri });
-        }
-    }
-    d
 }
 
 /// The handle under a touch at `at` (the panel's pixels), if one is within reach: the views that are
@@ -305,28 +134,6 @@ fn draw_detail(h: &DetailHead, c: &Ctx) -> Drawn {
 pub fn grab(view: &View, c: &Ctx, at: (f32, f32)) -> Option<Held> {
     match view {
         View::Envelope(_) | View::Map(..) => nearest(&draw(view, c).handles, at).map(Held::Node),
-        View::Fm(f) => crate::fm::grab(f, c, at),
-        View::Detail(h) => {
-            let inside = |a: Area| at.0 >= a.0 && at.0 <= a.2 && at.1 >= a.1 && at.1 <= a.3;
-            if h.rows > h.per {
-                let (up, down) = detail_arrows(c);
-                if inside(up) {
-                    return Some(Held::Rows(-1));
-                } else if inside(down) {
-                    return Some(Held::Rows(1));
-                }
-            }
-            if h.count > 1 {
-                let (prev, next) = detail_selector(c);
-                if inside(prev) {
-                    return Some(Held::Operator(-1));
-                } else if inside(next) {
-                    return Some(Held::Operator(1));
-                }
-            }
-            None
-        }
-        View::Stages(s) => crate::fm::grab_stages(s, c, at),
         View::Filter(_) | View::Lfo(_) => None,
     }
 }
@@ -335,8 +142,6 @@ pub fn grab(view: &View, c: &Ctx, at: (f32, f32)) -> Option<Held> {
 pub fn touched(view: &View, c: &Ctx, held: &Held) -> Vec<usize> {
     match held {
         Held::Node(k) => draw(view, c).handles.get(*k).map(|h| h.params.clone()).unwrap_or_default(),
-        Held::Select(_) | Held::Rows(_) | Held::Operator(_) | Held::Cell { .. } | Held::Mark { .. } => vec![],
-        Held::Algorithm { param, .. } | Held::Level { param } | Held::Ratio { param, .. } | Held::Nudge { param, .. } => vec![*param],
     }
 }
 
@@ -345,38 +150,7 @@ pub fn drag(view: &View, c: &Ctx, held: &Held, at: (f32, f32)) -> Vec<(usize, f6
     match (view, held) {
         (View::Envelope(e), Held::Node(k)) => envelope_drag(e, c, *k, at),
         (View::Map(m, index), Held::Node(k)) => map_drag(m, *index, c, *k, at),
-        (View::Fm(f), held) => crate::fm::drag(f, c, held, at),
-        (View::Stages(s), held) => crate::fm::drag_stages(s, c, held, at),
         _ => vec![],
-    }
-}
-
-/// Whether a touch sets its parameter where it lands, before it moves: an operator's level bar does.
-pub fn drags_on_grab(held: &Held) -> bool {
-    matches!(held, Held::Level { .. })
-}
-
-/// What letting go at `at` sets: a tap on the routing steps the algorithm, back on its left half, on on its right.
-pub fn release(view: &View, c: &Ctx, held: &Held, at: (f32, f32)) -> Vec<(usize, f64)> {
-    match (view, held) {
-        (View::Fm(f), held) => crate::fm::release(f, c, held, at),
-        _ => vec![],
-    }
-}
-
-/// The operator an FM view's held handle belongs to (0 to 7), so a touch on it selects that operator.
-pub fn operator_held(view: &View, c: &Ctx, held: &Held) -> Option<usize> {
-    let f = match view {
-        View::Fm(f) => f,
-        View::Stages(s) => &s.fm,
-        _ => return None,
-    };
-    match held {
-        Held::Select(n) => Some(*n),
-        Held::Cell { row, .. } | Held::Mark { row, .. } => Some(*row),
-        Held::Level { param } | Held::Ratio { param, .. } => f.operator_of(*param),
-        Held::Node(k) => draw(view, c).handles.get(*k).and_then(|h| h.params.first()).and_then(|&p| f.operator_of(p)),
-        Held::Algorithm { .. } | Held::Nudge { .. } | Held::Rows(_) | Held::Operator(_) => None,
     }
 }
 
@@ -649,8 +423,6 @@ fn map_drag(m: &MapShape, index: u64, c: &Ctx, k: usize, at: (f32, f32)) -> Vec<
     };
     vec![(param, c.params[param].denorm(f64::from(v)))]
 }
-
-pub use crate::fm::{fm_of, Along, FmShape};
 
 // The filter (ParameterGrid::Filter): its response across the audio range, from its cutoff (across) and
 // resonance (the peak) for the type its value text names. A preview: its tiles edit it.
@@ -1106,14 +878,5 @@ mod tests {
         assert_eq!((width_of(a), height_of(a)), (10., 10.));
         assert_eq!(crisp(3.4), 3.5, "a pixel row sits on its pixel");
         assert_eq!(crisp(-1.2), -1.5, "negative too");
-    }
-
-    /// Which held touches set a value where they land, and take one.
-    #[test]
-    fn only_a_level_bar_sets_on_grab() {
-        assert!(drags_on_grab(&Held::Level { param: 1 }));
-        assert!(!drags_on_grab(&Held::Node(0)));
-        assert!(!drags_on_grab(&Held::Select(0)));
-        assert!(!drags_on_grab(&Held::Algorithm { param: 1, start: 0., from: (0., 0.) }));
     }
 }

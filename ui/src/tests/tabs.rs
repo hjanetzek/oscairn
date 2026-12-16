@@ -60,7 +60,7 @@ fn shown(list: &serde_json::Value, size: (usize, usize), scale: f32, theme: &the
 }
 
 fn plugins() -> Vec<(&'static str, serde_json::Value)> {
-    vec![("five-pages", five_pages()), ("two-pages", super::grid::every_kind()), ("fm", super::fm::fm_n(&[super::fm::parallel()]))]
+    vec![("five-pages", five_pages()), ("two-pages", super::grid::every_kind()), ("one-page", named(&["Only"]))]
 }
 
 /// Pages and tabs with the names given: each page of three parameters, and where a page's name has a slash its tabs.
@@ -718,7 +718,7 @@ fn a_rails_width_is_the_themes_and_at_most_twelve_percent_of_the_screen() {
     let (s, _) = placed(&super::grid::every_kind(), (1280, 720), 1.55, t, TabStyle::Segmented, Side);
     let g = s.ui.global::<GridState>();
     assert!(g.get_tabs().row_count() <= 1 && area(&s).0 > 826. - 68. - 4. * 6., "{:?}", area(&s));
-    let (s, _) = placed(&super::fm::fm_n(&[super::fm::parallel()]), (1280, 720), 1.55, t, TabStyle::Segmented, Side);
+    let (s, _) = placed(&named(&["Only"]), (1280, 720), 1.55, t, TabStyle::Segmented, Side);
     assert!((area(&s).0 - (826. - 12.)).abs() < 0.5, "no rail: the content has the width: {}", area(&s).0);
 }
 
