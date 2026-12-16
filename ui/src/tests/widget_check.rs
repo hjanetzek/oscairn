@@ -247,7 +247,8 @@ fn the_widgets_guide_matches_the_widget_contract() {
     let calls = guide.split("\n### What a widget may be made of\n").nth(1).unwrap().split("```\n").nth(1).unwrap();
     assert_eq!(calls.lines().collect::<Vec<_>>(), widgets::ALLOWED_CALLS, "the guide's allowed functions");
     let example = std::fs::read_to_string(root.join("sdk/rust/examples/sine/Layouts/widgets/envelope.slint")).unwrap();
-    assert!(guide.contains(&format!("```slint\n{example}```")), "the guide's example is the SDK's envelope.slint");
+    // Windows checkouts may turn LF into CRLF.
+    assert!(guide.replace("\r\n", "\n").contains(&format!("```slint\n{}```", example.replace("\r\n", "\n"))), "the guide's example is the SDK's envelope.slint");
 }
 
 /// A layout that gives a key twice is refused by the widget check as the layout check refuses it: no reader takes
