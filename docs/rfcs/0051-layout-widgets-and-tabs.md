@@ -36,7 +36,9 @@ Checked when built and tested; the sections below say how.
       workers; live positions through RFC 0048's UI channel (#626)
 - [ ] 7. The same widgets in the DAW plugin and in a plugin's own desktop window (#627)
 - [ ] 8. Plugin developer documentation: the layouts and widgets guide, the porting guide's sections, an
-      example widget, drift tests (#628)
+      example widget, drift tests (#628). Built: [the widgets guide](../layout-widgets.md), the porting guide's
+      "Custom widgets", the example in the SDK's example instrument (`sdk/rust/examples/sine/Layouts/`), the drift
+      test (`ui/src/tests/widget_check.rs`). Left: the porting guide's "Tabs", the SDK template's `Layouts/`
 - [ ] 9. Upstreaming a widget into the host's vocabulary: the process, and the first one done (#629)
 
 ## Problem

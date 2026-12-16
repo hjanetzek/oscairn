@@ -46,6 +46,13 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// The contract's inputs (API 1): what the host sets on a widget that declares them, in this order the models of
+/// `Contract` and then `focused`. The widgets guide's tables (docs/layout-widgets.md) are checked against these.
+pub const INPUTS: [&str; 6] = ["values", "texts", "steps", "waiting", "data", "focused"];
+/// The callbacks a widget calls, which the host acts on.
+pub const OUTPUTS: [&str; 4] = ["set", "begin", "end", "select"];
+/// The callbacks the host calls on a widget that declares them: a knob on an `adjust` stop, a press on a stop.
+pub const CALLED: [&str; 2] = ["adjust", "activate"];
 /// The widget API versions this host draws; a widget written for another shows its fallback.
 pub const API: std::ops::RangeInclusive<u32> = 1..=1;
 /// The largest widget file, and any file it imports (the owner, 2026-12-15: a 64 KiB widget took 0.73 s to compile on
@@ -857,13 +864,13 @@ impl Contract {
 
     /// The inputs bound to a new instance, its `Theme` the host's (the library's own without a window).
     fn bind(&self, instance: &ComponentInstance, ui: Option<&Shell>) {
-        for (name, m) in [("values", &self.values), ("texts", &self.texts), ("steps", &self.steps), ("waiting", &self.waiting), ("data", &self.data)] {
+        for (name, m) in INPUTS.into_iter().zip([&self.values, &self.texts, &self.steps, &self.waiting, &self.data]) {
             if self.has(name) {
                 let _ = instance.set_property(name, model(m));
             }
         }
-        if self.has("focused") {
-            let _ = instance.set_property("focused", Value::Number(-1.));
+        if self.has(INPUTS[5]) {
+            let _ = instance.set_property(INPUTS[5], Value::Number(-1.));
         }
         if let Some(ui) = ui {
             theme(instance, ui);
@@ -1061,7 +1068,7 @@ impl Live {
                 }
             };
             *inner.at.borrow_mut() = Some(at);
-            for name in ["set", "begin", "end", "select"] {
+            for name in OUTPUTS {
                 if !inner.contract.has(name) {
                     continue;
                 }
@@ -1132,12 +1139,12 @@ impl Live {
 
     /// A knob turned `delta` on an `adjust` stop: the widget decides.
     pub fn adjust(&self, stop: usize, delta: i32) {
-        self.call("adjust", &[Value::Number(stop as f64), Value::Number(delta as f64)]);
+        self.call(CALLED[0], &[Value::Number(stop as f64), Value::Number(delta as f64)]);
     }
 
     /// A press on a stop.
     pub fn activate(&self, stop: usize) {
-        self.call("activate", &[Value::Number(stop as f64)]);
+        self.call(CALLED[1], &[Value::Number(stop as f64)]);
     }
 
     fn call(&self, name: &str, args: &[Value]) {

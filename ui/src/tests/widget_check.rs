@@ -182,3 +182,42 @@ fn an_installed_widget_is_checked_once_and_a_refused_one_is_its_fallback() {
     let _ = std::fs::remove_file(runs);
     let _ = std::fs::remove_file(program);
 }
+
+/// The widgets guide (docs/layout-widgets.md) says what the code does: its In, Out and Called tables name the
+/// contract's names, its Focus stops and Theme tables the library's fields (`@oscairn/widget-1.slint`), its limits are
+/// the runtime's, and its example is the SDK's file the checks load. A name added or renamed on either side fails here.
+#[test]
+fn the_widgets_guide_matches_the_widget_contract() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let guide = std::fs::read_to_string(root.join("docs/layout-widgets.md")).unwrap().replace("\r\n", "\n");
+    let library = std::fs::read_to_string(root.join("ui/slint/widgets/widget-1.slint")).unwrap();
+    // The first column's names of the table under `heading`, each up to its arguments.
+    let names = |heading: &str| -> Vec<String> {
+        let section = guide.split(&format!("\n{heading}\n")).nth(1).unwrap_or_else(|| panic!("no {heading}")).split("\n#").next().unwrap();
+        section.lines().filter_map(|l| l.strip_prefix("| `")).map(|l| l.split(['`', '(']).next().unwrap().to_string()).collect()
+    };
+    assert_eq!(names("### In"), widgets::INPUTS);
+    assert_eq!(names("### Out"), widgets::OUTPUTS);
+    assert_eq!(names("### Called by the host"), widgets::CALLED);
+    let stop: Vec<String> = library.split("export struct Stop {").nth(1).unwrap().split('}').next().unwrap().split(',').map(|f| f.split(':').next().unwrap().trim().to_string()).collect();
+    assert_eq!(names("### Focus stops"), stop);
+    let globals = library.split("export global Theme {").nth(1).unwrap().split('}').next().unwrap();
+    let theme: Vec<String> = regex::Regex::new(r"in property <[^>]+> ([a-z-]+)").unwrap().captures_iter(globals).map(|c| c[1].to_string()).collect();
+    assert_eq!(names("### Theme"), theme);
+    for (limit, most) in [
+        ("Bytes in a widget file, and in each file it imports", widgets::MOST_BYTES),
+        ("Widget files in a `widgets/` folder", widgets::MOST_FILES as u64),
+        ("Bytes of other files (images) in a `widgets/` folder", widgets::MOST_IMAGES),
+        ("Bytes in one image", widgets::MOST_IMAGE),
+        ("Pixels in one image (PNG or JPEG, read from its header)", widgets::MOST_PIXELS),
+        ("Elements a widget can make, repeated ones counted through every level", widgets::MOST_ELEMENTS as u64),
+        ("Bound parameters", oscairn_layout::WIDGET_PARAMS as u64),
+        ("Focus stops", widgets::MOST_STOPS as u64),
+        ("Milliseconds for a frame at the widget's size", widgets::MOST_FRAME.as_millis() as u64),
+        ("Widgets on one page", widgets::CACHED as u64),
+    ] {
+        assert!(guide.contains(&format!("\n| {limit} | {most} |\n")), "the guide's limits: {limit} is {most}");
+    }
+    let example = std::fs::read_to_string(root.join("sdk/rust/examples/sine/Layouts/widgets/envelope.slint")).unwrap();
+    assert!(guide.contains(&format!("```slint\n{example}```")), "the guide's example is the SDK's envelope.slint");
+}
