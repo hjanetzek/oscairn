@@ -903,7 +903,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     let waiting = vec![0.25; job.params];
     let values = |f: usize| -> Vec<f64> { (0..job.params).map(|i| 0.5 + 0.45 * ((f * 7 + i) as f64).sin()).collect() };
     for f in 0..4 {
-        alone.contract.update(&alone.instance, &values(f), &texts, &steps, &waiting, -1, -1);
+        alone.contract.update(Some(&alone.instance), &values(f), &texts, &steps, &waiting, -1, -1);
         alone.checked_frame()?;
     }
     let stops = stops(&alone.instance, job.params)?;
@@ -912,7 +912,7 @@ fn trial(definition: &ComponentDefinition, job: &Job) -> Result<Vec<Stop>, Strin
     for k in 0..stops.len().max(choices) {
         let focused = if k < stops.len() { k as i32 } else { -1 };
         let selected = if choices == 0 { -1 } else { k.min(choices - 1) as i32 };
-        alone.contract.update(&alone.instance, &values(k + 4), &texts, &steps, &waiting, focused, selected);
+        alone.contract.update(Some(&alone.instance), &values(k + 4), &texts, &steps, &waiting, focused, selected);
         alone.checked_frame()?;
     }
     let _ = alone.instance.hide();
@@ -1014,44 +1014,186 @@ pub enum Event {
     Choose(usize),
 }
 
+/// A `Model<Data = Value>` whose `ModelTracker::track_row_data_changes(row)` tracks each row independently, so changing
+/// one bound parameter marks dirty only the elements that read that index rather than every element in the widget that
+/// reads any index of the array (`VecModel`'s `ModelNotify` shares one dirty property across all rows).
+struct RowTrackedModel {
+    rows: RefCell<Vec<Value>>,
+    dirty: RefCell<Vec<std::pin::Pin<Box<i_slint_core::Property<()>>>>>,
+    notify: i_slint_core::model::ModelNotify,
+}
+
+impl RowTrackedModel {
+    fn filled(value: Value, n: usize) -> Rc<RowTrackedModel> {
+        Rc::new(RowTrackedModel {
+            rows: RefCell::new(vec![value; n]),
+            dirty: RefCell::new((0..n).map(|_| Box::pin(i_slint_core::Property::default())).collect()),
+            notify: i_slint_core::model::ModelNotify::default(),
+        })
+    }
+
+    fn empty() -> Rc<RowTrackedModel> {
+        Self::filled(Value::Void, 0)
+    }
+
+    fn resize_and_reset(&self, to: Vec<Value>) {
+        let len = to.len();
+        *self.rows.borrow_mut() = to;
+        {
+            let mut dirty = self.dirty.borrow_mut();
+            for p in dirty.iter() {
+                p.as_ref().mark_dirty();
+            }
+            dirty.resize_with(len, || Box::pin(i_slint_core::Property::default()));
+        }
+        self.notify.reset();
+    }
+
+    fn mark_row(&self, row: usize) {
+        if let Some(p) = self.dirty.borrow().get(row) {
+            p.as_ref().mark_dirty();
+        }
+        self.notify.row_changed(row);
+    }
+
+    fn put_numbers(&self, to: &[f64]) {
+        if self.rows.borrow().len() != to.len() {
+            self.resize_and_reset(to.iter().map(|&v| Value::Number(v)).collect());
+            return;
+        }
+        let mut changed = Vec::new();
+        {
+            let mut rows = self.rows.borrow_mut();
+            for (i, &v) in to.iter().enumerate() {
+                let next = Value::Number(v);
+                if rows[i] != next {
+                    rows[i] = next;
+                    changed.push(i);
+                }
+            }
+        }
+        for i in changed {
+            self.mark_row(i);
+        }
+    }
+
+    fn put_i32s(&self, to: &[i32]) {
+        if self.rows.borrow().len() != to.len() {
+            self.resize_and_reset(to.iter().map(|&v| Value::Number(v as f64)).collect());
+            return;
+        }
+        let mut changed = Vec::new();
+        {
+            let mut rows = self.rows.borrow_mut();
+            for (i, &v) in to.iter().enumerate() {
+                let next = Value::Number(v as f64);
+                if rows[i] != next {
+                    rows[i] = next;
+                    changed.push(i);
+                }
+            }
+        }
+        for i in changed {
+            self.mark_row(i);
+        }
+    }
+
+    fn put_strings(&self, to: &[String]) {
+        if self.rows.borrow().len() != to.len() {
+            self.resize_and_reset(to.iter().map(|t| Value::String(t.as_str().into())).collect());
+            return;
+        }
+        let mut changed = Vec::new();
+        {
+            let mut rows = self.rows.borrow_mut();
+            for (i, t) in to.iter().enumerate() {
+                let same = matches!(&rows[i], Value::String(s) if s.as_str() == t.as_str());
+                if !same {
+                    rows[i] = Value::String(t.as_str().into());
+                    changed.push(i);
+                }
+            }
+        }
+        for i in changed {
+            self.mark_row(i);
+        }
+    }
+}
+
+impl i_slint_core::model::ModelTracker for RowTrackedModel {
+    fn attach_peer(&self, peer: i_slint_core::model::ModelPeer) {
+        self.notify.attach_peer(peer);
+    }
+
+    fn track_row_count_changes(&self) {
+        self.notify.track_row_count_changes();
+    }
+
+    fn track_row_data_changes(&self, row: usize) {
+        if let Some(p) = self.dirty.borrow().get(row) {
+            p.as_ref().get();
+        } else {
+            self.notify.track_row_count_changes();
+        }
+    }
+}
+
+impl Model for RowTrackedModel {
+    type Data = Value;
+
+    fn row_count(&self) -> usize {
+        self.rows.borrow().len()
+    }
+
+    fn row_data(&self, row: usize) -> Option<Self::Data> {
+        self.rows.borrow().get(row).cloned()
+    }
+
+    fn set_row_data(&self, row: usize, data: Self::Data) {
+        {
+            let mut rows = self.rows.borrow_mut();
+            let Some(slot) = rows.get_mut(row) else { return };
+            if *slot == data {
+                return;
+            }
+            *slot = data;
+        }
+        self.mark_row(row);
+    }
+
+    fn model_tracker(&self) -> &dyn i_slint_core::model::ModelTracker {
+        self
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// The contract's inputs as models the host changes in place, and the names the widget declares (only those are set).
 struct Contract {
     declared: Vec<String>,
-    values: Rc<VecModel<Value>>,
-    texts: Rc<VecModel<Value>>,
-    steps: Rc<VecModel<Value>>,
-    waiting: Rc<VecModel<Value>>,
-    data: Rc<VecModel<Value>>,
+    values: Rc<RowTrackedModel>,
+    texts: Rc<RowTrackedModel>,
+    steps: Rc<RowTrackedModel>,
+    waiting: Rc<RowTrackedModel>,
+    data: Rc<RowTrackedModel>,
 }
 
-fn model(m: &Rc<VecModel<Value>>) -> Value {
+fn model(m: &Rc<RowTrackedModel>) -> Value {
     Value::Model(ModelRc::from(m.clone() as Rc<dyn Model<Data = Value>>))
-}
-
-/// A model's rows made `to`, each changed only where it differs (a row that is the same costs no repaint).
-fn put(m: &VecModel<Value>, to: Vec<Value>) {
-    if m.row_count() != to.len() {
-        m.set_vec(to);
-        return;
-    }
-    for (i, v) in to.into_iter().enumerate() {
-        if m.row_data(i).as_ref() != Some(&v) {
-            m.set_row_data(i, v);
-        }
-    }
 }
 
 impl Contract {
     fn new(definition: &ComponentDefinition, params: usize) -> Contract {
         let declared = definition.properties().map(|(n, _)| n).chain(definition.callbacks()).map(|n| n.replace('_', "-")).collect();
-        let filled = |v: Value| Rc::new(VecModel::from(vec![v; params]));
         Contract {
             declared,
-            values: filled(Value::Number(0.)),
-            texts: filled(Value::String("".into())),
-            steps: filled(Value::Number(0.)),
-            waiting: filled(Value::Number(-1.)),
-            data: Rc::new(VecModel::default()),
+            values: RowTrackedModel::filled(Value::Number(0.), params),
+            texts: RowTrackedModel::filled(Value::String("".into()), params),
+            steps: RowTrackedModel::filled(Value::Number(0.), params),
+            waiting: RowTrackedModel::filled(Value::Number(-1.), params),
+            data: RowTrackedModel::empty(),
         }
     }
 
@@ -1077,20 +1219,22 @@ impl Contract {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update(&self, instance: &ComponentInstance, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
-        put(&self.values, values.iter().map(|v| Value::Number(*v)).collect());
+    fn update(&self, instance: Option<&ComponentInstance>, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
+        self.values.put_numbers(values);
         if !texts.is_empty() {
-            put(&self.texts, texts.iter().map(|t| Value::String(t.as_str().into())).collect());
+            self.texts.put_strings(texts);
         }
         if !steps.is_empty() {
-            put(&self.steps, steps.iter().map(|s| Value::Number(*s as f64)).collect());
+            self.steps.put_i32s(steps);
         }
         if !waiting.is_empty() {
-            put(&self.waiting, waiting.iter().map(|w| Value::Number(*w)).collect());
+            self.waiting.put_numbers(waiting);
         }
-        for (name, n) in [("focused", focused), ("selected", selected)] {
-            if self.has(name) && instance.get_property(name).ok() != Some(Value::Number(n as f64)) {
-                let _ = instance.set_property(name, Value::Number(n as f64));
+        if let Some(instance) = instance {
+            for (name, n) in [("focused", focused), ("selected", selected)] {
+                if self.has(name) && instance.get_property(name).ok() != Some(Value::Number(n as f64)) {
+                    let _ = instance.set_property(name, Value::Number(n as f64));
+                }
             }
         }
     }
@@ -1210,7 +1354,7 @@ impl Inner {
             }
             if let Some(shadow) = self.shadow.borrow_mut().as_mut() {
                 let (v, t, s, w, f, c) = self.inputs.borrow().clone();
-                shadow.contract.update(&shadow.instance, &v, &t, &s, &w, f, c);
+                shadow.contract.update(Some(&shadow.instance), &v, &t, &s, &w, f, c);
                 #[cfg(test)]
                 SHADOW_FRAMES.with(|n| n.set(n.get() + 1));
                 shadow.checked_frame()?;
@@ -1329,18 +1473,24 @@ impl Live {
     /// The inputs now: each bound parameter's value (0 to 1), text, step count and waiting control (-1 none), the
     /// stop the cursor is on (-1 none) and the entry of the selection it shares (from 0; -1 none).
     pub fn update(&self, values: &[f64], texts: &[String], steps: &[i32], waiting: &[f64], focused: i32, selected: i32) {
-        let inputs = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused, selected);
-        if *self.inner.inputs.borrow() != inputs {
-            *self.inner.inputs.borrow_mut() = inputs;
-            self.inner.drawn.set(false);
-            self.inner.changed.set(Instant::now());
+        {
+            let cur = self.inner.inputs.borrow();
+            if cur.0.as_slice() == values
+                && cur.1.as_slice() == texts
+                && cur.2.as_slice() == steps
+                && cur.3.as_slice() == waiting
+                && cur.4 == focused
+                && cur.5 == selected
+            {
+                return;
+            }
         }
+        *self.inner.inputs.borrow_mut() = (values.to_vec(), texts.to_vec(), steps.to_vec(), waiting.to_vec(), focused, selected);
+        self.inner.drawn.set(false);
+        self.inner.changed.set(Instant::now());
         let instance = self.inner.instance.borrow().as_ref().map(|i| i.clone_strong());
         let done = guard("update", || {
-            match &instance {
-                Some(i) => self.inner.contract.update(i, values, texts, steps, waiting, focused, selected),
-                None => put(&self.inner.contract.values, values.iter().map(|v| Value::Number(*v)).collect()),
-            }
+            self.inner.contract.update(instance.as_ref(), values, texts, steps, waiting, focused, selected);
             Ok(())
         });
         if let Err(why) = done {
