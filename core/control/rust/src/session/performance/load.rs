@@ -1120,7 +1120,7 @@ impl Session {
             Ok(())
         })();
         let put_back = |s: &Saved| {
-            if let Err(e) = s.host.load_snapshot(&s.folder.path.join("was").to_string_lossy()) {
+            if let Err(e) = super::pool::load(&s.host, &s.folder.path.join("was").to_string_lossy()) {
                 eprintln!("oscairn: {} not given its own state back: {}", s.host.descriptor(|d| d.id.to_string_lossy().into_owned()), e.message);
             }
         };
@@ -1683,7 +1683,7 @@ impl Session {
     fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        h.load_snapshot(&root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
+        super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
@@ -1746,7 +1746,7 @@ impl Session {
         if entry.loaded.source == source {
             if let Ok(now) = TemporaryDirectory::new() {
                 let at = now.path.join("now");
-                if h.save_snapshot(&at.to_string_lossy()).is_ok()
+                if super::pool::save(&h, &at.to_string_lossy()).is_ok()
                     && same_tree(&at, &root.join("nodes").join(key))
                     && h.reset()
                     && check_host_ports(node, &h).is_ok()
@@ -1759,7 +1759,7 @@ impl Session {
         if entry.node != 0 {
             savable = false;
             if let (Some(host), Ok(folder)) = (self.graph.node(entry.node).map(|x| x.host.clone()), TemporaryDirectory::new()) {
-                if h.save_snapshot(&folder.path.join("was").to_string_lossy()).is_ok() {
+                if super::pool::save(&h, &folder.path.join("was").to_string_lossy()).is_ok() {
                     saved.push(Saved { node: entry.node, host, folder });
                     savable = true;
                 }

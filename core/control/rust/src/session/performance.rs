@@ -66,6 +66,7 @@ struct Digest {
 }
 
 mod load;
+mod pool;
 
 /// The Session's Performance state so far.
 #[derive(Default)]
@@ -581,7 +582,7 @@ impl Session {
             let (plugin_id, version, path) =
                 host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
             // shortcut: no shared engines or Sounds yet, so each node saves its own snapshot and is its own engine.
-            if let Err(e) = host.save_snapshot(&nodes_folder.join(&k).to_string_lossy()) {
+            if let Err(e) = pool::save(&host, &nodes_folder.join(&k).to_string_lossy()) {
                 return Err(bad(format!("cannot save {name} ({plugin_id}): {}", e.message)));
             }
             // Sound assets are dependencies (RFC 0009): references, never the files. Asked after saving.
