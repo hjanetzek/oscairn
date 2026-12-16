@@ -35,7 +35,7 @@ else
 fi
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_MODULAR=ON \
 	-DOSCAIRN_UI=ON -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DOSCAIRN_SOURCE_COMMIT="$commit"
-cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn-sign
+cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign
 
 # The Rust UI is the app (docs/rust-ui.md): the bundle's main executable, which starts the engine beside it in
 # Contents/MacOS (hosts/standalone/CMakeLists.txt). A bundle without both is not the product.
@@ -78,7 +78,7 @@ EOF
 # The packages that come with the release (RFC 0031, docs/releasing.md): the official repository's
 # signed root and index, and the archives tools/preinstalled.txt lists, each checked here and again
 # by the engine when it installs them at its first start; their licenses beside the others.
-python3 -I "$here/preinstall-fetch.py" --oscairn-sign "$build/core/control/oscairn-sign" --platform macos-arm64 \
+python3 -I "$here/preinstall-fetch.py" --oscairn-sign "$build/package-cargo/release/oscairn-sign" --platform macos-arm64 \
 	--out "$app/Contents/Resources/Preinstalled" --licenses "$licenses/Packages" || fail "a package to preinstall did not verify"
 
 # Nothing may come from the build tree or Homebrew: only the system's libraries, and no rpaths.

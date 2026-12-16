@@ -411,7 +411,7 @@ package needs and the list lacks. It needs the network, and the pieces are never
 check a list without building:
 
 ```sh
-python3 -I tools/preinstall-fetch.py --oscairn-sign build/core/control/oscairn-sign \
+python3 -I tools/preinstall-fetch.py --oscairn-sign build/package-cargo/release/oscairn-sign \
     --platform macos-arm64 --out /tmp/preinstalled --licenses /tmp/preinstalled-licenses
 ```
 
