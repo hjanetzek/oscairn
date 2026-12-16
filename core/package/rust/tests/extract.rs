@@ -121,7 +121,7 @@ fn flac(title: &str, frames: &[u8]) -> Vec<u8> {
     let mut info = vec![0u8; 34];
     info[10] = 0x0b;
     info[11] = 0xb8;
-    info[12] = 0x00 | (1 << 1) | 0;
+    info[12] = 1 << 1;
     info[13] = 0xf0;
     info[14..18].copy_from_slice(&be(96000, 4));
     let comment = format!("TITLE={title}");

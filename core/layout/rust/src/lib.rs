@@ -776,7 +776,7 @@ pub fn check(text: &[u8], file: &str, ps: &[Param]) -> Result<(), String> {
 fn twice(v: &Value, path: String) -> Option<(String, String)> {
     match v {
         Value::Object(members) => {
-            if let Some((k, _)) = members.iter().enumerate().find(|(i, (k, _))| members[..*i].iter().any(|(e, _)| e == k)).map(|(_, m)| m) {
+            if let Some((k, _)) = members.iter().enumerate().find(|(i, (k, _))| members.get(..*i).is_some_and(|prev| prev.iter().any(|(e, _)| e == k))).map(|(_, m)| m) {
                 return Some((path, k.clone()));
             }
             members.iter().find_map(|(k, x)| twice(x, format!("{path}/{k}")))

@@ -321,14 +321,17 @@ impl MidiQueue {
         let size = bytes.len().min(3) as u64;
         loop {
             let e = self.epoch.load(SeqCst);
-            let writers = &self.writers[(e % 2) as usize];
+            let [w0, w1] = &self.writers;
+            let writers = if e.is_multiple_of(2) { w0 } else { w1 };
             writers.fetch_add(1, SeqCst);
             if self.epoch.load(SeqCst) != e {
                 writers.fetch_sub(1, SeqCst); // the control thread took this table meanwhile: the other one
                 continue;
             }
             let sibling = if edge == 0 { 0 } else { (3 - edge) << 32 | (key & 0xFFFF_FFFF) };
-            let kept = Self::keep_in(&self.tables[(e % 2) as usize], key, sibling, number, size, status, data1, data2);
+            let [t0, t1] = &self.tables;
+            let table = if e.is_multiple_of(2) { t0 } else { t1 };
+            let kept = Self::keep_in(table, key, sibling, number, size, status, data1, data2);
             writers.fetch_sub(1, SeqCst);
             return kept;
         }
@@ -403,14 +406,17 @@ impl MidiQueue {
             all.push(m);
         }
         let e = self.epoch.fetch_add(1, SeqCst);
-        let at = (e % 2) as usize;
-        while self.writers[at].load(SeqCst) != 0 {
+        let [w0, w1] = &self.writers;
+        let writers = if e.is_multiple_of(2) { w0 } else { w1 };
+        while writers.load(SeqCst) != 0 {
             std::hint::spin_loop(); // a MIDI thread finishing its write: a few instructions
         }
         // By control: each edge's latest and count (press and release apart).
         let mut edges: BTreeMap<u64, [(u64, u64); 3]> = BTreeMap::new();
         let mut messages: BTreeMap<(u64, u64), (u8, [u8; 3], usize)> = BTreeMap::new();
-        for slot in self.tables[at].iter() {
+        let [t0, t1] = &self.tables;
+        let table = if e.is_multiple_of(2) { t0 } else { t1 };
+        for slot in table.iter() {
             let key = slot[0].swap(0, AcqRel);
             let v = slot[1].swap(0, AcqRel);
             if key == 0 || v & PRESENT == 0 {
@@ -434,12 +440,19 @@ impl MidiQueue {
             // A switch's presses and releases alternate, ending with the edge that came last; a surplus of one edge
             // comes first. Each but the last is numbered as the older edge's latest, to play before it.
             let press_last = press.0 != 0 && (release.0 == 0 || age(now, press.1) < age(now, release.1));
-            let (mut left, mut newest_first, mut is_press) = ([release.0, press.0], Vec::new(), press_last);
-            while left[usize::from(is_press)] > 0 {
+            let (mut rem_rel, mut rem_press, mut newest_first, mut is_press) = (release.0, press.0, Vec::new(), press_last);
+            while (if is_press { rem_press } else { rem_rel }) > 0 {
                 newest_first.push(is_press);
-                left[usize::from(is_press)] -= 1;
-                if left[usize::from(!is_press)] > 0 {
-                    is_press = !is_press;
+                if is_press {
+                    rem_press -= 1;
+                    if rem_rel > 0 {
+                        is_press = false;
+                    }
+                } else {
+                    rem_rel -= 1;
+                    if rem_press > 0 {
+                        is_press = true;
+                    }
                 }
             }
             let (newest, older) = if press_last {
