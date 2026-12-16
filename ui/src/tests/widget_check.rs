@@ -339,3 +339,84 @@ fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
     assert!(matches!(widgets::look(&id, "2", Some(&layouts), &widget), widgets::Look::Fallback(_)));
     std::fs::remove_dir_all(data).unwrap();
 }
+
+/// #732: a plugin installed in the store (`Plugins/clap/<id>@<version>/`) draws its widget in Part Edit with the real
+/// engine: the page's widget is keyed by the version `graph.get` gives, the install check's verdict by the store
+/// folder's, and the two are the same. Before the engine sent the version every store widget was "not checked yet" and
+/// drew its fallback. Needs OSCAIRN_ENGINE and OSCAIRN_TEST_PLUGIN (the Basic Synth's build), which ctest gives.
+#[test]
+#[cfg(unix)]
+fn a_store_plugins_widget_draws_in_part_edit_with_the_real_engine() {
+    use crate::tests::{run_shell_until, RealEngine, Screen};
+    use slint::{ComponentHandle, Model};
+    use std::os::unix::fs::PermissionsExt;
+    let Some(build) = std::env::var_os("OSCAIRN_TEST_PLUGIN").map(PathBuf::from) else {
+        eprintln!("a_store_plugins_widget_draws_in_part_edit_with_the_real_engine: skipped, OSCAIRN_TEST_PLUGIN is not set");
+        return;
+    };
+    let Some(engine) = RealEngine::start("store-widget", &[]) else {
+        eprintln!("a_store_plugins_widget_draws_in_part_edit_with_the_real_engine: skipped, OSCAIRN_ENGINE is not set");
+        return;
+    };
+    // The shell against the engine, once it has reopened the last Performance (which makes the graph anew).
+    let mut screen = Screen::sized(1280, 720);
+    let (tx, events) = std::sync::mpsc::channel();
+    crate::shell::start(0, &screen.ui, engine.socket.clone(), &crate::profile::Profile::load(Some("fantom-07")).unwrap(), move |e| {
+        let _ = tx.send(e);
+    })
+    .unwrap();
+    run_shell_until(&events, || !screen.ui.global::<crate::Bar>().get_performance().is_empty());
+    let id = "org.oscairn.basic-synth";
+    // The Performance the engine starts with plays the Basic Synth too: its parts and plugins go, so the store's is the
+    // only one.
+    let start = engine.call("graph.get", json!({}));
+    for p in start["parts"].as_array().unwrap() {
+        engine.call("parts.remove", json!({"part": p["id"]}));
+    }
+    for n in start["nodes"].as_array().unwrap() {
+        engine.call("graph.remove", json!({"node": n["id"]}));
+    }
+    // The plugin's version, as the engine reads it from the build.
+    let node = engine.call("graph.add", json!({"path": build, "pluginId": id}))["node"].clone();
+    let graph = engine.call("graph.get", json!({}));
+    let version = graph["nodes"].as_array().unwrap().iter().find(|n| n["id"] == node).map(|n| n["plugin"]["version"].clone()).unwrap();
+    let version = version.as_str().filter(|v| !v.is_empty()).unwrap_or_else(|| panic!("graph.get gives no plugin version: {graph}"));
+    engine.call("graph.remove", json!({"node": node}));
+    // Installed in the store: the build, and a layout with a widget over its first four parameters.
+    let data = engine.home.join("data");
+    let store = data.join("Plugins/clap").join(format!("{id}@{version}")).join("platform");
+    std::fs::create_dir_all(store.join("Layouts/widgets")).unwrap();
+    let path = store.join(build.file_name().unwrap());
+    std::fs::copy(&build, &path).unwrap();
+    std::fs::write(store.join("Layouts/widgets/adsr.slint"), fixture("adsr.slint")).unwrap();
+    let node = engine.call("graph.add", json!({"path": path, "pluginId": id, "name": "Store synth"}))["node"].as_u64().unwrap();
+    let params: Vec<serde_json::Value> = engine.call("params.list", json!({"node": node}))["parameters"].as_array().unwrap().iter().take(4).map(|p| json!({"id": p["id"]})).collect();
+    let page = json!({"format": "oscairn.layout", "version": 2, "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "env", "title": "Envelope", "elements": [{"element": "widget", "source": "widgets/adsr.slint", "component": "Adsr", "api": 1,
+            "parameters": params, "fallback": {"element": "knob", "label": "Attack", "parameter": params[0]}, "place": {"x": 0, "y": 0, "w": 12, "h": 5}}]}]});
+    std::fs::write(store.join("Layouts/store.json"), page.to_string()).unwrap();
+    let part = engine.call("parts.add", json!({"name": "Store"}))["part"].clone();
+    engine.call("parts.insert", json!({"part": part, "index": 0, "node": node}));
+    engine.call("graph.commit", json!({}));
+    // Its widget checked as an install does (a stand-in for this program's check, which passes it).
+    widgets::reset();
+    widgets::UNCHECKED_ALLOWED.with(|u| u.set(false));
+    let program = engine.home.join("check.sh");
+    std::fs::write(&program, "#!/bin/sh\necho 'ok: widget store.json/pages/0/elements/0 widgets/adsr.slint (Adsr) compiles'\n").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (refused, passed) = widgets::check_installed(&data, &program);
+    assert!(refused.is_empty() && passed.len() == 1, "{refused:?}");
+    // Part Edit on the plugin's page: its widget drawn, not its fallback.
+    crate::shell::goto(crate::shell::Screen::Play);
+    run_shell_until(&events, || crate::shell::probe_edit(id, None) == Some(node));
+    assert_eq!(crate::shell::probe_edit(id, None), Some(node), "Part Edit on the store plugin; the engine's log:\n{}", engine.log());
+    widgets::precompile(&screen.ui, passed);
+    let ui = screen.ui.clone_strong();
+    let places = || ui.global::<crate::WidgetState>().get_places().row_count();
+    run_shell_until(&events, || {
+        while widgets::idle() {}
+        places() > 0
+    });
+    screen.frame();
+    assert_eq!(places(), 1, "the store plugin's widget is drawn in Part Edit");
+}
