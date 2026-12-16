@@ -1964,7 +1964,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   that names a Windows device (`nul`, `com1` ... before the first dot); a version whose `installed.json`
   cannot be read; and a first install when `AppData/<id>/` holds data bound to another key, or data no
   install recorded. `apps.removeData {app}` (`system`) removes such kept data and its binding, answering
-  `{removed}`; refused (`-32005`) while the app is installed or runs. The same version as here is left
+  `{removed}`, by the exact ID only; refused (`-32005`) while the app is installed (under any case) or runs. The same version as here is left
   as it is. An update goes in beside the versions here, which the running app keeps
   using; the apps' host starts the version the record names at the app's next start, on trial while an
   earlier version is kept, and says how that first start went: `apps.started {app, version}` (`system`;
@@ -1975,9 +1975,9 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   or the earlier version's record cannot be read. The data folder is never rolled back. A failure at
   any step of the install (the injected step `apps` included) removes the version it put in. Before
   each install, removal, list of installed packages and trial report, what was cut short is swept:
-  folders being removed, versions without `installed.json`, and versions `packages.json` names for no
-  package or that are newer than the version it names (an update whose record was never written);
-  nothing is swept while `packages.json` cannot be read. Removing the package (`packages.uninstall`)
+  folders being removed and versions without `installed.json`; a complete version never, and nothing
+  while `packages.json` is missing or cannot be read. Where several packages carry one app, the newest
+  version any of them names is the app the host starts, with that record's grants. Removing the package (`packages.uninstall`)
   removes every version of its apps and keeps their data folders, still bound to their publisher's key,
   unless `withData`; a link at `AppData/<id>` is removed, never followed. The host stops an app whose
   version folder is gone while it runs.

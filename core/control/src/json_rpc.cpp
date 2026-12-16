@@ -1479,7 +1479,10 @@ namespace oscairn
                 fields(p,{"id","part"});
                 const auto id=std::string(string(member(p,"id"))),part=std::string(string(member(p,"part")));
                 try{
-                    if(method=="packages.addPart")return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
+                    if(method=="packages.addPart"){
+                        c.confirmApps({}); // it carries no grant (#710): an app it would install anew waits for the prompt
+                        return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
+                    }
                     c.removePackagePart(id,part);return R"({"accepted":true})";
                 }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::logic_error& e){throw Failure{-32007,e.what(),R"({"reason":"busy"})"};}

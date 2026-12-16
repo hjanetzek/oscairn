@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Apps in packages (RFC 0022 step 5, #156): installed, updated and removed through RPC.
 
-usage: app_install.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4
+usage: app_install.py RPC-SERVER PLUGIN OSCAIRN-SIGN-4 BUILD-INDEX.py
 
 Packs an app (a folder with its app.json, built for this platform and another) with the Rust
 oscairn-sign. Installed: this platform's build alone, into Apps/<id>@<version>/<platform>/,
@@ -13,8 +13,12 @@ same version with other files, an older version, another publisher's update, an 
 case alone, an ID that is a path. A failure at the apps step or after undoes the app it put in.
 Removed: every version, its data kept unless withData. Confirmed (#710): a first install, and an
 update asking for more, wait for the person's yes (`grant`), which carries what it may do; the time
-of the yes is recorded with the grant.
+of the yes is recorded with the grant. From a repository (index version 2, a folder): the same
+rules, and packages.addPart, which carries no yes, never installs an app anew.
 """
+import hashlib
+import shutil
+import time
 import json
 import os
 import platform as host
@@ -24,7 +28,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-server, plugin, tool = (Path(a).resolve() for a in sys.argv[1:4])
+server, plugin, tool, builder = (Path(a).resolve() for a in sys.argv[1:5])
 machine = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x86_64', 'AMD64': 'x86_64'}[host.machine()]
 here = ('macos' if sys.platform == 'darwin' else 'windows' if sys.platform == 'win32' else 'linux') + '-' + machine
 other = 'linux-arm64' if here != 'linux-arm64' else 'linux-x86_64'
@@ -51,7 +55,7 @@ def put(path, data):
 with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     temp = Path(temporary)
     keys = {}
-    for name in ('publisher', 'other', 'plugins', 'revoked'):
+    for name in ('publisher', 'other', 'plugins', 'revoked', 'root', 'index'):
         key = temp / f'{name}.key'
         key.write_bytes(b'oscairn-key-1\n' + os.urandom(32).hex().encode() + b'\n')
         key.chmod(0o600)
@@ -60,7 +64,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         _, key_id, public = run(tool, 'verify-file', temp / 'probe', temp / 'probe.sig').stdout.split()
         keys[name] = (key_id, public)
 
-    def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n', permissions=('library',), cosigner=None):
+    def app_package(name, version='1.0.0', key='publisher', app_id='com.example.gig', signed=True, program='#!/bin/sh\nexit 0\n', permissions=('library',), cosigner=None,
+                    package_id='com.example.gig-package', examples=False):
         """A package of the app, its builds for this platform and another, the app signed by `key` (or not), and by
         `cosigner` too when given."""
         for platform in (here, other):
@@ -73,8 +78,16 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
             for signer in ([key] if signed else []) + ([cosigner] if cosigner else []):
                 run(tool, 'app', temp / f'{signer}.key', platform, folder)
         out = temp / f'{name}.olib'
-        run(tool, 'package', '--key', temp / f'{key}.key', '--id', 'com.example.gig-package', '--name', 'Gig', '--release', version, '--license', 'MIT',
-            '--app', f'{here}={temp / "src" / name / here}', '--app', f'{other}={temp / "src" / name / other}', out)
+        extra = []
+        if examples:  # an optional library part, which packages.addPart adds later
+            info = {'id': 'demo', 'name': 'Demo', 'description': '', 'tags': [], 'color': '', 'revision': 'demo', 'parent': '', 'hash': '', 'origin': None}
+            put(temp / 'src' / name / 'examples' / 'Sounds' / 'Demo' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': info}))
+            info = {**info, 'id': 'init', 'name': 'Init', 'revision': 'init'}
+            put(temp / 'src' / name / 'init' / 'Sounds' / 'Init' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': info}))
+            extra = ['--library', f'{package_id}.init', version, 'Init', temp / 'src' / name / 'init',  # required: the package stays while its app is gone
+                     '--library', f'{package_id}.examples', version, 'Examples', temp / 'src' / name / 'examples', '--optional']
+        run(tool, 'package', '--key', temp / f'{key}.key', '--id', package_id, '--name', 'Gig', '--release', version, '--license', 'MIT',
+            '--app', f'{here}={temp / "src" / name / here}', '--app', f'{other}={temp / "src" / name / other}', *extra, out)
         return out
 
     v1, v2 = app_package('v1'), app_package('v2', '2.0.0')
@@ -93,6 +106,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
     with_system = app_package('with-system', permissions=('library', 'system'))
     system_unknown = app_package('system-unknown', key='plugins', permissions=('library', 'system'))
     network_unsigned = app_package('network-unsigned', signed=False, permissions=('network',))
+    v1_elsewhere = app_package('v1-elsewhere', key='plugins', package_id='com.example.another-package')
+    with_system_examples = app_package('with-system-examples', app_id='com.example.sys', permissions=('library', 'system'), package_id='com.example.sys-package', examples=True)
 
     p = None
     home = None
@@ -222,6 +237,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         rpc('packages.uninstall', {'id': 'com.example.gig-package'})
         refused(v1_theirs, 'kept data', 'another publisher does not get the data an app left')
         refused(twin, 'kept data', 'nor does an ID differing in case alone')
+        error = rpc('apps.removeData', {'app': 'Com.Example.Gig'}, expect_error=True)
+        check((home / 'AppData' / 'com.example.gig').is_dir(), 'kept data is not removed under another case: ' + error['message'])
         check(rpc('apps.removeData', {'app': 'com.example.gig'}) == {'removed': True} and not (home / 'AppData' / 'com.example.gig').exists(), 'the kept data can be removed alone')
         install(v1_theirs)
         check(versions() == ['com.example.gig@1.0.0'], 'then another publisher\'s app of that ID installs, with empty data')
@@ -249,7 +266,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         record.chmod(0o644)
         record.write_text('not json')
         refused(v2, 'cannot be read', 'an unreadable record refuses the update')
-        # Cut short: a version being removed, one without its record and one no package record names are swept.
+        # Another package carrying the app at its older version takes nothing from the update on trial, then or later.
+        start()
+        install(v1)
+        install(v2)
+        install(v1_elsewhere, accept=True)
+        rpc('packages.installed')
+        check(versions() == ['com.example.gig@1.0.0', 'com.example.gig@2.0.0'], 'another package naming the older version sweeps no update: ' + json.dumps(versions()))
+        check(rpc('apps.started', {'app': 'com.example.gig', 'version': '2.0.0'}) == {'version': '2.0.0'}, 'and the update is still the app on trial')
+        # Kept data is removed under its exact ID only, never an installed app's under another case.
+        error = rpc('apps.removeData', {'app': 'COM.EXAMPLE.GIG'}, expect_error=True)
+        check((home / 'AppData' / 'com.example.gig').is_dir() and (home / 'AppOwners' / 'com.example.gig').is_file(), 'an installed app\'s data is not removed under another case: ' + error['message'])
+        # No packages.json: nothing is swept.
+        (home / 'packages.json').unlink()
+        start(same_home=True)
+        rpc('packages.installed')
+        check(versions() == ['com.example.gig@2.0.0'], 'with no record, every app installed stays: ' + json.dumps(versions()))
+
+        # Cut short: a version being removed and one without its record are swept; a complete version stays.
         start()
         install(v1)
         put(home / 'Apps' / '.com.example.gig@0.9.0.removing' / 'x', 'x')
@@ -258,7 +292,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         put(home / 'Apps' / 'com.example.other@1.0.0' / 'installed.json', '{}')
         start(same_home=True)
         rpc('packages.installed')
-        check(sorted(f.name for f in (home / 'Apps').iterdir()) == ['com.example.gig@1.0.0'], 'the store keeps only what its records name: ' + json.dumps(sorted(f.name for f in (home / 'Apps').iterdir())))
+        check(sorted(f.name for f in (home / 'Apps').iterdir()) == ['com.example.gig@1.0.0', 'com.example.gig@3.0.0', 'com.example.other@1.0.0'],
+              'what was cut short is swept, a complete version never: ' + json.dumps(sorted(f.name for f in (home / 'Apps').iterdir())))
         # An ID that is a device name on Windows is refused.
         refused(device_name, 'Windows', 'an app ID that names a Windows device is refused')
 
@@ -335,6 +370,75 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         refused(by_plugins_key, 'unknown source', 'with the yes its code still asks to be accepted')
         install(by_plugins_key, accept=True)
         check(versions() == ['com.example.gig@1.0.0'], 'the yes and the acceptance install it')
+
+        # From a repository: the same rules. The trusted client installs the apps with the person's yes; packages.addPart
+        # carries no yes, so an app's connection adding a part cannot install an app anew.
+        repo = temp / 'repository'
+        shutil.copytree(builder.parents[1], repo)
+        (temp / 'index-key.pub').write_bytes((keys['index'][1] + '\n').encode())
+        run(tool, 'file', temp / 'root.key', temp / 'index-key.pub', temp / 'index-key.sig')
+        config = json.loads((repo / 'repository-config.json').read_text())
+        config['blobBase'] = 'https://127.0.0.1:9/blobs-'
+        config.update(repository='org.example.apps', name='Test repository', rootKey=keys['root'][1],
+                      indexKey={'key': keys['index'][1], 'signature': json.loads((temp / 'index-key.sig').read_text())[0]['signature']})
+        (repo / 'repository-config.json').write_text(json.dumps(config))
+        put(repo / 'publishers' / 'com.example.json', json.dumps({'format': 'oscairn.repository-publisher', 'version': 1, 'id': 'com.example', 'name': 'Example',
+                                                                  'key': keys['publisher'][1], 'verification': 'https://example.com/.well-known/oscairn-publisher.json'}))
+        for olib, package_id in ((v1, 'com.example.gig-package'), (with_system_examples, 'com.example.sys-package')):
+            folder = repo / 'packages' / package_id
+            folder.mkdir(parents=True)
+            shutil.copyfile(olib, folder / '1.0.0.olib')
+            data = olib.read_bytes()
+            put(folder / '1.0.0.json', json.dumps({'format': 'oscairn.repository-release', 'version': 1, 'id': package_id, 'release': '1.0.0', 'publisher': 'com.example',
+                                                   'summary': 'An app', 'license': 'MIT', 'tags': [], 'platforms': [], 'source': None,
+                                                   'archive': {'path': '1.0.0.olib', 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data)}, 'yanked': None}))
+        site = temp / 'site'
+        built = run(sys.executable, '-I', builder, '--repo', repo, '--oscairn-sign', tool, '--cache', temp / 'cache', '--out', site, '--serial', '1', '--exports', temp / 'exports', ok=False)
+        assert built.returncode == 0, built.stderr
+        run(tool, 'file', temp / 'index.key', site / 'repository.json', site / 'repository.sig')
+        for blob in (site / 'blobs.txt').read_text().split():
+            (site / 'blobs' / blob[:2]).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(temp / 'cache' / blob, site / 'blobs' / blob[:2] / blob)
+        address = str(site)  # a folder repository: this test build fetches nothing from the web
+
+        def job(method, params):
+            number = rpc(method, params)['job']
+            for _ in range(600):
+                state = rpc('packages.job', {'job': number})
+                if state['state'] != 'running':
+                    return state
+                time.sleep(0.05)
+            raise TimeoutError(params)
+
+        start()
+        rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
+        state = job('packages.install', {'source': address, 'id': 'com.example.gig-package'})
+        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [], 'without the yes it waits: ' + json.dumps(state)[:300])
+        check([(c['id'], c['permissions'], c['granted']) for c in state['installed']['code'] if c['kind'] == 'app'] == [('com.example.gig', ['library'], None)], 'the job says what it asks for')
+        state = job('packages.install', {'source': address, 'id': 'com.example.gig-package', 'grant': {'com.example.gig': ['library']}})
+        check(state['state'] == 'done' and versions() == ['com.example.gig@1.0.0'], 'an app installs from a repository: ' + json.dumps(state)[:300])
+        granted = [q.get('permissions') for r in json.loads((home / 'packages.json').read_text())['packages'] for q in r.get('parts', []) if q['kind'] == 'app']
+        check(granted == [['library']], 'with its grants recorded')
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'grant': {'com.example.sys': ['library', 'system']}})
+        check(state['state'] == 'done' and 'com.example.sys@1.0.0' in versions(), 'an app asking for system installs from a repository with the yes: ' + json.dumps(state)[:300])
+        # Its app gone from the store (a part not here is fetched again), so adding a part installs the app anew.
+        for f in (home / 'Apps' / 'com.example.sys@1.0.0').rglob('*'):
+            f.chmod(0o755)
+        (home / 'Apps' / 'com.example.sys@1.0.0').chmod(0o755)
+        shutil.rmtree(home / 'Apps' / 'com.example.sys@1.0.0')
+        p.stdin.write('!restrict 15\n')  # this connection is an app's from here on, granted play, edit, library and system
+        p.stdin.flush()
+        p.stdout.readline()
+        state = job('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples'})
+        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', ''), 'packages.addPart from an app installs no app anew: ' + json.dumps(state)[:300])
+        start()
+        rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
+        rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['plugins']})
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True})
+        check(state['state'] == 'failed' and 'confirm what it may do' in state.get('error', '') and versions() == [],
+              'from a repository, an app asking for system by a key not trusted for apps waits for the yes, accepted or not: ' + json.dumps(state)[:300])
+        state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'acceptUnsignedCode': True, 'grant': {'com.example.sys': ['library', 'system']}})
+        check(state['state'] == 'done' and versions() == ['com.example.sys@1.0.0'], 'and with the yes it goes in: ' + json.dumps(state)[:300])
 
         # Hostile: an app part whose ID is a path is refused whole by the reader, nothing written outside the store.
         start()
