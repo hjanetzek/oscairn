@@ -281,7 +281,9 @@ fn an_install_check_over_its_memory_is_stopped() {
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let t = std::time::Instant::now();
     let (refused, _) = widgets::check_installed(&data, &program);
-    assert_eq!(refused, vec![format!("{id} 1: widgets/w.slint: the widget check used more than 256 MiB")]);
+    // Stopped by the shell past the limit, or on Linux by RLIMIT_DATA first (the child's allocation fails).
+    let stopped = |r: &String| r.starts_with(&format!("{id} 1: widgets/w.slint: the widget check ")) && (r.ends_with("used more than 256 MiB") || (cfg!(target_os = "linux") && r.contains("ended abnormally")));
+    assert!(refused.len() == 1 && stopped(&refused[0]), "{refused:#?}");
     assert!(t.elapsed() < std::time::Duration::from_secs(4), "{:?}", t.elapsed());
     std::fs::remove_dir_all(data).unwrap();
 }
