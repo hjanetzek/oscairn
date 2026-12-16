@@ -93,6 +93,8 @@ impl Screen {
         let imported = kind == Kind::Import;
         let said = match kind {
             Kind::Install => {
+                #[cfg(feature = "widgets")]
+                crate::widgets::installed(); // its widgets are checked (RFC 0051)
                 let skipped = r["skipped"].as_u64().unwrap_or(0);
                 with_notes(format!("Installed {}{}.", r["added"].as_u64().unwrap_or(0), if skipped > 0 { format!(", {skipped} already here") } else { String::new() }), &r["notes"])
             }

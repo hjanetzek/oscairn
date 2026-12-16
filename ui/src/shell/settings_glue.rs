@@ -78,6 +78,10 @@ impl App {
         if let Some((title, message, choices)) = self.settings.take_notice() {
             self.open_notice(Screen::Settings, &title, &message, &choices.iter().map(String::as_str).collect::<Vec<_>>());
         }
+        #[cfg(feature = "widgets")]
+        if crate::widgets::take_installed() {
+            self.check_widgets();
+        }
         if self.screen == Screen::Settings {
             self.show_bar();
         }

@@ -34,7 +34,28 @@ impl App {
         if self.library.take_scan() {
             self.library_scan();
         }
+        #[cfg(feature = "widgets")]
+        if crate::widgets::take_installed() {
+            self.check_widgets();
+        }
         r
+    }
+
+    /// An install finished: the widgets it brought are checked off the UI thread (src/widgets.rs `check_installed`, this
+    /// program's widget check in a child process), and what was refused is said once; each is drawn as its fallback.
+    #[cfg(feature = "widgets")]
+    pub(super) fn check_widgets(&mut self) {
+        let program = std::env::var_os("OSCAIRN_WIDGET_CHECK").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok());
+        let (Some(data), Some(program)) = (crate::settings::data_dir(), program) else { return };
+        let (weak, id, screen) = (self.ui.clone(), me(), self.screen);
+        std::thread::spawn(move || {
+            let refused = crate::widgets::check_installed(&data, &program);
+            if refused.is_empty() {
+                return;
+            }
+            let message = format!("These widgets are shown as plain controls:\n{}", refused.join("\n"));
+            let _ = weak.upgrade_in_event_loop(move |_| with_app(id, |a| a.open_notice(screen, "Widgets", &message, &["OK"])));
+        });
     }
 
     /// The plugins that come with the app, by ID and version, for the Catalog's "Built in": the plugin scanner run as the

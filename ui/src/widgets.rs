@@ -529,6 +529,9 @@ pub fn look(plugin: &str, version: &str, layouts: Option<&Path>, widget: &crate:
     let mut h = std::hash::DefaultHasher::new();
     text.hash(&mut h);
     let key = Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: widget.component.clone(), build: BUILD };
+    if let Some(why) = refused_at_install(&key) {
+        return Look::Fallback(format!("refused when it was installed: {why}"));
+    }
     RUNTIME.with(|r| {
         let mut r = r.borrow_mut();
         if let Some(why) = r.failed.get(&key) {
@@ -1381,6 +1384,194 @@ pub fn probe(ui: &Shell, set: &str) -> slint::Timer {
         step.set(n + 1);
     });
     timer
+}
+
+/// What the install check said of each installed widget, by `verdict_key`: "" when it passed, else why it is its
+/// fallback. Kept in the data folder's `widget-checks.json`, so each widget is checked once for its plugin version,
+/// file and this host's build (a new host checks again). The check's thread writes it and the UI thread reads it.
+static VERDICTS: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+const VERDICTS_FILE: &str = "widget-checks.json";
+
+thread_local! {
+    /// An install finished: the shell checks the installed widgets (`take_installed`).
+    static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn verdict_key(k: &Key) -> String {
+    format!("{}\t{}\t{}\t{}\t{:016x}\t{}\t{}", k.plugin, k.version, k.file, k.component, k.digest, k.build.0, k.build.1)
+}
+
+/// The verdicts, read from the data folder the first time.
+fn verdicts<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+    let mut held = VERDICTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = held.get_or_insert_with(|| {
+        crate::settings::data_dir().and_then(|d| std::fs::read(d.join(VERDICTS_FILE)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    });
+    f(map)
+}
+
+/// Why the install check refused this widget, if it did.
+fn refused_at_install(key: &Key) -> Option<String> {
+    verdicts(|v| v.get(&verdict_key(key)).filter(|why| !why.is_empty()).cloned())
+}
+
+/// A package was installed (the Library's and Settings' installs call this): the shell checks the widgets it brought.
+pub fn installed() {
+    INSTALLED.with(|i| i.set(true));
+}
+
+/// Whether an install asked for a check since the last time.
+pub fn take_installed() -> bool {
+    INSTALLED.with(|i| i.replace(false))
+}
+
+/// The key `look` makes for a widget file, from its folder (`Layouts/[<id>/]widgets/`).
+fn key_in(plugin: &str, version: &str, folder: &Path, file: &str, component: &str) -> Option<Key> {
+    use std::hash::{Hash, Hasher};
+    let folder = folder.canonicalize().ok()?;
+    let text = confined(&folder, &folder.join(file)).and_then(|p| read_limited(&p)).ok()?;
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    Some(Key { plugin: plugin.into(), version: version.into(), file: file.into(), digest: h.finish(), component: component.into(), build: BUILD })
+}
+
+/// Checks the widgets of the plugins in the store (`<data>/Plugins/<format>/<id>@<version>/<platform>/`) that are not
+/// checked yet: each layout with a widget by `program --check-widgets` (this program) in a child process, 5 s a widget
+/// file, at most 256 MiB of data on Linux, its stderr kept for the reason when it ends otherwise. Off the UI thread: it
+/// blocks. The verdicts are kept (`widget-checks.json`), and a refused widget is its fallback from then on, never
+/// compiled in the shell. Returns what was refused now, one line each ("<plugin> <version>: <source>: <why>").
+pub fn check_installed(data: &Path, program: &Path) -> Vec<String> {
+    let mut refused = vec![];
+    let mut changed = false;
+    for format in ["clap", "lv2"] {
+        let Ok(plugins) = std::fs::read_dir(data.join("Plugins").join(format)) else { continue };
+        let mut plugins: Vec<PathBuf> = plugins.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        plugins.sort();
+        for store in plugins {
+            let name = store.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let Some((id, version)) = name.rsplit_once('@').filter(|_| !name.starts_with('.')) else { continue };
+            // Its builds: each platform's folder, and what is in it (a bundle the build is), whose Layouts/ hold the files.
+            let mut folders: Vec<PathBuf> = vec![];
+            let platforms = std::fs::read_dir(&store).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+            for platform in platforms {
+                let inner = std::fs::read_dir(&platform).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
+                for build in std::iter::once(platform.clone()).chain(inner) {
+                    let folder = oscairn_layout::folder(&build, id);
+                    if folders.contains(&folder) {
+                        continue;
+                    }
+                    for layout in oscairn_layout::files(&build, id) {
+                        let (more, now) = check_layout_installed(id, version, &folder, &layout, program);
+                        changed |= now;
+                        refused.extend(more);
+                    }
+                    folders.push(folder);
+                }
+            }
+        }
+    }
+    if changed {
+        let text = verdicts(|v| serde_json::to_vec_pretty(v).unwrap_or_default());
+        let (file, part) = (data.join(VERDICTS_FILE), data.join(format!(".{VERDICTS_FILE}.part")));
+        if std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, &file)).is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+    refused
+}
+
+/// One layout file's widgets checked, unless each has its verdict: what was refused, and whether a verdict was added.
+fn check_layout_installed(id: &str, version: &str, folder: &Path, layout: &Path, program: &Path) -> (Vec<String>, bool) {
+    let Some(doc) = std::fs::read(layout).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return (vec![], false) };
+    let mut found = vec![];
+    find_widgets(&doc, String::new(), &mut found);
+    let widgets: Vec<(String, String, String, Option<Key>)> = found
+        .iter()
+        .map(|(path, w)| {
+            let text = |k: &str| w.get(k).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+            let (source, component) = (text("source"), text("component"));
+            let key = source.strip_prefix("widgets/").and_then(|file| key_in(id, version, &folder.join(oscairn_layout::WIDGETS), file, &component));
+            (path.clone(), source, component, key)
+        })
+        .collect();
+    if widgets.iter().all(|(.., key)| key.as_ref().is_none_or(|k| verdicts(|v| v.contains_key(&verdict_key(k))))) {
+        return (vec![], false);
+    }
+    let files = std::fs::read_dir(folder.join(oscairn_layout::WIDGETS)).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "slint")).count();
+    let limit = Duration::from_secs(5 * files.clamp(1, MOST_FILES) as u64);
+    let (lines, ended) = run_check(program, layout, limit);
+    let name = layout.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut refused = vec![];
+    for (path, source, component, key) in widgets {
+        let at = format!("widget {name}{path} {source} ({component})");
+        let why = match lines.iter().find(|l| l.starts_with(&format!("FAIL: {at}: "))) {
+            Some(l) => l[format!("FAIL: {at}: ").len()..].to_string(),
+            None if lines.iter().any(|l| l.starts_with(&format!("ok: {at} ")) || l.starts_with(&format!("warning: {at}"))) => String::new(),
+            None => ended.clone().unwrap_or_else(|| "the widget check said nothing of it".into()),
+        };
+        if !why.is_empty() {
+            refused.push(format!("{id} {version}: {source}: {why}"));
+        }
+        if let Some(key) = key {
+            verdicts(|v| v.insert(verdict_key(&key), why));
+        }
+    }
+    (refused, true)
+}
+
+/// `program --check-widgets layout` in a child process within `limit`: its lines, and why it ended otherwise than with
+/// its answer (a timeout, a signal, a status other than 0 or 1), with its stderr's end.
+fn run_check(program: &Path, layout: &Path, limit: Duration) -> (Vec<String>, Option<String>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(program);
+    command.arg("--check-widgets").arg(layout).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            let most = libc::rlimit { rlim_cur: 256 << 20, rlim_max: 256 << 20 };
+            libc::setrlimit(libc::RLIMIT_DATA, &most);
+            Ok(())
+        });
+    }
+    let mut child = match crate::apps::spawn(&mut command) {
+        Ok(c) => c,
+        Err(e) => return (vec![], Some(format!("the widget check could not start: {e}"))),
+    };
+    // Both pipes read as the child writes, so neither fills and stops it; at most 1 MiB of each kept.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = vec![];
+            if let Some(p) = pipe {
+                let _ = p.take(1 << 20).read_to_end(&mut text);
+            }
+            String::from_utf8_lossy(&text).into_owned()
+        })
+    };
+    let out = reader(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = reader(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (said, errors) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    let lines: Vec<String> = said.lines().map(str::to_string).collect();
+    let tail: String = errors.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+    let ended = match status {
+        None => Some(format!("the widget check took longer than {} s", limit.as_secs())),
+        Some(s) if matches!(s.code(), Some(0 | 1)) => None,
+        Some(s) => Some(format!("the widget check ended abnormally ({s}): {}", tail.trim())),
+    };
+    (lines, ended)
 }
 
 /// The most widget files a plugin's layout folder holds (RFC 0051, Security).
