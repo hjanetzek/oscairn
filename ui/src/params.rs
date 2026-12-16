@@ -300,8 +300,8 @@ pub struct Screen {
     picked: Option<usize>,
     /// The view toggle: the generated editor though a layout fits (RFC 0048 "The pick").
     generated: bool,
-    /// The selected row of each table of the layout drawn, by the table's id (1 where none was chosen).
-    selected: HashMap<String, u64>,
+    /// The selected row of each table or selection on each page of the layout drawn, by `(page, id)` (1 where none was chosen).
+    selected: HashMap<(usize, String), u64>,
     /// A layout `range`'s pair: the low parameter's id to its high end's.
     ranges: HashMap<u32, u32>,
     /// What the plugin declares of its pages and tabs, for the generated editor.
@@ -589,9 +589,15 @@ impl Screen {
         }
     }
 
-    /// The selected row (from 1) of a table of the layout, or the entry of a selection.
+    /// The page index of the layout entry currently drawn (0 if none).
+    fn current_page(&self) -> usize {
+        self.entries.get(self.entry).map_or(0, |e| e.page)
+    }
+
+    /// The selected row (from 1) of a table of the layout, or the entry of a selection, on the page drawn.
     fn selected_row(&self, table: &str) -> u64 {
-        self.selected.get(table).copied().unwrap_or(1)
+        let page = self.current_page();
+        self.selected.iter().find(|((p, k), _)| *p == page && k == table).map_or(1, |(_, &r)| r)
     }
 
     /// The layout's selection a parameter of the host's own stands for (#716).
@@ -613,7 +619,7 @@ impl Screen {
             return;
         }
         let at = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| (t.param, t.stop));
-        self.selected.insert(id.to_owned(), row);
+        self.selected.insert((self.current_page(), id.to_owned()), row);
         let old = self.cursor;
         self.relayout();
         self.cursor = at.and_then(|at| self.laid.tiles.iter().position(|t| (t.param, t.stop) == at));
@@ -624,10 +630,16 @@ impl Screen {
         };
     }
 
-    /// How many entries a selection of the layout drawn has, or rows a table, by its id.
+    /// How many entries a selection on the page drawn has, or rows a table on it, by its id.
     fn entries_of(&self, id: &str) -> Option<u64> {
         let l = self.layouts.get(self.picked?)?;
-        l.selections.iter().find(|s| s.id == id).map(|s| s.count).or_else(|| l.pages.iter().flat_map(|p| &p.items).filter_map(|i| i.table.as_ref()).filter(|(t, _)| t == id).map(|(_, r)| *r).max())
+        let p = l.pages.get(self.current_page())?;
+        p.items
+            .iter()
+            .filter_map(|i| i.param.checked_sub(self.own).and_then(|k| l.selections.get(k)))
+            .find(|s| s.id == id)
+            .map(|s| s.count)
+            .or_else(|| p.items.iter().filter_map(|i| i.table.as_ref()).filter(|(t, _)| t == id).map(|(_, r)| *r).max())
     }
 
     /// The table row the cursor is on, with its table: the row selected follows the cursor onto a table's tile, and stays
@@ -638,7 +650,7 @@ impl Screen {
         let Some(param) = self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| t.param) else { return };
         let Some((table, row)) = self.layouts[k].pages.get(page).and_then(|p| p.items.iter().find(|i| i.param == param && i.table.is_some())).and_then(|i| i.table.clone()) else { return };
         if self.selected_row(&table) != row {
-            self.selected.insert(table, row);
+            self.selected.insert((page, table), row);
             self.relayout();
             // The tiles after the table changed: the cursor stays on its parameter.
             self.cursor = self.laid.tiles.iter().position(|t| t.param == param);
@@ -1705,7 +1717,7 @@ impl Screen {
                 }
                 Event::Choose(k) => {
                     if let Some(id) = self.page_widgets().get(w).and_then(|x| x.selection.clone()) {
-                        self.choose_entry(&id, k as u64 + 1);
+                        self.choose_entry(&id, (k as u64).saturating_add(1));
                     }
                 }
                 Event::Select(k) => {

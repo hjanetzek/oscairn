@@ -376,3 +376,42 @@ fn a_widget_is_compiled_only_after_its_check_and_only_while_idle() {
     assert!(matches!(widgets::look(&id, "2", Some(&layouts), &widget), widgets::Look::Fallback(_)));
     std::fs::remove_dir_all(data).unwrap();
 }
+
+/// Repeating over `root.values` is counted by the widget's bound parameter count, not the 128 cap (#716): a widget that
+/// makes 8 elements per value passes when bound to 4 parameters (33 <= 1000) and is refused when bound to 128 (1025 > 1000).
+#[test]
+fn for_values_counts_by_bound_parameters() {
+    let dir = scratch("bound-count");
+    let w = dir.join("widgets");
+    let slint = format!(
+        "{HEAD}export component RepeatEight inherits OscairnWidget {{\n\
+            in property <[float]> values;\n\
+            for v in root.values: Rectangle {{\n\
+                Rectangle {{ }} Rectangle {{ }} Rectangle {{ }} Rectangle {{ }}\n\
+                Rectangle {{ }} Rectangle {{ }} Rectangle {{ }}\n\
+            }}\n\
+        }}\n"
+    );
+    std::fs::write(w.join("eight.slint"), slint).unwrap();
+    let make_layout = |name: &str, count: usize| {
+        let params: Vec<_> = (1..=count).map(|id| json!({"id": id})).collect();
+        let text = json!({
+            "format": "oscairn.layout", "version": 2,
+            "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+            "pages": [{"id": "p", "elements": [{
+                "element": "widget", "source": "widgets/eight.slint", "component": "RepeatEight", "api": 1,
+                "parameters": params,
+                "fallback": {"element": "knob", "parameter": {"id": 1}},
+                "place": {"x": 0, "y": 0, "w": 12, "h": 4}
+            }]}]
+        });
+        let file = dir.join(name);
+        std::fs::write(&file, text.to_string()).unwrap();
+        file
+    };
+    let (ok_small, lines_small) = widgets::check_layout(&make_layout("small.json", 4));
+    assert!(ok_small, "4 bound params * 8 elements passes: {lines_small:#?}");
+    let (ok_big, lines_big) = widgets::check_layout(&make_layout("big.json", 128));
+    assert!(!ok_big && lines_big.iter().any(|l| l.contains("more than 1000")), "128 bound params * 8 elements refused: {lines_big:#?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

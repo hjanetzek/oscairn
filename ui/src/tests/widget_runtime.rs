@@ -948,3 +948,122 @@ fn widgets_share_a_selection() {
         png(&s, name);
     }
 }
+
+/// Two pages with the same selection id keep their own entry counts and choices (#716): page B's count of 8 is not
+/// capped by page A's count of 4, and choosing entry 7 on page B leaves page A on entry 1.
+#[test]
+fn two_pages_with_the_same_selection_id_keep_their_own_count_and_choice() {
+    let mut s = Screen::sized(1280, 720);
+    let layout = json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [
+            {"id": "a", "title": "Four", "elements": [
+                {"element": "selection", "id": "op", "count": 4, "label": "Operator", "place": {"x": 0, "y": 0, "w": 12, "h": 1}},
+                {"element": "knob", "parameter": op(1, 0), "place": {"x": 0, "y": 1, "w": 3, "h": 2}}]},
+            {"id": "b", "title": "Eight", "elements": [
+                {"element": "selection", "id": "op", "count": 8, "label": "Operator", "place": {"x": 0, "y": 0, "w": 12, "h": 1}},
+                {"element": "knob", "parameter": op(2, 0), "place": {"x": 0, "y": 1, "w": 3, "h": 2}}]}]
+    })
+    .to_string();
+    let p = open_with(&mut s, &layouts(), "1.0", layout, false, operators());
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).1.len(), 4, "page A has 4 entries");
+    // Switch to page B: 8 entries, choosing entry 7 (index 6) works.
+    p.borrow_mut().act(Action::Page(1));
+    s.frame();
+    let (k, choices, chosen) = selection_tile(&s.ui);
+    assert_eq!((choices.len(), chosen), (8, 0), "page B has 8 entries, starting on 1");
+    p.borrow_mut().tap(k as i32, 6);
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).2, 6, "page B chose entry 7 past page A's count of 4");
+    // Switch back to page A: its own choice is still 1 (index 0).
+    p.borrow_mut().act(Action::Page(-1));
+    s.frame();
+    assert_eq!((selection_tile(&s.ui).1.len(), selection_tile(&s.ui).2), (4, 0), "page A kept its own count and choice");
+}
+
+/// A selection with more than eight entries is drawn as a list and opening or choosing it never asks the engine for
+/// labels or text (#716).
+#[test]
+fn a_selection_past_eight_is_a_list_that_never_asks_the_engine() {
+    let mut s = Screen::sized(1280, 720);
+    let layout = json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Nine", "elements": [
+            {"element": "selection", "id": "op", "count": 9, "label": "Operator", "place": {"x": 0, "y": 0, "w": 6, "h": 1}},
+            {"element": "knob", "parameter": op(1, 0), "place": {"x": 6, "y": 0, "w": 3, "h": 2}}]}]
+    })
+    .to_string();
+    let p = open_with(&mut s, &layouts(), "1.0", layout, false, operators());
+    s.frame();
+    p.borrow_mut().out.clear();
+    let t = tiles(&s.ui).into_iter().find(|t| t.name == "Operator").expect("selection list tile");
+    assert_eq!(t.kind, 4, "drawn as a list past eight entries");
+    // Move to the selection, open its list, step to entry 9, confirm: the engine hears nothing but controllers.view.
+    p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+    assert_eq!(cursor(&s.ui).as_deref(), Some("Operator"));
+    p.borrow_mut().act(Action::Confirm(None));
+    s.frame();
+    p.borrow_mut().act(Action::Move { pane: None, by: 8 });
+    p.borrow_mut().act(Action::Confirm(None));
+    s.frame();
+    let all: Vec<(&'static str, serde_json::Value)> = std::mem::take(&mut p.borrow_mut().out).into_iter().map(|o| (o.1, o.2)).collect();
+    assert!(all.iter().all(|o| o.0 == "controllers.view"), "list selection asked the engine nothing but controllers.view: {all:?}");
+    let t = tiles(&s.ui).into_iter().find(|t| t.name == "Operator").expect("selection list tile");
+    assert_eq!(t.value.as_str(), "9", "list chose the ninth entry");
+}
+
+/// A widget calling `choose` past the selection's count (or with a huge index) from `activate` changes nothing and does
+/// not panic (#716).
+#[test]
+#[cfg(feature = "widgets")]
+fn a_widget_choose_past_count_or_huge_is_refused() {
+    let dir = std::env::temp_dir().join(format!("oscairn-widget-choose-oob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("widgets")).unwrap();
+    let widget = "import { OscairnWidget, Stop } from \"@oscairn/widget-1.slint\";\n\
+        export component BadChoose inherits OscairnWidget {\n\
+            in property <[float]> values;\n\
+            in property <int> selected: -1;\n\
+            out property <[Stop]> stops: [\n\
+                { x: 0, y: 0, w: 0.5, h: 1, label: \"Past\", kind: \"adjust\", index: 0 },\n\
+                { x: 0.5, y: 0, w: 0.5, h: 1, label: \"Huge\", kind: \"adjust\", index: 0 }];\n\
+            callback choose(int);\n\
+            callback activate(int);\n\
+            activate(k) => {\n\
+                if k == 0 { root.choose(99); }\n\
+                if k == 1 { root.choose(2147483647); }\n\
+            }\n\
+            Rectangle { width: 100%; height: 100%; }\n\
+        }\n";
+    std::fs::write(dir.join("widgets/badchoose.slint"), widget).unwrap();
+    let layout = json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Operators", "elements": [
+            {"element": "selection", "id": "operator", "count": 4, "label": "Operator", "place": {"x": 0, "y": 0, "w": 12, "h": 1}},
+            {"element": "widget", "source": "widgets/badchoose.slint", "component": "BadChoose", "api": 1, "selection": "operator",
+                "parameters": [op(1, 0)],
+                "fallback": {"element": "knob", "label": "Level", "parameter": op(1, 0)}, "place": {"x": 0, "y": 1, "w": 12, "h": 5}}]}]
+    })
+    .to_string();
+    let mut s = Screen::sized(1280, 720);
+    let p = open_with(&mut s, &dir, "1.0", layout, false, operators());
+    idle(&mut s);
+    assert_eq!(stops(&s.ui), ["Past", "Huge"]);
+    let selected = || p.borrow().widget_instance(0).and_then(|i| i.get_property("selected").ok());
+    assert_eq!((selected(), selection_tile(&s.ui).2), (Some(slint_interpreter::Value::Number(0.)), 0));
+    for name in ["Past", "Huge"] {
+        while cursor(&s.ui).as_deref() != Some(name) {
+            p.borrow_mut().act(Action::Move { pane: None, by: 1 });
+        }
+        p.borrow_mut().act(Action::Confirm(None));
+        s.frame();
+        s.frame();
+        assert_eq!((selected(), selection_tile(&s.ui).2), (Some(slint_interpreter::Value::Number(0.)), 0), "{name}: out-of-range choose changed nothing");
+        p.borrow_mut().act(Action::Cancel(None));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
