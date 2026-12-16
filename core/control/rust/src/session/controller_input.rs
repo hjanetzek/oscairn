@@ -1737,6 +1737,86 @@ mod tests {
         assert_eq!((pushed, taken), (480, 480));
     }
 
+    // #667 item 14, measured off the device: the Rust maps a controller's message on the control thread, the C++ on the
+    // MIDI thread at once; both queue the parameter for the next block. The difference is the hand-over: the control
+    // thread woken (or its next 5 ms tick) and the message mapped there. This measures both parts on this machine:
+    //   cargo test --release -p oscairn-control --lib mapping_latency -- --ignored --nocapture
+    // (OSCAIRN_TEST_PLUGIN: a plugin with a parameter 1, the Basic Synth). What a FANTOM's cores, its MIDI and panel
+    // threads' priorities and the audio buffer add, knob to sound, needs the keyboard.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn mapping_latency() -> Result<(), String> {
+        use crate::session::{EndpointKind, MidiEndpoint, PartInput};
+        use std::time::{Duration, Instant};
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
+        let node = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", PartInput::default(), None)?;
+        session.insert_into_part(part, 0, node, 0)?;
+        session.commit()?;
+        let midi = GroupMidi { device: "smk".into(), numbers: vec![21], ..GroupMidi::default() };
+        let knobs = ControlGroup { kind: "knobs".into(), count: 1, midi, ..ControlGroup::default() };
+        session.set_controllers(vec![knobs], vec![ControllerPort { input: "SMK".into(), device: "smk".into(), port: 1 }])?;
+        session.set_midi_inputs(vec![MidiEndpoint { kind: EndpointKind::Usb, source: 3, name: "SMK".into(), port: 0 }]);
+        session.assign("knob:1", Assignment { kind: AssignmentKind::Parameter, node, param: 1, id: 0 }, 0, false)?;
+        for _ in 0..4 {
+            session.service()?;
+            audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+        }
+        let percentiles = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            let at = |q: f64| v.get(((v.len() - 1) as f64 * q) as usize).copied().unwrap_or(0.0);
+            format!("median {:.1} us, p99 {:.1} us, max {:.1} us", at(0.5), at(0.99), at(1.0))
+        };
+        // The mapping on the control thread: a knob's message taken and played into the snapshot and the graph's queue.
+        let input = session.controller_midi_input();
+        let mut mapped = Vec::new();
+        for i in 0..2000u32 {
+            input.push(3, &[0xB0, 21, (i % 128) as u8]);
+            let t = Instant::now();
+            session.take_controller_midi();
+            mapped.push(t.elapsed().as_secs_f64() * 1e6);
+            if i % 8 == 0 {
+                session.service()?;
+                audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256);
+            }
+        }
+        let state = session.controller_state();
+        assert!(state.touched == "knob:1" && state.touches > 1000, "the knob played its parameter");
+        // The hand-over: a MIDI thread pushes and wakes the control thread, which takes it.
+        let woken = std::sync::Arc::new((std::sync::Mutex::new(None::<Instant>), std::sync::Condvar::new()));
+        let mut handed = Vec::new();
+        for _ in 0..2000 {
+            let w = woken.clone();
+            let waiter = std::thread::spawn(move || {
+                let (lock, ready) = &*w;
+                let mut at = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while at.is_none() {
+                    at = ready.wait(at).unwrap_or_else(|e| e.into_inner());
+                }
+                at.map(|t| t.elapsed())
+            });
+            std::thread::sleep(Duration::from_micros(200));
+            {
+                let (lock, ready) = &*woken;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                ready.notify_one();
+            }
+            if let Ok(Some(d)) = waiter.join() {
+                handed.push(d.as_secs_f64() * 1e6);
+            }
+            *woken.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        eprintln!("mapping on the control thread: {}", percentiles(mapped));
+        eprintln!("waking the control thread: {}", percentiles(handed));
+        Ok(())
+    }
+
     #[test]
     fn relative_encodings() {
         assert_eq!(relative_steps(Encoding::TwosComplement, 1, [0, 0]), 1);
