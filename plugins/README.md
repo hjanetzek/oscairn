@@ -15,6 +15,8 @@ for build commands and the contracts for a new plugin.
 | Split / Join | [splitters.cpp](splitters/splitters.cpp) | The nodes at either end of a part's left/right, mid/side and band lanes (RFC 0011 step 3): two plugins in one bundle, fixed ports, the mode a parameter; Linkwitz-Riley crossovers whose bands sum flat |
 | Transpose / MIDI Delay | [midi_effect.cpp](midi-effects/midi_effect.cpp), [behavior](midi-effects/README.md) | Held-note mapping, pressure/sustain, bounded sample-timed event queues and portable state |
 
+Split / Join 0.1.1 fuses the crossover biquad's multiply-adds (`std::fma`) so every compiler and CPU matches the Rust build, and computes the mode index before indexing the names so GCC 13.3's Join mode texts are right.
+
 There is no arpeggiator in the current tree. Automatic Sound/effect-chain management is
 not implemented; explicit routing supports independent chains and preserved tails. These small plugins are executable references, not a complete production
 synth/preset library. Keep stable IDs and license notices when adapting their source.
@@ -134,7 +136,7 @@ channel-specific sound/mapping selection. Audible acceptance is tracked separate
 
 ## LFO
 
-`org.oscairn.lfo` (`oscairn-lfo.clap`, 0.1.0) has no audio output and no sound: it sends on one
+`org.oscairn.lfo` (`oscairn-lfo.clap`, 0.1.1) has no audio output and no sound: it sends on one
 param-target lane, **LFO** (lane 0, [RFC 0002](../docs/rfcs/0002-param-target.md)), which the
 user maps to a parameter or makes a control's source ([RFC 0011](../docs/rfcs/0011-performance-ui-and-editors.md#the-control-tree)).
 It sends a point every 32 samples of its own count (1.5 kHz at 48 kHz), whatever the host's

@@ -332,6 +332,12 @@ enum Quit {
 /// The windows' apps: 0 is the main window's, then each app window's (windows.rs); each a client of the engine of its own.
 const WINDOWS: usize = crate::windows::COUNT;
 
+#[cfg(feature = "widgets")]
+thread_local! {
+    /// The widgets' idle tick (`App::widget_tick`).
+    static WIDGET_TICK: slint::Timer = slint::Timer::default();
+}
+
 thread_local! {
     static APPS: [RefCell<Option<App>>; WINDOWS] = const { [const { RefCell::new(None) }; WINDOWS] };
     /// The app now running (what `with_app` set), for what it starts to run later: a timer, a thread's answer.
@@ -713,6 +719,13 @@ pub fn start(id: usize, ui: &Shell, socket: PathBuf, profile: &Profile, post: im
         }
         *a[id].borrow_mut() = Some(app);
     });
+    // The installed widgets are checked once the shell has started and the person pauses, and again whenever an install
+    // or a page asks (RFC 0051: never compiled without the check's pass, compiled only while the shell is idle).
+    #[cfg(feature = "widgets")]
+    if id == 0 {
+        crate::widgets::installed();
+        WIDGET_TICK.with(|t| t.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(1), || with_app(0, |a| a.widget_tick())));
+    }
     Ok(())
 }
 
@@ -781,6 +794,8 @@ pub fn key(text: &str) -> bool {
 
 /// A key typed in window `id`.
 pub fn key_in(id: usize, text: &str) -> bool {
+    #[cfg(feature = "widgets")]
+    crate::widgets::input();
     APPS.with(|a| a[id].borrow_mut().as_mut().is_some_and(|app| app.key(text)))
 }
 
@@ -1559,6 +1574,8 @@ impl App {
     /// A key with Command held (Control off a Mac): Command-Z and Shift-Command-Z are the top bar's Undo and Redo, where the
     /// screen shown offers them and they are enabled, as the JUCE window had them. True when taken.
     fn shortcut(&mut self, text: &str, shift: bool) -> bool {
+        #[cfg(feature = "widgets")]
+        crate::widgets::input();
         if !text.eq_ignore_ascii_case("z") {
             return false;
         }
@@ -1570,6 +1587,8 @@ impl App {
     }
 
     fn act(&mut self, action: Action) {
+        #[cfg(feature = "widgets")]
+        crate::widgets::input(); // the dial, a knob, a key: a widget is compiled only once the person pauses
         if self.keyboard.is_some() {
             return self.keyboard_act(action);
         }

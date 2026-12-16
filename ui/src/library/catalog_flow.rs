@@ -447,6 +447,8 @@ impl Screen {
                 self.alert("Not installed", &error);
             }
             Ended::Done(said) => {
+                #[cfg(feature = "widgets")]
+                crate::widgets::installed(); // its widgets are checked (RFC 0051)
                 self.say(said);
                 self.refresh_after_job(); // its items, listed again
             }

@@ -22,6 +22,9 @@ install(DIRECTORY basic-synth/Layouts DESTINATION lib/clap)
 oscairn_add_plugin(oscairn_delay oscairn-delay delay/delay.cpp)
 # A modulator with no sound: sends on a param-target lane (RFC 0002) to parameters and controls.
 oscairn_add_plugin(oscairn_lfo oscairn-lfo lfo/lfo.cpp)
+# Keep the LFO's arithmetic unfused like Rust's default, so the Rust differential compares exact bits
+# on clang and GCC alike (lfo.cpp has multiply-adds in wave/blep).
+target_compile_options(oscairn_lfo PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
 # Split and Join, the nodes at either end of a part's left/right, mid/side and band lanes.
 oscairn_add_plugin(oscairn_splitters oscairn-splitters splitters/splitters.cpp)
 
@@ -79,6 +82,47 @@ endif()
 add_library(oscairn-test-sampler MODULE ../core/engine/tests/test_sampler.cpp)
 target_link_libraries(oscairn-test-sampler PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-test-sampler PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# The Rust port of Split and Join (issue #452): built with cargo as its own crate, and proven equal to the C++ build
+# through the CLAP C API by a differential over scripted and hostile inputs. For this computer only.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    set(splitters_rust_dir "${CMAKE_CURRENT_SOURCE_DIR}/splitters/rust")
+    set(splitters_rust_target "${CMAKE_BINARY_DIR}/splitters-rust-cargo")
+    set(splitters_rust_env ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION})
+    set(splitters_rust_built "${splitters_rust_target}/release/${CMAKE_SHARED_LIBRARY_PREFIX}oscairn_splitters${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(splitters_rust_bundle "${CMAKE_CURRENT_BINARY_DIR}/rust-splitters/oscairn-splitters-rust.clap")
+    add_custom_command(
+        OUTPUT "${splitters_rust_bundle}"
+        COMMAND ${splitters_rust_env} ${SAMPLEPACK_CARGO} build --release --locked --offline --target-dir "${splitters_rust_target}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/rust-splitters"
+        COMMAND ${CMAKE_COMMAND} -E copy "${splitters_rust_built}" "${splitters_rust_bundle}"
+        DEPENDS "${splitters_rust_dir}/Cargo.toml" "${splitters_rust_dir}/Cargo.lock" "${splitters_rust_dir}/rust-toolchain.toml"
+                "${splitters_rust_dir}/src/lib.rs" "${splitters_rust_dir}/tests/splitters.rs"
+                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/Cargo.toml" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/lib.rs"
+                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/ffi.rs" "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/state.rs"
+                "${PROJECT_SOURCE_DIR}/sdk/rust/oscairn-plugin/src/testing.rs"
+        WORKING_DIRECTORY "${splitters_rust_dir}"
+        COMMENT "cargo build the Rust Split and Join" VERBATIM)
+    add_custom_target(oscairn_rust_splitters ALL DEPENDS "${splitters_rust_bundle}")
+
+    add_executable(oscairn-splitters-rust-differential splitters/rust/tests/differential.cpp)
+    target_include_directories(oscairn-splitters-rust-differential PRIVATE
+        "${PROJECT_SOURCE_DIR}/core/clap-host/third_party/clap/include"
+        "${PROJECT_SOURCE_DIR}/core/clap-host/tests") # AllocationGuard.h
+    target_link_libraries(oscairn-splitters-rust-differential PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_options(oscairn-splitters-rust-differential PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+    add_dependencies(oscairn-splitters-rust-differential oscairn_splitters oscairn_rust_splitters)
+    add_test(NAME splitters-rust-differential COMMAND oscairn-splitters-rust-differential $<TARGET_FILE:oscairn_splitters> "${splitters_rust_bundle}")
+    set_tests_properties(splitters-rust-differential PROPERTIES TIMEOUT 300)
+    add_test(NAME splitters-rust-cargo COMMAND ${splitters_rust_env} ${SAMPLEPACK_CARGO} test --release --locked --offline --target-dir "${splitters_rust_target}"
+        WORKING_DIRECTORY "${splitters_rust_dir}")
+    set_tests_properties(splitters-rust-cargo PROPERTIES TIMEOUT 300)
+endif()
+
+# The Rust LFO (issue #452) and its differential against the C++ build, for the build computer only.
+if(OSCAIRN_POSIX_HOST AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(lfo/rust)
+endif()
 
 # Modular instrument (plugins/modular): downloads JUCE, so only when asked for.
 if(OSCAIRN_MODULAR)
