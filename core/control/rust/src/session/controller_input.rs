@@ -219,35 +219,48 @@ pub struct ControlView {
 /// The MIDI threads' hand-over: each message (its input, size and first three bytes, all a controller's message has) a
 /// word in a fixed slot, Vyukov's bounded queue, so any number of threads push without a lock or an allocation and the
 /// control thread takes them in order. When it is full (a control thread busy for seconds, a Performance loading), a
-/// channel message goes to a fixed table of each control's latest instead: a knob's last value, a fader's, a button's
-/// release after its press, so none is lost or stuck. A message neither holds (a system message, or a control past the
-/// table's keys) is dropped and counted (midi_event_drops). Each message carries its number, so the control thread
-/// plays the queue and the table together in the order they came.
+/// channel message goes to a fixed table instead, keyed by its control and its edge (a switch's press, or its release):
+/// each edge's latest message and how many came, so the control thread plays every press and release pair again in
+/// order, a press before its release, and a knob or fader ends at its last value. There are two tables: the control
+/// thread takes one whole, keys and all, while the MIDI threads write the other, so each drain frees every key. A
+/// message neither holds (a system message, or a control past one table's keys between two drains) is dropped and
+/// counted (midi_event_drops). Each message carries its number, so the control thread plays the queue and the table
+/// together in the order they came.
 pub struct MidiQueue {
     slots: Box<[[AtomicU64; 2]]>, // each slot's turn and its word
     head: AtomicU64,
     tail: AtomicU64,
     sequence: AtomicU64,
-    latest: Box<[[AtomicU64; 2]]>, // each control's key (0: free) and its latest message (0: none waiting)
+    tables: [Box<[[AtomicU64; 2]]>; 2], // each entry's key (0: free) and its edge's latest message with its count (0: none)
+    epoch: AtomicU64,                   // the table the MIDI threads write: tables[epoch % 2]
+    writers: [AtomicU64; 2],            // the MIDI threads writing each table now
     dropped: AtomicU64,
 }
 pub const MIDI_QUEUE: usize = 1024;
-/// The controls the full queue keeps the latest of: a controller's knobs, faders, buttons and pads, many times over.
+/// The controls' edges one table keeps between two drains: a controller's knobs, faders, buttons and pads, many times.
 pub const MIDI_LATEST: usize = 2048;
 const SEQUENCE: u64 = (1 << 24) - 1; // a message's number, as the words carry it
 const PRESENT: u64 = 1 << 63;
+const COUNT: u64 = (1 << 13) - 1; // how many of an edge a table entry counts, saturating
 /// A message's number's age, counted back from `now` (wrapping as the numbers do).
 fn age(now: u64, sequence: u64) -> u64 {
     now.wrapping_sub(sequence) & SEQUENCE
 }
+/// A table entry's message: present, its count, number, size and bytes.
+fn entry(count: u64, number: u64, size: u64, status: u8, data1: u8, data2: u8) -> u64 {
+    PRESENT | count.min(COUNT) << 50 | number << 26 | size << 24 | u64::from(status) << 16 | u64::from(data1) << 8 | u64::from(data2)
+}
 impl MidiQueue {
     fn new() -> MidiQueue {
+        let table = || (0..MIDI_LATEST).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
         MidiQueue {
             slots: (0..MIDI_QUEUE as u64).map(|i| [AtomicU64::new(i), AtomicU64::new(0)]).collect(),
             head: AtomicU64::new(0),
             tail: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
-            latest: (0..MIDI_LATEST).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect(),
+            tables: [table(), table()],
+            epoch: AtomicU64::new(0),
+            writers: [AtomicU64::new(0), AtomicU64::new(0)],
             dropped: AtomicU64::new(0),
         }
     }
@@ -275,7 +288,7 @@ impl MidiQueue {
                 }
             } else if turn < at {
                 // A lap behind: full.
-                if self.keep_latest(source, bytes, number) {
+                if self.keep(source, bytes, number) {
                     return true;
                 }
                 self.dropped.fetch_add(1, Relaxed);
@@ -285,23 +298,64 @@ impl MidiQueue {
             }
         }
     }
-    /// The full queue's table: a channel message kept as its control's latest, keyed by its input, kind, channel and
-    /// number (a note off and on are one key, so a release replaces its press; pressure, pitch bend and program change
-    /// have one per channel). A newer message already there stays.
-    fn keep_latest(&self, source: u8, bytes: &[u8], number: u64) -> bool {
+    /// The full queue's table: a channel message kept as its control's edge's latest, counted. A note's on and a CC at
+    /// 64 or more are presses, a note's off and a CC below 64 releases; pressure, pitch bend and program change have one
+    /// entry per channel. The table written is the one the control thread is not taking.
+    fn keep(&self, source: u8, bytes: &[u8], number: u64) -> bool {
         let (Some(&status), data1, data2) = (bytes.first(), bytes.get(1).copied().unwrap_or(0), bytes.get(2).copied().unwrap_or(0)) else {
             return false;
         };
         if !(0x80..0xF0).contains(&status) {
             return false; // system messages: no control's value
         }
-        let class = if status & 0xF0 == 0x80 { 0x90 | (status & 15) } else { status };
-        let numbered = matches!(status & 0xF0, 0x80 | 0x90 | 0xA0 | 0xB0);
-        let key = 1 << 24 | u64::from(source) << 16 | u64::from(class) << 8 | if numbered { u64::from(data1) } else { 0 };
-        let value = PRESENT | number << 32 | (bytes.len().min(3) as u64) << 24 | u64::from(status) << 16 | u64::from(data1) << 8 | u64::from(data2);
+        let kind = status & 0xF0;
+        let class = if kind == 0x80 { 0x90 | (status & 15) } else { status };
+        let numbered = matches!(kind, 0x80 | 0x90 | 0xA0 | 0xB0);
+        let edge = match kind {
+            0x90 => u64::from(data2 > 0) + 1,
+            0x80 => 1,
+            0xB0 => u64::from(data2 >= 64) + 1,
+            _ => 0, // 1 a release, 2 a press, 0 no edges
+        };
+        let key = edge << 32 | 1 << 24 | u64::from(source) << 16 | u64::from(class) << 8 | if numbered { u64::from(data1) } else { 0 };
+        let size = bytes.len().min(3) as u64;
+        loop {
+            let e = self.epoch.load(SeqCst);
+            let writers = &self.writers[(e % 2) as usize];
+            writers.fetch_add(1, SeqCst);
+            if self.epoch.load(SeqCst) != e {
+                writers.fetch_sub(1, SeqCst); // the control thread took this table meanwhile: the other one
+                continue;
+            }
+            let sibling = if edge == 0 { 0 } else { (3 - edge) << 32 | (key & 0xFFFF_FFFF) };
+            let kept = Self::keep_in(&self.tables[(e % 2) as usize], key, sibling, number, size, status, data1, data2);
+            writers.fetch_sub(1, SeqCst);
+            return kept;
+        }
+    }
+    /// The latest number of `key`'s edge in `table`, if it has one.
+    fn latest(table: &[[AtomicU64; 2]], key: u64) -> Option<u64> {
         let start = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
         for i in 0..MIDI_LATEST {
-            let Some(slot) = self.latest.get((start + i) % MIDI_LATEST) else { return false };
+            let slot = table.get((start + i) % MIDI_LATEST)?;
+            match slot[0].load(Acquire) {
+                0 => return None,
+                k if k == key => {
+                    let v = slot[1].load(Acquire);
+                    return (v & PRESENT != 0).then_some(v >> 26 & SEQUENCE);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    /// `key`'s edge kept in `table`: its latest bytes, and counted unless the control's last message was on this edge too
+    /// (a fader moving on one side of the middle is no new press or release). `sibling`: the other edge's key (0: none).
+    #[allow(clippy::too_many_arguments)]
+    fn keep_in(table: &[[AtomicU64; 2]], key: u64, sibling: u64, number: u64, size: u64, status: u8, data1: u8, data2: u8) -> bool {
+        let start = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
+        for i in 0..MIDI_LATEST {
+            let Some(slot) = table.get((start + i) % MIDI_LATEST) else { return false };
             let mut k = slot[0].load(Acquire);
             if k == 0 {
                 k = match slot[0].compare_exchange(0, key, AcqRel, Acquire) {
@@ -314,11 +368,13 @@ impl MidiQueue {
             }
             let mut now = slot[1].load(Acquire);
             loop {
-                // Of two threads' messages for one control, the later one stays.
-                if now & PRESENT != 0 && age(number, now >> 32 & SEQUENCE) > SEQUENCE / 2 {
-                    return true;
-                }
-                match slot[1].compare_exchange_weak(now, value, AcqRel, Acquire) {
+                let mine = now >> 26 & SEQUENCE;
+                let repeat = now & PRESENT != 0 && sibling != 0 && Self::latest(table, sibling).is_none_or(|other| age(number, other) > age(number, mine));
+                let count = if now & PRESENT == 0 { 1 } else { (now >> 50 & COUNT) + u64::from(!repeat) };
+                // Of two threads' messages for one edge, the later one's bytes stay; both are counted.
+                let newer = now & PRESENT == 0 || age(number, now >> 26 & SEQUENCE) <= SEQUENCE / 2;
+                let next = if newer { entry(count, number, size, status, data1, data2) } else { (now & !(COUNT << 50)) | count.min(COUNT) << 50 };
+                match slot[1].compare_exchange_weak(now, next, AcqRel, Acquire) {
                     Ok(_) => return true,
                     Err(other) => now = other,
                 }
@@ -339,28 +395,68 @@ impl MidiQueue {
         let [s, n, a, b, c, ..] = word.to_le_bytes();
         Some((s, [a, b, c], usize::from(n), word >> 40))
     }
-    /// The control thread only: every message waiting, the queue's and the table's, in the order they came.
+    /// The control thread only: every message waiting, the queue's and the table's, in the order they came. The table the
+    /// MIDI threads wrote is taken whole once none is writing it, its keys freed.
     fn drain(&self) -> Vec<(u8, [u8; 3], usize)> {
         let mut all = Vec::new();
         while let Some(m) = self.pop() {
             all.push(m);
         }
-        for slot in self.latest.iter() {
-            let key = slot[0].load(Acquire);
-            if key == 0 {
+        let e = self.epoch.fetch_add(1, SeqCst);
+        let at = (e % 2) as usize;
+        while self.writers[at].load(SeqCst) != 0 {
+            std::hint::spin_loop(); // a MIDI thread finishing its write: a few instructions
+        }
+        // By control: each edge's latest and count (press and release apart).
+        let mut edges: BTreeMap<u64, [(u64, u64); 3]> = BTreeMap::new();
+        let mut messages: BTreeMap<(u64, u64), (u8, [u8; 3], usize)> = BTreeMap::new();
+        for slot in self.tables[at].iter() {
+            let key = slot[0].swap(0, AcqRel);
+            let v = slot[1].swap(0, AcqRel);
+            if key == 0 || v & PRESENT == 0 {
                 continue;
             }
-            let v = slot[1].swap(0, AcqRel);
-            if v & PRESENT != 0 {
-                let [data2, data1, status, size, ..] = v.to_le_bytes();
-                all.push(((key >> 16) as u8, [status, data1, data2], usize::from(size), v >> 32 & SEQUENCE));
+            let [data2, data1, status, ..] = v.to_le_bytes();
+            let (control, edge) = (key & 0xFFFF_FFFF, key >> 32);
+            if let Some(e) = edges.entry(control).or_default().get_mut(edge as usize) {
+                *e = (v >> 50 & COUNT, v >> 26 & SEQUENCE);
             }
+            messages.insert((control, edge), ((key >> 16) as u8, [status, data1, data2], (v >> 24 & 3) as usize));
         }
         let now = self.sequence.load(Relaxed);
-        all.sort_by_key(|m| std::cmp::Reverse(age(now, m.3)));
+        for (control, [single, release, press]) in edges {
+            if single.0 != 0 {
+                if let Some(&(s, b, n)) = messages.get(&(control, 0)) {
+                    all.push((s, b, n, single.1));
+                }
+                continue;
+            }
+            // A switch's presses and releases alternate, ending with the edge that came last; a surplus of one edge
+            // comes first. Each but the last is numbered as the older edge's latest, to play before it.
+            let press_last = press.0 != 0 && (release.0 == 0 || age(now, press.1) < age(now, release.1));
+            let (mut left, mut newest_first, mut is_press) = ([release.0, press.0], Vec::new(), press_last);
+            while left[usize::from(is_press)] > 0 {
+                newest_first.push(is_press);
+                left[usize::from(is_press)] -= 1;
+                if left[usize::from(!is_press)] > 0 {
+                    is_press = !is_press;
+                }
+            }
+            let (newest, older) = if press_last {
+                (press.1, if release.0 == 0 { press.1 } else { release.1 })
+            } else {
+                (release.1, if press.0 == 0 { release.1 } else { press.1 })
+            };
+            let last = newest_first.len();
+            for (i, is_press) in newest_first.into_iter().rev().enumerate() {
+                let Some(&(s, b, n)) = messages.get(&(control, if is_press { 2 } else { 1 })) else { continue };
+                all.push((s, b, n, if i + 1 == last { newest } else { older }));
+            }
+        }
+        all.sort_by_key(|m| std::cmp::Reverse(age(now, m.3))); // stable: a control's pairs keep their order
         all.into_iter().map(|(s, b, n, _)| (s, b, n)).collect()
     }
-    /// The messages neither the queue nor the table could hold (the host adds them to midiEventDrops).
+    /// The messages neither the queue nor the table could hold (the host adds them to midi_event_drops).
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Relaxed)
     }
@@ -1672,48 +1768,89 @@ mod tests {
         assert_eq!(q.dropped(), 0);
     }
 
-    // A queue filled by a control thread busy for seconds: past it, each control's latest value is kept, a button's
-    // release after its press is never lost, a note pad's off replaces its on, and they come after the queue's in
-    // the order they were played; a system message, or a control past the table, is dropped and counted.
+    // A queue filled by a control thread busy for seconds: past it, every press and release pair of a switch is kept in
+    // order (a release never before its press), a fader ends at its last value, and they come after the queue's in the
+    // order they were played; a system message is dropped and counted.
     #[test]
-    fn the_full_midi_queue_keeps_each_controls_latest() {
+    fn the_full_midi_queue_keeps_presses_releases_and_latest_values() {
         let q = MidiQueue::new();
-        for i in 0..MIDI_QUEUE {
-            assert!(q.push(1, &[0xB0, 1, (i % 128) as u8]));
-        }
+        let fill = |q: &MidiQueue| {
+            for i in 0..MIDI_QUEUE {
+                assert!(q.push(1, &[0xB0, 1, (i % 128) as u8]));
+            }
+        };
+        fill(&q);
         for v in 0..100u8 {
-            assert!(q.push(1, &[0xB0, 7, v])); // a fader moved on: its last value is kept
+            assert!(q.push(1, &[0xB0, 7, v])); // a fader moved on: it ends at its last value
         }
-        assert!(q.push(1, &[0xB0, 60, 127])); // a button pressed and let go
-        assert!(q.push(1, &[0xB0, 60, 0]));
+        for _ in 0..3 {
+            assert!(q.push(1, &[0xB0, 60, 127])); // a toggle button pressed and let go three times
+            assert!(q.push(1, &[0xB0, 60, 0]));
+        }
         assert!(q.push(2, &[0x90, 36, 100])); // a pad struck and let go on another input
         assert!(q.push(2, &[0x80, 36, 0]));
+        assert!(q.push(2, &[0x90, 38, 90])); // a pad still held
         assert!(q.push(1, &[0xE2, 0, 80])); // pitch bend, its two bytes
         assert!(q.push(1, &[0xE2, 5, 90]));
         assert!(!q.push(1, &[0xF8]), "a clock tick holds no control's value");
         assert!(q.push(1, &[0xB0, 7, 101])); // the fader again, after the others
         assert_eq!(q.dropped(), 1);
         let taken = q.drain();
-        assert_eq!(taken.len(), MIDI_QUEUE + 4);
         assert_eq!(taken.get(MIDI_QUEUE - 1), Some(&(1, [0xB0, 1, ((MIDI_QUEUE - 1) % 128) as u8], 3)));
-        assert_eq!(taken.get(MIDI_QUEUE..), Some(&[(1, [0xB0, 60, 0], 3), (2, [0x80, 36, 0], 3), (1, [0xE2, 5, 90], 3), (1, [0xB0, 7, 101], 3)][..]));
-        // The queue taken, it holds messages again.
-        assert!(q.push(1, &[0xB0, 7, 3]));
-        assert_eq!(q.drain(), vec![(1, [0xB0, 7, 3], 3)]);
-        // Every key of the table taken: a control not among them is dropped and counted.
+        let rest = taken.get(MIDI_QUEUE..).unwrap_or_default();
+        let of = |bytes: [u8; 2]| rest.iter().filter(|m| m.1[0] == bytes[0] && m.1[1] == bytes[1]).map(|m| m.1[2]).collect::<Vec<_>>();
+        assert_eq!(of([0xB0, 60]), [127, 0, 127, 0, 127, 0], "each press before its release, none lost");
+        assert_eq!(of([0x90, 36]), [100], "the pad's press");
+        assert_eq!(of([0x80, 36]), [0], "and its release");
+        assert!(rest.iter().position(|m| m.1 == [0x90, 36, 100]) < rest.iter().position(|m| m.1 == [0x80, 36, 0]));
+        assert_eq!(of([0x90, 38]), [90]);
+        assert_eq!(of([0xE2, 5]), [90], "pitch bend's latest");
+        assert_eq!(of([0xB0, 7]), [63, 101], "the fader: its last value below the middle, then its last");
+        assert_eq!(rest.last(), Some(&(1, [0xB0, 7, 101], 3)), "played in the order they came");
+        // The queue and the table taken, both hold messages again; a release whose press was played before comes alone.
+        fill(&q);
+        assert!(q.push(2, &[0x80, 38, 0]));
+        let taken = q.drain();
+        assert_eq!(taken.last(), Some(&(2, [0x80, 38, 0], 3)));
+    }
+
+    // Each drain frees the table's keys: more controls than one table holds, over two overflows, lose nothing; within one
+    // overflow, a control past the table is dropped and counted.
+    #[test]
+    fn the_full_midi_queue_frees_its_keys_at_each_drain() {
+        let q = MidiQueue::new();
+        let controls = |q: &MidiQueue, first: usize, count: usize| {
+            let mut kept = 0;
+            for i in first..first + count {
+                let (source, channel, number) = (1 + (i / 2048) as u8, ((i / 128) % 16) as u8, (i % 128) as u8);
+                kept += usize::from(q.push(source, &[0x90 | channel, number, 0]));
+            }
+            kept
+        };
+        for round in 0..3 {
+            for i in 0..MIDI_QUEUE {
+                assert!(q.push(9, &[0xB0, (i % 128) as u8, 1]));
+            }
+            assert_eq!(controls(&q, round * MIDI_LATEST, MIDI_LATEST), MIDI_LATEST, "round {round}: every release kept");
+            assert_eq!(q.drain().len(), MIDI_QUEUE + MIDI_LATEST);
+        }
+        assert_eq!(q.dropped(), 0);
         for i in 0..MIDI_QUEUE {
             assert!(q.push(9, &[0xB0, (i % 128) as u8, 1]));
         }
-        let mut kept = 0;
-        for i in 0..MIDI_LATEST + 10 {
-            let (source, number) = (10 + (i / 128 / 16) as u8, (i % 128) as u8);
-            if q.push(source, &[0xB0 | ((i / 128) % 16) as u8, number, 2]) {
-                kept += 1;
-            }
-        }
-        assert_eq!(kept, MIDI_LATEST - 4); // four keys held from before: the fader, the button, the pad, the bend
-        assert_eq!(q.dropped(), 1 + 14);
-        assert_eq!(q.drain().len(), MIDI_QUEUE + MIDI_LATEST - 4);
+        assert_eq!(controls(&q, 0, MIDI_LATEST + 10), MIDI_LATEST);
+        assert_eq!(q.dropped(), 10);
+    }
+
+    // Of two threads' messages for one control, the later one's bytes stay whichever is written last; both are counted.
+    #[test]
+    fn the_table_keeps_the_later_message() {
+        let q = MidiQueue::new();
+        let table = &q.tables[0];
+        assert!(MidiQueue::keep_in(table, 5, 0, 20, 3, 0xB0, 7, 100));
+        assert!(MidiQueue::keep_in(table, 5, 0, 19, 3, 0xB0, 7, 50)); // older, written after
+        let v = table.iter().find(|s| s[0].load(Relaxed) == 5).map_or(0, |s| s[1].load(Relaxed));
+        assert_eq!((v & 0xFF, v >> 26 & SEQUENCE, v >> 50 & COUNT), (100, 20, 2));
     }
 
     #[test]
