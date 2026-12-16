@@ -64,14 +64,23 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   stepped or named values, hidden, CLAP flags, and the `oscairn.ui` hint: widget, priority, group, role, rich view
   field and index). From it the crate makes `clap.params` (info, values, value texts both ways, flush) and
   `oscairn.ui`'s `param_hint`. Values are atomics (`Params`): set by the host's events and read anywhere without a
-  lock. Duplicate ids are refused at creation.
+  lock. Duplicate ids are refused at creation. `Params::set` rounds a stepped value before clamping it (as the C++
+  Split and Join's events do); `Params::set_exact` stores a checked state value without rounding or clamping.
+  `Plugin::value_to_text` and `Plugin::text_to_value` replace the table's text and parse for a parameter and return
+  `Err(())` to refuse a value; `Param::text` and `Param::parse` are the defaults.
 - **Ports:** `AUDIO_INPUTS`, `AUDIO_OUTPUTS` (the first of each is the main port), `NOTE_INPUTS`, `NOTE_OUTPUTS`.
+  `Block::input_channels`, `Block::input_has_channel` and `Block::output_has_channel` report the host's channel
+  counts and non-null channel pointers.
 - **Processing, sample-accurate:** the crate splits each block at every event: `event` gets the event at its
   sample, `render` the run of samples up to the next one. Each input port is copied into the output port of the same
   index first (and outputs without an input are zeroed), so an effect works in place on `block.outputs`. MIDI note
   on and off arrive as `Event::NoteOn` and `Event::NoteOff` (note id -1), so a plugin handles notes once in both
   dialects. `block.note_end` sends a CLAP_EVENT_NOTE_END. `status` returns `Status::Sleep` when nothing sounds:
-  Oscairn then stops calling the plugin until something comes for it.
+  Oscairn then stops calling the plugin until something comes for it. `Plugin::accepts_rate` refuses an activation
+  rate before `activate`; `Plugin::buffers_ok` refuses a block whose audio buffers lack the channels the plugin
+  needs (CLAP_PROCESS_ERROR, outputs untouched); and `EVENTS_BEFORE_RENDER` delivers every event first, with an
+  empty run, then calls `render` once for the whole block (the C++ Split and Join apply a mid-block change to the
+  whole block).
 - **No allocation or lock on the audio thread:** events are read where the host keeps them, parameters are
   atomics and the audio is the host's buffers; `tests/sdk.rs` counts the allocations of a block of 64 events (none).
   Your `render` and `event` must keep it so.
@@ -79,9 +88,10 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   `STATE_VERSION` (`src/state.rs` has the format). `load` gets the version that wrote the body, with every
   parameter already loaded (one the state did not name at its default); a newer version than the build's is
   refused, and a refused state leaves the parameters as they were. `load_foreign` gets a state the crate did not
-  write: an earlier, non-SDK build's, so a port keeps its saved sounds. This is what RFC 0043's claim needs: raise
-  `STATE_VERSION` when the body changes, keep `load` reading every older one, and check it with
-  `oscairn-plugin-check --state-from` before publishing with `--opens-state-from`.
+  write: an earlier, non-SDK build's, so a port keeps its saved sounds. `Plugin::save_state` can instead write the
+  whole state in a plugin's own format (return true; the crate writes those bytes unchanged). This is what RFC
+  0043's claim needs: raise `STATE_VERSION` when the body changes, keep `load` reading every older one, and check
+  it with `oscairn-plugin-check --state-from` before publishing with `--opens-state-from`.
 - **Oscairn extensions**, each offered when its constant is set:
   - `DECLARES_MEMORY`: `oscairn.memory` from `memory(rate, max_frames)`;
   - `LISTS_ASSETS`: `oscairn.asset-dependencies` draft 2 from `assets()` (each `Asset` a library, path and

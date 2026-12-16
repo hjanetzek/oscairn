@@ -276,6 +276,9 @@ unsafe extern "C" fn activate<P: Plugin>(p: *const clap_plugin, rate: f64, _min:
     // SAFETY: as init.
     let s = unsafe { Instance::<P>::of(p) };
     s.guarded(false, || {
+        if !P::accepts_rate(rate) {
+            return false;
+        }
         let mut g = s.lock();
         g.rate = rate;
         g.max_frames = max;
@@ -429,7 +432,7 @@ unsafe fn decode(h: &clap_event_header, params: &Params) -> Option<Event> {
             let e = get::<clap_event_param_value>(h)?;
             let n = note(e.note_id, e.port_index, e.channel, e.key);
             let mut value = e.value;
-            if n == Note::ANY && params.set(e.param_id, value) {
+            if n == Note::ANY && value.is_finite() && params.set(e.param_id, value) {
                 value = params.get(e.param_id);
             }
             Event::Param { id: e.param_id, value, note: n }
@@ -485,19 +488,39 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
         unsafe { silence(outputs, frames as usize) };
         return if failed { CLAP_PROCESS_ERROR } else { CLAP_PROCESS_CONTINUE };
     };
-    let status = s.guarded(None, || {
+    let status = s.guarded(Err(Outcome::Failed), || {
         let rate = g.rate;
-        let plugin = g.plugin.as_mut()?;
+        let Some(plugin) = g.plugin.as_mut() else { return Err(Outcome::Failed) };
         if s.reset_pending.swap(false, Relaxed) {
             plugin.reset();
         }
-        // SAFETY: as above.
-        let silent = unsafe { prefill(inputs, outputs, frames as usize) };
         // SAFETY: the host's lists for this call.
         let (events, out) = unsafe { (Events::new(pr.in_events), pr.out_events.as_ref()) };
         // SAFETY: the host's transport for this block, or null.
         let transport = unsafe { pr.transport.as_ref() };
         let mut block = Block { inputs, outputs, out, transport, params: &s.params, start: 0, end: 0, rate, steady_time: pr.steady_time, frames };
+        if P::EVENTS_BEFORE_RENDER {
+            for i in 0..events.1 {
+                // SAFETY: a host event, whole.
+                if let Some(e) = events.get(i).and_then(|h| unsafe { decode(h, &s.params) }) {
+                    plugin.event(&e, &mut block);
+                }
+            }
+            if !plugin.buffers_ok(&block) {
+                return Err(Outcome::Buffers);
+            }
+            // SAFETY: as above.
+            let silent = unsafe { prefill(inputs, outputs, frames as usize) };
+            block.start = 0;
+            block.end = frames;
+            plugin.render(&mut block);
+            return Ok(plugin.status(silent));
+        }
+        if !plugin.buffers_ok(&block) {
+            return Err(Outcome::Buffers);
+        }
+        // SAFETY: as above.
+        let silent = unsafe { prefill(inputs, outputs, frames as usize) };
         let (mut next, mut at) = (0, 0);
         loop {
             while let Some(h) = (next < events.1).then(|| events.get(next)).flatten().filter(|h| h.time <= at) {
@@ -537,20 +560,26 @@ unsafe extern "C" fn process<P: Plugin>(p: *const clap_plugin, pr: *const clap_p
                 plugin.event(&e, &mut block);
             }
         }
-        Some(plugin.status(silent))
+        Ok(plugin.status(silent))
     });
     drop(g);
     match status {
-        Some(Status::Continue) => CLAP_PROCESS_CONTINUE,
-        Some(Status::ContinueIfNotQuiet) => CLAP_PROCESS_CONTINUE_IF_NOT_QUIET,
-        Some(Status::Tail) => CLAP_PROCESS_TAIL,
-        Some(Status::Sleep) => CLAP_PROCESS_SLEEP,
-        None => {
+        Ok(Status::Continue) => CLAP_PROCESS_CONTINUE,
+        Ok(Status::ContinueIfNotQuiet) => CLAP_PROCESS_CONTINUE_IF_NOT_QUIET,
+        Ok(Status::Tail) => CLAP_PROCESS_TAIL,
+        Ok(Status::Sleep) => CLAP_PROCESS_SLEEP,
+        Err(Outcome::Buffers) => CLAP_PROCESS_ERROR,
+        Err(Outcome::Failed) => {
             // SAFETY: as above.
             unsafe { silence(outputs, frames as usize) };
             CLAP_PROCESS_ERROR
         }
     }
+}
+
+enum Outcome {
+    Failed,
+    Buffers,
 }
 
 /// The extension tables, one set per plugin type.
@@ -660,24 +689,27 @@ unsafe extern "C" fn params_value<P: Plugin>(p: *const clap_plugin, id: clap_id,
 }
 
 unsafe extern "C" fn params_to_text<P: Plugin>(_: *const clap_plugin, id: clap_id, value: f64, out: *mut c_char, capacity: u32) -> bool {
-    let Some(p) = P::PARAMS.iter().find(|p| p.id == id) else { return false };
-    if out.is_null() || capacity == 0 {
+    if !P::PARAMS.iter().any(|p| p.id == id) || out.is_null() || capacity == 0 {
         return false;
     }
-    let Ok(text) = catch_unwind(|| P::value_to_text(id, value).unwrap_or_else(|| p.text(value))) else { return false };
+    let Ok(text) = catch_unwind(|| P::value_to_text(id, value)) else { return false };
+    let Ok(text) = text else { return false };
     // SAFETY: the host's buffer of `capacity` chars.
     copy(&text, unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) });
     true
 }
 
 unsafe extern "C" fn params_from_text<P: Plugin>(_: *const clap_plugin, id: clap_id, text: *const c_char, value: *mut f64) -> bool {
-    let Some(p) = P::PARAMS.iter().find(|p| p.id == id) else { return false };
-    if text.is_null() || value.is_null() {
+    if !P::PARAMS.iter().any(|p| p.id == id) || text.is_null() || value.is_null() {
         return false;
     }
     // SAFETY: the host's NUL-terminated text.
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    let Some(v) = p.parse(&text) else { return false };
+    let Ok(parsed) = catch_unwind(|| P::text_to_value(id, &text)) else { return false };
+    let Ok(v) = parsed else { return false };
+    if !v.is_finite() {
+        return false;
+    }
     // SAFETY: the host's out value.
     unsafe { *value = v };
     true
@@ -744,8 +776,13 @@ unsafe extern "C" fn state_save<P: Plugin>(p: *const clap_plugin, stream: *const
     let s = unsafe { Instance::<P>::of(p) };
     let Some(bytes) = s.guarded(None, || {
         let g = s.lock();
+        let plugin = g.plugin.as_ref()?;
+        let mut whole = Vec::new();
+        if plugin.save_state(&s.params, &mut whole) {
+            return Some(whole);
+        }
         let mut body = Vec::new();
-        g.plugin.as_ref()?.save(&mut body);
+        plugin.save(&mut body);
         let values = P::PARAMS.iter().enumerate().map(|(i, p)| (p.id, s.params.at(i)));
         Some(state::write(P::STATE_VERSION, values, &body))
     }) else {

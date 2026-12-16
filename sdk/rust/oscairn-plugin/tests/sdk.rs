@@ -9,6 +9,7 @@ use oscairn_plugin::{AudioPort, Block, Descriptor, Event, Host, Note, NotePort, 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Counts the allocations this thread makes while `COUNTING` is set.
 struct Counting;
@@ -131,7 +132,71 @@ impl Plugin for Seen {
     fn render(&mut self, _: &mut Block) {}
 }
 
-oscairn_plugin::entry!(Recorder, Other, Seen);
+const ODD: u32 = 40;
+static HOOKED_RENDERS: AtomicU32 = AtomicU32::new(0);
+
+/// A plugin using the port hooks: activation rate, buffers, block-start events, whole-state save, custom
+/// parameter text, and exact state values.
+struct Hooked;
+impl Plugin for Hooked {
+    const DESCRIPTOR: Descriptor = Descriptor { id: c"test.hooked", name: c"Hooked", ..Descriptor::DEFAULT };
+    const PARAMS: &'static [Param] = &[
+        Param::new(LEVEL, "Level", 0.0, 10.0, 1.0).stepped(),
+        Param::new(ODD, "Odd", 0.0, 2.5, 0.0).stepped(),
+    ];
+    const AUDIO_INPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
+    const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
+    const EVENTS_BEFORE_RENDER: bool = true;
+    fn new(_: Host) -> Self {
+        Hooked
+    }
+    fn accepts_rate(rate: f64) -> bool {
+        rate == 48000.0 || rate == 96000.0
+    }
+    fn buffers_ok(&self, block: &Block) -> bool {
+        block.input_ports() >= 1
+            && block.input_channels(0) >= 2
+            && block.input_has_channel(0, 1)
+            && block.output_ports() >= 1
+            && block.output_has_channel(0, 0)
+            && block.output_has_channel(0, 1)
+    }
+    fn event(&mut self, _: &Event, block: &mut Block) {
+        // With EVENTS_BEFORE_RENDER every event comes before the single render, with an empty run.
+        assert_eq!(block.frames(), 0);
+        assert_eq!(block.offset(), 0);
+    }
+    fn render(&mut self, block: &mut Block) {
+        HOOKED_RENDERS.fetch_add(1, Ordering::Relaxed);
+        let value = block.param(LEVEL) as f32;
+        let Some([l, r]) = block.outputs::<2>(0) else { return };
+        l.fill(value);
+        r.fill(-value);
+    }
+    fn save_state(&self, params: &Params, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(format!("hooked {}", params.get(LEVEL)).as_bytes());
+        true
+    }
+    fn value_to_text(id: u32, value: f64) -> Result<String, ()> {
+        if id == LEVEL && value.is_finite() { Ok(format!("v={value}")) } else { Err(()) }
+    }
+    fn text_to_value(id: u32, text: &str) -> Result<f64, ()> {
+        if id != LEVEL {
+            return Err(());
+        }
+        text.strip_prefix("v=").and_then(|t| t.parse().ok()).ok_or(())
+    }
+    fn load_foreign(&mut self, bytes: &[u8], params: &Params) -> Result<(), String> {
+        if bytes == b"exact" {
+            params.set_exact(LEVEL, 3.7);
+            Ok(())
+        } else {
+            Err("not an old state".into())
+        }
+    }
+}
+
+oscairn_plugin::entry!(Recorder, Other, Seen, Hooked);
 
 const ID: &CStr = c"test.recorder";
 
@@ -196,10 +261,10 @@ fn several_plugins_in_one_factory() {
         assert!(clap_entry.init.unwrap()(c"".as_ptr()));
         let f = clap_entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>();
         let f = &*f;
-        assert_eq!(f.get_plugin_count.unwrap()(f), 3);
-        let ids: Vec<_> = (0..3).map(|i| CStr::from_ptr((*f.get_plugin_descriptor.unwrap()(f, i)).id)).collect();
-        assert_eq!(ids, [c"test.recorder", c"test.other", c"test.seen"]);
-        assert!(f.get_plugin_descriptor.unwrap()(f, 3).is_null());
+        assert_eq!(f.get_plugin_count.unwrap()(f), 4);
+        let ids: Vec<_> = (0..4).map(|i| CStr::from_ptr((*f.get_plugin_descriptor.unwrap()(f, i)).id)).collect();
+        assert_eq!(ids, [c"test.recorder", c"test.other", c"test.seen", c"test.hooked"]);
+        assert!(f.get_plugin_descriptor.unwrap()(f, 4).is_null());
         let d = &*f.get_plugin_descriptor.unwrap()(f, 1);
         assert_eq!(CStr::from_ptr(*d.features), c"audio-effect");
         assert!((*d.features.add(1)).is_null());
@@ -317,4 +382,88 @@ fn processing_allocates_nothing() {
     COUNTING.with(|c| c.set(false));
     assert_eq!(status, CLAP_PROCESS_SLEEP);
     assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+}
+
+#[test]
+fn port_hooks_control_activation_buffers_events_and_state() {
+    // accepts_rate refuses an activation rate before activate.
+    assert!(Harness::new(&clap_entry, c"test.hooked", 44100.0, 64).is_err());
+    let mut h = Harness::new(&clap_entry, c"test.hooked", 48000.0, 64).unwrap();
+    assert!(Harness::new(&clap_entry, c"test.hooked", 96000.0, 64).is_ok());
+
+    // EVENTS_BEFORE_RENDER delivers every event first with an empty run, then renders once for the
+    // whole block with the last event's value; sample-accurate processing would render twice.
+    HOOKED_RENDERS.store(0, Ordering::Relaxed);
+    let mut inputs = stereo(16);
+    let mut out = stereo(16);
+    let (status, _) = h.process(&mut inputs, &mut out, &[
+        Send::Param { time: 8, id: LEVEL, value: 5.0 },
+        Send::Param { time: 12, id: LEVEL, value: 7.0 },
+    ]);
+    assert_eq!(status, oscairn_plugin::clap_sys::process::CLAP_PROCESS_CONTINUE);
+    assert_eq!(HOOKED_RENDERS.load(Ordering::Relaxed), 1);
+    assert!(out[0].iter().all(|&x| x == 7.0) && out[1].iter().all(|&x| x == -7.0));
+
+    // Stepped values round before clamping: 3 rounds to 3, then clamps to the 2.5 maximum (clamping
+    // first would round 2.5 to 3, past the range).
+    let mut out = stereo(8);
+    h.process(&mut stereo(8), &mut out, &[Send::Param { time: 0, id: ODD, value: 3.0 }]);
+    {
+        let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
+        let mut value = 0.0;
+        // SAFETY: the plugin's call with our out value.
+        assert!(unsafe { params.get_value.unwrap()(h.plugin(), ODD, &mut value) });
+        assert_eq!(value, 2.5);
+    }
+
+    // buffers_ok refuses a block whose channels are missing and leaves the outputs untouched.
+    let mut out = vec![vec![-7.0f32; 16]];
+    let (status, _) = h.process(&mut stereo(16), &mut out, &[]);
+    assert_eq!(status, CLAP_PROCESS_ERROR);
+    assert!(out[0].iter().all(|&x| x == -7.0));
+    let mut out = stereo(16);
+    let (status, _) = h.process(&mut vec![vec![0.0f32; 16]], &mut out, &[]);
+    assert_eq!(status, CLAP_PROCESS_ERROR);
+    assert!(out.iter().flatten().all(|&x| x == 0.0));
+    let mut out = stereo(16);
+    let (status, _) = h.process(&mut vec![], &mut out, &[]);
+    assert_eq!(status, CLAP_PROCESS_ERROR);
+
+    // save_state writes the whole state in the plugin's own format, bytes unchanged.
+    assert_eq!(h.save(), Some(b"hooked 7".to_vec()));
+
+    // value_to_text and text_to_value replace the table's text and parse; Err refuses.
+    {
+        let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
+        let text = |id, value| {
+            let mut out = [0 as std::ffi::c_char; 64];
+            // SAFETY: the plugin's call with our buffer.
+            unsafe { params.value_to_text.unwrap()(h.plugin(), id, value, out.as_mut_ptr(), 64) }.then(|| {
+                // SAFETY: NUL-terminated by the plugin.
+                unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_owned()
+            })
+        };
+        let parse = |id, text: &CStr| {
+            let mut v = f64::NAN;
+            // SAFETY: the plugin's call with our NUL-terminated text.
+            unsafe { params.text_to_value.unwrap()(h.plugin(), id, text.as_ptr(), &mut v) }.then_some(v)
+        };
+        assert_eq!(text(LEVEL, 2.0).as_deref(), Some("v=2"));
+        assert_eq!(text(LEVEL, f64::NAN), None);
+        assert_eq!(text(ODD, 1.0), None);
+        assert_eq!(parse(LEVEL, c"v=4"), Some(4.0));
+        assert_eq!(parse(LEVEL, c"4"), None);
+        assert_eq!(parse(ODD, c"v=1"), None);
+    }
+
+    // set_exact stores a loaded state's value without rounding or clamping.
+    assert!(h.load(b"exact"));
+    let mut value = 0.0;
+    {
+        let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
+        // SAFETY: the plugin's call with our out value.
+        assert!(unsafe { params.get_value.unwrap()(h.plugin(), LEVEL, &mut value) });
+    }
+    assert_eq!(value, 3.7);
+    assert_eq!(h.save(), Some(b"hooked 3.7".to_vec()));
 }
