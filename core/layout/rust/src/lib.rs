@@ -10,7 +10,7 @@
 //! parameters of a rich view: `fm`, `envelope`, `keymap`); `visible` rules by a parameter's value or a table's row;
 //! `widget` (format version 2, RFC 0051): a `.slint` file under its layout folder's `widgets/` that the UI's widget
 //! runtime draws (ui/src/widgets.rs), and its `fallback`, a control, label or view drawn in its place until then and
-//! wherever it cannot be. shortcut: layout.cpp does not know `widget` yet (step 5, #625): the plugin check refuses it.
+//! wherever it cannot be; layout.cpp checks it the same (#625).
 //! shortcut: `waveform`, `image`, `logo` and `palette` are not drawn yet, nor a detail's elements other than controls; #430 lists them.
 
 pub mod json;

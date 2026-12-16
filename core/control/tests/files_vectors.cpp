@@ -773,6 +773,70 @@ namespace
         out.push_back(v1 + R"("pages":[{"id":"a","elements":[],"pages":[)" + leaf + "]}]}");
         return out;
     }
+    // The widget element (format version 2, RFC 0051 step 5, #625), against the set "check": one on the page with every
+    // field, one in a detail binding its row's parameters, each with its fallback.
+    std::string widgetLayout()
+    {
+        return R"({"format":"oscairn.layout","version":2,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"w","elements":[)"
+               R"({"element":"widget","label":"Env","source":"widgets/env.slint","component":"Env","api":1,)"
+               R"("parameters":[{"module":"OP1","field":"attack","index":1},{"id":2}],"data":["curve"],)"
+               R"("fallback":{"element":"knob","parameter":{"id":4},"place":{"x":0,"y":0,"w":2,"h":2}},"place":{"x":0,"y":0,"w":6,"h":4},"visible":{"parameter":{"id":1},"value":0}},)"
+               R"({"element":"table","id":"ops","rows":2,"columns":[{"parameter":{"module":"OP{i}","field":"operatorLevel","index":"{i}"}}]},)"
+               R"({"element":"detail","from":"ops","elements":[{"element":"widget","source":"widgets/a/op.slint","component":"Op_1","api":2,)"
+               R"("parameters":[{"module":"OP{i}","field":"operatorLevel","index":"{i}"}],"fallback":{"element":"view","name":"envelope"},"place":{"x":6,"y":0,"w":6,"h":4}}]})"
+               R"(]}]})";
+    }
+    // Each rule of the widget element broken, and its edges; the schema's test (layout_docs.py) reads these same cases.
+    std::vector<std::string> widgetCases()
+    {
+        const auto file = [](const std::string& version, const std::string& widget) {
+            return R"({"format":"oscairn.layout","version":)" + version + R"(,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"w","elements":[)" + widget + "]}]}";
+        };
+        const std::string fallback = R"("fallback":{"element":"knob","parameter":{"id":1}})";
+        const auto widget = [&](const std::string& fields) { return R"({"element":"widget",)" + fields + "}"; };
+        const std::string base = R"("source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback;
+        std::string many = R"("parameters":[)";
+        for(int i = 0; i < 65; ++i) many += (i ? "," : "") + std::string(R"({"id":1})");
+        many += "]";
+        std::string most = R"("parameters":[)";
+        for(int i = 0; i < 64; ++i) most += (i ? "," : "") + std::string(R"({"id":1})");
+        most += "]";
+        std::vector<std::string> out;
+        out.push_back(file("2", widget(base)));
+        out.push_back(file("1", widget(base)));
+        for(const std::string& source : {std::string("widgets/w.slint"), std::string("widgets/a/b/w.slint"), std::string("w.slint"), std::string("widgets/w.txt"),
+                                         std::string("widgets/../w.slint"), std::string("widgets/./w.slint"), std::string("widgets//w.slint"), std::string("/widgets/w.slint"),
+                                         std::string("Widgets/w.slint"), std::string("widgets/.slint"), std::string("widgets"), std::string("widgets/con.slint"),
+                                         std::string("widgets/a\\\\b.slint"), std::string("widgets/w.slint."), std::string("")})
+            out.push_back(file("2", widget(R"("source":")" + source + R"(","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        out.push_back(file("2", widget(R"("source":5,"component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        out.push_back(file("2", widget(R"("component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        for(const std::string& component : {std::string("W-2_x"), std::string(""), std::string("W x"), std::string("W.x"), std::string("Wé")})
+            out.push_back(file("2", widget(R"("source":"widgets/w.slint","component":")" + component + R"(","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        out.push_back(file("2", widget(R"("source":"widgets/w.slint","api":1,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        for(const std::string& api : {std::string("0"), std::string("-1"), std::string("1.5"), std::string("4294967295"), std::string("4294967296"), std::string("\"1\""), std::string("null")})
+            out.push_back(file("2", widget(R"("source":"widgets/w.slint","component":"W","api":)" + api + R"(,"place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        out.push_back(file("2", widget(R"("source":"widgets/w.slint","component":"W","place":{"x":0,"y":0,"w":1,"h":1},)" + fallback)));
+        out.push_back(file("2", widget(R"("source":"widgets/w.slint","component":"W","api":1,)" + fallback)));
+        out.push_back(file("2", widget(R"("source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":13,"h":1},)" + fallback)));
+        for(const std::string& params : {most, many, std::string(R"("parameters":[])"), std::string(R"("parameters":{})"), std::string(R"("parameters":[{"id":999}])"),
+                                         std::string(R"("parameters":[5])"), std::string(R"("parameters":[{"module":"OP{i}","field":"operatorLevel","index":"{i}"}])")})
+            out.push_back(file("2", widget(base + "," + params)));
+        for(const std::string& data : {std::string(R"("data":[])"), std::string(R"("data":["a","b"])"), std::string(R"("data":[5])"), std::string(R"("data":"a")")})
+            out.push_back(file("2", widget(base + "," + data)));
+        out.push_back(file("2", widget(base + R"(,"look":1)")));
+        const std::string head = R"("source":"widgets/w.slint","component":"W","api":1,"place":{"x":0,"y":0,"w":1,"h":1})";
+        out.push_back(file("2", widget(head)));
+        for(const std::string& f : {std::string(R"({"element":"label","text":"No widgets here"})"), std::string(R"({"element":"view","name":"fm"})"),
+                                    std::string(R"({"element":"range","parameter":{"id":2},"high":{"id":3}})"), std::string(R"({"element":"stepper","parameter":{"id":1}})"),
+                                    std::string(R"({"element":"image","source":"x.png"})"), std::string(R"({"element":"table","id":"t","rows":1,"columns":[]})"),
+                                    std::string(R"({"element":"widget"})"), std::string(R"({"element":"knob","parameter":{"id":999}})"), std::string(R"({"element":"knob"})"),
+                                    std::string(R"({"element":"knob","parameter":{"id":1},"place":{"x":20,"y":0,"w":1,"h":1}})"),
+                                    std::string(R"({"element":"knob","parameter":{"id":1},"look":1})"), std::string(R"({"parameter":{"id":1}})"),
+                                    std::string(R"({"element":5})"), std::string("5"), std::string("null"), std::string("[]")})
+            out.push_back(file("2", widget(head + R"(,"fallback":)" + f)));
+        return out;
+    }
     int64_t stampOf(const fs::path& f)
     {
         std::error_code e;
@@ -2100,6 +2164,9 @@ namespace
         // Format version 2 (#623), after the cases above (layouts-drawn.txt has the old UI reader's drawing of those).
         all("layout", "check", "layout-nested", nestedLayout());
         for(auto& text : nestedCases()) out.push_back({"layout", "check", std::move(text)});
+        // The widget element (#625), after them.
+        all("layout", "check", "layout-widget", widgetLayout());
+        for(auto& text : widgetCases()) out.push_back({"layout", "check", std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());

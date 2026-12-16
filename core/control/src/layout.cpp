@@ -229,7 +229,7 @@ namespace oscairn
         // walking a table's or a detail's children, so "{i}" expands over that range. `tables`
         // holds each page table's id and row count, so a detail's {i} spells its range.
         Opt elements(V list, const std::string& file, const std::string& path, const std::optional<long long>& rows, const std::vector<Control::ParamInfo>& ps,
-                     std::vector<std::pair<std::string, long long>>& tables, const Grid& grid)
+                     std::vector<std::pair<std::string, long long>>& tables, const Grid& grid, bool two)
         {
             if(!list || list->type != json_type_array) return problem(file, path, "is not an array of elements");
             std::vector<const json_value_s*> raw;
@@ -266,6 +266,8 @@ namespace oscairn
                     else if(kind == "view") allowed.push_back("name");
                     else if(kind == "table") allowed.insert(allowed.end(), {"rows", "columns"});
                     else if(kind == "detail") allowed.insert(allowed.end(), {"from", "elements"});
+                    else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "data", "fallback"});
+                    else if(kind == "widget") return problem(file, here, "is a widget, which needs format version 2");
                     else return problem(file, here, "has an element type the format does not know: \""+ kind + "\"");
                     for(auto* m = static_cast<const json_object_s*>(el->payload)->start; m; m = m->next)
                     {
@@ -308,7 +310,7 @@ namespace oscairn
                     const V kids = detail::member(el, "elements");
                     if(!kids || kids->type != json_type_array) return missing(file, here, "elements");
                     for(long long k = 1; k <= table->second; ++k)
-                        if(auto e = elements(kids, file, here + "/elements", {k}, ps, tables, grid); e) return e;
+                        if(auto e = elements(kids, file, here + "/elements", {k}, ps, tables, grid, two); e) return e;
                 }
                 else
                 {
@@ -362,6 +364,54 @@ namespace oscairn
                         if(std::none_of(std::begin(known), std::end(known), [&](const char* k) { return name == k; }))
                             return problem(file, here, "names a rich view oscairn.ui does not use: \"" + name + "\"");
                     }
+                    else if(kind == "widget")
+                    {
+                        // A widget (format version 2, RFC 0051): its file under its layout folder's widgets/, its
+                        // component, API version, place, bound parameters (at most 64), data feeds and fallback (one
+                        // control, label or view; required, so a widget never leaves a hole). oscairn_layout's Walk::widget.
+                        std::string source, component;
+                        if(auto e = stringMember(el, "source", file, here + "/source", source); e) return e;
+                        if(source.size() < 6 || source.compare(source.size() - 6, 6, ".slint") != 0 || layoutWidgetFile({}, source).empty())
+                            return problem(file, here + "/source", "is not a .slint file under its layout folder's widgets/");
+                        if(auto e = stringMember(el, "component", file, here + "/component", component); e) return e;
+                        if(component.empty() || !std::all_of(component.begin(), component.end(), [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; }))
+                            return problem(file, here + "/component", "is not a component name");
+                        long long api = 0;
+                        if(auto e = wholeMember(el, "api", file, here, api); e) return e;
+                        if(api < 1 || api > 0xFFFFFFFFll) return problem(file, here + "/api", "is not a widget API version");
+                        if(!detail::member(el, "place")) return missing(file, here, "place");
+                        if(const V params = detail::member(el, "parameters"))
+                        {
+                            if(params->type != json_type_array) return problem(file, here + "/parameters", "is not an array of parameters");
+                            if(static_cast<const json_array_s*>(params->payload)->length > 64) return problem(file, here + "/parameters", "binds more than 64 parameters");
+                            std::size_t k = 0;
+                            for(auto* r = static_cast<const json_array_s*>(params->payload)->start; r; r = r->next, ++k)
+                            {
+                                Ref ref1;
+                                const std::string at = here + "/parameters/" + std::to_string(k);
+                                if(auto e = ref(r->value, file, at, ref1); e) return e;
+                                if(auto e = resolve(ref1, rows, file, at, ps); e) return e;
+                            }
+                        }
+                        if(const V data = detail::member(el, "data"))
+                        {
+                            bool names = data->type == json_type_array;
+                            for(auto* d = names ? static_cast<const json_array_s*>(data->payload)->start : nullptr; d; d = d->next) names = names && d->value->type == json_type_string;
+                            if(!names) return problem(file, here + "/data", "is not an array of feed names");
+                        }
+                        const V fallback = detail::member(el, "fallback");
+                        if(!fallback) return missing(file, here, "fallback");
+                        const V fk = detail::member(fallback, "element");
+                        const std::string fkind = fk && fk->type == json_type_string ? std::string(static_cast<const json_string_s*>(fk->payload)->string, static_cast<const json_string_s*>(fk->payload)->string_size) : "";
+                        static const char* const fallbacks[] = {"knob", "slider", "drawbar", "switch", "list", "stepper", "button", "range", "label", "view"};
+                        if(std::none_of(std::begin(fallbacks), std::end(fallbacks), [&](const char* k) { return fkind == k; }))
+                            return problem(file, here + "/fallback", "is not a control, a label or a view");
+                        // Checked as a list of one element, as oscairn_layout does: its path is .../fallback/0.
+                        json_array_element_s one{const_cast<json_value_s*>(fallback), nullptr};
+                        json_array_s list{&one, 1};
+                        json_value_s wrapped{&list, json_type_array};
+                        if(auto e = elements(&wrapped, file, here + "/fallback", rows, ps, tables, grid, two); e) return e;
+                    }
                     else if(kind == "label" || kind == "image")
                     {
                         if(kind == "image")
@@ -403,7 +453,7 @@ namespace oscairn
                 }
                 std::vector<std::pair<std::string, long long>> tables; // this page's tables, for its details
                 if(!els || els->type != json_type_array) return problem(file, here + "/elements", "is missing");
-                if(auto e = elements(els, file, here + "/elements", {}, ps, tables, grid); e) return e;
+                if(auto e = elements(els, file, here + "/elements", {}, ps, tables, grid, nesting); e) return e;
             }
             return {};
         }

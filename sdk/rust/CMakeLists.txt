@@ -19,6 +19,7 @@ add_custom_target(oscairn_rust_sdk_examples ALL
     ${sdk_env} ${SAMPLEPACK_CARGO} build --release --locked --offline -p oscairn-example-gain -p oscairn-example-sine --target-dir "${sdk_target}"
     ${sdk_commands}
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${sdk_dir}/examples/gain/Layouts" "${CMAKE_CURRENT_BINARY_DIR}/gain/Layouts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${sdk_dir}/examples/sine/Layouts" "${CMAKE_CURRENT_BINARY_DIR}/sine/Layouts"
     BYPRODUCTS ${sdk_outputs} WORKING_DIRECTORY "${sdk_dir}" COMMENT "cargo build the Rust SDK's examples" VERBATIM)
 
 add_test(NAME rust-sdk-cargo COMMAND ${sdk_env} ${SAMPLEPACK_CARGO} test --release --locked --offline --workspace --target-dir "${sdk_target}"
@@ -34,7 +35,15 @@ set_tests_properties(control-plugin-check-rust-effect control-plugin-check-rust-
 # Layouts/org.oscairn.example.gain/ is checked against that file and not the plain Layouts/ one (which is not a layout),
 # the widgets/ folders are RFC 0051's and never a plugin id, and a folder for an id the bundle lacks is warned about; a
 # folder whose name cannot be a plugin id, one that is the id but for case (or Widgets/), and a link are refused.
+# The example instrument's layout has the widgets guide's example widget (RFC 0051, #625): the widget check passes it.
+if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS)
+    set_tests_properties(control-plugin-check-rust-instrument PROPERTIES PASS_REGULAR_EXPRESSION
+        "ok: widget sine.json/pages/0/elements/0 widgets/envelope.slint \\(Envelope\\) compiles and draws within the limits")
+endif()
 set(layout_kinds own hostile case)
+if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS)
+    list(APPEND layout_kinds widget) # a widget that runs a timer, refused by the widget check
+endif()
 if(NOT WIN32) # making a link there needs a privilege
     list(APPEND layout_kinds link)
 endif()
@@ -53,6 +62,10 @@ set_tests_properties(control-plugin-check-layouts-own PROPERTIES PASS_REGULAR_EX
 set_tests_properties(control-plugin-check-layouts-hostile PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout folder [^\n]*Layouts.org example: not a plugin id")
 set_tests_properties(control-plugin-check-layouts-case PROPERTIES PASS_REGULAR_EXPRESSION
     "FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case.*FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case|FAIL: layout folder [^\n]*Layouts.Widgets: write widgets/ in lower case.*FAIL: layout folder [^\n]*Layouts.ORG.OSCAIRN.EXAMPLE.GAIN: not org.oscairn.example.gain, which differs only in case")
+if(TEST control-plugin-check-layouts-widget)
+    set_tests_properties(control-plugin-check-layouts-widget PROPERTIES PASS_REGULAR_EXPRESSION
+        "FAIL: widget gain.json/pages/0/elements/0 widgets/ticks.slint \\(Ticks\\): a widget may not run a timer")
+endif()
 if(TEST control-plugin-check-layouts-link)
     set_tests_properties(control-plugin-check-layouts-link PROPERTIES PASS_REGULAR_EXPRESSION "FAIL: layout entry [^\n]*Layouts.org.oscairn.example.gain is a link")
 endif()

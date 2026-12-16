@@ -79,4 +79,28 @@ assert refused({**nested, 'version': 1, 'pages': [leaf]}), 'a version 1 file wit
 assert refused({**base, 'pages': [{'id': 'a', 'pages': [leaf]}]}), 'a version 1 file with nested pages is refused'
 assert refused({**base, 'version': 3, 'pages': [leaf]}), 'version 3 is refused'
 
+# The widget element (RFC 0051, format version 2, #625): the schema accepts and refuses exactly what the check does, on the
+# check's own widget cases (core/control/tests/files_vectors.cpp widgetLayout and widgetCases, whose answers files.txt
+# records and oscairn_layout gives again, core/control/rust/tests/files_vectors.rs), but for what only the check can
+# know (a reference resolving, {i} bound, a place fitting the grid, a whole-number parameter).
+needs_parameters = ('resolves to no parameter', 'uses {i}', "does not fit the screen's grid", 'needs a whole-number parameter', 'matches ')
+compared = 0
+for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='utf-8').splitlines():
+    case = json.loads(line)
+    text = case.get('in', '')
+    if case.get('op') != 'layout' and case.get('seed') != 'layout-widget' or '"element":"widget"' not in text:
+        continue
+    if any(n in case.get('out', '') for n in needs_parameters):
+        continue
+    try:
+        layout = json.loads(text)
+    except ValueError:
+        continue
+    check_refuses = case.get('out', '') != '' if case.get('op') else False
+    schema_refuses = bool(refused(layout))
+    assert schema_refuses == check_refuses, f'the schema {"refuses" if schema_refuses else "accepts"} what the check ' \
+        f'{"refuses" if check_refuses else "accepts"} ({case.get("out")!r}): {text[:300]} {refused(layout)[:2]}'
+    compared += 1
+assert compared > 60, f'only {compared} widget cases compared'
+
 print('PASSED')
