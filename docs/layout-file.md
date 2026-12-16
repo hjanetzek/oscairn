@@ -198,8 +198,9 @@ plugin declares.
 | `image` | `source` | an image from the package |
 | `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
 | `table` | `id`, `rows`, `columns` | a table with one row per `rows`-numbered index (an FM plugin's operators, a sampler's elements or zones); each `columns` entry (`label`, `parameter`) a parameter column bound by `{i}` |
-| `detail` | `from` (a `table`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
-| `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `data`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
+| `detail` | `from` (a `table`'s or `selection`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
+| `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `data`, `selection`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
+| `selection` | `id`, `count` (+ optional `label`) | version 2: a choice of one of `count` (1 to 64) shared by the page's widgets, details and rules, drawn by the host as one row of numbered buttons (a list past eight) ([A shared selection](#a-shared-selection)) |
 
 A `table`'s `columns` are parameter references (with `{i}`), one per row. A `detail`'s `elements`
 are elements of any kind, shown for the selected row, their `{i}` naming that row.
@@ -214,7 +215,7 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
   "source": "widgets/envelope.slint",      // a .slint file under this layout folder's widgets/
   "component": "Envelope",                 // the component it exports: letters, digits, '-' and '_'
   "api": 1,                                // the widget API version it was written for (a whole number from 1)
-  "parameters": [                          // optional, at most 64: its values[0], values[1]... in this order
+  "parameters": [                          // optional, at most 128: its values[0], values[1]... in this order
     { "module": "Envelope", "field": "attack", "index": 0 },
     { "module": "Envelope", "field": "release", "index": 0 } ],
   "data": [],                              // optional: the names of plugin-computed feeds (not drawn yet, #626)
@@ -225,7 +226,30 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
 `parameters` are references as anywhere else (`{i}` inside a `detail`). `fallback` is one control (`knob`, `slider`,
 `drawbar`, `switch`, `list`, `stepper`, `button`, `range`), a `label` or a `view`, checked as that element is (its
 JSON path is `.../fallback/0`); a widget never leaves a hole. A host built without widgets, a host that does not
-support `api`, and a widget that fails the check or a limit while drawn all draw the fallback.
+support `api`, and a widget that fails the check or a limit while drawn all draw the fallback. `selection` names a
+`selection` (or a `table`) on the same page whose choice the widget shares ([A shared selection](#a-shared-selection)).
+
+### A shared selection
+
+A `selection` is one choice several elements of a page follow: which operator an FM plugin's operator table, its
+envelope widget and its detail show. The host draws it once, where the element is, as a row of numbered buttons (a
+list past eight entries), named by its `label`: the cursor reaches it as any control, a press then the dial chooses,
+and so does a touch on a button. It is no parameter: it is not saved with the sound, not automated, and
+no knob above the screen plays it.
+
+```json
+{ "element": "selection", "id": "operator", "count": 8, "label": "Operator", "place": { "x": 0, "y": 0, "w": 12, "h": 1 } },
+{ "element": "widget", "source": "widgets/operators.slint", "component": "Operators", "api": 1, "selection": "operator",
+  "parameters": [ /* ... */ ], "fallback": { "element": "view", "name": "fm" }, "place": { "x": 0, "y": 1, "w": 6, "h": 7 } },
+{ "element": "detail", "from": "operator", "elements": [
+  { "element": "knob", "parameter": { "module": "OP{i}", "field": "attack", "index": "{i}" } } ] }
+```
+
+Its `id` is one with the page's tables': a `detail`'s `from`, a `visible` rule's `table` and a widget's `selection`
+name either, and the entries are numbered from 1 as a table's rows are. A widget that names it is told the entry
+chosen and may choose another in answer to the person ([the widgets guide](layout-widgets.md#a-shared-selection)). A
+`detail` from it shows the chosen entry's controls, and the knobs under the screen play those first, so they follow the
+selection. A selection belongs on its page, not inside a `detail`.
 
 ### Visibility rules
 
@@ -331,11 +355,12 @@ the JSON path and the problem, when:
   not `top`, `bottom`, `left`, `right` or `host`, or `levels` has more than three entries or more than
   the file's pages have levels;
 - an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `button`, `range`,
-  `label`, `image`, `table`, `detail`, `view`, or `widget` in a version 2 file;
+  `label`, `image`, `table`, `detail`, `view`, or `widget` or `selection` in a version 2 file;
 - a `widget`'s `source` is not a `.slint` file under its layout folder's `widgets/` of plain names, its `component`
-  is not a name, its `api` is not a whole number from 1, it lacks a `place` or a `fallback`, it binds more than 64
-  `parameters`, `data` is not a list of names, or its `fallback` is not a control, a `label` or a `view` (or fails as
-  that element would);
+  is not a name, its `api` is not a whole number from 1, it lacks a `place` or a `fallback`, it binds more than 128
+  `parameters`, `data` is not a list of names, its `selection` is no selection or table on the page, or its
+  `fallback` is not a control, a `label` or a `view` (or fails as that element would);
+- a `selection` lacks `id` or `count` (a whole number from 1 to 64), or is inside a `detail`;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
   index, or (with `{i}`) one of the table's rows misses it; more than one parameter has that
@@ -344,12 +369,12 @@ the JSON path and the problem, when:
   host draws, or a `range` misses its `high` end, has the same parameter at both ends, or pairs ends of different
   kinds (a key field with a velocity field);
 - a `view` names a rich view other than `fm`, `envelope`, `keymap` or `waveform`;
-- a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, or a `detail` points to
-  a `from` that is no table on the page;
+- a `table` lacks `id`, `rows` (a whole number of one or more) or `columns`, two tables or selections of a page share
+  an `id`, or a `detail` points to a `from` that is no table or selection on the page;
 - an `image` lacks a nonempty `source`;
 - any object has a field the format does not define for it, or gives a key twice;
 - a `place` is not whole cells, has a `w` or `h` below one, or does not fit `screen.grid`;
-- a `visible` rule names a table the page lacks, or a row the table does not have.
+- a `visible` rule names a table (or selection) the page lacks, or a row the table does not have.
 
 Each `widget` of a valid file is then compiled and tried by the widget check, the UI's own runtime run as
 `oscairn-ui --check-widgets <layout file>` in a child process (5 s for each widget file, 256 MiB of memory,
