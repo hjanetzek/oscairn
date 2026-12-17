@@ -166,7 +166,7 @@ struct LeaseData {
 
 struct LeaseSlot {
     id: AtomicU32,
-    users: AtomicU32,
+    in_use: AtomicBool,
     releasing: AtomicBool,
     failed_at: AtomicI64,
     data: UnsafeCell<LeaseData>,
@@ -176,7 +176,7 @@ impl LeaseSlot {
     fn new() -> Self {
         LeaseSlot {
             id: AtomicU32::new(0),
-            users: AtomicU32::new(0),
+            in_use: AtomicBool::new(false),
             releasing: AtomicBool::new(false),
             failed_at: AtomicI64::new(i64::MIN),
             data: UnsafeCell::new(LeaseData {
@@ -202,22 +202,22 @@ impl LeaseSlot {
     }
 }
 
-/// An audio-thread call inside a lease, which `release` waits out. Sequentially consistent with
-/// release's flag: either the call sees the lease releasing, or release sees the call.
+/// Exclusive audio-thread guard on a lease slot, which `release` waits out. Sequentially consistent
+/// with `releasing` (either the call sees the lease releasing, or release sees `in_use`) and
+/// mutually exclusive across concurrent callers (so `LeaseData` never aliases `&mut`).
 struct Using<'a> {
-    users: &'a AtomicU32,
+    in_use: &'a AtomicBool,
 }
 
 impl<'a> Using<'a> {
-    fn new(users: &'a AtomicU32) -> Self {
-        users.fetch_add(1, Ordering::SeqCst);
-        Using { users }
+    fn try_enter(in_use: &'a AtomicBool) -> Option<Self> {
+        in_use.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| Using { in_use })
     }
 }
 
 impl Drop for Using<'_> {
     fn drop(&mut self) {
-        self.users.fetch_sub(1, Ordering::SeqCst);
+        self.in_use.store(false, Ordering::SeqCst);
     }
 }
 
@@ -233,9 +233,10 @@ pub struct Service {
     main: Mutex<MainState>,
 }
 
-// SAFETY: the audio-thread calls access a lease's data only after the atomics establish that the lease
-// is active and the releasing main thread is waiting for `users` to reach zero (the same protocol as
-// the C++ service). Main-thread mutations happen under `main`, with no audio-thread call inside.
+// SAFETY: the audio-thread calls access a lease's data only after claiming `in_use` exclusively via
+// `Using::try_enter` and confirming via atomics that the lease is active and not releasing (while a
+// releasing main thread waits for `in_use` to clear). Main-thread mutations happen under `main`,
+// with no audio-thread call inside, and `failures` reads only immutable lease fields while active.
 unsafe impl Sync for Service {}
 
 impl Service {
@@ -382,7 +383,7 @@ impl Service {
 
     fn release_slot(&self, slot: &LeaseSlot, main: &mut MainState) {
         slot.releasing.store(true, Ordering::SeqCst);
-        while slot.users.load(Ordering::SeqCst) != 0 {
+        while slot.in_use.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
         // SAFETY: no audio-thread call is inside the lease (users reached zero), and `main` is locked.
@@ -449,7 +450,7 @@ impl Service {
     pub fn submit(&self, owner: usize, epoch: u32, id: u32, job: &Job<'_>) -> i32 {
         let Some(slot_index) = lease_slot(id) else { return OSCAIRN_HARDWARE_INVALID };
         let slot = &self.leases[slot_index];
-        let _inside = Using::new(&slot.users);
+        let Some(_inside) = Using::try_enter(&slot.in_use) else { return OSCAIRN_HARDWARE_BUSY };
         if slot.releasing.load(Ordering::SeqCst) || slot.id.load(Ordering::Acquire) != id {
             return OSCAIRN_HARDWARE_INVALID;
         }
@@ -538,7 +539,7 @@ impl Service {
     pub fn collect(&self, owner: usize, epoch: u32, id: u32, result: &mut ResultBuffer<'_>) -> i32 {
         let Some(slot_index) = lease_slot(id) else { return OSCAIRN_HARDWARE_INVALID };
         let slot = &self.leases[slot_index];
-        let _inside = Using::new(&slot.users);
+        let Some(_inside) = Using::try_enter(&slot.in_use) else { return OSCAIRN_HARDWARE_BUSY };
         if slot.releasing.load(Ordering::SeqCst) || slot.id.load(Ordering::Acquire) != id {
             return OSCAIRN_HARDWARE_INVALID;
         }
@@ -815,6 +816,12 @@ fn evidence(e: Evidence) -> &'static str {
 /// C's `%.17g`: 17 significant digits, `%f` when the exponent is -4 or more and less than 17, else
 /// `%e`, with trailing zeros removed.
 pub fn g17(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x.is_sign_negative() { "-inf".into() } else { "inf".into() };
+    }
     if x == 0.0 {
         return if x.is_sign_negative() { "-0".into() } else { "0".into() };
     }
@@ -874,14 +881,13 @@ pub fn current() -> &'static Service {
     }
 }
 
-/// Set the process's service, as `setCurrent(Service*)` does. The caller keeps the service alive until
-/// it clears it (the host offering it to plugins is the caller's; this crate has no host dependency).
-/// A null pointer restores the CPU-only service.
-pub fn set_current(service: *const Service) {
+/// Set the process's service, as `setCurrent(Service*)` does. The host offering it to plugins is
+/// the caller's; this crate has no host dependency. A null pointer restores the CPU-only service.
+///
+/// # Safety
+/// If `service` is non-null, it must point to a valid `Service` that remains alive and pinned for
+/// as long as any thread may hold the `&'static Service` returned by [`current`] (i.e. until after
+/// clearing with `set_current(std::ptr::null())` and ensuring no reference remains in use).
+pub unsafe fn set_current(service: *const Service) {
     CURRENT.store(service as *mut Service, Ordering::SeqCst);
-}
-
-/// Set the process's service from a reference; the caller keeps it alive until `set_current(null)`.
-pub fn set_current_ref(service: Option<&Service>) {
-    set_current(service.map_or(std::ptr::null(), |s| s as *const Service));
 }

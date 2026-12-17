@@ -6,7 +6,7 @@
 // port (src/capabilities.rs) printing the same result in the same format. Every field is compared,
 // floats as %.17g, so a difference in a check, a limit, a refusal text or a value fails here.
 
-use oscairn_hardware_timeline::capabilities::{from_profile, Capabilities};
+use oscairn_hardware_timeline::capabilities::{from_profile_bytes, Capabilities};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -198,11 +198,7 @@ fn check(profile: &[u8]) {
         return;
     }
     let expected = oracle(profile);
-    // The port takes &str; the reader works on the bytes, so the differential feeds it the same bytes
-    // the oracle reads, valid UTF-8 or not.
-    // SAFETY: the reader only reads the bytes through `as_bytes`, and the differential must feed it
-    // the same bytes the oracle reads, valid UTF-8 or not.
-    let actual = match from_profile(unsafe { std::str::from_utf8_unchecked(profile) }) {
+    let actual = match from_profile_bytes(profile) {
         Ok(capabilities) => rust(&capabilities),
         Err(why) => format!("refused {why}\n"),
     };
@@ -258,16 +254,22 @@ fn the_hostile_variants_match() {
     {
         cases.push(hardware(&clock("c", rate), "[]").into_bytes());
     }
-    // Strings: a raw tab, a raw NUL, a raw 0x01, a raw CR, a raw LF, an escaped newline, a \u pair,
-    // a lone high surrogate, a lone low surrogate, bad hex, a short \u, a raw 0x7f, a raw 0xC3.
+    // Strings: an escaped tab, a raw tab, a raw NUL, a raw 0x01, a raw CR, a raw LF, an escaped
+    // newline, a \u BMP escape, a \u surrogate pair (both rejected in id and decoded in device),
+    // a double high surrogate, a lone high surrogate, a lone low surrogate, bad hex, a short \u,
+    // a raw 0x7f, a raw 0xC3.
     cases.push(br#"{"hardware":{"clocks":[{"id":"a\tb","rate":1}]}}"#.to_vec());
+    cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\tb\",\"rate\":1}]}}".to_vec()); // a raw tab
+    cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\x00b\",\"rate\":1}]}}".to_vec()); // a raw NUL
     cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\xc4\x80b\",\"rate\":1}]}}".to_vec()); // a raw U+0100
     cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\x01b\",\"rate\":1}]}}".to_vec()); // a raw 0x01
     cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\rb\",\"rate\":1}]}}".to_vec()); // a raw CR
     cases.push(b"{\"hardware\":{\"clocks\":[{\"id\":\"a\nb\",\"rate\":1}]}}".to_vec()); // a raw LF
     cases.push(br#"{"hardware":{"clocks":[{"id":"a\nb","rate":1}]}}"#.to_vec()); // an escaped newline
-    cases.push(br#"{"hardware":{"clocks":[{"id":"\u{100}","rate":1}]}}"#.to_vec()); // a \u pair
-    cases.push(br#"{"hardware":{"clocks":[{"id":"\u{1F600}","rate":1}]}}"#.to_vec()); // a \u surrogate pair
+    cases.push(br#"{"hardware":{"clocks":[{"id":"\u0100","rate":1}]}}"#.to_vec()); // a \u BMP escape
+    cases.push(br#"{"hardware":{"clocks":[{"id":"\uD83D\uDE00","rate":1}]}}"#.to_vec()); // a \u surrogate pair
+    cases.push(br#"{"hardware":{"accelerators":[{"id":"a","kind":"dsp","abi":"fam/1","operations":["fam.op/1"],"device":"\u0100-\uD83D\uDE00"}]}}"#.to_vec());
+    cases.push(br#"{"hardware":{"accelerators":[{"id":"a","kind":"dsp","abi":"fam/1","operations":["fam.op/1"],"device":"\uD800\uD800\uDC00"}]}}"#.to_vec());
     cases.push(br#"{"hardware":{"clocks":[{"id":"\ud800","rate":1}]}}"#.to_vec());
     cases.push(br#"{"hardware":{"clocks":[{"id":"\udc00","rate":1}]}}"#.to_vec());
     cases.push(br#"{"hardware":{"clocks":[{"id":"\u00zz","rate":1}]}}"#.to_vec());
@@ -301,12 +303,12 @@ fn the_hostile_variants_match() {
     cases.push(br#"{"hardware":{"clocks":[{"id":"a","rate":1,"evidence":""}]}}"#.to_vec());
     cases.push(br#"{"hardware":{"clocks":[{"id":"a","rate":1,"evidence":"measured"}]}}"#.to_vec());
     cases.push(br#"{"hardware":{"clocks":[{"id":"a","rate":1,"extra":1}]}}"#.to_vec());
-    // Each limit, just inside and just past.
-    let clocks = |count: usize| format!("[{}]", vec![clock("c", "1"); count].join(","));
+    // Each limit, just inside (distinct IDs, accepted) and just past (refused).
+    let clocks = |count: usize| format!("[{}]", (0..count).map(|i| clock(&format!("c{i}"), "1")).collect::<Vec<_>>().join(","));
     cases.push(hardware(&clocks(16), "[]").into_bytes());
     cases.push(hardware(&clocks(17), "[]").into_bytes());
-    cases.push(hardware("[]", &format!("[{}]", vec![accelerator("a"); 16].join(","))).into_bytes());
-    cases.push(hardware("[]", &format!("[{}]", vec![accelerator("a"); 17].join(","))).into_bytes());
+    cases.push(hardware("[]", &format!("[{}]", (0..16).map(|i| accelerator(&format!("a{i}"))).collect::<Vec<_>>().join(","))).into_bytes());
+    cases.push(hardware("[]", &format!("[{}]", (0..17).map(|i| accelerator(&format!("a{i}"))).collect::<Vec<_>>().join(","))).into_bytes());
     cases.push(hardware("[]", &format!("[{}]", accelerator("a"))).into_bytes());
     cases.push(hardware("[]", &format!("[{},{}]", accelerator("a"), accelerator("a"))).into_bytes());
     // A clock id 63 and 64 characters.
@@ -322,24 +324,27 @@ fn the_hostile_variants_match() {
     // The accelerator's fields: a missing key, an extra key, a wrong type, a bad kind, abi, version,
     // an empty operations list, a bad operation, each length limit, voices, parts, memory, clock,
     // pipelineFrames, offline, evidence, firmware.
-    let one = |fields: &str| hardware("[]", &format!("[{{\"id\":\"a\",\"kind\":\"dsp\",\"abi\":\"fam/1\",\"operations\":[\"fam.op/1\"]{fields}}}]"));
+    let accel = |kind: &str, abi: &str, ops: &str, fields: &str| {
+        hardware("[]", &format!("[{{\"id\":\"a\",\"kind\":{kind},\"abi\":{abi},\"operations\":{ops}{fields}}}]"))
+    };
+    let one = |fields: &str| accel("\"dsp\"", "\"fam/1\"", "[\"fam.op/1\"]", fields);
     cases.push(one("").into_bytes());
     cases.push(one(",\"unknown\":1").into_bytes());
-    cases.push(one(",\"kind\":\"other\"").into_bytes());
-    cases.push(one(",\"kind\":\"\"").into_bytes());
-    cases.push(one(",\"abi\":\"fam\"").into_bytes());
-    cases.push(one(",\"abi\":\"Fam/1\"").into_bytes());
-    cases.push(one(",\"abi\":\"/1\"").into_bytes());
-    cases.push(one(",\"abi\":\"fam/\"").into_bytes());
-    cases.push(one(",\"abi\":\"fam/1/2\"").into_bytes());
-    cases.push(one(",\"operations\":[]").into_bytes());
-    cases.push(one(",\"operations\":[\"other.op/1\"]").into_bytes());
-    cases.push(one(",\"operations\":[\"fam.op\"]").into_bytes());
-    cases.push(one(",\"operations\":\"fam.op/1\"").into_bytes());
-    cases.push(one(",\"operations\":[\"fam.op/1\",\"fam.op/1\"]").into_bytes());
-    cases.push(one(",\"operations\":[\"a\",\"b\"]").into_bytes());
-    cases.push(one(&format!(",\"operations\":[{}]", (0..256).map(|i| format!("\"fam.op{i}/1\"")).collect::<Vec<_>>().join(","))).into_bytes());
-    cases.push(one(&format!(",\"operations\":[{}]", (0..257).map(|i| format!("\"fam.op{i}/1\"")).collect::<Vec<_>>().join(","))).into_bytes());
+    cases.push(accel("\"other\"", "\"fam/1\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"\"", "\"fam/1\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"Fam/1\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"/1\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1/2\"", "[\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "[]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "[\"other.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "[\"fam.op\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "\"fam.op/1\"", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "[\"fam.op/1\",\"fam.op/1\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", "[\"a\",\"b\"]", "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", &format!("[{}]", (0..256).map(|i| format!("\"fam.op{i}/1\"")).collect::<Vec<_>>().join(",")), "").into_bytes());
+    cases.push(accel("\"dsp\"", "\"fam/1\"", &format!("[{}]", (0..257).map(|i| format!("\"fam.op{i}/1\"")).collect::<Vec<_>>().join(",")), "").into_bytes());
     cases.push(one(",\"banks\":[\"a\",\"a\"]").into_bytes());
     cases.push(one(",\"banks\":[{}]").into_bytes());
     cases.push(one(",\"voices\":1000000").into_bytes());
