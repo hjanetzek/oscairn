@@ -246,8 +246,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
-    # 7 workspace crates in ~270s on macos-15, leaving <30s for files_vectors under a 300s timeout.
-    set_tests_properties(control-rust PROPERTIES TIMEOUT 600)
+    # 7 workspace crates with release LTO (codegen-units=1) — ~663s on macos-15 after Section 6 added new modules/tests.
+    set_tests_properties(control-rust PROPERTIES TIMEOUT 1500)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         set(control_replay_driver "${oscairn_replay_rust}")
         set(control_replay_transcripts ${control_rust_transcripts})
