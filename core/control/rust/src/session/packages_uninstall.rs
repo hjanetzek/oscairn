@@ -595,8 +595,17 @@ impl Session {
         if !list.is_empty() && !even_if_used {
             return Err(bad(format!("{name} is used by {list}; nothing was removed")));
         }
-        // shortcut: Rust Session has no appRunning_ callback yet; the running-app check will be
-        // wired here when the app host moves to Rust.
+        if self.hosts.app_running.is_some() {
+            for p in self.installed_packages()? {
+                if p.id == id && (version.is_empty() || p.version == version) {
+                    for q in &p.parts {
+                        if q.kind == "app" && self.is_app_running(&q.id) {
+                            return Err(bad(format!("{} is running; close it before removing {name}", q.name)));
+                        }
+                    }
+                }
+            }
+        }
         let records = {
             let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             read_recorded()?.0

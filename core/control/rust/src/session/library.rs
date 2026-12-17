@@ -72,8 +72,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a saved Performance or Sound folder names a plugin build not in the store (`Session::missingPlugins`).
-fn missing_plugins(directory: &str) -> bool {
+/// Whether a saved Performance or Sound folder names a plugin build not in the store or bundled folders (`Session::missingPlugins`).
+fn missing_plugins(directory: &str, bundled: &[std::path::PathBuf]) -> bool {
     let dir = Path::new(directory);
     let sound = dir.join("sound.json");
     let file = if sound.exists() { sound } else { dir.join("performance.json") };
@@ -93,8 +93,7 @@ fn missing_plugins(directory: &str) -> bool {
         if id.is_empty() {
             continue;
         }
-        // shortcut: no bundledPlugins_ on the Rust Session yet, so only the plugin store is checked.
-        if Session::stored_plugin(format, id, version).is_none() {
+        if Session::stored_plugin(format, id, version).is_none() && super::hosts::bundled_plugin_in(bundled, format, id).is_none() {
             return true;
         }
     }
@@ -167,12 +166,13 @@ impl Session {
         let result = lib.query(query);
         let types: Vec<String> =
             result.items.iter().map(|i| item_types::item_type(&lib.types, &i.kind).map_or_else(|| i.kind.clone(), |t| t.id.clone())).collect();
+        let bundled = &self.hosts.bundled_plugins;
         let items = result
             .items
             .into_iter()
             .zip(types)
             .map(|(item, type_id)| {
-                let missing = missing_plugins(&item.path);
+                let missing = missing_plugins(&item.path, bundled);
                 // shortcut: Rust Session has no budget_ yet (so budget_.cpu == 0 and unfit stays empty).
                 LibraryQueryItem { item, type_id, unfit: String::new(), missing }
             })

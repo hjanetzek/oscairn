@@ -6,6 +6,9 @@ license = "AGPL-3.0-or-later"
 description = "The control layer in Rust (RFC 0049 step 4): the Session and its JSON-RPC protocol, grown section by section beside the C++"
 publish = false
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 # The Session plays the graph of the engine core (RFC 0049: Rust components call each other directly, not through C seams).
 oscairn-engine-core = { path = "../../engine/rust" }

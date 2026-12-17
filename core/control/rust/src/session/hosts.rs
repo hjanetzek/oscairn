@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Host callbacks and environment configuration registered on `Session` (`core/control/include/oscairn/session.h`):
+//! audio device selection (`AudioHost`), MIDI controller port selection (`ControllerHost`), panel lamps (`LampHost`),
+//! running-app guard (`set_app_running`), bundled plugin search paths (`set_bundled_plugins`), worker placement policy
+//! (`set_placement_policy`), and sample rate changes (`sample_rate` / `set_sample_rate`).
+
+use super::Session;
+pub use oscairn_engine_core::{PlacementMode, PlacementPolicy};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Release;
+
+/// One audio device offered by the host (`Control::AudioDevice`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioDevice {
+    pub name: String,
+    pub sample_rates: Vec<f64>,
+    pub buffer_sizes: Vec<u32>,
+}
+
+/// The host's audio devices and active choice (`Control::AudioDevices`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioDevices {
+    pub outputs: Vec<AudioDevice>,
+    pub inputs: Vec<AudioDevice>,
+    pub output: String,
+    pub input: String,
+    pub sample_rate: f64,
+    pub buffer_size: u32,
+    pub source: String,
+    pub notice: String,
+    pub fixed: bool,
+}
+
+/// Requested audio device change (`Control::AudioSetting`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioSetting {
+    pub output: Option<String>,
+    pub input: Option<String>,
+    pub sample_rate: Option<f64>,
+    pub buffer_size: Option<u32>,
+}
+
+/// Host callback backing `audio.devices` and `audio.set` (`Session::setAudioHost`).
+pub trait AudioHost: Send {
+    fn devices(&mut self) -> Result<AudioDevices, String>;
+    fn set(&mut self, setting: &AudioSetting) -> Result<AudioDevices, String>;
+}
+
+/// A controller profile attached to a MIDI port (`Control::ControllerProfile`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControllerProfile {
+    pub id: String,
+    pub name: String,
+}
+
+/// One external MIDI port reported by the host (`Control::MidiPort`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MidiPort {
+    pub name: String,
+    pub profiles: Vec<ControllerProfile>,
+    pub automatic: bool,
+    pub chosen: Vec<String>,
+    pub playing: Vec<String>,
+    pub use_kind: String,
+    pub ignored: bool,
+}
+
+impl Default for MidiPort {
+    fn default() -> Self {
+        Self { name: String::new(), profiles: Vec::new(), automatic: true, chosen: Vec::new(), playing: Vec::new(), use_kind: String::new(), ignored: false }
+    }
+}
+
+/// Host callback backing `controllers.inputs`, `controllers.choose`, and `controllers.ignore` (`Session::setControllerHost`).
+pub trait ControllerHost: Send {
+    fn list(&mut self) -> Result<Vec<MidiPort>, String>;
+    fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String>;
+    fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String>;
+}
+
+/// A single panel lamp update (`Control::Lamp`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lamp {
+    pub control: String,
+    pub number: Option<u16>,
+    pub on: bool,
+    pub level: Option<u8>,
+    pub color: Option<[u8; 3]>,
+}
+
+/// Result of applying panel lamps (`Control::Lamps`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lamps {
+    pub supported: bool,
+    pub sent: u32,
+    pub unknown: Vec<String>,
+}
+
+/// Host callback backing `panel.lamps` (`Session::setLampHost`).
+pub trait LampHost: Send {
+    fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String>;
+}
+
+/// Predicate reporting whether an app ID is currently running (`Session::onAppRunning`).
+pub type AppRunningCallback = Box<dyn FnMut(&str) -> bool + Send>;
+
+pub(super) struct Hosts {
+    pub audio: Option<Box<dyn AudioHost>>,
+    pub controller: Option<Box<dyn ControllerHost>>,
+    pub lamp: Option<Box<dyn LampHost>>,
+    pub app_running: Option<AppRunningCallback>,
+    pub bundled_plugins: Vec<PathBuf>,
+    pub placement: PlacementPolicy,
+}
+
+impl Default for Hosts {
+    fn default() -> Self {
+        Self { audio: None, controller: None, lamp: None, app_running: None, bundled_plugins: Vec::new(), placement: PlacementPolicy::from_env() }
+    }
+}
+
+/// Finds a bundled plugin binary matching `format` and `id` under `roots` (`bundledPlugin` in `performance.cpp`).
+pub(in crate::session) fn bundled_plugin_in(roots: &[PathBuf], format: &str, id: &str) -> Option<PathBuf> {
+    if roots.is_empty() || format != "clap" || id.is_empty() {
+        return None;
+    }
+    let valid: Vec<PathBuf> = roots.iter().filter(|p| !p.as_os_str().is_empty()).cloned().collect();
+    if valid.is_empty() {
+        return None;
+    }
+    for binary in oscairn_clap_host::discovery::find_binaries(&valid, ".clap") {
+        let scan = oscairn_clap_host::discovery::inspect(&binary, false, None);
+        if scan.plugins.iter().any(|d| d.id == id) {
+            return Some(binary);
+        }
+    }
+    None
+}
+
+impl Session {
+    /// Current sample rate in Hz (`Session::sampleRate`).
+    pub fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Changes the session sample rate (`Session::setSampleRate`): pauses the audio thread while reconfiguring every
+    /// loaded plugin host, and updates the transport's rate while preserving beat position.
+    pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err("A sample rate must be positive".into());
+        }
+        if rate == self.rate {
+            return Ok(());
+        }
+        self.rate = rate;
+        self.shared.rate.store(rate, Release);
+        if let Some(audio) = self.audio.as_mut() {
+            audio.transport.set_sample_rate(rate);
+        }
+        self.graph.set_sample_rate(rate)
+    }
+
+    /// Sets the bundled plugin directories searched when a plugin is not in the user store (`Session::setBundledPlugins`).
+    pub fn set_bundled_plugins(&mut self, paths: Vec<PathBuf>) {
+        self.hosts.bundled_plugins = paths;
+    }
+
+    /// The bundled plugin directories currently configured.
+    pub fn bundled_plugins(&self) -> &[PathBuf] {
+        &self.hosts.bundled_plugins
+    }
+
+    pub(in crate::session) fn bundled_plugin(&self, format: &str, id: &str) -> Option<PathBuf> {
+        bundled_plugin_in(&self.hosts.bundled_plugins, format, id)
+    }
+
+    /// Installs or clears the audio device host (`Session::setAudioHost`).
+    pub fn set_audio_host(&mut self, host: Option<Box<dyn AudioHost>>) {
+        self.hosts.audio = host;
+    }
+
+    /// Lists audio devices via the installed `AudioHost`, or returns the C++ `-32005` message when unset.
+    pub fn audio_devices(&mut self) -> Result<AudioDevices, String> {
+        match self.hosts.audio.as_mut() {
+            Some(host) => host.devices(),
+            None => Err("This engine has no audio device to choose".into()),
+        }
+    }
+
+    /// Applies an audio device change via the installed `AudioHost`, or returns the C++ `-32005` message when unset.
+    pub fn set_audio(&mut self, setting: &AudioSetting) -> Result<AudioDevices, String> {
+        match self.hosts.audio.as_mut() {
+            Some(host) => host.set(setting),
+            None => Err("This engine has no audio device to choose".into()),
+        }
+    }
+
+    /// Installs or clears the MIDI controller port host (`Session::setControllerHost`).
+    pub fn set_controller_host(&mut self, host: Option<Box<dyn ControllerHost>>) {
+        self.hosts.controller = host;
+    }
+
+    /// Lists MIDI controller ports via the installed `ControllerHost`.
+    pub fn midi_ports(&mut self) -> Result<Vec<MidiPort>, String> {
+        match self.hosts.controller.as_mut() {
+            Some(host) => host.list(),
+            None => Err("This engine has no MIDI controllers to choose".into()),
+        }
+    }
+
+    /// Chooses profiles (or automatic when `profiles` is `None`) for a MIDI input via `ControllerHost`.
+    pub fn choose_midi_port(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
+        match self.hosts.controller.as_mut() {
+            Some(host) => host.choose(input, profiles),
+            None => Err("This engine has no MIDI controllers to choose".into()),
+        }
+    }
+
+    /// Ignores or un-ignores a MIDI input via `ControllerHost`.
+    pub fn ignore_midi_port(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
+        match self.hosts.controller.as_mut() {
+            Some(host) => host.ignore(input, ignored),
+            None => Err("This engine has no MIDI controllers to choose".into()),
+        }
+    }
+
+    /// Installs or clears the panel lamp host (`Session::setLampHost`).
+    pub fn set_lamp_host(&mut self, host: Option<Box<dyn LampHost>>) {
+        self.hosts.lamp = host;
+    }
+
+    /// Applies panel lamps via the installed `LampHost`, returning `supported: false` when unset.
+    pub fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String> {
+        match self.hosts.lamp.as_mut() {
+            Some(host) => host.set_lamps(lamps),
+            None => Ok(Lamps::default()),
+        }
+    }
+
+    /// Installs or clears the callback that checks whether an app is running (`Session::onAppRunning`).
+    pub fn set_app_running(&mut self, callback: Option<AppRunningCallback>) {
+        self.hosts.app_running = callback;
+    }
+
+    pub(in crate::session) fn is_app_running(&mut self, app_id: &str) -> bool {
+        self.hosts.app_running.as_mut().is_some_and(|f| f(app_id))
+    }
+
+    /// Current worker placement policy (`placementPolicy()`).
+    pub fn placement_policy(&self) -> &PlacementPolicy {
+        &self.hosts.placement
+    }
+
+    /// Updates the worker placement policy (`setPlacementPolicy()`).
+    pub fn set_placement_policy(&mut self, policy: PlacementPolicy) {
+        self.hosts.placement = policy;
+    }
+}
