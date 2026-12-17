@@ -10,8 +10,8 @@
 //! parameters of a rich view: `fm`, `envelope`, `keymap`); `visible` rules by a parameter's value or a table's row;
 //! `widget` (format version 2, RFC 0051): a `.slint` file under its layout folder's `widgets/` that the UI's widget
 //! runtime draws (ui/src/widgets.rs), and its `fallback`, a control, label or view drawn in its place until then and
-//! wherever it cannot be; layout.cpp checks it the same (#625).
-//! shortcut: `waveform`, `image`, `logo` and `palette` are not drawn yet, nor a detail's elements other than controls; #430 lists them.
+//! wherever it cannot be; `knobs` maps a shared selection's chosen entry to the screen knobs without a detail (#736);
+//! layout.cpp checks it the same (#625).
 
 pub mod json;
 
@@ -85,6 +85,9 @@ pub struct Widget {
     pub api: u32,
     /// Its bound parameters, in order: the widget's `values[0]`, `values[1]`...
     pub params: Vec<usize>,
+    /// The screen knobs' parameters per entry of its shared selection (#736): each entry names indices into `params`,
+    /// resolved to the editor's parameters here. Empty when the widget maps none.
+    pub knobs: Vec<Vec<usize>>,
     /// The page's selection or table it shares (its `selected` and `choose`), by id.
     pub selection: Option<String>,
     /// The `data` feeds it names.
@@ -604,7 +607,7 @@ impl Walk<'_> {
                 "view" => allowed.push("name"),
                 "table" => allowed.extend(["rows", "columns"]),
                 "detail" => allowed.extend(["from", "elements"]),
-                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "data", "selection", "fallback"]),
+                "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "knobs", "data", "selection", "fallback"]),
                 "widget" => return Err(problem(file, &here, "is a widget, which needs format version 2")),
                 "selection" if self.two => allowed.push("count"),
                 "selection" => return Err(problem(file, &here, "is a selection, which needs format version 2")),
@@ -729,9 +732,11 @@ impl Walk<'_> {
         if el.member("place").is_none() {
             return Err(missing(file, here, "place"));
         }
+        let mut bound = 0usize;
         match el.member("parameters") {
             None => {}
             Some(Value::Array(list)) if list.len() <= WIDGET_PARAMS => {
+                bound = list.len();
                 for (k, r) in list.iter().enumerate() {
                     let at = format!("{here}/parameters/{k}");
                     resolve(&reference(Some(r), file, &at)?, rows, file, &at, self.ps)?;
@@ -745,10 +750,44 @@ impl Walk<'_> {
             Some(Value::Array(list)) if list.iter().all(|d| matches!(d, Value::String(_))) => {}
             Some(_) => return Err(problem(file, &format!("{here}/data"), "is not an array of feed names")),
         }
+        let mut chosen = None;
         if el.member("selection").is_some() {
             let name = string_member(el, "selection", file, &format!("{here}/selection"))?;
-            if !self.tables.iter().any(|t| t.0 == name) {
+            let Some((_, count)) = self.tables.iter().find(|t| t.0 == name) else {
                 return Err(problem(file, &format!("{here}/selection"), &format!("points to no selection or table on the page: \"{name}\"")));
+            };
+            chosen = Some((name.to_owned(), *count));
+        }
+        if let Some(knobs) = el.member("knobs") {
+            let Some((name, count)) = &chosen else {
+                return Err(problem(file, &format!("{here}/knobs"), "needs a \"selection\""));
+            };
+            let Value::Array(entries) = knobs else { return Err(problem(file, &format!("{here}/knobs"), "is not an array of knob parameters")) };
+            if entries.len() > SELECTIONS {
+                return Err(problem(file, &format!("{here}/knobs"), &format!("has more than {SELECTIONS} entries")));
+            }
+            if entries.len() as i64 != *count {
+                return Err(problem(file, &format!("{here}/knobs"), &format!("has {} entries; selection \"{name}\" has {count}", entries.len())));
+            }
+            for (e, entry) in entries.iter().enumerate() {
+                let at = format!("{here}/knobs/{e}");
+                let Value::Array(list) = entry else { return Err(problem(file, &at, "is not an array of parameter indices")) };
+                if list.len() > WIDGET_PARAMS {
+                    return Err(problem(file, &at, &format!("names more than {WIDGET_PARAMS} parameters")));
+                }
+                for (k, v) in list.iter().enumerate() {
+                    let ip = format!("{at}/{k}");
+                    let Value::Number(text) = v else { return Err(problem(file, &ip, "is not a whole number")) };
+                    let d = number(text);
+                    let idx = d as i64;
+                    if d != idx as f64 {
+                        return Err(problem(file, &ip, "is not a whole number"));
+                    }
+                    if idx < 0 || idx >= bound as i64 {
+                        let what = if bound == 0 { "is not a bound parameter index (the widget binds none)".to_owned() } else { format!("is not a bound parameter index (0 to {})", bound - 1) };
+                        return Err(problem(file, &ip, &what));
+                    }
+                }
             }
         }
         let Some(fallback) = el.member("fallback") else { return Err(missing(file, here, "fallback")) };
@@ -1288,6 +1327,19 @@ impl Drawn<'_> {
                         Some(Value::Array(list)) => list.iter().map(|r| self.param(Some(r), None)).collect::<Check<Vec<_>>>()?,
                         _ => vec![],
                     };
+                    let knobs = match e.member("knobs") {
+                        Some(Value::Array(entries)) => entries
+                            .iter()
+                            .filter_map(|entry| match entry {
+                                Value::Array(list) => Some(list.iter().filter_map(|v| match v {
+                                    Value::Number(text) => usize::try_from(number(text) as i64).ok().and_then(|k| params.get(k).copied()),
+                                    _ => None,
+                                }).collect()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => vec![],
+                    };
                     let data = match e.member("data") {
                         Some(Value::Array(list)) => list.iter().filter_map(as_str).map(String::from).collect(),
                         _ => vec![],
@@ -1298,6 +1350,7 @@ impl Drawn<'_> {
                         component: text_of(e, "component").unwrap_or_default().to_owned(),
                         api: e.member("api").and_then(as_number).unwrap_or(0.) as u32,
                         params,
+                        knobs,
                         selection: text_of(e, "selection").map(String::from),
                         data,
                         place: at,

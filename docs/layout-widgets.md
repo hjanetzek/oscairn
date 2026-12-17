@@ -127,8 +127,9 @@ names it in its `selection` ([layout-file.md](layout-file.md#a-shared-selection)
 ```json
 { "element": "selection", "id": "operator", "count": 8, "label": "Operator", "place": { "x": 0, "y": 0, "w": 12, "h": 1 } },
 { "element": "widget", "source": "widgets/envelope.slint", "component": "Envelope", "api": 1, "selection": "operator",
-  "parameters": [ /* every operator's envelope, eight values each */ ], "fallback": { "element": "view", "name": "envelope" },
-  "place": { "x": 0, "y": 1, "w": 12, "h": 6 } }
+  "parameters": [ /* every operator's envelope, eight values each */ ],
+  "knobs": [ /* per operator, the indices into parameters the screen knobs play */ ],
+  "fallback": { "element": "view", "name": "envelope" }, "place": { "x": 0, "y": 1, "w": 12, "h": 6 } }
 ```
 
 - The host draws the selection, once, as a row of numbered buttons where the element is placed (a list past eight
@@ -141,7 +142,10 @@ names it in its `selection` ([layout-file.md](layout-file.md#a-shared-selection)
   can choose that operator. The choice reaches the host's row and every widget sharing it.
 - The selection is not a parameter: not saved with the sound, not automated, and no screen knob plays it. A `detail`
   from it (`"from": "operator"`, its controls bound with `{i}`) shows the chosen entry's controls, and the knobs under
-  the screen play those first, so they follow the selection.
+  the screen play those first, so they follow the selection. A widget can instead map the chosen entry's parameters
+  onto the screen knobs without a detail, with `knobs`: one list per selection entry of indices into its `parameters`
+  (`"knobs": [[8, 9], [10, 11], ...]`); the knobs follow the choice, after any detail's controls and before the rest of
+  the page's knobs ([layout-file.md](layout-file.md#widgets)).
 - The check tries the widget with each entry chosen, as it does with each stop focused.
 
 ### Theme
