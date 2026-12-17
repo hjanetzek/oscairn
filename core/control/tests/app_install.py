@@ -410,8 +410,7 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         start()
         install(v1)
         legacy = home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json'
-        if posix:
-            legacy.chmod(0o644)
+        legacy.chmod(0o644)
         old = json.loads(legacy.read_text())
         old.pop('status', None)
         legacy.write_text(json.dumps(old))
