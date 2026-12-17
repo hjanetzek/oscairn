@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The message link reader (BmcLink.cpp's `BmcLinkReader`) in Rust against the C++ on a pty in place
+// of /dev/ttyGS0: the same streams through both readers, every message, log line and count compared,
+// and the writes each makes at open (Local Switch off, a cold start's words) and through `send`. The
+// C++ side is tests/bmc_link_reader_oracle.cpp, built here once with the system C++ compiler;
+// nothing touches a device.
+
+#![cfg(unix)]
+
+use oscairn_fantom_link::{lamp, linux_up, LinkReader, LOCAL_OFF, PANEL_START, SELECTOR3};
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod tty {
+    use std::os::raw::{c_char, c_int};
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod platform {
+        use super::*;
+        pub type Flag = u32;
+        #[repr(C)]
+        pub struct Termios {
+            pub c_iflag: Flag,
+            pub c_oflag: Flag,
+            pub c_cflag: Flag,
+            pub c_lflag: Flag,
+            pub c_line: u8,
+            pub c_cc: [u8; 32],
+            pub c_ispeed: u32,
+            pub c_ospeed: u32,
+        }
+        pub const O_RDWR: c_int = 0x2;
+        pub const O_NOCTTY: c_int = 0x100;
+        pub const O_NONBLOCK: c_int = 0x800;
+        pub const TCSANOW: c_int = 0;
+        pub const F_GETFL: c_int = 3;
+        pub const F_SETFL: c_int = 4;
+        pub const LCHECK: Flag = 0x8 | 0x10 | 0x20 | 0x40 | 0x2; // ECHO ECHOE ECHOK ECHONL ICANON
+        pub const ICHECK: Flag = 0x400 | 0x1000 | 0x800; // IXON IXOFF IXANY
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    mod platform {
+        use super::*;
+        pub type Flag = u64;
+        #[repr(C)]
+        pub struct Termios {
+            pub c_iflag: Flag,
+            pub c_oflag: Flag,
+            pub c_cflag: Flag,
+            pub c_lflag: Flag,
+            pub c_cc: [u8; 20],
+            pub c_ispeed: u64,
+            pub c_ospeed: u64,
+        }
+        pub const O_RDWR: c_int = 0x2;
+        pub const O_NOCTTY: c_int = 0x20000;
+        pub const O_NONBLOCK: c_int = 0x4;
+        pub const TCSANOW: c_int = 0;
+        pub const F_GETFL: c_int = 3;
+        pub const F_SETFL: c_int = 4;
+        pub const LCHECK: Flag = 0x8 | 0x2 | 0x4 | 0x10 | 0x100; // ECHO ECHOE ECHOK ECHONL ICANON
+        pub const ICHECK: Flag = 0x200 | 0x400 | 0x800; // IXON IXOFF IXANY
+    }
+
+    pub use platform::*;
+
+    extern "C" {
+        pub fn posix_openpt(flags: c_int) -> c_int;
+        pub fn grantpt(fd: c_int) -> c_int;
+        pub fn unlockpt(fd: c_int) -> c_int;
+        pub fn ptsname(fd: c_int) -> *mut c_char;
+        pub fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
+        pub fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+        pub fn cfmakeraw(termios_p: *mut Termios);
+        pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+}
+
+use tty::*;
+
+/// A pty master and the slave's path (what the reader opens in place of /dev/ttyGS0).
+struct Pty {
+    master: Option<File>,
+    path: String,
+}
+
+impl Pty {
+    fn open() -> Pty {
+        let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+        assert!(fd >= 0, "a pty master");
+        assert_eq!(unsafe { grantpt(fd) }, 0, "grantpt");
+        assert_eq!(unsafe { unlockpt(fd) }, 0, "unlockpt");
+        let name = unsafe { ptsname(fd) };
+        assert!(!name.is_null(), "a pty slave's name");
+        let path = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        Pty { master: Some(unsafe { File::from_raw_fd(fd) }), path }
+    }
+
+    fn fd(&self) -> i32 {
+        self.master.as_ref().expect("the master is open").as_raw_fd()
+    }
+
+    /// The raw-mode masks the C++ oracle prints (`printRaw`): what the reader left on the pty.
+    fn raw_line(&self) -> String {
+        let mut t: Termios = unsafe { std::mem::zeroed() };
+        let ok = unsafe { tcgetattr(self.fd(), &mut t) } == 0;
+        let lf: u64 = if ok { (t.c_lflag & LCHECK) as u64 } else { u64::MAX };
+        let ifl: u64 = if ok { (t.c_iflag & ICHECK) as u64 } else { u64::MAX };
+        format!("raw {lf:x} {ifl:x}\n")
+    }
+
+    /// Makes the master raw with echo off, as the C++ oracle does, so what is written is read at once.
+    fn make_raw(&self) {
+        let mut m: Termios = unsafe { std::mem::zeroed() };
+        if unsafe { tcgetattr(self.fd(), &mut m) } == 0 {
+            unsafe { cfmakeraw(&mut m) };
+            m.c_lflag &= !LCHECK;
+            unsafe { tcsetattr(self.fd(), TCSANOW, &m) };
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) {
+        self.master.as_mut().expect("the master is open").write_all(bytes).expect("writes to the pty master");
+    }
+
+    fn drain(&mut self) -> Vec<u8> {
+        let fd = self.fd();
+        let flags = unsafe { fcntl(fd, F_GETFL) };
+        if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match self.master.as_mut().expect("the master is open").read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        unsafe { fcntl(fd, F_SETFL, flags) };
+        out
+    }
+
+    fn close(&mut self) {
+        self.master.take();
+    }
+}
+
+/// The oracle, built once: the real C++ reader on a pty, reading commands and records from stdin.
+static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = manifest.join("../tests/bmc_link_reader_oracle.cpp");
+    let link = manifest.join("../src/BmcLink.cpp");
+    let include = manifest.join("../src");
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), PathBuf::from);
+    std::fs::create_dir_all(&target).expect("the target directory");
+    let out = target.join("bmc-link-reader-oracle");
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+    let built = Command::new(cxx)
+        .args(["-std=c++20", "-O0", "-pthread", "-I"])
+        .arg(&include)
+        .arg(&source)
+        .arg(&link)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .expect("runs the C++ compiler");
+    assert!(built.status.success(), "the oracle does not build:\n{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+    out
+});
+
+/// The oracle's output for `args` with `input` on stdin.
+fn run_oracle(args: &[String], input: &[u8]) -> String {
+    let mut child = Command::new(&*ORACLE).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
+    let mut stdin = child.stdin.take().expect("the oracle's stdin");
+    let input = input.to_vec();
+    let writer = thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().expect("waits for the oracle");
+    writer.join().expect("writes the oracle's stdin").expect("writes the oracle's stdin");
+    assert!(out.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("the oracle's output is UTF-8")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Records as the oracle reads them: a 4-byte big-endian length and the bytes.
+fn record_bytes(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for record in records {
+        out.extend_from_slice(&(record.len() as u32).to_be_bytes());
+        out.extend_from_slice(record);
+    }
+    out
+}
+
+/// A 12-byte short frame (tests/differential.rs's `short_frame`).
+fn short_frame(kind: u8, from: u8, to: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![kind << 1, from, to, 0, 0, 0, 0, 0, 0, 0, 0, payload.len() as u8];
+    let n = payload.len().min(7);
+    f[4..4 + n].copy_from_slice(&payload[..n]);
+    f
+}
+
+/// A key as the keyboard sends it (tests/differential.rs's `key_frame`).
+fn key_frame(on: bool, note: u8, velocity: u8, zones: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    for z in 0..zones {
+        let mut f = short_frame(3, 0x02, 0x61, &[if on { 0x29 } else { 0x28 }, (if on { 0x90 } else { 0x80 }) | z as u8, note, velocity]);
+        f[8] = note; // a stale byte past the count, as a unit leaves there
+        all.extend_from_slice(&f);
+    }
+    all.extend_from_slice(&short_frame(6, 0x02, 0x60, &[if on { 0x88 } else { 0x87 }, note, 0, velocity]));
+    all
+}
+
+/// A long frame of `length` bytes of `fill` (tests/differential.rs's `long_frame`).
+fn long_frame(length: u32, fill: u8) -> Vec<u8> {
+    let mut f = vec![9 << 1 | 1, 0xE1, 0x60, 9, 0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0];
+    f.extend_from_slice(&length.to_le_bytes());
+    f.resize(16 + length as usize, fill);
+    for (i, b) in f[16..].iter_mut().enumerate() {
+        *b = fill.wrapping_add((i as u8).wrapping_mul(7));
+    }
+    f
+}
+
+fn join(parts: &[&[u8]]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for part in parts {
+        all.extend_from_slice(part);
+    }
+    all
+}
+
+fn sleep_ms(ms: u64) {
+    thread::sleep(Duration::from_millis(ms));
+}
+
+fn wait_open(reader: &LinkReader) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if reader.stats().opened == 1 {
+            return;
+        }
+        sleep_ms(5);
+    }
+    panic!("the reader does not open the pty");
+}
+
+fn wait_quiet(reader: &LinkReader) {
+    let quiet = || {
+        let s = reader.stats();
+        s.frames + s.messages + s.stale + s.unknown
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut last = quiet();
+    let mut same = 0u32;
+    while Instant::now() < until {
+        sleep_ms(5);
+        let n = quiet();
+        if n == last {
+            same += 1;
+            if same >= 40 {
+                return;
+            }
+        } else {
+            same = 0;
+            last = n;
+        }
+    }
+}
+
+fn normalize(line: &str, path: &str) -> String {
+    line.replace(path, "<pty>")
+}
+
+fn readerx_args(settle_ms: u64, local_off: bool, cold: Option<u32>, open_delay_ms: u64, between_ms: u64) -> Vec<String> {
+    vec![
+        "readerx".into(),
+        settle_ms.to_string(),
+        if local_off { "1".into() } else { "0".into() },
+        cold.map_or_else(|| "none".into(), |value| value.to_string()),
+        open_delay_ms.to_string(),
+        between_ms.to_string(),
+    ]
+}
+
+/// What the Rust reader prints for the same scenario, in the oracle's format.
+fn readerx_rust(settle_ms: u64, local_off: bool, cold: Option<u32>, open_delay_ms: u64, between_ms: u64, records: &[Vec<u8>]) -> String {
+    let mut pty = Pty::open();
+    let path = pty.path.clone();
+    let messages = Arc::new(Mutex::new(Vec::<(usize, Vec<u8>)>::new()));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reader = {
+        let messages = Arc::clone(&messages);
+        let logs = Arc::clone(&logs);
+        LinkReader::new(
+            path.clone(),
+            move |input, bytes| messages.lock().unwrap().push((input, bytes.to_vec())),
+            move |line| logs.lock().unwrap().push(line.to_string()),
+            Duration::from_millis(settle_ms),
+            local_off,
+            cold,
+        )
+    };
+    wait_open(&reader);
+    let mut out = String::new();
+    out.push_str(&pty.raw_line());
+    let wrote = pty.drain();
+    out.push_str(&format!("wrote {}\n", hex(&wrote)));
+    pty.make_raw();
+    sleep_ms(open_delay_ms);
+    if let Some(first) = records.first() {
+        pty.write_all(first);
+    }
+    sleep_ms(between_ms);
+    if !records.is_empty() {
+        for record in &records[1..] {
+            pty.write_all(record);
+        }
+    }
+    wait_quiet(&reader);
+    let lines: Vec<String> = logs.lock().unwrap().clone();
+    pty.close();
+    wait_quiet(&reader);
+    let heard = messages.lock().unwrap().clone();
+    for (input, bytes) in heard {
+        out.push_str(&format!("message {input} {}\n", hex(&bytes)));
+    }
+    for line in lines {
+        out.push_str(&format!("log {}\n", normalize(&line, &path)));
+    }
+    let s = reader.stats();
+    out.push_str(&format!("counts {} {} {} {} {} {} {}\n", s.opened, s.frames, s.messages, s.stale, s.unknown, s.skipped, s.lost));
+    drop(reader);
+    out
+}
+
+fn readerx_differential(name: &str, settle_ms: u64, local_off: bool, cold: Option<u32>, open_delay_ms: u64, between_ms: u64, records: &[Vec<u8>]) -> String {
+    let args = readerx_args(settle_ms, local_off, cold, open_delay_ms, between_ms);
+    let expected = run_oracle(&args, &record_bytes(records));
+    let want = readerx_rust(settle_ms, local_off, cold, open_delay_ms, between_ms, records);
+    assert!(expected == want, "{name}:\n--- C++\n{expected}\n--- Rust\n{want}");
+    expected
+}
+
+/// The C++ test's parser cases and the edges through the real reader on a pty: valid keys and MIDI
+/// words, a bad code index, truncated and implausible frames, an absurd long length, long frames of
+/// the lookahead and one byte past it, garbage resync, an empty record and the held notes ended when
+/// the device ends.
+#[test]
+fn the_reader_routes_the_same_streams_as_the_cpp() {
+    let mut garbage = vec![0u8; 40];
+    garbage.extend_from_slice(&short_frame(6, 0x02, 0x60, &[0x88, 64, 0, 1]));
+    let mut absurd = long_frame(0, 0);
+    absurd[12..16].copy_from_slice(&[0xFF; 4]);
+    let mut truncated = short_frame(6, 0x02, 0x60, &[0x88, 65, 0, 1]);
+    truncated.truncate(6);
+    let records = vec![
+        key_frame(true, 60, 100, 3),
+        key_frame(false, 60, 40, 3),
+        short_frame(3, 0x81, 0x61, &[0x0B, 0xB0, 64, 127]),
+        garbage,
+        join(&[
+            &short_frame(3, 0xA1, 0x61, &[0x0C, 0xC0, 5, 0]),
+            &short_frame(3, 0xB2, 0x61, &[0x0D, 0xD0, 7, 0]),
+            &short_frame(3, 0xC8, 0x61, &[0x08, 0x80, 66, 0]),
+        ]),
+        join(&[&truncated, &short_frame(6, 0x02, 0x60, &[0x87, 64, 0, 0])]),
+        join(&[&absurd, &key_frame(false, 65, 0, 0)]),
+        join(&[&long_frame(4096, 0x55), &key_frame(true, 65, 80, 0)]),
+        join(&[&long_frame(4097, 0x66), &key_frame(false, 65, 30, 0)]),
+        long_frame(0, 0),
+        short_frame(5, 0x02, 0x60, &[1, 2]),
+        short_frame(5, 0x02, 0x60, &[3, 4]),
+        join(&[&short_frame(3, 0x81, 0x61, &[0x0B, 0xB0, 7, 99, 0, 0, 0, 0]), &key_frame(true, 67, 90, 0)]),
+        Vec::new(),
+        short_frame(3, 0x81, 0x61, &[0x0B, 0xB0, 64, 127]),
+    ];
+    let out = readerx_differential("the reader's streams", 0, false, None, 200, 0, &records);
+    for line in [
+        "raw 0 0\n",
+        "wrote \n",
+        "message 0 903c64\n",
+        "message 0 803c28\n",
+        "message 1 b0407f\n",
+        "message 2 c005\n",
+        "message 3 d007\n",
+        "message 0 904150\n",
+        "message 0 804300\n",
+        "message 1 b04000\n",
+        "log unknown frame: 0a 02 60 00 01 02 00 00 00 00 00 02\n",
+        "log unknown frame: 0a 02 60 00 03 04 00 00 00 00 00 02\n",
+    ] {
+        assert!(out.contains(line), "the C++ reader did not produce {line:?}:\n{out}");
+    }
+    assert!(out.starts_with("raw 0 0\nwrote \n"), "the reader left the link raw and wrote nothing:\n{out}");
+    assert!(out.ends_with("counts 1 23 15 0 2 86 3\n"), "the counts:\n{out}");
+}
+
+/// Empty input through both readers: no frames, no messages, no logs, still open and raw.
+#[test]
+fn the_reader_handles_empty_input_as_the_cpp() {
+    let out = readerx_differential("empty input", 0, false, None, 200, 0, &[]);
+    assert!(out.contains("raw 0 0\nwrote \n"), "the empty reader left the link raw:\n{out}");
+    assert!(out.ends_with("counts 1 0 0 0 0 0 0\n"), "nothing read or routed:\n{out}");
+}
+
+/// A key queued before the settle window is dropped (counted stale and logged once); after the
+/// window and a poll timeout, the next key and MIDI word are delivered, and the device's end ends
+/// the held note and sustain.
+#[test]
+fn the_reader_settles_and_ends_held_notes_as_the_cpp() {
+    let records = vec![
+        join(&[&key_frame(true, 60, 100, 0), &short_frame(3, 0x02, 0x61, &[0x29, 0x90, 60, 100])]),
+        join(&[&key_frame(true, 65, 80, 0), &short_frame(3, 0x81, 0x61, &[0x0B, 0xB0, 64, 127])]),
+    ];
+    let out = readerx_differential("the settle window", 300, false, None, 0, 400, &records);
+    for line in
+        ["message 0 904150\n", "message 1 b0407f\n", "message 0 804100\n", "message 1 b04000\n", "log dropped 1 MIDI messages queued before <pty> was opened\n"]
+    {
+        assert!(out.contains(line), "the C++ reader did not produce {line:?}:\n{out}");
+    }
+    assert!(out.ends_with("counts 1 4 4 1 0 0 0\n"), "the counts:\n{out}");
+}
+
+/// Local Switch off and a cold start's words: the panel's start word, Local Switch off, selector 2
+/// with the value low byte first, then selector 3, exactly and once, with the C++'s log lines; the
+/// link is read after them.
+#[test]
+fn the_reader_writes_local_off_and_cold_start_as_the_cpp() {
+    let value = 0x0403_0201u32;
+    let records = vec![key_frame(true, 60, 100, 0), key_frame(false, 60, 40, 0)];
+    let out = readerx_differential("Local Switch off and cold start", 0, true, Some(value), 200, 0, &records);
+    let wrote = format!("wrote {}{}{}{}\n", hex(&PANEL_START), hex(&LOCAL_OFF), hex(&linux_up(value)), hex(&SELECTOR3));
+    for line in [
+        wrote.as_str(),
+        "log cold start: the panel's start word sent\n",
+        "log Local Switch off sent\n",
+        "log cold start: the sound engine told the Linux side is up (selector 2, value 67305985, then selector 3)\n",
+        "message 0 903c64\n",
+        "message 0 803c28\n",
+    ] {
+        assert!(out.contains(line), "the C++ reader did not produce {line:?}:\n{out}");
+    }
+    assert!(out.ends_with("counts 1 2 2 0 0 0 0\n"), "the counts:\n{out}");
+}
+
+/// A cold start without Local Switch off and with the zero value: the panel's start word, then
+/// selector 2 with value 0 and selector 3, and no Local Switch frame.
+#[test]
+fn the_reader_writes_a_cold_start_without_local_off_as_the_cpp() {
+    let records = vec![key_frame(true, 60, 100, 0), key_frame(false, 60, 40, 0)];
+    let out = readerx_differential("cold start without Local Switch", 0, false, Some(0), 200, 0, &records);
+    let wrote = format!("wrote {}{}{}\n", hex(&PANEL_START), hex(&linux_up(0)), hex(&SELECTOR3));
+    for line in [
+        wrote.as_str(),
+        "log cold start: the panel's start word sent\n",
+        "log cold start: the sound engine told the Linux side is up (selector 2, value 0, then selector 3)\n",
+        "message 0 903c64\n",
+    ] {
+        assert!(out.contains(line), "the C++ reader did not produce {line:?}:\n{out}");
+    }
+    assert!(!out.contains("Local Switch"), "no Local Switch frame or log:\n{out}");
+}
+
+/// Local Switch off alone: one write, its log line, and nothing else.
+#[test]
+fn the_reader_writes_local_off_alone_as_the_cpp() {
+    let out = readerx_differential("Local Switch off alone", 0, true, None, 200, 0, &[]);
+    for line in [format!("wrote {}\n", hex(&LOCAL_OFF)).as_str(), "log Local Switch off sent\n"] {
+        assert!(out.contains(line), "the C++ reader did not produce {line:?}:\n{out}");
+    }
+    assert!(out.ends_with("counts 1 0 0 0 0 0 0\n"), "the counts:\n{out}");
+}
+
+/// What the Rust reader prints for `readerfail` on `path`.
+fn readerfail_rust(path: &str) -> String {
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stats;
+    {
+        let logs = Arc::clone(&logs);
+        let reader = LinkReader::new(path.to_string(), |_, _| {}, move |line| logs.lock().unwrap().push(line.to_string()), Duration::ZERO, true, Some(7));
+        sleep_ms(300);
+        stats = reader.stats();
+    }
+    let mut out = String::new();
+    for line in logs.lock().unwrap().iter() {
+        out.push_str(&format!("log {line}\n"));
+    }
+    out.push_str(&format!("counts {}\n", stats.opened));
+    out
+}
+
+static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_path(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("oscairn-bmc-reader-{label}-{}-{}", std::process::id(), NEXT_PATH.fetch_add(1, Ordering::SeqCst)))
+}
+
+/// A path that cannot be opened and a plain file that cannot be made raw: the C++'s log line, once,
+/// no Local Switch or cold-start bytes written, and nothing opened.
+#[test]
+fn the_reader_logs_open_and_raw_failures_as_the_cpp() {
+    let missing = temp_path("missing");
+    let _ = std::fs::remove_file(&missing);
+    let missing_text = missing.to_string_lossy().into_owned();
+    let expected = run_oracle(&["readerfail".into(), missing_text.clone()], &[]);
+    let want = readerfail_rust(&missing_text);
+    assert!(expected == want, "a missing device:\n--- C++\n{expected}\n--- Rust\n{want}");
+    assert!(expected.contains("log cannot open "), "the missing device is logged:\n{expected}");
+    assert!(expected.ends_with("counts 0\n"), "nothing opened:\n{expected}");
+
+    let plain = temp_path("plain");
+    std::fs::write(&plain, b"").expect("creates a plain file");
+    let plain_text = plain.to_string_lossy().into_owned();
+    let expected = run_oracle(&["readerfail".into(), plain_text.clone()], &[]);
+    let want = readerfail_rust(&plain_text);
+    let _ = std::fs::remove_file(&plain);
+    assert!(expected == want, "a device not made raw:\n--- C++\n{expected}\n--- Rust\n{want}");
+    assert!(expected.contains("cannot be made raw with echo off; not reading it, so nothing read is sent back"), "the raw failure is logged:\n{expected}");
+    assert!(expected.ends_with("counts 0\n"), "nothing opened:\n{expected}");
+    let contents = std::fs::read(&plain).unwrap_or_default();
+    assert!(contents.is_empty(), "the plain file received nothing: {}", hex(&contents));
+}
+
+/// `send` through the open reader writes one whole frame to the device, as the C++ does.
+#[test]
+fn the_reader_sends_the_same_frame_as_the_cpp() {
+    let frame = lamp(55, 150);
+    let expected = run_oracle(&["readersend".into()], &record_bytes(&[frame.to_vec()]));
+    let mut pty = Pty::open();
+    let reader = LinkReader::new(pty.path.clone(), |_, _| {}, |_| {}, Duration::ZERO, false, None);
+    wait_open(&reader);
+    pty.make_raw();
+    let ok = reader.send(&frame);
+    let mut out = format!("ok {}\n", i32::from(ok));
+    let mut got = Vec::new();
+    let until = Instant::now() + Duration::from_secs(1);
+    while got.len() < frame.len() && Instant::now() < until {
+        got.extend_from_slice(&pty.drain());
+        if got.len() < frame.len() {
+            sleep_ms(5);
+        }
+    }
+    out.push_str(&format!("sent {}\n", hex(&got)));
+    drop(reader);
+    pty.close();
+    assert!(expected == out, "send:\n--- C++\n{expected}\n--- Rust\n{out}");
+    assert_eq!(expected, format!("ok 1\nsent {}\n", hex(&frame)), "the frame reached the device whole");
+}
+
+/// `send` before the device is open returns false, as the C++ does.
+#[test]
+fn the_reader_send_fails_before_open_as_the_cpp() {
+    let missing = temp_path("send-missing");
+    let _ = std::fs::remove_file(&missing);
+    let missing_text = missing.to_string_lossy().into_owned();
+    let frame = lamp(1, 150);
+    let expected = run_oracle(&["readersendfail".into(), missing_text.clone()], &record_bytes(&[frame.to_vec()]));
+    let reader = LinkReader::new(missing_text, |_, _| {}, |_| {}, Duration::ZERO, false, None);
+    let ok = reader.send(&frame);
+    let out = format!("ok {}\n", i32::from(ok));
+    drop(reader);
+    assert!(expected == out, "send before open:\n--- C++\n{expected}\n--- Rust\n{out}");
+    assert_eq!(expected, "ok 0\n", "the C++ send failed before open");
+}
+
+/// The Rust reader stops promptly while it is in its one-second reconnect pause, as the C++ does.
+#[test]
+fn the_reader_stops_promptly_in_its_pause() {
+    let mut pty = Pty::open();
+    let reader = LinkReader::new(pty.path.clone(), |_, _| {}, |_| {}, Duration::ZERO, false, None);
+    wait_open(&reader);
+    pty.close();
+    // The device ended: the reader closes it and pauses a second before opening it again.
+    sleep_ms(50);
+    let started = Instant::now();
+    drop(reader);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(300), "stopping took {elapsed:?}, not woken from its pause");
+}

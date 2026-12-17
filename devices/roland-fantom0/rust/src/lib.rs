@@ -1293,6 +1293,9 @@ impl TurnAcceleration {
 mod link_router;
 pub use link_router::LinkRouter;
 
+mod link_reader;
+pub use link_reader::{LinkReader, LinkReaderStats};
+
 mod panel_stream;
 pub use panel_stream::{PanelStream, StreamStats};
 
