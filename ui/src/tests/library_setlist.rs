@@ -159,3 +159,55 @@ fn a_second_setlist_app_answers_once_chosen_and_the_choice_is_kept() {
     assert_eq!(footer(r.ui()).0, "Gig Setlist did not add it");
     assert!(r.e.methods().is_empty());
 }
+
+// RFC 0022 and #717: an app the engine recorded as installed from an unknown or unsigned publisher is marked in the
+// chooser and in the words while it adds; a trusted publisher is not marked.
+#[test]
+fn installed_setlist_apps_are_marked_from_the_engines_record() {
+    let root = std::env::temp_dir().join(format!("oscairn-ui-lib-installed-apps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (config, data) = (root.join("config"), root.join("data"));
+    let mut parts = Vec::new();
+    for (id, name, status) in [
+        ("com.example.trusted", "Trusted", "trusted"),
+        ("com.example.unknown", "Unknown", "unknown"),
+        ("com.example.unsigned", "Unsigned", "unsigned"),
+    ] {
+        let version = data.join("Apps").join(format!("{id}@1.0.0"));
+        let build = version.join(crate::apps::platform());
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(
+            build.join("app.json"),
+            json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
+                "builds": {crate::apps::platform(): "bin/app"}, "offers": [{"action": crate::apps::SEND_PERFORMANCE}],
+                "permissions": ["library"]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(version.join("installed.json"), json!({"status": status}).to_string()).unwrap();
+        parts.push(json!({"kind": "app", "id": id, "version": "1.0.0", "platform": crate::apps::platform(), "permissions": ["library"], "status": status}));
+    }
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("packages.json"), json!({"format": "oscairn.packages", "version": 2, "packages": [{"id": "p", "kind": "package", "parts": parts}]}).to_string()).unwrap();
+    let mut r = Rig::new(library());
+    r.c.set_state_file(Some(state("installed-apps", None)));
+    r.c.apps = crate::apps::Registry::load(None, Some(&config)).with_installed(Some(&data));
+    let target = labels(r.ui()).iter().position(|l| l == "Brass Corner").unwrap();
+    r.act(Action::Move { pane: None, by: 1 });
+    r.act(Action::Move { pane: None, by: target as i32 });
+    r.tool("Options");
+    r.c.take_menu().unwrap();
+    r.c.chosen(2);
+    let (title, items) = r.c.take_menu().expect("which app adds it");
+    assert_eq!(title, "Add to setlist with");
+    assert_eq!(
+        items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+        ["Setlist", "Trusted", "Unknown (unknown publisher)", "Unsigned (unsigned)"]
+    );
+    r.c.chosen(2);
+    r.settle();
+    assert_eq!(footer(r.ui()).0, "Adding Brass Corner with Unknown (unknown publisher)...");
+    let sent: Vec<_> = std::mem::take(&mut r.c.to_apps);
+    assert_eq!(sent.iter().map(|s| (s.0.id.as_str(), s.1, s.2.as_str())).collect::<Vec<_>>(), [("com.example.unknown", crate::apps::SEND_PERFORMANCE, "p4")]);
+    let _ = std::fs::remove_dir_all(&root);
+}

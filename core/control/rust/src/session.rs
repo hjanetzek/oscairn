@@ -20,13 +20,20 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
+mod assets;
 mod assignments;
 mod controller_input;
 mod controls;
+mod library;
 mod parts;
 mod performance;
+mod recording;
+mod repositories;
 mod scenes;
+mod setlists;
+mod trust;
 mod undo;
+pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
@@ -38,8 +45,12 @@ pub use parts::{
     functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, DEVICE_MATCHES,
     DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
+pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
+pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
+pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+pub use trust::{SigningKey, TrustError, TrustedKey};
 
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]
@@ -413,12 +424,17 @@ pub struct Session {
     roles: BTreeMap<u32, String>,
     // RFC 0033's key, the Performance's.
     key: parts::MusicalKey,
+    // RFC 0020's recording and capture buffer state (recording.rs).
+    recording: recording::State,
     // The save state (Session::serial_, floor_, saved_): each step's serial, the state with no step left to undo, and
     // the state last saved (u64::MAX: none, since its info changed).
     serial: u64,
     floor: u64,
     saved: u64,
     performance: performance::State,
+    trust: trust::State,
+    library: Option<crate::files::library::Library>,
+    repositories: repositories::State,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -620,10 +636,23 @@ impl Session {
             floor: 0,
             saved: 0,
             performance: performance::State::default(),
+            recording: recording::State::default(),
+            trust: trust::State::default(),
+            library: None,
+            repositories: repositories::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
+        session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
         Ok(session)
+    }
+
+    /// The library of saved items, opened on first use (`Session::library`).
+    pub(in crate::session) fn library(&mut self) -> Result<&mut crate::files::library::Library, String> {
+        if self.library.is_none() {
+            self.library = Some(crate::files::library::Library::new(std::path::Path::new(""), crate::files::item_types::built_in(), "")?);
+        }
+        self.library.as_mut().ok_or_else(|| "library not opened".to_owned())
     }
 
     /// The audio thread's half, once.

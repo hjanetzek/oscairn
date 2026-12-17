@@ -180,6 +180,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check([(c['kind'], c['status'], c['platform']) for c in code] == [('app', 'trusted', here)], 'the archive lists the app it would install, judged for apps: ' + json.dumps(code))
         result = install(v1)
         check([(c['kind'], c['status'], c['version']) for c in result['code']] == [('app', 'trusted', '1.0.0')], 'installed, signed by a key trusted for apps: ' + json.dumps(result['code']))
+        record = json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())
+        check(record.get('status') == 'trusted' and [q.get('status') for q in app_part()] == ['trusted'],
+              'the record keeps how its publisher was judged, and packages.installed exposes it: ' + json.dumps(record) + ' ' + json.dumps(app_part()))
         build = home / 'Apps' / 'com.example.gig@1.0.0' / here
         check(versions() == ['com.example.gig@1.0.0'] and (build / 'app.json').is_file() and not (build.parent / other).exists(),
               'this platform\'s build alone, in Apps/<id>@<version>/<platform>/')
@@ -341,6 +344,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
             check(versions() == [] and app_part() is None, 'nothing installed before the yes')
             result = install(olib, accept=True)
             check([(c['kind'], c['status']) for c in result['code']] == [('app', status)] and versions() == ['com.example.gig@1.0.0'], f'installed {status} once accepted')
+            record = json.loads((home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json').read_text())
+            check(record.get('status') == status and [q.get('status') for q in app_part()] == [status],
+                  f'an app accepted from a {status} publisher records and reports that judgment: ' + json.dumps(record) + ' ' + json.dumps(app_part()))
 
         # A failure at the apps step or after undoes what it put in: a first install, and an update.
         for fault in ('apps', 'record'):
@@ -400,6 +406,24 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         refused(by_plugins_key, 'unknown source', 'with the yes its code still asks to be accepted')
         install(by_plugins_key, accept=True)
         check(versions() == ['com.example.gig@1.0.0'], 'the yes and the acceptance install it')
+        # A record written before status was kept loads and updates cleanly, with no judgment reported.
+        start()
+        install(v1)
+        legacy = home / 'Apps' / 'com.example.gig@1.0.0' / 'installed.json'
+        legacy.chmod(0o644)
+        old = json.loads(legacy.read_text())
+        old.pop('status', None)
+        legacy.write_text(json.dumps(old))
+        start(same_home=True)
+        check([q.get('status', '') for q in app_part()] == [''], 'a legacy record without status loads and reports no judgment: ' + json.dumps(app_part()))
+        old['status'] = 'Trusted'
+        legacy.write_text(json.dumps(old))
+        start(same_home=True)
+        check([q.get('status', '') for q in app_part()] == [''], 'a status outside trusted, unknown and unsigned is not reported: ' + json.dumps(app_part()))
+        install(v2, grant=None)
+        check(versions() == ['com.example.gig@1.0.0', 'com.example.gig@2.0.0'] and
+              json.loads((home / 'Apps' / 'com.example.gig@2.0.0' / 'installed.json').read_text()).get('status') == 'trusted',
+              'an update from a legacy record still installs and records its judgment')
 
         # From a repository: the same rules. The trusted client installs the apps with the person's yes; packages.addPart
         # carries no yes, so an app's connection adding a part cannot install an app anew.

@@ -45,7 +45,7 @@ pub struct Known {
 // repositories.json: written by job threads (serials seen) and the control thread (the list).
 static KNOWN: Mutex<()> = Mutex::new(());
 
-fn lock() -> MutexGuard<'static, ()> {
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
     KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

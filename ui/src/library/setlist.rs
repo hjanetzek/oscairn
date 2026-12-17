@@ -59,7 +59,7 @@ impl Screen {
         match self.apps.answerer(crate::apps::SEND_PERFORMANCE) {
             Answerer::One(offer) => self.add_with(id, offer),
             Answerer::Choose(offers) => {
-                let items = offers.iter().enumerate().map(|(i, o)| menu::Item::choice(o.name.clone(), i)).collect();
+                let items = offers.iter().enumerate().map(|(i, o)| menu::Item::choice(o.label(), i)).collect();
                 self.menu = Some(("Add to setlist with".into(), items));
                 self.menu_for = Some(MenuFor::Answerer(id.into(), offers));
             }
@@ -81,9 +81,9 @@ impl Screen {
         }
         let (Some(item), Some(app)) = (self.items.iter().find(|i| i.id == id).cloned(), self.apps.app(&offer.app).cloned()) else { return };
         self.next_ask += 1;
-        self.asked_apps.insert(self.next_ask, offer.name.clone());
+        self.asked_apps.insert(self.next_ask, offer.label());
         self.to_apps.push((app, crate::apps::SEND_PERFORMANCE, item.id.clone(), self.next_ask));
-        self.say(format!("Adding {} with {}...", item.title(), offer.name));
+        self.say(format!("Adding {} with {}...", item.title(), offer.label()));
     }
 
     /// An app's answer to a request of the screen's (`to_apps`): an empty result is a cancel.

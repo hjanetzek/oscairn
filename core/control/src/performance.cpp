@@ -288,10 +288,11 @@ void moveInto(const fs::path& from,const fs::path& to){
     if(e)fs::copy(from,to,fs::copy_options::recursive);
 }
 // The app store (RFC 0022, "Packaging"): each version in Apps/<id>@<version>/ in the data folder, this device's build in
-// <platform>/ under it, and installed.json beside it, written last: {"listing","name","installed","key","permissions"},
-// what packages.json is told of the version when an update is rolled back, the one key the install was judged by (its
-// publisher's; empty when installed unsigned) and the permissions granted. The version folder is read-only once in
-// place; one without installed.json is an install cut short. The app's own data is AppData/<id>/, kept across
+// <platform>/ under it, and installed.json beside it, written last: {"listing","name","installed","key","status",
+// "permissions"}, what packages.json is told of the version when an update is rolled back, the one key the install was
+// judged by (its publisher's; empty when installed unsigned), how that signer was judged ("trusted", "unknown" or
+// "unsigned"; absent in records written before it was kept) and the permissions granted. The version folder is read-only
+// once in place; one without installed.json is an install cut short. The app's own data is AppData/<id>/, kept across
 // versions, and bound to its publisher's key by AppOwners/<id in lower case> ("<id>\n<key>\n").
 fs::path appFolder(const std::string& id,const std::string& version){return dataHome()/"Apps"/(id+"@"+version);}
 std::string lowered(std::string x){for(auto& c:x)c=char(std::tolower(static_cast<unsigned char>(c)));return x;}
@@ -326,7 +327,7 @@ bool deviceName(const std::string& id){
 }
 // The permissions an app may be granted: json_rpc.cpp's permissionNames.
 const std::set<std::string> appPermissions{"play","edit","library","system","controls","midi","audio","background","network","files"};
-struct AppRecord { bool read=false; std::string listing,name,key; uint64_t installed=0,confirmed=0; std::vector<std::string> permissions; };
+struct AppRecord { bool read=false; std::string listing,name,key,status; uint64_t installed=0,confirmed=0; std::vector<std::string> permissions; };
 AppRecord appRecord(const std::string& id,const std::string& version){
     AppRecord out;
     try{
@@ -334,6 +335,7 @@ AppRecord appRecord(const std::string& id,const std::string& version){
         const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
         out.listing=text(field(doc.get(),"listing"));out.name=text(field(doc.get(),"name"));out.installed=uint64_t(number(field(doc.get(),"installed")));
         out.key=text(field(doc.get(),"key"));
+        if(const auto s=member(doc.get(),"status")){out.status=text(s);if(out.status!="trusted" && out.status!="unknown" && out.status!="unsigned")out.status.clear();}
         for(auto k:array(field(doc.get(),"permissions"),64))out.permissions.push_back(text(k));
         if(const auto c=field(doc.get(),"confirmed"))out.confirmed=uint64_t(number(c));
         out.read=true;
@@ -3874,7 +3876,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             }
             std::string granted;for(const auto& x:app.permissions)granted+=(granted.empty()?"":",")+quote(x);
             writeAtomically(folder/"installed.json","{\"listing\":"+quote(part.listing)+",\"name\":"+quote(part.name)+",\"installed\":"+std::to_string(part.installed)+
-                                                ",\"key\":"+quote(app.key)+",\"permissions\":["+granted+"],\"confirmed\":"+std::to_string(app.confirmed)+"}\n");
+                                                ",\"key\":"+quote(app.key)+",\"status\":"+quote(app.signer.status)+",\"permissions\":["+granted+"],\"confirmed\":"+std::to_string(app.confirmed)+"}\n");
             appWritable(folder,false); // the version whole, its record too
             std::error_code e;
             if(!fs::exists(ownerFile(part.id),e)){
@@ -4045,6 +4047,7 @@ std::vector<Control::InstalledPackage> Session::installedPackages() {
         if(p.kind=="library"){for(const auto& l:libraries)if(l.id==p.id)p.name=l.name;}
         else if(p.kind=="asset"){for(const auto& l:assetLibraries)if(l.id==p.id)p.name=l.name;}
     }
+    for(auto& p:out)for(auto& q:p.parts)if(q.kind=="app"){const auto a=appRecord(q.id,q.version);if(a.read)q.status=a.status;}
     markWithdrawn(out);
     return out;
 }

@@ -74,7 +74,29 @@ pub struct Manifest {
     /// An update installed beside an earlier version that has not started once yet: its host says how its first start
     /// goes (`apps.started`, `apps.failed`).
     pub trial: bool,
+    /// How the engine judged its publisher when installed: `trusted`, `unknown` or `unsigned`; empty for an app not
+    /// installed from a package or a record written before the judgment was kept.
+    pub signer_status: String,
 }
+
+/// How an installed app's publisher is marked wherever apps are listed: unknown and unsigned publishers are marked,
+/// trusted ones and those with no judgment are not.
+pub fn publisher_mark(status: &str) -> &'static str {
+    match status {
+        "unknown" => "unknown publisher",
+        "unsigned" => "unsigned",
+        _ => "",
+    }
+}
+
+/// An app's name with its publisher marked, when the engine judged it unknown or unsigned.
+pub fn marked_name(name: &str, status: &str) -> String {
+    match publisher_mark(status) {
+        "" => name.to_string(),
+        mark => format!("{name} ({mark})"),
+    }
+}
+
 
 /// 1 to 128 letters, digits, dots, hyphens and underscores: an action, a permission.
 fn named(s: &str) -> bool {
@@ -228,9 +250,17 @@ pub fn installed(data: &Path) -> Vec<Manifest> {
     let store = data.join("Apps");
     let mut out: Vec<Manifest> = Vec::new();
     for (id, (version, granted)) in newest {
-        if !store.join(format!("{id}@{version}")).join("installed.json").is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
+        let record = store.join(format!("{id}@{version}")).join("installed.json");
+        if !record.is_file() || out.iter().any(|o| o.id.eq_ignore_ascii_case(&id)) {
             continue;
         }
+        let status = std::fs::metadata(&record)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 64 * 1024)
+            .and_then(|_| std::fs::read_to_string(&record).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|d| d["status"].as_str().filter(|s| matches!(*s, "trusted" | "unknown" | "unsigned")).map(String::from))
+            .unwrap_or_default();
         let folder = store.join(format!("{id}@{version}")).join(platform());
         // Another complete version of it kept: this one has not started once yet.
         let trial = std::fs::read_dir(&store).into_iter().flatten().filter_map(Result::ok).any(|e| {
@@ -239,7 +269,7 @@ pub fn installed(data: &Path) -> Vec<Manifest> {
         });
         match read(&folder) {
             Ok(m) if m.id != id || m.version != version => eprintln!("oscairn-ui: the app in {} is not {id} {version}", folder.display()),
-            Ok(m) => out.push(Manifest { trial, permissions: granted, ..m }),
+            Ok(m) => out.push(Manifest { trial, permissions: granted, signer_status: status, ..m }),
             Err(e) => eprintln!("oscairn-ui: the app in {}: {e}", folder.display()),
         }
     }
@@ -266,6 +296,15 @@ pub struct Offer {
     pub name: String,
     /// The shell's own app, answered in this process.
     pub built_in: bool,
+    /// How the engine judged the publisher when installed (see `Manifest::signer_status`).
+    pub signer_status: String,
+}
+
+impl Offer {
+    /// Its name as choosers list it, with an unknown or unsigned publisher marked.
+    pub fn label(&self) -> String {
+        marked_name(&self.name, &self.signer_status)
+    }
 }
 
 /// Who answers an action.
@@ -326,10 +365,10 @@ impl Registry {
     /// Every app that offers `action`: the shell's own first, then the others by ID. An app with no build for this
     /// platform cannot answer, so it is not one.
     pub fn offers(&self, action: &str) -> Vec<Offer> {
-        let mut out: Vec<Offer> = BUILT_IN.iter().filter(|b| b.2 == action).map(|b| Offer { app: b.0.into(), name: b.1.into(), built_in: true }).collect();
+        let mut out: Vec<Offer> = BUILT_IN.iter().filter(|b| b.2 == action).map(|b| Offer { app: b.0.into(), name: b.1.into(), built_in: true, signer_status: String::new() }).collect();
         for m in self.apps.iter().filter(|m| m.executable.is_some()) {
             if !out.iter().any(|o| o.app == m.id) && m.offers.iter().any(|o| o.0 == action) {
-                out.push(Offer { app: m.id.clone(), name: m.name.clone(), built_in: false });
+                out.push(Offer { app: m.id.clone(), name: m.name.clone(), built_in: false, signer_status: m.signer_status.clone() });
             }
         }
         out
@@ -442,6 +481,8 @@ mod tests {
         assert_eq!(found.iter().map(|m| (m.id.as_str(), m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("com.example.gig", "1.10.0", true)]);
         assert_eq!(found[0].folder, store.join("com.example.gig@1.10.0").join(platform()));
         assert_eq!(found[0].permissions, ["library"], "the record's grants, not what its app.json asks");
+        assert_eq!(found[0].signer_status, "", "a legacy record without status has no judgment");
+        assert_eq!(marked_name(&found[0].name, &found[0].signer_status), "Gig", "a legacy record is not marked unknown or unsigned");
         // Two packages carrying the app, the one naming the older version first: the newest named is the app.
         record(&[("com.example.gig", "1.9.0"), ("com.example.gig", "1.10.0")]);
         assert_eq!(installed(&root).iter().map(|m| (m.version.as_str(), m.trial)).collect::<Vec<_>>(), [("1.10.0", true)], "the newest any record names");
@@ -454,6 +495,41 @@ mod tests {
         app(&builtin, "other", setlist_app("com.example.second", "Second"));
         let r = Registry::load(Some(&builtin), None).with_installed(Some(&root));
         assert_eq!(r.apps.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect::<Vec<_>>(), [("com.example.gig", "Gig"), ("com.example.second", "Second")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_apps_carry_the_engines_publisher_judgment_and_mark_only_unknown_or_unsigned() {
+        let root = temp("judgment");
+        let store = root.join("Apps");
+        let mut parts = Vec::new();
+        for (id, name, record) in [
+            ("com.example.trusted", "Trusted", json!({"status": "trusted"})),
+            ("com.example.unknown", "Unknown", json!({"status": "unknown"})),
+            ("com.example.unsigned", "Unsigned", json!({"status": "unsigned"})),
+            ("com.example.legacy", "Legacy", json!({})),
+        ] {
+            app(&store.join(format!("{id}@1.0.0")), &platform(), setlist_app(id, name));
+            std::fs::write(store.join(format!("{id}@1.0.0")).join("installed.json"), record.to_string()).unwrap();
+            parts.push(json!({"kind": "app", "id": id, "version": "1.0.0", "platform": platform(), "permissions": ["library"]}));
+        }
+        let doc = json!({"format": "oscairn.packages", "version": 2, "packages": [{"id": "p", "kind": "package", "parts": parts}]});
+        std::fs::write(root.join("packages.json"), doc.to_string()).unwrap();
+        let found = installed(&root);
+        assert_eq!(
+            found.iter().map(|m| (m.id.as_str(), m.signer_status.as_str(), marked_name(&m.name, &m.signer_status))).collect::<Vec<_>>(),
+            [
+                ("com.example.legacy", "", "Legacy".to_string()),
+                ("com.example.trusted", "trusted", "Trusted".to_string()),
+                ("com.example.unknown", "unknown", "Unknown (unknown publisher)".to_string()),
+                ("com.example.unsigned", "unsigned", "Unsigned (unsigned)".to_string()),
+            ]
+        );
+        let r = Registry::default().with_installed(Some(&root));
+        assert_eq!(
+            r.offers(SEND_PERFORMANCE).iter().map(Offer::label).collect::<Vec<_>>(),
+            ["Setlist", "Legacy", "Trusted", "Unknown (unknown publisher)", "Unsigned (unsigned)"]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -649,7 +725,7 @@ mod tests {
         let (apps, config) = (root.join("apps"), root.join("config"));
         // Only the shell's own Setlist takes Performances: it answers, nothing is asked.
         let r = Registry::load(Some(&apps), Some(&config));
-        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: SETLIST.into(), name: "Setlist".into(), built_in: true }));
+        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: SETLIST.into(), name: "Setlist".into(), built_in: true, signer_status: String::new() }));
         assert_eq!(r.answerer("com.example.open.pattern"), Answerer::None);
         assert!(r.contested().is_empty());
         // A second setlist app: the musician chooses.
@@ -661,7 +737,7 @@ mod tests {
         r.choose(SEND_PERFORMANCE, Some("com.example.gig")).unwrap();
         // Kept: read again (a restart), the second app answers without asking.
         let r = Registry::load(Some(&apps), Some(&config));
-        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: "com.example.gig".into(), name: "Gig Setlist".into(), built_in: false }));
+        assert_eq!(r.answerer(SEND_PERFORMANCE), Answerer::One(Offer { app: "com.example.gig".into(), name: "Gig Setlist".into(), built_in: false, signer_status: String::new() }));
         // The chosen app gone: asked again, not sent to nobody.
         std::fs::remove_dir_all(apps.join("gig")).unwrap();
         app(&apps, "other", setlist_app("com.example.other", "Other"));
