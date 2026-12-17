@@ -8,8 +8,8 @@ use crate::files::item_types;
 use crate::files::library::{InstalledLibrary, Library};
 use crate::files::packages::{self, Lists, Withdrawal};
 use crate::files::repository;
-use crate::files::data_home;
-use crate::json::{self, Value};
+use crate::files::{data_home, write_atomically};
+use crate::json::{self, quote, Value};
 use oscairn_package::rules::{known_platform, platform, plugin_folder_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -104,23 +104,28 @@ pub struct Preinstall {
     pub packages: Vec<PreinstalledPackage>,
 }
 
-type PluginKey = (String, String, String);
+pub(super) type PluginKey = (String, String, String);
 
-struct Recorded {
-    package: InstalledPackage,
-    plugins: Vec<PluginKey>,
-    needs: Vec<(String, String)>,
+#[derive(Clone, Debug)]
+pub(super) struct Recorded {
+    pub(super) package: InstalledPackage,
+    pub(super) plugins: Vec<PluginKey>,
+    pub(super) needs: Vec<(String, String)>,
+    pub(super) listings: Vec<String>,
+    pub(super) optional: Vec<String>,
+    pub(super) grants: Vec<Vec<String>>,
+    pub(super) part_builds: Vec<Vec<PluginKey>>,
 }
 
-static RECORDED_MUTEX: Mutex<()> = Mutex::new(());
+pub(super) static RECORDED_MUTEX: Mutex<()> = Mutex::new(());
 
-fn bad(why: impl AsRef<str>) -> String {
+pub(super) fn bad(why: impl AsRef<str>) -> String {
     format!("Performance: {}", why.as_ref())
 }
 
 /// Open the library index at `data_home()`.
 // shortcut: once `Session` caches `library: Option<Library>` (PR #756), reuse it instead of opening per call.
-fn open_library() -> Result<Library, String> {
+pub(super) fn open_library() -> Result<Library, String> {
     Library::new(Path::new(""), item_types::built_in(), "")
 }
 
@@ -193,11 +198,11 @@ fn integer(v: Option<&Value>) -> Result<u32, String> {
     Ok(n as u32)
 }
 
-fn store_folder(format: &str, id: &str, version: &str) -> Result<PathBuf, String> {
+pub(super) fn store_folder(format: &str, id: &str, version: &str) -> Result<PathBuf, String> {
     Ok(data_home()?.join("Plugins").join(format).join(plugin_folder_name(id, version)))
 }
 
-fn stored_builds(format: &str, id: &str, version: &str) -> Result<BTreeMap<String, PathBuf>, String> {
+pub(super) fn stored_builds(format: &str, id: &str, version: &str) -> Result<BTreeMap<String, PathBuf>, String> {
     let mut out = BTreeMap::new();
     let folder = store_folder(format, id, version)?;
     let Ok(dir) = fs::read_dir(&folder) else { return Ok(out) };
@@ -226,14 +231,14 @@ fn stored_plugin(format: &str, id: &str, version: &str) -> Result<Option<PathBuf
     Ok(builds.remove(&platform()))
 }
 
-struct StoredIdentity {
-    format: String,
-    id: String,
-    version: String,
-    name: String,
+pub(super) struct StoredIdentity {
+    pub(super) format: String,
+    pub(super) id: String,
+    pub(super) version: String,
+    pub(super) name: String,
 }
 
-fn stored_identity(folder: &Path) -> StoredIdentity {
+pub(super) fn stored_identity(folder: &Path) -> StoredIdentity {
     let empty = || StoredIdentity { format: String::new(), id: String::new(), version: String::new(), name: String::new() };
     let Ok(bytes) = read_bounded(&folder.join("plugin.json"), 64 * 1024) else { return empty() };
     let Some(doc) = json::parse(&bytes) else { return empty() };
@@ -260,7 +265,7 @@ fn stored_name(format: &str, id: &str, version: &str) -> Result<String, String> 
     }
 }
 
-fn app_folder(id: &str, version: &str) -> Result<PathBuf, String> {
+pub(super) fn app_folder(id: &str, version: &str) -> Result<PathBuf, String> {
     Ok(data_home()?.join("Apps").join(format!("{id}@{version}")))
 }
 
@@ -296,7 +301,7 @@ fn same_version(a: &str, b: &str) -> bool {
     !repository::older(a, b) && !repository::older(b, a)
 }
 
-fn app_versions(id: &str, all: bool) -> Result<Vec<String>, String> {
+pub(super) fn app_versions(id: &str, all: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let prefix = format!("{id}@");
     let Ok(dir) = fs::read_dir(data_home()?.join("Apps")) else { return Ok(out) };
@@ -349,7 +354,7 @@ fn set_owner_writable(path: &Path) {
 }
 
 /// `appWritable(root, true)`: never follows symlinks.
-fn make_tree_writable(root: &Path) {
+pub(super) fn make_tree_writable(root: &Path) {
     let Ok(meta) = fs::symlink_metadata(root) else { return };
     if meta.file_type().is_symlink() {
         return;
@@ -376,7 +381,7 @@ fn make_tree_writable(root: &Path) {
 }
 
 /// `removeApp`: move out of sight, make writable, remove.
-fn remove_app(folder: &Path) {
+pub(super) fn remove_app(folder: &Path) {
     if fs::symlink_metadata(folder).is_err() {
         return;
     }
@@ -400,7 +405,7 @@ fn recorded_file() -> Result<PathBuf, String> {
     Ok(data_home()?.join("packages.json"))
 }
 
-fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
+pub(super) fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
     let file = recorded_file()?;
     if !file.exists() {
         return Ok((Vec::new(), true));
@@ -443,6 +448,9 @@ fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
             if let Some(v) = r.member("name") {
                 pkg.name = text(Some(v))?;
             }
+            let mut listings = Vec::new();
+            let mut grants = Vec::new();
+            let mut part_builds = Vec::new();
             if let Some(v) = r.member("parts") {
                 for q in array(Some(v), 4096)? {
                     let items = if let Some(iv) = q.member("items") { integer(Some(iv))? } else { 0 };
@@ -460,27 +468,34 @@ fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
                         here: true,
                         status: String::new(),
                     });
-                    let _listing = text(Some(field(Some(q), "listing")?))?;
+                    listings.push(text(Some(field(Some(q), "listing")?))?);
+                    let mut granted = Vec::new();
                     if let Some(gv) = q.member("permissions") {
                         for g in array(Some(gv), 64)? {
-                            let _ = text(Some(g))?;
+                            granted.push(text(Some(g))?);
                         }
                     }
+                    grants.push(granted);
+                    let mut builds = Vec::new();
                     if let Some(bv) = q.member("builds") {
                         for b in array(Some(bv), 64)? {
-                            let _ = text(Some(field(Some(b), "format")?))?;
-                            let _ = text(Some(field(Some(b), "id")?))?;
-                            let _ = text(Some(field(Some(b), "version")?))?;
+                            builds.push((
+                                text(Some(field(Some(b), "format")?))?,
+                                text(Some(field(Some(b), "id")?))?,
+                                text(Some(field(Some(b), "version")?))?,
+                            ));
                         }
                     }
+                    part_builds.push(builds);
                 }
             }
+            let mut optional = Vec::new();
             if let Some(ov) = r.member("optional") {
                 for o in array(Some(ov), 4096)? {
-                    let _ = text(Some(o))?;
+                    optional.push(text(Some(o))?);
                 }
             }
-            out.push(Recorded { package: pkg, plugins, needs });
+            out.push(Recorded { package: pkg, plugins, needs, listings, optional, grants, part_builds });
         }
         Ok(out)
     };
@@ -493,8 +508,92 @@ fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
     }
 }
 
+pub(super) fn write_recorded(all: &[Recorded]) -> Result<(), String> {
+    let mut out = String::new();
+    for r in all {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        let plugins: Vec<String> = r
+            .plugins
+            .iter()
+            .map(|(f, i, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(i), quote(v)))
+            .collect();
+        let signers: Vec<String> = r.package.signers.iter().map(|k| quote(k)).collect();
+        let needs: Vec<String> = r.needs.iter().map(|(i, v)| format!(r#"{{"id":{},"version":{}}}"#, quote(i), quote(v))).collect();
+        out += &format!(
+            r#"{{"id":{},"version":{},"kind":{},"repository":{},"plugins":[{}],"sha256":{},"signers":[{}],"otherBuild":{},"needs":[{}],"name":{}"#,
+            quote(&r.package.id),
+            quote(&r.package.version),
+            quote(&r.package.kind),
+            quote(&r.package.repository),
+            plugins.join(","),
+            quote(&r.package.sha256),
+            signers.join(","),
+            if r.package.other_build { "true" } else { "false" },
+            needs.join(","),
+            quote(&r.package.name),
+        );
+        if r.package.kind == "package" {
+            let mut parts = Vec::new();
+            for (i, q) in r.package.parts.iter().enumerate() {
+                let listing = r.listings.get(i).map(String::as_str).unwrap_or("");
+                let mut part = format!(
+                    r#"{{"kind":{},"role":{},"id":{},"version":{},"platform":{},"name":{},"items":{},"installed":{},"listing":{}"#,
+                    quote(&q.kind),
+                    quote(&q.role),
+                    quote(&q.id),
+                    quote(&q.version),
+                    quote(&q.platform),
+                    quote(&q.name),
+                    q.items,
+                    q.installed,
+                    quote(listing),
+                );
+                if q.kind == "app" {
+                    let g: Vec<String> = r.grants.get(i).into_iter().flatten().map(|x| quote(x)).collect();
+                    part += &format!(r#","permissions":[{}]"#, g.join(","));
+                }
+                if q.kind == "build" {
+                    let bs: Vec<String> = r
+                        .part_builds
+                        .get(i)
+                        .into_iter()
+                        .flatten()
+                        .map(|(f, id, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(id), quote(v)))
+                        .collect();
+                    part += &format!(r#","builds":[{}]"#, bs.join(","));
+                }
+                part.push('}');
+                parts.push(part);
+            }
+            let optional: Vec<String> = r.optional.iter().map(|o| quote(o)).collect();
+            out += &format!(r#","parts":[{}],"optional":[{}]"#, parts.join(","), optional.join(","));
+        }
+        out.push('}');
+    }
+    write_atomically(&recorded_file()?, &format!("{{\"format\":\"oscairn.packages\",\"version\":2,\"packages\":[{out}]}}\n"))
+}
+
+pub(super) fn forget_removed(libraries: &[InstalledLibrary]) -> Result<(), String> {
+    let assets = data_home()?.join("assets");
+    let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut all, _) = read_recorded()?;
+    let before = all.len();
+    let mut keep = Vec::with_capacity(before);
+    for r in all.drain(..) {
+        if present(&r, libraries, &assets)? {
+            keep.push(r);
+        }
+    }
+    if keep.len() != before {
+        write_recorded(&keep)?;
+    }
+    Ok(())
+}
+
 /// `Session::settleApps`: sweep half-installed or `.removing` app versions when `packages.json` is valid.
-fn settle_apps() -> Result<(), String> {
+pub(super) fn settle_apps() -> Result<(), String> {
     let ok = {
         let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !recorded_file()?.exists() {
@@ -527,7 +626,7 @@ fn asset_libraries_dir(assets: &Path) -> PathBuf {
     assets.parent().map_or_else(|| PathBuf::from("AssetLibraries"), |p| p.join("AssetLibraries"))
 }
 
-fn asset_library_version(assets: &Path, id: &str) -> String {
+pub(super) fn asset_library_version(assets: &Path, id: &str) -> String {
     let Ok(dir) = fs::read_dir(asset_libraries_dir(assets).join(id)) else { return String::new() };
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -620,7 +719,7 @@ fn asset_roots(assets: &Path) -> BTreeMap<PathBuf, Vec<AssetRef>> {
     out
 }
 
-fn present(r: &Recorded, libraries: &[InstalledLibrary], assets: &Path) -> Result<bool, String> {
+pub(super) fn present(r: &Recorded, libraries: &[InstalledLibrary], assets: &Path) -> Result<bool, String> {
     if r.package.kind == "package" {
         let mut content = !r.plugins.is_empty();
         for q in &r.package.parts {

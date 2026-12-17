@@ -657,7 +657,7 @@ impl Session {
     }
     /// Session::savedBuild: native code is never loaded from a path a document names (RFC 0006); only from a build
     /// this process was given, or the plugin store. shortcut: no bundled folder or plugin search paths yet.
-    fn saved_build(&self, hint: &str) -> Option<PathBuf> {
+    pub(in crate::session) fn saved_build(&self, hint: &str) -> Option<PathBuf> {
         let at = std::fs::canonicalize(hint).ok().filter(|_| !hint.is_empty())?;
         if self.performance.added.contains(&at) {
             return Some(at);

@@ -19,8 +19,10 @@ mod assignments;
 mod budget;
 mod controllers;
 mod controls;
+mod export;
 mod library;
 mod packages_read;
+mod packages_uninstall;
 mod recording;
 mod repositories;
 mod scenes;
@@ -750,9 +752,15 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "library.save" => packages_read::library_save(session, p),
         "library.load" => packages_read::library_load(session, p),
+        "library.export" => export::library_export(session, p),
+        "library.exportLibrary" => export::library_export_library(session, p),
         "packages.installed" => packages_read::installed(session, p),
         "packages.removal" => packages_read::removal(session, p),
         "packages.preinstalled" => packages_read::preinstalled(session, p),
+        "library.contents" => packages_uninstall::library_contents(session, p),
+        "library.uninstall" => packages_uninstall::library_uninstall(session, p),
+        "packages.removePart" => packages_uninstall::remove_part(session, p),
+        "packages.uninstall" => packages_uninstall::uninstall(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
