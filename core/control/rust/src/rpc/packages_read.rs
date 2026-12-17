@@ -19,8 +19,9 @@ fn parts_json(list: &[PackagePartInfo]) -> String {
     let out: Vec<String> = list
         .iter()
         .map(|q| {
+            let status = if q.kind == "app" { format!(r#","status":{}"#, quote(&q.status)) } else { String::new() };
             format!(
-                r#"{{"kind":{},"role":{},"id":{},"version":{},"name":{},"platform":{},"items":{},"size":{},"installed":{},"here":{}}}"#,
+                r#"{{"kind":{},"role":{},"id":{},"version":{},"name":{},"platform":{},"items":{},"size":{},"installed":{},"here":{}{status}}}"#,
                 quote(&q.kind),
                 quote(&q.role),
                 quote(&q.id),
