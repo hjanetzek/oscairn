@@ -434,6 +434,7 @@ pub struct Host {
     pub declared: Owned<oscairn_memory_t>,
     pub memory_room: Owned<u64>,
     pub offline: Owned<bool>,
+    pub count_deadline_misses: Owned<bool>,
     pub info: Owned<Descriptor>,
     pub message: Owned<String>,
     last_logged_error: Owned<String>,
@@ -673,6 +674,7 @@ impl Host {
             voice_notes: Owned::new(zeroed_box()), // plain old data
             importance: Owned::new(zeroed_box()), // plain old data
             sample_rate: Owned::new(48000.0), max_frames: Owned::new(512), current_process_frames: Owned::new(1), next_timer: Owned::new(1),
+            count_deadline_misses: Owned::new(std::env::var_os("OSCAIRN_DEADLINE_MISSES").is_none_or(|v| v.as_encoded_bytes() != b"off")),
         }
         // SAFETY: every field is set (above, or valid as zeros).
         let host = Box::into_raw(unsafe { z.assume_init() });
@@ -3022,7 +3024,7 @@ unsafe fn render(
         f64_store(&s.max_us, us);
     }
     f64_store(&s.total_us, f64_load(&s.total_us) + us);
-    if us > f64::from(frames) / s.sample_rate.get() * 1e6 {
+    if s.count_deadline_misses.get() && us > f64::from(frames) / s.sample_rate.get() * 1e6 {
         s.deadline_misses.fetch_add(1, SeqCst);
     }
     true
@@ -3121,6 +3123,7 @@ pub fn inherit(s: &Host, parent: &Host) {
     s.context.set(true);
     s.memory_room.set(parent.memory_room.get());
     s.offline.set(parent.offline.get());
+    s.count_deadline_misses.set(parent.count_deadline_misses.get());
     s.assets.set(parent.assets.get()); // a copy of the table: the parent may go first
 }
 /// As initialize.
