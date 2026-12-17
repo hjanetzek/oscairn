@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Slice 7a of RFC 0049 stage 4 section 6: `library.install`, `packages.list`, `packages.job`,
-//! and shared format 4 install helpers (`install_parts`, `record_parts`, `held_listings`,
-//! `verified_held_builds`, `store_build`, `confirm_apps`).
+//! Slices 7a–7b of RFC 0049 stage 4 section 6: `library.install`, `packages.list`,
+//! `packages.install`, `packages.addPart`, `packages.job`, and shared format 4 install helpers
+//! (`install_parts`, `record_parts`, `held_listings`, `verified_held_builds`, `store_build`,
+//! `confirm_apps`).
 //!
 //! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
 //! `core/control/src/packages.cpp`.
 
 use super::packages_read::{
-    app_folder, app_versions, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present, read_bounded, read_recorded,
-    recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded, InstalledPackage, PackagePartInfo,
-    PluginKey, Recorded, RECORDED_MUTEX,
+    app_folder, app_versions, asset_installed_libraries, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present,
+    read_bounded, read_recorded, recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded,
+    InstalledPackage, PackagePartInfo, PluginKey, Recorded, RECORDED_MUTEX,
 };
 use super::packages_uninstall::{format_package4_error, looks_like_zip, open_package4, refuse, OpenedPackage4, Signer};
 use super::Session;
@@ -140,10 +141,27 @@ pub enum PackageJobError {
     Failed(String),
 }
 
+struct Staged4 {
+    package: Package4,
+    staged: StagedParts,
+    into: PathBuf,
+    optional: Vec<String>,
+}
+
+struct PackageWorkShared {
+    job: PackageJob,
+    unpacked: bool,
+    parts: Vec<Staged4>,
+    source: String,
+}
+
 struct PackageWork {
     id: u64,
     cancel: Arc<AtomicBool>,
-    job: Arc<Mutex<PackageJob>>,
+    shared: Arc<Mutex<PackageWorkShared>>,
+    accept_unsigned: bool,
+    consent: BTreeMap<String, AppConsent>,
+    replace: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -152,6 +170,11 @@ impl Drop for PackageWork {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        if let Ok(mut shared) = self.shared.lock() {
+            for x in shared.parts.drain(..) {
+                let _ = fs::remove_dir_all(&x.into);
+            }
         }
     }
 }
@@ -1220,6 +1243,352 @@ fn extract_trust_keys(all: &[super::trust::TrustedKey]) -> (Vec<String>, Vec<Str
         }
     }
     (trusted, revoked)
+}
+
+fn downloads_dir() -> Result<PathBuf, String> {
+    Ok(data_home()?.join(".download"))
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// `blobBytes` (`packages.cpp:221`): a blob whole, read in place from a folder or fetched and
+/// checked against its SHA-256 and size.
+fn blob_bytes(from: &mut dyn repository::Source, sha256: &str, size: u64, what: &str) -> Result<Vec<u8>, String> {
+    let rel = repository::blob_path(sha256);
+    let local = from.local(&rel)?;
+    let _gone;
+    let file = if local.as_os_str().is_empty() {
+        let partial = data_home()?.join(format!(".install-{sha256}.partial"));
+        from.fetch(sha256, size, &partial)?;
+        _gone = RemoveOnDrop(Some(partial.clone()));
+        partial
+    } else {
+        _gone = RemoveOnDrop(None);
+        let ok = fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == size)
+            && oscairn_package::write::sha256_file(&local).is_ok_and(|h| h == sha256);
+        if !ok {
+            return Err(format!("refused: the package file for {what} is missing, or not the one the index names (changed or damaged): {rel}"));
+        }
+        local
+    };
+    let bytes = fs::read(&file).map_err(|_| format!("refused: the package file for {what} changed as it was read"))?;
+    if bytes.len() as u64 != size || oscairn_package::sha256(&bytes) != sha256 {
+        return Err(format!("refused: the package file for {what} changed as it was read"));
+    }
+    Ok(bytes)
+}
+
+/// `restore4` (`packages.cpp:284`): fetch (or read in place from a folder) and stage a format 4
+/// release, skipping already-held parts and older asset libraries.
+fn restore4(
+    from: &mut dyn repository::Source,
+    package: &repository::Package,
+    pick: &repository::Version,
+    into: &Path,
+    optional: &[String],
+    mut skip: Vec<SkipPart>,
+    asset_versions: &BTreeMap<String, String>,
+) -> Result<Package4, String> {
+    let what = format!("{} {}", package.id, pick.version);
+    if pick.manifest_size > MAX_MANIFEST_BYTES || pick.signature_size > 4096 {
+        return Err(format!("refused: the package file for {what} is too large"));
+    }
+    let manifest_bytes = blob_bytes(from, &pick.manifest_sha256, pick.manifest_size, &what)?;
+    let signature_bytes = blob_bytes(from, &pick.signature_sha256, pick.signature_size, &what)?;
+    let sig_ok = json::preflight(&signature_bytes, 2).is_none()
+        && json::parse(&signature_bytes)
+            .and_then(|doc| signing::signature_from(&doc).ok())
+            .is_some_and(|s| !s.key.is_empty() && key_id(&s.key) == package.publisher_key && verify(&s, &signing::archive_message(&manifest_bytes)));
+    if !sig_ok {
+        return Err(format!("refused: {what} is not signed by its publisher's key {}", package.publisher_key));
+    }
+    let cache = downloads_dir()?;
+    let box_dir = cache.join(format!("manifest-{}", pick.manifest_sha256));
+    fs::create_dir_all(box_dir.join("blobs")).map_err(|e| format!("{}: {e}", box_dir.display()))?;
+    write_atomically_bytes(&box_dir.join("library.json"), &manifest_bytes)?;
+    write_atomically_bytes(&box_dir.join("library.sig"), &signature_bytes)?;
+
+    let Some(OpenedPackage4 { manifest, .. }) = open_package4(&box_dir)? else {
+        return Err(format!("refused: {what} is not a package with parts, though its index says so"));
+    };
+    let mut container = Container::open(&box_dir).map_err(format_package4_error)?.with_store(cache.clone());
+    let local_manifest = from.local(&repository::blob_path(&pick.manifest_sha256))?;
+    if !local_manifest.as_os_str().is_empty() {
+        // <root>/blobs/<ab>/<sha256>
+        if let Some(root) = local_manifest.parent().and_then(Path::parent).and_then(Path::parent) {
+            container = container.with_tree(root.to_path_buf());
+        }
+    }
+    // An asset library newer here than the one it carries stays (RFC 0050, decision 7): that part is not fetched.
+    for q in &manifest.parts {
+        if q.kind == Kind::Assets {
+            if let Some(a) = asset_versions.get(&q.id) {
+                if repository::older(&q.version, a) {
+                    skip.push(SkipPart {
+                        kind: q.kind,
+                        id: q.id.clone(),
+                        version: q.version.clone(),
+                        platform: q.platform.clone(),
+                        listing: q.listing.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let this_platform = platform();
+    let selection = Selection {
+        platform: Some(this_platform.clone()),
+        optional: optional.to_vec(),
+        skip: skip.clone(),
+        room: None,
+    };
+    for round in 0u8.. {
+        let missing = pkg_read::missing(&container, &selection).map_err(format_package4_error)?;
+        if missing.is_empty() {
+            break;
+        }
+        if round == 2 {
+            return Err(format!("refused: the repository does not hold every file of {what}"));
+        }
+        if round == 1 {
+            // Room for what is fetched and, beside it, what is staged from it (RFC 0050's free space check).
+            let mut bytes: u64 = 0;
+            for (_, sz) in &missing {
+                bytes = bytes.saturating_add(*sz);
+            }
+            for q in &manifest.parts {
+                let wanted = match q.kind {
+                    Kind::Build | Kind::App => q.platform == this_platform,
+                    _ => !q.optional || optional.iter().any(|o| o == &q.id),
+                };
+                if !skip.iter().any(|h| h.matches(q)) && wanted {
+                    bytes = bytes.saturating_add(q.installed);
+                }
+            }
+            if let Some(avail) = oscairn_package::space::available(&cache) {
+                if avail < bytes {
+                    return Err(format!(
+                        "not a usable Oscairn package: there is not room for it on this device: it needs {} MiB",
+                        bytes >> 20
+                    ));
+                }
+            }
+        }
+        for (sha, sz) in missing {
+            let partial = cache.join(format!("{sha}.partial"));
+            from.fetch(&sha, sz, &partial)?;
+            fs::rename(&partial, cache.join(&sha)).map_err(|e| format!("{}: {e}", cache.join(&sha).display()))?;
+        }
+    }
+    if let Some(parent) = into.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let pkg = pkg_read::read(&container, into, &selection).map_err(format_package4_error)?;
+    let keep = data_home()?.join("Parts");
+    for (part, state) in pkg.manifest.parts.iter().zip(&pkg.parts) {
+        if matches!(state, PartState::Read { .. }) {
+            let bytes = container.blob_bytes(&part.listing, part.listing_size).map_err(format_package4_error)?;
+            fs::create_dir_all(&keep).map_err(|e| format!("{}: {e}", keep.display()))?;
+            write_atomically_bytes(&keep.join(format!("{}.json", part.listing)), &bytes)?;
+        }
+    }
+    Ok(pkg)
+}
+
+fn newest_version<'a>(
+    package: &'a repository::Package,
+    least: &str,
+    lists: &Lists,
+    this_platform: &str,
+) -> Option<&'a repository::Version> {
+    let pub_keys = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
+    let mut pick: Option<&repository::Version> = None;
+    for v in &package.versions {
+        if v.yanked.is_empty()
+            && (v.channel.is_empty() || v.channel == "stable")
+            && repository::incompatible(v, OSCAIRN_VERSION, this_platform).is_empty()
+            && packages::withdrawal(lists, &package.id, &v.version, &pub_keys, &[]).reason.is_empty()
+            && (least.is_empty() || !repository::older(&v.version, least))
+            && pick.is_none_or(|cur| repository::older(&cur.version, &v.version))
+        {
+            pick = Some(v);
+        }
+    }
+    pick
+}
+
+struct Fetched4 {
+    package: Package4,
+    into: PathBuf,
+    optional: Vec<String>,
+}
+
+struct ResolveCtx<'a> {
+    from: &'a mut dyn repository::Source,
+    index: &'a repository::Index,
+    lists: &'a Lists,
+    called: &'a str,
+    this_platform: &'a str,
+    have: &'a [InstalledPackage],
+    held: &'a [SkipPart],
+    asset_versions: &'a BTreeMap<String, String>,
+    fetched: Vec<Option<Fetched4>>,
+    staging_dirs: Vec<PathBuf>,
+    order: Vec<usize>,
+    chain: Vec<String>,
+    planned: BTreeSet<String>,
+}
+
+impl ResolveCtx<'_> {
+    fn fetch(&mut self, p: &repository::Package, v: &repository::Version, named: Option<&[String]>) -> Result<usize, String> {
+        let picked: Vec<String> = match named {
+            Some(list) => list.to_vec(),
+            None => {
+                let there = self.have.iter().find(|x| x.id == p.id && x.kind == "package");
+                v.parts
+                    .iter()
+                    .filter(|q| q.role == "optional" && there.is_none_or(|t| t.parts.iter().any(|h| h.id == q.id)))
+                    .map(|q| q.id.clone())
+                    .collect()
+            }
+        };
+        let into = staging_folder("install")?;
+        self.staging_dirs.push(into.clone());
+        let got = restore4(self.from, p, v, &into, &picked, self.held.to_vec(), self.asset_versions)?;
+        if got.manifest_sha256 != v.manifest_sha256 || got.manifest.id != p.id || got.manifest.release != v.version {
+            return Err(format!("refused: the package file for {} {} is not the release the index names", p.id, v.version));
+        }
+        let mut signers = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
+        let mut builds = Vec::new();
+        for q in &got.manifest.parts {
+            for b in &q.builds {
+                if q.platform == self.this_platform {
+                    builds.push(b.sha256.clone());
+                }
+                for s in &b.signatures {
+                    signers.push(key_id(&s.key));
+                }
+            }
+        }
+        let w = packages::withdrawal(self.lists, &p.id, &v.version, &signers, &builds);
+        if !w.reason.is_empty() {
+            return Err(refuse(packages::withdrawn_saying(&p.id, &v.version, &w)));
+        }
+        let idx = self.fetched.len();
+        self.fetched.push(Some(Fetched4 { package: got, into, optional: picked }));
+        Ok(idx)
+    }
+
+    fn visit(&mut self, at: usize) -> Result<(), String> {
+        const DEEPEST: usize = 16;
+        let needs: Vec<(String, String, bool)> = {
+            let Some(Some(entry)) = self.fetched.get(at) else {
+                return Err("internal error: missing staged dependency".to_owned());
+            };
+            let got = &entry.package;
+            let mut list = Vec::new();
+            for d in &got.manifest.dependencies {
+                list.push((d.id.clone(), d.version.clone(), false));
+            }
+            for q in &got.manifest.plugins {
+                for d in &q.assets {
+                    let carried = got
+                        .manifest
+                        .parts
+                        .iter()
+                        .any(|part| part.kind == Kind::Assets && part.id == d.id && !repository::older(&part.version, &d.version));
+                    if !carried {
+                        list.push((d.id.clone(), d.version.clone(), true));
+                    }
+                }
+            }
+            list
+        };
+        for (d_id, d_ver, asset) in needs {
+            if asset {
+                if self.asset_versions.get(&d_id).is_some_and(|a| !repository::older(a, &d_ver)) {
+                    continue;
+                }
+            } else if self.have.iter().any(|h| h.id == d_id && (h.version.is_empty() || !repository::older(&h.version, &d_ver))) {
+                continue;
+            }
+            if self.chain.iter().any(|c| c == &d_id) {
+                let mut cycle = self.chain.clone();
+                cycle.push(d_id);
+                return Err(format!("refused: a cycle of package dependencies: {}", cycle.join(" -> ")));
+            }
+            if self.planned.contains(&d_id) {
+                continue;
+            }
+            if self.chain.len() >= DEEPEST {
+                return Err(format!(
+                    "refused: package dependencies nested deeper than {DEEPEST}: {} -> {d_id}",
+                    self.chain.join(" -> ")
+                ));
+            }
+            let mut found: Option<(&repository::Package, &repository::Version)> = None;
+            for p in &self.index.packages {
+                let v = if asset {
+                    let mut best: Option<&repository::Version> = None;
+                    for c in &p.versions {
+                        let has_asset = c
+                            .parts
+                            .iter()
+                            .any(|q| q.kind == "assets" && q.id == d_id && !repository::older(&q.version, &d_ver));
+                        if has_asset
+                            && c.yanked.is_empty()
+                            && (c.channel.is_empty() || c.channel == "stable")
+                            && best.is_none_or(|cur| repository::older(&cur.version, &c.version))
+                        {
+                            best = Some(c);
+                        }
+                    }
+                    best
+                } else if p.id == d_id {
+                    newest_version(p, &d_ver, self.lists, self.this_platform)
+                } else {
+                    continue;
+                };
+                if let Some(rel) = v {
+                    found = Some((p, rel));
+                    break;
+                }
+            }
+            let Some((dependency, release)) = found else {
+                let kind = if asset { "asset library " } else { "package " };
+                return Err(format!(
+                    "{} needs the {kind}{d_id} {d_ver} or later, which {} does not have",
+                    self.chain.join(" -> "),
+                    self.called
+                ));
+            };
+            if self.planned.contains(&dependency.id) {
+                continue;
+            }
+            let next = self.fetch(dependency, release, None)?;
+            self.planned.insert(dependency.id.clone());
+            self.planned.insert(d_id.clone());
+            self.chain.push(d_id);
+            self.visit(next)?;
+            self.chain.pop();
+        }
+        self.order.push(at);
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        for dir in self.staging_dirs.drain(..) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn open_source(source: &str, cancel: Arc<AtomicBool>) -> Result<Box<dyn repository::Source>, String> {
@@ -2404,10 +2773,15 @@ impl Session {
         self.packages_install.package_jobs += 1;
         let id = self.packages_install.package_jobs;
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Arc::new(Mutex::new(PackageJob { id, state: "running".to_owned(), ..PackageJob::default() }));
+        let shared = Arc::new(Mutex::new(PackageWorkShared {
+            job: PackageJob { id, state: "running".to_owned(), ..PackageJob::default() },
+            unpacked: false,
+            parts: Vec::new(),
+            source: String::new(),
+        }));
         let source_owned = source.to_owned();
         let cancel_bg = Arc::clone(&cancel);
-        let job_bg = Arc::clone(&job);
+        let shared_bg = Arc::clone(&shared);
 
         // Drop the previous completed job (joins its thread) before starting the next.
         self.packages_install.package_work = None;
@@ -2518,20 +2892,346 @@ impl Session {
                 }
             }
             out.id = id;
-            if let Ok(mut guard) = job_bg.lock() {
-                *guard = out;
+            if let Ok(mut guard) = shared_bg.lock() {
+                guard.job = out;
             }
         });
-        self.packages_install.package_work = Some(PackageWork { id, cancel, job, thread: Some(handle) });
+        self.packages_install.package_work = Some(PackageWork {
+            id,
+            cancel,
+            shared,
+            accept_unsigned: false,
+            consent: BTreeMap::new(),
+            replace: false,
+            thread: Some(handle),
+        });
         Ok(id)
+    }
+
+    /// `Session::installFromRepository` (`packages.cpp:498`).
+    pub fn install_from_repository(
+        &mut self,
+        source: &str,
+        id: &str,
+        version: &str,
+        accept_unsigned: bool,
+        replace: bool,
+        optional: Option<&[String]>,
+    ) -> Result<u64, PackageJobError> {
+        if let Some(prev_id) = self.packages_install.package_work.as_ref().map(|w| w.id) {
+            if self.package_job(prev_id).is_ok_and(|j| j.state == "running") {
+                return Err(PackageJobError::Busy("a package job is running; wait for it to finish".to_owned()));
+            }
+        }
+        if id.is_empty() {
+            return Err(PackageJobError::Invalid("which package?".to_owned()));
+        }
+        let all_keys = self.trusted_keys().map_err(|e| match e {
+            super::trust::TrustError::Invalid(m) => PackageJobError::Invalid(m),
+            super::trust::TrustError::Failed(m) => PackageJobError::Failed(m),
+        })?;
+        let (trusted, revoked) = extract_trust_keys(&all_keys);
+        let home = data_home().map_err(PackageJobError::Failed)?;
+        remove_stale_staging(&home);
+        let have = self.installed_packages().map_err(PackageJobError::Failed)?;
+        let ships = self.shipped_repositories();
+        let known = self.repositories().map_err(|e| PackageJobError::Failed(e.to_string()))?;
+        let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
+        let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
+        let held = self.held_listings().map_err(PackageJobError::Failed)?;
+        let assets_root = home.join("assets");
+        let mut asset_versions = BTreeMap::new();
+        for a in asset_installed_libraries(&assets_root) {
+            let v = asset_library_version(&assets_root, &a);
+            if !v.is_empty() {
+                asset_versions.insert(a, v);
+            }
+        }
+        let kept_dir = home.join("Repositories");
+        let consent = self.packages_install.app_consent.clone();
+
+        self.packages_install.package_jobs += 1;
+        let job_id = self.packages_install.package_jobs;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(PackageWorkShared {
+            job: PackageJob { id: job_id, state: "running".to_owned(), ..PackageJob::default() },
+            unpacked: false,
+            parts: Vec::new(),
+            source: packages::address_of(source),
+        }));
+        let source_owned = source.to_owned();
+        let id_owned = id.to_owned();
+        let version_owned = version.to_owned();
+        let optional_owned = optional.map(<[String]>::to_vec);
+        let cancel_bg = Arc::clone(&cancel);
+        let shared_bg = Arc::clone(&shared);
+
+        self.packages_install.package_work = None;
+        let handle = thread::spawn(move || {
+            let mut root_key = String::new();
+            let mut chosen = String::new();
+            let mut repository_id = String::new();
+            let mut name = String::new();
+            let mut claimed = String::new();
+            let mut serial = 0u64;
+            let this_platform = platform();
+
+            let outcome: Result<Vec<Staged4>, String> = (|| {
+                let mut from = open_source(&source_owned, cancel_bg)?;
+                let mut seen = Seen::default();
+                let open_res = repository::open(&mut *from, &trusted, &revoked, &mut seen, Some(&kept_dir), &expected);
+                root_key = seen.root_key;
+                claimed = seen.name;
+                let index = open_res?;
+                packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
+                packages::keep_revocations(&index)?;
+                repository_id = index.repository.clone();
+                serial = index.serial;
+                if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {
+                    name = r.name.clone();
+                }
+                let called = if name.is_empty() { packages::address_of(&source_owned) } else { name.clone() };
+                let official_key = packages::official().key;
+                let lists = Lists {
+                    own: vec![index.revoked.clone()],
+                    official: if index.root_key == official_key {
+                        Vec::new()
+                    } else {
+                        packages::kept_revocations(&official_key)?
+                    },
+                    own_name: called.clone(),
+                    official_name,
+                };
+                let Some(package) = index.packages.iter().find(|p| p.id == id_owned) else {
+                    return Err(format!("no package {id_owned} in {called}"));
+                };
+                let mut pick = if version_owned.is_empty() {
+                    newest_version(package, "", &lists, &this_platform)
+                } else {
+                    package.versions.iter().find(|v| v.version == version_owned)
+                };
+                if pick.is_none() && version_owned.is_empty() {
+                    for v in &package.versions {
+                        if pick.is_none_or(|cur| repository::older(&cur.version, &v.version)) {
+                            pick = Some(v);
+                        }
+                    }
+                }
+                let Some(pick) = pick else {
+                    return Err(if version_owned.is_empty() {
+                        format!("no version of {id_owned} to install")
+                    } else {
+                        format!("no version {version_owned} of {id_owned}")
+                    });
+                };
+                let pub_keys = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
+                let w = packages::withdrawal(&lists, &id_owned, &pick.version, &pub_keys, &[]);
+                if !w.reason.is_empty() {
+                    return Err(refuse(packages::withdrawn_saying(&id_owned, &pick.version, &w)));
+                }
+                let why = repository::incompatible(pick, OSCAIRN_VERSION, &this_platform);
+                if !why.is_empty() {
+                    return Err(format!("{id_owned} {} cannot be installed here: {why}", pick.version));
+                }
+                chosen = pick.version.clone();
+                if index.format != 2 {
+                    // shortcut: legacy format 3 repository install (package.cpp's readPackage) is not ported to Rust yet.
+                    return Err("not a usable Oscairn archive: format 3 archives are not supported by the Rust session yet".to_owned());
+                }
+                let mut ctx = ResolveCtx {
+                    from: &mut *from,
+                    index: &index,
+                    lists: &lists,
+                    called: &called,
+                    this_platform: &this_platform,
+                    have: &have,
+                    held: &held,
+                    asset_versions: &asset_versions,
+                    fetched: Vec::new(),
+                    staging_dirs: Vec::new(),
+                    order: Vec::new(),
+                    chain: vec![id_owned.clone()],
+                    planned: BTreeSet::from([id_owned.clone()]),
+                };
+                let res = (|| -> Result<Vec<Staged4>, String> {
+                    ctx.fetch(package, pick, optional_owned.as_deref())?;
+                    ctx.visit(0)?;
+                    let mut ordered = Vec::with_capacity(ctx.order.len());
+                    for at in ctx.order.clone() {
+                        let Some(entry) = ctx.fetched.get_mut(at).and_then(Option::take) else {
+                            return Err("internal error: missing fetched package".to_owned());
+                        };
+                        let staged = stage_parts(&entry.package, &entry.into, true)?;
+                        ordered.push(Staged4 { package: entry.package, staged, into: entry.into, optional: entry.optional });
+                    }
+                    Ok(ordered)
+                })();
+                if res.is_err() {
+                    ctx.cleanup();
+                }
+                res
+            })();
+
+            let mut guard = shared_bg.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A folder holding a copy of a repository this device ships (a USB drive, or the packages
+            // that come with the app) is recorded as that repository, where updates come from.
+            if !packages::web(&source_owned) && !root_key.is_empty() {
+                for s in &ships {
+                    if s.key == root_key {
+                        guard.source = s.address.clone();
+                    }
+                }
+            }
+            guard.job.root_key = root_key;
+            guard.job.repository = repository_id;
+            guard.job.name = name;
+            guard.job.claimed_name = claimed;
+            guard.job.serial = serial;
+            guard.job.package = id_owned;
+            guard.job.version = chosen;
+            match outcome {
+                Ok(ordered) => {
+                    guard.parts = ordered;
+                    guard.unpacked = true;
+                }
+                Err(error) => {
+                    guard.job.state = "failed".to_owned();
+                    guard.job.error = error;
+                }
+            }
+        });
+        self.packages_install.package_work = Some(PackageWork {
+            id: job_id,
+            cancel,
+            shared,
+            accept_unsigned,
+            consent,
+            replace,
+            thread: Some(handle),
+        });
+        Ok(job_id)
+    }
+
+    /// `Session::addPackagePart` (`packages.cpp:693`).
+    pub fn add_package_part(&mut self, id: &str, part: &str) -> Result<u64, PackageJobError> {
+        let all = self.installed_packages().map_err(PackageJobError::Failed)?;
+        let Some(p) = all.iter().find(|x| x.id == id && x.kind == "package") else {
+            return Err(PackageJobError::Invalid(format!("no package {id} with parts is installed")));
+        };
+        if p.repository.is_empty() {
+            return Err(PackageJobError::Invalid(format!(
+                "{id} was installed from a file: install that file again with {part} chosen"
+            )));
+        }
+        let mut optional = vec![part.to_owned()];
+        for q in &p.parts {
+            if q.role == "optional" && q.id != part {
+                optional.push(q.id.clone());
+            }
+        }
+        self.install_from_repository(&p.repository, id, &p.version, false, false, Some(&optional))
     }
 
     /// `Session::packageJob` (`packages.cpp:750`).
     pub fn package_job(&mut self, id: u64) -> Result<PackageJob, String> {
-        let Some(work) = self.packages_install.package_work.as_ref().filter(|w| w.id == id) else {
+        let Some(work) = self.packages_install.package_work.as_mut().filter(|w| w.id == id) else {
             return Err(format!("no package job {id}"));
         };
-        let guard = work.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.clone())
+        let unpacked = {
+            let mut guard = work.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was = guard.unpacked;
+            guard.unpacked = false;
+            was
+        };
+        if unpacked {
+            if let Some(handle) = work.thread.take() {
+                let _ = handle.join();
+            }
+            let shared = Arc::clone(&work.shared);
+            let accept_unsigned = work.accept_unsigned;
+            let replace = work.replace;
+            let consent = work.consent.clone();
+            let (parts, source) = {
+                let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (std::mem::take(&mut guard.parts), guard.source.clone())
+            };
+            let mut done = PackageJob { state: "done".to_owned(), ..PackageJob::default() };
+            let record_err = |done: &mut PackageJob, err: InstallError| {
+                done.state = "failed".to_owned();
+                match err {
+                    InstallError::CodeRefused(e) => {
+                        done.error = e.message;
+                        done.reason = e.reason;
+                        done.installed.code = e.code;
+                    }
+                    InstallError::Invalid(m) | InstallError::Failed(m) => {
+                        done.error = m;
+                    }
+                }
+            };
+            if let Some(top) = parts.last() {
+                // Packages with parts (RFC 0050): the package's code judged before anything goes in,
+                // then each package it needs, then the package.
+                if let Err(err) = self.install_staged_parts(
+                    &top.package,
+                    &top.staged,
+                    true,
+                    &[],
+                    &top.optional,
+                    accept_unsigned,
+                    true,
+                    replace,
+                    None,
+                    &consent,
+                ) {
+                    record_err(&mut done, err);
+                }
+                let total = parts.len();
+                for (idx, x) in parts.into_iter().enumerate() {
+                    let dependency = idx + 1 != total;
+                    if done.state != "failed" {
+                        match self.install_staged_parts(
+                            &x.package,
+                            &x.staged,
+                            true,
+                            &[],
+                            &x.optional,
+                            accept_unsigned,
+                            false,
+                            replace && !dependency,
+                            Some(&source),
+                            &consent,
+                        ) {
+                            Ok(installed) => {
+                                if dependency {
+                                    done.installed
+                                        .dependencies
+                                        .push((x.package.manifest.id.clone(), x.package.manifest.release.clone()));
+                                }
+                                done.installed.added = done.installed.added.saturating_add(installed.added);
+                                done.installed.skipped = done.installed.skipped.saturating_add(installed.skipped);
+                                done.installed.notes.extend(installed.notes);
+                                done.installed.code.extend(installed.code);
+                            }
+                            Err(err) => record_err(&mut done, err),
+                        }
+                    }
+                    let _ = fs::remove_dir_all(&x.into);
+                }
+                if done.state == "done" {
+                    if let Ok(dl) = downloads_dir() {
+                        let _ = fs::remove_dir_all(dl);
+                    }
+                }
+            }
+            let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.job.state = done.state;
+            guard.job.error = done.error;
+            guard.job.reason = done.reason;
+            guard.job.installed = done.installed;
+            return Ok(guard.job.clone());
+        }
+        let guard = work.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.job.clone())
     }
 }

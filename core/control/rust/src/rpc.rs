@@ -762,6 +762,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "library.install" => packages_install::library_install(session, p),
         "library.uninstall" => packages_uninstall::library_uninstall(session, p),
         "packages.list" => packages_install::packages_list(session, p),
+        "packages.install" => packages_install::packages_install(session, p),
+        "packages.addPart" => packages_install::packages_add_part(session, p),
         "packages.job" => packages_install::packages_job(session, p),
         "packages.removePart" => packages_uninstall::remove_part(session, p),
         "packages.uninstall" => packages_uninstall::uninstall(session, p),

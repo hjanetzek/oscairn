@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! library.install, packages.list and packages.job, matching core/control/src/json_rpc.cpp.
+//! library.install, packages.list, packages.install, packages.addPart and packages.job,
+//! matching core/control/src/json_rpc.cpp.
 
 use super::packages_read::{parts_json, withdrawn_json};
 use super::packages_uninstall::signer_json;
@@ -87,18 +88,51 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
     }
 }
 
-pub(super) fn packages_list(session: &mut Session, p: &Value) -> Result<String> {
-    fields(p, &["source"])?;
-    let source = string(p.member("source"))?;
-    session.confirm_apps(BTreeMap::new());
-    let result = session.list_repository(source);
-    session.confirm_apps(BTreeMap::new());
+fn map_job_result(result: std::result::Result<u64, PackageJobError>) -> Result<String> {
     match result {
         Ok(job) => Ok(format!(r#"{{"job":{job}}}"#)),
         Err(PackageJobError::Invalid(m)) => Err(Failure::new(-32602, m)),
         Err(PackageJobError::Busy(m)) => Err(Failure::with_data(-32007, m, r#"{"reason":"busy"}"#)),
         Err(PackageJobError::Failed(m)) => Err(Failure::new(-32005, m)),
     }
+}
+
+pub(super) fn packages_list(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["source"])?;
+    let source = string(p.member("source"))?;
+    session.confirm_apps(BTreeMap::new());
+    let result = session.list_repository(source);
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
+}
+
+pub(super) fn packages_install(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace", "optional", "grant"])?;
+    let source = string(p.member("source"))?;
+    let grant = grant_of(p)?;
+    let id = string(p.member("id"))?;
+    let version = match p.member("version") {
+        Some(v) => string(Some(v))?,
+        None => "",
+    };
+    let accept_unsigned = p.member("acceptUnsignedCode").is_some() && boolean(p.member("acceptUnsignedCode"))?;
+    let replace = p.member("replace").is_some() && boolean(p.member("replace"))?;
+    let optional = optional_of(p)?;
+    session.confirm_apps(grant);
+    let result = session.install_from_repository(source, id, version, accept_unsigned, replace, optional.as_deref());
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
+}
+
+pub(super) fn packages_add_part(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["id", "part", "grant"])?;
+    let id = string(p.member("id"))?;
+    let part = string(p.member("part"))?;
+    let grant = grant_of(p)?;
+    session.confirm_apps(grant);
+    let result = session.add_package_part(id, part);
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
 }
 
 pub(super) fn packages_job(session: &mut Session, p: &Value) -> Result<String> {

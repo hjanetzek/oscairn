@@ -648,7 +648,7 @@ pub(super) fn asset_library_root(assets: &Path, id: &str) -> Option<PathBuf> {
     Some(asset_libraries_dir(assets).join(id).join(version))
 }
 
-fn asset_installed_libraries(assets: &Path) -> Vec<String> {
+pub(super) fn asset_installed_libraries(assets: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir(asset_libraries_dir(assets)) else { return out };
     for entry in dir.flatten() {
