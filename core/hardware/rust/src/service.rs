@@ -6,7 +6,6 @@
 
 use crate::capabilities::{Accelerator, Capabilities, Evidence};
 use std::cell::UnsafeCell;
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -869,8 +868,8 @@ pub fn current() -> &'static Service {
     if s.is_null() {
         CPU.get_or_init(|| Service::new(Capabilities::default(), Vec::new(), 0))
     } else {
-        // SAFETY: `set_current` only stores a shared reference that lives for 'static, and clears it
-        // to null when no longer current.
+        // SAFETY: `set_current` stores a pointer whose pointee the caller keeps alive until it is
+        // cleared (the same contract as the C++ `current()`/`setCurrent(Service*)`).
         unsafe { &*s }
     }
 }
@@ -886,14 +885,3 @@ pub fn set_current(service: *const Service) {
 pub fn set_current_ref(service: Option<&Service>) {
     set_current(service.map_or(std::ptr::null(), |s| s as *const Service));
 }
-
-/// A raw-pointer owner identity, for callers bridging the C ABI.
-pub fn owner_of<T>(ptr: *const T) -> usize {
-    ptr as usize
-}
-
-/// The C ABI's null pointer, as an optional owner address.
-pub const NULL_OWNER: usize = 0;
-
-#[allow(dead_code)]
-fn _assert_owner_size(_: *const c_void) {}
