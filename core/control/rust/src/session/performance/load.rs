@@ -49,7 +49,7 @@ pub(in crate::session) struct Loaded {
 /// An instance another Performance may take over (Session::Free): kept warm (node 0), or the playing one's.
 pub(in crate::session) struct Free {
     node: u32,
-    host: Option<Arc<Host>>,
+    pub(in crate::session) host: Option<Arc<Host>>,
     loaded: Loaded,
     keep: bool,
 }

@@ -19,6 +19,7 @@ mod assignments;
 mod controllers;
 mod controls;
 mod library;
+mod packages_read;
 mod recording;
 mod repositories;
 mod scenes;
@@ -746,6 +747,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.reload_performance().map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"reloaded":true}"#.to_owned())
         }
+        "library.save" => packages_read::library_save(session, p),
+        "library.load" => packages_read::library_load(session, p),
+        "packages.installed" => packages_read::installed(session, p),
+        "packages.removal" => packages_read::removal(session, p),
+        "packages.preinstalled" => packages_read::preinstalled(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
