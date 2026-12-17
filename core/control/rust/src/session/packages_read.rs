@@ -36,6 +36,7 @@ pub struct PackagePartInfo {
     pub size: u64,
     pub installed: u64,
     pub here: bool,
+    pub status: String,
 }
 
 /// An installed package (`Control::InstalledPackage`).
@@ -263,6 +264,34 @@ fn app_folder(id: &str, version: &str) -> Result<PathBuf, String> {
     Ok(data_home()?.join("Apps").join(format!("{id}@{version}")))
 }
 
+/// `appRecord(id, version).status` (`performance.cpp`): `"trusted"`, `"unknown"`, or `"unsigned"`,
+/// empty when absent, invalid, or the record is unreadable.
+fn app_record_status(id: &str, version: &str) -> String {
+    let parse = || -> Result<String, String> {
+        let bytes = read_bounded(&app_folder(id, version)?.join("installed.json"), 64 * 1024)?;
+        let doc = json::parse(&bytes).ok_or_else(|| "invalid JSON".to_owned())?;
+        let _ = text(Some(field(Some(&doc), "listing")?))?;
+        let _ = text(Some(field(Some(&doc), "name")?))?;
+        let _ = number(Some(field(Some(&doc), "installed")?))?;
+        let _ = text(Some(field(Some(&doc), "key")?))?;
+        let mut status = String::new();
+        if let Some(s) = doc.member("status") {
+            let v = text(Some(s))?;
+            if matches!(v.as_str(), "trusted" | "unknown" | "unsigned") {
+                status = v;
+            }
+        }
+        for k in array(Some(field(Some(&doc), "permissions")?), 64)? {
+            let _ = text(Some(k))?;
+        }
+        if let Some(c) = doc.member("confirmed") {
+            let _ = number(Some(c))?;
+        }
+        Ok(status)
+    };
+    parse().unwrap_or_default()
+}
+
 fn same_version(a: &str, b: &str) -> bool {
     !repository::older(a, b) && !repository::older(b, a)
 }
@@ -429,6 +458,7 @@ fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
                         size: 0,
                         installed,
                         here: true,
+                        status: String::new(),
                     });
                     let _listing = text(Some(field(Some(q), "listing")?))?;
                     if let Some(gv) = q.member("permissions") {
@@ -843,6 +873,13 @@ impl Session {
             } else if p.kind == "asset" {
                 if let Some(name) = asset_names.get(&p.id) {
                     p.name.clone_from(name);
+                }
+            }
+        }
+        for p in &mut out {
+            for q in &mut p.parts {
+                if q.kind == "app" {
+                    q.status = app_record_status(&q.id, &q.version);
                 }
             }
         }
