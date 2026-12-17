@@ -4054,7 +4054,24 @@ void Session::uninstallLibrary(const std::string& id,bool evenIfUsed) {
     auto& l=library();
     const auto all=l.installed();
     if(std::none_of(all.begin(),all.end(),[&](const auto& x){return x.id==id;}))bad("no such library installed");
-    if(!evenIfUsed)refuseDependents(*this,id,{},"library");
+    if(!evenIfUsed){
+        // Packages carrying this library (its own format 3 or 4 package, or a format 4 package holding it as a library part):
+        // refuse while any installed package declares a dependency on one of them. (Removing the library folder leaves any
+        // plugins a format 4 export also carried in place, so items using those plugins are not dependents of uninstallLibrary.)
+        std::vector<std::string> holders{id};
+        std::vector<Recorded> records;
+        {std::lock_guard lock(recordedMutex);records=readRecorded();}
+        for(const auto& r:records)if(r.package.kind=="package" && present(r,all,assets_) && r.package.id!=id &&
+            std::any_of(r.package.parts.begin(),r.package.parts.end(),[&](const auto& q){return q.kind=="library" && q.id==id;}))
+            holders.push_back(r.package.id);
+        for(const auto& h:holders){
+            std::string list;size_t n=0;
+            for(const auto& r:records)if(r.package.id!=h && present(r,all,assets_) &&
+                std::any_of(r.needs.begin(),r.needs.end(),[&](const auto& dep){return dep.first==h;}))
+                {list+=(list.empty()?"":", ")+r.package.id+(r.package.version.empty()?"":" "+r.package.version);++n;}
+            if(n)bad(h+" is needed by "+list+"; remove "+(n==1?"it":"them")+" first");
+        }
+    }
     fs::remove_all(l.libraries()/id); // readPackage: the ID is a plain name
     l.rescan();l.forgetOrphans();
     forgetRemoved();
