@@ -29,14 +29,14 @@ pub struct VersionClaim {
     pub key: String,
 }
 
-fn text(v: Option<&Value>) -> String {
+pub(crate) fn text(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     }
 }
 
-fn elements(v: Option<&Value>) -> &[Value] {
+pub(crate) fn elements(v: Option<&Value>) -> &[Value] {
     match v {
         Some(Value::Array(a)) => a,
         _ => &[],
@@ -44,11 +44,11 @@ fn elements(v: Option<&Value>) -> &[Value] {
 }
 
 /// state_files::read with versions.cpp's 4 MiB: a regular file whole.
-fn slurp(file: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn slurp(file: &Path) -> Result<Vec<u8>, String> {
     super::info::read_bounded(file, 4 * 1024 * 1024)
 }
 
-fn parse(s: &[u8]) -> Result<Value, String> {
+pub(crate) fn parse(s: &[u8]) -> Result<Value, String> {
     let not = || "its document is not valid JSON".to_owned();
     if json::preflight(s, 32).is_some() {
         return Err(not());
@@ -265,7 +265,7 @@ pub fn inside_data(folder: &Path) -> String {
 
 // ---- the moves' journals
 
-fn moves_folder() -> Result<PathBuf, String> {
+pub(crate) fn moves_folder() -> Result<PathBuf, String> {
     Ok(data_home()?.join("Moves"))
 }
 
@@ -301,7 +301,7 @@ impl MovesLock {
 
 /// std::filesystem::rename's filesystem_error, as the C++ library this platform builds with words it:
 /// libc++ (macOS) quotes the paths, libstdc++ does not.
-fn rename_error(from: &Path, to: &Path, e: &std::io::Error) -> String {
+pub(crate) fn rename_error(from: &Path, to: &Path, e: &std::io::Error) -> String {
     let text = e.to_string();
     let why = text.rsplit_once(" (os error ").map_or(text.as_str(), |(w, _)| w);
     if cfg!(target_os = "macos") {
@@ -311,7 +311,7 @@ fn rename_error(from: &Path, to: &Path, e: &std::io::Error) -> String {
     }
 }
 
-fn sync_path(p: &Path) {
+pub(crate) fn sync_path(p: &Path) {
     let _ = std::fs::File::open(p).and_then(|f| f.sync_all());
 }
 
@@ -326,7 +326,7 @@ fn write_durably(file: &Path, text: &str) -> Result<(), String> {
 }
 
 /// OSCAIRN_MOVE_CRASH_AT=N ends the process at the Nth journal step, OSCAIRN_MOVE_PAUSE_AT=N waits 4 s there (fault injection for tests).
-fn crash_point() {
+pub(crate) fn crash_point() {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::OnceLock;
     static AT: OnceLock<(i64, i64)> = OnceLock::new();
@@ -372,7 +372,7 @@ pub fn remove_move_dir(dir: &Path) {
     let _ = std::fs::remove_dir(dir); // fails, leaving it, while anything else is there
 }
 
-fn remove_all(p: &Path) {
+pub(crate) fn remove_all(p: &Path) {
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => {
             let _ = std::fs::remove_dir_all(p);
@@ -384,11 +384,11 @@ fn remove_all(p: &Path) {
     }
 }
 
-fn exists(p: &Path) -> bool {
+pub(crate) fn exists(p: &Path) -> bool {
     std::fs::metadata(p).is_ok()
 }
 
-fn rename_durably(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn rename_durably(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::rename(from, to).map_err(|e| rename_error(from, to, &e))?;
     let (a, b) = (to.parent().unwrap_or(Path::new("")), from.parent().unwrap_or(Path::new("")));
     sync_path(a);
@@ -420,12 +420,12 @@ pub struct Journal {
     pub undoing: Vec<String>,
 }
 
-fn journal_of(move_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn journal_of(move_id: &str) -> Result<PathBuf, String> {
     Ok(moves_folder()?.join(move_id).join("move.json"))
 }
 
 /// Where an item a journal names is: its path is relative to the data folder.
-fn place(relative: &str) -> Result<PathBuf, String> {
+pub(crate) fn place(relative: &str) -> Result<PathBuf, String> {
     Ok(data_home()?.join(relative))
 }
 

@@ -38,6 +38,7 @@ mod scenes;
 mod setlists;
 mod trust;
 mod undo;
+mod versions;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, Budget, Cost, Estimate, MemoryState, Released};
@@ -63,6 +64,7 @@ pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
+pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionMove, VersionScope, VersionUndone};
 
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]
@@ -449,6 +451,7 @@ pub struct Session {
     repositories: repositories::State,
     packages_install: packages_install::State,
     budget: budget::State,
+    versions: versions::State,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -656,10 +659,12 @@ impl Session {
             repositories: repositories::State::default(),
             packages_install: packages_install::State::default(),
             budget: budget::State::default(),
+            versions: versions::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
+        session.recover_version_moves();
         Ok(session)
     }
 
