@@ -75,6 +75,16 @@ impl Step {
     fn new(label: String, key: String) -> Step {
         Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new(), serial: 0 }
     }
+
+    pub(super) fn held_paths(&self, into: &mut BTreeSet<String>) {
+        for model in [&self.before, &self.after].into_iter().flatten() {
+            for (_, hosted) in model.nodes.values() {
+                if hosted.host.failure().is_empty() {
+                    into.insert(hosted.host.descriptor(|d| d.path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
 }
 
 /// A part's wires are rebuilt from the part, with new IDs; they are known by where they go.
@@ -472,7 +482,8 @@ impl Session {
         }
         self.patch_controls(&from.macros, &to.macros);
         if from.pads != to.pads {
-            self.pads = to.pads; // shortcut: no pads.play yet, so no held pads to forget (heldPads_)
+            self.pads = to.pads;
+            self.held_pads = [super::HeldPad::default(); super::PADS];
         }
         if from.master != to.master {
             (self.master_level, self.master_pan) = to.master;

@@ -2193,6 +2193,7 @@ impl Session {
         self.wires = std::mem::take(&mut p.wires);
         self.performance.leaving = leaving;
         (self.next_part, self.next_wire, self.pads) = (p.next_part, p.next_wire, p.pads);
+        self.held_pads = [super::super::HeldPad::default(); super::super::PADS];
         self.performance.edited.clear();
         self.pending.clear();
         self.command_count = 0;
