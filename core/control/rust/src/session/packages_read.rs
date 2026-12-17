@@ -269,15 +269,27 @@ pub(super) fn app_folder(id: &str, version: &str) -> Result<PathBuf, String> {
     Ok(data_home()?.join("Apps").join(format!("{id}@{version}")))
 }
 
-/// `appRecord(id, version).status` (`performance.cpp`): `"trusted"`, `"unknown"`, or `"unsigned"`,
-/// empty when absent, invalid, or the record is unreadable.
-fn app_record_status(id: &str, version: &str) -> String {
-    let parse = || -> Result<String, String> {
+/// Parsed `installed.json` for an installed app version (`performance.cpp`'s `appRecord`).
+pub(super) struct AppRecord {
+    pub(super) listing: String,
+    pub(super) name: String,
+    pub(super) installed: u64,
+    pub(super) status: String,
+    pub(super) permissions: Vec<String>,
+}
+
+/// `appRecord(id, version)` (`performance.cpp`): `None` when absent, invalid, or unreadable.
+pub(super) fn app_record(id: &str, version: &str) -> Option<AppRecord> {
+    let parse = || -> Result<AppRecord, String> {
         let bytes = read_bounded(&app_folder(id, version)?.join("installed.json"), 64 * 1024)?;
         let doc = json::parse(&bytes).ok_or_else(|| "invalid JSON".to_owned())?;
-        let _ = text(Some(field(Some(&doc), "listing")?))?;
-        let _ = text(Some(field(Some(&doc), "name")?))?;
-        let _ = number(Some(field(Some(&doc), "installed")?))?;
+        let listing = text(Some(field(Some(&doc), "listing")?))?;
+        let name = text(Some(field(Some(&doc), "name")?))?;
+        let installed_num = number(Some(field(Some(&doc), "installed")?))?;
+        if !(0.0..=9_007_199_254_740_992.0).contains(&installed_num) || installed_num.floor() != installed_num {
+            return Err("invalid installed timestamp".to_owned());
+        }
+        let installed = installed_num as u64;
         let _ = text(Some(field(Some(&doc), "key")?))?;
         let mut status = String::new();
         if let Some(s) = doc.member("status") {
@@ -286,15 +298,22 @@ fn app_record_status(id: &str, version: &str) -> String {
                 status = v;
             }
         }
+        let mut permissions = Vec::new();
         for k in array(Some(field(Some(&doc), "permissions")?), 64)? {
-            let _ = text(Some(k))?;
+            permissions.push(text(Some(k))?);
         }
         if let Some(c) = doc.member("confirmed") {
             let _ = number(Some(c))?;
         }
-        Ok(status)
+        Ok(AppRecord { listing, name, installed, status, permissions })
     };
-    parse().unwrap_or_default()
+    parse().ok()
+}
+
+/// `appRecord(id, version).status` (`performance.cpp`): `"trusted"`, `"unknown"`, or `"unsigned"`,
+/// empty when absent, invalid, or the record is unreadable.
+fn app_record_status(id: &str, version: &str) -> String {
+    app_record(id, version).map(|r| r.status).unwrap_or_default()
 }
 
 pub(super) fn same_version(a: &str, b: &str) -> bool {
