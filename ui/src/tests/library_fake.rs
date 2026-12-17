@@ -373,6 +373,11 @@ impl Library {
                 self.fields(p, &[], &[])?;
                 Ok(json!({"repositories": self.repos.iter().map(|(a, n, e)| json!({"address": a, "name": n, "key": "k", "id": "0123456789abcdef", "origin": "user", "enabled": e})).collect::<Vec<_>>()}))
             }
+            "packages.addPart" => {
+                self.fields(p, &["id", "part", "grant"], &["id", "part"])?;
+                self.jobs.push((json!({"method": method, "params": p}), 0));
+                Ok(json!({"job": self.jobs.len()}))
+            }
             "packages.list" | "packages.install" => {
                 let install = method == "packages.install";
                 if install {
@@ -417,8 +422,18 @@ impl Library {
                     }
                     return Ok(doc);
                 }
-                // An install.
+                // An install or optional-part add (packages.addPart resolves its repository from the installed record).
                 let id_wanted = params["id"].as_str().unwrap_or_default().to_string();
+                let source = if what["method"] == "packages.addPart" {
+                    self.installed_packages.iter().find(|x| x["id"] == id_wanted).and_then(|x| x["repository"].as_str()).unwrap_or_default().to_string()
+                } else {
+                    source
+                };
+                let listed = if what["method"] == "packages.addPart" {
+                    self.repo_packages.iter().find(|r| r.0 == source).map(|r| r.1.clone())
+                } else {
+                    listed
+                };
                 let package = listed.and_then(|l| l.ok()).and_then(|l| l.into_iter().find(|x| x["id"] == id_wanted));
                 let Some(package) = package else {
                     doc["state"] = json!("failed");

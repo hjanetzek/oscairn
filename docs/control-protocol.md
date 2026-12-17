@@ -1938,7 +1938,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   repository carrying them. `packages.list`'s versions gain `parts` (the assets and library parts, with
   `size`, without names or platforms; absent for a version 3 release). `packages.installed` lists such a
   package as `kind` `package` at its release, with the `parts` it holds (only such a package has `parts`); its parts are not rows of their own. `packages.json` is
-  then version 2. `packages.addPart` (`{id,part}`) adds an optional part to an installed package from the
+  then version 2. `packages.addPart` (`{id,part}` and optional `grant`, from the trusted client only, as for `packages.install`) adds an optional part to an installed package from the
   repository it came from, at its installed release, fetching only that part, and returns `{job}`
   (refused for a package installed from a file: install the file again with the part chosen).
   `packages.removePart` (`{id,part}`) removes an optional part alone: its library goes, the user's copies
@@ -1986,7 +1986,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
 
   What an app may do is the person's to confirm (#710). A first install of an app, and an update asking
   for a permission the newest version here was not granted, go in only when the install's `grant`
-  (`library.install` and `packages.install`: `{<app ID>: {version, key, permissions}}`) holds every
+  (`library.install`, `packages.install` and `packages.addPart`: `{<app ID>: {version, key, permissions}}`) holds every
   permission the app asks for, given for that app's version and signing key as the refusal showed them
   (`version`, and `publicKey`, empty when unsigned): a yes for one version or key installs no other;
   otherwise the install is refused, nothing installed: "the app <name> <version> waits for

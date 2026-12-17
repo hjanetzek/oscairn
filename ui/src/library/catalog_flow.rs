@@ -44,6 +44,17 @@ pub struct Ctx {
     pub grant: Value,
 }
 
+/// An optional-part install on its way (`packages.addPart`, RFC 0050 / #718): kept so the install prompt's answer
+/// can send it again with `grant` when adding the part needs to reinstall the package's app anew.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // RFC 0050's part-picker UI has not wired a button to add_package_part yet.
+pub struct AddPartCtx {
+    pub id: String,
+    pub part: String,
+    /// The person's yes to what its apps may do, from the install prompt (apps/prompt.rs): sent as `grant` unless null.
+    pub grant: Value,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Req {
     /// packages.installed, for the Catalog's marks.
@@ -58,6 +69,12 @@ pub enum Req {
     Install(Ctx),
     /// packages.job of the install.
     InstallPoll(Ctx, u64),
+    /// packages.addPart: the job (#718).
+    #[allow(dead_code)]
+    AddPart(AddPartCtx),
+    /// packages.job of adding an optional part (#718).
+    #[allow(dead_code)]
+    AddPartPoll(AddPartCtx, u64),
     /// trust.list, before keys are trusted: what to ask about and the keys.
     TrustList(Ctx, Vec<(String, String)>),
     /// trust.set of one key.
@@ -291,6 +308,14 @@ impl Screen {
                 Err(e) => self.say(e.message),
             },
             Req::InstallPoll(ctx, job) => return self.install_poll(ctx, job, result),
+            Req::AddPart(ctx) => match result {
+                Ok(r) => {
+                    let job = r["job"].as_u64().unwrap_or(0);
+                    self.push_after(Duration::from_millis(100), Request::Pkg(Req::AddPartPoll(ctx, job)), "packages.job", json!({"job": job}));
+                }
+                Err(e) => self.say(e.message),
+            },
+            Req::AddPartPoll(ctx, job) => return self.add_part_poll(ctx, job, result),
             Req::TrustList(ctx, keys) => self.trust_list(ctx, keys, result),
             Req::TrustSet(ctx) => self.trust_set(ctx, result),
         }
@@ -417,6 +442,43 @@ impl Screen {
         }
     }
 
+    /// `packages.addPart`: a job in the engine, asked about every 100 ms until it ends (#718).
+    #[allow(dead_code)] // RFC 0050's part-picker UI has not wired a button to this yet.
+    pub(crate) fn add_package_part(&mut self, ctx: AddPartCtx) {
+        self.say(format!("Installing {}...", ctx.part));
+        let params = add_part_params(&ctx);
+        self.push(Request::Pkg(Req::AddPart(ctx)), "packages.addPart", params);
+    }
+
+    fn add_part_poll(&mut self, ctx: AddPartCtx, job: u64, result: Result<Value, Error>) -> bool {
+        let state = match &result {
+            Ok(r) => r.clone(),
+            Err(e) => {
+                self.say(e.message.clone());
+                return false;
+            }
+        };
+        let empty = Ctx { source: String::new(), id: ctx.id.clone(), version: String::new(), publisher: String::new(), publisher_key: String::new(), replace: false, accept: false, grant: ctx.grant.clone() };
+        match install_ended(&state, &empty) {
+            Ended::Running => self.push_after(Duration::from_millis(100), Request::Pkg(Req::AddPartPoll(ctx, job)), "packages.job", json!({"job": job})),
+            Ended::Apps(p) => {
+                self.say("");
+                self.ask_apps(super::AppsAfter::AddPart(ctx), *p);
+            }
+            Ended::Code(_) | Ended::Failed(_) => {
+                self.say("");
+                self.alert("Not installed", state["error"].as_str().unwrap_or_default());
+            }
+            Ended::Done(said) => {
+                #[cfg(feature = "widgets")]
+                crate::widgets::installed(); // its widgets are checked (RFC 0051)
+                self.say(said);
+                self.refresh_after_job(); // its items, listed again
+            }
+        }
+        false
+    }
+
     /// `packages.install`: a job in the engine, asked about every 100 ms until it ends.
     pub(super) fn install_package(&mut self, ctx: Ctx) {
         self.say(format!("Installing {} {}...", ctx.id, ctx.version));
@@ -495,6 +557,16 @@ impl Screen {
 
 // The install itself, the one way both the Catalog here and the Settings app's Available page (settings_available.rs)
 // install a package from a repository: the request, what its job comes to, and the keys trusted when the user says so.
+
+/// `packages.addPart`'s params for adding an optional part (#718).
+#[allow(dead_code)] // RFC 0050's part-picker UI has not wired a button to add_package_part yet.
+pub fn add_part_params(ctx: &AddPartCtx) -> Value {
+    let mut params = json!({"id": ctx.id, "part": ctx.part});
+    if !ctx.grant.is_null() {
+        params["grant"] = ctx.grant.clone();
+    }
+    params
+}
 
 /// `packages.install`'s params for an install.
 pub fn install_params(ctx: &Ctx) -> Value {
@@ -708,6 +780,10 @@ mod tests {
         let state = json!({"state": "failed", "reason": "permissions", "error": "the app Gig 1.0 waits for you to confirm what it may do", "installed": {"code": []}});
         assert!(matches!(install_ended(&state, &ctx), Ended::Failed(_)));
         assert_eq!(install_params(&Ctx { grant: json!({"com.example.gig": ["play"]}), ..ctx })["grant"], json!({"com.example.gig": ["play"]}));
+        let part = AddPartCtx { id: "com.example.gig-package".into(), part: "com.example.gig-package.examples".into(), grant: Value::Null };
+        assert_eq!(add_part_params(&part), json!({"id": "com.example.gig-package", "part": "com.example.gig-package.examples"}));
+        let granted = AddPartCtx { grant: json!({"com.example.gig": {"version": "1.0", "key": "pub", "permissions": ["play"]}}), ..part };
+        assert_eq!(add_part_params(&granted)["grant"], json!({"com.example.gig": {"version": "1.0", "key": "pub", "permissions": ["play"]}}));
     }
 
     #[test]
