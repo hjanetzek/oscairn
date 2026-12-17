@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Recording and capture (RFC 0049 step 4.7, RFC 0020): the first PR slice covers the capture
-//! buffer setting and policy (`capture.policy`, `capture.buffer`), retroactive buffer sizing and
-//! tap validation (`record.retro`), disk-backed take discovery and management (`record.get`,
-//! `record.takes`, `record.delete`, `record.rename`, `record.stop`, `record.storage`), and the
-//! `record` subscription state. Live RT recording (`record.start`, `record.play`, rings, writer
-//! thread, and `GraphAudio` hooks) lands in the next slice.
+//! Recording and capture (RFC 0049 step 4.7, RFC 0020): capture buffer setting and policy
+//! (`capture.policy`, `capture.buffer`), retroactive buffer (`record.retro`), live RT recording
+//! (`record.start`, `record.stop`, `record.play`), disk-backed take discovery and management
+//! (`record.get`, `record.takes`, `record.delete`, `record.rename`, `record.storage`), and
+//! background tap updates / ring reclamation in [`Session::service_recording`].
 
-use super::{channels_of, main_port, sends_audio, Session, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
-use crate::files::{data_home, write_atomically};
+use super::{channels_of, main_port, pairs, sends_audio, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
+use crate::files::{data_home, library::time_known, write_atomically};
 use crate::json::{self, Value};
-use std::collections::BTreeMap;
+pub use oscairn_engine_core::recorder::{
+    From as RecordFrom, Overrun, Recorder, RecorderAudio, Start as RecordWhen, Take, Until as RecordUntil,
+};
+use oscairn_engine_core::recorder::{AudioTap, Error as EngineError, NoteTap, Source, Taps};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Events held by a notes ring (`Recorder::noteCapacity`), 16 bytes each (`Recorder::Notes::Note`).
-const NOTE_CAPACITY: u64 = 65_536;
-const NOTE_EVENT_BYTES: u64 = 16;
-const NOTES_BYTES: u64 = NOTE_CAPACITY * NOTE_EVENT_BYTES;
 /// Maximum channels per audio tap (`Graph::maxAudioChannels`).
 const MAX_AUDIO_CHANNELS: u32 = 256;
 /// Maximum `take.json` size read from disk (1 MiB, `session.cpp`'s `readTake`).
@@ -33,7 +32,20 @@ pub enum RecordError {
     Invalid(String),
     Memory(String),
     Busy(String),
+    Retro(String),
+    Drive(String),
     Other(String),
+}
+
+impl From<EngineError> for RecordError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::Invalid(m) => Self::Invalid(m),
+            EngineError::Busy(m) => Self::Busy(m),
+            EngineError::Retro(m) => Self::Retro(m),
+            EngineError::Io(m) => Self::Drive(m),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,60 +72,42 @@ impl Default for RecordTap {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Overrun {
-    pub start: u64,
-    pub frames: u64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Take {
-    pub take: u32,
-    pub state: String,
-    pub folder: String,
-    pub error: String,
-    pub files: Vec<String>,
-    pub start: u64,
-    pub frames: u64,
-    pub overruns: Vec<Overrun>,
-    pub dropped_notes: u64,
-    pub sample_rate: f64,
-    pub behind: bool,
-    pub playing: bool,
-}
-
 #[derive(Debug)]
 pub(super) struct State {
+    pub(super) recorder: Recorder,
     pub(super) capture_buffer: f64,
     capture_buffer_default: f64,
     capture_buffer_max: f64,
-    retro_seconds: f64,
     retro_taps: Vec<RecordTap>,
+    record_taps: Vec<(u32, Vec<RecordTap>)>,
+    record_wires: Vec<Wire>,
+    record_revision: u64,
     scanned: Vec<Take>,
     scanned_at: Option<SystemTime>,
     take_ids: BTreeMap<String, u32>,
     next_found: u32,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
+impl State {
+    pub(super) fn new(rate: f64, frames: u32) -> (Self, RecorderAudio) {
+        let (mut recorder, audio) = Recorder::new(rate, frames);
+        recorder.set_disk_space_fn(|p| crate::sys::disk_space(p).ok().map(|(avail, _)| avail));
+        let state = Self {
+            recorder,
             capture_buffer: 30.0,
             capture_buffer_default: 30.0,
             capture_buffer_max: 120.0,
-            retro_seconds: 0.0,
             retro_taps: Vec::new(),
+            record_taps: Vec::new(),
+            record_wires: Vec::new(),
+            record_revision: 0,
             scanned: Vec::new(),
             scanned_at: None,
             take_ids: BTreeMap::new(),
             next_found: FIRST_FOUND_ID,
-        }
+        };
+        (state, audio)
     }
-}
-
-struct CompiledTaps {
-    audio_channels: Vec<u32>,
-    has_notes: bool,
 }
 
 fn choices_for(max_seconds: f64) -> Vec<f64> {
@@ -125,25 +119,6 @@ fn choices_for(max_seconds: f64) -> Vec<f64> {
         }
     }
     out
-}
-
-fn capacity_for(seconds: f64, sample_rate: f64, max_frames: u32) -> u64 {
-    let raw = (seconds * sample_rate).ceil();
-    let frames = if raw.is_finite() && raw > 0.0 { raw as u64 } else { 0 };
-    frames.max(4_u64.saturating_mul(u64::from(max_frames)))
-}
-
-fn retro_bytes(seconds: f64, taps: &CompiledTaps, sample_rate: f64, max_frames: u32) -> u64 {
-    if seconds <= 0.0 || (taps.audio_channels.is_empty() && !taps.has_notes) {
-        return 0;
-    }
-    let capacity = capacity_for(seconds, sample_rate, max_frames);
-    let mut total = if taps.has_notes { NOTES_BYTES } else { 0 };
-    let stride = capacity.saturating_add(u64::from(max_frames));
-    for &channels in &taps.audio_channels {
-        total = total.saturating_add(u64::from(channels).saturating_mul(stride).saturating_mul(4));
-    }
-    total
 }
 
 /// Reads the persisted `capture-buffer` choice as `Session::Session` does (`session.cpp:56-59`).
@@ -160,6 +135,11 @@ pub(super) fn saved_capture_buffer() -> f64 {
 fn parse_leading_f64(text: &str) -> Option<f64> {
     let token = text.split_whitespace().next()?;
     token.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn parse_leading_u64(text: &str) -> Option<u64> {
+    let token = text.split_whitespace().next()?;
+    token.parse::<u64>().ok()
 }
 
 fn sanitize_title(s: &str) -> String {
@@ -256,61 +236,272 @@ impl Session {
         out
     }
 
-    fn compile_taps(&self, taps: &[RecordTap]) -> Result<CompiledTaps, RecordError> {
-        let mut out = CompiledTaps { audio_channels: Vec::new(), has_notes: false };
+    /// A port's first channel offset, channel count, and name (parts.cpp's `compileTaps::first`).
+    fn port_offset(&self, node: u32, port: u32, input: bool) -> Option<(u32, u32, String)> {
+        if node == GRAPH_INPUT {
+            return None; // Rust Graph has no external audio inputs yet.
+        }
+        if node == GRAPH_OUTPUT {
+            if !input {
+                return None;
+            }
+            let mut offset = 0_u32;
+            for p in self.graph.output_ports() {
+                if p.id == port {
+                    return Some((offset, p.channels, "Main".to_owned()));
+                }
+                offset = offset.saturating_add(p.channels);
+            }
+            return None;
+        }
+        self.graph.node(node)?.host.ports(input, |list| {
+            let mut offset = 0_u32;
+            for p in list {
+                if p.id == port {
+                    return Some((offset, p.channels, p.name.to_string_lossy().into_owned()));
+                }
+                offset = offset.saturating_add(p.channels);
+            }
+            None
+        })
+    }
+
+    /// `Session::compileTaps` (parts.cpp:1307-1415).
+    fn compile_taps(&mut self, taps: &[RecordTap], strict: bool) -> Result<Taps, RecordError> {
+        let mut out = Taps::default();
         for t in taps {
             match t.kind {
                 TapKind::Output => {
-                    let ch = channels_of(&self.graph, GRAPH_OUTPUT, t.port, true).ok_or_else(|| RecordError::Invalid("no such audio port".into()))?;
-                    out.audio_channels.push(ch);
+                    let tap = self.compile_port_tap(GRAPH_OUTPUT, t.port, true, "", strict)?;
+                    out.audio.push(tap);
                 }
                 TapKind::Input => {
-                    let ch = channels_of(&self.graph, GRAPH_INPUT, t.port, false).ok_or_else(|| RecordError::Invalid("no such audio port".into()))?;
-                    out.audio_channels.push(ch);
+                    let tap = self.compile_port_tap(GRAPH_INPUT, t.port, false, "", strict)?;
+                    out.audio.push(tap);
                 }
                 TapKind::Node => {
                     let Some(node) = self.graph.node(t.node) else {
-                        return Err(RecordError::Invalid("unknown node".into()));
+                        if strict {
+                            return Err(RecordError::Invalid("unknown node".into()));
+                        }
+                        out.audio.push(AudioTap { name: format!("Node {}", t.node), channels: 0, sources: Vec::new() });
+                        continue;
                     };
                     let mut id = t.port;
-                    if id == 0 && !node.host.ports(false, |ps| ps.iter().any(|p| p.id == 0)) && sends_audio(&self.graph, t.node) {
+                    let (has_zero, port_count, port_name) = node.host.ports(false, |ps| {
+                        let has_zero = ps.iter().any(|p| p.id == 0);
+                        let pname = ps.iter().find(|p| p.id == id).map(|p| p.name.to_string_lossy().into_owned());
+                        (has_zero, ps.len(), pname)
+                    });
+                    if id == 0 && !has_zero && sends_audio(&self.graph, t.node) {
                         if let Ok(main) = main_port(&self.graph, t.node, false) {
                             id = main;
                         }
                     }
-                    let ch = channels_of(&self.graph, t.node, id, false).ok_or_else(|| RecordError::Invalid("no such audio port".into()))?;
-                    out.audio_channels.push(ch);
-                }
-                TapKind::Part => {
-                    if !self.parts.iter().any(|p| p.id == t.part) {
-                        return Err(RecordError::Invalid("unknown part".into()));
-                    }
-                    let mut channels = 0_u32;
-                    for w in &self.wires {
-                        if w.kind == WireKind::Audio && w.owner == WireOwner::Part && w.part == t.part && w.fader {
-                            if let Some(m) = channels_of(&self.graph, w.to, w.to_port, true) {
-                                channels = channels.max(m);
-                            }
+                    let mut name = self
+                        .nodes
+                        .get(&t.node)
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| node.host.descriptor(|d| d.name.to_string_lossy().into_owned()));
+                    if port_count > 1 {
+                        let suffix = if id == t.port {
+                            port_name
+                        } else {
+                            node.host.ports(false, |ps| ps.iter().find(|p| p.id == id).map(|p| p.name.to_string_lossy().into_owned()))
+                        };
+                        if let Some(s) = suffix {
+                            name.push(' ');
+                            name.push_str(&s);
                         }
                     }
+                    let tap = self.compile_port_tap(t.node, id, false, &name, strict)?;
+                    out.audio.push(tap);
+                }
+                TapKind::Part => {
+                    let Some(part) = self.parts.iter().find(|p| p.id == t.part).cloned() else {
+                        if strict {
+                            return Err(RecordError::Invalid("unknown part".into()));
+                        }
+                        out.audio.push(AudioTap { name: format!("Part {}", t.part), channels: 0, sources: Vec::new() });
+                        continue;
+                    };
+                    let mut wires = self.wires.clone();
+                    if t.pre_fader {
+                        let saved_parts = self.parts.clone();
+                        let saved_next = self.next_wire;
+                        for p in &mut self.parts {
+                            p.solo = false;
+                        }
+                        let mut open = part.clone();
+                        open.level = 1.0;
+                        open.pan = 0.0;
+                        open.mute = false;
+                        let _ = self.build_part(&open);
+                        std::mem::swap(&mut wires, &mut self.wires);
+                        self.parts = saved_parts;
+                        self.next_wire = saved_next;
+                    }
+                    let mut soloed: BTreeSet<(u32, u32)> = BTreeSet::new();
+                    for w in &wires {
+                        if w.kind == WireKind::Audio && w.solo {
+                            soloed.insert((w.to, w.to_port));
+                        }
+                    }
+                    let mut gains: BTreeMap<(u32, u32, u32, [u8; 4]), f64> = BTreeMap::new();
+                    let mut name = if part.name.is_empty() { format!("Part {}", part.id) } else { part.name.clone() };
+                    if t.pre_fader {
+                        name.push_str(" pre-fader");
+                    }
+                    let mut channels = 0_u32;
+                    for w in &wires {
+                        if w.kind != WireKind::Audio || w.owner != WireOwner::Part || w.part != part.id || !w.fader {
+                            continue;
+                        }
+                        let m = channels_of(&self.graph, w.to, w.to_port, true);
+                        if let Some(ch) = m {
+                            channels = channels.max(ch);
+                        }
+                        let mut slots = [0_u8; 4];
+                        let mut live = !t.pre_fader && w.live && w.faders.len() <= slots.len();
+                        for (i, fader_part) in w.faders.iter().enumerate() {
+                            if !live {
+                                break;
+                            }
+                            if let (Some(&s), Some(dst)) = (self.fader_slots.get(fader_part), slots.get_mut(i)) {
+                                *dst = s;
+                            } else {
+                                live = false;
+                            }
+                        }
+                        if !live {
+                            slots = [0; 4];
+                        }
+                        let pan = if live && w.send == 0 && m == Some(2) && w.share == 0.0 && w.faders.len() + 2 <= slots.len() {
+                            self.pan_slots.get(&part.id).copied()
+                        } else {
+                            None
+                        };
+                        let silent = (if live { w.fixed_mute } else { w.mute })
+                            || (soloed.contains(&(w.to, w.to_port)) && !w.solo)
+                            || !w.enabled
+                            || self.disabled.contains(&w.to)
+                            || self.rung_out.contains(&w.from);
+                        if silent {
+                            continue;
+                        }
+                        let Some((at, _, _)) = self.port_offset(w.from, w.from_port, false) else { continue };
+                        let centered = if pan.is_some() { Wire { pan: 0.0, ..w.clone() } } else { w.clone() };
+                        let Some(compiled) = pairs(&self.graph, &centered) else { continue };
+                        let scale = if live { if w.send != 0 { w.unsent } else { w.fixed } } else { w.level };
+                        for (from_ch, to_ch, gain) in compiled {
+                            let mut s = slots;
+                            if let Some([left, right]) = pan {
+                                if let Some(dst) = s.get_mut(w.faders.len()) {
+                                    *dst = if to_ch != 0 { right } else { left };
+                                }
+                            }
+                            let entry = gains.entry((w.from, at.saturating_add(from_ch), to_ch, s)).or_insert(0.0);
+                            *entry += gain * scale;
+                        }
+                    }
+                    let sources = gains
+                        .into_iter()
+                        .map(|((node, channel, to, live), gain)| Source { node, channel, to, gain: gain as f32, live })
+                        .collect();
                     if channels == 0 {
                         channels = 2;
                     }
-                    out.audio_channels.push(channels);
+                    out.audio.push(AudioTap { name, channels, sources });
                 }
                 TapKind::Notes => {
                     if t.part != 0 {
-                        if !self.parts.iter().any(|p| p.id == t.part) {
+                        let part = self.parts.iter().find(|p| p.id == t.part);
+                        if part.is_none() && strict {
                             return Err(RecordError::Invalid("unknown part".into()));
                         }
-                    } else if t.node != 0 && self.graph.node(t.node).is_none() {
-                        return Err(RecordError::Invalid("unknown node".into()));
+                        let name = match part {
+                            Some(p) if !p.name.is_empty() => p.name.clone(),
+                            _ => format!("Part {}", t.part),
+                        };
+                        let mut nodes = Vec::new();
+                        for w in &self.wires {
+                            if w.kind == WireKind::Notes && w.owner == WireOwner::Part && w.part == t.part && w.from == GRAPH_INPUT {
+                                nodes.push(w.to);
+                            }
+                        }
+                        out.notes.push(NoteTap { name, nodes, emitted: false });
+                    } else if t.node != 0 {
+                        if self.graph.node(t.node).is_none() && strict {
+                            return Err(RecordError::Invalid("unknown node".into()));
+                        }
+                        let name = self.nodes.get(&t.node).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("Node {}", t.node));
+                        out.notes.push(NoteTap { name, nodes: vec![t.node], emitted: true });
+                    } else {
+                        out.notes.push(NoteTap { name: "Input".into(), nodes: vec![GRAPH_INPUT], emitted: false });
                     }
-                    out.has_notes = true;
                 }
             }
         }
         Ok(out)
+    }
+
+    fn compile_port_tap(&self, node: u32, id: u32, input: bool, default_name: &str, strict: bool) -> Result<AudioTap, RecordError> {
+        let mut tap = AudioTap { name: default_name.to_owned(), channels: 0, sources: Vec::new() };
+        if let Some((offset, channels, port_name)) = self.port_offset(node, id, input) {
+            tap.channels = channels;
+            if tap.name.is_empty() {
+                tap.name = port_name;
+            }
+            for c in 0..channels {
+                tap.sources.push(Source { node, channel: offset.saturating_add(c), to: c, gain: 1.0, live: [0; 4] });
+            }
+        } else if strict {
+            return Err(RecordError::Invalid("no such audio port".into()));
+        }
+        Ok(tap)
+    }
+
+    fn admit_recording(&self, adding: u64, freeing: u64) -> Result<(), RecordError> {
+        let ceiling = self.recording_ceiling();
+        if ceiling == 0 {
+            return Ok(());
+        }
+        let committed = self.committed_memory().saturating_sub(freeing);
+        if committed.saturating_add(adding) > ceiling {
+            let need_mib = adding >> 20;
+            let left_mib = ceiling.saturating_sub(committed) >> 20;
+            return Err(RecordError::Memory(format!(
+                "recording needs {need_mib} MiB of memory; {left_mib} MiB is left beside the Performance"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn service_recording(&mut self) {
+        self.recording.recorder.service();
+        if (!self.recording.record_taps.is_empty() || !self.recording.retro_taps.is_empty())
+            && (self.revision != self.recording.record_revision || self.wires != self.recording.record_wires)
+        {
+            let record_taps = std::mem::take(&mut self.recording.record_taps);
+            let mut kept = Vec::with_capacity(record_taps.len());
+            for (id, taps) in record_taps {
+                if let Ok(compiled) = self.compile_taps(&taps, false) {
+                    if self.recording.recorder.update(id, &compiled) {
+                        kept.push((id, taps));
+                    }
+                }
+            }
+            self.recording.record_taps = kept;
+            if !self.recording.retro_taps.is_empty() {
+                let retro_taps = self.recording.retro_taps.clone();
+                if let Ok(compiled) = self.compile_taps(&retro_taps, false) {
+                    self.recording.recorder.update_retro(&compiled);
+                }
+            }
+            self.recording.record_revision = self.revision;
+            self.recording.record_wires.clone_from(&self.wires);
+        }
     }
 
     pub fn set_capture_buffer_policy(&mut self, default_seconds: f64, max_seconds: f64) {
@@ -334,13 +525,13 @@ impl Session {
         choices_for(self.recording.capture_buffer_max)
     }
 
-    pub fn capture_buffer_bytes(&self, seconds: f64) -> Result<u64, RecordError> {
-        if seconds <= 0.0 {
+    pub fn capture_buffer_bytes(&mut self, seconds: f64) -> Result<u64, RecordError> {
+        if !seconds.is_finite() || seconds <= 0.0 {
             return Ok(0);
         }
         let taps = self.default_taps();
-        let compiled = self.compile_taps(&taps)?;
-        Ok(retro_bytes(seconds, &compiled, self.rate, self.frames))
+        let compiled = self.compile_taps(&taps, true)?;
+        Ok(Recorder::retro_bytes(seconds, &compiled, self.rate, self.frames))
     }
 
     pub fn set_capture_buffer(&mut self, seconds: f64) -> Result<(), RecordError> {
@@ -365,65 +556,109 @@ impl Session {
             return Err(RecordError::Invalid("the retroactive buffer holds 0 to 3600 seconds".into()));
         }
         let taps = if asked.is_empty() { self.default_taps() } else { asked.to_vec() };
-        if seconds > 0.0 {
-            let compiled = self.compile_taps(&taps)?;
-            for &ch in &compiled.audio_channels {
-                if ch == 0 || ch > MAX_AUDIO_CHANNELS {
+        let compiled = if seconds > 0.0 {
+            let c = self.compile_taps(&taps, true)?;
+            for t in &c.audio {
+                if t.channels == 0 || t.channels > MAX_AUDIO_CHANNELS {
                     return Err(RecordError::Invalid("a tap needs 1 to 256 channels".into()));
                 }
             }
-            // shortcut: memory budget admission (`admitRecording`) joins when budget (step 4.4) lands.
-            let _ = retro_bytes(seconds, &compiled, self.rate, self.frames);
-            if compiled.audio_channels.is_empty() && !compiled.has_notes {
-                self.recording.retro_seconds = 0.0;
-                self.recording.retro_taps.clear();
-            } else {
-                self.recording.retro_seconds = seconds;
-                self.recording.retro_taps = taps;
-            }
+            c
         } else {
-            self.recording.retro_seconds = 0.0;
-            self.recording.retro_taps.clear();
-        }
+            Taps::default()
+        };
+        let adding = Recorder::retro_bytes(seconds, &compiled, self.rate, self.frames);
+        let freeing = self.recording.recorder.retro_committed();
+        self.admit_recording(adding, freeing)?;
+        self.recording.recorder.set_retro(seconds, &compiled)?;
+        self.recording.retro_taps = if seconds > 0.0 { taps } else { Vec::new() };
         Ok(())
     }
 
     pub fn record_retro_seconds(&self) -> f64 {
-        self.recording.retro_seconds
+        self.recording.recorder.retro_seconds()
     }
 
-    pub fn record_stop(&mut self, _take: u32) -> Result<(), RecordError> {
-        // No live RT recorder in slice 1, so no take is currently recording.
-        Err(RecordError::Invalid("that take is not recording".into()))
+    pub fn record_start(&mut self, asked: &[RecordTap], name: &str, when: RecordWhen) -> Result<u32, RecordError> {
+        let taps = if asked.is_empty() { self.default_taps() } else { asked.to_vec() };
+        if !self.recording.retro_taps.is_empty() {
+            let retro_taps = self.recording.retro_taps.clone();
+            if let Ok(compiled_retro) = self.compile_taps(&retro_taps, false) {
+                self.recording.recorder.update_retro(&compiled_retro);
+            }
+        }
+        let compiled = self.compile_taps(&taps, true)?;
+        let stamp = if time_known() {
+            crate::sys::local_timestamp()
+        } else {
+            let counter = data_home().map_err(RecordError::Drive)?.join("take-number");
+            let last = fs::read_to_string(&counter).ok().and_then(|s| parse_leading_u64(&s)).unwrap_or(0);
+            let next = last.saturating_add(1);
+            write_atomically(&counter, &format!("{next}\n")).map_err(RecordError::Drive)?;
+            format!("Take {next:04}")
+        };
+        let raw_title = if name.is_empty() { self.performance.info.name.as_str() } else { name };
+        let title = sanitize_title(raw_title);
+        let root = recordings_root().map_err(|e| match e {
+            RecordError::Other(m) => RecordError::Drive(m),
+            other => other,
+        })?;
+        let base_name = if title.is_empty() { stamp } else { format!("{stamp} {title}") };
+        let mut folder = root.join(&base_name);
+        let mut suffix = 2_u32;
+        while folder.exists() {
+            folder = root.join(format!("{base_name} {suffix}"));
+            suffix = suffix.saturating_add(1);
+        }
+        let take = self.recording.recorder.start(&folder, &compiled, &title, when)?;
+        if self.recording.record_taps.is_empty() {
+            self.recording.record_wires.clone_from(&self.wires);
+            self.recording.record_revision = self.revision;
+        }
+        self.recording.record_taps.push((take, taps));
+        Ok(take)
+    }
+
+    pub fn record_stop(&mut self, take: u32) -> Result<(), RecordError> {
+        if take == 0 || take != self.recording.recorder.recording() {
+            return Err(RecordError::Invalid("that take is not recording".into()));
+        }
+        self.recording.recorder.stop();
+        Ok(())
     }
 
     pub fn record_takes(&mut self) -> Vec<Take> {
-        let Ok(root) = recordings_root() else {
-            self.recording.scanned.clear();
-            return Vec::new();
-        };
-        match fs::metadata(&root).and_then(|m| m.modified()) {
-            Err(_) => {
-                self.recording.scanned.clear();
-                self.recording.scanned_at = None;
-            }
-            Ok(changed) if self.recording.scanned_at != Some(changed) || self.recording.scanned.is_empty() => {
-                self.recording.scanned_at = Some(changed);
-                self.recording.scanned.clear();
-                if let Ok(entries) = fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        if entry.path().is_dir() {
-                            if let Some(take) = read_take(&entry.path()) {
-                                self.recording.scanned.push(take);
+        let root = recordings_root().ok();
+        if let Some(root) = &root {
+            match fs::metadata(root).and_then(|m| m.modified()) {
+                Err(_) => {
+                    self.recording.scanned.clear();
+                    self.recording.scanned_at = None;
+                }
+                Ok(changed) if self.recording.scanned_at != Some(changed) || self.recording.scanned.is_empty() => {
+                    self.recording.scanned_at = Some(changed);
+                    self.recording.scanned.clear();
+                    if let Ok(entries) = fs::read_dir(root) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                if let Some(take) = read_take(&entry.path()) {
+                                    self.recording.scanned.push(take);
+                                }
                             }
                         }
                     }
                 }
+                Ok(_) => {}
             }
-            Ok(_) => {}
+        } else {
+            self.recording.scanned.clear();
         }
-        let mut out = Vec::with_capacity(self.recording.scanned.len());
+        let mut out = self.recording.recorder.takes();
+        out.retain(|t| is_live(t) || Path::new(&t.folder).exists());
         for s in &self.recording.scanned {
+            if out.iter().any(|t| t.folder == s.folder) {
+                continue;
+            }
             let mut t = s.clone();
             let id = match self.recording.take_ids.get(&t.folder) {
                 Some(&existing) => existing,
@@ -436,6 +671,10 @@ impl Session {
             };
             t.take = id;
             out.push(t);
+        }
+        let playing = self.recording.recorder.playing();
+        for t in &mut out {
+            t.playing = playing != 0 && t.take == playing;
         }
         out.sort_by(|a, b| Path::new(&a.folder).file_name().cmp(&Path::new(&b.folder).file_name()));
         out
@@ -458,7 +697,11 @@ impl Session {
 
     pub fn record_delete(&mut self, take: u32) -> Result<(), RecordError> {
         let t = self.closed_take(take)?;
+        if self.recording.recorder.playing() == take {
+            let _ = self.recording.recorder.play(0, None);
+        }
         fs::remove_dir_all(&t.folder).map_err(|e| RecordError::Other(e.to_string()))?;
+        self.recording.recorder.forget(take);
         self.recording.take_ids.remove(&t.folder);
         self.recording.scanned_at = None;
         Ok(())
@@ -505,9 +748,24 @@ impl Session {
             return Ok(());
         }
         fs::rename(&from, &to).map_err(|e| RecordError::Other(e.to_string()))?;
+        self.recording.recorder.forget(take);
         self.recording.take_ids.remove(&t.folder);
         self.recording.take_ids.insert(to.to_string_lossy().into_owned(), take);
         self.recording.scanned_at = None;
+        Ok(())
+    }
+
+    pub fn record_play(&mut self, take: u32) -> Result<(), RecordError> {
+        if take == 0 {
+            self.recording.recorder.play(0, None)?;
+            return Ok(());
+        }
+        let t = self.closed_take(take)?;
+        let wav = t.files.iter().find(|f| f.len() > 4 && f.ends_with(".wav")).ok_or_else(|| RecordError::Invalid("that take has no audio to play".into()))?;
+        let file = PathBuf::from(&t.folder).join(wav);
+        let bytes = fs::metadata(&file).map_or(0, |m| m.len());
+        self.admit_recording(bytes, 0)?;
+        self.recording.recorder.play(take, Some(&file))?;
         Ok(())
     }
 

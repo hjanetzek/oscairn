@@ -188,6 +188,27 @@ mod unix {
         let meta = std::fs::symlink_metadata(path)?;
         Ok((meta.is_file(), meta.nlink(), meta.len()))
     }
+
+    /// Current local time formatted as `YYYY-MM-DD HH-MM-SS` (RFC 0020 take folder stamp).
+    pub fn local_timestamp() -> String {
+        // SAFETY: `libc::time` accepts null and returns the current Unix timestamp.
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        // SAFETY: `libc::tm` is a plain-data struct.
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: `now` and `local` are valid pointers; `localtime_r` is thread-safe.
+        if unsafe { libc::localtime_r(&now, &mut local) }.is_null() {
+            return "1970-01-01 00-00-00".to_owned();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            local.tm_year + 1900,
+            local.tm_mon + 1,
+            local.tm_mday,
+            local.tm_hour,
+            local.tm_min,
+            local.tm_sec
+        )
+    }
 }
 
 #[cfg(windows)]
@@ -613,5 +634,27 @@ mod windows {
         let plain = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0;
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         Ok((plain, u64::from(info.nNumberOfLinks), size))
+    }
+
+    /// Current local time formatted as `YYYY-MM-DD HH-MM-SS` (RFC 0020 take folder stamp).
+    pub fn local_timestamp() -> String {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = SystemTime { w_year: 1970, w_month: 1, w_day_of_week: 0, w_day: 1, w_hour: 0, w_minute: 0, w_second: 0, w_milliseconds: 0 };
+        // SAFETY: `st` is a valid writable `SYSTEMTIME` struct.
+        unsafe { GetLocalTime(&mut st) };
+        format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
     }
 }

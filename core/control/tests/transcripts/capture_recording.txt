@@ -93,3 +93,47 @@
 3< {"jsonrpc":"2.0","id":42,"result":{"recording":0,"retro":{"seconds":0},"takes":[]}}
 3> {"jsonrpc":"2.0","id":43,"method":"subscribe","params":{"topics":["record"]}}
 3< {"jsonrpc":"2.0","id":43,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":44,"method":"record.start","params":{"extra":1}}
+< {"jsonrpc":"2.0","id":44,"error":{"code":-32602,"message":"Unknown or duplicate parameter field","data":null}}
+> {"jsonrpc":"2.0","id":45,"method":"record.start","params":{"from":"yesterday"}}
+< {"jsonrpc":"2.0","id":45,"error":{"code":-32602,"message":"from is \"now\", {\"secondsAgo\":s} or {\"bar\":\"next\"|\"last\"}","data":null}}
+> {"jsonrpc":"2.0","id":46,"method":"record.start","params":{"from":{}}}
+< {"jsonrpc":"2.0","id":46,"error":{"code":-32602,"message":"from is \"now\", {\"secondsAgo\":s} or {\"bar\":\"next\"|\"last\"}","data":null}}
+> {"jsonrpc":"2.0","id":47,"method":"record.start","params":{"from":{"secondsAgo":-1}}}
+< {"jsonrpc":"2.0","id":47,"error":{"code":-32602,"message":"secondsAgo is 0 to 3600","data":null}}
+> {"jsonrpc":"2.0","id":48,"method":"record.start","params":{"from":{"secondsAgo":3601}}}
+< {"jsonrpc":"2.0","id":48,"error":{"code":-32602,"message":"secondsAgo is 0 to 3600","data":null}}
+> {"jsonrpc":"2.0","id":49,"method":"record.start","params":{"from":{"bar":"first"}}}
+< {"jsonrpc":"2.0","id":49,"error":{"code":-32602,"message":"bar is next or last","data":null}}
+> {"jsonrpc":"2.0","id":50,"method":"record.start","params":{"until":"never"}}
+< {"jsonrpc":"2.0","id":50,"error":{"code":-32602,"message":"until is \"stop\", {\"bars\":n} or {\"seconds\":s}","data":null}}
+> {"jsonrpc":"2.0","id":51,"method":"record.start","params":{"until":{}}}
+< {"jsonrpc":"2.0","id":51,"error":{"code":-32602,"message":"until is \"stop\", {\"bars\":n} or {\"seconds\":s}","data":null}}
+> {"jsonrpc":"2.0","id":52,"method":"record.start","params":{"until":{"seconds":0}}}
+< {"jsonrpc":"2.0","id":52,"error":{"code":-32602,"message":"a take's length is more than 0 and at most a day","data":null}}
+> {"jsonrpc":"2.0","id":53,"method":"record.start","params":{"until":{"bars":86401}}}
+< {"jsonrpc":"2.0","id":53,"error":{"code":-32602,"message":"a take's length is more than 0 and at most a day","data":null}}
+> {"jsonrpc":"2.0","id":54,"method":"record.start","params":{"keepGoing":"yes"}}
+< {"jsonrpc":"2.0","id":54,"error":{"code":-32602,"message":"Expected a boolean","data":null}}
+> {"jsonrpc":"2.0","id":55,"method":"record.start","params":{"from":{"secondsAgo":1}}}
+< {"jsonrpc":"2.0","id":55,"error":{"code":-32007,"message":"the capture buffer is off; set capture.buffer to a length first","data":{"reason":"off"}}}
+> {"jsonrpc":"2.0","id":56,"method":"record.start","params":{"taps":[{"kind":"output","port":99}]}}
+< {"jsonrpc":"2.0","id":56,"error":{"code":-32007,"message":"no such audio port","data":{"reason":"unknownTap"}}}
+> {"jsonrpc":"2.0","id":57,"method":"record.start","params":{"taps":[{"kind":"part","part":99}]}}
+< {"jsonrpc":"2.0","id":57,"error":{"code":-32007,"message":"unknown part","data":{"reason":"unknownTap"}}}
+> {"jsonrpc":"2.0","id":58,"method":"record.play","params":{"take":0}}
+< {"jsonrpc":"2.0","id":58,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":59,"method":"record.play","params":{"take":99}}
+< {"jsonrpc":"2.0","id":59,"error":{"code":-32602,"message":"no such take","data":null}}
+> {"jsonrpc":"2.0","id":60,"method":"record.start","params":{"name":"Parity"}}
+< {"jsonrpc":"2.0","id":60,"result":{"take":1}}
+> {"jsonrpc":"2.0","id":61,"method":"record.start","params":{"name":"Second"}}
+< {"jsonrpc":"2.0","id":61,"error":{"code":-32007,"message":"a take is already recording","data":{"reason":"busy"}}}
+> {"jsonrpc":"2.0","id":62,"method":"record.play","params":{"take":1}}
+< {"jsonrpc":"2.0","id":62,"error":{"code":-32007,"message":"that take is still being written","data":{"reason":"busy"}}}
+> {"jsonrpc":"2.0","id":63,"method":"record.stop","params":{"take":1}}
+< {"jsonrpc":"2.0","id":63,"result":{"accepted":true}}
+2> {"jsonrpc":"2.0","id":64,"method":"record.start","params":{}}
+2< {"jsonrpc":"2.0","id":64,"error":{"code":-32008,"message":"record.start needs the library permission","data":{"permissions":["library"]}}}
+2> {"jsonrpc":"2.0","id":65,"method":"record.play","params":{"take":0}}
+2< {"jsonrpc":"2.0","id":65,"error":{"code":-32008,"message":"record.play needs the library permission","data":{"permissions":["library"]}}}
