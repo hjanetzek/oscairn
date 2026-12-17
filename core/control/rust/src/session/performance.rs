@@ -107,7 +107,7 @@ pub(super) fn saved_keep_tempo() -> bool {
     digits.bytes().take_while(u8::is_ascii_digit).any(|c| c != b'0')
 }
 
-fn bad(why: impl std::fmt::Display) -> String {
+pub(super) fn bad(why: impl std::fmt::Display) -> String {
     format!("Performance: {why}")
 }
 
@@ -331,19 +331,23 @@ fn ports(list: &[Port]) -> String {
 }
 
 /// performance.cpp's checkInfo: a name, description, tags and color the library can hold.
-fn check_info(info: &PerformanceInfo) -> Result<(), String> {
-    let color = info.color.is_empty() || (info.color.len() == 7 && info.color.starts_with('#') && info.color.bytes().skip(1).all(|c| c.is_ascii_hexdigit()));
-    if info.name.len() > 256
-        || info.description.len() > 4096
-        || info.tags.len() > 32
-        || info.tags.iter().any(|t| t.is_empty() || t.len() > 64 || t.contains('\0'))
-        || info.name.contains('\0')
-        || info.description.contains('\0')
-        || !color
+pub(super) fn check_info_fields(name: &str, description: &str, tags: &[String], color: &str) -> Result<(), String> {
+    let valid_color = color.is_empty() || (color.len() == 7 && color.starts_with('#') && color.bytes().skip(1).all(|c| c.is_ascii_hexdigit()));
+    if name.len() > 256
+        || description.len() > 4096
+        || tags.len() > 32
+        || tags.iter().any(|t| t.is_empty() || t.len() > 64 || t.contains('\0'))
+        || name.contains('\0')
+        || description.contains('\0')
+        || !valid_color
     {
         return Err(bad("invalid info"));
     }
     Ok(())
+}
+
+fn check_info(info: &PerformanceInfo) -> Result<(), String> {
+    check_info_fields(&info.name, &info.description, &info.tags, &info.color)
 }
 
 /// The data folder's sound asset store (assets.cpp's defaultRoot).

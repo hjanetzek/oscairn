@@ -19,6 +19,7 @@ mod controllers;
 mod controls;
 mod recording;
 mod scenes;
+mod trust;
 pub(crate) use controls::curve_from;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
@@ -852,6 +853,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         | "record.export"
         | "record.exportJob"
         | "record.exportCancel" => recording::recording(session, method, p),
+        "trust.list" => trust::trust_list(session, p),
+        "trust.set" | "trust.remove" => trust::trust_mutate(session, method, p),
+        "keys.list" | "keys.make" => trust::keys(session, method, p),
+        "setlists.get" => trust::setlists_get(session, p),
+        "setlists.save" => trust::setlists_save(session, p),
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
