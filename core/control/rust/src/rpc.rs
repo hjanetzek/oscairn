@@ -6,8 +6,8 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, MusicalKey, NoteZone, OffMode, PadMap, Part, PartInput,
-    Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
+    PartInput, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
@@ -27,6 +27,7 @@ mod library;
 mod packages_install;
 mod packages_read;
 mod packages_uninstall;
+mod plugins;
 mod recording;
 mod repositories;
 mod scenes;
@@ -474,16 +475,22 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             let controller = integer(p.member("controller"), 119)?;
             let value = integer(p.member("value"), 127)?;
             let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
-            if p.member("input").is_some() {
-                if string(p.member("input"))?.is_empty() {
-                    return Err(invalid("Empty input name"));
-                }
-                // shortcut: named MIDI inputs come with controller input; until then not found in the Rust (as notes.send).
-                return Err(Failure::new(-32601, "Method not found"));
+            let input = if p.member("input").is_some() { string(p.member("input"))? } else { "" };
+            if p.member("input").is_some() && input.is_empty() {
+                return Err(invalid("Empty input name"));
             }
-            if !session.controller(controller as i32, value as i32, channel as i32).map_err(|e| invalid(&e))? {
+            if !session.controller_from(controller as i32, value as i32, channel as i32, input).map_err(|e| invalid(&e))? {
                 return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
             }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "midi.ignore" => {
+            fields(p, &["inputs"])?;
+            let mut names = Vec::new();
+            for t in array(p.member("inputs"), 64, 0)? {
+                names.push(string(Some(t))?.to_owned());
+            }
+            session.ignore_midi_inputs(names);
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "subscribe" | "unsubscribe" => {
@@ -605,6 +612,31 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             }
             let id = session.add(name, path, plugin).map_err(|e| Failure::new(-32004, &e))?;
             Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "instruments.share" => {
+            fields(p, &["name", "source"])?;
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let source = node(session, p.member("source"))?;
+            let id = session.share_instrument(name, source).map_err(|e| match e {
+                ReplaceError::Invalid(m) => invalid(&m),
+                ReplaceError::Failed(m) => Failure::new(-32004, m),
+            })?;
+            Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "graph.replace" => {
+            fields(p, &["node", "path", "pluginId", "preset"])?;
+            let path = string(p.member("path"))?;
+            if path.is_empty() || path.contains('\0') {
+                return Err(invalid("Invalid plugin path"));
+            }
+            let n = node(session, p.member("node"))?;
+            let plugin_id = string(p.member("pluginId"))?;
+            let preset = if p.member("preset").is_some() { string(p.member("preset"))? } else { "" };
+            session.replace(n, path, plugin_id, preset).map_err(|e| match e {
+                ReplaceError::Invalid(m) => invalid(&m),
+                ReplaceError::Failed(m) => Failure::new(-32004, m),
+            })?;
+            Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
         }
         "graph.remove" => {
             fields(p, &["node", "userWires"])?;
@@ -755,6 +787,39 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.set_pad_map(pads_from(p.member("map"))?).map_err(|e| invalid(&e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "pads.play" => {
+            fields(p, &["pad", "on", "velocity", "channel"])?;
+            let pad = integer(p.member("pad"), (PADS - 1) as u32)?;
+            let on = boolean(p.member("on"))?;
+            let velocity = if p.member("velocity").is_some() {
+                number(p.member("velocity"))?
+            } else if on {
+                1.0
+            } else {
+                0.0
+            };
+            if !(0.0..=1.0).contains(&velocity) {
+                return Err(invalid("velocity is 0..1"));
+            }
+            let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
+            if !session.pad(pad, on, velocity, channel as i32).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "pads.pressure" => {
+            fields(p, &["pad", "pressure"])?;
+            let pressure = number(p.member("pressure"))?;
+            if !(0.0..=1.0).contains(&pressure) {
+                return Err(invalid("pressure is 0..1"));
+            }
+            let pad = integer(p.member("pad"), (PADS - 1) as u32)?;
+            if !session.pad_pressure(pad, pressure).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "panel.lamps" => panel_lamps(session, p),
         "params.gesture" => {
             fields(p, &["node", "param", "begin"])?;
             let n = node(session, p.member("node"))?;
@@ -822,6 +887,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "packages.job" => packages_install::packages_job(session, p),
         "packages.removePart" => packages_uninstall::remove_part(session, p),
         "packages.uninstall" => packages_uninstall::uninstall(session, p),
+        "plugins.list" => plugins::list(session, p),
+        "plugins.addBuild" => plugins::add_or_remove(session, p, true),
+        "plugins.remove" => plugins::add_or_remove(session, p, false),
+        "plugins.keep" => plugins::keep(session, p),
+        "plugins.removeUnused" => plugins::remove_unused(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
@@ -1771,8 +1841,13 @@ fn encode(n: f64) -> String {
 fn transport(session: &Session) -> String {
     let s = session.transport_state();
     let source = if session.clock_source() == ClockSource::Internal { "internal" } else { "midi" };
-    // shortcut: clock outputs are not in the Rust layer yet (transport.set refuses them), so the list is empty.
-    format!(r#"{{"playing":{},"tempo":{},"beat":{},"clockSource":"{source}","clockOutputs":[]}}"#, s.playing, encode(s.tempo), encode(s.beat))
+    format!(
+        r#"{{"playing":{},"tempo":{},"beat":{},"clockSource":"{source}","clockOutputs":{}}}"#,
+        s.playing,
+        encode(s.tempo),
+        encode(s.beat),
+        devices_json(&s.clock_outputs)
+    )
 }
 
 fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
@@ -1781,10 +1856,7 @@ fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
     if play.is_none() && tempo.is_none() && source.is_none() && outputs.is_none() && ramp.is_none() {
         return Err(invalid("No transport fields supplied"));
     }
-    if outputs.is_some() {
-        // shortcut: MIDI clock outputs (device rules) come with the MIDI outputs section; until then not found in the Rust.
-        return Err(Failure::new(-32601, "Method not found"));
-    }
+    let clock_outputs = if outputs.is_some() { devices_from(outputs)? } else { Vec::new() };
     let playing = if play.is_some() { boolean(play)? } else { false };
     let bpm = if tempo.is_some() { number(tempo)? } else { 120.0 };
     if !(1.0..=1000.0).contains(&bpm) {
@@ -1835,7 +1907,54 @@ fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
     if source.is_some() {
         session.set_clock_source(if clock == "internal" { ClockSource::Internal } else { ClockSource::MidiClock });
     }
+    if outputs.is_some() {
+        session.set_clock_outputs(clock_outputs).map_err(|e| invalid(&e))?;
+    }
     Ok(r#"{"accepted":true}"#.to_owned())
+}
+
+fn panel_lamps(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["set"])?;
+    let mut lamps = Vec::new();
+    for v in array(p.member("set"), 1024, 1)? {
+        fields(v, &["control", "lamp", "on", "level", "color"])?;
+        let mut l = Lamp::default();
+        if v.member("control").is_none() {
+            l.number = Some(integer(v.member("lamp"), 1023)? as u16);
+        } else {
+            if v.member("lamp").is_some() {
+                return Err(invalid("A lamp is a control or a lamp number, not both"));
+            }
+            l.control = string(v.member("control"))?.to_owned();
+        }
+        if v.member("on").is_some() {
+            if v.member("level").is_some() || v.member("color").is_some() {
+                return Err(invalid("A lamp is on/off, a level or a color, not both"));
+            }
+            l.on = boolean(v.member("on"))?;
+        } else if v.member("level").is_some() {
+            if v.member("color").is_some() {
+                return Err(invalid("A lamp is on/off, a level or a color, not both"));
+            }
+            l.level = Some(integer(v.member("level"), 255)? as u8);
+        } else {
+            if v.member("color").is_none() {
+                return Err(invalid("A lamp is on/off, a level or a color, not none"));
+            }
+            if l.control.is_empty() {
+                return Err(invalid("A color names a control's lamps; give its control, not a lamp number"));
+            }
+            let r = array(v.member("color"), 3, 3)?;
+            let [Some(c0), Some(c1), Some(c2)] = [r.first(), r.get(1), r.get(2)] else {
+                return Err(invalid("Array size outside permitted range"));
+            };
+            l.color = Some([integer(Some(c0), 255)? as u8, integer(Some(c1), 255)? as u8, integer(Some(c2), 255)? as u8]);
+        }
+        lamps.push(l);
+    }
+    let r = session.set_lamps(&lamps).map_err(|e| Failure::new(-32005, e))?;
+    let unknown: Vec<String> = r.unknown.iter().map(|u| json::quote(u)).collect();
+    Ok(format!(r#"{{"supported":{},"sent":{},"unknown":{}}}"#, r.supported, r.sent, join(&unknown)))
 }
 
 fn notes_send(session: &mut Session, p: &Value) -> Result<String> {

@@ -723,7 +723,7 @@ fn asset_hashes(assets: &Path, id: &str) -> Vec<String> {
     by_path.into_values().collect()
 }
 
-fn asset_roots(assets: &Path) -> BTreeMap<PathBuf, Vec<AssetRef>> {
+pub(super) fn asset_roots(assets: &Path) -> BTreeMap<PathBuf, Vec<AssetRef>> {
     let mut out: BTreeMap<PathBuf, Vec<AssetRef>> = BTreeMap::new();
     let Ok(text) = fs::read(assets.join("roots.tsv")) else { return out };
     for line in String::from_utf8_lossy(&text).split('\n') {
@@ -803,7 +803,7 @@ fn mark_withdrawn(packages_list: &mut [InstalledPackage]) -> Result<(), String> 
     Ok(())
 }
 
-fn dir_bytes(root: &Path) -> u64 {
+pub(super) fn dir_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
