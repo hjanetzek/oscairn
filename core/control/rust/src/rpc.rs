@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 mod assignments;
 mod controllers;
 mod controls;
+mod recording;
 mod scenes;
 pub(crate) use controls::curve_from;
 
@@ -480,10 +481,13 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status and record come with their sections; not found until then.
-            if topics.iter().any(
-                |t| !matches!(t, Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers"].contains(&s.as_str())),
-            ) {
+            // shortcut: status comes with its section; not found until then.
+            if topics.iter().any(|t| {
+                !matches!(
+                    t,
+                    Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers", "record"].contains(&s.as_str())
+                )
+            }) {
                 return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
@@ -836,6 +840,18 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             }
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "capture.policy"
+        | "capture.buffer"
+        | "record.retro"
+        | "record.stop"
+        | "record.get"
+        | "record.takes"
+        | "record.delete"
+        | "record.rename"
+        | "record.storage"
+        | "record.export"
+        | "record.exportJob"
+        | "record.exportCancel" => recording::recording(session, method, p),
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
@@ -1668,6 +1684,10 @@ pub struct JsonRpc {
     controllers: bool,
     last_controllers: Option<u64>,
     last_controllers_value: String,
+    record: bool,
+    last_record: Option<u64>,
+    last_record_value: String,
+    record_states: BTreeMap<u32, String>,
 }
 
 impl JsonRpc {
@@ -1751,6 +1771,13 @@ impl JsonRpc {
                     self.last_controllers_value.clear();
                 }
                 self.controllers = enabled;
+            }
+            "record" => {
+                if enabled && !self.record {
+                    self.last_record = None;
+                    self.record_states.clear();
+                }
+                self.record = enabled;
             }
             _ => {} // refused before (invoke)
         }
@@ -1853,6 +1880,29 @@ impl JsonRpc {
                 self.last_controllers_value = state;
                 self.last_controllers = Some(now);
             }
+        }
+        // Recording (RFC 0020): the takes being written and each whose state changed since, at most
+        // 10 times a second.
+        if self.record && self.last_record.is_none_or(|last| now < last || now - last >= 100_000_000) {
+            let mut takes = Vec::new();
+            let mut states = BTreeMap::new();
+            for t in session.record_takes() {
+                let live = matches!(t.state.as_str(), "waiting" | "recording" | "finishing");
+                let prev = self.record_states.get(&t.take);
+                if live || prev.is_some_and(|s| s != &t.state) {
+                    takes.push(recording::take_json(&t));
+                }
+                if live || prev.is_some() {
+                    states.insert(t.take, t.state);
+                }
+            }
+            let value = format!(r#"{{"takes":{}}}"#, join(&takes));
+            if !takes.is_empty() && value != self.last_record_value {
+                send("record", &value);
+                self.last_record_value = value;
+            }
+            self.record_states = states;
+            self.last_record = Some(now);
         }
         if self.graph {
             let changes = session.changes_after(self.graph_cursor);
