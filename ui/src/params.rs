@@ -485,6 +485,23 @@ impl Screen {
         }
     }
 
+    /// The parameters the page's widgets map onto the screen knobs for their selections' chosen entries (#736), in
+    /// widget order, duplicates once: each entry's indices into that widget's bound parameters, resolved by the reader.
+    fn widget_knobs(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for w in self.page_widgets() {
+            let Some(id) = w.selection.as_deref() else { continue };
+            let row = self.selected_row(id).saturating_sub(1) as usize;
+            let Some(entry) = w.knobs.get(row) else { continue };
+            for &i in entry {
+                if i < self.own && !out.contains(&i) {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
+
     /// Which of the page's widgets are drawn (the runtime's compiled ones), and the others' fallbacks. Without the
     /// `widgets` feature every widget is its fallback.
     fn look_widgets(&mut self) {
@@ -982,12 +999,40 @@ impl Screen {
         let mut shown: Vec<usize> = self.laid.tiles.iter().filter(|t| t.control != Control::Button && t.param < self.own).map(|t| t.param).collect();
         by_priority(&self.params, &mut shown);
         // A layout's selected table row and its detail come first, so the knobs play the row in view.
+        let mut first: Vec<usize> = Vec::new();
+        let picked = self.picked.is_some();
         if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
             let page = self.entries.get(self.entry).map_or(0, |e| e.page);
-            let first: Vec<usize> = l.pages.get(page).map_or(vec![], |p| p.items.iter().filter(|i| i.table.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r) || i.detail.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r)).map(|i| i.param).collect());
-            shown.sort_by_key(|i| !first.contains(i)); // stable: the order within each part stays
-            let mut seen = vec![];
-            shown.retain(|i| !seen.contains(i) && { seen.push(*i); true });
+            let selected: Vec<usize> = l.pages.get(page).map_or(vec![], |p| p.items.iter().filter(|i| i.table.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r) || i.detail.as_ref().is_some_and(|(t, r)| self.selected_row(t) == *r)).map(|i| i.param).collect());
+            let mut rest = Vec::with_capacity(shown.len());
+            for i in shown {
+                if selected.contains(&i) {
+                    first.push(i);
+                } else {
+                    rest.push(i);
+                }
+            }
+            shown = rest;
+        }
+        // A widget sharing a selection maps the chosen entry's parameters onto the knobs (#736), after any detail's.
+        let mapped = self.widget_knobs();
+        if !mapped.is_empty() {
+            for i in mapped {
+                if !first.contains(&i) {
+                    first.push(i);
+                }
+            }
+            shown.retain(|i| !first.contains(i));
+        }
+        if picked || !first.is_empty() {
+            let mut all = first;
+            all.extend(shown);
+            let mut seen = Vec::new();
+            all.retain(|i| !seen.contains(i) && {
+                seen.push(*i);
+                true
+            });
+            shown = all;
         }
         shown
     }

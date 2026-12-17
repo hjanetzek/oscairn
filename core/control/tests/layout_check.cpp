@@ -295,6 +295,15 @@ int main()
         };
         check(layoutError(bound(128), "p128.json", ps).empty(), "a widget binds 128 parameters");
         expect(bound(129), "p129.json", "/parameters binds more than 128 parameters");
+        // A widget's screen-knob mapping (#736): one list of bound-parameter indices per entry of its selection.
+        const std::string mapped = head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1},{"id":2},{"id":3},{"id":4}],"knobs":[[2,1],[3,0]])") + tail;
+        check(layoutError(mapped, "knobs.json", ps).empty(), "a widget mapping its selection's entries to knobs passes");
+        expect(head + widget(R"(,"parameters":[{"id":1}],"knobs":[[0],[0]])") + tail, "knobs.json", "/knobs needs a \"selection\"");
+        expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0]])") + tail, "knobs.json", "has 1 entries; selection \"op\" has 2");
+        expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[2]])") + tail, "knobs.json", "is not a bound parameter index (0 to 0)");
+        expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[1.5]])") + tail, "knobs.json", "is not a whole number");
+        expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[1e999]])") + tail, "knobs.json", "is not a whole number");
+        expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[9223372036854775808]])") + tail, "knobs.json", "is not a bound parameter index (0 to 0)");
     }
     // Not JSON at all.
     check(layoutError("not json", "x.json", ps).find("not valid JSON") != std::string::npos, "a file that is not JSON is refused");

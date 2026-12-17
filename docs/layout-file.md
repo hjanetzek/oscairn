@@ -199,7 +199,7 @@ plugin declares.
 | `view` | `name` — `fm`, `envelope`, `keymap` or `waveform` | a rich view, one `oscairn.ui` already draws (an FM operator view, an envelope, a key or velocity map, a waveform) |
 | `table` | `id`, `rows`, `columns` | a table with one row per `rows`-numbered index (an FM plugin's operators, a sampler's elements or zones); each `columns` entry (`label`, `parameter`) a parameter column bound by `{i}` |
 | `detail` | `from` (a `table`'s or `selection`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
-| `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `data`, `selection`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
+| `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `knobs`, `data`, `selection`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
 | `selection` | `id`, `count` (+ optional `label`) | version 2: a choice of one of `count` (1 to 64) shared by the page's widgets, details and rules, drawn by the host as one row of numbered buttons (a list past eight) ([A shared selection](#a-shared-selection)) |
 
 A `table`'s `columns` are parameter references (with `{i}`), one per row. A `detail`'s `elements`
@@ -218,6 +218,9 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
   "parameters": [                          // optional, at most 128: its values[0], values[1]... in this order
     { "module": "Envelope", "field": "attack", "index": 0 },
     { "module": "Envelope", "field": "release", "index": 0 } ],
+  "selection": "operator",                 // optional: the id of a selection or table on the page
+  "knobs": [                               // optional (#736): per entry of `selection`, indices into `parameters`
+    [0, 1], [2, 3] ],                      //   the screen knobs play for the chosen entry
   "data": [],                              // optional: the names of plugin-computed feeds (not drawn yet, #626)
   "fallback": { "element": "view", "name": "envelope" },  // required: drawn wherever the widget cannot be
   "place": { "x": 0, "y": 0, "w": 4, "h": 2 } }           // required
@@ -228,6 +231,11 @@ A version 2 file may draw a widget the plugin ships: a `.slint` file the host co
 JSON path is `.../fallback/0`); a widget never leaves a hole. A host built without widgets, a host that does not
 support `api`, and a widget that fails the check or a limit while drawn all draw the fallback. `selection` names a
 `selection` (or a `table`) on the same page whose choice the widget shares ([A shared selection](#a-shared-selection)).
+`knobs` (optional, #736) puts the chosen entry's parameters on the screen knobs without a `detail`: one list per entry
+of the `selection` (or `table`) named by `selection`, each a list of at most 128 indices into `parameters`, in the
+order the knobs play them. It needs a `selection`, has exactly as many entries as that selection has, and every index
+names one of the widget's bound parameters. Changing the selection changes the knobs at once. A `detail` from the same
+selection still plays its controls first, then the widget's mapping, then the rest of the page's knobs.
 
 ### A shared selection
 
@@ -249,7 +257,8 @@ Its `id` is one with the page's tables': a `detail`'s `from`, a `visible` rule's
 name either, and the entries are numbered from 1 as a table's rows are. A widget that names it is told the entry
 chosen and may choose another in answer to the person ([the widgets guide](layout-widgets.md#a-shared-selection)). A
 `detail` from it shows the chosen entry's controls, and the knobs under the screen play those first, so they follow the
-selection. A selection belongs on its page, not inside a `detail`.
+selection; a widget that maps `knobs` puts the chosen entry's parameters on them too, without a detail. A selection
+belongs on its page, not inside a `detail`.
 
 ### Visibility rules
 
@@ -358,8 +367,9 @@ the JSON path and the problem, when:
   `label`, `image`, `table`, `detail`, `view`, or `widget` or `selection` in a version 2 file;
 - a `widget`'s `source` is not a `.slint` file under its layout folder's `widgets/` of plain names, its `component`
   is not a name, its `api` is not a whole number from 1, it lacks a `place` or a `fallback`, it binds more than 128
-  `parameters`, `data` is not a list of names, its `selection` is no selection or table on the page, or its
-  `fallback` is not a control, a `label` or a `view` (or fails as that element would);
+  `parameters`, `data` is not a list of names, its `selection` is no selection or table on the page, its `knobs` lacks a
+  `selection`, has another number of entries than the selection, or names an index past its bound parameters (or not a
+  whole number), or its `fallback` is not a control, a `label` or a `view` (or fails as that element would);
 - a `selection` lacks `id` or `count` (a whole number from 1 to 64), or is inside a `detail`;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
