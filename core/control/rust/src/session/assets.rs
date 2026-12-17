@@ -863,7 +863,7 @@ impl Session {
         }
         let user = ensure_user_library(&root)?;
         let size = meta.len();
-        let room = sys::available_space(Path::new(&user.path)).map_err(|_| format!("not enough room for {name}"))?;
+        let room = sys::disk_space(Path::new(&user.path)).map_err(|_| format!("not enough room for {name}"))?.0;
         if size > room || room - size < (256u64 << 20) {
             return Err(format!("not enough room for {name}"));
         }
