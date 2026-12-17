@@ -78,7 +78,7 @@ mod tty {
         pub fn posix_openpt(flags: c_int) -> c_int;
         pub fn grantpt(fd: c_int) -> c_int;
         pub fn unlockpt(fd: c_int) -> c_int;
-        pub fn ptsname(fd: c_int) -> *mut c_char;
+        pub fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int;
         pub fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
         pub fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
         pub fn cfmakeraw(termios_p: *mut Termios);
@@ -100,9 +100,9 @@ impl Pty {
         assert!(fd >= 0, "a pty master");
         assert_eq!(unsafe { grantpt(fd) }, 0, "grantpt");
         assert_eq!(unsafe { unlockpt(fd) }, 0, "unlockpt");
-        let name = unsafe { ptsname(fd) };
-        assert!(!name.is_null(), "a pty slave's name");
-        let path = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        let mut buf = [0 as std::os::raw::c_char; 128];
+        assert_eq!(unsafe { ptsname_r(fd, buf.as_mut_ptr(), buf.len()) }, 0, "a pty slave's name");
+        let path = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
         Pty { master: Some(unsafe { File::from_raw_fd(fd) }), path }
     }
 
@@ -530,11 +530,11 @@ fn the_reader_logs_open_and_raw_failures_as_the_cpp() {
     let plain_text = plain.to_string_lossy().into_owned();
     let expected = run_oracle(&["readerfail".into(), plain_text.clone()], &[]);
     let want = readerfail_rust(&plain_text);
+    let contents = std::fs::read(&plain).expect("reads the plain file");
     let _ = std::fs::remove_file(&plain);
     assert!(expected == want, "a device not made raw:\n--- C++\n{expected}\n--- Rust\n{want}");
     assert!(expected.contains("cannot be made raw with echo off; not reading it, so nothing read is sent back"), "the raw failure is logged:\n{expected}");
     assert!(expected.ends_with("counts 0\n"), "nothing opened:\n{expected}");
-    let contents = std::fs::read(&plain).unwrap_or_default();
     assert!(contents.is_empty(), "the plain file received nothing: {}", hex(&contents));
 }
 
