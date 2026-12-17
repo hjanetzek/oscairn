@@ -14,6 +14,7 @@ use crate::sys;
 use oscairn_package::rules::platform;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};

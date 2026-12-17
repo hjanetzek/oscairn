@@ -118,6 +118,7 @@ fn types_libraries_folders_and_persistence() {
     let mut session = Session::new(48000.0, 512).unwrap();
     let mut rpc = JsonRpc::new();
     let canonical = std::fs::canonicalize(&extra).unwrap().display().to_string();
+    let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical).to_owned();
     let folders = call(&mut rpc, &mut session, "library.folders", "{}");
     let list = array_field(folders.member("result").unwrap(), "folders");
     assert_eq!(list, &[Value::String(canonical.clone())]);
