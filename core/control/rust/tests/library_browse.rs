@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Integration tests for RFC 0049 Stage 4 Section 6 slice 2 (library browsing, folders, metadata).
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+use oscairn_control::json::{self, Value};
+use oscairn_control::{JsonRpc, Session};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct TempHome {
+    _guard: MutexGuard<'static, ()>,
+    path: PathBuf,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl TempHome {
+    fn new(tag: &str) -> Self {
+        let guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::temp_dir().join(format!("oscairn-s6-lib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let prev = std::env::var_os("OSCAIRN_DATA_HOME");
+        std::env::set_var("OSCAIRN_DATA_HOME", &path);
+        Self { _guard: guard, path, prev }
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
+            None => std::env::remove_var("OSCAIRN_DATA_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn call(rpc: &mut JsonRpc, session: &mut Session, method: &str, params: &str) -> Value {
+    let req = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+    let raw = rpc.dispatch(session, req.as_bytes()).unwrap();
+    json::parse(raw.as_bytes()).unwrap()
+}
+
+fn err_code_msg(v: &Value) -> (i64, String) {
+    let e = v.member("error").unwrap_or_else(|| panic!("expected error, got {v:?}"));
+    let code = match e.member("code").unwrap() {
+        Value::Number(n) => n.parse::<i64>().unwrap(),
+        other => panic!("expected error code, got {other:?}"),
+    };
+    let msg = match e.member("message").unwrap() {
+        Value::String(s) => s.clone(),
+        other => panic!("expected error message, got {other:?}"),
+    };
+    (code, msg)
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+    match v.member(key).unwrap_or_else(|| panic!("missing {key} in {v:?}")) {
+        Value::String(s) => s.as_str(),
+        other => panic!("expected string for {key}, got {other:?}"),
+    }
+}
+
+fn array_field<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.member(key).unwrap_or_else(|| panic!("missing {key} in {v:?}")) {
+        Value::Array(a) => a.as_slice(),
+        other => panic!("expected array for {key}, got {other:?}"),
+    }
+}
+
+fn write_perf(dir: &Path, id: &str, name: &str, desc: &str, tags: &str, color: &str, nodes: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let doc = format!(
+        r#"{{"format":"oscairn.performance","version":13,"info":{{"id":"{id}","name":"{name}","description":"{desc}","tags":{tags},"color":"{color}","revision":"rev1","parent":"","hash":"h1","origin":null}},"nodes":{nodes}}}"#
+    );
+    std::fs::write(dir.join("performance.json"), doc).unwrap();
+}
+
+#[test]
+fn types_libraries_folders_and_persistence() {
+    let home = TempHome::new("folders");
+    let extra = home.path.join("External");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra_str = json::quote(&extra.display().to_string());
+
+    {
+        let mut session = Session::new(48000.0, 512).unwrap();
+        let mut rpc = JsonRpc::new();
+
+        let types = call(&mut rpc, &mut session, "library.types", "{}");
+        let list = array_field(types.member("result").unwrap(), "types");
+        assert_eq!(list.len(), 4);
+        assert_eq!(str_field(&list[0], "id"), "oscairn.performance");
+        assert_eq!(str_field(&list[0], "kind"), "performance");
+
+        let libs = call(&mut rpc, &mut session, "library.libraries", "{}");
+        assert!(array_field(libs.member("result").unwrap(), "libraries").is_empty());
+
+        let folders = call(&mut rpc, &mut session, "library.folders", "{}");
+        assert!(array_field(folders.member("result").unwrap(), "folders").is_empty());
+
+        let add = call(&mut rpc, &mut session, "library.addFolder", &format!(r#"{{"folder":{extra_str}}}"#));
+        assert_eq!(add.member("result").unwrap().member("accepted"), Some(&Value::Bool(true)));
+
+        // Adding again is idempotent.
+        let add2 = call(&mut rpc, &mut session, "library.addFolder", &format!(r#"{{"folder":{extra_str}}}"#));
+        assert_eq!(add2.member("result").unwrap().member("accepted"), Some(&Value::Bool(true)));
+
+        let missing = call(&mut rpc, &mut session, "library.addFolder", r#"{"folder":"/nonexistent/oscairn/path"}"#);
+        let (code, msg) = err_code_msg(&missing);
+        assert_eq!(code, -32602);
+        assert!(msg.starts_with("not a folder: "), "{msg}");
+    }
+
+    // Reopen session and verify folder persisted in library/user.json.
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+    let canonical = std::fs::canonicalize(&extra).unwrap().display().to_string();
+    let folders = call(&mut rpc, &mut session, "library.folders", "{}");
+    let list = array_field(folders.member("result").unwrap(), "folders");
+    assert_eq!(list, &[Value::String(canonical.clone())]);
+
+    let rem = call(&mut rpc, &mut session, "library.removeFolder", &format!(r#"{{"folder":{}}}"#, json::quote(&canonical)));
+    assert_eq!(rem.member("result").unwrap().member("accepted"), Some(&Value::Bool(true)));
+
+    let rem_again = call(&mut rpc, &mut session, "library.removeFolder", &format!(r#"{{"folder":{}}}"#, json::quote(&canonical)));
+    let (code, msg) = err_code_msg(&rem_again);
+    assert_eq!(code, -32602);
+    assert!(msg.starts_with("not a folder the library indexes: "), "{msg}");
+}
+
+#[test]
+fn query_favorite_tag_edit_copy_delete_roundtrip() {
+    let home = TempHome::new("roundtrip");
+    write_perf(&home.path.join("Performances/Beta.oscairn"), "id-beta", "Beta", "Bright lead", r#"["lead","live"]"#, "#00ff00", "[]");
+    write_perf(&home.path.join("Performances/Alpha.oscairn"), "id-alpha", "Alpha", "Warm pad", r#"["pad","live"]"#, "#112233", "[]");
+
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+
+    // Rescan returns item count.
+    let rescan = call(&mut rpc, &mut session, "library.rescan", "{}");
+    assert_eq!(rescan.member("result").unwrap().member("items"), Some(&Value::Number("2".into())));
+
+    // Sorted by lowercase name: Alpha before Beta.
+    let q = call(&mut rpc, &mut session, "library.query", "{}");
+    let res = q.member("result").unwrap();
+    let items = array_field(res, "items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(str_field(&items[0], "id"), "id-alpha");
+    assert_eq!(str_field(&items[0], "type"), "oscairn.performance");
+    assert_eq!(str_field(&items[1], "id"), "id-beta");
+
+    // Favorite & filter.
+    assert_eq!(
+        call(&mut rpc, &mut session, "library.favorite", r#"{"id":"id-beta","favorite":true}"#).member("result").unwrap().member("accepted"),
+        Some(&Value::Bool(true))
+    );
+    let fav_q = call(&mut rpc, &mut session, "library.query", r#"{"favorites":true}"#);
+    let fav_items = array_field(fav_q.member("result").unwrap(), "items");
+    assert_eq!(fav_items.len(), 1);
+    assert_eq!(str_field(&fav_items[0], "id"), "id-beta");
+    assert_eq!(fav_items[0].member("favorite"), Some(&Value::Bool(true)));
+
+    // Missing favorite returns -32005 (matching C++ json_rpc.cpp).
+    let (code, msg) = err_code_msg(&call(&mut rpc, &mut session, "library.favorite", r#"{"id":"nope","favorite":true}"#));
+    assert_eq!((code, msg.as_str()), (-32005, "no such library item"));
+
+    // Tag hiding & color.
+    call(&mut rpc, &mut session, "library.tag", r##"{"tag":"live","hidden":true,"color":"#abcdef"}"##);
+    let tq = call(&mut rpc, &mut session, "library.query", "{}");
+    let tres = tq.member("result").unwrap();
+    assert_eq!(array_field(tres, "hiddenTags"), &[Value::String("live".into())]);
+    assert_eq!(array_field(tres, "tagColors").len(), 1);
+    // Hidden tag omitted from counts.
+    assert!(array_field(tres, "tags").iter().all(|t| str_field(t, "tag") != "live"));
+
+    // Invalid tag & color return -32602.
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.tag", r#"{"tag":"","hidden":false}"#)), (-32602, "invalid tag".into()));
+    assert_eq!(
+        err_code_msg(&call(&mut rpc, &mut session, "library.tag", r#"{"tag":"ok","color":"red"}"#)),
+        (-32602, "a tag's color is #rrggbb, or empty for none".into())
+    );
+
+    // Edit metadata (and confirm open performance.info is untouched when ID differs).
+    call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        r##"{"id":"id-alpha","name":"Alpha Edited","description":"Updated","tags":["pad"],"color":"#445566"}"##,
+    );
+    let eq = call(&mut rpc, &mut session, "library.query", r#"{"id":"id-alpha"}"#);
+    let edited = &array_field(eq.member("result").unwrap(), "items")[0];
+    assert_eq!(str_field(edited, "name"), "Alpha Edited");
+    assert_eq!(str_field(edited, "color"), "#445566");
+
+    // Copy creates a new item with "<name> copy" and fresh 16-hex ID.
+    let cp = call(&mut rpc, &mut session, "library.copy", r#"{"id":"id-alpha"}"#);
+    let new_id = str_field(cp.member("result").unwrap(), "id").to_owned();
+    assert_ne!(new_id, "id-alpha");
+    assert_eq!(new_id.len(), 16);
+    let cq = call(&mut rpc, &mut session, "library.query", &format!(r#"{{"id":"{new_id}"}}"#));
+    let copied = &array_field(cq.member("result").unwrap(), "items")[0];
+    assert_eq!(str_field(copied, "name"), "Alpha Edited copy");
+
+    // Delete removes the copied item.
+    call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{new_id}"}}"#));
+    let dq = call(&mut rpc, &mut session, "library.query", &format!(r#"{{"id":"{new_id}"}}"#));
+    assert!(array_field(dq.member("result").unwrap(), "items").is_empty());
+}
+
+#[test]
+fn locked_library_in_place_and_missing_plugins() {
+    let home = TempHome::new("locked");
+    // Installed locked library.
+    let pack = home.path.join("Libraries/pack1");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("library.json"), r#"{"id":"pack1","name":"Factory Pack"}"#).unwrap();
+    write_perf(
+        &pack.join("Performances/Factory.oscairn"),
+        "factory-1",
+        "Factory",
+        "Locked item",
+        r#"["factory"]"#,
+        "",
+        r#"[{"id":1,"name":"n1","plugin":{"format":"clap","id":"org.missing.synth","version":"1.0"}}]"#,
+    );
+
+    // Custom in-place type + external folder with a file.
+    let types_dir = home.path.join("Types/org.example");
+    std::fs::create_dir_all(&types_dir).unwrap();
+    std::fs::write(
+        types_dir.join("org.example.wav.json"),
+        r#"{"format":"oscairn.type","version":1,"id":"org.example.wav","name":"Wav","plural":"Wavs","recognize":{"extensions":[".wav"]},"storage":"in-place","folder":"Wavs","identity":"path","fields":[]}"#,
+    )
+    .unwrap();
+    let owner = home.path.join("Libraries/org.example");
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::write(owner.join("library.json"), r#"{"id":"org.example","name":"Example"}"#).unwrap();
+    let wav_dir = home.path.join("WavsDir");
+    std::fs::create_dir_all(&wav_dir).unwrap();
+    std::fs::write(wav_dir.join("kick.wav"), "RIFF").unwrap();
+
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+
+    // library.libraries lists pack1 with 1 item.
+    let libs = call(&mut rpc, &mut session, "library.libraries", "{}");
+    let lib_list = array_field(libs.member("result").unwrap(), "libraries");
+    let pack_entry = lib_list.iter().find(|l| str_field(l, "id") == "pack1").unwrap();
+    assert_eq!(str_field(pack_entry, "name"), "Factory Pack");
+    assert_eq!(pack_entry.member("items"), Some(&Value::Number("1".into())));
+
+    // missing:true reported for uninstalled plugin.
+    let fq = call(&mut rpc, &mut session, "library.query", r#"{"source":"pack1"}"#);
+    let fitem = &array_field(fq.member("result").unwrap(), "items")[0];
+    assert_eq!(fitem.member("missing"), Some(&Value::Bool(true)));
+    assert_eq!(str_field(fitem, "library"), "pack1");
+
+    // Editing a locked library item is refused.
+    let (code, msg) = err_code_msg(&call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        r#"{"id":"factory-1","name":"X","description":"","tags":[]}"#,
+    ));
+    assert_eq!((code, msg.as_str()), (-32005, "Performance: a locked library's items cannot be edited; copy it into your own first"));
+
+    // Copying a locked library item succeeds without " copy" suffix and sets origin.
+    let cp = call(&mut rpc, &mut session, "library.copy", r#"{"id":"factory-1"}"#);
+    let copied_id = str_field(cp.member("result").unwrap(), "id").to_owned();
+    let cq = call(&mut rpc, &mut session, "library.query", &format!(r#"{{"id":"{copied_id}"}}"#));
+    let citem = &array_field(cq.member("result").unwrap(), "items")[0];
+    assert_eq!(str_field(citem, "name"), "Factory");
+    assert_eq!(str_field(citem, "library"), "");
+    let doc_text = std::fs::read_to_string(Path::new(str_field(citem, "path")).join("performance.json")).unwrap();
+    assert!(doc_text.contains(r#""library":"pack1""#), "{doc_text}");
+    assert!(doc_text.contains(r#""item":"factory-1""#), "{doc_text}");
+
+    // Add external wav folder and verify in-place item refuses edit, copy, and delete.
+    call(&mut rpc, &mut session, "library.addFolder", &format!(r#"{{"folder":{}}}"#, json::quote(&wav_dir.display().to_string())));
+    let all = call(&mut rpc, &mut session, "library.query", "{}");
+    let wav = array_field(all.member("result").unwrap(), "items").iter().find(|i| i.member("inPlace") == Some(&Value::Bool(true))).unwrap().clone();
+    let wav_id = str_field(&wav, "id");
+    assert_eq!(wav.member("readOnly"), Some(&Value::Bool(true)));
+
+    let (_, edit_msg) = err_code_msg(&call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        &format!(r#"{{"id":"{wav_id}","name":"X","description":"","tags":[]}}"#),
+    ));
+    assert_eq!(edit_msg, "Performance: it is read-only: the package of its type is not installed, or it is indexed in place");
+    let (_, copy_msg) = err_code_msg(&call(&mut rpc, &mut session, "library.copy", &format!(r#"{{"id":"{wav_id}"}}"#)));
+    assert_eq!(copy_msg, "Performance: it is read-only: the package of its type is not installed, or it is indexed in place");
+    let (_, del_msg) = err_code_msg(&call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{wav_id}"}}"#)));
+    assert_eq!(del_msg, "Performance: an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead");
+    assert!(wav_dir.join("kick.wav").exists());
+}
+
+#[test]
+fn hostile_inputs_and_permissions() {
+    let home = TempHome::new("hostile");
+    let perf = home.path.join("Performances/Safe.oscairn");
+    write_perf(&perf, "safe-1", "Safe", "", "[]", "", "[]");
+
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+
+    // Query validation errors.
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"id":""}"#)), (-32602, "Empty library ID".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"source":""}"#)), (-32602, "Empty library source".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"kind":"oscairn.performance"}"#)), (-32602, "Unknown library kind".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"kind":"sample"}"#)), (-32602, "Unknown library kind".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"type":"performance"}"#)), (-32602, "Unknown item type".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"type":[]}"#)).0, -32602);
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"limit":0}"#)), (-32602, "Invalid limit".into()));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "library.query", r#"{"limit":1001}"#)), (-32602, "Invalid limit".into()));
+
+    // Invalid info on edit.
+    let (code, msg) = err_code_msg(&call(&mut rpc, &mut session, "library.edit", r#"{"id":"safe-1","name":"x","description":"","tags":[],"color":"nope"}"#));
+    assert_eq!((code, msg.as_str()), (-32005, "Performance: invalid info"));
+    let (code, msg) = err_code_msg(&call(&mut rpc, &mut session, "library.edit", r#"{"id":"safe-1","name":"x","description":"","tags":[""]}"#));
+    assert_eq!((code, msg.as_str()), (-32005, "Performance: invalid info"));
+
+    // Symlink inside item folder rejected on copy, no leftover copy folder.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&perf, perf.join("loop")).unwrap();
+        let (code, msg) = err_code_msg(&call(&mut rpc, &mut session, "library.copy", r#"{"id":"safe-1"}"#));
+        assert_eq!(code, -32005);
+        assert!(msg.contains("symbolic link"), "{msg}");
+        assert!(!home.path.join("Performances/Safe copy.oscairn").exists());
+    }
+
+    // App without library permission gets -32008.
+    let mut app = JsonRpc::new();
+    app.restrict(0);
+    for method in ["library.types", "library.libraries", "library.folders", "library.rescan", "library.query"] {
+        let (code, msg) = err_code_msg(&call(&mut app, &mut session, method, "{}"));
+        assert_eq!(code, -32008);
+        assert_eq!(msg, format!("{method} needs the library permission"));
+    }
+    // App WITH library permission (4) may browse, but addFolder/removeFolder refuse file paths.
+    app.restrict(4);
+    assert!(call(&mut app, &mut session, "library.types", "{}").member("result").is_some());
+    let (code, msg) = err_code_msg(&call(&mut app, &mut session, "library.addFolder", r#"{"folder":"/tmp"}"#));
+    assert_eq!((code, msg.as_str()), (-32008, "library.addFolder takes no file path from an app"));
+    let (code, msg) = err_code_msg(&call(&mut app, &mut session, "library.removeFolder", r#"{"folder":"/tmp"}"#));
+    assert_eq!((code, msg.as_str()), (-32008, "library.removeFolder takes no file path from an app"));
+}

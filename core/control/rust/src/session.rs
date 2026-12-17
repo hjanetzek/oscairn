@@ -23,6 +23,7 @@ use std::sync::Arc;
 mod assignments;
 mod controller_input;
 mod controls;
+mod library;
 mod parts;
 mod performance;
 mod recording;
@@ -41,8 +42,9 @@ pub use parts::{
     functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, DEVICE_MATCHES,
     DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
-pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
+pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
+pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
 

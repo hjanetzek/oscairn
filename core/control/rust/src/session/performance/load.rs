@@ -666,7 +666,7 @@ impl Session {
         within(&at, &data.join("Plugins")).then_some(at)
     }
     /// storedPlugin: this platform's build of the plugin in the store.
-    fn stored_plugin(format: &str, id: &str, version: &str) -> Option<PathBuf> {
+    pub(in crate::session) fn stored_plugin(format: &str, id: &str, version: &str) -> Option<PathBuf> {
         let folder = crate::files::data_home().ok()?.join("Plugins").join(format).join(oscairn_package::rules::plugin_folder_name(id, version));
         let here = folder.join(oscairn_package::rules::platform());
         let extension = if format == "lv2" { "lv2" } else { "clap" };
