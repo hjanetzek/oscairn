@@ -197,7 +197,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")

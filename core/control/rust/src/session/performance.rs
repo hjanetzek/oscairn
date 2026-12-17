@@ -78,7 +78,7 @@ pub(super) struct State {
     /// Nodes edited in their plugin's own editor since they opened (edited_).
     pub(in crate::session) edited: std::collections::BTreeSet<u32>,
     /// Instances kept warm out of the graph (warm_), and when they were last serviced.
-    pub(super) warm: Vec<load::Free>,
+    pub(in crate::session) warm: Vec<load::Free>,
     tended: Option<Instant>,
     /// Outgoing sounds beside incoming ones, going once idle (retiringSounds_).
     retiring: Vec<load::Retiring>,
@@ -530,7 +530,7 @@ impl Session {
 
     /// Session::buildDigest: a build's digest, read again once it is rebuilt (or, `fresh`, whenever asked), at most once
     /// a second otherwise; empty when it is not there or cannot be read.
-    fn build_digest(&mut self, path: &str, fresh: bool) -> String {
+    pub(in crate::session) fn build_digest(&mut self, path: &str, fresh: bool) -> String {
         let known = self.performance.digests.entry(path.to_owned()).or_default();
         let now = Instant::now();
         if !fresh && !known.digest.is_empty() && known.checked.is_some_and(|c| now - c < Duration::from_secs(1)) {

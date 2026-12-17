@@ -1,0 +1,1978 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Resource budgets, admission, measurements, apps memory and residents (RFC 0025, RFC 0045,
+//! RFC 0049 step 4 section 4), ported from `core/control/src/budget.cpp`, `busiest_load.h`,
+//! and the resident-memory helpers of `performance.cpp`.
+
+use super::Session;
+use crate::files::{self, repository::older};
+use crate::json::{self, Value};
+use clap_sys::ext::audio_ports::CLAP_AUDIO_PORT_IS_MAIN;
+use oscairn_package::rules::{platform, plugin_folder_name};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default guess for a plugin never measured here (budget.cpp's `unmeasuredCpu`, `workerFloor`).
+const UNMEASURED_CPU: f64 = 0.02;
+const WORKER_FLOOR: u64 = 8 << 20;
+
+/// Measurement constants (budget.cpp).
+#[allow(dead_code)] // used by record_sample once oscairn-clap-host exposes cpu_microseconds
+const REST_BLOCKS: f64 = 4000.0;
+#[allow(dead_code)]
+const FALL_BLOCKS: f64 = 60000.0;
+const QUIET_SECONDS: f64 = 0.5;
+#[allow(dead_code)]
+const LONG_TICK_SECONDS: f64 = 0.25;
+#[allow(dead_code)]
+const RESTART_SECONDS: f64 = 2.0;
+#[allow(dead_code)]
+const ENOUGH_SAMPLES: u32 = 100;
+#[allow(dead_code)]
+const SEED_SAMPLES: u32 = 4;
+#[allow(dead_code)]
+const WARMUP_BLOCKS: u64 = 32;
+const CERTAIN_BLOCKS: u32 = 8000;
+const MEASUREMENTS_VERSION: i64 = 6;
+const MAX_MEASUREMENTS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_STATE_DIGEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ESTIMATE_JSON_BYTES: u64 = 4096;
+const MAX_MEMORY_VALUE: f64 = (1u64 << 40) as f64;
+
+/// Resource budget (`Control::Budget`, control.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Budget {
+    pub cpu: f64,
+    pub memory: u64,
+    pub device: u64,
+    pub system: u64,
+    pub floor: u64,
+    pub margin: u64,
+    pub available: u64,
+    /// Most that apps' own reservations may hold in all (0: none set).
+    pub app_cap: u64,
+}
+
+/// An app's memory reservation (`Control::AppMemory`, control.h).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppMemory {
+    pub app: String,
+    pub reserve: u64,
+    pub reason: String,
+    pub locked: bool,
+    /// Monotonic counter of when it started or was last in front, for LRU eviction.
+    pub used: u64,
+}
+
+/// Result of asking to launch an app (`Control::Launch`, renamed to avoid colliding with `scenes::Launch`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppLaunch {
+    pub admitted: bool,
+    pub offer_next: bool,
+    pub reason: String,
+}
+
+/// The memory classes now (`Control::MemoryState`, control.h).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryState {
+    pub device: u64,
+    pub reserved: u64,
+    pub share: u64,
+    pub floor: u64,
+    pub margin: u64,
+    pub committed: u64,
+    pub opportunistic: u64,
+    pub available: u64,
+    pub system_available: u64,
+    pub shell: u64,
+    pub running: Vec<AppMemory>,
+    pub always_available: Vec<AppMemory>,
+    pub next_prepared: bool,
+    pub next_committed: bool,
+}
+
+/// Resident plugin instances released by `memory.release` (`Control::Released`, control.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    pub instances: u32,
+    pub bytes: u64,
+}
+
+/// One plugin's estimated or measured cost (`Control::Cost`, control.h).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cost {
+    pub name: String,
+    pub plugin: String,
+    pub cpu: f64,
+    pub memory: u64,
+    pub measured: bool,
+    pub part: String,
+    pub certain: bool,
+    pub rest: f64,
+    pub earlier: bool,
+}
+
+impl Default for Cost {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            plugin: String::new(),
+            cpu: 0.0,
+            memory: 0,
+            measured: false,
+            part: String::new(),
+            certain: true,
+            rest: 0.0,
+            earlier: false,
+        }
+    }
+}
+
+/// What a Performance needs against the budget (`Control::Estimate`, control.h).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Estimate {
+    pub cpu: f64,
+    pub memory: u64,
+    pub plugins: Vec<Cost>,
+    pub budget: Budget,
+    pub fits: bool,
+    pub seamless: bool,
+    pub longest: f64,
+    pub cores: u32,
+    pub uncertain: bool,
+    pub fades: bool,
+}
+
+impl Default for Estimate {
+    fn default() -> Self {
+        Self {
+            cpu: 0.0,
+            memory: 0,
+            plugins: Vec::new(),
+            budget: Budget::default(),
+            fits: true,
+            seamless: true,
+            longest: 0.0,
+            cores: 1,
+            uncertain: false,
+            fades: false,
+        }
+    }
+}
+
+/// Per-plugin-build measurement (`Session::Measurement`, session.h).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Measurement {
+    pub cpu: f64,
+    pub rest: f64,
+    pub voice: f64,
+    pub voices: u32,
+    pub memory: u64,
+    pub samples: u32,
+    pub declared: u64,
+    pub contexts: u32,
+    pub per_context: u64,
+    pub sounds: u32,
+    pub day: u32,
+    pub earlier: bool,
+}
+
+/// Each part's downstream buses (by `"part <id>"`).
+pub(crate) type Feeds = BTreeMap<String, Vec<String>>;
+
+/// Busiest sustained load tracker (`BusiestLoad`, busiest_load.h).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BusiestLoad {
+    recent: [f64; Self::WINDOW],
+    ticks: u64,
+    pub fast: f64,
+}
+
+#[allow(dead_code)]
+impl BusiestLoad {
+    pub const WINDOW: usize = 5;
+    pub const FAST_BLOCKS: f64 = 400.0;
+
+    /// A tick's share over its blocks; false until the window is full.
+    pub fn add(&mut self, share: f64, blocks: u64) -> bool {
+        let slot = (self.ticks % Self::WINDOW as u64) as usize;
+        if let Some(entry) = self.recent.get_mut(slot) {
+            *entry = share;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        if self.ticks < Self::WINDOW as u64 {
+            return false;
+        }
+        let mut sorted = self.recent;
+        sorted.sort_by(f64::total_cmp);
+        let med = sorted.get(Self::WINDOW / 2).copied().unwrap_or(0.0);
+        self.fast += (med - self.fast) * (blocks as f64 / Self::FAST_BLOCKS).min(1.0);
+        true
+    }
+}
+
+/// Per-node runtime learning state (`Session::Learning`).
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub(crate) struct Learning {
+    blocks: u64,
+    cpu: f64,
+    seen: u64,
+    settle: u64,
+    restarts: u64,
+    misses: u64,
+    rest_n: u32,
+    voice_n: u32,
+    busiest: BusiestLoad,
+}
+
+/// Raw tick sample fed into `record_sample`.
+#[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)]
+pub(crate) struct SampleInput {
+    pub total_blocks: u64,
+    pub total_cpu_us: f64,
+    pub restarts: u64,
+    pub deadline_misses: u64,
+    pub voices: u32,
+    pub silent: bool,
+    pub sounds: u32,
+}
+
+/// Callback notified when an app is let go so its host can tell it to save before closing.
+pub type AppLetGoCallback = Box<dyn FnMut(&str) + Send>;
+
+/// Budget and app-memory state owned by `Session`.
+#[derive(Default)]
+pub(super) struct State {
+    budget: Budget,
+    shell: u64,
+    measured: BTreeMap<String, Measurement>,
+    states: BTreeMap<String, String>,
+    state_of: BTreeMap<u32, String>,
+    measurements_loaded: bool,
+    measurements_changed: bool,
+    measurements_saved: Option<Instant>,
+    measure_ticks: u64,
+    learning: BTreeMap<u32, Learning>,
+    running: Vec<AppMemory>,
+    always_available: Vec<AppMemory>,
+    ending: Vec<AppMemory>,
+    use_clock: u64,
+    app_let_go: Option<AppLetGoCallback>,
+    residents_tended: Option<Instant>,
+    #[cfg(test)]
+    measurements_path: Option<PathBuf>,
+}
+
+fn percent(share: f64) -> String {
+    format!("{:.0}%", share * 100.0)
+}
+
+fn measurements_file() -> Option<PathBuf> {
+    files::data_home().ok().map(|h| h.join("measurements.json"))
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut out = Vec::new();
+    let read = file.take(limit.saturating_add(1)).read_to_end(&mut out).ok()?;
+    if read as u64 > limit {
+        return None;
+    }
+    Some(out)
+}
+
+fn today_days() -> u32 {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    (secs / 86_400).min(u64::from(u32::MAX)) as u32
+}
+
+/// A build's code: a file's size, or a bundle's binaries' (macOS `Contents/MacOS`, `.so`, `.dylib`).
+fn code_bytes(path: &str) -> u64 {
+    if path.is_empty() {
+        return 0;
+    }
+    let root = Path::new(path);
+    let Ok(meta) = fs::metadata(root) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let in_macos = p.parent().and_then(Path::file_name).is_some_and(|n| n == "MacOS");
+            let ext = p.extension().and_then(|e| e.to_str());
+            if !(in_macos || matches!(ext, Some("so" | "dylib"))) {
+                continue;
+            }
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+/// A key's plugin id with the `'@'` (`"<id>@"`).
+fn id_of(key: &str) -> String {
+    match key.find('@') {
+        Some(pos) => key.get(..=pos).unwrap_or("").to_owned(),
+        None => key.to_owned(),
+    }
+}
+
+/// A key's version (`"<id>@<version>[ <digest>][#<declared>]"`).
+fn version_of(key: &str) -> &str {
+    let rest = match key.find('@') {
+        Some(pos) => key.get(pos + 1..).unwrap_or(""),
+        None => "",
+    };
+    match rest.find([' ', '#']) {
+        Some(end) => rest.get(..end).unwrap_or(""),
+        None => rest,
+    }
+}
+
+fn json_number(v: Option<&Value>, key: &str) -> Option<f64> {
+    let Some(Value::Number(text)) = v.and_then(|obj| obj.member(key)) else { return None };
+    text.parse::<f64>().ok()
+}
+
+fn json_str(v: Option<&Value>) -> &str {
+    match v {
+        Some(Value::String(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+fn json_num_or_zero(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(text)) => text.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// A plugin never measured here: its declared memory, else its package's `estimate.json`,
+/// else the worker floor and its build's code.
+fn declared_cost(key: &str, name: &str, plugin: &str, path: &str, declared: u64) -> Cost {
+    if let Some(rest) = key.strip_prefix(plugin).and_then(|s| s.strip_prefix('@')) {
+        let version = match rest.find([' ', '#']) {
+            Some(end) => rest.get(..end).unwrap_or(""),
+            None => rest,
+        };
+        if let Ok(home) = files::data_home() {
+            let folder = plugin_folder_name(plugin, version);
+            let plat = platform();
+            for format in ["clap", "lv2"] {
+                let file = home.join("Plugins").join(format).join(&folder).join(&plat).join("estimate.json");
+                let Some(bytes) = read_bounded(&file, MAX_ESTIMATE_JSON_BYTES) else { continue };
+                let Some(doc) = json::parse(&bytes) else { continue };
+                let cpu = json_number(Some(&doc), "cpu").unwrap_or(-1.0);
+                let memory = json_number(Some(&doc), "memory").unwrap_or(-1.0);
+                if (0.0..=64.0).contains(&cpu) && (0.0..=MAX_MEMORY_VALUE).contains(&memory) {
+                    return Cost {
+                        name: name.to_owned(),
+                        plugin: plugin.to_owned(),
+                        cpu,
+                        memory: if declared != 0 { declared } else { memory as u64 },
+                        measured: false,
+                        part: String::new(),
+                        certain: true,
+                        rest: cpu,
+                        earlier: false,
+                    };
+                }
+            }
+        }
+    }
+    Cost {
+        name: name.to_owned(),
+        plugin: plugin.to_owned(),
+        cpu: UNMEASURED_CPU,
+        memory: if declared != 0 { declared } else { WORKER_FLOOR.saturating_add(code_bytes(path)) },
+        measured: false,
+        part: String::new(),
+        certain: false,
+        rest: 0.0,
+        earlier: false,
+    }
+}
+
+fn median_lower(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    values.get((values.len() - 1) / 2).copied().unwrap_or(0.0)
+}
+
+/// FNV-1a over a folder's files, their paths and bytes in path order; empty past 16 MiB or unreadable.
+pub(crate) fn state_digest(folder: &Path) -> String {
+    let mut files = Vec::new();
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { return String::new() };
+        for entry in entries {
+            let Ok(entry) = entry else { return String::new() };
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { return String::new() };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    if files.is_empty() {
+        return String::new();
+    }
+    files.sort();
+    let mut h: u64 = 1469598103934665603;
+    let mut total_bytes: u64 = 0;
+    let mut add = |data: &[u8]| {
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(1099511628211);
+        }
+    };
+    for f in files {
+        let Ok(rel) = f.strip_prefix(folder) else { return String::new() };
+        let name = rel.to_string_lossy().replace('\\', "/");
+        add(name.as_bytes());
+        add(&[0]);
+        let Ok(meta) = fs::metadata(&f) else { return String::new() };
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_STATE_DIGEST_BYTES {
+            return String::new();
+        }
+        let Some(data) = read_bounded(&f, MAX_STATE_DIGEST_BYTES) else { return String::new() };
+        add(&data);
+    }
+    format!("{h:016x}")
+}
+
+/// Further part of a shared instance (`Session::furtherPart`, budget.cpp).
+pub(crate) fn further_part(m: Option<&Measurement>, rank: u32, declared: u64) -> Option<u64> {
+    if let Some(m) = m {
+        if m.memory != 0 && rank < m.sounds {
+            return Some(0);
+        }
+    }
+    if declared == 0 {
+        return None;
+    }
+    let guess = match m {
+        Some(m) if m.per_context != 0 => m.per_context,
+        _ => declared.saturating_mul(5) / 2,
+    };
+    let capped = match m {
+        Some(m) if m.memory != 0 => m.memory.min(guess),
+        _ => guess,
+    };
+    Some(declared.max(capped))
+}
+
+fn usable_audio_cores() -> u32 {
+    if let Ok(text) = std::env::var("OSCAIRN_AUDIO_CORES") {
+        if let Ok(n) = text.trim().parse::<u32>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    let total = std::thread::available_parallelism().map_or(1, usize::from);
+    (total.saturating_sub(1)).max(1).min(u32::MAX as usize) as u32
+}
+
+/// Longest chain through `feeds`, guarded against cycles in hostile documents.
+fn longest_of(chains: &BTreeMap<String, f64>, mut alone: f64, feeds: &Feeds) -> f64 {
+    fn through(part: &str, chains: &BTreeMap<String, f64>, feeds: &Feeds, way: &mut BTreeMap<String, f64>, visiting: &mut BTreeSet<String>) -> f64 {
+        if let Some(&cached) = way.get(part) {
+            return cached;
+        }
+        if !visiting.insert(part.to_owned()) {
+            return 0.0;
+        }
+        let mut next = 0.0f64;
+        if let Some(buses) = feeds.get(part) {
+            for bus in buses {
+                next = next.max(through(bus, chains, feeds, way, visiting));
+            }
+        }
+        visiting.remove(part);
+        let total = chains.get(part).copied().unwrap_or(0.0) + next;
+        way.insert(part.to_owned(), total);
+        total
+    }
+    let mut way = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
+    for part in chains.keys() {
+        alone = alone.max(through(part, chains, feeds, &mut way, &mut visiting));
+    }
+    alone
+}
+
+/// Formats a float concisely like `%.6g` in C++ `saveMeasurements`.
+fn format_g6(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    let abs = v.abs();
+    if !(1e-4..1e6).contains(&abs) {
+        let s = format!("{v:.5e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let trimmed = mant.trim_end_matches('0').trim_end_matches('.');
+            return format!("{trimmed}e{exp}");
+        }
+        return s;
+    }
+    let digits = abs.log10().floor() as i32;
+    let prec = (5 - digits).max(0) as usize;
+    let s = format!("{v:.prec$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
+}
+
+/// Updates `m` and `learning` from one service tick's sample (`Session::measure` core).
+/// Returns whether the measurement changed enough to mark `measurements.json` dirty.
+#[allow(dead_code)]
+pub(crate) fn record_sample(m: &mut Measurement, learning: &mut Learning, sample: SampleInput, rate: f64, frames: u32, today: u32) -> bool {
+    if frames == 0 || rate <= 0.0 {
+        return false;
+    }
+    let block_us = f64::from(frames) / rate * 1e6;
+    let was = m.cpu;
+    let was_rest = m.rest;
+    let was_voice = m.voice;
+    let mut changed = false;
+
+    if sample.total_blocks < learning.blocks || sample.total_cpu_us < learning.cpu || sample.restarts != learning.restarts {
+        let restarted = sample.restarts != learning.restarts && learning.blocks != 0;
+        learning.blocks = 0;
+        learning.seen = 0;
+        learning.restarts = sample.restarts;
+        learning.busiest = BusiestLoad::default();
+        learning.settle = if restarted { (RESTART_SECONDS * rate / f64::from(frames)) as u64 } else { 0 };
+    }
+    let prev_misses = std::mem::replace(&mut learning.misses, sample.deadline_misses);
+    let starting = sample.deadline_misses != prev_misses && (learning.seen as f64) * f64::from(frames) < 2.0 * rate;
+    let blocks = if learning.blocks != 0 { sample.total_blocks - learning.blocks } else { 0 };
+    let each = if blocks != 0 { (sample.total_cpu_us - learning.cpu) / blocks as f64 } else { 0.0 };
+    learning.blocks = sample.total_blocks;
+    learning.cpu = sample.total_cpu_us;
+    learning.seen = learning.seen.saturating_add(blocks);
+    let sounds = sample.sounds.max(1);
+
+    let gate = WARMUP_BLOCKS.max(learning.settle).saturating_add(blocks);
+    if blocks != 0 && learning.seen >= gate && !starting && each <= block_us && (blocks as f64) * f64::from(frames) <= LONG_TICK_SECONDS * rate {
+        let share = each / block_us / f64::from(sounds);
+        let weight = |n: &mut u32| -> f64 {
+            let w = (1.0 / (f64::from(*n) + 1.0)).max((blocks as f64 / REST_BLOCKS).min(1.0));
+            *n = n.saturating_add(1);
+            w
+        };
+        if learning.busiest.add(share, blocks) {
+            m.cpu = learning.busiest.fast.max(m.cpu * (-(blocks as f64) / FALL_BLOCKS).exp());
+        }
+        m.samples = (u64::from(m.samples).saturating_add(blocks)).min(1_000_000_000) as u32;
+        if today != m.day {
+            m.day = today;
+            changed = true;
+        }
+        if sample.voices == 0 && sample.silent {
+            if learning.rest_n == 0 && m.rest > 0.0 {
+                learning.rest_n = SEED_SAMPLES;
+            }
+            let w = weight(&mut learning.rest_n);
+            m.rest += (share - m.rest) * w;
+        } else if sample.voices != 0 && sample.voices != u32::MAX {
+            if learning.voice_n == 0 && m.voice > 0.0 {
+                learning.voice_n = SEED_SAMPLES;
+            }
+            let rest_off = if learning.rest_n >= ENOUGH_SAMPLES { m.rest } else { 0.0 };
+            let per_voice = (share - rest_off).max(0.0) * f64::from(sounds) / f64::from(sample.voices);
+            let w = weight(&mut learning.voice_n);
+            m.voice += (per_voice - m.voice) * w;
+            m.voices = m.voices.max(sample.voices);
+        }
+    }
+    if (m.rest - was_rest).abs() > 1e-4 || (m.voice - was_voice).abs() > 1e-5 || (m.cpu - was).abs() > 1e-4 {
+        changed = true;
+    }
+    changed
+}
+
+impl Session {
+    /// Current resource budget.
+    pub fn budget(&self) -> Budget {
+        self.budget.budget
+    }
+
+    /// Whether RFC 0025 memory classes are active (`Session::memoryClasses`).
+    pub fn memory_classes(&self) -> bool {
+        self.budget.budget.cpu > 0.0 && self.budget.budget.device > 0
+    }
+
+    /// `Session::setBudget`.
+    pub fn set_budget(&mut self, budget: Budget) -> Result<(), String> {
+        if budget.app_cap != 0 && budget.device != 0 && budget.app_cap > budget.device {
+            return Err("a budget's cap on apps' reservations is within the device's memory".into());
+        }
+        if !budget.cpu.is_finite() || budget.cpu < 0.0 || budget.cpu > 64.0 {
+            return Err("a budget's cpu is a share of the audio thread's time, 0 to 64".into());
+        }
+        if budget.device != 0
+            && (budget.system > budget.device
+                || budget.floor > budget.device - budget.system
+                || budget.margin > budget.device - budget.system - budget.floor)
+        {
+            return Err("a budget's system share, floor and margin must fit the device's memory".into());
+        }
+        self.budget.budget = budget;
+        if budget.cpu > 0.0 {
+            self.load_measurements();
+        }
+        if self.memory_classes() {
+            self.evict_opportunistic();
+        }
+        // shortcut: OS memory pressure trigger (Linux PSI / macOS dispatch_source) is not armed in Rust yet.
+        Ok(())
+    }
+
+    /// `Session::setShellMemory`.
+    pub fn set_shell_memory(&mut self, bytes: u64) -> Result<(), String> {
+        let b = self.budget.budget;
+        if b.device != 0 && b.system.saturating_add(bytes).saturating_add(b.floor).saturating_add(b.margin) > b.device {
+            return Err("the UI's memory does not fit beside the system's share, the floor and the margin".into());
+        }
+        self.budget.shell = bytes;
+        if self.memory_classes() {
+            self.evict_opportunistic();
+        }
+        Ok(())
+    }
+
+    /// `Session::reservedMemory`.
+    pub(crate) fn reserved_memory(&self, closed_always_available: bool) -> u64 {
+        // shortcut: in-process Rust host has no shared worker binary (workerCode = 0).
+        let mut n = self.budget.budget.system.saturating_add(self.budget.shell);
+        for a in &self.budget.running {
+            n = n.saturating_add(a.reserve);
+        }
+        if closed_always_available {
+            for a in &self.budget.always_available {
+                if !self.budget.running.iter().any(|r| r.app == a.app) {
+                    n = n.saturating_add(a.reserve);
+                }
+            }
+        }
+        n
+    }
+
+    /// `Session::memoryCeiling`.
+    pub(crate) fn memory_ceiling(&self) -> u64 {
+        let b = self.budget.budget;
+        if !self.memory_classes() {
+            return b.memory;
+        }
+        let held = self.reserved_memory(true).saturating_add(b.margin);
+        if held < b.device {
+            b.device - held
+        } else {
+            1 // 1 byte: nothing fits
+        }
+    }
+
+    /// `Session::warmMemory`.
+    pub(crate) fn warm_memory(&self) -> u64 {
+        // shortcut: in-process plugins report 0 resident bytes (as in C++ performance.cpp's warmMemory).
+        0
+    }
+
+    /// `Session::committedMemory`.
+    pub(crate) fn committed_memory(&self) -> u64 {
+        let mut n = 0u64;
+        for (&node, name) in &self.nodes {
+            n = n.saturating_add(self.node_cost(node, name, 0).memory);
+        }
+        for &node in &self.performance.leaving {
+            if self.graph.node(node).is_some() {
+                n = n.saturating_add(self.node_cost(node, "", 0).memory);
+            }
+        }
+        // shortcut: no prepared next Performance or recorder committed rings in Rust yet.
+        n
+    }
+
+    /// `Session::evictOpportunistic`.
+    pub(crate) fn evict_opportunistic(&mut self) {
+        if !self.memory_classes() {
+            return;
+        }
+        // shortcut: in-process warm instances report 0 resident bytes and prepared/preparedMore are not yet ported.
+        let used = self.reserved_memory(false).saturating_add(self.budget.budget.margin).saturating_add(self.committed_memory());
+        let room = self.budget.budget.device.saturating_sub(used);
+        if self.warm_memory() > room {
+            self.performance.warm.clear();
+        }
+    }
+
+    /// `Session::memoryPressure`: drops opportunistic data when the OS reports memory pressure.
+    pub fn memory_pressure(&mut self) -> bool {
+        if !self.performance.warm.is_empty() {
+            self.performance.warm.clear();
+            return true;
+        }
+        false
+    }
+
+    /// `Session::setAlwaysAvailable`.
+    pub fn set_always_available(&mut self, apps: Vec<AppMemory>) -> Result<(), String> {
+        if self.memory_classes() {
+            let mut added = 0u64;
+            for a in &apps {
+                let already = self.budget.always_available.iter().any(|x| x.app == a.app) || self.budget.running.iter().any(|x| x.app == a.app);
+                if !already {
+                    added = added.saturating_add(a.reserve);
+                }
+            }
+            let b = self.budget.budget;
+            let need = self.reserved_memory(true).saturating_add(added).saturating_add(self.committed_memory().max(b.floor)).saturating_add(b.margin);
+            if added != 0 && need > b.device {
+                return Err(format!(
+                    "the always-available apps need {} MiB more than this device has beside the Performances' floor and what is reserved",
+                    added >> 20
+                ));
+            }
+        }
+        self.budget.always_available = apps;
+        self.evict_opportunistic();
+        Ok(())
+    }
+
+    /// `Session::launchApp`.
+    pub fn launch_app(&mut self, app: AppMemory, _drop_next: bool) -> Result<AppLaunch, String> {
+        if app.app.is_empty() {
+            return Err("an app launch names the app".into());
+        }
+        if self.budget.running.iter().any(|a| a.app == app.app) {
+            return Ok(AppLaunch { admitted: true, ..AppLaunch::default() });
+        }
+        let always = self.budget.always_available.iter().find(|a| a.app == app.app).cloned();
+        if !self.memory_classes() || always.is_some() {
+            let mut entry = always.unwrap_or(app);
+            self.budget.use_clock = self.budget.use_clock.saturating_add(1);
+            entry.used = self.budget.use_clock;
+            self.budget.running.push(entry);
+            self.evict_opportunistic();
+            return Ok(AppLaunch { admitted: true, ..AppLaunch::default() });
+        }
+        let b = self.budget.budget;
+        let reserved = self.reserved_memory(true);
+        let committed = self.committed_memory();
+        let fits = reserved.saturating_add(app.reserve).saturating_add(committed.max(b.floor)).saturating_add(b.margin) <= b.device;
+        if !fits {
+            let held = reserved.saturating_add(committed.max(b.floor)).saturating_add(b.margin);
+            let free = b.device.saturating_sub(held);
+            let short = app.reserve.saturating_sub(free);
+            let mut closable = self.evictable();
+            closable.sort_by_key(|a| a.reserve);
+            let mut names = String::new();
+            for a in &closable {
+                if a.reserve >= short {
+                    if !names.is_empty() {
+                        names.push_str(" or ");
+                    }
+                    names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
+                }
+            }
+            if names.is_empty() {
+                for a in &closable {
+                    if !names.is_empty() {
+                        names.push_str(" and ");
+                    }
+                    names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
+                }
+            }
+            let suffix = if names.is_empty() { String::new() } else { format!("; close {names}") };
+            return Ok(AppLaunch {
+                admitted: false,
+                offer_next: false,
+                reason: format!("needs {} MiB, {} free for apps{suffix}", app.reserve >> 20, free >> 20),
+            });
+        }
+        let mut entry = app;
+        self.budget.use_clock = self.budget.use_clock.saturating_add(1);
+        entry.used = self.budget.use_clock;
+        self.budget.running.push(entry);
+        self.evict_opportunistic();
+        Ok(AppLaunch { admitted: true, ..AppLaunch::default() })
+    }
+
+    /// `Session::appClosed`.
+    pub fn app_closed(&mut self, app: &str) {
+        self.budget.running.retain(|a| a.app != app);
+        self.budget.ending.retain(|a| a.app != app);
+    }
+
+    /// `Session::evictable`: running apps not reserved, not locked, not always-available, LRU first.
+    pub fn evictable(&self) -> Vec<AppMemory> {
+        let mut out: Vec<AppMemory> = self
+            .budget
+            .running
+            .iter()
+            .filter(|a| a.reason.is_empty() && !a.locked && !self.budget.always_available.iter().any(|x| x.app == a.app))
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| a.used);
+        out
+    }
+
+    /// `Session::reserveApp`.
+    pub fn reserve_app(&mut self, app: &str, reason: &str) -> Result<(), String> {
+        let Some(pos) = self.budget.running.iter().position(|a| a.app == app) else {
+            return Err(format!("{app} is not running, so it has nothing to reserve"));
+        };
+        if reason.is_empty() {
+            if let Some(entry) = self.budget.running.get_mut(pos) {
+                entry.reason.clear();
+            }
+            return Ok(());
+        }
+        if reason.len() > 64 {
+            return Err("a reservation names why, 1 to 64 characters (playing, recording)".into());
+        }
+        let target_reserve = self.budget.running.get(pos).map_or(0, |a| a.reserve);
+        let mut held = target_reserve;
+        for (i, a) in self.budget.running.iter().enumerate() {
+            if i != pos && !a.reason.is_empty() {
+                held = held.saturating_add(a.reserve);
+            }
+        }
+        let cap = self.budget.budget.app_cap;
+        if cap != 0 && held > cap {
+            return Err(format!(
+                "{app} cannot reserve itself for {reason}: apps' own reservations would hold {} MiB where this device allows {} MiB",
+                held >> 20,
+                cap >> 20
+            ));
+        }
+        if let Some(entry) = self.budget.running.get_mut(pos) {
+            entry.reason = reason.to_owned();
+        }
+        Ok(())
+    }
+
+    /// `Session::appFront`.
+    pub fn app_front(&mut self, app: &str) {
+        for a in &mut self.budget.running {
+            if a.app == app {
+                self.budget.use_clock = self.budget.use_clock.saturating_add(1);
+                a.used = self.budget.use_clock;
+            }
+        }
+    }
+
+    /// `Session::appEnded`.
+    pub fn app_ended(&mut self, app: &str) {
+        if let Some(pos) = self.budget.ending.iter().position(|a| a.app == app) {
+            self.budget.ending.remove(pos);
+        }
+    }
+
+    /// `Session::lockApp`.
+    pub fn lock_app(&mut self, app: &str, locked: bool) -> Result<(), String> {
+        let Some(entry) = self.budget.running.iter_mut().find(|a| a.app == app) else {
+            return Err(format!("{app} is not running, so it cannot be locked"));
+        };
+        entry.locked = locked;
+        Ok(())
+    }
+
+    /// `Session::letGoApp`.
+    pub fn let_go_app(&mut self, app: &str, force: bool) -> Result<(), String> {
+        let Some(held) = self.budget.running.iter().find(|a| a.app == app).cloned() else {
+            return Err(format!("{app} is not running"));
+        };
+        if !force && (held.locked || !held.reason.is_empty()) {
+            let state = if held.locked { "locked".to_owned() } else { format!("reserved for {}", held.reason) };
+            return Err(format!("{app} is {state}: only the player's override lets it go"));
+        }
+        if let Some(cb) = self.budget.app_let_go.as_mut() {
+            cb(app);
+            self.budget.ending.push(held);
+        }
+        self.budget.running.retain(|a| a.app != app);
+        Ok(())
+    }
+
+    /// `Session::onAppLetGo`.
+    pub fn on_app_let_go(&mut self, notify: Option<AppLetGoCallback>) {
+        self.budget.app_let_go = notify;
+    }
+
+    /// `Session::memoryState`.
+    pub fn memory_state(&self) -> MemoryState {
+        let b = self.budget.budget;
+        MemoryState {
+            device: b.device,
+            reserved: if self.memory_classes() { self.reserved_memory(true) } else { 0 },
+            share: self.memory_ceiling(),
+            floor: b.floor,
+            margin: b.margin,
+            committed: self.committed_memory(),
+            opportunistic: self.warm_memory(),
+            available: b.available,
+            system_available: Self::system_available(),
+            shell: self.budget.shell,
+            running: self.budget.running.clone(),
+            always_available: self.budget.always_available.clone(),
+            next_prepared: false,
+            next_committed: false,
+        }
+    }
+
+    /// `Session::systemAvailable`: Linux's `MemAvailable` (or `OSCAIRN_MEMINFO` on any platform).
+    pub fn system_available() -> u64 {
+        let env = std::env::var_os("OSCAIRN_MEMINFO").filter(|v| !v.is_empty());
+        let path: PathBuf = match env {
+            Some(v) => PathBuf::from(v),
+            None if cfg!(target_os = "linux") => PathBuf::from("/proc/meminfo"),
+            None => return 0,
+        };
+        let Ok(text) = fs::read_to_string(path) else { return 0 };
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("MemAvailable:") {
+                if let Some(kb) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+        0
+    }
+
+    /// `Session::releaseResidents`.
+    pub fn release_residents(&mut self) -> Released {
+        let instances = self.performance.warm.len().min(u32::MAX as usize) as u32;
+        let bytes = self.warm_memory();
+        self.performance.warm.clear();
+        Released { instances, bytes }
+    }
+
+    /// `Session::tendResidents` (budget's `available` floor check).
+    pub(super) fn tend_residents(&mut self) {
+        let now = Instant::now();
+        if self.performance.warm.is_empty() || self.budget.residents_tended.is_some_and(|t| now < t + Duration::from_secs(1)) {
+            return;
+        }
+        self.budget.residents_tended = Some(now);
+        let floor = self.budget.budget.available;
+        if floor == 0 {
+            return;
+        }
+        let have = Self::system_available();
+        if have != 0 && have < floor {
+            // In-process warm instances report 0 resident bytes; once worker hosts report resident_bytes,
+            // release largest-first until `freed >= floor - have` as in C++ `letGoResidents`.
+        }
+    }
+
+    fn resolve_measurements_file(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref p) = self.budget.measurements_path {
+            return Some(p.clone());
+        }
+        measurements_file()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_measurements_path(&mut self, path: PathBuf) {
+        self.budget.measurements_path = Some(path);
+    }
+
+    /// `Session::loadMeasurements`.
+    pub(super) fn load_measurements(&mut self) {
+        if self.budget.measurements_loaded {
+            return;
+        }
+        self.budget.measurements_loaded = true;
+        let Some(path) = self.resolve_measurements_file() else { return };
+        let Some(bytes) = read_bounded(&path, MAX_MEASUREMENTS_BYTES) else { return };
+        let Some(doc) = json::parse(&bytes) else { return };
+        let Some(ver) = json_number(Some(&doc), "version") else { return };
+        let version = ver as i64;
+        if ver.fract() != 0.0 || !matches!(version, 2..=MEASUREMENTS_VERSION) {
+            return;
+        }
+        let memory_only = version != MEASUREMENTS_VERSION && version != 5;
+        let keep_memory = version == MEASUREMENTS_VERSION;
+        if let Some(Value::Object(plugins)) = doc.member("plugins") {
+            for (key, val) in plugins {
+                let num = |k: &str| json_number(Some(val), k).unwrap_or(0.0);
+                let (cpu, rest, voice, voices, memory) = (num("cpu"), num("rest"), num("voice"), num("voices"), num("memory"));
+                let (samples, declared, contexts, per_context, held, day) =
+                    (num("samples"), num("declared"), num("contexts"), num("perContext"), num("sounds"), num("day"));
+                if !memory.is_finite() || !(0.0..=MAX_MEMORY_VALUE).contains(&memory) {
+                    continue;
+                }
+                let shares = if contexts.is_finite() && (0.0..=32.0).contains(&contexts) { contexts as u32 } else { 0 };
+                let said = if declared.is_finite() && (0.0..=MAX_MEMORY_VALUE).contains(&declared) { declared as u64 } else { 0 };
+                let kept = if keep_memory { memory as u64 } else { 0 };
+                let holds = if kept == 0 {
+                    0
+                } else if held.is_finite() && (1.0..=32.0).contains(&held) {
+                    held as u32
+                } else {
+                    1
+                };
+                let added = if keep_memory && per_context.is_finite() && (0.0..=MAX_MEMORY_VALUE).contains(&per_context) {
+                    per_context as u64
+                } else {
+                    0
+                };
+                let possible = !memory_only
+                    && cpu.is_finite()
+                    && (0.0..=1.0).contains(&cpu)
+                    && rest.is_finite()
+                    && (0.0..=1.0).contains(&rest)
+                    && voice.is_finite()
+                    && (0.0..=1.0).contains(&voice)
+                    && voices.is_finite()
+                    && (0.0..=4096.0).contains(&voices);
+                let when = if day.is_finite() && (0.0..1e6).contains(&day) { day as u32 } else { 0 };
+                let entry = if possible {
+                    Measurement {
+                        cpu,
+                        rest,
+                        voice,
+                        voices: voices as u32,
+                        memory: kept,
+                        samples: samples.clamp(0.0, 1e9) as u32,
+                        declared: said,
+                        contexts: shares,
+                        per_context: added,
+                        sounds: holds,
+                        day: when,
+                        earlier: false,
+                    }
+                } else {
+                    Measurement { memory: kept, declared: said, contexts: shares, per_context: added, sounds: holds, ..Measurement::default() }
+                };
+                self.budget.measured.insert(key.clone(), entry);
+            }
+        }
+        if let Some(Value::Object(states)) = doc.member("states") {
+            for (state, val) in states {
+                if let Value::String(key) = val {
+                    self.budget.states.insert(state.clone(), key.clone());
+                }
+            }
+        }
+    }
+
+    /// `Session::saveMeasurements`.
+    pub(super) fn save_measurements(&mut self) {
+        if !self.budget.measurements_changed {
+            return;
+        }
+        let mut text = format!(r#"{{"version":{MEASUREMENTS_VERSION},"plugins":{{"#);
+        let mut first = true;
+        for (key, m) in &self.budget.measured {
+            if !first {
+                text.push(',');
+            }
+            first = false;
+            text.push_str(&json::quote(key));
+            text.push(':');
+            text.push_str(&format!(
+                r#"{{"cpu":{},"rest":{},"voice":{},"voices":{},"memory":{},"samples":{},"declared":{},"contexts":{},"perContext":{},"sounds":{},"day":{}}}"#,
+                format_g6(m.cpu),
+                format_g6(m.rest),
+                format_g6(m.voice),
+                m.voices,
+                m.memory,
+                m.samples,
+                m.declared,
+                m.contexts,
+                m.per_context,
+                m.sounds,
+                m.day
+            ));
+        }
+        text.push_str(r#"},"states":{"#);
+        first = true;
+        for (state, key) in &self.budget.states {
+            if !self.budget.measured.contains_key(key) {
+                continue;
+            }
+            if !first {
+                text.push(',');
+            }
+            first = false;
+            text.push_str(&json::quote(state));
+            text.push(':');
+            text.push_str(&json::quote(key));
+        }
+        text.push_str("}}\n");
+        if let Some(path) = self.resolve_measurements_file() {
+            if files::write_atomically(&path, &text).is_ok() {
+                self.budget.measurements_changed = false;
+            }
+        }
+        self.budget.measurements_saved = Some(Instant::now());
+    }
+
+    /// `Session::forgetMeasurements`.
+    pub fn forget_measurements(&mut self) {
+        self.load_measurements();
+        for m in self.budget.measured.values_mut() {
+            *m = Measurement { memory: m.memory, declared: m.declared, ..Measurement::default() };
+        }
+        self.budget.learning.clear();
+        self.budget.measurements_changed = true;
+        self.save_measurements();
+    }
+
+    /// `Session::pluginKey`.
+    fn plugin_key(&self, node: u32) -> Option<String> {
+        let host = self.graph.node(node).map(|n| &n.host)?;
+        let (id, version) = host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.version.to_string_lossy().into_owned()));
+        let declared = host.declared_memory().map(|m| m.shared_bytes.saturating_add(m.context_bytes).saturating_add(m.asset_bytes));
+        let mut key = format!("{id}@{version}");
+        if let Some(d) = declared {
+            key.push('#');
+            key.push_str(&d.to_string());
+        }
+        Some(key)
+    }
+
+    /// `Session::measurementFor`.
+    pub(crate) fn measurement_for(&self, key: &str) -> Option<Measurement> {
+        if let Some(exact) = self.budget.measured.get(key) {
+            return Some(exact.clone());
+        }
+        let mut merged: Option<Measurement> = None;
+        let (mut cpu, mut rest, mut voice, mut voices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        if !key.contains('#') {
+            for (k, x) in self.budget.measured.range(key.to_owned()..) {
+                let Some(suffix) = k.strip_prefix(key) else { break };
+                let next = suffix.as_bytes().first().copied().unwrap_or(0);
+                if next != b'#' && (next != b' ' || key.contains(' ')) {
+                    continue;
+                }
+                if x.cpu > 0.0 || x.rest > 0.0 || x.voice > 0.0 {
+                    cpu.push(x.cpu);
+                    rest.push(x.rest);
+                    voice.push(x.voice);
+                    voices.push(f64::from(x.voices));
+                }
+                merged = match merged {
+                    None => Some(x.clone()),
+                    Some(m) => {
+                        let contexts = if x.contexts != 0 && (m.contexts == 0 || x.contexts < m.contexts) { x.contexts } else { m.contexts };
+                        let sounds = if x.sounds != 0 && (m.sounds == 0 || x.sounds < m.sounds) { x.sounds } else { m.sounds };
+                        Some(Measurement {
+                            cpu: 0.0,
+                            rest: 0.0,
+                            voice: 0.0,
+                            voices: 0,
+                            memory: m.memory.max(x.memory),
+                            samples: m.samples.max(x.samples),
+                            declared: m.declared.max(x.declared),
+                            contexts,
+                            per_context: m.per_context.max(x.per_context),
+                            sounds,
+                            day: m.day.max(x.day),
+                            earlier: false,
+                        })
+                    }
+                };
+            }
+            if let Some(m) = merged.as_mut() {
+                m.cpu = median_lower(cpu);
+                m.rest = median_lower(rest);
+                m.voice = median_lower(voice);
+                m.voices = median_lower(voices) as u32;
+            }
+        }
+        if merged.is_some() || !key.contains('@') {
+            return merged;
+        }
+        let id = id_of(key);
+        let mine = version_of(key);
+        let mut best = String::new();
+        for k in self.budget.measured.range(id.clone()..).map(|(k, _)| k) {
+            if !k.starts_with(&id) {
+                break;
+            }
+            let v = version_of(k);
+            if older(v, mine) && (best.is_empty() || older(&best, v)) {
+                best = v.to_owned();
+            }
+        }
+        if best.is_empty() {
+            return None;
+        }
+        let mut older_m = self.measurement_for(&format!("{id}{best}"))?;
+        older_m.earlier = true;
+        Some(older_m)
+    }
+
+    /// `Session::costOf`.
+    pub(crate) fn cost_of(&self, key: &str, name: &str, plugin: &str, limit: u32, path: &str) -> Cost {
+        let Some(m) = self.measurement_for(key) else {
+            return declared_cost(key, name, plugin, path, 0);
+        };
+        if m.cpu <= 0.0 && m.rest <= 0.0 && m.voice <= 0.0 {
+            let guess = declared_cost(key, name, plugin, path, m.declared);
+            return Cost {
+                name: name.to_owned(),
+                plugin: plugin.to_owned(),
+                cpu: guess.cpu,
+                memory: if m.memory != 0 { m.memory } else { guess.memory },
+                measured: m.memory != 0,
+                part: String::new(),
+                certain: true,
+                rest: guess.rest,
+                earlier: m.earlier,
+            };
+        }
+        let mut busiest = m.cpu;
+        let today = today_days();
+        if m.day != 0 && today > m.day.saturating_add(7) {
+            let floor = m.rest + m.voice * f64::from(m.voices);
+            busiest = floor.max(m.cpu * (-(f64::from(today - m.day)) / 7.0).exp2());
+        }
+        let cpu = if limit != 0 && m.voice > 0.0 { m.rest + m.voice * f64::from(limit) } else { busiest };
+        let memory = if m.memory != 0 { m.memory } else { declared_cost(key, name, plugin, path, m.declared).memory };
+        Cost {
+            name: name.to_owned(),
+            plugin: plugin.to_owned(),
+            cpu,
+            memory,
+            measured: true,
+            part: String::new(),
+            certain: m.samples >= CERTAIN_BLOCKS,
+            rest: if m.rest > 0.0 { m.rest.min(cpu) } else { cpu },
+            earlier: m.earlier,
+        }
+    }
+
+    /// `Session::nodeCost`.
+    fn node_cost(&self, node: u32, name: &str, limit: u32) -> Cost {
+        let Some(host) = self.graph.node(node).map(|n| &n.host) else {
+            return Cost { name: name.to_owned(), ..Cost::default() };
+        };
+        let (id, path) = host.descriptor(|d| (d.id.to_string_lossy().into_owned(), d.path.to_string_lossy().into_owned()));
+        let key = self.plugin_key(node).unwrap_or_default();
+        let mut c = self.cost_of(&key, name, &id, limit, &path);
+        let declared = host.declared_memory();
+        let resources = if declared.is_none() { host.effect_resources() } else { None };
+        let own = if let Some(d) = declared {
+            d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes)
+        } else if let Some(r) = resources {
+            r.shared_bytes.saturating_add(r.context_bytes)
+        } else {
+            0
+        };
+        if declared.is_some() || resources.is_some() {
+            c.memory = if c.measured { c.memory.max(own) } else { own };
+        }
+        c
+    }
+
+    /// `Session::ringingCost`.
+    fn ringing_cost(&self, node: u32, name: &str) -> Cost {
+        let mut c = self.node_cost(node, name, 0);
+        let Some(host) = self.graph.node(node).map(|n| &n.host) else { return c };
+        if host.note_input_ports() == 0 {
+            return c;
+        }
+        // shortcut: Rust Graph does not yet expose sounding(node) voice count, so keep nodeCost as upper bound.
+        let _ = &mut c;
+        c
+    }
+
+    /// `Session::noteLimit`.
+    fn note_limit(&self, node: u32) -> u32 {
+        for p in &self.parts {
+            if self.nodes_of(p.id).is_ok_and(|ns| ns.contains(&node)) {
+                return u32::from(p.input.max_notes);
+            }
+        }
+        0
+    }
+
+    /// `Session::measure`: never throws out of `service()`.
+    pub(super) fn measure(&mut self) {
+        if self.budget.budget.cpu <= 0.0 {
+            return;
+        }
+        let frames = self.frames;
+        if frames == 0 {
+            return;
+        }
+        self.budget.measure_ticks = self.budget.measure_ticks.saturating_add(1);
+        let memory_now = self.budget.measure_ticks.is_multiple_of(200);
+        let _quiet_frames = (QUIET_SECONDS * self.rate) as u64;
+        let nodes: Vec<u32> = self.nodes.keys().copied().collect();
+        for node in nodes {
+            let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
+            let Some(key) = self.plugin_key(node) else { continue };
+            let _stats = host.statistics();
+            // shortcut: oscairn-clap-host Statistics does not yet expose cpu_microseconds or restarts;
+            // record_sample() implements the full BusiestLoad / rest / voice math once available.
+            if memory_now {
+                if let Some(state) = self.budget.state_of.get(&node).filter(|s| !s.is_empty()).cloned() {
+                    if self.budget.states.get(&state).map(String::as_str) != Some(key.as_str()) {
+                        self.budget.states.insert(state, key.clone());
+                        self.budget.measurements_changed = true;
+                    }
+                }
+            }
+            if let Some(d) = host.declared_memory() {
+                let total = d.shared_bytes.saturating_add(d.context_bytes).saturating_add(d.asset_bytes);
+                let m = self.budget.measured.entry(key).or_default();
+                if total != m.declared {
+                    m.declared = total;
+                    self.budget.measurements_changed = true;
+                }
+            }
+        }
+        let live: BTreeSet<u32> = self.nodes.keys().copied().collect();
+        self.budget.learning.retain(|n, _| live.contains(n));
+        if self.budget.measurements_changed && self.budget.measurements_saved.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.save_measurements();
+        }
+    }
+
+    /// `Session::estimateOf`.
+    pub(crate) fn estimate_of(&self, plugins: Vec<Cost>, playing: &[Cost], feeds: &Feeds, playing_feeds: &Feeds) -> Estimate {
+        let mut e = Estimate { plugins, budget: self.budget.budget, cores: usable_audio_cores(), ..Estimate::default() };
+        let mut chains: BTreeMap<String, f64> = BTreeMap::new();
+        let mut alone = 0.0f64;
+        for c in &e.plugins {
+            e.cpu += c.cpu;
+            e.memory = e.memory.saturating_add(c.memory);
+            if c.part.is_empty() {
+                alone = alone.max(c.cpu);
+            } else {
+                *chains.entry(c.part.clone()).or_insert(0.0) += c.cpu;
+            }
+        }
+        e.longest = longest_of(&chains, alone, feeds);
+        if self.budget.budget.cpu <= 0.0 {
+            return e;
+        }
+        let mut cpu = e.cpu;
+        let mut memory = e.memory;
+        let mut ringing: BTreeMap<String, f64> = BTreeMap::new();
+        let mut ringing_alone = 0.0f64;
+        for c in playing {
+            cpu += c.cpu;
+            memory = memory.saturating_add(c.memory);
+            if c.part.is_empty() {
+                ringing_alone = ringing_alone.max(c.cpu);
+            } else {
+                *ringing.entry(c.part.clone()).or_insert(0.0) += c.cpu;
+            }
+        }
+        let ceiling = self.memory_ceiling();
+        e.budget.memory = ceiling;
+        let recording = 0u64;
+        let memory_fits = ceiling == 0 || e.memory.saturating_add(recording) <= ceiling;
+        let budget_cpu = self.budget.budget.cpu;
+        let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
+
+        if !cpu_fits && e.plugins.iter().any(|c| c.measured && !c.certain) {
+            let (mut total, mut longest) = (0.0, 0.0f64);
+            let mut quartered: BTreeMap<String, f64> = BTreeMap::new();
+            for c in &e.plugins {
+                let x = if c.measured && !c.certain { c.cpu / 4.0 } else { c.cpu };
+                total += x;
+                if c.part.is_empty() {
+                    longest = longest.max(x);
+                } else {
+                    *quartered.entry(c.part.clone()).or_insert(0.0) += x;
+                }
+            }
+            e.uncertain = memory_fits && total <= budget_cpu * f64::from(e.cores) && longest_of(&quartered, longest, feeds) <= budget_cpu;
+        }
+
+        let guessed = |c: &Cost| !c.measured && !c.certain;
+        if memory_fits && !cpu_fits && !e.uncertain && e.plugins.iter().any(guessed) {
+            let (mut total, mut longest) = (0.0, 0.0f64);
+            let mut known: BTreeMap<String, f64> = BTreeMap::new();
+            for c in &e.plugins {
+                if guessed(c) {
+                    continue;
+                }
+                let x = if !c.certain { c.cpu / 4.0 } else { c.cpu };
+                total += x;
+                if c.part.is_empty() {
+                    longest = longest.max(x);
+                } else {
+                    *known.entry(c.part.clone()).or_insert(0.0) += x;
+                }
+            }
+            e.uncertain = total <= budget_cpu * f64::from(e.cores) && longest_of(&known, longest, feeds) <= budget_cpu;
+        }
+
+        if memory_fits && !cpu_fits && !e.uncertain {
+            let (mut total, mut longest) = (0.0, 0.0f64);
+            let mut resting: BTreeMap<String, f64> = BTreeMap::new();
+            for c in &e.plugins {
+                total += c.rest;
+                if c.part.is_empty() {
+                    longest = longest.max(c.rest);
+                } else {
+                    *resting.entry(c.part.clone()).or_insert(0.0) += c.rest;
+                }
+            }
+            e.uncertain = total <= budget_cpu * f64::from(e.cores) && longest_of(&resting, longest, feeds) <= budget_cpu;
+        }
+
+        e.fits = (memory_fits && cpu_fits) || e.uncertain;
+        let memory_both = ceiling == 0 || memory.saturating_add(recording) <= ceiling;
+        let cpu_both = cpu <= budget_cpu * f64::from(e.cores) && e.longest.max(longest_of(&ringing, ringing_alone, playing_feeds)) <= budget_cpu;
+        e.seamless = e.fits && cpu_both && memory_both;
+        e.fades = e.fits && !cpu_both && memory_both;
+        e.plugins.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+        e
+    }
+
+    /// `Session::tooMuch`.
+    pub fn too_much(&self, e: &Estimate) -> String {
+        let budget_cpu = self.budget.budget.cpu;
+        let mut why = if e.longest > budget_cpu {
+            format!(
+                "needs {} of the audio time where this device allows {} in one block, for its costliest part, one plugin after another",
+                percent(e.longest),
+                percent(budget_cpu)
+            )
+        } else {
+            format!(
+                "needs {} of the audio time where this device allows {} on each of {} cores",
+                percent(e.cpu),
+                percent(budget_cpu),
+                e.cores
+            )
+        };
+        let ceiling = self.memory_ceiling();
+        let recording = 0u64;
+        let cpu_fits = e.cpu <= budget_cpu * f64::from(e.cores) && e.longest <= budget_cpu;
+        let memory_over = ceiling != 0 && e.memory.saturating_add(recording) > ceiling;
+        let guess: u64 = e.plugins.iter().filter(|c| !c.measured && !c.certain).map(|c| c.memory).sum();
+        if cpu_fits && memory_over {
+            why.clear();
+        }
+        if memory_over {
+            why.push_str(if why.is_empty() { "needs " } else { ", and " });
+            why.push_str(&format!("{} MiB of memory where it allows {} MiB", e.memory.saturating_add(recording) >> 20, ceiling >> 20));
+            if recording != 0 {
+                why.push_str(&format!(" ({} MiB of it recording's, the capture buffer's among them)", recording >> 20));
+            }
+            if guess != 0 {
+                why.push_str(&format!(" ({} MiB of it a guess for plugins not yet measured)", guess >> 20));
+            }
+            let closable = if self.memory_classes() { self.evictable() } else { Vec::new() };
+            let mut freed = 0u64;
+            let mut names = String::new();
+            for a in closable {
+                if ceiling.saturating_add(freed) < e.memory.saturating_add(recording) {
+                    freed = freed.saturating_add(a.reserve);
+                    if !names.is_empty() {
+                        names.push_str(" and ");
+                    }
+                    names.push_str(&format!("{} ({} MiB)", a.app, a.reserve >> 20));
+                }
+            }
+            if !names.is_empty() && ceiling.saturating_add(freed) >= e.memory.saturating_add(recording) {
+                why.push_str(&format!("; closing {names} would free enough"));
+            }
+        }
+        let mut most = String::new();
+        for (i, c) in e.plugins.iter().take(3).enumerate() {
+            if i != 0 {
+                most.push_str(", ");
+            }
+            let label = if c.name.is_empty() { &c.plugin } else { &c.name };
+            let unmeasured = if c.measured { "" } else { " (not yet measured)" };
+            most.push_str(&format!("{label} {}{unmeasured}", percent(c.cpu)));
+        }
+        if most.is_empty() {
+            why
+        } else {
+            format!("{why}; most: {most}")
+        }
+    }
+
+    fn shares_parts() -> bool {
+        matches!(std::env::var("OSCAIRN_SHARING").as_deref(), Ok("memory" | "balanced"))
+    }
+
+    fn memory_fits(&self, e: &Estimate) -> bool {
+        let ceiling = self.memory_ceiling();
+        ceiling == 0 || e.memory <= ceiling
+    }
+
+    /// `Session::estimate` (via `sharing`).
+    pub fn estimate(&mut self, directory: &str) -> Result<Estimate, String> {
+        let share = Self::shares_parts();
+        let est = self.estimate_with(directory, share)?;
+        if share || directory.is_empty() || self.budget.budget.cpu <= 0.0 || self.memory_fits(&est) {
+            return Ok(est);
+        }
+        let shared = self.estimate_with(directory, true)?;
+        if self.memory_fits(&shared) {
+            Ok(shared)
+        } else {
+            Ok(est)
+        }
+    }
+
+    fn estimate_with(&mut self, directory: &str, share: bool) -> Result<Estimate, String> {
+        if self.budget.budget.cpu > 0.0 {
+            self.load_measurements();
+        }
+        let mut open = Vec::new();
+        let mut ringing = Vec::new();
+        let mut playing = Vec::new();
+        for (&node, name) in &self.nodes {
+            let mut oc = self.node_cost(node, name, self.note_limit(node));
+            let mut pc = self.ringing_cost(node, name);
+            for p in &self.parts {
+                if self.nodes_of(p.id).is_ok_and(|ns| ns.contains(&node)) {
+                    let label = format!("part {}", p.id);
+                    oc.part = label.clone();
+                    pc.part = label;
+                    break;
+                }
+            }
+            if self.rung_out.contains(&node) {
+                oc.cpu = 0.0;
+                pc.cpu = 0.0;
+            }
+            open.push(oc);
+            playing.push(pc);
+        }
+        for &node in &self.performance.leaving {
+            if self.graph.node(node).is_some() {
+                let rc = self.ringing_cost(node, "");
+                ringing.push(rc.clone());
+                playing.push(rc);
+            }
+        }
+        let mut feeds: Feeds = BTreeMap::new();
+        for p in &self.parts {
+            let f = feeds.entry(format!("part {}", p.id)).or_default();
+            if p.output != 0 && self.parts.iter().any(|b| b.id == p.output) {
+                f.push(format!("part {}", p.output));
+            }
+            for w in &self.wires {
+                if w.part == p.id && w.send != 0 && w.level > 0.0 {
+                    f.push(format!("part {}", w.send));
+                }
+            }
+        }
+        if directory.is_empty() {
+            return Ok(self.estimate_of(open, &ringing, &feeds, &Feeds::new()));
+        }
+        let dir = Path::new(directory);
+        let file = dir.join(if dir.join("sound.json").exists() { "sound.json" } else { "performance.json" });
+        let bytes = read_bounded(&file, MAX_DOCUMENT_BYTES).ok_or_else(|| format!("cannot read {}", file.display()))?;
+        let doc = json::parse(&bytes).ok_or_else(|| format!("not a Performance or a Sound: {directory}"))?;
+        let Some(Value::Array(nodes)) = doc.member("nodes") else {
+            return Err(format!("not a Performance or a Sound: {directory}"));
+        };
+        let mut limits: BTreeMap<String, u32> = BTreeMap::new();
+        let mut part_of: BTreeMap<String, String> = BTreeMap::new();
+        let mut its: Feeds = BTreeMap::new();
+        if let Some(Value::Array(parts)) = doc.member("parts") {
+            for p in parts {
+                let max_notes = json_num_or_zero(p.member("input").and_then(|i| i.member("maxNotes"))).max(0.0) as u32;
+                let part_id = json_num_or_zero(p.member("id")).max(0.0) as u64;
+                let part_label = format!("part {part_id}");
+                let f = its.entry(part_label.clone()).or_default();
+                let bus = json_num_or_zero(p.member("bus")).max(0.0) as u64;
+                if bus != 0 {
+                    f.push(format!("part {bus}"));
+                }
+                if let Some(Value::Array(sends)) = p.member("sends") {
+                    for s in sends {
+                        if json_num_or_zero(s.member("level")) > 0.0 {
+                            let sbus = json_num_or_zero(s.member("bus")).max(0.0) as u64;
+                            f.push(format!("part {sbus}"));
+                        }
+                    }
+                }
+                let mut record_chain = |c: Option<&Value>| {
+                    if let Some(Value::Array(items)) = c {
+                        for k in items {
+                            let ks = json_str(Some(k)).to_owned();
+                            limits.insert(ks.clone(), max_notes);
+                            part_of.insert(ks, part_label.clone());
+                        }
+                    }
+                };
+                record_chain(p.member("chain"));
+                if let Some(Value::Array(splits)) = p.member("splits") {
+                    for s in splits {
+                        if let Some(Value::Array(lanes)) = s.member("lanes") {
+                            for l in lanes {
+                                record_chain(l.member("chain"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut engines: BTreeMap<String, u32> = BTreeMap::new();
+        let mut definitions: BTreeMap<String, &Value> = BTreeMap::new();
+        for e in nodes {
+            *engines.entry(json_str(e.member("engine")).to_owned()).or_insert(0) += 1;
+            definitions.insert(json_str(e.member("key")).to_owned(), e);
+        }
+        let mut off_main: BTreeSet<String> = BTreeSet::new();
+        if let Some(Value::Array(wires)) = doc.member("wires") {
+            for w in wires {
+                if json_str(w.member("kind")) != "audio" {
+                    continue;
+                }
+                let from = json_str(w.member("from"));
+                let Some(def) = definitions.get(from) else { continue };
+                let Some(Value::Array(outputs)) = def.member("outputs") else { continue };
+                let from_port = json_num_or_zero(w.member("fromPort"));
+                for o in outputs {
+                    if json_num_or_zero(o.member("id")) == from_port {
+                        let flags = json_num_or_zero(o.member("flags")).max(0.0) as u32;
+                        if flags & CLAP_AUDIO_PORT_IS_MAIN == 0 {
+                            off_main.insert(from.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let mut formed: BTreeMap<String, u32> = BTreeMap::new();
+        let mut further: BTreeMap<String, u32> = BTreeMap::new();
+        let mut coming = Vec::new();
+        for e in nodes {
+            let plugin = e.member("plugin");
+            let id = json_str(plugin.and_then(|p| p.member("id")));
+            let version = json_str(plugin.and_then(|p| p.member("version")));
+            let path_hint = json_str(plugin.and_then(|p| p.member("pathHint")));
+            let key = json_str(e.member("key"));
+            let name = json_str(e.member("name"));
+            let digest = if !path_hint.is_empty() && Path::new(path_hint).exists() { self.build_digest(path_hint, false) } else { String::new() };
+            let measured_key = if digest.is_empty() { format!("{id}@{version}") } else { format!("{id}@{version} {digest}") };
+            let mut own = measured_key.clone();
+            let sd = state_digest(&dir.join("nodes").join(key));
+            if let Some(mapped) = self.budget.states.get(&sd) {
+                if self.budget.measured.contains_key(mapped) {
+                    let same_version = mapped.strip_prefix(&measured_key).and_then(|s| s.as_bytes().first().copied()).is_some_and(|b| b == b'#' || b == b' ');
+                    let now = self.measurement_for(&measured_key);
+                    let id_prefix = format!("{id}@");
+                    if same_version || (now.is_some_and(|m| m.earlier) && id_of(mapped) == id_prefix && older(version_of(mapped), version)) {
+                        own = mapped.clone();
+                    }
+                }
+            }
+            let limit = limits.get(key).copied().unwrap_or(0);
+            let mut cost = self.cost_of(&own, name, id, limit, path_hint);
+            if !own.starts_with(&measured_key) {
+                cost.earlier = true;
+            }
+            if let Some(part) = part_of.get(key) {
+                cost.part = part.clone();
+            }
+            let engine = json_str(e.member("engine"));
+            let sound_null = matches!(e.member("sound"), None | Some(Value::Null));
+            let seen = self.measurement_for(&measured_key);
+            let mut shares = share && engine != key;
+            let mut instance = engine.to_owned();
+            if !shares && share && engines.get(engine).copied().unwrap_or(0) == 1 && !off_main.contains(key) && sound_null {
+                if let Some(ref s) = seen {
+                    if s.contexts > 1 {
+                        let entry = formed.entry(measured_key.clone()).or_insert(0);
+                        let n = *entry;
+                        *entry = n.saturating_add(1);
+                        shares = !n.is_multiple_of(s.contexts);
+                        instance = format!("{measured_key}/{}", n / s.contexts);
+                    }
+                }
+            }
+            if shares {
+                if let Some(ref s) = seen {
+                    let entry = further.entry(instance).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    if let Some(x) = further_part(Some(s), *entry, s.declared) {
+                        cost.memory = x;
+                    }
+                }
+            }
+            coming.push(cost);
+        }
+        Ok(self.estimate_of(coming, &playing, &its, &feeds))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.budget.budget.cpu > 0.0 {
+            self.save_measurements();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn test_session() -> Result<Session, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut s = Session::new(48000.0, 512)?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        s.set_measurements_path(std::env::temp_dir().join(format!("oscairn-budget-test-{}-{n}.json", std::process::id())));
+        Ok(s)
+    }
+
+    #[test]
+    fn set_budget_validation_and_64bit_sizes() -> Result<(), String> {
+        let mut s = test_session()?;
+        // 8 GiB device past 32 bits (matches budget.txt).
+        s.set_budget(Budget { cpu: 0.0, device: 8 * GIB, system: GIB, floor: 512 * MIB, margin: 256 * MIB, ..Budget::default() })?;
+        assert!(!s.memory_classes()); // cpu == 0 disables memory classes
+
+        // CPU out of range or non-finite.
+        for bad in [-0.1, 64.1, f64::NAN, f64::INFINITY] {
+            let err = s.set_budget(Budget { cpu: bad, ..Budget::default() }).err().unwrap_or_default();
+            assert_eq!(err, "a budget's cpu is a share of the audio thread's time, 0 to 64");
+        }
+        // appCap > device.
+        let err = s.set_budget(Budget { cpu: 0.8, device: GIB, app_cap: GIB + 1, ..Budget::default() }).err().unwrap_or_default();
+        assert_eq!(err, "a budget's cap on apps' reservations is within the device's memory");
+        // system + floor + margin > device.
+        let err = s.set_budget(Budget { cpu: 0.8, device: GIB, system: 600 * MIB, floor: 400 * MIB, margin: 200 * MIB, ..Budget::default() }).err().unwrap_or_default();
+        assert_eq!(err, "a budget's system share, floor and margin must fit the device's memory");
+        // Overflow-safe check when system == u64::MAX.
+        assert!(s.set_budget(Budget { cpu: 0.8, device: GIB, system: u64::MAX, ..Budget::default() }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shell_memory_and_memory_state_arithmetic() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.set_budget(Budget { cpu: 0.8, device: 4 * GIB, system: GIB, floor: GIB, margin: 512 * MIB, ..Budget::default() })?;
+        assert!(s.memory_classes());
+        // Shell exceeding remaining space beside system + floor + margin is refused.
+        let err = s.set_shell_memory(2 * GIB).err().unwrap_or_default();
+        assert_eq!(err, "the UI's memory does not fit beside the system's share, the floor and the margin");
+        s.set_shell_memory(256 * MIB)?;
+        let st = s.memory_state();
+        assert_eq!(st.device, 4 * GIB);
+        assert_eq!(st.shell, 256 * MIB);
+        assert_eq!(st.reserved, GIB + 256 * MIB);
+        // share = device - reserved - margin = 4096 - 1280 - 512 = 2304 MiB.
+        assert_eq!(st.share, 2304 * MIB);
+        Ok(())
+    }
+
+    #[test]
+    fn app_launch_admission_lru_and_protection() -> Result<(), String> {
+        let mut s = test_session()?;
+        // 1024 MiB device: 256 system, 256 floor, 128 margin -> 384 MiB free for apps.
+        s.set_budget(Budget { cpu: 0.8, device: 1024 * MIB, system: 256 * MIB, floor: 256 * MIB, margin: 128 * MIB, app_cap: 200 * MIB, ..Budget::default() })?;
+        s.set_always_available(vec![AppMemory { app: "mixer".into(), reserve: 64 * MIB, ..AppMemory::default() }])?;
+        // 320 MiB left for other apps.
+        assert!(s.launch_app(AppMemory { app: String::new(), reserve: 0, ..AppMemory::default() }, false).is_err());
+        let l1 = s.launch_app(AppMemory { app: "a".into(), reserve: 150 * MIB, ..AppMemory::default() }, false)?;
+        assert!(l1.admitted);
+        // Idempotent re-launch of already running app.
+        assert!(s.launch_app(AppMemory { app: "a".into(), reserve: 999 * MIB, ..AppMemory::default() }, false)?.admitted);
+        // Launching always-available app counts once (not double-counted).
+        assert!(s.launch_app(AppMemory { app: "mixer".into(), reserve: 64 * MIB, ..AppMemory::default() }, false)?.admitted);
+        assert_eq!(s.memory_state().reserved, 256 * MIB + 64 * MIB + 150 * MIB);
+
+        let l2 = s.launch_app(AppMemory { app: "b".into(), reserve: 150 * MIB, ..AppMemory::default() }, false)?;
+        assert!(l2.admitted);
+        // 20 MiB left; asking for 100 MiB fails and names closable apps.
+        let l3 = s.launch_app(AppMemory { app: "c".into(), reserve: 100 * MIB, ..AppMemory::default() }, false)?;
+        assert!(!l3.admitted);
+        assert_eq!(l3.reason, "needs 100 MiB, 20 free for apps; close a (150) or b (150)");
+
+        // Bringing 'a' to front makes 'b' LRU in evictable().
+        s.app_front("a");
+        let ev: Vec<String> = s.evictable().into_iter().map(|x| x.app).collect();
+        assert_eq!(ev, vec!["b", "a"]);
+
+        // Reserve 'a' (150 <= 200 cap); reserving 'b' too would be 300 > 200 cap.
+        s.reserve_app("a", "recording")?;
+        assert!(s.reserve_app("b", "playing").is_err());
+        assert!(s.let_go_app("a", false).is_err());
+        // Lock 'b' prevents non-forced let-go.
+        s.lock_app("b", true)?;
+        assert!(s.let_go_app("b", false).is_err());
+        // Force let-go notifies callback and moves to ending.
+        let notified = Arc::new(Mutex::new(Vec::<String>::new()));
+        let n_clone = Arc::clone(&notified);
+        s.on_app_let_go(Some(Box::new(move |app| {
+            if let Ok(mut g) = n_clone.lock() {
+                g.push(app.to_owned());
+            }
+        })));
+        s.let_go_app("b", true)?;
+        assert_eq!(notified.lock().map(|g| g.clone()).unwrap_or_default(), vec!["b".to_owned()]);
+        s.app_ended("b");
+        // Unreserve 'a' and close it.
+        s.reserve_app("a", "")?;
+        s.app_closed("a");
+        assert_eq!(s.memory_state().running.len(), 1); // only mixer
+        Ok(())
+    }
+
+    #[test]
+    fn busiest_load_ignores_short_spike() {
+        let mut bl = BusiestLoad::default();
+        for _ in 0..4 {
+            assert!(!bl.add(0.1, 100));
+        }
+        assert!(bl.add(0.1, 100));
+        let before = bl.fast;
+        // Two huge spikes out of 5 leave the median at 0.1.
+        assert!(bl.add(0.95, 100));
+        assert!(bl.add(0.95, 100));
+        assert!(bl.fast <= 0.1001 && bl.fast >= before);
+    }
+
+    #[test]
+    fn record_sample_warmup_rest_and_voice() {
+        let mut m = Measurement::default();
+        let mut l = Learning::default();
+        // Prime baseline.
+        record_sample(&mut m, &mut l, SampleInput { total_blocks: 10, total_cpu_us: 1000.0, ..SampleInput::default() }, 48000.0, 128, 20000);
+        // Warmup (< 32 blocks seen): ignored.
+        record_sample(&mut m, &mut l, SampleInput { total_blocks: 30, total_cpu_us: 3000.0, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
+        assert_eq!(m.samples, 0);
+        // Past warmup, feed enough silent ticks (128/48000 = 2666.67 us/block; 266.67 us = 0.1 share).
+        let mut blocks = 30u64;
+        let mut cpu_us = 3000.0f64;
+        for _ in 0..6 {
+            blocks += 40;
+            cpu_us += 40.0 * (128.0 / 48000.0 * 1e6 * 0.1);
+            record_sample(&mut m, &mut l, SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
+        }
+        assert!(m.samples >= 200);
+        assert!((m.rest - 0.1).abs() < 1e-4, "rest={}", m.rest);
+        assert!(m.cpu > 0.0);
+        // Oversized tick (> 1.0 share) is rejected.
+        let prev_samples = m.samples;
+        blocks += 10;
+        cpu_us += 10.0 * (128.0 / 48000.0 * 1e6 * 1.5);
+        record_sample(&mut m, &mut l, SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
+        assert_eq!(m.samples, prev_samples);
+    }
+
+    #[test]
+    fn estimate_of_chains_fades_and_uncertain() -> Result<(), String> {
+        let mut s = test_session()?;
+        s.budget.budget = Budget { cpu: 0.5, memory: 200 * MIB, ..Budget::default() };
+        let mut feeds = Feeds::new();
+        feeds.insert("part 1".into(), vec!["part 2".into()]);
+        let plugins = vec![
+            Cost { name: "synth".into(), plugin: "p.synth".into(), cpu: 0.3, memory: 50 * MIB, measured: true, part: "part 1".into(), certain: true, rest: 0.3, earlier: false },
+            Cost { name: "verb".into(), plugin: "p.verb".into(), cpu: 0.3, memory: 50 * MIB, measured: true, part: "part 2".into(), certain: true, rest: 0.3, earlier: false },
+        ];
+        // Combined chain 0.6 > 0.5 budget -> refused because rest == 0.6 too.
+        let e = s.estimate_of(plugins.clone(), &[], &feeds, &Feeds::new());
+        assert!(!e.fits);
+        assert!((e.longest - 0.6).abs() < 1e-9);
+        assert!(s.too_much(&e).contains("60%"));
+
+        // If rest fits (0.1 each), opens as uncertain.
+        let mut lower_rest = plugins;
+        for c in &mut lower_rest {
+            c.rest = 0.1;
+        }
+        let e2 = s.estimate_of(lower_rest, &[], &feeds, &Feeds::new());
+        assert!(e2.fits && e2.uncertain);
+
+        // Memory-only refusal never rescued by rest.
+        let big = vec![Cost { name: "huge".into(), plugin: "p.huge".into(), cpu: 0.1, memory: 300 * MIB, measured: true, certain: true, rest: 0.05, ..Cost::default() }];
+        let e3 = s.estimate_of(big, &[], &Feeds::new(), &Feeds::new());
+        assert!(!e3.fits && !e3.uncertain);
+        Ok(())
+    }
+
+    #[test]
+    fn release_residents_empty_is_zero() -> Result<(), String> {
+        let mut s = test_session()?;
+        assert_eq!(s.release_residents(), Released { instances: 0, bytes: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn measurements_persistence_forget_and_older_fallback() -> Result<(), String> {
+        let mut s = test_session()?;
+        let path = s.resolve_measurements_file().ok_or("no temp path")?;
+        let _ = fs::remove_file(&path);
+        s.budget.measured.insert(
+            "org.test.synth@1.0.0#100".into(),
+            Measurement { cpu: 0.2, rest: 0.05, voice: 0.02, voices: 4, memory: 16 * MIB, samples: 9000, declared: 100, sounds: 1, ..Measurement::default() },
+        );
+        s.budget.measured.insert(
+            "org.test.synth@1.0.0#200".into(),
+            Measurement { cpu: 0.4, rest: 0.1, voice: 0.04, voices: 8, memory: 32 * MIB, samples: 9000, declared: 200, sounds: 1, ..Measurement::default() },
+        );
+        s.budget.measurements_changed = true;
+        s.save_measurements();
+
+        // Reload in a fresh session.
+        let mut s2 = test_session()?;
+        s2.set_measurements_path(path.clone());
+        s2.load_measurements();
+        // Merged lookup across declarations takes lower median CPU (0.2) and max memory (32 MiB).
+        let merged = s2.measurement_for("org.test.synth@1.0.0").ok_or("missing merged")?;
+        assert!((merged.cpu - 0.2).abs() < 1e-6);
+        assert_eq!(merged.memory, 32 * MIB);
+        assert!(!merged.earlier);
+        // Newer version borrows from older version, marked earlier.
+        let newer = s2.measurement_for("org.test.synth@2.0.0").ok_or("missing older fallback")?;
+        assert!(newer.earlier);
+        assert_eq!(newer.memory, 32 * MIB);
+        // Older version does not borrow from newer.
+        assert!(s2.measurement_for("org.test.synth@0.5.0").is_none());
+
+        // forget_measurements zeroes CPU but preserves memory and declared.
+        s2.forget_measurements();
+        let after = s2.measurement_for("org.test.synth@1.0.0#200").ok_or("missing after forget")?;
+        assert_eq!(after.cpu, 0.0);
+        assert_eq!(after.memory, 32 * MIB);
+        assert_eq!(after.declared, 200);
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+}

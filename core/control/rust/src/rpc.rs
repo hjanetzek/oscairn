@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 mod assets;
 mod assignments;
+mod budget;
 mod controllers;
 mod controls;
 mod library;
@@ -873,6 +874,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
             repositories::mutate(session, method, p)
+        }
+        "budget.set" | "budget.forget" | "budget.estimate" | "memory.alwaysAvailable" | "memory.launch" | "memory.reserve" | "memory.unreserve"
+        | "memory.lock" | "memory.unlock" | "memory.letGo" | "memory.shell" | "memory.closed" | "memory.state" | "memory.release" => {
+            budget::call(session, "", method, p)
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
