@@ -51,3 +51,44 @@ fn a_sound_s_assignment_turns_its_function_off_in_the_part() -> Result<(), Strin
     assert_eq!(receive(&session, node), []);
     Ok(())
 }
+
+#[test]
+fn removing_a_part_drops_its_sound_assignments_and_undo_restores_them() -> Result<(), String> {
+    let mut session = Session::new(48000.0, 64)?;
+    let part1 = session.add_part("Keys", PartInput::default(), None)?;
+    let part2 = session.add_part("Vocal", PartInput::default(), None)?;
+    let own1 = session.add_macro("Keys own", part1)?;
+    let own2 = session.add_macro("Vocal own", part2)?;
+    session.assign("knob:2", Assignment { kind: AssignmentKind::Control, node: 0, param: 0, id: own1 }, part1, false)?;
+    session.assign("knob:1", Assignment { kind: AssignmentKind::Control, node: 0, param: 0, id: own2 }, part2, false)?;
+    session.assign("wheel:2", Assignment { kind: AssignmentKind::Control, node: 0, param: 0, id: own2 }, part2, true)?;
+    session.assign("fader:1", Assignment { kind: AssignmentKind::PartMute, node: 0, param: 0, id: part2 }, 0, false)?;
+    session.commit()?;
+
+    session.remove_part(part2)?;
+    session.commit()?;
+
+    assert!(session.assignments().iter().all(|o| o.part != part2), "removed part's Sound assignments must be dropped");
+    assert!(session.assignments().iter().any(|o| o.control == "knob:2" && o.part == part1), "other part's Sound assignments stay");
+    assert!(
+        session.assignments().iter().any(|o| o.control == "fader:1" && o.part == 0),
+        "Performance-level overrides referencing the removed part stay"
+    );
+    session.reset_control("knob:1")?;
+
+    assert!(session.undo()?);
+    assert!(session.parts().iter().any(|p| p.id == part2), "undo restores the part");
+    assert!(
+        session.assignments().iter().any(|o| o.control == "knob:1" && o.part == part2),
+        "undo restores the part's non-passing Sound assignment"
+    );
+    assert!(
+        session.assignments().iter().any(|o| o.control == "wheel:2" && o.part == part2 && o.passes),
+        "undo restores the part's passing Sound assignment"
+    );
+
+    assert!(session.redo()?);
+    assert!(session.assignments().iter().all(|o| o.part != part2), "redo drops the part's Sound assignments again");
+    session.reset_control("knob:1")?;
+    Ok(())
+}

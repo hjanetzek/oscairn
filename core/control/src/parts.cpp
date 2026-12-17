@@ -2,6 +2,7 @@
 //
 // RFC 0011 step 1: parts, wire ownership, implicit Mixes and port-level routes. The Session
 // keeps the wires; every edit compiles them into the graph's channel routes and note edges.
+#include "oscairn/controller_input.h"
 #include "oscairn/session.h"
 
 #include <algorithm>
@@ -2395,6 +2396,7 @@ namespace oscairn
             for(auto& scene : scenes_) std::erase_if(scene.macros, [&](const auto& v) { return owned.count(v.first) != 0; });
             for(auto& scene : scenes_) std::erase_if(scene.parts, [&](const Scene::PartState& s) { return s.part == id; });
             for(auto& m : macros_) std::erase_if(m.targets, [&](const MacroTarget& t) { return (t.kind == MacroTarget::Kind::PartLevel || t.kind == MacroTarget::Kind::PartMute) && t.part == id; });
+            std::erase_if(assignments_, [&](const AssignmentOverride& o) { return o.part == id; });
             // Parts that played through a removed bus play to the main output; their sends to it end.
             const auto main = graph_.describe().audioLayout.outputs.front().id;
             for(auto& p : parts_)
@@ -2405,6 +2407,7 @@ namespace oscairn
             dropSendTargets(); // its own sends' and those into it
             buildParts();
         });
+        controllers_->invalidate();
     }
 
     void Session::dropSendTargets()

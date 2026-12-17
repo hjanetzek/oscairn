@@ -350,6 +350,20 @@
           },
           "description": "A widget's bound parameters, in the order of its values."
         },
+        "knobs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 127
+            }
+          },
+          "description": "A widget's screen-knob parameters per entry of its shared selection (#736): indices into its parameters, at most 128 each."
+        },
         "data": {
           "type": "array",
           "items": {
@@ -522,6 +536,11 @@
               "elements": false,
               "count": false
             },
+            "dependentRequired": {
+              "knobs": [
+                "selection"
+              ]
+            },
             "allOf": [
               {
                 "properties": {
@@ -537,6 +556,7 @@
               "component": false,
               "api": false,
               "parameters": false,
+              "knobs": false,
               "data": false,
               "fallback": false,
               "selection": false

@@ -635,7 +635,7 @@ fn a_widgets_resources_stay_in_its_folder() {
     {
         let e = widgets::compile_widget(&dir, "outside.slint", "Outside").err().expect("a source linked out of the folder");
         assert!(e.contains("outside the widget's folder"), "{e}");
-        let w = crate::plugin_layout::Widget { source: "widgets/outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], selection: None, data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0, tab: None };
+        let w = crate::plugin_layout::Widget { source: "widgets/outside.slint".into(), component: "Outside".into(), api: 1, params: vec![], knobs: vec![], selection: None, data: vec![], place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 }, items: 0..0, labels: 0..0, tab: None };
         match widgets::look("p", "1", Some(&dir), &w) {
             widgets::Look::Fallback(why) => assert!(why.contains("outside the widget's folder"), "{why}"),
             _ => panic!("a source linked out of the folder was read"),
@@ -760,6 +760,7 @@ fn a_widget_loads_no_other_plugins_widget_files() {
         component: component.into(),
         api: 1,
         params: vec![],
+        knobs: vec![],
         selection: None,
         data: vec![],
         place: crate::plugin_layout::Place { x: 0, y: 0, w: 1, h: 1 },
@@ -886,6 +887,98 @@ fn a_selection_is_drawn_once_and_chosen_without_touch() {
     s.frame();
     assert_eq!(selection_tile(&s.ui).2, 1, "a touch chose the second");
     assert!(told(&p).iter().all(|o| o.0 == "controllers.view"));
+}
+
+/// A page whose widget maps its shared selection onto the screen knobs (#736) without a detail: its parameters are
+/// grouped by field (levels 0..3, attacks 4..7, releases 8..11), so the mapping resolves through `parameters`.
+fn knobs_layout(with_detail: bool) -> String {
+    let mut parameters = Vec::new();
+    for k in 0..=2 {
+        for n in 1..=4 {
+            parameters.push(op(n, k));
+        }
+    }
+    let knobs: Vec<Vec<usize>> = (0..4).map(|n| vec![8 + n, 4 + n]).collect();
+    let mut elements = vec![
+        json!({"element": "selection", "id": "operator", "count": 4, "label": "Operator", "place": {"x": 0, "y": 0, "w": 12, "h": 1}}),
+        json!({"element": "widget", "source": "widgets/ops.slint", "component": "Ops", "api": 1, "selection": "operator",
+            "parameters": parameters, "knobs": knobs,
+            "fallback": {"element": "label", "text": "Operators"}, "place": {"x": 0, "y": 1, "w": 12, "h": 5}}),
+    ];
+    if with_detail {
+        elements.push(json!({"element": "detail", "from": "operator", "elements": [
+            {"element": "knob", "label": "Attack", "parameter": {"module": "OP{i}", "field": "", "index": 1}}]}));
+    }
+    json!({
+        "format": "oscairn.layout", "version": 2,
+        "screen": {"mode": "full", "min": {"width": 300, "height": 150}},
+        "pages": [{"id": "ops", "title": "Operators", "elements": elements}]
+    })
+    .to_string()
+}
+
+/// `knobs_layout` opened, each operator n's level 0.2n, attack 0.1n and release 0.05n.
+fn open_knobs(s: &mut Screen, with_detail: bool) -> Page {
+    let p = open_with(s, &layouts(), "1.0", knobs_layout(with_detail), false, operators());
+    let v = |param: u32, value: f64| json!({"node": 3, "param": param, "value": value});
+    let values: Vec<serde_json::Value> = (1..=4u32).flat_map(|n| [v(10 * n, 0.2 * n as f64), v(10 * n + 1, 0.1 * n as f64), v(10 * n + 2, 0.05 * n as f64)]).collect();
+    p.borrow_mut().reply(Request::Values, Ok(json!({ "values": values })));
+    s.frame();
+    p.borrow_mut().out.clear();
+    p
+}
+
+/// The parameters the page last published to the screen knobs, and nothing else but controllers.view.
+fn published(p: &Page) -> Vec<u64> {
+    let sent = told(p);
+    assert!(sent.iter().all(|o| o.0 == "controllers.view"), "choosing tells the engine nothing but the knobs' page: {sent:?}");
+    sent.last().map_or(vec![], |o| o.1["screen"]["params"].as_array().unwrap().iter().map(|e| e["param"].as_u64().unwrap()).collect())
+}
+
+/// A widget sharing a selection puts the chosen entry's mapped parameters on the screen knobs without a detail (#736);
+/// choosing another entry changes them at once, and the selection is never published as a parameter.
+#[test]
+fn a_widget_maps_the_chosen_entry_to_the_screen_knobs_without_a_detail() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open_knobs(&mut s, false);
+    assert_eq!(tiles(&s.ui).iter().filter(|t| t.name == "Operator").count(), 1, "the selection's row");
+    assert!(tiles(&s.ui).iter().all(|t| t.name == "Operator"), "no detail claims the page: {:?}", tiles(&s.ui).iter().map(|t| t.name.to_string()).collect::<Vec<_>>());
+    let labels = p.borrow().knob_labels(2);
+    assert!(labels[0].starts_with("Release 1 "), "the first operator's release on the first knob: {labels:?}");
+    assert!(labels[1].starts_with("Attack 1 "), "its attack on the second: {labels:?}");
+    // A touch on the third button chooses the third operator; the knobs follow it.
+    let (k, _, chosen) = selection_tile(&s.ui);
+    assert_eq!(chosen, 0);
+    p.borrow_mut().tap(k as i32, 2);
+    s.frame();
+    assert_eq!(selection_tile(&s.ui).2, 2, "the third entry is chosen");
+    let ids = published(&p);
+    assert_eq!(ids, vec![32, 31], "the third operator's release then attack: {ids:?}");
+    let labels = p.borrow().knob_labels(2);
+    assert!(labels[0].starts_with("Release 3 "), "{labels:?}");
+    assert!(labels[1].starts_with("Attack 3 "), "{labels:?}");
+    // Choosing the first back updates them again.
+    p.borrow_mut().tap(k as i32, 0);
+    s.frame();
+    assert_eq!(published(&p), vec![12, 11], "the first operator's release then attack");
+}
+
+/// A detail from the same selection still plays its controls first, then the widget's mapping, without duplicates (#736).
+#[test]
+fn a_detail_still_claims_the_screen_knobs_ahead_of_a_widgets_mapping() {
+    let mut s = Screen::sized(1280, 720);
+    let p = open_knobs(&mut s, true);
+    let labels = p.borrow().knob_labels(3);
+    assert!(labels[0].starts_with("Attack 1 "), "the detail's attack first: {labels:?}");
+    assert!(labels[1].starts_with("Release 1 "), "then the widget's release: {labels:?}");
+    assert_eq!(labels[2], "", "the detail's attack is not repeated: {labels:?}");
+    let (k, ..) = selection_tile(&s.ui);
+    p.borrow_mut().tap(k as i32, 2);
+    s.frame();
+    assert_eq!(published(&p), vec![31, 32], "the third operator's detail attack then mapped release");
+    let labels = p.borrow().knob_labels(2);
+    assert!(labels[0].starts_with("Attack 3 "), "{labels:?}");
+    assert!(labels[1].starts_with("Release 3 "), "{labels:?}");
 }
 
 /// Two widgets share the selection (#716): both are told the entry chosen (from 0); the host's row, a press on a

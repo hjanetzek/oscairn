@@ -165,9 +165,21 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
         check('used by org.kick.content' in error['message'] and 'org.kick.types' in installed(), 'a package another needs is not uninstalled: ' + error['message'])
         error = rpc('packages.uninstall', {'id': 'org.kick.content'}, expect_error=True)
         check('used by Test Keys' in error['message'], 'nor one a plugin package needs: ' + error['message'])
+        # Uninstalling its library directly (library.uninstall) refuses the same format-4 dependents.
+        error = rpc('library.uninstall', {'library': 'org.kick.types'}, expect_error=True)
+        check('needed by org.kick.content' in error['message'] and 'org.kick.types' in installed() and
+              'org.kick.types' in [l['id'] for l in rpc('library.libraries')['libraries']],
+              'library.uninstall refuses a format-4 library another package needs: ' + error['message'])
+        error = rpc('library.uninstall', {'library': 'org.kick.content'}, expect_error=True)
+        check('needed by org.kick.keys' in error['message'] and 'org.kick.content' in installed(),
+              'library.uninstall refuses a format-4 library a plugin package needs: ' + error['message'])
         rpc('plugins.remove', {'format': 'clap', 'id': 'org.kick.keys', 'version': '1.0.0'})
-        rpc('packages.uninstall', {'id': 'org.kick.content'})
-        rpc('packages.uninstall', {'id': 'org.kick.types'})
+        error = rpc('library.uninstall', {'library': 'org.kick.types'}, expect_error=True)
+        check('needed by org.kick.content' in error['message'],
+              'library.uninstall still refuses while a dependent remains: ' + error['message'])
+        rpc('packages.uninstall', {'id': 'org.kick.types', 'evenIfUsed': True})
+        check('org.kick.types' not in installed(), 'evenIfUsed still removes a format-4 library package when needed')
+        rpc('library.uninstall', {'library': 'org.kick.content'})
         check(installed() == [], 'once what needs them is gone, they uninstall in turn')
     finally:
         p.stdin.close()
