@@ -4,7 +4,7 @@
 //! `core/control/src/packages.cpp`'s `shipped()`.
 
 use super::Session;
-use crate::files::{data_home, packages::Repository, signing, write_atomically};
+use crate::files::{data_home, signing, write_atomically};
 use crate::json::{self, Value};
 use std::path::PathBuf;
 
@@ -14,8 +14,6 @@ const SCOPES: [&str; 4] = ["plugins", "apps", "content", "repositories"];
 // The official publisher, org.oscairn, trusted out of the box for plugins, apps and content
 // (decided 2026-11-11), as the official repository's root key is for repositories.
 const OFFICIAL_PUBLISHER_KEY: &str = "db87e97dba5b24564c782f473c543681bd87c0818bc2e41f37d1f100f3360d69";
-// packages.cpp's `official`.
-const OFFICIAL_REPO_KEY: &str = "6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841";
 
 /// A key whose signatures this device trusts or revokes (`Control::TrustedKey`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,12 +40,10 @@ pub enum TrustError {
     Failed(String),
 }
 
-/// Trust-store and shipped-repository state held by `Session`.
+/// Trust-store state held by `Session`.
 #[derive(Default)]
 pub(super) struct State {
-    pub(in crate::session) hide_official: bool,
     pub(in crate::session) built_in_keys: Option<Vec<TrustedKey>>,
-    pub(in crate::session) device_repositories: Vec<Repository>,
 }
 
 fn bad(why: &str) -> TrustError {
@@ -129,16 +125,6 @@ fn official_publisher() -> TrustedKey {
     }
 }
 
-fn official_repository() -> Repository {
-    Repository {
-        address: "https://packages.oscairn.org".to_owned(),
-        name: "Oscairn".to_owned(),
-        key: OFFICIAL_REPO_KEY.to_owned(),
-        origin: "official".to_owned(),
-        enabled: true,
-    }
-}
-
 fn key_file(name: &str) -> Result<PathBuf, TrustError> {
     if name.is_empty()
         || name.len() > 64
@@ -152,7 +138,7 @@ fn key_file(name: &str) -> Result<PathBuf, TrustError> {
 
 impl Session {
     fn built_in_keys(&self) -> Vec<TrustedKey> {
-        if self.trust.hide_official {
+        if self.repositories.hide_official {
             return Vec::new();
         }
         let mut keys = self.trust.built_in_keys.clone().unwrap_or_else(|| vec![official_publisher()]);
@@ -172,18 +158,11 @@ impl Session {
         keys
     }
 
-    fn shipped(&self) -> Vec<Repository> {
-        let mut out = Vec::with_capacity(self.trust.device_repositories.len() + 1);
-        out.push(official_repository());
-        out.extend(self.trust.device_repositories.iter().cloned());
-        out
-    }
-
     /// `Session::trustedKeys`: `trust.json`'s, then the built-in publisher keys, then the shipped
     /// repositories' root keys (trusted for `repositories` only), each unless `trust.json` overrides it.
     pub fn trusted_keys(&self) -> Result<Vec<TrustedKey>, TrustError> {
         let mut keys = self.with_built_in(read_trust()?);
-        for r in self.shipped() {
+        for r in self.shipped_repositories() {
             if !keys.iter().any(|k| k.key == r.key) {
                 keys.push(TrustedKey {
                     id: signing::key_id(&r.key),

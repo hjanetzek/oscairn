@@ -178,26 +178,9 @@ mod unix {
             return Err(std::io::Error::last_os_error());
         }
         #[allow(clippy::useless_conversion)] // `fsblkcnt_t` / `f_frsize` width varies between macOS (u32/u64) and Linux (u64/u64)
-        let (unit, avail, blocks) = (u64::from(stat.f_frsize), u64::from(stat.f_bavail), u64::from(stat.f_blocks));
+        let (unit, avail, blocks) =
+            (u64::from(if stat.f_frsize != 0 { stat.f_frsize } else { stat.f_bsize }), u64::from(stat.f_bavail), u64::from(stat.f_blocks));
         Ok((avail.saturating_mul(unit), blocks.saturating_mul(unit)))
-    }
-
-    /// Available bytes for an unprivileged user on `path`'s filesystem (`std::filesystem::space().available`).
-    pub fn available_space(path: &Path) -> io::Result<u64> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
-        // SAFETY: `c` is NUL-terminated and `stat` is writable for `statvfs`.
-        if unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `statvfs` returned 0, so `stat` is initialized.
-        let stat = unsafe { stat.assume_init() };
-        #[allow(clippy::unnecessary_cast)]
-        let frsize = if stat.f_frsize != 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
-        #[allow(clippy::unnecessary_cast)]
-        Ok((stat.f_bavail as u64).saturating_mul(frsize))
     }
 
     /// Plain-file flag, hard link count, and byte size for `path`, without following symlinks (`lstat`).
@@ -596,23 +579,8 @@ mod windows {
         Ok((available, capacity))
     }
 
-    /// Available bytes for the calling user on `path`'s filesystem (`std::filesystem::space().available`).
-    pub fn available_space(path: &Path) -> io::Result<u64> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let mut available: u64 = 0;
-        // SAFETY: `wide` is NUL-terminated and `available` is writable.
-        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(available)
-    }
-
     /// Plain-file flag (not a directory or reparse point), hard link count, and byte size, without following links.
     pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
