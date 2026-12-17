@@ -5,7 +5,7 @@
 [workspace]
 resolver = "2"
 members = ["engine/rust", "clap-host/rust", "package/rust", "control/rust", "layout/rust"]
-exclude = ["engine/rust/bindgen", "clap-host/rust/vendor"]
+exclude = ["engine/rust/bindgen", "clap-host/rust/vendor", "lv2-host/rust"]
 
 [profile.release]
 lto = true

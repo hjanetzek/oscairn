@@ -143,10 +143,12 @@ impl Queue {
         if data.len() > PACKET_BYTES || h.wrapping_sub(self.tail.load(Ordering::Acquire)) == CAPACITY as u32 {
             return false;
         }
+        crate::tsan::acquire(&self.tail);
         // The slot's bytes past `size` keep the previous packet, as the C++'s `std::array` does.
         let slot = unsafe { &mut (*self.slots.get())[(h % CAPACITY as u32) as usize] };
         slot.size = data.len() as u32;
         slot.bytes[..data.len()].copy_from_slice(data);
+        crate::tsan::release(&self.head);
         self.head.store(h.wrapping_add(1), Ordering::Release);
         true
     }
@@ -156,15 +158,19 @@ impl Queue {
         if t == self.head.load(Ordering::Acquire) {
             return false;
         }
+        crate::tsan::acquire(&self.head);
         let slot = unsafe { &(*self.slots.get())[(t % CAPACITY as u32) as usize] };
         out.size = slot.size;
         out.bytes[..slot.size as usize].copy_from_slice(&slot.bytes[..slot.size as usize]);
+        crate::tsan::release(&self.tail);
         self.tail.store(t.wrapping_add(1), Ordering::Release);
         true
     }
 
     fn available(&self) -> u32 {
-        self.head.load(Ordering::Acquire).wrapping_sub(self.tail.load(Ordering::Relaxed))
+        let h = self.head.load(Ordering::Acquire);
+        crate::tsan::acquire(&self.head);
+        h.wrapping_sub(self.tail.load(Ordering::Relaxed))
     }
 }
 

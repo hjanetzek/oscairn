@@ -196,7 +196,9 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
@@ -216,11 +218,11 @@ if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
     # With the layout reader it shares with the UI (core/layout/rust), and the JSON reader in it.
-    set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} test --release --locked
+    set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} test --release --locked
         -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} ${SAMPLEPACK_CARGO} build --release --locked
+        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --release --locked
             -p oscairn-control --bins --target-dir "${control_cargo_dir}" ${core_cargo_source}
         BYPRODUCTS "${oscairn_replay_rust}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
@@ -841,8 +843,8 @@ if(NOT OSCAIRN_POSIX_HOST)
     # index key is refused as unsigned (repository, package-dependencies, package-removal, preinstall), and repository.py
     # imports pwd; a 610-byte path past MAX_PATH (package); the last Performance's reopening, then an abort (session);
     # oscairn-sign quoted for sh, not cmd (libraries); backslashed paths in JSON strings (recording); the key file's mode
-    # and the index left open when Python removes the folder (library); the mutation fixture (performance); the library
-    # cases' scratch paths (files-vectors, #681).
+    # and the index left open when Python removes the folder (library); the mutation fixture (performance); POSIX-only
+    # repositories/moves vectors (/abs paths, flock, chmod 0, ENOENT) in files.txt (files-vectors, #681).
     set_tests_properties(control-package control-session control-libraries control-repository control-package-dependencies
         control-package-removal control-preinstall control-plugin-check-note-effect control-plugin-check-note-effect-edit
         control-plugin-check-audio-effect control-plugin-check-state-from-state control-plugin-check-render-offline control-plugin-check-read-only

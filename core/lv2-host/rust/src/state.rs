@@ -73,7 +73,10 @@ impl Host {
                 return Err(message);
             }
             self.state_assets = assets.clone();
-            self.tail.store(self.head.load(Ordering::SeqCst), Ordering::SeqCst);
+            let head = self.head.load(Ordering::SeqCst);
+            crate::tsan::acquire(&self.head);
+            crate::tsan::release(&self.tail);
+            self.tail.store(head, Ordering::SeqCst);
             if let Some(patch) = self.patch.as_mut() {
                 patch.clear();
             }
@@ -105,11 +108,13 @@ impl Host {
         }
         let mut tail = self.tail.load(Ordering::SeqCst);
         let head = self.head.load(Ordering::SeqCst);
+        crate::tsan::acquire(&self.head);
         while tail != head {
             let event = self.commands[tail % MAX_EVENTS];
             self.apply(&event);
             tail = tail.wrapping_add(1);
         }
+        crate::tsan::release(&self.tail);
         self.tail.store(tail, Ordering::SeqCst);
         let mut bridge = unsafe { StateBridge::new(self.instance, self.state) };
         let mut table: BTreeMap<Vec<u8>, AssetReference> = BTreeMap::new();

@@ -37,6 +37,19 @@ add_test(NAME hardware-timeline-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOL
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/hardware/rust")
 set_tests_properties(hardware-timeline-rust PROPERTIES TIMEOUT 300)
 
+# #23 stage 9: LV2 host implementation. Defaults to the Rust port (core/lv2-host/rust, exported
+# through oscairn_engine_core's static library); set to cpp to fall back to Host.cpp/Worker.cpp.
+# Host.cpp stays until recorded vectors exist for all CI targets (only Darwin-arm64 is committed).
+set(OSCAIRN_LV2_HOST "rust" CACHE STRING "LV2 host implementation (rust or cpp)")
+set_property(CACHE OSCAIRN_LV2_HOST PROPERTY STRINGS rust cpp)
+if(NOT OSCAIRN_LV2_HOST STREQUAL "rust" AND NOT OSCAIRN_LV2_HOST STREQUAL "cpp")
+    message(FATAL_ERROR "OSCAIRN_LV2_HOST must be 'rust' or 'cpp', got '${OSCAIRN_LV2_HOST}'")
+endif()
+if(OSCAIRN_LV2)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LILV REQUIRED IMPORTED_TARGET lilv-0>=0.24)
+endif()
+
 # The engine thread's core (engine/src/engine_core.h): note routing and the voice budget, in Rust
 # (engine/rust), built as samplepack is: cargo (its workspace's crates.io crates as below), for the Rust targets samplepack's module
 # chose, at OSCAIRN_RUST_VERSION.
@@ -69,6 +82,12 @@ if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set(package_sanitized --features sanitized)
     list(APPEND engine_core_features --features sanitized)
 endif()
+if(OSCAIRN_LV2 AND OSCAIRN_LV2_HOST STREQUAL "rust")
+    list(APPEND engine_core_features --features lv2) # the Rust LV2 host's C ABI (lv2-host/rust/src/ffi.rs)
+    list(JOIN LILV_LINK_LIBRARIES "|" engine_core_lv2_libs)
+    list(JOIN LILV_LIBRARY_DIRS "|" engine_core_lv2_lib_dirs)
+    list(APPEND engine_core_env "OSCAIRN_LV2_LIBS=${engine_core_lv2_libs}" "OSCAIRN_LV2_LIB=${engine_core_lv2_lib_dirs}")
+endif()
 if(OSCAIRN_WORKER_TRANSCRIPT)
     list(APPEND engine_core_features --features transcript) # its transcript recorder, for the recording tests (below)
 endif()
@@ -82,7 +101,7 @@ endif()
 set(engine_core_cmds)
 set(engine_core_libs)
 foreach(triple IN LISTS _sp_triples)
-    list(APPEND engine_core_cmds COMMAND ${CMAKE_COMMAND} -E env ${engine_core_env} ${SAMPLEPACK_CARGO} build --release --locked ${core_cargo_source}
+    list(APPEND engine_core_cmds COMMAND ${CMAKE_COMMAND} -E env ${engine_core_env} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
         --target ${triple} --target-dir "${CMAKE_BINARY_DIR}/engine-core-cargo" ${engine_core_features})
     list(APPEND engine_core_libs "${CMAKE_BINARY_DIR}/engine-core-cargo/${triple}/release/${engine_core_name}")
 endforeach()
@@ -106,6 +125,10 @@ elseif(WIN32)
     # Rust's standard library on windows-msvc (rustc --print native-static-libs), and the plugin worker's MMCSS and timer
     # resolution (avrt, winmm): the library is one object, so every program linking it resolves them.
     set_target_properties(oscairn_engine_core PROPERTIES INTERFACE_LINK_LIBRARIES "kernel32;advapi32;ntdll;userenv;ws2_32;dbghelp;avrt;winmm")
+endif()
+if(OSCAIRN_LV2 AND OSCAIRN_LV2_HOST STREQUAL "rust")
+    # The staticlib holds rust_lv2_* when enabled, which reference lilv_*; staticlibs do not carry #[link].
+    set_property(TARGET oscairn_engine_core APPEND PROPERTY INTERFACE_LINK_LIBRARIES PkgConfig::LILV)
 endif()
 if(MSVC)
     add_compile_definitions(_USE_MATH_DEFINES) # M_PI and the rest, which the tests use, as <cmath> gives them elsewhere
@@ -141,10 +164,12 @@ if(WIN32)
     target_link_libraries(oscairn_plugin_host PRIVATE avrt synchronization PUBLIC oscairn_local_transport)
 endif()
 if(OSCAIRN_LV2)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LILV REQUIRED IMPORTED_TARGET lilv-0>=0.24)
     find_package(Threads REQUIRED)
-    target_sources(oscairn_plugin_host PRIVATE lv2-host/Host.cpp lv2-host/Worker.cpp)
+    if(OSCAIRN_LV2_HOST STREQUAL "rust")
+        target_sources(oscairn_plugin_host PRIVATE lv2-host/RustHost.cpp)
+    else()
+        target_sources(oscairn_plugin_host PRIVATE lv2-host/Host.cpp lv2-host/Worker.cpp)
+    endif()
     target_link_libraries(oscairn_plugin_host PRIVATE PkgConfig::LILV Threads::Threads)
     target_compile_definitions(oscairn_plugin_host PRIVATE OSCAIRN_LV2=1)
     install(FILES lv2-host/third_party/jalv/ISC.txt DESTINATION share/licenses/oscairn RENAME jalv-worker-ISC.txt)

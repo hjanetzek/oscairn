@@ -115,6 +115,7 @@ impl Quiescent {
         while h.gate.swap(true, Ordering::Acquire) {
             std::thread::sleep(Duration::from_micros(50));
         }
+        crate::tsan::acquire(&h.gate);
         h.worker.quiesce();
         Quiescent { host }
     }
@@ -128,6 +129,7 @@ impl Drop for Quiescent {
                 h.faulted.store(true, Ordering::SeqCst);
                 h.errors.fetch_add(1, Ordering::Relaxed);
             }
+            crate::tsan::release(&h.gate);
             h.gate.store(false, Ordering::Release);
             h.state_busy.store(false, Ordering::SeqCst);
         }

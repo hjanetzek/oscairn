@@ -499,6 +499,8 @@ fn run() -> i32 {
         return 2;
     }
     std::env::set_var("OSCAIRN_DATA_HOME", &data);
+    // The renders are offline, timed by no device: wall-clock deadline misses are not counted (issue 712).
+    std::env::set_var("OSCAIRN_DEADLINE_MISSES", "off");
     let data_path = generic(&data);
     mark(format!("! fixture data {data_path}").as_bytes());
     r.fixtures.insert("data".into(), data_path);

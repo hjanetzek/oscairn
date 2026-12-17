@@ -138,19 +138,113 @@ fn put(file: &Path, bytes: &[u8]) {
     std::fs::write(file, bytes).unwrap();
 }
 
-/// The scratch folder's path written as <dir>, with forward slashes, as the C++ writes it.
-fn placeless(scratch: &Path, text: String) -> String {
-    let dir = scratch.display().to_string();
-    let mut text = text;
-    while let Some(at) = text.find(&dir) {
-        text.replace_range(at..at + dir.len(), "<dir>");
-        if cfg!(windows) {
-            let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
-            let fixed = text[at..end].replace('\\', "/");
-            text.replace_range(at..end, &fixed);
+#[derive(Clone)]
+struct ScratchPrefix {
+    text: Vec<u8>,
+    escaped: bool,
+}
+
+/// A scratch path as the machine writes it, as a JSON string escapes it (backslashes doubled), with forward
+/// slashes, and with or without Windows' \\?\ prefix; longer forms first so a prefixed path wins over its
+/// bare form. Windows resolves short temp names (RUNNER~1) in a canonical path, so both are given.
+fn path_prefixes(bases: &[String]) -> Vec<ScratchPrefix> {
+    let mut out: Vec<ScratchPrefix> = Vec::new();
+    let mut add = |p: Vec<u8>, escaped: bool| {
+        if p.is_empty() || out.iter().any(|x| x.text == p && x.escaped == escaped) {
+            return;
+        }
+        out.push(ScratchPrefix { text: p, escaped });
+    };
+    for b in bases {
+        let mut forms = vec![b.clone()];
+        if let Some(rest) = b.strip_prefix(r"\\?\UNC\") {
+            forms.push(format!(r"\\{rest}"));
+        } else if let Some(rest) = b.strip_prefix(r"\\?\") {
+            forms.push(rest.to_owned());
+        } else {
+            let bytes = b.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+                forms.push(format!(r"\\?\{b}"));
+            }
+        }
+        for f in forms {
+            let mut escaped = String::new();
+            for c in f.chars() {
+                if c == '\\' {
+                    escaped.push_str("\\\\");
+                } else {
+                    escaped.push(c);
+                }
+            }
+            let slash = f.replace('\\', "/");
+            add(f.clone().into_bytes(), false);
+            if escaped != f {
+                add(escaped.into_bytes(), true);
+            }
+            add(slash.into_bytes(), false);
+        }
+    }
+    out.sort_by_key(|b| std::cmp::Reverse(b.text.len()));
+    out
+}
+
+fn scratch_prefixes(scratch: &Path) -> Vec<ScratchPrefix> {
+    let mut bases = vec![scratch.display().to_string()];
+    if let Ok(real) = std::fs::canonicalize(scratch) {
+        let real = real.display().to_string();
+        if real != bases[0] {
+            bases.push(real);
+        }
+    }
+    path_prefixes(&bases)
+}
+
+/// After <dir>, a Windows path's separators become forward slashes: in a JSON string they are escaped as \\,
+/// elsewhere as single backslashes. The path ends at its closing quote (JSON), newline, or | (folders list).
+fn normalize_path_suffix(text: &mut Vec<u8>, at: usize, escaped: bool) {
+    if escaped {
+        let end = text[at..].iter().position(|&c| c == b'\n' || c == b'"').map_or(text.len(), |n| at + n);
+        let mut fixed = Vec::with_capacity(end - at);
+        let mut i = at;
+        while i < end {
+            if text[i] == b'\\' && i + 1 < end && text[i + 1] == b'\\' {
+                fixed.push(b'/');
+                i += 2;
+            } else {
+                fixed.push(text[i]);
+                i += 1;
+            }
+        }
+        text.splice(at..end, fixed);
+    } else {
+        let end = text[at..].iter().position(|&c| c == b'\n' || c == b'|' || c == b'"').map_or(text.len(), |n| at + n);
+        for c in &mut text[at..end] {
+            if *c == b'\\' {
+                *c = b'/';
+            }
+        }
+    }
+}
+
+fn placeless_bytes_with(mut text: Vec<u8>, prefixes: &[ScratchPrefix], windows: bool) -> Vec<u8> {
+    for prefix in prefixes {
+        let mut from = 0;
+        while let Some(rel) = text[from..].windows(prefix.text.len()).position(|w| w == prefix.text.as_slice()) {
+            let at = from + rel;
+            text.splice(at..at + prefix.text.len(), b"<dir>".iter().copied());
+            if windows {
+                normalize_path_suffix(&mut text, at + 5, prefix.escaped);
+            }
+            from = at + 5;
         }
     }
     text
+}
+
+/// The scratch folder's path written as <dir>, with forward slashes, as the C++ writes it.
+fn placeless(scratch: &Path, text: String) -> String {
+    let out = placeless_bytes_with(text.into_bytes(), &scratch_prefixes(scratch), cfg!(windows));
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn setlist_out(s: &Setlist) -> String {
@@ -1018,12 +1112,6 @@ fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
         out.push(b'\n');
     }
     drop(library);
-    // The data folder as the system names it (a canonical path, macOS's /private/var) is <dir> too.
-    let real = std::fs::canonicalize(scratch).unwrap().display().to_string();
-    let dir = scratch.display().to_string();
-    if real != dir {
-        out = replace_bytes(&out, real.as_bytes(), dir.as_bytes());
-    }
     placeless_bytes(scratch, out)
 }
 
@@ -1044,20 +1132,41 @@ fn replace_bytes(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 
 /// placeless over bytes that may not be UTF-8.
 fn placeless_bytes(scratch: &Path, text: Vec<u8>) -> Vec<u8> {
-    let dir = scratch.display().to_string();
-    let mut text = text;
-    while let Some(at) = text.windows(dir.len()).position(|w| w == dir.as_bytes()) {
-        text.splice(at..at + dir.len(), b"<dir>".iter().copied());
-        if cfg!(windows) {
-            let end = text[at..].iter().position(|&c| c == b'\n').map_or(text.len(), |n| at + n);
-            for c in &mut text[at..end] {
-                if *c == b'\\' {
-                    *c = b'/';
-                }
-            }
-        }
-    }
-    text
+    placeless_bytes_with(text, &scratch_prefixes(scratch), cfg!(windows))
+}
+
+#[test]
+fn windows_scratch_paths_are_placeless() {
+    let short = r"C:\Users\RUNNER~1\AppData\Local\Temp\oscairn-files-vectors-1".to_owned();
+    let long = r"C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1".to_owned();
+    let prefixes = path_prefixes(&[short.clone(), long.clone()]);
+    let escaped = |s: &str| s.replace('\\', "\\\\");
+    let check = |text: &str, want: &str, windows: bool| {
+        let got = placeless_bytes_with(text.as_bytes().to_vec(), &prefixes, windows);
+        assert_eq!(String::from_utf8_lossy(&got), want);
+    };
+    check(
+        &format!("error: no info block in {short}\\File.oscairn\\performance.json\n"),
+        "error: no info block in <dir>/File.oscairn/performance.json\n",
+        true,
+    );
+    let json = format!("{{\"path\":\"{}\\\\Home\\\\Libraries\\\\org.example.new\\\\Performances\\\\Organ.oscairn\",\"name\":\"Organ newer\"}}", escaped(&short));
+    check(
+        &json,
+        "{\"path\":\"<dir>/Home/Libraries/org.example.new/Performances/Organ.oscairn\",\"name\":\"Organ newer\"}",
+        true,
+    );
+    let json = format!("{{\"path\":\"{}\\\\Home\\\\Performances\\\\Bass.oscairn\"}}", escaped(&long));
+    check(&json, "{\"path\":\"<dir>/Home/Performances/Bass.oscairn\"}", true);
+    check(
+        r"\\?\C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1\Home\Performances\Bass.oscairn",
+        "<dir>/Home/Performances/Bass.oscairn",
+        true,
+    );
+    check(&format!("folders: {short}\\Home|{long}\\Other\n"), "folders: <dir>/Home|<dir>/Other\n", true);
+    let unix = path_prefixes(&["/tmp/oscairn-files-vectors-1".to_owned()]);
+    let got = placeless_bytes_with(b"/tmp/oscairn-files-vectors-1/Home\\name\n".to_vec(), &unix, false);
+    assert_eq!(String::from_utf8_lossy(&got), "<dir>/Home\\name\n");
 }
 
 // ---- the file halves of packages.cpp, preinstall.cpp and versions.cpp: files_vectors.cpp's ops over files::packages,
@@ -1619,7 +1728,10 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "the library cases' scratch paths differ on Windows (#681): run again when #681 is fixed")]
+#[cfg_attr(
+    windows,
+    ignore = "7 of 11579 cases still differ on Windows (library remove_folder canonicalization + POSIX-only repositories/moves vectors, #681)"
+)]
 fn the_rust_readers_give_what_the_cpp_recorded() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/files.txt");
     let all = std::fs::read(&file).unwrap();

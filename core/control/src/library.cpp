@@ -243,7 +243,7 @@ namespace oscairn
             if(open()) return;
             close();
             for(const auto* end : {"", "-wal", "-shm", "-journal"}) fs::remove(file.string() + end, e);
-            if(!open()) { close(); std::fprintf(stderr, "oscairn: the library's index %s cannot be kept; each start reads every file\n", file.c_str()); }
+            if(!open()) { close(); std::fprintf(stderr, "oscairn: the library's index %s cannot be kept; each start reads every file\n", file.string().c_str()); }
         }
         ~Index() { commit(); close(); }
 
@@ -569,7 +569,7 @@ namespace oscairn
                     const auto type = readDeclaredType(slurp(file.path(), 64 * 1024), owner.path().filename().string());
                     if(!itemType(type.id)) addItemType(type);
                 }
-                catch(const std::exception& e) { std::fprintf(stderr, "oscairn: the item type %s is not known: %s\n", file.path().c_str(), e.what()); }
+                catch(const std::exception& e) { std::fprintf(stderr, "oscairn: the item type %s is not known: %s\n", file.path().string().c_str(), e.what()); }
         // The Setlist app's own files from before setlists were library items (version 1), each
         // made a library setlist once, the file removed (docs/setlist-format.md).
         std::vector<fs::path> old;
@@ -583,7 +583,7 @@ namespace oscairn
                 writeSetlist(newFolder(s.info.name, "setlist"), s);
                 fs::remove(file);
             }
-            catch(const std::exception& e) { std::fprintf(stderr, "oscairn: the setlist %s was not converted: %s\n", file.c_str(), e.what()); }
+            catch(const std::exception& e) { std::fprintf(stderr, "oscairn: the setlist %s was not converted: %s\n", file.string().c_str(), e.what()); }
         rescan(); forgetOrphans();
     }
 

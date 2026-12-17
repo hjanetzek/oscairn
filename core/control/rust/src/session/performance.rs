@@ -78,7 +78,7 @@ pub(super) struct State {
     /// Nodes edited in their plugin's own editor since they opened (edited_).
     pub(in crate::session) edited: std::collections::BTreeSet<u32>,
     /// Instances kept warm out of the graph (warm_), and when they were last serviced.
-    warm: Vec<load::Free>,
+    pub(in crate::session) warm: Vec<load::Free>,
     tended: Option<Instant>,
     /// Outgoing sounds beside incoming ones, going once idle (retiringSounds_).
     retiring: Vec<load::Retiring>,
@@ -88,7 +88,7 @@ pub(super) struct State {
     added: std::collections::BTreeSet<PathBuf>,
     pub(super) info: PerformanceInfo,
     /// The folder the open Performance's saved files are in (openRoot_), as given.
-    open_root: Option<String>,
+    pub(super) open_root: Option<String>,
     /// Whether this engine has opened or saved one (opened_), which reopenPerformance reads.
     opened: bool,
     /// What the documents loaded said of the builds of their plugins (lock_).
@@ -351,7 +351,7 @@ fn check_info(info: &PerformanceInfo) -> Result<(), String> {
 }
 
 /// The data folder's sound asset store (assets.cpp's defaultRoot).
-fn assets_root() -> Result<PathBuf, String> {
+pub(super) fn assets_root() -> Result<PathBuf, String> {
     Ok(crate::files::data_home()?.join("assets"))
 }
 
@@ -384,7 +384,7 @@ fn escape(s: &str) -> String {
         })
         .collect()
 }
-fn unescape(s: &str) -> String {
+pub(super) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -506,7 +506,7 @@ impl Session {
 
     /// Session::remember: this engine has opened or saved one. shortcut: no last.json yet (reopenPerformance names it),
     /// so nothing is written, as in a C++ engine that has not reopened one.
-    fn remember(&mut self) {
+    pub(super) fn remember(&mut self) {
         self.performance.opened = true;
     }
 
@@ -530,7 +530,7 @@ impl Session {
 
     /// Session::buildDigest: a build's digest, read again once it is rebuilt (or, `fresh`, whenever asked), at most once
     /// a second otherwise; empty when it is not there or cannot be read.
-    fn build_digest(&mut self, path: &str, fresh: bool) -> String {
+    pub(in crate::session) fn build_digest(&mut self, path: &str, fresh: bool) -> String {
         let known = self.performance.digests.entry(path.to_owned()).or_default();
         let now = Instant::now();
         if !fresh && !known.digest.is_empty() && known.checked.is_some_and(|c| now - c < Duration::from_secs(1)) {
@@ -552,7 +552,7 @@ impl Session {
 
     /// Session::writeDocument for a Performance: performance.json and its plugins' saved state, in a new folder
     /// published whole; the info it was saved with, and the sound assets it names.
-    fn write_document(&mut self, directory: &str, mut info: PerformanceInfo) -> Result<(PerformanceInfo, Vec<AssetRef>), String> {
+    pub(super) fn write_document(&mut self, directory: &str, mut info: PerformanceInfo) -> Result<(PerformanceInfo, Vec<AssetRef>), String> {
         if self.staged {
             return Err(bad("commit staged graph edits before saving"));
         }

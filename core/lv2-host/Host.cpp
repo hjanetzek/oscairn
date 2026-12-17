@@ -748,6 +748,9 @@ public:
     }
 };
 }
-std::shared_ptr<PluginHost> loadLv2Plugin(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits limits)
+#ifndef OSCAIRN_LV2_HOST_CPP_SYMBOL
+#define OSCAIRN_LV2_HOST_CPP_SYMBOL loadLv2Plugin
+#endif
+std::shared_ptr<PluginHost> OSCAIRN_LV2_HOST_CPP_SYMBOL(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits limits)
 {return std::make_shared<Lv2Host>(path,id,rate,frames,mode,limits);}
 }
