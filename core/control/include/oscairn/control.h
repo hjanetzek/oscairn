@@ -528,12 +528,14 @@ namespace oscairn
         // whole archive's. Signatures that do not verify refuse the archive. license: its SPDX
         // expression; sourceUrl and sourceRevision: where its source is, the commit or tag (empty
         // when it names none; a plugin package under the GPL, LGPL or AGPL always does).
-        // A part of a package of format 4 (RFC 0050): its kind ("build", "assets", "library" or
-        // "licenses"), role ("required" or "optional"), ID, version and name (an assets or library
-        // part's), platform (a build part's), items (a library part's count), size (to download,
-        // where known) and installed (the bytes it installs). here: in the archive (an archive made
-        // for one device leaves out other platforms' builds, an export its optional parts).
-        struct PackagePartInfo { std::string kind, role, id = {}, version = {}, name = {}, platform = {}; uint32_t items = 0; uint64_t size = 0, installed = 0; bool here = true; };
+        // A part of a package of format 4 (RFC 0050): its kind ("build", "assets", "library",
+        // "licenses" or "app"), role ("required" or "optional"), ID, version and name (an assets or
+        // library part's), platform (a build or app part's), items (a library part's count), size
+        // (to download, where known) and installed (the bytes it installs). here: in the archive (an
+        // archive made for one device leaves out other platforms' builds, an export its optional
+        // parts). status, an app part's: how its publisher was judged when installed ("trusted",
+        // "unknown" or "unsigned"; empty when not judged or recorded before it was kept).
+        struct PackagePartInfo { std::string kind, role, id = {}, version = {}, name = {}, platform = {}; uint32_t items = 0; uint64_t size = 0, installed = 0; bool here = true; std::string status = {}; };
         // format: the archive's version (3, or 4 for a package with parts); release and parts: a
         // format 4 package's own version and its parts, which installArchive's `optional` chooses from.
         struct Archive { std::string id, name, kind; std::vector<LibraryItem> items; std::vector<Signer> code; Signer signer; std::string license, sourceUrl, sourceRevision; uint32_t format = 3; std::string release = {}; std::vector<PackagePartInfo> parts = {}; }; // items: kind, id, name

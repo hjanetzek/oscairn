@@ -4919,7 +4919,7 @@
             },
             "method": {
               "const": "packages.installed",
-              "description": "The packages installed on this device: each version's ID, version, kind, repository and the archive it came from"
+              "description": "The packages installed on this device: each version's ID, version, kind, repository and the archive it came from; an app part also carries status, how its publisher was judged when installed (trusted, unknown or unsigned)"
             },
             "params": {
               "type": "object",

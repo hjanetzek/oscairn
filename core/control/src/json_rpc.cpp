@@ -1276,7 +1276,8 @@ namespace oscairn
             }
             // A package's parts (RFC 0050), and the optional ones an install names (absent: the default).
             auto partsJson=[](const std::vector<Control::PackagePartInfo>& list){std::vector<std::string> out;for(const auto& q:list)out.push_back("{\"kind\":"+quote(q.kind)+",\"role\":"+quote(q.role)+",\"id\":"+quote(q.id)+
-                ",\"version\":"+quote(q.version)+",\"name\":"+quote(q.name)+",\"platform\":"+quote(q.platform)+",\"items\":"+std::to_string(q.items)+",\"size\":"+std::to_string(q.size)+",\"installed\":"+std::to_string(q.installed)+",\"here\":"+(q.here?"true":"false")+'}');return join(out);};
+                ",\"version\":"+quote(q.version)+",\"name\":"+quote(q.name)+",\"platform\":"+quote(q.platform)+",\"items\":"+std::to_string(q.items)+",\"size\":"+std::to_string(q.size)+",\"installed\":"+std::to_string(q.installed)+",\"here\":"+(q.here?"true":"false")+
+                (q.kind=="app"?",\"status\":"+quote(q.status):std::string())+'}');return join(out);};
             auto optionalOf=[&](Value v){std::optional<std::vector<std::string>> out;if(const auto o=member(v,"optional")){out.emplace();for(auto t:array(o,4096,0))out->push_back(std::string(string(t)));}return out;};
             // Libraries from archives (RFC 0021).
             if(method=="library.contents" || method=="library.install") {
