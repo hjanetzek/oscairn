@@ -14,7 +14,7 @@ case alone, an ID that is a path. A failure at the apps step or after undoes the
 Removed: every version, its data kept unless withData. Confirmed (#710): a first install, and an
 update asking for more, wait for the person's yes (`grant`), which carries what it may do; the time
 of the yes is recorded with the grant. From a repository (index version 2, a folder): the same
-rules, and packages.addPart, which carries no yes, never installs an app anew.
+rules, and packages.addPart accepts a grant from the trusted client only (an app's connection cannot).
 """
 import hashlib
 import shutil
@@ -483,16 +483,36 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         check(granted_after == [['library']], 'reused installed app part keeps its grants: ' + json.dumps(granted_after))
         state = job('packages.install', {'source': address, 'id': 'com.example.sys-package', 'optional': [], 'grant': {'com.example.sys': consent(with_system_examples, ['library', 'system'])}})
         check(state['state'] == 'done' and 'com.example.sys@1.0.0' in versions(), 'an app asking for system installs from a repository with the yes: ' + json.dumps(state)[:300])
-        # Its app gone from the store (a part not here is fetched again), so adding a part installs the app anew.
-        for f in (home / 'Apps' / 'com.example.sys@1.0.0').rglob('*'):
-            f.chmod(0o755)
-        (home / 'Apps' / 'com.example.sys@1.0.0').chmod(0o755)
-        shutil.rmtree(home / 'Apps' / 'com.example.sys@1.0.0')
+        # Its app gone from the store (a part not here is fetched again), so adding a part installs the app anew (#718).
+        def drop_sys_app():
+            for f in (home / 'Apps' / 'com.example.sys@1.0.0').rglob('*'):
+                f.chmod(0o755)
+            (home / 'Apps' / 'com.example.sys@1.0.0').chmod(0o755)
+            shutil.rmtree(home / 'Apps' / 'com.example.sys@1.0.0')
+
+        drop_sys_app()
+        state = job('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples'})
+        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', '') and 'com.example.sys@1.0.0' not in versions(),
+              'packages.addPart without grant waits with reason permissions: ' + json.dumps(state)[:300])
+        check([(c['id'], c['permissions'], c['granted']) for c in state['installed']['code'] if c['kind'] == 'app'] == [('com.example.sys', ['library', 'system'], None)],
+              'packages.addPart refusal says what the missing app asks for')
+        sys_grant = {'com.example.sys': consent(with_system_examples, ['library', 'system'])}
+        # From an app's connection, packages.addPart cannot reinstall the app, with or without a grant.
         p.stdin.write('!restrict 15\n')  # this connection is an app's from here on, granted play, edit, library and system
         p.stdin.flush()
         p.stdout.readline()
         state = job('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples'})
-        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', ''), 'packages.addPart from an app installs no app anew: ' + json.dumps(state)[:300])
+        check(state['state'] == 'failed' and state.get('reason') == 'permissions' and 'confirm what it may do' in state.get('error', '') and 'com.example.sys@1.0.0' not in versions(),
+              'packages.addPart from an app installs no app anew: ' + json.dumps(state)[:300])
+        error = rpc('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples', 'grant': sys_grant}, expect_error=True)
+        check(error['code'] == -32008 and 'takes no grant from an app' in error['message'] and 'com.example.sys@1.0.0' not in versions(),
+              'packages.addPart refuses a grant from an app: ' + json.dumps(error))
+        # Reconnect as the trusted client: with the person's yes, packages.addPart reinstalls the missing app and adds the part.
+        start(same_home=True)
+        rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
+        state = job('packages.addPart', {'id': 'com.example.sys-package', 'part': 'com.example.sys-package.examples', 'grant': sys_grant})
+        check(state['state'] == 'done' and 'com.example.sys@1.0.0' in versions() and (home / 'Libraries' / 'com.example.sys-package.examples').is_dir(),
+              'packages.addPart with grant from trusted client reinstalls the missing app and adds the part: ' + json.dumps(state)[:300])
         start()
         rpc('trust.set', {'key': keys['root'][1], 'name': 'Test repository', 'scope': ['repositories']})
         rpc('trust.set', {'key': keys['publisher'][1], 'name': 'Example', 'scope': ['plugins']})
