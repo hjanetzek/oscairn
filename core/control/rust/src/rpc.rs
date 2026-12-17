@@ -7,7 +7,7 @@
 use crate::json::{self, Value};
 use crate::session::{
     functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, MusicalKey, NoteZone, OffMode, PadMap, Part, PartInput,
-    Session, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
+    Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
@@ -598,7 +598,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
-        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" => parts_edit(session, method, p),
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send" => {
+            parts_edit(session, method, p)
+        }
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
         | "scenes.untouched" => scenes::scenes(session, method, p),
         "master.set" => scenes::master_set(session, p),
@@ -1377,10 +1379,47 @@ pub(crate) fn input_from(v: &Value) -> Result<PartInput> {
     }
     Ok(input)
 }
+/// chainJson: node keys and {"split":id} entries.
+fn chain_json(chain: &[u32]) -> String {
+    join(&chain.iter().map(|&n| if n & SPLIT_MARK != 0 { format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK) } else { n.to_string() }).collect::<Vec<_>>())
+}
+/// splitsJson: a part's splits as graph.get writes them.
+fn splits_json(splits: &[crate::session::Split]) -> String {
+    join(
+        &splits
+            .iter()
+            .map(|s| {
+                let lanes = join(
+                    &s.lanes
+                        .iter()
+                        .map(|l| {
+                            format!(
+                                r#"{{"chain":{},"zones":{},"level":{},"pan":{},"mute":{},"solo":{},"port":{}}}"#,
+                                chain_json(&l.chain),
+                                zones_json(&l.zones),
+                                encode(l.level),
+                                encode(l.pan),
+                                l.mute,
+                                l.solo,
+                                l.port
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                format!(
+                    r#"{{"id":{},"kind":"{}","splitter":{},"joiner":{},"lanes":{}}}"#,
+                    s.id,
+                    s.kind.name(),
+                    s.splitter,
+                    s.joiner,
+                    lanes
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
 /// partJson: a part as graph.get writes it.
-// shortcut: no splits, buses, sends, MIDI out or library source yet; written as a part without them.
 fn part_json(p: &Part) -> String {
-    let chain: Vec<String> = p.chain.iter().map(|&n| if n & SPLIT_MARK != 0 { format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK) } else { n.to_string() }).collect();
     let kind = match p.input.kind {
         InputKind::Notes => "notes",
         InputKind::Audio => "audio",
@@ -1388,8 +1427,9 @@ fn part_json(p: &Part) -> String {
         InputKind::None => "none",
     };
     let i = &p.input;
+    let sends = join(&p.sends.iter().map(|s| format!(r#"{{"bus":{},"level":{}}}"#, s.bus, encode(s.level))).collect::<Vec<_>>());
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1399,23 +1439,28 @@ fn part_json(p: &Part) -> String {
         i.reserve,
         i.priority,
         pedals_json(i.pedals, i.functions),
-        join(&chain),
+        chain_json(&p.chain),
+        splits_json(&p.splits),
         p.output,
         encode(p.level),
         encode(p.pan),
         p.mute,
         p.solo,
+        p.bus,
+        sends,
         p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
     )
 }
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
-// shortcut: no splits yet, so the lane is checked and not read.
-fn place(p: &Value) -> Result<u32> {
-    let split = if p.member("split").is_some() { integer(p.member("split"), u32::MAX)? } else { 0 };
-    if p.member("lane").is_some() {
-        integer(p.member("lane"), u32::MAX)?;
+fn place(p: &Value) -> Result<crate::session::ChainPlace> {
+    let mut place = crate::session::ChainPlace::default();
+    if p.member("split").is_some() {
+        place.split = integer(p.member("split"), u32::MAX)?;
     }
-    Ok(split)
+    if p.member("lane").is_some() {
+        place.lane = integer(p.member("lane"), u32::MAX)?;
+    }
+    Ok(place)
 }
 /// parts.add, parts.remove, parts.insert, parts.removeNode and parts.move; the Session's refusals answer -32003.
 fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> {
@@ -1446,6 +1491,42 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             let (part, from, to) = (integer(p.member("part"), u32::MAX)?, integer(p.member("from"), u32::MAX)?, integer(p.member("to"), u32::MAX)?);
             let split = place(p)?;
             session.move_part_node(part, from, to, split).map_err(refused)?;
+        }
+        "parts.output" => {
+            fields(p, &["part", "bus", "port"])?;
+            let bus = if p.member("bus").is_some() { integer(p.member("bus"), u32::MAX)? } else { 0 };
+            if bus != 0 && p.member("port").is_some() {
+                return Err(invalid("A part plays through a bus or to a port, not both"));
+            }
+            let port = if p.member("port").is_some() { Some(integer(p.member("port"), u32::MAX)?) } else { None };
+            session.set_part_output(integer(p.member("part"), u32::MAX)?, bus, port).map_err(refused)?;
+        }
+        "parts.send" => {
+            fields(p, &["part", "bus", "level"])?;
+            let level = if p.member("level").is_some() { Some(number(p.member("level"))?) } else { None };
+            session
+                .set_send(integer(p.member("part"), u32::MAX)?, integer(p.member("bus"), u32::MAX)?, level)
+                .map_err(refused)?;
+        }
+        "parts.addSplit" => {
+            fields(p, &["part", "index", "split", "lane", "kind", "splitter", "joiner"])?;
+            let kind = match p.member("kind") {
+                Some(v) => {
+                    let name = string(Some(v))?;
+                    SplitKind::named(name).ok_or_else(|| Failure::new(-32602, "kind is copy, leftRight, midSide, bands or ports"))?
+                }
+                None => SplitKind::Copy,
+            };
+            let splitter = if p.member("splitter").is_some() { node(session, p.member("splitter"))? } else { 0 };
+            let joiner = if p.member("joiner").is_some() { node(session, p.member("joiner"))? } else { 0 };
+            let split = session
+                .add_split(integer(p.member("part"), u32::MAX)?, integer(p.member("index"), u32::MAX)?, place(p)?, kind, splitter, joiner)
+                .map_err(refused)?;
+            return Ok(format!(r#"{{"split":{split}}}"#));
+        }
+        "parts.removeSplit" => {
+            fields(p, &["part", "split"])?;
+            session.remove_split(integer(p.member("part"), u32::MAX)?, integer(p.member("split"), u32::MAX)?).map_err(refused)?;
         }
         _ => {
             fields(p, &["part", "index", "node", "split", "lane"])?;

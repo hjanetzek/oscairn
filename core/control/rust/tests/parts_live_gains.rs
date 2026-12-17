@@ -19,15 +19,15 @@ fn part_routes_name_fader_pan_and_master_slots() -> Result<(), String> {
     let (a, b) = (session.add("a", &path, "")?, session.add("b", &path, "")?);
     let first = session.add_part("first", PartInput::default(), None)?;
     let second = session.add_part("second", PartInput::default(), None)?;
-    session.insert_into_part(first, 0, a, 0)?;
-    session.insert_into_part(second, 0, b, 0)?;
+    session.insert_into_part(first, 0, a, Default::default())?;
+    session.insert_into_part(second, 0, b, Default::default())?;
     // Each part as it comes, its fader's slot then its pan's left and right (3, 4 and 5; 6, 7 and 8); the master's are 1 and 2.
     assert_eq!(slots(&session, a), [[3, 4, 1, 0], [3, 5, 2, 0]]);
     assert_eq!(slots(&session, b), [[6, 7, 1, 0], [6, 8, 2, 0]]);
     // A removed part's slots are given again, the fader's first.
     session.remove_part(first)?;
     let third = session.add_part("third", PartInput::default(), None)?;
-    session.insert_into_part(third, 0, a, 0)?;
+    session.insert_into_part(third, 0, a, Default::default())?;
     assert_eq!(slots(&session, a), [[3, 4, 1, 0], [3, 5, 2, 0]]);
     assert_eq!(slots(&session, b), [[6, 7, 1, 0], [6, 8, 2, 0]]);
     Ok(())
@@ -43,7 +43,7 @@ fn a_part_fader_slot_silences_it() -> Result<(), String> {
     let mut audio = session.take_audio().ok_or("no audio half")?;
     let node = session.add("synth", &path, "")?;
     let part = session.add_part("", PartInput::default(), None)?;
-    session.insert_into_part(part, 0, node, 0)?;
+    session.insert_into_part(part, 0, node, Default::default())?;
     session.commit()?;
     let mut peak = |session: &mut Session| {
         let (mut left, mut right) = (vec![0f32; 64], vec![0f32; 64]);
