@@ -28,6 +28,7 @@ mod recording;
 mod repositories;
 mod scenes;
 mod trust;
+mod versions;
 pub(crate) use controls::curve_from;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
@@ -884,6 +885,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "setlists.save" => trust::setlists_save(session, p),
         "library.types" | "library.libraries" | "library.folders" | "library.addFolder" | "library.removeFolder" | "library.rescan" | "library.query"
         | "library.favorite" | "library.tag" | "library.edit" | "library.copy" | "library.delete" => library::handle(session, method, p),
+        "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" => {
+            versions::dispatch(session, method, p)
+        }
         "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" => assets::dispatch(session, method, p),
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {

@@ -1,0 +1,939 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Moving library items to a newer installed version of a plugin (RFC 0043 step 2), ported from
+//! `core/control/src/versions.cpp`: planning, background move jobs, atomic journaled folder swaps,
+//! crash recovery, listing kept moves, undoing, and forgetting.
+//!
+//! shortcut: the Rust `Session` does not wire `worker_host` (`loadPluginInWorker`) yet, so opening
+//! a node's plugin build in an isolated offline worker returns the exact worker-unavailable error
+//! rather than loading an untrusted plugin in-process. All validation, claims, lock/document
+//! rewriting for non-engine shared nodes, staging, journaling, atomic swaps, recovery, listing,
+//! undo, and forget match the C++ bit-for-bit.
+
+use super::Session;
+use crate::files::info::{content_hash_file, read_info, read_info_file, write_info};
+use crate::files::item_types::{self, ItemType};
+use crate::files::library::{random_id, remove_stale_staging, staging_folder, LibraryItem};
+use crate::files::repository::older;
+use crate::files::setlist::setlist_performances;
+use crate::files::versions::{
+    self as fv, claim_for, inside_data, read_journal, remove_move_dir, settle_swap, settle_undo, stored_builds, write_journal, Journal, JournalItem,
+    MovesLock, PluginVersion, VersionClaim,
+};
+use crate::files::{data_home, write_atomically};
+use crate::json::{quote, Value};
+use oscairn_package::rules::platform;
+use oscairn_package::write::bundle_digest;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MOST_ITEMS: usize = 10_000; // a plan's items at most (RFC 0043's security table)
+
+/// Errors from `versions.*` operations, distinguishing `-32602`, `-32007` (busy), and `-32005`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionError {
+    Invalid(String),
+    Busy(String),
+    Failed(String),
+}
+
+/// Which library items `versions.plan` inspects (`Control::VersionScope`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionScope {
+    pub items: Vec<String>,
+    pub library: String,
+    pub setlist: String,
+    pub all: bool,
+}
+
+/// A parameter whose value differs in the new version (`Control::VersionChange`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionChange {
+    pub node: String,
+    pub name: String,
+    pub param: u32,
+    pub before: Option<f64>,
+    pub after: Option<f64>,
+}
+
+/// One item in a version plan or move job (`Control::VersionItem`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VersionItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub reason: String,
+    pub locked: bool,
+    pub nodes: u32,
+    pub changes: Vec<VersionChange>,
+}
+
+/// Status and results of a version plan or move job (`Control::VersionJob`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VersionJob {
+    pub id: u64,
+    pub state: String,
+    pub error: String,
+    pub move_id: String,
+    pub checked: u32,
+    pub total: u32,
+    pub items: Vec<VersionItem>,
+    pub claim: Option<VersionClaim>,
+}
+
+/// A kept move listed by `versions.moves` (`Control::VersionMove`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VersionMove {
+    pub move_id: String,
+    pub date: String,
+    pub plugin: PluginVersion,
+    pub to: String,
+    pub items: Vec<String>,
+    pub undoable: bool,
+}
+
+/// One item reported by `versions.undo` (`Control::VersionUndone`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionUndone {
+    pub id: String,
+    pub saved_since: bool,
+}
+
+/// Version-move job state stored on `Session`.
+#[derive(Default)]
+pub(super) struct State {
+    work: Option<Arc<VersionWork>>,
+    jobs: u64,
+    /// Optional worker program override (mirrors `placementPolicy().worker` for tests/callers).
+    worker: String,
+}
+
+struct Target {
+    plugin: PluginVersion,
+    to: String,
+    build: PathBuf,
+    lock: Vec<String>,
+    claimed: bool,
+    do_move: bool,
+    worker: String,
+    types: Vec<ItemType>,
+    home: PathBuf,
+}
+
+struct Checked {
+    item: VersionItem,
+    copy: PathBuf,
+    was: String,
+    wrote: String,
+    path: PathBuf,
+    inside: String,
+}
+
+struct JobShared {
+    job: VersionJob,
+    checked: Vec<Checked>,
+    finished: bool,
+}
+
+struct VersionWork {
+    id: u64,
+    shared: Mutex<JobShared>,
+    /// Control-thread flag: the copies are in place (or given up).
+    swapped: AtomicBool,
+    target: Target,
+    stage: PathBuf,
+    cancel: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for VersionWork {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(handle) = lock_unpoisoned(&self.thread).take() {
+            let _ = handle.join();
+        }
+        if !self.stage.as_os_str().is_empty() {
+            fv::remove_all(&self.stage);
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn map_journal_err(move_id: &str, err: String) -> VersionError {
+    if err == format!("no move {move_id}") {
+        VersionError::Invalid(err)
+    } else {
+        VersionError::Failed(err)
+    }
+}
+
+/// Format the current UTC time as `YYYY-MM-DDTHH:MM:SSZ` (matching `gmtime_r` + `strftime`).
+fn utc_date() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Locate the isolated plugin worker program, matching `isolatedWorker()` in `versions.cpp`.
+fn isolated_worker(override_worker: &str) -> String {
+    if !override_worker.is_empty() {
+        return override_worker.to_owned();
+    }
+    let program = if cfg!(windows) { "oscairn-plugin-worker.exe" } else { "oscairn-plugin-worker" };
+    if let Ok(self_exe) = std::env::current_exe() {
+        if let Some(parent) = self_exe.parent() {
+            let candidate = parent.join(program);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Some(compiled) = option_env!("OSCAIRN_VERSIONS_WORKER") {
+        if !compiled.is_empty() && Path::new(compiled).is_file() {
+            return compiled.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn same_drive(folder_parent: &Path, home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(folder_parent), std::fs::metadata(home)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let root = |p: &Path| {
+            std::fs::canonicalize(p).ok().and_then(|c| match c.components().next() {
+                Some(Component::Prefix(pre)) => Some(pre.as_os_str().to_owned()),
+                _ => None,
+            })
+        };
+        match (root(folder_parent), root(home)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (folder_parent, home);
+        false
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", from.display()))?;
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write a parsed JSON document minified, replacing exact nodes keyed by pointer address.
+fn write_with(out: &mut String, v: &Value, with: &BTreeMap<usize, String>) {
+    let key = (v as *const Value) as usize;
+    if let Some(replacement) = with.get(&key) {
+        out.push_str(replacement);
+        return;
+    }
+    match v {
+        Value::String(s) => out.push_str(&quote(s)),
+        Value::Number(n) => out.push_str(n),
+        Value::Object(members) => {
+            out.push('{');
+            for (i, (k, val)) in members.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&quote(k));
+                out.push(':');
+                write_with(out, val, with);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, val) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_with(out, val, with);
+            }
+            out.push(']');
+        }
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Null => out.push_str("null"),
+    }
+}
+
+fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) -> Result<Option<Checked>, String> {
+    let mut out = Checked {
+        item: VersionItem { id: item.id.clone(), name: item.name.clone(), kind: item.kind.clone(), ..VersionItem::default() },
+        copy: PathBuf::new(),
+        was: String::new(),
+        wrote: String::new(),
+        path: PathBuf::new(),
+        inside: String::new(),
+    };
+    let Some(ty) = item_types::item_type(&t.types, &item.kind) else { return Ok(None) };
+    if ty.document.is_empty() {
+        return Ok(None);
+    }
+    let folder = PathBuf::from(&item.path);
+    let Ok(source) = fv::slurp(&folder.join(&ty.document)) else { return Ok(None) };
+    let doc = fv::parse(&source)?;
+    let mut using = Vec::new();
+    for node in fv::elements(doc.member("nodes")) {
+        let plugin = node.member("plugin");
+        if fv::text(plugin.and_then(|p| p.member("format"))) == t.plugin.format
+            && fv::text(plugin.and_then(|p| p.member("id"))) == t.plugin.id
+            && fv::text(plugin.and_then(|p| p.member("version"))) == t.plugin.version
+        {
+            using.push(node);
+        }
+    }
+    if using.is_empty() {
+        return Ok(None);
+    }
+    out.item.nodes = using.len() as u32;
+    out.item.locked = !item.library.is_empty() || item.read_only || item.in_place;
+    if out.item.locked {
+        out.item.status = "locked".into();
+        return Ok(Some(out));
+    }
+    out.path = folder.clone();
+    let work = (|| -> Result<(), String> {
+        let parent = folder.parent().unwrap_or_else(|| Path::new(""));
+        if !same_drive(parent, &t.home) {
+            return Err("its folder is on another drive than the data folder, where a move keeps the item as it was".into());
+        }
+        out.inside = inside_data(&folder);
+        if out.inside.is_empty() {
+            return Err("its folder is outside the data folder, where a move keeps the item as it was".into());
+        }
+        out.was = read_info(&source, &ty.format, true, &t.types)?.revision;
+        let base = if t.do_move { copy } else { &folder };
+        if t.do_move {
+            copy_dir_recursive(&folder, copy)?;
+        }
+        let mut with: BTreeMap<usize, String> = BTreeMap::new();
+        for node in &using {
+            let key = fv::text(node.member("key"));
+            if key.is_empty() || key.contains('/') || key.starts_with('.') {
+                return Err("a node's key is not a plain name".into());
+            }
+            let sound = node.member("sound");
+            let shared = sound.is_some_and(|s| !matches!(s, Value::Null));
+            let dir = if !shared {
+                base.join("nodes").join(&key)
+            } else if fv::text(node.member("engine")) == key {
+                base.join("nodes").join(&key).join("engine")
+            } else {
+                PathBuf::new()
+            };
+            if cancel.load(Ordering::SeqCst) {
+                return Err("canceled".into());
+            }
+            if !dir.as_os_str().is_empty() {
+                // shortcut: Rust Session does not wire worker_host (loadPluginInWorker) yet;
+                // never load untrusted plugins in-process during a version move.
+                let _ = &t.worker;
+                return Err("no plugin worker program was found to open plugins in, apart from the engine".into());
+            }
+            if let Some(plugin) = node.member("plugin") {
+                with.insert(
+                    (plugin as *const Value) as usize,
+                    format!(
+                        "{{\"format\":{},\"id\":{},\"version\":{},\"pathHint\":{}}}",
+                        quote(&t.plugin.format),
+                        quote(&t.plugin.id),
+                        quote(&t.to),
+                        quote(&t.build.to_string_lossy())
+                    ),
+                );
+            }
+        }
+        out.item.status = if !t.claimed {
+            "noClaim".into()
+        } else if out.item.changes.is_empty() {
+            "movable".into()
+        } else {
+            "changed".into()
+        };
+        if !t.do_move {
+            return Ok(());
+        }
+        let lock = doc.member("lock");
+        let mut entries = String::new();
+        for e in fv::elements(lock.and_then(|l| l.member("plugins"))) {
+            let version = fv::text(e.member("version"));
+            if fv::text(e.member("format")) == t.plugin.format
+                && fv::text(e.member("id")) == t.plugin.id
+                && (version == t.plugin.version || version == t.to)
+            {
+                continue;
+            }
+            if !entries.is_empty() {
+                entries.push(',');
+            }
+            write_with(&mut entries, e, &BTreeMap::new());
+        }
+        for e in &t.lock {
+            if !entries.is_empty() {
+                entries.push(',');
+            }
+            entries.push_str(e);
+        }
+        if let Some(lock_val) = lock {
+            with.insert((lock_val as *const Value) as usize, format!("{{\"plugins\":[{entries}]}}"));
+        }
+        let mut rewritten = String::new();
+        write_with(&mut rewritten, &doc, &with);
+        rewritten.push('\n');
+        let file = copy.join(&ty.document);
+        write_atomically(&file, &rewritten)?;
+        let mut info = read_info_file(&file, &ty.format, &t.types)?;
+        info.parent = info.revision;
+        info.revision = random_id();
+        info.hash = content_hash_file(&file)?;
+        write_info(&file, &info)?;
+        out.wrote = info.revision;
+        out.copy = copy.to_path_buf();
+        out.item.status = "moved".into();
+        Ok(())
+    })();
+    if let Err(err) = work {
+        out.item.status = "refused".into();
+        out.item.reason = err;
+        out.item.changes.clear();
+        if t.do_move {
+            fv::remove_all(copy);
+        }
+        out.copy.clear();
+    }
+    Ok(Some(out))
+}
+
+fn find_item_mut<'a>(items: &'a mut [VersionItem], id: &str) -> Option<&'a mut VersionItem> {
+    items.iter_mut().find(|i| i.id == id)
+}
+
+impl Session {
+    /// Set the plugin worker program path used by `versions.plan` / `versions.move` (mirrors `placementPolicy().worker`).
+    pub fn set_version_worker(&mut self, worker: impl Into<String>) {
+        self.versions.worker = worker.into();
+    }
+
+    /// Whether a version plan or move job is currently running (`Session::versionJobRunning`).
+    pub fn version_job_running(&mut self) -> bool {
+        let Some(id) = self.versions.work.as_ref().map(|w| w.id) else { return false };
+        self.version_job(id).is_ok_and(|j| j.state == "running")
+    }
+
+    /// Settle any move or undo journals left unfinished under `Moves/` at startup (`Session::recoverVersionMoves`).
+    pub fn recover_version_moves(&mut self) {
+        let Ok(folder) = fv::moves_folder() else { return };
+        if !folder.is_dir() {
+            return;
+        }
+        let Ok(lock) = MovesLock::new() else { return };
+        if !lock.held() {
+            return;
+        }
+        let mut changed = false;
+        let Ok(entries) = std::fs::read_dir(&folder) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !path.is_dir() || name.starts_with('.') {
+                continue;
+            }
+            if !fv::exists(&path.join("move.json")) {
+                remove_move_dir(&path);
+                continue;
+            }
+            if let Ok(mut j) = read_journal(&name) {
+                if j.state == "preparing" || j.state == "swapping" {
+                    let _ = settle_swap(&mut j);
+                    changed = true;
+                } else if !j.undoing.is_empty() {
+                    let _ = settle_undo(&mut j);
+                    changed = true;
+                }
+            }
+        }
+        drop(lock);
+        if changed {
+            if let Ok(l) = self.library() {
+                l.rescan();
+            }
+        }
+    }
+
+    /// Plan moving library items from `plugin` to `to` (`Session::planVersionMove`).
+    pub fn plan_version_move(&mut self, plugin: PluginVersion, to: String, scope: VersionScope) -> Result<u64, VersionError> {
+        let mut ids: BTreeSet<String> = scope.items.into_iter().collect();
+        if !scope.setlist.is_empty() {
+            let s = self.setlist(&scope.setlist).map_err(VersionError::Failed)?;
+            ids.extend(setlist_performances(&s));
+        }
+        if ids.is_empty() && scope.library.is_empty() && !scope.all {
+            return Err(VersionError::Invalid("which items: items, library, setlist or all".into()));
+        }
+        let l = self.library().map_err(VersionError::Failed)?;
+        let mut unknown = Vec::new();
+        for id in &ids {
+            if l.find(id).is_none() {
+                unknown.push(id.clone());
+            }
+        }
+        let mut items = Vec::new();
+        for i in l.items() {
+            if scope.all || ids.contains(&i.id) || (!scope.library.is_empty() && (i.origin.library == scope.library || i.library == scope.library)) {
+                items.push(i.clone());
+            }
+        }
+        self.start_version_job(plugin, to, items, unknown, false, false)
+    }
+
+    /// Move library items from `plugin` to `to` (`Session::moveVersions`).
+    pub fn move_versions(&mut self, plugin: PluginVersion, to: String, items: Vec<String>, without_claim: bool) -> Result<u64, VersionError> {
+        if let Ok(level) = std::env::var("OSCAIRN_RELIABILITY") {
+            if (level == "instrument" || level == "pass-through") && self.shared.playing.load(Ordering::SeqCst) {
+                return Err(VersionError::Failed("Stop the transport to move sounds".into()));
+            }
+        }
+        if items.is_empty() {
+            return Err(VersionError::Invalid("which items to move".into()));
+        }
+        let unique: BTreeSet<String> = items.into_iter().collect();
+        let l = self.library().map_err(VersionError::Failed)?;
+        let mut found = Vec::new();
+        let mut unknown = Vec::new();
+        for id in unique {
+            if let Some(i) = l.find(&id) {
+                found.push(i.clone());
+            } else {
+                unknown.push(id);
+            }
+        }
+        self.start_version_job(plugin, to, found, unknown, true, without_claim)
+    }
+
+    fn start_version_job(
+        &mut self,
+        plugin: PluginVersion,
+        to: String,
+        mut items: Vec<LibraryItem>,
+        unknown: Vec<String>,
+        do_move: bool,
+        without_claim: bool,
+    ) -> Result<u64, VersionError> {
+        if self.version_job_running() {
+            return Err(VersionError::Busy("a version job is running; wait for it to finish".into()));
+        }
+        if (plugin.format != "clap" && plugin.format != "lv2") || plugin.id.is_empty() || plugin.version.is_empty() || to.is_empty() {
+            return Err(VersionError::Invalid("name the plugin by format, ID and version, and the version to move to".into()));
+        }
+        if !older(&plugin.version, &to) {
+            return Err(VersionError::Invalid(format!(
+                "only a newer version than {} can be moved to; going back is undoing the move",
+                plugin.version
+            )));
+        }
+        if items.len() + unknown.len() > MOST_ITEMS {
+            return Err(VersionError::Invalid(format!("at most {MOST_ITEMS} items at once")));
+        }
+        let worker = isolated_worker(&self.versions.worker);
+        if worker.is_empty() {
+            return Err(VersionError::Failed("no plugin worker program was found to open plugins in, apart from the engine".into()));
+        }
+        let builds = stored_builds(&plugin.format, &plugin.id, &to).map_err(VersionError::Failed)?;
+        let this_platform = platform();
+        let Some(build) = builds.get(&this_platform).cloned() else {
+            return Err(VersionError::Invalid(format!("{} {to} is not installed here", plugin.id)));
+        };
+        let mut lock = Vec::new();
+        for (for_platform, b) in &builds {
+            let digest = bundle_digest(b).map_err(|e| VersionError::Failed(e.to_string()))?;
+            lock.push(format!(
+                "{{\"format\":{},\"id\":{},\"version\":{},\"platform\":{},\"sha256\":{}}}",
+                quote(&plugin.format),
+                quote(&plugin.id),
+                quote(&to),
+                quote(for_platform),
+                quote(&digest)
+            ));
+        }
+        let trusted_list = self.trusted_keys().map_err(|e| match e {
+            super::TrustError::Invalid(m) | super::TrustError::Failed(m) => VersionError::Failed(m),
+        })?;
+        let mut trusted = BTreeSet::new();
+        for k in trusted_list {
+            if !k.revoked && k.scope.iter().any(|s| s == "plugins") {
+                trusted.insert(k.key);
+            }
+        }
+        let claim = claim_for(&plugin, &to, &trusted).map_err(VersionError::Failed)?;
+        let claimed = claim.is_some() || (do_move && without_claim);
+        if do_move && claim.is_none() && (items.len() + unknown.len() != 1 || !without_claim) {
+            return Err(VersionError::Invalid(format!(
+                "{} {to} does not say it opens sounds saved with {}: move one item at a time, without the claim",
+                plugin.id, plugin.version
+            )));
+        }
+        let home = data_home().map_err(VersionError::Failed)?;
+        let types = self.library().map_err(VersionError::Failed)?.types.clone();
+        let stage = if do_move {
+            remove_stale_staging(&home);
+            let s = staging_folder("move").map_err(VersionError::Failed)?;
+            std::fs::create_dir_all(&s).map_err(|e| VersionError::Failed(format!("cannot create {}: {e}", s.display())))?;
+            s
+        } else {
+            PathBuf::new()
+        };
+
+        self.versions.jobs += 1;
+        let id = self.versions.jobs;
+        let mut job = VersionJob { id, state: "running".into(), claim, ..VersionJob::default() };
+        for u in unknown {
+            job.items.push(VersionItem { id: u, status: "refused".into(), reason: "not in the library".into(), ..VersionItem::default() });
+        }
+        let open_id = self.performance.info.id.clone();
+        items.retain(|i| {
+            if open_id.is_empty() || i.id != open_id || !i.library.is_empty() {
+                return true;
+            }
+            job.items.push(VersionItem {
+                id: i.id.clone(),
+                name: i.name.clone(),
+                kind: i.kind.clone(),
+                status: "refused".into(),
+                reason: "it is the open Performance: move its parts with parts.useVersion and save it, or open another first".into(),
+                ..VersionItem::default()
+            });
+            false
+        });
+        job.total = items.len() as u32;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work = Arc::new(VersionWork {
+            id,
+            shared: Mutex::new(JobShared { job, checked: Vec::new(), finished: false }),
+            swapped: AtomicBool::new(false),
+            target: Target { plugin, to, build, lock, claimed, do_move, worker, types, home },
+            stage,
+            cancel: cancel.clone(),
+            thread: Mutex::new(None),
+        });
+
+        self.versions.work = None; // the last job's thread is done; joined here
+        let worker_ref = work.clone();
+        let handle = std::thread::spawn(move || {
+            for (n, item) in items.into_iter().enumerate() {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                let copy = worker_ref.stage.join(n.to_string());
+                let checked = match check_item(&item, &worker_ref.target, &copy, &cancel) {
+                    Ok(c) => c,
+                    Err(err) => Some(Checked {
+                        item: VersionItem {
+                            id: item.id,
+                            name: item.name,
+                            kind: item.kind,
+                            status: "refused".into(),
+                            reason: err,
+                            ..VersionItem::default()
+                        },
+                        copy: PathBuf::new(),
+                        was: String::new(),
+                        wrote: String::new(),
+                        path: PathBuf::new(),
+                        inside: String::new(),
+                    }),
+                };
+                let mut guard = lock_unpoisoned(&worker_ref.shared);
+                guard.job.checked += 1;
+                if let Some(c) = checked {
+                    guard.job.items.push(c.item.clone());
+                    if !c.copy.as_os_str().is_empty() {
+                        guard.checked.push(c);
+                    }
+                }
+            }
+            lock_unpoisoned(&worker_ref.shared).finished = true;
+        });
+        *lock_unpoisoned(&work.thread) = Some(handle);
+        self.versions.work = Some(work);
+        Ok(id)
+    }
+
+    /// Poll a version plan or move job; commits swaps once the worker finishes (`Session::versionJob`).
+    pub fn version_job(&mut self, id: u64) -> Result<VersionJob, VersionError> {
+        let Some(work) = self.versions.work.as_ref().filter(|w| w.id == id).cloned() else {
+            return Err(VersionError::Invalid(format!("no version job {id}")));
+        };
+        {
+            let guard = lock_unpoisoned(&work.shared);
+            if !guard.finished || work.swapped.load(Ordering::SeqCst) {
+                return Ok(guard.job.clone());
+            }
+        }
+        if let Some(handle) = lock_unpoisoned(&work.thread).take() {
+            let _ = handle.join();
+        }
+        work.swapped.store(true, Ordering::SeqCst);
+
+        let mut error = lock_unpoisoned(&work.shared).job.error.clone();
+        let checked = std::mem::take(&mut lock_unpoisoned(&work.shared).checked);
+        let mut journal = Journal::default();
+
+        let swap_result: Result<(), String> = (|| {
+            let mut ready: Vec<&Checked> = Vec::new();
+            {
+                let l = self.library()?;
+                let mut guard = lock_unpoisoned(&work.shared);
+                for c in &checked {
+                    let unchanged = l.find(&c.item.id).is_some_and(|now| now.revision == c.was && Path::new(&now.path) == c.path);
+                    if !unchanged {
+                        if let Some(r) = find_item_mut(&mut guard.job.items, &c.item.id) {
+                            r.status = "savedSince".into();
+                            r.changes.clear();
+                        }
+                    } else {
+                        ready.push(c);
+                    }
+                }
+            }
+            if !ready.is_empty() {
+                let moving = MovesLock::new()?;
+                moving.require()?;
+                let now_date = utc_date();
+                let suffix = random_id();
+                let date_part = now_date.get(..10).unwrap_or(&now_date);
+                let hex_part = suffix.get(..8).unwrap_or(&suffix);
+                journal.move_id = format!("{date_part}-{hex_part}");
+                journal.date = now_date;
+                journal.state = "preparing".into();
+                journal.plugin = work.target.plugin.clone();
+                journal.to = work.target.to.clone();
+                let dir = fv::moves_folder()?.join(&journal.move_id);
+                std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                for c in &ready {
+                    journal.items.push(JournalItem {
+                        id: c.item.id.clone(),
+                        kind: c.item.kind.clone(),
+                        revision: c.wrote.clone(),
+                        path: c.inside.clone(),
+                    });
+                }
+                write_journal(&journal)?;
+                for c in &ready {
+                    let staged = dir.join(format!("{}.new", c.item.id));
+                    std::fs::rename(&c.copy, &staged).map_err(|e| fv::rename_error(&c.copy, &staged, &e))?;
+                    fv::sync_path(&dir);
+                    fv::crash_point();
+                }
+                journal.state = "swapping".into();
+                write_journal(&journal)?;
+                for c in &ready {
+                    fv::rename_durably(&c.path, &dir.join(&c.item.id))?;
+                    fv::rename_durably(&dir.join(format!("{}.new", c.item.id)), &c.path)?;
+                }
+                journal.state = "done".into();
+                write_journal(&journal)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = swap_result {
+            error = e;
+            let settle: Result<(), String> = (|| {
+                let settling = MovesLock::new()?;
+                settling.require()?;
+                if !journal.move_id.is_empty() && fv::exists(&fv::journal_of(&journal.move_id)?) {
+                    let mut now = read_journal(&journal.move_id)?;
+                    settle_swap(&mut now)?;
+                    journal = now;
+                } else {
+                    if !journal.move_id.is_empty() {
+                        remove_move_dir(&fv::moves_folder()?.join(&journal.move_id));
+                    }
+                    journal = Journal::default();
+                }
+                Ok(())
+            })();
+            if let Err(x) = settle {
+                error.push_str("; and settling it failed (the next start settles it): ");
+                error.push_str(&x);
+            }
+        }
+
+        let moved: BTreeSet<String> = journal.items.iter().map(|i| i.id.clone()).collect();
+        {
+            let mut guard = lock_unpoisoned(&work.shared);
+            for c in &checked {
+                if let Some(r) = find_item_mut(&mut guard.job.items, &c.item.id) {
+                    if r.status == "moved" && !moved.contains(&c.item.id) {
+                        r.status = "refused".into();
+                        r.reason = if error.is_empty() { "it was not put in place".into() } else { format!("it could not be put in place: {error}") };
+                        r.changes.clear();
+                    }
+                }
+            }
+        }
+        if !journal.items.is_empty() {
+            match self.library() {
+                Ok(l) => {
+                    l.rescan();
+                }
+                Err(e) if error.is_empty() => error = e,
+                Err(_) => {}
+            }
+        }
+        if !work.stage.as_os_str().is_empty() {
+            fv::remove_all(&work.stage);
+        }
+        let mut guard = lock_unpoisoned(&work.shared);
+        guard.job.move_id = if journal.items.is_empty() { String::new() } else { journal.move_id };
+        guard.job.state = if error.is_empty() { "done".into() } else { "failed".into() };
+        guard.job.error = error;
+        Ok(guard.job.clone())
+    }
+
+    /// List kept moves, newest first (`Session::versionMoves`).
+    pub fn version_moves(&mut self) -> Vec<VersionMove> {
+        let mut out = Vec::new();
+        let Ok(folder) = fv::moves_folder() else { return out };
+        let Ok(entries) = std::fs::read_dir(&folder) else { return out };
+        let Ok(l) = self.library() else { return out };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(m) = read_journal(&name) {
+                let mut v = VersionMove {
+                    move_id: m.move_id,
+                    date: m.date,
+                    plugin: m.plugin,
+                    to: m.to,
+                    items: Vec::with_capacity(m.items.len()),
+                    undoable: false,
+                };
+                for i in &m.items {
+                    if l.find(&i.id).is_some_and(|now| now.revision == i.revision) {
+                        v.undoable = true;
+                    }
+                    v.items.push(i.id.clone());
+                }
+                out.push(v);
+            }
+        }
+        out.sort_by(|a, b| b.date.cmp(&a.date));
+        out
+    }
+
+    /// Undo a kept move for every item not saved since (`Session::undoVersionMove`).
+    pub fn undo_version_move(&mut self, move_id: &str) -> Result<Vec<VersionUndone>, VersionError> {
+        if self.version_job_running() {
+            return Err(VersionError::Busy("a version job is running; wait for it to finish".into()));
+        }
+        let mut out = Vec::new();
+        {
+            let lock = MovesLock::new().map_err(VersionError::Failed)?;
+            lock.require().map_err(VersionError::Failed)?;
+            let mut j = read_journal(move_id).map_err(|e| map_journal_err(move_id, e))?;
+            if j.state != "done" || !j.undoing.is_empty() {
+                return Err(VersionError::Failed(format!("the move {move_id} is not settled")));
+            }
+            let moves_dir = fv::moves_folder().map_err(VersionError::Failed)?;
+            {
+                let l = self.library().map_err(VersionError::Failed)?;
+                for i in &j.items {
+                    if l.find(&i.id)
+                        .is_some_and(|now| now.revision == i.revision && inside_data(Path::new(&now.path)) == i.path && moves_dir.join(move_id).join(&i.id).is_dir())
+                    {
+                        j.undoing.push(i.id.clone());
+                    }
+                }
+            }
+            write_journal(&j).map_err(VersionError::Failed)?;
+            let items = j.items.clone();
+            let undo_result: Result<(), String> = (|| {
+                for id in &j.undoing {
+                    let Some(i) = j.items.iter().find(|x| &x.id == id) else { continue };
+                    let target = fv::place(&i.path)?;
+                    fv::rename_durably(&target, &moves_dir.join(move_id).join(format!(".{id}.undone")))?;
+                    fv::rename_durably(&moves_dir.join(move_id).join(id), &target)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = undo_result {
+                let _ = settle_undo(&mut j);
+                if let Ok(l) = self.library() {
+                    l.rescan();
+                }
+                return Err(VersionError::Failed(err));
+            }
+            let undone = settle_undo(&mut j).map_err(VersionError::Failed)?;
+            for i in &items {
+                out.push(VersionUndone { id: i.id.clone(), saved_since: !undone.contains(&i.id) });
+            }
+        }
+        if let Ok(l) = self.library() {
+            l.rescan();
+        }
+        Ok(out)
+    }
+
+    /// Forget a kept move and remove its kept folders (`Session::forgetVersionMove`).
+    pub fn forget_version_move(&mut self, move_id: &str) -> Result<(), VersionError> {
+        let lock = MovesLock::new().map_err(VersionError::Failed)?;
+        lock.require().map_err(VersionError::Failed)?;
+        let j = read_journal(move_id).map_err(|e| map_journal_err(move_id, e))?;
+        if j.state != "done" || !j.undoing.is_empty() {
+            return Err(VersionError::Failed(format!("the move {move_id} is not settled (an undo was cut short); start again to settle it")));
+        }
+        let dir = fv::moves_folder().map_err(VersionError::Failed)?.join(move_id);
+        for i in &j.items {
+            fv::remove_all(&dir.join(&i.id));
+        }
+        remove_move_dir(&dir);
+        Ok(())
+    }
+}
