@@ -28,7 +28,7 @@ fn kept_instance_and_ring_out() -> Result<(), String> {
     };
     let node = session.add("synth", &path, "")?;
     let part = session.add_part("Keys", PartInput::default(), None)?;
-    session.insert_into_part(part, 0, node, 0)?;
+    session.insert_into_part(part, 0, node, Default::default())?;
     session.commit()?;
     session.save_performance(&saved)?;
     session.load_performance(&saved, false)?;

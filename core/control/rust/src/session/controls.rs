@@ -953,6 +953,17 @@ impl Session {
         }
     }
 
+    /// Session::dropSendTargets: targets on sends that no longer exist.
+    pub(super) fn drop_send_targets(&mut self) {
+        let parts = &self.parts;
+        let gone = |t: &MacroTarget| {
+            t.kind == TargetKind::SendLevel && parts.iter().find(|p| p.id == t.part).is_none_or(|p| !p.sends.iter().any(|s| s.bus == t.bus))
+        };
+        for m in &mut self.controls.list {
+            m.targets.retain(|t| !gone(t));
+        }
+    }
+
     /// Session::removeScene's part for controls: mappings off in it are on, and morphs to or from it go.
     pub(super) fn forget_scene_controls(&mut self, scene: u32) {
         for m in &mut self.controls.list {
