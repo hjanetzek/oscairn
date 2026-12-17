@@ -56,6 +56,8 @@ pub struct Statistics {
     pub deadline_misses: u64,
     pub control_silences: u64,
     pub idle_blocks: u64,
+    pub restarts: u64,
+    pub cpu_microseconds: f64,
 }
 
 impl Drop for Instance {
@@ -571,6 +573,8 @@ impl Instance {
             deadline_misses: h.deadline_misses.load(SeqCst),
             control_silences: h.control_silences.load(SeqCst),
             idle_blocks: h.idle_blocks.load(SeqCst),
+            restarts: 0,
+            cpu_microseconds: f(&h.total_us),
         }
     }
     pub fn asleep(&self) -> bool {

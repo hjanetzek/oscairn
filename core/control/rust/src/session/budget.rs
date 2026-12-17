@@ -553,7 +553,6 @@ fn format_g6(v: f64) -> String {
 
 /// Updates `m` and `learning` from one service tick's sample (`Session::measure` core).
 /// Returns whether the measurement changed enough to mark `measurements.json` dirty.
-#[allow(dead_code)]
 pub(crate) fn record_sample(m: &mut Measurement, learning: &mut Learning, sample: SampleInput, rate: f64, frames: u32, today: u32) -> bool {
     if frames == 0 || rate <= 0.0 {
         return false;
@@ -1312,8 +1311,22 @@ impl Session {
         if host.note_input_ports() == 0 {
             return c;
         }
-        // shortcut: Rust Graph does not yet expose sounding(node) voice count, so keep nodeCost as upper bound.
-        let _ = &mut c;
+        let voices = self.graph.sounding(node);
+        if voices == u32::MAX {
+            return c;
+        }
+        if voices == 0 {
+            if c.rest > 0.0 {
+                c.cpu = c.rest.min(c.cpu);
+            }
+            return c;
+        }
+        if let Some(m) = self.plugin_key(node).and_then(|k| self.measurement_for(&k)) {
+            if m.voice > 0.0 {
+                let base = if c.rest > 0.0 { c.rest.min(c.cpu) } else { 0.0 };
+                c.cpu = c.cpu.min(base + m.voice * f64::from(voices));
+            }
+        }
         c
     }
 
@@ -1338,14 +1351,28 @@ impl Session {
         }
         self.budget.measure_ticks = self.budget.measure_ticks.saturating_add(1);
         let memory_now = self.budget.measure_ticks.is_multiple_of(200);
-        let _quiet_frames = (QUIET_SECONDS * self.rate) as u64;
+        let quiet_frames = (QUIET_SECONDS * self.rate) as u64;
+        let today = today_days();
+        let rate = self.rate;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
             let Some(key) = self.plugin_key(node) else { continue };
-            let _stats = host.statistics();
-            // shortcut: oscairn-clap-host Statistics does not yet expose cpu_microseconds or restarts;
-            // record_sample() implements the full BusiestLoad / rest / voice math once available.
+            let stats = host.statistics();
+            let sample = SampleInput {
+                total_blocks: stats.blocks,
+                total_cpu_us: stats.cpu_microseconds,
+                restarts: stats.restarts,
+                deadline_misses: stats.deadline_misses,
+                voices: self.graph.sounding(node),
+                silent: self.graph.silent(node, quiet_frames),
+                sounds: host.sound_contexts().len() as u32,
+            };
+            let m = self.budget.measured.entry(key.clone()).or_default();
+            let learning = self.budget.learning.entry(node).or_default();
+            if record_sample(m, learning, sample, rate, frames, today) {
+                self.budget.measurements_changed = true;
+            }
             if memory_now {
                 if let Some(state) = self.budget.state_of.get(&node).filter(|s| !s.is_empty()).cloned() {
                     if self.budget.states.get(&state).map(String::as_str) != Some(key.as_str()) {

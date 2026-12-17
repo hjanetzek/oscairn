@@ -502,23 +502,49 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}"#.to_owned())
         }
         "audio.devices" | "audio.set" => {
+            let mut setting = crate::session::AudioSetting::default();
             if method == "audio.set" {
                 fields(p, &["output", "input", "sampleRate", "bufferSize"])?;
-                for f in ["output", "input"] {
-                    if p.member(f).is_some() {
-                        string(p.member(f))?;
-                    }
+                if p.member("output").is_some() {
+                    setting.output = Some(string(p.member("output"))?.to_owned());
                 }
-                for f in ["sampleRate", "bufferSize"] {
-                    if p.member(f).is_some() {
-                        integer(p.member(f), u32::MAX)?;
-                    }
+                if p.member("input").is_some() {
+                    setting.input = Some(string(p.member("input"))?.to_owned());
+                }
+                if p.member("sampleRate").is_some() {
+                    setting.sample_rate = Some(f64::from(integer(p.member("sampleRate"), u32::MAX)?));
+                }
+                if p.member("bufferSize").is_some() {
+                    setting.buffer_size = Some(integer(p.member("bufferSize"), u32::MAX)?);
                 }
             } else {
                 fields(p, &[])?;
             }
-            // shortcut: no host hands the Rust Session an audio device list yet (the C++ Session::setAudioHost); the standalone app's port brings one.
-            Err(Failure::new(-32005, "This engine has no audio device to choose"))
+            let d = (if method == "audio.set" { session.set_audio(&setting) } else { session.audio_devices() })
+                .map_err(|e| Failure::new(-32005, e))?;
+            let list = |devices: &[crate::session::AudioDevice]| {
+                let out: Vec<String> = devices
+                    .iter()
+                    .map(|a| {
+                        let rates: Vec<String> = a.sample_rates.iter().map(|&r| encode(r)).collect();
+                        let sizes: Vec<String> = a.buffer_sizes.iter().map(u32::to_string).collect();
+                        format!(r#"{{"name":{},"sampleRates":{},"bufferSizes":{}}}"#, json::quote(&a.name), join(&rates), join(&sizes))
+                    })
+                    .collect();
+                join(&out)
+            };
+            Ok(format!(
+                r#"{{"outputs":{},"inputs":{},"output":{},"input":{},"sampleRate":{},"bufferSize":{},"source":{},"fixed":{},"notice":{}}}"#,
+                list(&d.outputs),
+                list(&d.inputs),
+                json::quote(&d.output),
+                json::quote(&d.input),
+                encode(d.sample_rate),
+                d.buffer_size,
+                json::quote(&d.source),
+                if d.fixed { "true" } else { "false" },
+                json::quote(&d.notice)
+            ))
         }
         // Roland's own system at the next power-on, where the device's start names the file its boot script honors.
         "system.rolandNextBoot" => {
@@ -666,7 +692,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             fields(p, &[])?;
             Ok(controllers::state(session))
         }
-        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(method, p),
+        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(session, method, p),
         // A Settings-level option (issue #471): keep the current tempo when switching Performances. With `keep` it saves
         // the choice; without one it answers it.
         "settings.keepTempo" => {

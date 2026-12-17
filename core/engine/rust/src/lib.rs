@@ -28,6 +28,7 @@ mod samples;
 mod work;
 mod worker;
 mod worker_host;
+pub use worker_host::{PlacementMode, PlacementPolicy};
 
 use audio::{Audio, Bus};
 use bindings::*;

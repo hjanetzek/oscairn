@@ -764,7 +764,10 @@ impl Session {
             return Some(at);
         }
         let data = crate::files::data_home().ok()?;
-        within(&at, &data.join("Plugins")).then_some(at)
+        if within(&at, &data.join("Plugins")) {
+            return Some(at);
+        }
+        self.hosts.bundled_plugins.iter().any(|root| within(&at, root)).then_some(at)
     }
     /// storedPlugin: this platform's build of the plugin in the store.
     pub(in crate::session) fn stored_plugin(format: &str, id: &str, version: &str) -> Option<PathBuf> {
@@ -1028,7 +1031,11 @@ impl Session {
         // The plugin and build a node would load, which an instance it takes over must be (want, same).
         let want = |s: &mut Session, plugin: &Value| -> Result<Option<(String, String, String, PathBuf)>, String> {
             let (format, id, saved) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("version"))?);
-            let Some(wanted) = s.saved_build(text(plugin.member("pathHint"))?).or_else(|| Session::stored_plugin(format, id, saved)) else { return Ok(None) };
+            let Some(wanted) =
+                s.saved_build(text(plugin.member("pathHint"))?).or_else(|| Session::stored_plugin(format, id, saved)).or_else(|| s.bundled_plugin(format, id))
+            else {
+                return Ok(None);
+            };
             let build = s.build_digest(&wanted.to_string_lossy(), false);
             Ok((!build.is_empty()).then(|| (id.to_owned(), saved.to_owned(), build, wanted)))
         };
@@ -1167,8 +1174,9 @@ impl Session {
                     // Loaded afresh: the build at its saved path, else the store's.
                     let version = text(plugin.member("version"))?;
                     let mut reason = "not installed".to_owned();
-                    let candidates = [self.saved_build(path), Session::stored_plugin(format, id, version)];
-                    if candidates[0].is_none() && Path::new(path).exists() {
+                    let saved_path = self.saved_build(path);
+                    let candidates = [saved_path.clone(), Session::stored_plugin(format, id, version), self.bundled_plugin(format, id)];
+                    if saved_path.is_none() && Path::new(path).exists() {
                         reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".into();
                     }
                     for candidate in candidates.into_iter().flatten() {

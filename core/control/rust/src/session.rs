@@ -26,8 +26,13 @@ mod budget;
 mod controller_input;
 mod controls;
 mod export;
+mod hosts;
 mod library;
 mod packages_install;
+pub use hosts::{
+    AppRunningCallback, AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
+    PlacementMode, PlacementPolicy,
+};
 mod packages_read;
 mod packages_uninstall;
 mod parts;
@@ -197,6 +202,7 @@ impl AtomicF64 {
 
 /// What the control and audio threads share.
 struct Shared {
+    rate: AtomicF64,
     playing: AtomicBool,
     stopped: AtomicBool, // set_playing(false) since the last service
     tempo: AtomicF64,    // written by the control thread only (issue #471)
@@ -473,6 +479,7 @@ pub struct Session {
     packages_install: packages_install::State,
     budget: budget::State,
     versions: versions::State,
+    hosts: hosts::Hosts,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -579,6 +586,7 @@ impl Session {
         }
         let (graph, graph_audio) = Graph::new(rate, frames).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
+            rate: AtomicF64::new(rate),
             playing: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             tempo: AtomicF64::new(120.0),
@@ -684,6 +692,7 @@ impl Session {
             packages_install: packages_install::State::default(),
             budget: budget::State::default(),
             versions: versions::State::default(),
+            hosts: hosts::Hosts::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
@@ -1712,6 +1721,10 @@ impl SessionAudio {
             self.transport.rewind();
         }
         let s = &*self.shared;
+        let rate = s.rate.load(Acquire);
+        if rate != self.transport.sample_rate() {
+            self.transport.set_sample_rate(rate);
+        }
         let source = if s.clock_source.load(Relaxed) == 1 { ClockSource::MidiClock } else { ClockSource::Internal };
         if source != self.following {
             self.transport.set_clock_source(source);

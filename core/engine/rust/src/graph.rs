@@ -231,6 +231,9 @@ struct Exchange {
     queue_head: AtomicUsize,
     queue_tail: AtomicUsize,
     frames: AtomicU64, // the frames processed, written by the audio thread alone (Graph::frames_)
+    rate: AtomicU64,   // sample rate bits (Graph::set_sample_rate), written by control thread, read by audio thread
+    pause_held: AtomicBool,   // Graph::pause_ (AudioPause): control thread wants audio blocks paused
+    pause_inside: AtomicBool, // audio thread is currently inside GraphAudio::process
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -346,6 +349,9 @@ impl Graph {
             queue_head: AtomicUsize::new(0),
             queue_tail: AtomicUsize::new(0),
             frames: AtomicU64::new(0),
+            rate: AtomicU64::new(rate.to_bits()),
+            pause_held: AtomicBool::new(false),
+            pause_inside: AtomicBool::new(false),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -395,6 +401,57 @@ impl Graph {
 
     pub fn rate(&self) -> f64 {
         self.rate
+    }
+
+    /// Graph::setSampleRate: pauses the audio thread while reconfiguring every live and retired plugin host at `rate`
+    /// (keeping `max_frames`). Returns an error listing every host that refused, after attempting the rest.
+    pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err("A sample rate must be positive".into());
+        }
+        if rate == self.rate {
+            return Ok(());
+        }
+        struct PauseHold<'a>(&'a Exchange);
+        impl Drop for PauseHold<'_> {
+            fn drop(&mut self) {
+                self.0.pause_held.store(false, SeqCst);
+            }
+        }
+        self.exchange.pause_held.store(true, SeqCst);
+        let _hold = PauseHold(&self.exchange);
+        while self.exchange.pause_inside.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        let mut done = std::collections::BTreeSet::new();
+        let mut failed = String::new();
+        let mut follow = |host: &Arc<Host>| {
+            if !done.insert(Arc::as_ptr(host) as usize) {
+                return;
+            }
+            if let Err(e) = host.reconfigure(rate, self.max_frames) {
+                let name = host.descriptor(|d| d.name.to_string_lossy().into_owned());
+                if !failed.is_empty() {
+                    failed.push_str("; ");
+                }
+                failed.push_str(&name);
+                failed.push_str(": ");
+                failed.push_str(&e.message);
+            }
+        };
+        for node in self.hosts.values() {
+            follow(&node.host);
+        }
+        for host in &self.removed {
+            follow(host);
+        }
+        self.rate = rate;
+        self.exchange.rate.store(rate.to_bits(), Release);
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Not at the new sample rate: {failed}"))
+        }
     }
     pub fn output_ports(&self) -> &[Port] {
         &self.outputs
@@ -957,6 +1014,11 @@ impl Graph {
         Ok(())
     }
 
+    /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
+    pub fn sounding(&self, node: u32) -> u32 {
+        self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
+    }
+
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
     /// C++ throws; its callers ask only of nodes there).
     pub fn silent(&self, node: u32, quiet_frames: u64) -> bool {
@@ -1487,6 +1549,10 @@ impl GraphAudio {
     /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
         let x = &*self.exchange;
+        let rate = f64::from_bits(x.rate.load(Acquire));
+        if rate != self.rate {
+            self.rate = rate;
+        }
         let (head, tail) = (x.head.load(Relaxed), x.tail.load(Acquire));
         if !self.current.is_null() && head - tail == RETIRED {
             return false;
@@ -1600,6 +1666,22 @@ impl GraphAudio {
             return false;
         }
         let x = &*self.exchange;
+        x.pause_inside.store(true, SeqCst);
+        struct PauseBlock<'a>(&'a Exchange);
+        impl Drop for PauseBlock<'_> {
+            fn drop(&mut self) {
+                self.0.pause_inside.store(false, SeqCst);
+            }
+        }
+        let _block = PauseBlock(x);
+        if x.pause_held.load(SeqCst) {
+            clear(outputs);
+            return true;
+        }
+        let rate = f64::from_bits(x.rate.load(Acquire));
+        if rate != self.rate {
+            self.rate = rate;
+        }
         x.frames.store(x.frames.load(Relaxed) + u64::from(frames), Relaxed); // this thread's alone
         let (panic_input, panic_notes) = (std::mem::take(&mut self.panic_input), std::mem::take(&mut self.panic_notes));
         for i in 1..LIVE_GAINS {
