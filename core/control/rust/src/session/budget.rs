@@ -245,6 +245,9 @@ pub(crate) struct SampleInput {
 /// Callback notified when an app is let go so its host can tell it to save before closing.
 pub type AppLetGoCallback = Box<dyn FnMut(&str) + Send>;
 
+/// Callback queried to check whether an app currently holds an open connection (`Control::onAppRunning`).
+pub type AppRunningCallback = Box<dyn Fn(&str) -> bool + Send>;
+
 /// Budget and app-memory state owned by `Session`.
 #[derive(Default)]
 pub(super) struct State {
@@ -263,6 +266,7 @@ pub(super) struct State {
     ending: Vec<AppMemory>,
     use_clock: u64,
     app_let_go: Option<AppLetGoCallback>,
+    app_running: Option<AppRunningCallback>,
     residents_tended: Option<Instant>,
     #[cfg(test)]
     measurements_path: Option<PathBuf>,
@@ -931,6 +935,24 @@ impl Session {
     /// `Session::onAppLetGo`.
     pub fn on_app_let_go(&mut self, notify: Option<AppLetGoCallback>) {
         self.budget.app_let_go = notify;
+    }
+
+    /// `Session::onAppRunning`.
+    pub fn on_app_running(&mut self, check: Option<AppRunningCallback>) {
+        self.budget.app_running = check;
+    }
+
+    /// Temporarily swaps the app lifecycle callbacks while `LocalServer::poll` runs, returning the previous ones.
+    pub(crate) fn swap_app_callbacks(
+        &mut self,
+        let_go: Option<AppLetGoCallback>,
+        running: Option<AppRunningCallback>,
+    ) -> (Option<AppLetGoCallback>, Option<AppRunningCallback>) {
+        (std::mem::replace(&mut self.budget.app_let_go, let_go), std::mem::replace(&mut self.budget.app_running, running))
+    }
+
+    pub(super) fn is_app_running(&self, app: &str) -> bool {
+        self.budget.app_running.as_ref().is_some_and(|check| check(app))
     }
 
     /// `Session::memoryState`.

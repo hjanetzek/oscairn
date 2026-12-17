@@ -14,6 +14,7 @@ use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod apps;
 mod assets;
 mod assignments;
 mod budget;
@@ -29,6 +30,7 @@ mod repositories;
 mod scenes;
 mod trust;
 mod versions;
+pub use apps::AppRelay;
 pub(crate) use controls::curve_from;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
@@ -441,7 +443,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
 
 const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
-fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) -> Result<String> {
+fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
     }
@@ -1002,8 +1004,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "budget.set" | "budget.forget" | "budget.estimate" | "memory.alwaysAvailable" | "memory.launch" | "memory.reserve" | "memory.unreserve"
         | "memory.lock" | "memory.unlock" | "memory.letGo" | "memory.shell" | "memory.closed" | "memory.state" | "memory.release" => {
-            budget::call(session, "", method, p)
+            let app = client.app.clone();
+            let out = budget::call(session, &app, method, p)?;
+            if method == "memory.launch" && out.contains(r#""admitted":true"#) {
+                if let Some(Value::String(named)) = p.member("app") {
+                    client.set_launched(named, true);
+                }
+            } else if method == "memory.closed" {
+                if let Some(Value::String(named)) = p.member("app") {
+                    client.set_launched(named, false);
+                }
+            }
+            Ok(out)
         }
+        "engine.attach" | "engine.release" | "engine.timing" | "apps.started" | "apps.failed" | "apps.removeData" | "apps.front" | "apps.connect"
+        | "apps.request" | "apps.answer" | "apps.pong" => apps::call(session, client, relay, method, p),
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
@@ -1864,7 +1879,7 @@ fn integer_id(n: &str) -> bool {
 }
 
 /// One request of a message: its response, or none for a notification.
-fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<String> {
+fn request(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, v: &Value) -> Option<String> {
     let Value::Object(_) = v else { return Some(error("null", &Failure::new(-32600, "Invalid Request"))) };
     if duplicated(v) {
         return Some(error("null", &Failure::new(-32600, "Duplicate request member")));
@@ -1887,8 +1902,48 @@ fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<Str
         _ => "null".to_owned(),
     };
     let empty = Value::Object(Vec::new());
-    let answer = invoke(session, client, method, params.unwrap_or(&empty));
+    let answer = invoke(session, client, relay, method, params.unwrap_or(&empty));
     // A request with an ID is answered; a notification is not, even when it fails.
+    id?;
+    Some(match answer {
+        Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{token},"result":{result}}}"#),
+        Err(f) => error(&token, &f),
+    })
+}
+
+/// One control-free request (`session.hello` or `apps.{connect,request,answer,pong}`), dispatched
+/// without touching `Session` (for `LocalServer`'s helper thread during long requests).
+fn request_control_free(relay: Option<&mut dyn AppRelay>, v: &Value) -> Option<String> {
+    let Value::Object(_) = v else { return Some(error("null", &Failure::new(-32600, "Invalid Request"))) };
+    if duplicated(v) {
+        return Some(error("null", &Failure::new(-32600, "Duplicate request member")));
+    }
+    let (version, method, id, params) = (v.member("jsonrpc"), v.member("method"), v.member("id"), v.member("params"));
+    let well_formed = matches!(version, Some(Value::String(s)) if s == "2.0")
+        && matches!(method, Some(Value::String(_)))
+        && match id {
+            None | Some(Value::String(_)) => true,
+            Some(Value::Number(n)) => integer_id(n),
+            _ => false,
+        }
+        && matches!(params, None | Some(Value::Object(_) | Value::Array(_)));
+    let (true, Some(Value::String(method))) = (well_formed, method) else {
+        return Some(error("null", &Failure::new(-32600, "Invalid Request")));
+    };
+    let token = match id {
+        Some(Value::String(s)) => json::quote(s),
+        Some(Value::Number(n)) => n.clone(),
+        _ => "null".to_owned(),
+    };
+    let empty = Value::Object(Vec::new());
+    let p = params.unwrap_or(&empty);
+    let answer = match method.as_str() {
+        "session.hello" => fields(p, &[]).map(|()| HELLO.to_owned()),
+        _ => match relay {
+            Some(r) => apps::call_control_free(r, method, p),
+            None => Err(Failure::new(-32601, "Method not found")),
+        },
+    };
     id?;
     Some(match answer {
         Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{token},"result":{result}}}"#),
@@ -1901,6 +1956,10 @@ fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<Str
 pub struct JsonRpc {
     client: u32,
     permissions: Option<u32>,
+    app: String,
+    attached: bool,
+    released: bool,
+    launched: Vec<String>,
     // Subscriptions: each topic's cursor or last value, and when it was last sent.
     params: bool,
     all_changes: bool,
@@ -1933,16 +1992,23 @@ impl JsonRpc {
 
     /// The response to a message (a request or a batch), or none when it held only notifications.
     pub fn dispatch(&mut self, session: &mut Session, message: &[u8]) -> Option<String> {
+        self.dispatch_with_relay(session, message, None)
+    }
+
+    /// As `dispatch`, with an optional `AppRelay` for `apps.{front,connect,request,answer,pong}`.
+    pub fn dispatch_with_relay(&mut self, session: &mut Session, message: &[u8], relay: Option<&mut dyn AppRelay>) -> Option<String> {
         if !transcript::recording() {
-            return self.respond(session, message);
+            return self.respond(session, relay, message);
         }
         self.record(b'>', message);
-        let response = self.respond(session, message);
+        let response = self.respond(session, relay, message);
         self.record(b'<', response.as_deref().unwrap_or("").as_bytes());
         response
     }
 
-    fn respond(&mut self, session: &mut Session, message: &[u8]) -> Option<String> {
+    /// Dispatches a message without touching `Session`: malformed JSON/envelope errors, `session.hello`,
+    /// or `apps.{connect,request,answer,pong}`.
+    pub fn dispatch_control_free(&mut self, message: &[u8], relay: Option<&mut dyn AppRelay>) -> Option<String> {
         let top = |f: Failure| Some(error("null", &f));
         if message.len() > MAX_MESSAGE_BYTES {
             return top(Failure::new(-32006, "Message size limit exceeded"));
@@ -1951,15 +2017,73 @@ impl JsonRpc {
             return top(Failure::new(if e == "JSON nesting limit exceeded" { -32006 } else { -32700 }, e));
         }
         let Some(root) = json::parse(message) else { return top(Failure::new(-32700, "Parse error")) };
-        let Value::Array(batch) = &root else { return request(session, self, &root) };
+        request_control_free(relay, &root)
+    }
+
+    fn respond(&mut self, session: &mut Session, mut relay: Option<&mut (dyn AppRelay + '_)>, message: &[u8]) -> Option<String> {
+        let top = |f: Failure| Some(error("null", &f));
+        if message.len() > MAX_MESSAGE_BYTES {
+            return top(Failure::new(-32006, "Message size limit exceeded"));
+        }
+        if let Some(e) = json::preflight(message, MAX_DEPTH) {
+            return top(Failure::new(if e == "JSON nesting limit exceeded" { -32006 } else { -32700 }, e));
+        }
+        let Some(root) = json::parse(message) else { return top(Failure::new(-32700, "Parse error")) };
+        let Value::Array(batch) = &root else { return request(session, self, relay, &root) };
         if batch.is_empty() {
             return top(Failure::new(-32600, "Empty batch"));
         }
         if batch.len() > MAX_BATCH {
             return top(Failure::new(-32006, "Batch limit exceeded"));
         }
-        let responses: Vec<String> = batch.iter().filter_map(|v| request(session, self, v)).collect();
+        let mut responses = Vec::new();
+        for v in batch {
+            let r = relay.as_deref_mut().map(|r| r as &mut dyn AppRelay);
+            if let Some(reply) = request(session, self, r, v) {
+                responses.push(reply);
+            }
+        }
         (!responses.is_empty()).then(|| join(&responses))
+    }
+
+    pub fn attach(&mut self) {
+        self.attached = true;
+        self.released = false;
+    }
+
+    pub fn release(&mut self) {
+        self.released = true;
+    }
+
+    pub fn attached(&self) -> bool {
+        self.attached
+    }
+
+    pub fn released(&self) -> bool {
+        self.released
+    }
+
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+
+    pub fn set_app(&mut self, name: String) {
+        self.app = name;
+    }
+
+    pub fn permissions(&self) -> Option<u32> {
+        self.permissions
+    }
+
+    pub fn launched(&self) -> &[String] {
+        &self.launched
+    }
+
+    pub fn set_launched(&mut self, app: &str, running: bool) {
+        self.launched.retain(|a| a != app);
+        if running {
+            self.launched.push(app.to_owned());
+        }
     }
 
     /// An app's connection (RFC 0022): only the methods and topics its permissions give.
