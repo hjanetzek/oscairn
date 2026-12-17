@@ -21,6 +21,7 @@ mod controllers;
 mod controls;
 mod export;
 mod library;
+mod packages_install;
 mod packages_read;
 mod packages_uninstall;
 mod recording;
@@ -758,7 +759,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "packages.removal" => packages_read::removal(session, p),
         "packages.preinstalled" => packages_read::preinstalled(session, p),
         "library.contents" => packages_uninstall::library_contents(session, p),
+        "library.install" => packages_install::library_install(session, p),
         "library.uninstall" => packages_uninstall::library_uninstall(session, p),
+        "packages.list" => packages_install::packages_list(session, p),
+        "packages.job" => packages_install::packages_job(session, p),
         "packages.removePart" => packages_uninstall::remove_part(session, p),
         "packages.uninstall" => packages_uninstall::uninstall(session, p),
         // RFC 0021: the open Performance's info.
@@ -2113,7 +2117,7 @@ mod tests {
             let asked = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"file":"x.olib","source":"https://x","grant":{{"a":["system"]}}}}}}"#);
             assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
         }
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x"}}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x","extra":1}}"#).unwrap().contains("-32602"));
     }
 
     #[test]

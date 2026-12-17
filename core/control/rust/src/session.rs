@@ -27,6 +27,7 @@ mod controller_input;
 mod controls;
 mod export;
 mod library;
+mod packages_install;
 mod packages_read;
 mod packages_uninstall;
 mod parts;
@@ -47,6 +48,9 @@ pub use controller_input::{
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
+pub use packages_install::{
+    AppConsent, CodeRefused, InstallError, Installed, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
+};
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
@@ -443,6 +447,7 @@ pub struct Session {
     trust: trust::State,
     library: Option<crate::files::library::Library>,
     repositories: repositories::State,
+    packages_install: packages_install::State,
     budget: budget::State,
 }
 
@@ -649,6 +654,7 @@ impl Session {
             trust: trust::State::default(),
             library: None,
             repositories: repositories::State::default(),
+            packages_install: packages_install::State::default(),
             budget: budget::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
