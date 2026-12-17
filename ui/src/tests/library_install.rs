@@ -224,6 +224,46 @@ fn an_install_refusal_reads_the_reason_not_the_words() {
     assert!(footer(r.ui()).0.contains("unknown source"), "{:?}", footer(r.ui()));
 }
 
+// Adding an optional part whose missing app waits for consent opens the install prompt and retries with `grant` (#718).
+#[test]
+fn add_part_refusal_opens_install_prompt_and_retries_with_grant() {
+    let repo = "https://packages.oscairn.org";
+    let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0.0", "platform": "macos-arm64", "status": "trusted", "key": "0123456789abcdef", "keyName": "Quill", "publicKey": "pub-key", "permissions": ["play", "system"], "granted": null});
+    let mut r = Rig::new(library());
+    r.e.repos = vec![(repo.into(), "Oscairn".into(), true)];
+    r.e.repo_packages = vec![(repo.into(), Ok(vec![json!({"id": "com.example.gig-package", "name": "Gig", "versions": [{"version": "1.0.0", "sha256": ""}], "_code": [app]})]))];
+    r.e.installed_packages = vec![json!({"id": "com.example.gig-package", "version": "1.0.0", "kind": "package", "repository": repo, "sha256": "", "signers": [], "otherBuild": false, "withdrawn": null, "dependency": false})];
+
+    let ctx = crate::library::AddPartCtx { id: "com.example.gig-package".into(), part: "com.example.gig-package.examples".into(), grant: serde_json::Value::Null };
+    // Declining installs nothing and sends no retry.
+    r.c.add_package_part(ctx.clone());
+    r.settle();
+    r.later_all();
+    let (title, _, choices) = r.c.take_notice().expect("the install prompt");
+    assert_eq!((title.as_str(), choices.as_slice()), ("Install Gig?", ["Install".to_string(), "Cancel".to_string()].as_slice()));
+    r.c.noticed(Some(1));
+    r.settle();
+    assert_eq!(r.e.called("packages.addPart").len(), 1, "declining sends no retry");
+
+    // Accepting the main prompt and the `system` confirmation retries packages.addPart with the bound grant.
+    r.c.add_package_part(ctx);
+    r.settle();
+    r.later_all();
+    assert_eq!(r.c.take_notice().expect("the install prompt").0, "Install Gig?");
+    r.c.noticed(Some(0));
+    r.settle();
+    let (sys_title, _, _) = r.c.take_notice().expect("the system permission page");
+    assert!(sys_title.contains("Gig") || sys_title.contains("System") || sys_title.contains("system"), "{sys_title}");
+    r.c.noticed(Some(0));
+    r.settle();
+    r.later_all();
+    let calls = r.e.called("packages.addPart");
+    assert_eq!(calls.len(), 3, "two initial attempts plus one retry with grant: {calls:?}");
+    assert!(calls[0].get("grant").is_none());
+    assert_eq!(calls[2], json!({"id": "com.example.gig-package", "part": "com.example.gig-package.examples", "grant": {"com.example.gig": {"version": "1.0.0", "key": "pub-key", "permissions": ["play", "system"]}}}));
+    assert!(footer(r.ui()).0.contains("Gig 1.0.0 installed."), "{:?}", footer(r.ui()));
+}
+
 // A refusal of the engine, and an archive that cannot be read, are said in a question with one answer.
 #[test]
 fn an_archive_that_cannot_be_read_is_said() {

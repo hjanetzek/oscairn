@@ -4761,11 +4761,108 @@
                 "replace": {
                   "type": "boolean",
                   "description": "The user chose the repository's build over a different build of the same version installed here"
+                },
+                "grant": {
+                  "type": "object",
+                  "description": "What the person confirmed in the install prompt, by app ID: {version, key, permissions}. Trusted client only; refused (-32008) from an app's connection.",
+                  "maxProperties": 64,
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "version": {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      "key": {
+                        "type": "string",
+                        "maxLength": 256
+                      },
+                      "permissions": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "enum": ["play", "edit", "library", "system", "controls", "midi", "audio", "background", "network", "files"]
+                        }
+                      }
+                    },
+                    "required": ["version", "key", "permissions"],
+                    "additionalProperties": false
+                  }
                 }
               },
               "required": [
                 "source",
                 "id"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "packages.addPart",
+              "description": "Adds an optional part to an installed format 4 package from its repository, at its installed release, as a job (packages.job)"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "part": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "grant": {
+                  "type": "object",
+                  "description": "What the person confirmed in the install prompt when adding a part installs the package's app anew, by app ID: {version, key, permissions}. Trusted client only; refused (-32008) from an app's connection.",
+                  "maxProperties": 64,
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "version": {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      "key": {
+                        "type": "string",
+                        "maxLength": 256
+                      },
+                      "permissions": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                          "type": "string",
+                          "enum": ["play", "edit", "library", "system", "controls", "midi", "audio", "background", "network", "files"]
+                        }
+                      }
+                    },
+                    "required": ["version", "key", "permissions"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "part"
               ],
               "additionalProperties": false
             }
@@ -8460,7 +8557,7 @@
                   "type": "string"
                 },
                 "data": {
-                  "description": "Error-specific details. A code refusal (library.install, packages.install) has reason \"unknown-source\" or \"permissions\" and code, the signers judged; a failed packages.job has the same reason beside installed.code.",
+                  "description": "Error-specific details. A code refusal (library.install, packages.install, packages.addPart) has reason \"unknown-source\" or \"permissions\" and code, the signers judged; a failed packages.job has the same reason beside installed.code.",
                   "type": [
                     "object",
                     "null"
