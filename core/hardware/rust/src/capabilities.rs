@@ -97,7 +97,13 @@ pub struct Capabilities {
 /// A profile's hardware section (cpu-only without one). `Err` holds the reason, as the C++ throws
 /// `std::invalid_argument` with it.
 pub fn from_profile(json: &str) -> Result<Capabilities, String> {
-    let root = json::parse(json.as_bytes()).ok_or_else(|| invalid("the profile is not valid JSON"))?;
+    from_profile_bytes(json.as_bytes())
+}
+
+/// Like [`from_profile`], reading raw bytes directly (as the C++ `std::string_view` entry point
+/// does) without requiring the input to be valid UTF-8.
+pub fn from_profile_bytes(json: &[u8]) -> Result<Capabilities, String> {
+    let root = json::parse(json).ok_or_else(|| invalid("the profile is not valid JSON"))?;
     let mut c = Capabilities::default();
     let Some(h) = root.member("hardware") else { return Ok(c) };
     h.fields(&["accelerators", "clocks"], "hardware").map_err(invalid)?;
@@ -436,14 +442,13 @@ mod json {
                             self.pos += 4;
                             if (0xd800..=0xdbff).contains(&codepoint) {
                                 // The low half must follow at once: \uHHHH\uLLLL.
-                                let offset = self.pos - 1;
-                                if offset + 11 > self.src.len() || self.src[offset + 5] != b'\\' || self.src[offset + 6] != b'u' {
+                                if high_surrogate.is_some() || self.pos + 6 > self.src.len() || self.src[self.pos] != b'\\' || self.src[self.pos + 1] != b'u' {
                                     return None;
                                 }
                                 high_surrogate = Some(codepoint);
                             } else if (0xdc00..=0xdfff).contains(&codepoint) {
                                 let high = high_surrogate.take()?;
-                                let codepoint = 0x10000u32.wrapping_sub((0xd800u32 << 10) | 0xdc00) + (high << 10) + codepoint;
+                                let codepoint = 0x10000 + ((high - 0xd800) << 10) + (codepoint - 0xdc00);
                                 push(&mut out, codepoint);
                             } else {
                                 if high_surrogate.is_some() {

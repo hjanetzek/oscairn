@@ -513,10 +513,13 @@ fn script(caps: &Capabilities, out: &mut String) {
     {
         let (drivers, _drv) = sim();
         let s = Service::new(caps.clone(), drivers, 0);
-        set_current(&s as *const Service);
+        // SAFETY: `s` stays alive and pinned on this stack frame until cleared with null below;
+        // this test is single-threaded and drops no reference returned by `current()` after clear.
+        unsafe { set_current(&s as *const Service) };
         out.push_str(&format!("current.count {}\n", current().count()));
         json("current.json", &current().json(), out);
-        set_current(std::ptr::null());
+        // SAFETY: restores the CPU-only default before `s` is dropped.
+        unsafe { set_current(std::ptr::null()) };
         out.push_str(&format!("current.restored {}\n", current().count()));
     }
 }
@@ -541,4 +544,11 @@ fn the_service_matches_the_cpp_reference() {
         }
         panic!("transcript lengths differ: rust {} lines, c++ {} lines", actual.lines().count(), expected.lines().count());
     }
+}
+
+#[test]
+fn g17_handles_non_finite() {
+    assert_eq!(g17(f64::NAN), "nan");
+    assert_eq!(g17(f64::INFINITY), "inf");
+    assert_eq!(g17(f64::NEG_INFINITY), "-inf");
 }
