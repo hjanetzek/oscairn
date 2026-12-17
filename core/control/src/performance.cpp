@@ -3148,7 +3148,7 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             }
         }
         if(!unknown.empty() && !acceptUnsignedCode)
-            throw CodeRefused("it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code); // said to the user as it is: no "Performance: "
+            throw CodeRefused("unknown-source","it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code); // said to the user as it is: no "Performance: "
         if(checkOnly)return out; // `into` stays for the install
         // Its samples and waveforms (the types the sample and waveform handlers keep), before anything
         // else: every one verified by the library and named by its id, or none is kept; the samples
@@ -3447,7 +3447,8 @@ namespace {
 // version 2: each of its records is a package of one part of its kind, its listing unknown.
 struct Recorded { Control::InstalledPackage package; std::vector<std::tuple<std::string,std::string,std::string>> plugins; std::vector<std::pair<std::string,std::string>> needs = {}; // needs: its package dependencies, by ID and least version
                   std::vector<std::string> listings = {}; std::vector<std::string> optional = {}; // listings: each of package.parts' listing SHA-256
-                  std::vector<std::vector<std::string>> grants = {}; }; // grants: each app part's permissions granted (RFC 0022), the host's only source of them
+                  std::vector<std::vector<std::string>> grants = {}; // grants: each app part's permissions granted (RFC 0022), the host's only source of them
+                  std::vector<std::vector<std::tuple<std::string,std::string,std::string>>> partBuilds = {}; }; // partBuilds: each build part's verified plugins (format, id, version)
 std::mutex recordedMutex; // packages.json, read and written whole
 fs::path recordedFile(){return dataHome()/"packages.json";}
 std::vector<Recorded> readRecorded(bool* ok=nullptr){
@@ -3472,6 +3473,9 @@ std::vector<Recorded> readRecorded(bool* ok=nullptr){
                 std::vector<std::string> granted;
                 if(member(q,"permissions"))for(auto g:array(member(q,"permissions"),64))granted.push_back(text(g));
                 x.grants.push_back(std::move(granted));
+                std::vector<std::tuple<std::string,std::string,std::string>> builds;
+                if(member(q,"builds"))for(auto b:array(member(q,"builds"),64))builds.push_back({text(field(b,"format")),text(field(b,"id")),text(field(b,"version"))});
+                x.partBuilds.push_back(std::move(builds));
             }
             if(member(r,"optional"))for(auto o:array(member(r,"optional"),4096))x.optional.push_back(text(o));
             out.push_back(std::move(x));
@@ -3495,6 +3499,7 @@ void writeRecorded(const std::vector<Recorded>& all){
                 parts+=std::string(parts.empty()?"":",")+"{\"kind\":"+quote(q.kind)+",\"role\":"+quote(q.role)+",\"id\":"+quote(q.id)+",\"version\":"+quote(q.version)+",\"platform\":"+quote(q.platform)+
                        ",\"name\":"+quote(q.name)+",\"items\":"+std::to_string(q.items)+",\"installed\":"+std::to_string(q.installed)+",\"listing\":"+quote(i<r.listings.size()?r.listings[i]:std::string());
                 if(q.kind=="app"){std::string g;if(i<r.grants.size())for(const auto& x:r.grants[i])g+=(g.empty()?"":",")+quote(x);parts+=",\"permissions\":["+g+"]";}
+                if(q.kind=="build"){std::string bs;if(i<r.partBuilds.size())for(const auto& [format,id,version]:r.partBuilds[i])bs+=std::string(bs.empty()?"":",")+"{\"format\":"+quote(format)+",\"id\":"+quote(id)+",\"version\":"+quote(version)+'}';parts+=",\"builds\":["+bs+"]";}
                 parts+='}';}
             for(const auto& o:r.optional)optional+=std::string(optional.empty()?"":",")+quote(o);
             out+=",\"parts\":["+parts+"],\"optional\":["+optional+"]";
@@ -3517,6 +3522,20 @@ bool present(const Recorded& r,const std::vector<Control::InstalledLibrary>& lib
     if(r.package.kind=="library")return std::any_of(libraries.begin(),libraries.end(),[&](const auto& l){return l.id==r.package.id;});
     if(r.package.kind=="asset")return assets.libraryVersion(r.package.id)==r.package.version;
     return std::any_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();});
+}
+// Verified plugins belonging to a held build part matching `part`'s full identity and listing.
+std::vector<std::tuple<std::string,std::string,std::string>> verifiedHeldBuilds(const std::vector<Recorded>& records,const Package4::Part& part){
+    for(const auto& r:records){
+        if(r.package.otherBuild)continue;
+        for(size_t i=0;i<r.package.parts.size() && i<r.listings.size();++i){
+            const auto& q=r.package.parts[i];
+            if(q.kind!="build" || q.id!=part.id || q.version!=part.version || q.platform!=part.platform || r.listings[i]!=part.listing)continue;
+            const auto& builds=(i<r.partBuilds.size() && !r.partBuilds[i].empty())?r.partBuilds[i]:r.plugins;
+            if(!builds.empty() && std::all_of(builds.begin(),builds.end(),[](const auto& b){return !storedPlugin(std::get<0>(b),std::get<1>(b),std::get<2>(b)).empty();}))
+                return builds;
+        }
+    }
+    return {};
 }
 }
 
@@ -3640,6 +3659,16 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     }
     for(const auto& id:chosen)if(std::none_of(staged.libraries.begin(),staged.libraries.end(),[&](const auto& u){const auto& i=p.parts[u.part].items;return std::any_of(i.begin(),i.end(),[&](const auto& x){return x.id==id;});}))
         refuse("no item "+id+" in that package");
+    // Skipped build parts: verify their manifest build claims against the held part's verified installed builds.
+    for(const auto& part:p.parts){
+        if(part.kind!="build" || part.platform!=platform() || (!part.root.empty() && part.root!="-"))continue;
+        auto verified=verifiedHeldBuilds(records,part);
+        std::vector<std::tuple<std::string,std::string,std::string>> claimed;
+        for(const auto& b:part.builds)claimed.push_back({b.format,b.id,b.version});
+        std::sort(verified.begin(),verified.end());verified.erase(std::unique(verified.begin(),verified.end()),verified.end());
+        std::sort(claimed.begin(),claimed.end());claimed.erase(std::unique(claimed.begin(),claimed.end()),claimed.end());
+        if(verified.empty() || verified!=claimed)refuse("a build part does not match the build installed here");
+    }
     // Apps (RFC 0022, "Packaging"): this device's build of each, judged against the keys trusted for apps; a revoked key's
     // never goes in. A version here already is left as it is (one version, one set of files). An update is held to the one
     // key its newest version here was installed by, which must still be trusted for apps (another key that co-signed a
@@ -3733,12 +3762,12 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     // marks an app's unknown publisher itself, so its yes is the yes to that app's code too (the client sends both).
     const bool unknownBuild=std::any_of(out.code.begin(),out.code.end(),[](const auto& s){return s.kind!="app" && (s.status=="unsigned" || s.status=="unknown");});
     if(!unconfirmed.empty() && (acceptUnsignedCode || !unknownBuild))
-        throw CodeRefused("the app "+unconfirmed+" waits for you to confirm what it may do; install it from the install prompt",out.code);
+        throw CodeRefused("permissions","the app "+unconfirmed+" waits for you to confirm what it may do; install it from the install prompt",out.code);
     if(unknownApp && !acceptUnsignedCode){
         std::string unknown;
         for(const auto& s:out.code)if(s.status=="unsigned" || s.status=="unknown")
             unknown+=(unknown.empty()?"":", ")+s.name+" "+s.version+" ("+s.platform+")"+(s.status=="unsigned"?" unsigned":" by an unknown key "+s.key);
-        throw CodeRefused("it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code);
+        throw CodeRefused("unknown-source","it runs code from an unknown source: "+unknown+"; install it accepting unsigned code to go ahead",out.code);
     }
     if(checkOnly)return out;
     out.code.clear();out.notes=decided; // judged again as each build goes in
@@ -3873,6 +3902,7 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
 }
 
 void Session::recordParts(const Package4& p,const std::vector<std::string>& optional,const std::string& repository,bool otherBuild,const std::map<std::string,std::vector<std::string>>& appGrants) {
+    const auto existing=[&]{std::lock_guard lock(recordedMutex);return readRecorded();}();
     Recorded r{{p.id,p.release,"package",repository,otherBuild?std::string():p.manifestSha256,{},otherBuild},{}};
     if(!otherBuild && !p.signature.key.empty())r.package.signers.push_back(signing::keyId(p.signature.key));
     r.package.name=p.name;
@@ -3887,10 +3917,20 @@ void Session::recordParts(const Package4& p,const std::vector<std::string>& opti
             if(!here.read || here.listing!=part.listing)continue; // never record an app part that is not installed with this listing
             grants=appGrants.count(part.id)?appGrants.at(part.id):here.permissions;
         }
+        std::vector<std::tuple<std::string,std::string,std::string>> builds;
+        if(part.kind=="build"){
+            if(part.root.empty() || part.root=="-"){
+                builds=verifiedHeldBuilds(existing,part);
+                if(builds.empty())continue; // never record unverified manifest claims for a skipped build part
+            }else{
+                for(const auto& b:part.builds)builds.push_back({b.format,b.id,b.version});
+            }
+        }
         r.package.parts.push_back({part.kind,part.optional?"optional":"required",part.id,part.version,part.name,part.platform,uint32_t(part.items.size()),0,part.installed});
         r.listings.push_back(part.listing);
         r.grants.push_back(std::move(grants));
-        for(const auto& b:part.builds)r.plugins.push_back({b.format,b.id,b.version});
+        for(const auto& b:builds)r.plugins.push_back(b);
+        r.partBuilds.push_back(std::move(builds));
     }
     r.optional=optional;
     if(r.package.parts.empty())return; // its libraries copied into the user's own storage: no package is installed
@@ -3910,7 +3950,7 @@ std::vector<HeldPart> Session::heldListings() {
         const auto& q=r.package.parts[i];
         const bool here=q.kind=="library"?std::any_of(libraries.begin(),libraries.end(),[&](const auto& l){return l.id==q.id;}):
                         q.kind=="assets"?assets_.libraryVersion(q.id)==q.version:
-                        q.kind=="build"?!r.package.otherBuild && q.platform==platform() && std::all_of(r.plugins.begin(),r.plugins.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();}):
+                        q.kind=="build"?!r.package.otherBuild && q.platform==platform() && [&]{const auto& builds=(i<r.partBuilds.size() && !r.partBuilds[i].empty())?r.partBuilds[i]:r.plugins;return !builds.empty() && std::all_of(builds.begin(),builds.end(),[](const auto& p){return !storedPlugin(std::get<0>(p),std::get<1>(p),std::get<2>(p)).empty();});}():
                         q.kind=="app"?q.platform==platform() && [&]{const auto a=appRecord(q.id,q.version);return a.read && a.listing==r.listings[i];}():
                         false; // a licenses part goes beside each new build, so it is always read
         if(here && !r.listings[i].empty())out.push_back({q.kind,q.id,q.version,q.platform,r.listings[i]});
@@ -3941,6 +3981,7 @@ void Session::removePackagePart(const std::string& id,const std::string& part) {
     std::error_code e;
     fs::remove_all(library().libraries()/part,e);
     if(size_t(q-r->package.parts.begin())<r->grants.size())r->grants.erase(r->grants.begin()+(q-r->package.parts.begin()));
+    if(size_t(q-r->package.parts.begin())<r->partBuilds.size())r->partBuilds.erase(r->partBuilds.begin()+(q-r->package.parts.begin()));
     r->listings.erase(r->listings.begin()+(q-r->package.parts.begin()));
     r->package.parts.erase(q);
     std::erase(r->optional,part);

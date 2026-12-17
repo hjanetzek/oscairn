@@ -27,17 +27,51 @@ pub const PERMISSIONS: [(&str, &str, &str); 10] = [
 /// Asked one by one after the list, each its own yes (RFC 0022).
 pub const ALONE: [&str; 3] = ["system", "network", "background"];
 
-/// The engine's words when an install waits for the person's yes (performance.cpp `installParts`).
-pub const WAITS: &str = "confirm what it may do";
+/// The engine's machine-readable reason in a code refusal's `data.reason` (performance.cpp `installParts`): code
+/// from an unknown source waits for the unsigned-code question, or an app waits for the install prompt's permissions.
+pub const REASON_UNKNOWN_SOURCE: &str = "unknown-source";
+pub const REASON_PERMISSIONS: &str = "permissions";
+
+/// Format (`Cf`) and default-ignorable/invisible characters that can hide, reorder, or forge text
+/// in names or prompts. Matches `core/package/rust/src/rules.rs::is_hidden_or_format` (excluding
+/// `Cc` controls, which `clean` turns into spaces).
+fn is_hidden_or_format(c: char) -> bool {
+    let cp = u32::from(c);
+    matches!(
+        cp,
+        0xAD | 0x34F | 0x61C | 0x6DD | 0x70F | 0x8E2 | 0x3164 | 0xFEFF | 0xFFA0 | 0x110BD | 0x110CD
+    ) || [
+        (0x600, 0x605),
+        (0x890, 0x891),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0xFE00, 0xFE0F),
+        (0xFFF9, 0xFFFB),
+        (0x13430, 0x1343F),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE007F),
+        (0xE0100, 0xE01EF),
+    ]
+    .iter()
+    .any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+/// Strips hidden/format characters and flattens control characters and whitespace into single ASCII spaces.
+pub fn clean(text: &str) -> String {
+    let flat: String = text.chars().filter(|c| !is_hidden_or_format(*c)).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
+    flat.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
 
 /// Text from a package as the prompt shows it: a name is not under the app's signature and may hold anything. Line breaks
 /// and other control characters become spaces, the characters that reorder or hide text (bidi overrides and isolates,
-/// zero-width marks) go, runs of spaces are one, and past `max` characters it is cut with an ellipsis.
+/// zero-width marks, format/invisible ranges) go, runs of spaces are one, and past `max` characters it is cut with an ellipsis.
 pub fn shown(text: &str, max: usize) -> String {
-    let hidden = |c: char| matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}');
-    let flat: String = text.chars().filter(|c| !hidden(*c)).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
-    let words: Vec<&str> = flat.split(' ').filter(|w| !w.is_empty()).collect();
-    let one = words.join(" ");
+    let one = clean(text);
     if one.chars().count() <= max {
         return one;
     }
@@ -197,6 +231,7 @@ pub fn merged(earlier: &Value, grant: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn app(status: &str, asks: &[&str], granted: Option<&[&str]>) -> Value {
         json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "2.0.0", "status": status, "key": "0123456789abcdef", "keyName": "Example", "publicKey": "pk", "permissions": asks, "granted": granted})
@@ -280,6 +315,11 @@ mod tests {
     fn names_are_flattened_stripped_of_hidden_characters_and_cut() {
         assert_eq!(shown("Gig\n\n\nFree\tSynth\r\u{7}", 40), "Gig Free Synth", "control characters are spaces, runs one");
         assert_eq!(shown("\u{202E}gnp.exe\u{202C} Gig\u{200B}\u{2066}x\u{2069}\u{FEFF}", 40), "gnp.exe Gigx", "bidi overrides, isolates and zero-width marks go");
+        assert_eq!(
+            shown("Gig\u{E0041}\u{FE0F}\u{E0100}\u{034F}\u{3164}\u{115F}\u{FFA0}\u{17B4}\u{180B}\u{0600}\u{13430}\u{1D173}x", 40),
+            "Gigx",
+            "tag characters, variation selectors, Hangul fillers, CGJ and other Cf/invisible characters go"
+        );
         assert_eq!(shown(&"long ".repeat(40), 12), "long long l…", "cut at the limit, with an ellipsis");
         assert_eq!(shown("é章🎹", 3), "é章🎹", "characters, not bytes");
         // On the page: the name flattened in the title and message, the key's name too, the ID shown beside the name.
@@ -335,5 +375,165 @@ mod tests {
             assert!(!heading.is_empty() && !words.is_empty() && words.chars().next().unwrap().is_lowercase(), "{name}");
         }
         assert!(ALONE.iter().all(|a| PERMISSIONS.iter().any(|p| p.0 == *a)));
+    }
+
+    /// Each permission's plain words beside the exact methods (and subscription topics) it opens, recorded from
+    /// `appGrants()` in core/control/src/json_rpc.cpp and `GRANTS` in core/control/rust/src/rpc.rs (#720). Moving or
+    /// adding a method under a permission fails the test below until these words are reviewed with it.
+    const OPENED: [(&str, &str, &[&str]); 4] = [
+        ("play", "play notes, start and stop the transport, change scenes and move the Performance's controls", &[
+            "assignments.controls", "assignments.get", "controllers", "controllers.get",
+            "controls.changed", "controls.set", "effects.resources", "graph.changed",
+            "graph.get", "harmony.get", "input.get", "notes.controller",
+            "notes.panic", "notes.send", "pads.get", "pads.play",
+            "pads.pressure", "params.changed", "params.get", "params.list",
+            "params.text", "parts.meters", "presets.list", "properties.get",
+            "properties.list", "scenes.select", "sounds.get", "state.info",
+            "transport", "transport.get", "transport.set", "window.info",
+            "wires.meters",
+        ]),
+        ("edit", "change the open Performance: its parts, sounds, routing and parameters", &[
+            "assignments.controls", "assignments.get", "assignments.latch", "assignments.link",
+            "assignments.reset", "assignments.set", "assignments.takeUp", "controllers",
+            "controllers.get", "controls.add", "controls.changed", "controls.name",
+            "controls.remove", "controls.source", "controls.targets", "edit.history",
+            "edit.redo", "edit.undo", "effects.create", "effects.resources",
+            "graph.add", "graph.changed", "graph.commit", "graph.connect",
+            "graph.disconnect", "graph.enable", "graph.get", "graph.map",
+            "graph.offMode", "graph.remove", "graph.replace", "graph.role",
+            "graph.unmap", "harmony.get", "harmony.set", "input.get",
+            "input.set", "instruments.share", "master.set", "pads.get",
+            "pads.set", "params.changed", "params.gesture", "params.get",
+            "params.list", "params.set", "params.text", "parts.add",
+            "parts.addLane", "parts.addSplit", "parts.fromSound", "parts.input",
+            "parts.insert", "parts.lane", "parts.level", "parts.loadSound",
+            "parts.meters", "parts.midiOut", "parts.move", "parts.name",
+            "parts.output", "parts.pan", "parts.remove", "parts.removeLane",
+            "parts.removeNode", "parts.removeSplit", "parts.saveSound", "parts.send",
+            "parts.solo", "parts.useVersion", "presets.list", "properties.get",
+            "properties.list", "properties.request", "properties.set", "scenes.add",
+            "scenes.name", "scenes.remove", "scenes.scope", "scenes.store",
+            "scenes.tempo", "scenes.transition", "scenes.untouched", "settings.keepTempo",
+            "sounds.discard", "sounds.get", "sounds.prepare", "sounds.select",
+            "state.info", "state.save", "transport", "transport.get",
+            "window.info", "window.show", "wires.connect", "wires.disconnect",
+            "wires.enable", "wires.meters", "wires.mix", "wires.zones",
+        ]),
+        ("library", "read and change your library: Sounds, Performances, setlists and samples", &[
+            "assets.collect", "assets.import", "assets.libraries", "assets.register",
+            "assets.uninstall", "audition.get", "audition.start", "audition.stop",
+            "audition.switch", "budget.estimate", "library.addFolder", "library.contents",
+            "library.copy", "library.delete", "library.edit", "library.export",
+            "library.exportLibrary", "library.favorite", "library.folders", "library.install",
+            "library.libraries", "library.load", "library.query", "library.removeFolder",
+            "library.rescan", "library.save", "library.tag", "library.types",
+            "library.uninstall", "performance.contents", "performance.export", "performance.import",
+            "performance.info", "performance.load", "performance.prepare", "performance.reload",
+            "performance.save", "performance.setInfo", "performance.warmth", "record",
+            "record.delete", "record.export", "record.exportCancel", "record.exportJob",
+            "record.get", "record.play", "record.rename", "record.retro",
+            "record.start", "record.stop", "record.storage", "record.takes",
+            "setlists.get", "setlists.save", "versions.forget", "versions.job",
+            "versions.move", "versions.moves", "versions.plan", "versions.undo",
+        ]),
+        ("system", "change the device itself: install and remove software, trust keys, and set up audio and controllers", &[
+            "apps.failed", "apps.front", "apps.removeData", "apps.started",
+            "audio.set", "budget.forget", "budget.set", "controllers",
+            "controllers.choose", "controllers.get", "controllers.ignore", "controllers.inputs",
+            "controllers.set", "controllers.view", "engine.attach", "engine.release",
+            "engine.timing", "keys.list", "keys.make", "memory.alwaysAvailable",
+            "memory.closed", "memory.launch", "memory.letGo", "memory.lock",
+            "memory.release", "memory.shell", "memory.state", "memory.unlock",
+            "midi.ignore", "packages.addPart", "packages.addRepository", "packages.enableRepository",
+            "packages.install", "packages.installed", "packages.job", "packages.list",
+            "packages.preinstalled", "packages.removal", "packages.removePart", "packages.removeRepository",
+            "packages.repositories", "packages.setDeviceRepositories", "packages.uninstall", "panel.lamps",
+            "performance.reopen", "plugins.addBuild", "plugins.keep", "plugins.list",
+            "plugins.remove", "plugins.removeUnused", "system.rolandNextBoot", "trust.list",
+            "trust.remove", "trust.set",
+        ]),
+    ];
+
+    fn grant_mask(expr: &str, rust: bool) -> u32 {
+        expr.split('|').map(str::trim).filter(|t| !t.is_empty()).fold(0, |mask, token| {
+            mask | match (rust, token) {
+                (false, "Any") | (true, "0") => 0,
+                (_, "Play") | (_, "PLAY") => 1,
+                (_, "Edit") | (_, "EDIT") => 2,
+                (_, "Library") | (_, "LIBRARY") => 4,
+                (_, "System") | (_, "SYSTEM") => 8,
+                _ => panic!("unknown grant token {token:?} in {expr:?}"),
+            }
+        })
+    }
+
+    fn cpp_grants() -> BTreeMap<String, u32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/control/src/json_rpc.cpp");
+        let text = std::fs::read_to_string(path).unwrap();
+        let marker = "const std::map<std::string_view,uint32_t>& appGrants()";
+        let start = text.find(marker).expect("json_rpc.cpp has appGrants");
+        let open = start + text[start..].find("table{").expect("appGrants has a table") + "table{".len();
+        let end = open + text[open..].find("};").expect("appGrants table ends");
+        let mut rest = &text[open..end];
+        let mut grants = BTreeMap::new();
+        while let Some(at) = rest.find("{\"") {
+            let after = &rest[at + 2..];
+            let name_end = after.find('"').expect("a method name closes");
+            let name = &after[..name_end];
+            let after = &after[name_end + 1..];
+            let comma = after.find(',').expect("a method has a mask");
+            let after = &after[comma + 1..];
+            let close = after.find('}').expect("a grant entry closes");
+            let mask = grant_mask(after[..close].trim(), false);
+            assert!(grants.insert(name.to_string(), mask).is_none(), "duplicate method {name} in json_rpc.cpp appGrants");
+            rest = &after[close + 1..];
+        }
+        assert!(!grants.is_empty(), "json_rpc.cpp appGrants has entries");
+        grants
+    }
+
+    fn rust_grants() -> BTreeMap<String, u32> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/control/rust/src/rpc.rs");
+        let text = std::fs::read_to_string(path).unwrap();
+        let marker = "const GRANTS: &[(&str, u32)] = &[";
+        let open = text.find(marker).expect("rpc.rs has GRANTS") + marker.len();
+        let end = open + text[open..].find("];").expect("GRANTS ends");
+        let mut rest = &text[open..end];
+        let mut grants = BTreeMap::new();
+        while let Some(at) = rest.find("(\"") {
+            let after = &rest[at + 2..];
+            let name_end = after.find('"').expect("a method name closes");
+            let name = &after[..name_end];
+            let after = &after[name_end + 1..];
+            let comma = after.find(',').expect("a method has a mask");
+            let after = &after[comma + 1..];
+            let close = after.find(')').expect("a grant entry closes");
+            let mask = grant_mask(after[..close].trim(), true);
+            assert!(grants.insert(name.to_string(), mask).is_none(), "duplicate method {name} in rpc.rs GRANTS");
+            rest = &after[close + 1..];
+        }
+        assert!(!grants.is_empty(), "rpc.rs GRANTS has entries");
+        grants
+    }
+
+    #[test]
+    fn each_permissions_words_cover_exactly_the_methods_it_opens() {
+        let cpp = cpp_grants();
+        let rust = rust_grants();
+        assert_eq!(rust, cpp, "core/control/rust/src/rpc.rs GRANTS matches core/control/src/json_rpc.cpp appGrants() entry for entry");
+        let mut covered = BTreeSet::new();
+        for (name, words, recorded) in OPENED {
+            let plain = PERMISSIONS.iter().find(|p| p.0 == name).map(|p| p.2).unwrap_or_else(|| panic!("PERMISSIONS names {name}"));
+            assert_eq!(plain, words, "the plain words for {name} match the reviewed description; review this list and the docs when they change");
+            let bit = match name { "play" => 1, "edit" => 2, "library" => 4, "system" => 8, _ => panic!("unknown permission {name}") };
+            let mut opened: Vec<&str> = cpp.iter().filter(|(_, mask)| **mask & bit != 0).map(|(method, _)| method.as_str()).collect();
+            opened.sort_unstable();
+            let mut listed: Vec<&str> = recorded.to_vec();
+            listed.sort_unstable();
+            assert_eq!(listed, opened, "the methods {name} opens in json_rpc.cpp appGrants() and rpc.rs GRANTS; review the plain words and docs when this set changes");
+            covered.extend(listed);
+        }
+        let all: BTreeSet<&str> = cpp.iter().filter(|(_, mask)| **mask != 0).map(|(method, _)| method.as_str()).collect();
+        assert_eq!(covered, all, "the recorded lists cover every method a permission opens");
     }
 }

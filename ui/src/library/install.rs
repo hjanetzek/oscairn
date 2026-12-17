@@ -6,6 +6,7 @@
 //! key (RFC 0006). Install (or "Install anyway" where unknown code would be accepted) sends `library.install`.
 
 use super::*;
+use crate::apps::prompt::clean;
 
 /// Who signed a build, or the archive (`library.contents`' `signer` and each `code` entry).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -35,7 +36,8 @@ pub fn fingerprint(id: &str) -> String {
 
 /// Who signed an archive (LibraryPane.cpp `describeSigner`).
 pub fn describe_signer(s: &Signer) -> String {
-    let who = if s.key_name.is_empty() { format!("key {}", fingerprint(&s.key)) } else { format!("{} ({})", s.key_name, fingerprint(&s.key)) };
+    let key_name = clean(&s.key_name);
+    let who = if key_name.is_empty() { format!("key {}", fingerprint(&s.key)) } else { format!("{key_name} ({})", fingerprint(&s.key)) };
     match s.status.as_str() {
         "trusted" => format!("Signed by {who}, a key you trust"),
         "unknown" => format!("Signed by {who}, not a key you trust"),
@@ -128,11 +130,12 @@ impl Install {
         }
         // Each optional part: its name, then its item count and size (Held.kind).
         for q in &self.parts {
-            rows.push(SettingData { label: q.name.as_str().into(), value: q.kind.as_str().into(), kind: 1, on: q.ticked, switch: true, ..Default::default() });
+            rows.push(SettingData { label: clean(&q.name).into(), value: q.kind.as_str().into(), kind: 1, on: q.ticked, switch: true, ..Default::default() });
         }
         for i in &self.items {
             let what = super::item::Kind::from_key(&i.kind).map_or(i.kind.clone(), |k| k.singular().to_string());
-            rows.push(SettingData { label: if i.name.is_empty() { "Untitled".into() } else { i.name.as_str().into() }, value: what.into(), kind: 1, on: i.ticked, switch: true, ..Default::default() });
+            let name = clean(&i.name);
+            rows.push(SettingData { label: if name.is_empty() { "Untitled".into() } else { name.into() }, value: what.into(), kind: 1, on: i.ticked, switch: true, ..Default::default() });
         }
         let row = |label: &str| SettingData { label: label.into(), value: String::new().into(), kind: 2, ..Default::default() };
         rows.push(row(if self.asks { "Install anyway" } else { "Install" }));
@@ -144,7 +147,8 @@ impl Install {
         let head = |t: &str| InfoLine { head: true, text: t.into(), ..Default::default() };
         let line = |t: String| InfoLine { head: false, text: t.into(), ..Default::default() };
         let warn = |t: String| InfoLine { text: t.into(), failed: true, ..Default::default() };
-        let mut lines = vec![head(&format!("Install {}", if self.name.is_empty() { "an archive" } else { &self.name }))];
+        let name = clean(&self.name);
+        let mut lines = vec![head(&format!("Install {}", if name.is_empty() { "an archive" } else { &name }))];
         lines.extend(wrap(&describe_signer(&self.signer), INFO_WIDTH).into_iter().map(line));
         if !self.package() {
             lines.extend(wrap("Into my own: your own Sounds and Performances, to edit. As a locked library: a library of its own, which Save does not change.", INFO_WIDTH).into_iter().map(line));
@@ -152,7 +156,7 @@ impl Install {
         let mut unknown = Vec::new();
         let mut revoked = Vec::new();
         for c in &self.code {
-            let what = format!("{} {} ({})", c.name, c.version, c.platform);
+            let what = format!("{} {} ({})", clean(&c.name), clean(&c.version), clean(&c.platform));
             if c.status == "revoked" {
                 revoked.push(what);
             } else if c.status != "trusted" {
@@ -172,14 +176,15 @@ impl Install {
         if !self.code.is_empty() {
             lines.push(head("Plugins"));
             for c in &self.code {
-                let s = format!("{} {} ({}): {}{}", c.name, c.version, c.platform, describe_signer(c), if c.status == "revoked" { ", not installed" } else { "" });
+                let s = format!("{} {} ({}): {}{}", clean(&c.name), clean(&c.version), clean(&c.platform), describe_signer(c), if c.status == "revoked" { ", not installed" } else { "" });
                 lines.extend(wrap(&s, INFO_WIDTH).into_iter().map(line));
             }
         }
-        if !self.license.is_empty() || self.source.is_some() {
+        let license = clean(&self.license);
+        if !license.is_empty() || self.source.is_some() {
             lines.push(head("License"));
-            if !self.license.is_empty() {
-                lines.extend(wrap(&self.license, INFO_WIDTH).into_iter().map(line));
+            if !license.is_empty() {
+                lines.extend(wrap(&license, INFO_WIDTH).into_iter().map(line));
             }
             if let Some((url, revision)) = &self.source {
                 lines.extend(wrap(&format!("Source: {url} at {revision}"), INFO_WIDTH).into_iter().map(line));
@@ -431,5 +436,23 @@ mod tests {
         assert_eq!(r["acceptUnsignedCode"], json!(false));
         let asks = Install::from_json("f".into(), &json!({"kind": "sound", "items": [{"id": "a"}], "code": [{"status": "unknown", "key": "aa11", "name": "One", "version": "1", "platform": "F"}]}));
         assert_eq!(asks.request().unwrap()["acceptUnsignedCode"], json!(true));
+    }
+
+    #[test]
+    fn displayed_names_are_sanitized_in_rows_and_info() {
+        let i = Install::from_json("evil.olib".into(), &json!({
+            "kind": "package",
+            "name": "Pack\n\u{202E}Evil\u{E0041}",
+            "items": [{"kind": "sound", "id": "a", "name": "Bass\n\u{202E}Fake\u{200B}"}],
+            "parts": [{"kind": "library", "role": "optional", "id": "p", "name": "Part\t\u{FE0F}One", "items": 1, "installed": 10, "here": true}],
+            "code": [{"status": "unknown", "key": "aa11", "name": "Plug\n\u{202E}In\u{3164}", "version": "1.0", "platform": "linux-arm64"}]
+        }));
+        let rows = i.rows();
+        assert_eq!(rows[2].label.to_string(), "Part One");
+        assert_eq!(rows[3].label.to_string(), "Bass Fake");
+        let info: Vec<String> = i.info().into_iter().map(|l| l.text.to_string()).collect();
+        assert_eq!(info[0], "Install Pack Evil");
+        assert!(info.iter().any(|t| t.contains("Plug In 1.0")), "{info:?}");
+        assert!(info.iter().all(|t| !t.contains('\u{202E}') && !t.contains('\u{E0041}') && !t.contains('\u{3164}') && !t.contains('\n')), "{info:?}");
     }
 }

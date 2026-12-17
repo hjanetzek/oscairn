@@ -38,7 +38,7 @@ else
 fi
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_STANDALONE=ON -DOSCAIRN_MODULAR=ON \
 	-DOSCAIRN_UI=ON -DOSCAIRN_SOURCE_COMMIT="$commit"
-cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn-sign ${OSCAIRN_BUILD_JOBS:+-j "$OSCAIRN_BUILD_JOBS"}
+cmake --build "$build" --target oscairn_standalone oscairn_ui oscairn_package_sign ${OSCAIRN_BUILD_JOBS:+-j "$OSCAIRN_BUILD_JOBS"}
 
 # The build leaves oscairn-ui, the app, with everything it starts or looks for beside it (the engine, the worker
 # and scan helpers, plugins/, themes/): that folder is bin/, and the app finds the rest from there.
@@ -78,7 +78,7 @@ EOF
 # engine looks (hosts/audio/PreinstalledFolder.h): the official repository's signed root and index, and
 # the archives tools/preinstalled.txt lists, each checked here and again by the engine when it installs
 # them at its first start; their licenses beside the others.
-python3 -I "$here/preinstall-fetch.py" --oscairn-sign "$build/core/control/oscairn-sign" --platform linux-$arch \
+python3 -I "$here/preinstall-fetch.py" --oscairn-sign "$build/package-cargo/release/oscairn-sign" --platform linux-$arch \
 	--out "$root/bin/Preinstalled" --licenses "$licenses/Packages" || fail "a package to preinstall did not verify"
 cat >> "$licenses/SOURCE.txt" << EOF
 

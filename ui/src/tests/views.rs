@@ -381,105 +381,6 @@ fn the_key_map_scaling_line_is_drawn_where_its_path_is() {
     println!("{report}");
 }
 
-// A four-operator FM synth: an algorithm of four routings (a chain, two stacks, all carriers, three into
-// one), the feedback, a level and a ratio and an envelope per operator.
-pub(super) fn fm_plugin() -> serde_json::Value {
-    let routing = |inputs: [u8; 4], carriers: u8, from: u8, to: u8| json!({"inputs": [inputs[0], inputs[1], inputs[2], inputs[3], 0, 0, 0, 0], "carriers": carriers, "feedbackFrom": from, "feedbackTo": to});
-    let mut algorithm = viewed(1, "Algorithm", 3., true, 1, "algorithm", 0);
-    algorithm["algorithms"] = json!([
-        routing([0b10, 0b100, 0b1000, 0], 0b1, 4, 4),
-        routing([0b10, 0, 0b1000, 0], 0b101, 2, 2),
-        routing([0, 0, 0, 0], 0b1111, 0, 0),
-        routing([0b1110, 0, 0, 0], 0b1, 0, 0),
-    ]);
-    let mut p = vec![algorithm, viewed(2, "Feedback", 7., true, 1, "feedback", 0)];
-    for n in 1..=4u32 {
-        p.push(viewed(10 + n, &format!("Level {n}"), 99., false, 1, "operatorLevel", n));
-        p.push(viewed(20 + n, &format!("Ratio {n}"), 31., true, 1, "ratio", n));
-    }
-    for n in 1..=4u32 {
-        for (k, f) in ["attack", "decay", "release"].iter().enumerate() {
-            p.push(viewed(40 + 3 * (n - 1) + k as u32, &format!("{f} {n}"), 1., false, 1, f, n));
-        }
-    }
-    json!({ "parameters": p })
-}
-
-pub(super) fn fm_text(id: u32, v: f64) -> String {
-    match id {
-        1 => format!("{}", v as i64 + 1),
-        2 => format!("{}", v as i64),
-        11..=14 => format!("{v:.0}"),
-        21..=24 => format!("x{}", v as i64 / 2 + 1),
-        _ => format!("{:.0} %", v * 100.),
-    }
-}
-
-pub(super) fn fm_values(algorithm: f64) -> Vec<(u32, f64)> {
-    let mut v = vec![(1, algorithm), (2, 5.), (11, 99.), (12, 70.), (13, 40.), (14, 10.), (21, 2.), (22, 4.), (23, 8.), (24, 1.)];
-    v.extend([(40, 0.05), (41, 0.4), (42, 0.3), (43, 0.1), (44, 0.5), (45, 0.4), (46, 0.3), (47, 0.3), (48, 0.2), (49, 0.2), (50, 0.4), (51, 0.2)]);
-    v
-}
-
-// An FM-X-like synth: eight operators, each with a level, a ratio, a fine ratio and an envelope (the last
-// three also a fixed-frequency switch), and an algorithm of two routings with three carriers (1, 5 and 8): a
-// stack four deep (4 into 3 into 2 into 1), operator 5 modulated by 6 and 7, operator 8 alone. The first
-// routing feeds back from operator 7 into operator 6 (a different one), the second from operator 4 into itself.
-// Every parameter has a module path: a plugin of more than 24 without one is split by its names' first words.
-pub(super) fn fm8_plugin() -> serde_json::Value {
-    let routing = |inputs: [u8; 8], from: u8, to: u8| json!({"inputs": inputs, "carriers": 0b1001_0001, "feedbackFrom": from, "feedbackTo": to});
-    let inputs = [0b10, 0b100, 0b1000, 0, 0b110_0000, 0, 0, 0];
-    let mut algorithm = viewed(1, "Algorithm", 1., true, 1, "algorithm", 0);
-    algorithm["algorithms"] = json!([routing(inputs, 7, 6), routing(inputs, 4, 4)]);
-    let mut p = vec![algorithm, viewed(2, "Feedback", 7., true, 1, "feedback", 0)];
-    for n in 1..=8u32 {
-        p.push(viewed(100 + n, &format!("Level {n}"), 99., false, 1, "operatorLevel", n));
-        p.push(viewed(200 + n, &format!("Ratio {n}"), 31., true, 1, "ratio", n));
-        p.push(viewed(300 + n, &format!("Fine {n}"), 99., false, 1, "fine", n));
-        if n >= 6 {
-            p.push(viewed(400 + n, &format!("Fixed {n}"), 1., true, 1, "fixed", n));
-        }
-        for (k, f) in ["attack", "decay", "release"].iter().enumerate() {
-            p.push(viewed(500 + 3 * (n - 1) + k as u32, &format!("{f} {n}"), 1., false, 1, f, n));
-        }
-    }
-    for q in &mut p {
-        q["module"] = json!("FM");
-    }
-    json!({ "parameters": p })
-}
-
-pub(super) fn fm8_text(id: u32, v: f64) -> String {
-    match id {
-        1 => format!("{}", v as i64 + 1),
-        2 => format!("{}", v as i64),
-        101..=108 => format!("{v:.0}"),
-        201..=208 => format!("x{}", v as i64 / 2 + 1),
-        301..=308 => format!("{:+.0}", v - 50.),
-        406..=408 => if v > 0.5 { "Fixed" } else { "Ratio" }.into(),
-        _ => format!("{:.0} %", v * 100.),
-    }
-}
-
-pub(super) fn fm8_values(algorithm: f64) -> Vec<(u32, f64)> {
-    let mut v = vec![(1, algorithm), (2, 5.), (406, 0.), (407, 1.), (408, 1.)];
-    for n in 1..=8u32 {
-        v.push((100 + n, 99. - 11. * f64::from(n - 1)));
-        v.push((200 + n, f64::from(2 * n)));
-        v.push((300 + n, 50. + f64::from(n) * 3.));
-        for k in 0..3 {
-            v.push((500 + 3 * (n - 1) + k, [0.05 + 0.05 * f64::from(n), 0.5 - 0.04 * f64::from(n), 0.3][k as usize]));
-        }
-    }
-    v
-}
-
-#[test]
-fn eight_operator_pictures() {
-    pictures("grid-fm8", fm8_plugin(), &fm8_values(0.), &fm8_text);
-    pictures("grid-fm8-self", fm8_plugin(), &fm8_values(1.), &fm8_text);
-}
-
 /// A page's picture under the default theme at 1 and at the FANTOM's 1.55 (target/screens) and under the odd
 /// theme (target/theme-shots), as NAME, NAME@1.55 and NAME-odd.
 pub(super) fn pictures(name: &str, list: serde_json::Value, values: &[(u32, f64)], text: &dyn Fn(u32, f64) -> String) {
@@ -503,12 +404,10 @@ pub(super) fn pictures(name: &str, list: serde_json::Value, values: &[(u32, f64)
 fn the_views_draw_in_every_theme() {
     fit_to_window();
     type Page = (&'static str, serde_json::Value, Vec<(u32, f64)>, fn(u32, f64) -> String);
-    let pages: [Page; 5] = [
+    let pages: [Page; 3] = [
         ("lfo", lfo_plugin(), lfo_values(0.), lfo_text),
         ("filter", filter_plugin(), filter_values(1.), filter_text),
         ("keymap", map_plugin(), map_values(), map_text),
-        ("fm", fm_plugin(), fm_values(0.), fm_text),
-        ("fm8", fm8_plugin(), fm8_values(0.), fm8_text),
     ];
     for (name, list, values, text) in pages {
         let mut s = Screen::new();
@@ -529,7 +428,6 @@ fn view_pictures() {
     pictures("grid-lfo", lfo_plugin(), &lfo_values(0.), &lfo_text);
     pictures("grid-filter", filter_plugin(), &filter_values(1.), &filter_text);
     pictures("grid-keymap", map_plugin(), &map_values(), &map_text);
-    pictures("grid-fm", fm_plugin(), &fm_values(0.), &fm_text);
 }
 
 // The wave's line is drawn from its own points, unscaled: the pixels of the line lie on the path at two

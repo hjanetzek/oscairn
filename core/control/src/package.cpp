@@ -67,36 +67,68 @@ namespace oscairn
             return !id.empty() && id.size() <= 64 && std::isalnum(static_cast<unsigned char>(id.front())) && id.back() != '.' &&
                    std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_'; });
         }
+        bool decodeUtf8(const std::string& s, size_t& at, uint32_t& cp)
+        {
+            const auto first = static_cast<unsigned char>(s[at]);
+            size_t len;
+            if(first < 0x80) { cp = first; len = 1; }
+            else if((first & 0xE0) == 0xC0) { cp = first & 0x1F; len = 2; }
+            else if((first & 0xF0) == 0xE0) { cp = first & 0x0F; len = 3; }
+            else if((first & 0xF8) == 0xF0) { cp = first & 0x07; len = 4; }
+            else return false;
+            if(at + len > s.size()) return false;
+            for(size_t k = 1; k < len; ++k)
+            {
+                const auto cc = static_cast<unsigned char>(s[at + k]);
+                if((cc & 0xC0) != 0x80) return false;
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            if((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            at += len;
+            return true;
+        }
+        bool isHiddenOrFormat(uint32_t cp)
+        {
+            if(cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return true; // Cc
+            return cp == 0xAD || cp == 0x34F || (cp >= 0x600 && cp <= 0x605) || cp == 0x61C || cp == 0x6DD || cp == 0x70F ||
+                   (cp >= 0x890 && cp <= 0x891) || cp == 0x8E2 || (cp >= 0x115F && cp <= 0x1160) || (cp >= 0x17B4 && cp <= 0x17B5) ||
+                   (cp >= 0x180B && cp <= 0x180F) || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) ||
+                   (cp >= 0x2060 && cp <= 0x206F) || cp == 0x3164 || (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF ||
+                   cp == 0xFFA0 || (cp >= 0xFFF9 && cp <= 0xFFFB) || cp == 0x110BD || cp == 0x110CD ||
+                   (cp >= 0x13430 && cp <= 0x1343F) || (cp >= 0x1BCA0 && cp <= 0x1BCA3) || (cp >= 0x1D173 && cp <= 0x1D17A) ||
+                   (cp >= 0xE0000 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+        }
+        bool isUnicodeSpace(uint32_t cp)
+        {
+            return cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+                   cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+        }
         // A plugin's ID and version become words in a build report (tools/package-repository
         // build-index.py, #505): empty, or holding any whitespace or control character, would split
-        // or forge a `build` line. Refuse Unicode categories Cc and Cf and White_Space (Unicode
-        // 15.1), by code point, over the UTF-8 bytes; a malformed sequence is not plain either.
+        // or forge a `build` line. Refuse Unicode categories Cc and Cf, default-ignorable/invisible
+        // and White_Space (Unicode 15.1), by code point, over the UTF-8 bytes; a malformed sequence is not plain either.
         bool plainToken(const std::string& s)
         {
             if(s.empty()) return false;
             for(size_t at = 0; at < s.size();)
             {
-                const auto first = static_cast<unsigned char>(s[at]);
-                uint32_t cp; size_t len;
-                if(first < 0x80) { cp = first; len = 1; }
-                else if((first & 0xE0) == 0xC0) { cp = first & 0x1F; len = 2; }
-                else if((first & 0xF0) == 0xE0) { cp = first & 0x0F; len = 3; }
-                else if((first & 0xF8) == 0xF0) { cp = first & 0x07; len = 4; }
-                else return false;
-                if(at + len > s.size()) return false;
-                for(size_t k = 1; k < len; ++k)
-                {
-                    const auto cc = static_cast<unsigned char>(s[at + k]);
-                    if((cc & 0xC0) != 0x80) return false;
-                    cp = (cp << 6) | (cc & 0x3F);
-                }
-                if((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF) return false; // overlong, or past the range
-                at += len;
-                if(cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return false; // Cc
-                if(cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) return false; // White_Space
-                if(cp == 0xAD || (cp >= 0x600 && cp <= 0x605) || cp == 0x61C || cp == 0x6DD || cp == 0x70F || (cp >= 0x890 && cp <= 0x891) || cp == 0x8E2 || cp == 0x180E ||
-                   (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0x2066 && cp <= 0x206F) || cp == 0xFEFF || (cp >= 0xFFF9 && cp <= 0xFFFB) ||
-                   cp == 0x110BD || cp == 0x110CD || (cp >= 0x13430 && cp <= 0x1343F) || (cp >= 0x1BCA0 && cp <= 0x1BCA3) || (cp >= 0x1D173 && cp <= 0x1D17A) || cp == 0xE0001 || (cp >= 0xE0020 && cp <= 0xE007F)) return false; // Cf
+                uint32_t cp = 0;
+                if(!decodeUtf8(s, at, cp)) return false;
+                if(isHiddenOrFormat(cp) || isUnicodeSpace(cp)) return false;
+            }
+            return true;
+        }
+        // A display name (package, item, plugin): valid UTF-8, at most 128 code points, no control,
+        // bidi, format/invisible, or non-ASCII-space whitespace characters. Matches Rust's name_ok.
+        bool displayName(const std::string& s)
+        {
+            size_t count = 0;
+            for(size_t at = 0; at < s.size();)
+            {
+                uint32_t cp = 0;
+                if(!decodeUtf8(s, at, cp)) return false;
+                if(isHiddenOrFormat(cp) || (cp != 0x20 && isUnicodeSpace(cp))) return false;
+                if(++count > 128) return false;
             }
             return true;
         }
@@ -512,6 +544,7 @@ namespace oscairn
                 if(!signing::verify(p.signature, signing::archiveMessage(manifest))) bad("its signature does not verify");
             }
             p.id = text(detail::member(d, "id")); p.name = text(detail::member(d, "name")); p.kind = text(detail::member(d, "kind"));
+            if(!displayName(p.name)) bad("its name is wrong");
             // An exported item's kind is its type's (RFC 0023).
             const auto exported = typeOf(p.kind);
             if(!plainId(p.id) || (p.kind != "library" && p.kind != "plugin" && p.kind != "asset" && !(exported && exported->kind() == p.kind && exported->indexed()))) bad("its ID or kind is wrong");
@@ -523,6 +556,7 @@ namespace oscairn
             for(auto* e = static_cast<const json_array_s*>(items->payload)->start; e; e = e->next)
             {
                 Package::Item item{text(detail::member(e->value, "kind")), text(detail::member(e->value, "id")), text(detail::member(e->value, "name")), text(detail::member(e->value, "path"))};
+                if(!displayName(item.name)) bad("an item's name is wrong: " + item.id);
                 // Each in its type's folder, as the library keeps it (RFC 0023).
                 const auto type = typeOf(item.kind);
                 if(!type || type->kind() != item.kind || !type->indexed() || !plainId(item.id) || !ids.insert(item.id).second) bad("an item's kind or ID is wrong");
@@ -540,6 +574,7 @@ namespace oscairn
             for(auto* e = static_cast<const json_array_s*>(plugins->payload)->start; e; e = e->next)
             {
                 Package::Plugin plugin{text(detail::member(e->value, "format")), text(detail::member(e->value, "id")), text(detail::member(e->value, "version")), text(detail::member(e->value, "name")), {}};
+                if(!displayName(plugin.name)) bad("a plugin's name is wrong: " + plugin.id);
                 if((plugin.format != "clap" && plugin.format != "lv2") || !plainToken(plugin.id) || plugin.id.size() > 256 || !plainToken(plugin.version) || plugin.version.size() > 128)
                     bad("a plugin's format, ID or version is wrong (an ID or version is empty or holds whitespace or a control character)");
                 if(std::any_of(p.plugins.begin(), p.plugins.end(), [&](const auto& q) { return q.format == plugin.format && q.id == plugin.id && q.version == plugin.version; })) bad("a plugin listed twice: " + plugin.id);

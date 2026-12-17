@@ -110,8 +110,11 @@ fn the_fm_page_opened_from_the_shell_keeps_the_connection() {
     f.pump();
     f.screen.ui.global::<HomeState>().invoke_tapped(0); // Performance: Play
     let graph = super::part::part_graph();
-    let list = super::fm::fm_n(&[super::fm::parallel()]);
-    let values = super::fm::fm_n_values(0., false);
+    let list = json!({"parameters": (1u32..=80).map(|id| json!({
+        "id": id, "name": format!("Param {id}"), "module": "Synth", "minimum": 0.0, "maximum": 100.0,
+        "defaultValue": 0.0, "stepped": false, "flags": 0, "widget": "knob", "priority": 0, "group": 0
+    })).collect::<Vec<_>>()});
+    let values: Vec<(u32, f64)> = (1u32..=80).map(|id| (id, 0.)).collect();
     let read = |r: &serde_json::Value| {
         let of = |v: &serde_json::Value| values.iter().find(|x| Some(x.0 as u64) == v["param"].as_u64()).map_or(0., |x| x.1);
         json!({"values": r["params"]["values"].as_array().unwrap().iter().map(|v| json!({"node": v["node"], "param": v["param"], "value": of(v)})).collect::<Vec<_>>()})

@@ -1301,7 +1301,7 @@ namespace oscairn
                     std::vector<std::string> notes;
                     for(const auto& n:r.notes)notes.push_back(quote(n));
                     return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+'}';
-                }catch(const Control::CodeRefused& e){throw Failure{-32005,e.what(),"{\"code\":"+code(e.code)+'}'};} // its signers, to trust or to confirm
+                }catch(const Control::CodeRefused& e){throw Failure{-32005,e.what(),"{\"reason\":"+quote(e.reason)+",\"code\":"+code(e.code)+'}'};} // its signers, to trust or to confirm
                 catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
             }
@@ -1583,7 +1583,7 @@ namespace oscairn
                 for(const auto& n:j.installed.notes)notes.push_back(quote(n));
                 std::vector<std::string> dependencies;for(const auto& [id,version]:j.installed.dependencies)dependencies.push_back("{\"id\":"+quote(id)+",\"version\":"+quote(version)+'}');
                 for(const auto& s:j.installed.code)code.push_back(signerJson(s));
-                return "{\"job\":"+std::to_string(j.id)+",\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"repository\":"+quote(j.repository)+",\"name\":"+quote(j.name)+",\"claimedName\":"+quote(j.claimedName)+
+                return "{\"job\":"+std::to_string(j.id)+",\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"reason\":"+quote(j.reason)+",\"repository\":"+quote(j.repository)+",\"name\":"+quote(j.name)+",\"claimedName\":"+quote(j.claimedName)+
                        ",\"rootKey\":"+quote(j.rootKey)+",\"serial\":"+std::to_string(j.serial)+",\"packages\":"+join(packages)+",\"package\":"+quote(j.package)+",\"version\":"+quote(j.version)+
                        ",\"installed\":{\"added\":"+std::to_string(j.installed.added)+",\"skipped\":"+std::to_string(j.installed.skipped)+",\"notes\":"+join(notes)+",\"code\":"+join(code)+",\"dependencies\":"+join(dependencies)+"}}";
             }

@@ -345,10 +345,11 @@ impl Screen {
     pub(super) fn package_info(&self, o: &Offer) -> Vec<InfoLine> {
         let head = |t: &str| InfoLine { head: true, text: t.into(), ..Default::default() };
         let line = |t: String| InfoLine { head: false, text: t.into(), ..Default::default() };
-        let mut lines = vec![head("Package"), line(format!("{} {}", o.title(), o.version.version))];
-        lines.extend(wrap(&o.package.summary, INFO_WIDTH).into_iter().map(line));
+        let mut lines = vec![head("Package"), line(format!("{} {}", crate::apps::prompt::clean(o.title()), crate::apps::prompt::clean(&o.version.version)))];
+        lines.extend(wrap(&crate::apps::prompt::clean(&o.package.summary), INFO_WIDTH).into_iter().map(line));
         if !o.package.tags.is_empty() {
-            lines.push(line(o.package.tags.join(", ")));
+            let tags: Vec<String> = o.package.tags.iter().map(|t| crate::apps::prompt::clean(t)).collect();
+            lines.push(line(tags.join(", ")));
         }
         lines
     }
@@ -529,14 +530,19 @@ pub fn install_ended(state: &Value, ctx: &Ctx) -> Ended {
         return Ended::Running;
     }
     let error = state["error"].as_str().unwrap_or_default().to_string();
-    if state["state"] == "failed" && error.contains("unknown source") {
-        // Code this device does not trust asks first, as installing an archive does.
-        let code: Vec<Signer> = state["installed"]["code"].as_array().into_iter().flatten().map(Signer::from_json).collect();
-        return Ended::Code(Box::new(code_question(&code, state["name"].as_str().unwrap_or_default(), &ctx.publisher, &ctx.publisher_key)));
-    }
-    if state["state"] == "failed" && error.contains(crate::apps::prompt::WAITS) {
-        if let Some(p) = crate::apps::prompt::Prompt::from_code(&state["installed"]["code"]) {
-            return Ended::Apps(Box::new(p));
+    if state["state"] == "failed" {
+        match state["reason"].as_str() {
+            Some(crate::apps::prompt::REASON_UNKNOWN_SOURCE) => {
+                // Code this device does not trust asks first, as installing an archive does.
+                let code: Vec<Signer> = state["installed"]["code"].as_array().into_iter().flatten().map(Signer::from_json).collect();
+                return Ended::Code(Box::new(code_question(&code, state["name"].as_str().unwrap_or_default(), &ctx.publisher, &ctx.publisher_key)));
+            }
+            Some(crate::apps::prompt::REASON_PERMISSIONS) => {
+                if let Some(p) = crate::apps::prompt::Prompt::from_code(&state["installed"]["code"]) {
+                    return Ended::Apps(Box::new(p));
+                }
+            }
+            _ => {}
         }
     }
     if state["state"] == "failed" {
@@ -692,10 +698,14 @@ mod tests {
     fn an_app_waiting_for_the_persons_yes_brings_the_install_prompt_and_its_yes_goes_as_grant() {
         let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
         let app = json!({"kind": "app", "id": "com.example.gig", "name": "Gig", "version": "1.0", "status": "trusted", "permissions": ["play"], "granted": null});
-        let state = json!({"state": "failed", "error": "the app Gig 1.0 waits for you to confirm what it may do; install it from the install prompt", "installed": {"code": [app]}});
+        let state = json!({"state": "failed", "reason": "permissions", "error": "the app Gig 1.0 waits for you to confirm what it may do; install it from the install prompt", "installed": {"code": [app]}});
         assert!(matches!(install_ended(&state, &ctx), Ended::Apps(p) if p.page().title == "Install Gig?"));
-        // Without an app that waits, the words are only a failure.
-        let state = json!({"state": "failed", "error": "the app Gig 1.0 waits for you to confirm what it may do", "installed": {"code": []}});
+        // An app named "unknown source" still brings the install prompt, not the code question.
+        let named = json!({"kind": "app", "id": "com.example.unknown", "name": "unknown source", "version": "1.0", "status": "trusted", "permissions": ["play"], "granted": null});
+        let state = json!({"state": "failed", "reason": "permissions", "error": "the app unknown source 1.0 waits for you to confirm what it may do; unknown source", "installed": {"code": [named]}});
+        assert!(matches!(install_ended(&state, &ctx), Ended::Apps(p) if p.page().title == "Install unknown source?"));
+        // Without an app that waits, the reason is only a failure.
+        let state = json!({"state": "failed", "reason": "permissions", "error": "the app Gig 1.0 waits for you to confirm what it may do", "installed": {"code": []}});
         assert!(matches!(install_ended(&state, &ctx), Ended::Failed(_)));
         assert_eq!(install_params(&Ctx { grant: json!({"com.example.gig": ["play"]}), ..ctx })["grant"], json!({"com.example.gig": ["play"]}));
     }
@@ -703,16 +713,16 @@ mod tests {
     #[test]
     fn code_the_device_does_not_trust_asks() {
         let ctx = Ctx { source: "s".into(), id: "a".into(), version: "1.0".into(), publisher: "Quill".into(), publisher_key: "0123456789abcdef".into(), replace: false, accept: false, grant: Value::Null };
-        let state = json!({"state": "failed", "error": "code from an unknown source", "name": "a", "installed": {"code": [{"publicKey": "ffff", "key": "1111222233334444", "status": "unknown", "name": "Fuzz", "version": "1.0", "kind": "clap", "platform": "linux-arm64"}]}});
+        let state = json!({"state": "failed", "reason": "unknown-source", "error": "it runs code from an unknown source: confirm what it may do 1.0 (macos-arm64) unsigned; install it accepting unsigned code to go ahead", "name": "a", "installed": {"code": [{"publicKey": "", "key": "", "status": "unsigned", "name": "confirm what it may do", "version": "1.0", "kind": "app", "platform": "macos-arm64", "permissions": ["play"]}]}});
         match install_ended(&state, &ctx) {
-            Ended::Code(q) => {
-                assert_eq!(q.title, "Install code from an unknown key?", "a question about the unknown code, not {}", q.title);
-                assert!(q.message.contains("Quill"), "the publisher is named in the question");
-            }
+            Ended::Code(q) => assert_eq!(q.title, "Install unsigned code?", "a question about the unknown code, not {}", q.title),
             other => panic!("unknown-source code is a question, not {other:?}"),
         }
         // No code listed at all: still a question, not a panic.
-        assert!(matches!(install_ended(&json!({"state": "failed", "error": "unknown source"}), &ctx), Ended::Code(_)));
+        assert!(matches!(install_ended(&json!({"state": "failed", "reason": "unknown-source", "error": "unknown source"}), &ctx), Ended::Code(_)));
+        // The words alone pick nothing: an app named after them is still only a failure without the reason.
+        let state = json!({"state": "failed", "error": "the app unknown source 1.0 waits for you to confirm what it may do; unknown source", "installed": {"code": [{"kind": "app", "id": "com.example.unknown", "name": "unknown source", "version": "1.0", "status": "trusted", "permissions": ["play"], "granted": null}]}});
+        assert!(matches!(install_ended(&state, &ctx), Ended::Failed(_)));
     }
 
     #[test]
