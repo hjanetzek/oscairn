@@ -42,8 +42,8 @@ pub(super) struct Model {
     momentary: Vec<String>,
     poly_aftertouch: bool,
     controls: bool,
-    nodes: BTreeMap<u32, (String, Hosted)>,
-    disabled: BTreeSet<u32>,
+    pub(super) nodes: BTreeMap<u32, (String, Hosted)>,
+    pub(super) disabled: BTreeSet<u32>,
     off_modes: BTreeMap<u32, OffMode>,
 }
 
@@ -56,6 +56,7 @@ pub(super) struct ParameterChange {
 }
 
 /// One step: a model step (before and after), or a parameter step, or several values of one request.
+#[derive(Clone)]
 pub(super) struct Step {
     label: String,
     key: String, // the one thing it changed, for merging; empty when several
@@ -67,7 +68,7 @@ pub(super) struct Step {
     from: f64,
     to: f64,
     changes: Vec<ParameterChange>, // undone last to first
-    serial: u64,                   // the state it leaves (Session::state)
+    pub(super) serial: u64,        // the state it leaves (Session::state)
 }
 
 impl Step {
@@ -212,8 +213,10 @@ impl Session {
     }
 
     /// Session::unsaved: whether what is there now is not what was last saved.
-    // shortcut: no audition yet, whose own history it would read.
     pub fn unsaved(&self) -> bool {
+        if let Some(a) = &self.audition {
+            return a.unsaved(); // an audition is no edit
+        }
         self.state() != self.saved
     }
 
@@ -373,7 +376,7 @@ impl Session {
     }
 
     /// Session::apply: the change from one model to the other, onto now, committed; the model after it the baseline.
-    fn apply(&mut self, from: &Model, to: &Model) -> Result<(), String> {
+    pub(super) fn apply(&mut self, from: &Model, to: &Model) -> Result<(), String> {
         self.quiet += 1;
         let result = self.apply_quietly(from, to);
         self.quiet -= 1;

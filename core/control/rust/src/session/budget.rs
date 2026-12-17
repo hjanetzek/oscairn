@@ -726,7 +726,12 @@ impl Session {
                 n = n.saturating_add(self.node_cost(node, "", 0).memory);
             }
         }
-        // shortcut: no prepared next Performance in Rust yet.
+        if let Some(p) = &self.performance.prepared {
+            if !self.performance.prepared_opportunistic {
+                n = n.saturating_add(p.estimated_memory);
+            }
+        }
+        // shortcut: in-process prepared hosts count estimated_memory, not worker RSS.
         n.saturating_add(self.recording.recorder.committed_bytes())
     }
 
@@ -735,21 +740,51 @@ impl Session {
         if !self.memory_classes() {
             return;
         }
-        // shortcut: in-process warm instances report 0 resident bytes and prepared/preparedMore are not yet ported.
         let used = self.reserved_memory(false).saturating_add(self.budget.budget.margin).saturating_add(self.committed_memory());
         let room = self.budget.budget.device.saturating_sub(used);
-        if self.warm_memory() > room {
+        let opp = |s: &Self| {
+            let mut total = s.warm_memory();
+            if let Some(p) = &s.performance.prepared {
+                if s.performance.prepared_opportunistic {
+                    total = total.saturating_add(p.estimated_memory);
+                }
+            }
+            for p in &s.performance.prepared_more {
+                total = total.saturating_add(p.estimated_memory);
+            }
+            total
+        };
+        if opp(self) > room {
             self.performance.warm.clear();
+        }
+        while opp(self) > room {
+            if self.performance.prepared_more.pop().is_none() {
+                break;
+            }
+        }
+        if opp(self) > room && self.performance.prepared_opportunistic {
+            self.performance.prepared = None;
+            self.performance.prepared_opportunistic = false;
         }
     }
 
     /// `Session::memoryPressure`: drops opportunistic data when the OS reports memory pressure.
     pub fn memory_pressure(&mut self) -> bool {
+        let mut dropped = false;
         if !self.performance.warm.is_empty() {
             self.performance.warm.clear();
-            return true;
+            dropped = true;
         }
-        false
+        if !self.performance.prepared_more.is_empty() {
+            self.performance.prepared_more.clear();
+            dropped = true;
+        }
+        if self.performance.prepared_opportunistic && self.performance.prepared.is_some() {
+            self.performance.prepared = None;
+            self.performance.prepared_opportunistic = false;
+            dropped = true;
+        }
+        dropped
     }
 
     /// `Session::setAlwaysAvailable`.
@@ -971,8 +1006,8 @@ impl Session {
             shell: self.budget.shell,
             running: self.budget.running.clone(),
             always_available: self.budget.always_available.clone(),
-            next_prepared: false,
-            next_committed: false,
+            next_prepared: self.performance.prepared.is_some(),
+            next_committed: self.performance.prepared.is_some() && !self.performance.prepared_opportunistic,
         }
     }
 
