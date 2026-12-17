@@ -111,6 +111,7 @@ impl Queue {
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) == QUEUE_CAPACITY {
             return false;
         }
+        crate::tsan::acquire(&self.tail);
         unsafe {
             let packet = &mut (*self.packets.get())[(head % QUEUE_CAPACITY) as usize];
             packet.size = size;
@@ -118,6 +119,7 @@ impl Queue {
                 std::ptr::copy_nonoverlapping(data.cast::<u8>(), packet.data.as_mut_ptr(), size as usize);
             }
         }
+        crate::tsan::release(&self.head);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
@@ -127,6 +129,7 @@ impl Queue {
         if tail == self.head.load(Ordering::Acquire) {
             return false;
         }
+        crate::tsan::acquire(&self.head);
         unsafe {
             let source = &(*self.packets.get())[(tail % QUEUE_CAPACITY) as usize];
             packet.size = source.size;
@@ -134,12 +137,15 @@ impl Queue {
                 std::ptr::copy_nonoverlapping(source.data.as_ptr(), packet.data.as_mut_ptr(), packet.size as usize);
             }
         }
+        crate::tsan::release(&self.tail);
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
     fn available(&self) -> u32 {
-        self.head.load(Ordering::Acquire).wrapping_sub(self.tail.load(Ordering::Relaxed))
+        let head = self.head.load(Ordering::Acquire);
+        crate::tsan::acquire(&self.head);
+        head.wrapping_sub(self.tail.load(Ordering::Relaxed))
     }
 }
 
@@ -158,6 +164,7 @@ impl Semaphore {
     }
 
     fn release(&self) {
+        crate::tsan::release(&self.count);
         self.count.fetch_add(1, Ordering::Release);
         if let Some(waiter) = unsafe { &*self.waiter.get() } {
             waiter.unpark();
@@ -170,6 +177,7 @@ impl Semaphore {
             if count == 0 {
                 thread::park();
             } else if self.count.compare_exchange_weak(count, count - 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                crate::tsan::acquire(&self.count);
                 return;
             }
         }
@@ -268,6 +276,7 @@ impl Worker {
         }
         // Rendering is quiescent. Drain every accepted request before joining.
         if let Some(thread) = unsafe { (*inner.thread.get()).take() } {
+            crate::tsan::release(&inner.stopping);
             inner.stopping.store(true, Ordering::Release);
             self.semaphore.release();
             let _ = thread.join();
@@ -424,6 +433,7 @@ unsafe fn run(pointer: *mut c_void) {
         if requests.pop(&mut packet) {
             this.work(packet.size, packet.as_ptr());
         } else if inner.stopping.load(Ordering::Acquire) {
+            crate::tsan::acquire(&inner.stopping);
             break;
         }
     }
