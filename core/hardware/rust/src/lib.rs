@@ -8,6 +8,12 @@
 //! carry their deadline, epoch and cancellation generation, and reach the device a lead time ahead. Nothing here
 //! allocates, locks or waits: every call may be made on the audio thread.
 
+/// A profile's hardware section (core/hardware/src/capabilities.cpp), read into capability records.
+pub mod capabilities;
+
+/// The hardware service (core/hardware/src/service.cpp): discovery, reservations, jobs and failures.
+pub mod service;
+
 /// A device clock for tests: its ticks at an audio sample, nominal rate scaled by its drift, plus an offset, and from
 /// `jump_at` on a jump (a device's clock reset or stepped).
 #[derive(Clone, Copy, Debug)]
