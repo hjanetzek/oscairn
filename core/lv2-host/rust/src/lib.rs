@@ -12,6 +12,7 @@
 
 pub mod clap;
 pub mod events;
+pub mod ffi;
 pub mod host;
 pub mod lilv;
 pub mod load;
@@ -25,6 +26,37 @@ pub mod worker;
 
 pub use host::Host;
 pub use load::load_lv2_plugin;
+
+/// ThreadSanitizer sees only instrumented C/C++ code, not Rust's atomics or Linux futex `Mutex`.
+/// Notify it of cross-thread release/acquire handovers in `OSCAIRN_TSAN=1` builds (matching
+/// `clap-host/rust/src/host.rs` and `engine/rust/src/worker/mod.rs`).
+pub(crate) mod tsan {
+    #[cfg(oscairn_tsan)]
+    extern "C" {
+        fn __tsan_acquire(addr: *mut std::ffi::c_void);
+        fn __tsan_release(addr: *mut std::ffi::c_void);
+    }
+
+    #[inline(always)]
+    pub fn acquire<T>(word: &T) {
+        #[cfg(oscairn_tsan)]
+        // SAFETY: ThreadSanitizer's runtime is linked into the test/host binary and only records `word`.
+        unsafe {
+            __tsan_acquire((word as *const T).cast_mut().cast());
+        }
+        let _ = word;
+    }
+
+    #[inline(always)]
+    pub fn release<T>(word: &T) {
+        #[cfg(oscairn_tsan)]
+        // SAFETY: as `acquire`.
+        unsafe {
+            __tsan_release((word as *const T).cast_mut().cast());
+        }
+        let _ = word;
+    }
+}
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -56,18 +88,21 @@ impl Urids {
     fn map(&self, uri: &[u8]) -> u32 {
         // A poisoned lock is recovered, as the C++ has no poisoning: the map is still usable.
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&id) = state.names.get(uri) {
-            return id;
-        }
-        // The C++ stops at `numeric_limits<LV2_URID>::max()`; ids grow by one, so `>=` is the same.
-        if state.ids.len() >= u32::MAX as usize {
-            return 0;
-        }
-        let id = state.ids.len() as u32 + 1;
-        // A URI from a plugin is a C string, so it holds no interior NUL: `CString::new` cannot fail.
-        let owned = CString::new(uri).unwrap_or_default();
-        state.names.insert(uri.into(), id);
-        state.ids.push(owned);
+        tsan::acquire(&self.state);
+        let id = if let Some(&id) = state.names.get(uri) {
+            id
+        } else if state.ids.len() >= u32::MAX as usize {
+            // The C++ stops at `numeric_limits<LV2_URID>::max()`; ids grow by one, so `>=` is the same.
+            0
+        } else {
+            let id = state.ids.len() as u32 + 1;
+            // A URI from a plugin is a C string, so it holds no interior NUL: `CString::new` cannot fail.
+            let owned = CString::new(uri).unwrap_or_default();
+            state.names.insert(uri.into(), id);
+            state.ids.push(owned);
+            id
+        };
+        tsan::release(&self.state);
         id
     }
 
@@ -79,11 +114,14 @@ impl Urids {
     /// The string for `id`, or a null pointer for 0 or an unknown ID. The address is stable.
     fn unmap(&self, id: u32) -> *const c_char {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if id != 0 && (id as usize) <= state.ids.len() {
+        tsan::acquire(&self.state);
+        let ptr = if id != 0 && (id as usize) <= state.ids.len() {
             state.ids[id as usize - 1].as_ptr()
         } else {
             std::ptr::null()
-        }
+        };
+        tsan::release(&self.state);
+        ptr
     }
 }
 

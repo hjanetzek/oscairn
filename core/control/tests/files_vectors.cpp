@@ -212,6 +212,8 @@ namespace
 
     fs::path scratch;
     fs::path folder; // the vectors'
+    struct ScratchPrefix { std::string text; bool escaped; };
+    std::vector<ScratchPrefix> scratchPrefixes;
 
     std::string slurp(const fs::path& f) { std::ifstream in(f, std::ios::binary); std::ostringstream s; s << in.rdbuf(); return s.str(); }
     void put(const fs::path& f, const std::string& text) { fs::create_directories(f.parent_path()); std::ofstream(f, std::ios::binary) << text; }
@@ -233,18 +235,99 @@ namespace
         for(unsigned char c : s) { out += digits[c >> 4]; out += digits[c & 15]; }
         return out;
     }
+    // A scratch path as the machine writes it, as a JSON string escapes it (backslashes doubled), with forward
+    // slashes, and with or without Windows' \\?\ prefix; longer forms first so a prefixed path wins over its
+    // bare form. Windows resolves short temp names (RUNNER~1) in a canonical path, so both are given.
+    std::vector<ScratchPrefix> pathPrefixes(const std::vector<std::string>& bases)
+    {
+        std::vector<ScratchPrefix> out;
+        auto add = [&](std::string p, bool escaped) {
+            if(p.empty()) return;
+            if(std::any_of(out.begin(), out.end(), [&](const ScratchPrefix& x) { return x.text == p && x.escaped == escaped; })) return;
+            out.push_back({std::move(p), escaped});
+        };
+        auto addBase = [&](const std::string& b) {
+            std::vector<std::string> forms{b};
+            if(b.rfind("\\\\?\\UNC\\", 0) == 0) forms.push_back("\\\\" + b.substr(8));
+            else if(b.rfind("\\\\?\\", 0) == 0) forms.push_back(b.substr(4));
+            else if(b.size() >= 3 && ((b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= 'a' && b[0] <= 'z')) && b[1] == ':' && (b[2] == '\\' || b[2] == '/'))
+                forms.push_back("\\\\?\\" + b);
+            for(const auto& f : forms)
+            {
+                std::string escaped, slash = f;
+                for(char c : f) { if(c == '\\') escaped += "\\\\"; else escaped += c; }
+                for(char& c : slash) if(c == '\\') c = '/';
+                add(f, false);
+                if(escaped != f) add(escaped, true);
+                add(slash, false);
+            }
+        };
+        for(const auto& b : bases) addBase(b);
+        std::sort(out.begin(), out.end(), [](const ScratchPrefix& a, const ScratchPrefix& b) { return a.text.size() > b.text.size(); });
+        return out;
+    }
+    // After <dir>, a Windows path's separators become forward slashes: in a JSON string they are escaped as \\,
+    // elsewhere as single backslashes. The path ends at its closing quote (JSON), newline, or | (folders list).
+    void normalizePathSuffix(std::string& text, size_t at, bool escaped)
+    {
+        size_t end = at;
+        if(escaped)
+        {
+            while(end < text.size() && text[end] != '\n' && text[end] != '"') ++end;
+            std::string fixed;
+            fixed.reserve(end - at);
+            for(size_t i = at; i < end; ++i)
+            {
+                if(text[i] == '\\' && i + 1 < end && text[i + 1] == '\\') { fixed += '/'; ++i; }
+                else fixed += text[i];
+            }
+            text.replace(at, end - at, fixed);
+        }
+        else
+        {
+            while(end < text.size() && text[end] != '\n' && text[end] != '|' && text[end] != '"') ++end;
+            for(size_t i = at; i < end; ++i) if(text[i] == '\\') text[i] = '/';
+        }
+    }
+    std::string placelessText(std::string text, const std::vector<ScratchPrefix>& prefixes, bool windows)
+    {
+        for(const auto& prefix : prefixes)
+            for(size_t from = 0, at; (at = text.find(prefix.text, from)) != std::string::npos; from = at + 5)
+            {
+                text.replace(at, prefix.text.size(), "<dir>");
+                if(windows) normalizePathSuffix(text, at + 5, prefix.escaped);
+            }
+        return text;
+    }
     // The scratch folder's path is the machine's: written as <dir>, with forward slashes.
     std::string placeless(std::string text)
     {
-        auto dir = scratch.string();
-        for(size_t at; (at = text.find(dir)) != std::string::npos;)
-        {
-            text.replace(at, dir.size(), "<dir>");
 #ifdef _WIN32
-            for(size_t i = at; i < text.size() && text[i] != '\n'; ++i) if(text[i] == '\\') text[i] = '/';
+        return placelessText(std::move(text), scratchPrefixes, true);
+#else
+        return placelessText(std::move(text), scratchPrefixes, false);
 #endif
-        }
-        return text;
+    }
+    // Windows paths in the vectors' output: raw, JSON-escaped, canonical (long) and \\?\-prefixed, run on every host.
+    void checkPlaceless()
+    {
+        const std::string shortDir = R"(C:\Users\RUNNER~1\AppData\Local\Temp\oscairn-files-vectors-1)";
+        const std::string longDir = R"(C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1)";
+        const auto prefixes = pathPrefixes({shortDir, longDir});
+        auto escaped = [](const std::string& s) { std::string o; for(char c : s) { if(c == '\\') o += "\\\\"; else o += c; } return o; };
+        auto check = [&](const std::string& text, const std::string& want, bool windows) {
+            const auto got = placelessText(text, prefixes, windows);
+            if(got != want) throw std::logic_error("placeless got [" + got + "], wanted [" + want + "]");
+        };
+        check("error: no info block in " + shortDir + "\\File.oscairn\\performance.json\n", "error: no info block in <dir>/File.oscairn/performance.json\n", true);
+        check("{\"path\":\"" + escaped(shortDir) + "\\\\Home\\\\Libraries\\\\org.example.new\\\\Performances\\\\Organ.oscairn\",\"name\":\"Organ newer\"}",
+              "{\"path\":\"<dir>/Home/Libraries/org.example.new/Performances/Organ.oscairn\",\"name\":\"Organ newer\"}", true);
+        check("{\"path\":\"" + escaped(longDir) + "\\\\Home\\\\Performances\\\\Bass.oscairn\"}", "{\"path\":\"<dir>/Home/Performances/Bass.oscairn\"}", true);
+        check(R"(\\?\C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1\Home\Performances\Bass.oscairn)", "<dir>/Home/Performances/Bass.oscairn", true);
+        check("folders: " + shortDir + "\\Home|" + longDir + "\\Other\n", "folders: <dir>/Home|<dir>/Other\n", true);
+        const auto unix = pathPrefixes({"/tmp/oscairn-files-vectors-1"});
+        const auto got = placelessText("/tmp/oscairn-files-vectors-1/Home\\name\n", unix, false);
+        if(got != "<dir>/Home\\name\n") throw std::logic_error("placeless changed a Unix backslash: [" + got + "]");
     }
 
     // ---- the library: library.cpp's Library over a data folder a case builds, driven by steps
@@ -1122,10 +1205,6 @@ namespace
         }
         library.reset();
         forgetDeclaredTypes();
-        // The data folder as the system names it (a canonical path, macOS's /private/var) is <dir> too.
-        std::error_code e;
-        const auto real = fs::canonical(scratch, e).string();
-        for(size_t p; !e && real != scratch.string() && (p = out.find(real)) != std::string::npos;) out.replace(p, real.size(), scratch.string());
         return placeless(out);
     }
 
@@ -2267,10 +2346,17 @@ int main(int argc, char** argv)
     if(argc != 2 && !record) { std::fprintf(stderr, "usage: %s [--record] <vectors folder>\n", argv[0]); return 2; }
     const fs::path file = fs::path(argv[argc - 1]) / "files.txt";
     folder = fs::path(argv[argc - 1]);
-    try { loadLayoutParams(); }
+    try { loadLayoutParams(); checkPlaceless(); }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     scratch = fs::temp_directory_path() / ("oscairn-files-vectors-" + std::to_string(std::random_device{}()));
     fs::create_directories(scratch);
+    {
+        std::vector<std::string> bases{scratch.string()};
+        std::error_code e;
+        const auto real = fs::canonical(scratch, e).string();
+        if(!e && real != bases.front()) bases.push_back(real);
+        scratchPrefixes = pathPrefixes(bases);
+    }
     std::string all;
     try { for(const auto& c : cases()) all += line(c); }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); fs::remove_all(scratch); return 1; }

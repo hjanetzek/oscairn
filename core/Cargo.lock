@@ -371,12 +371,17 @@ dependencies = [
  "clap-sys",
  "oscairn-clap-host",
  "oscairn-clap-sys",
+ "oscairn-lv2-urids",
  "oscairn-package",
  "serde_json",
 ]
 
 [[package]]
 name = "oscairn-layout"
+version = "0.1.0"
+
+[[package]]
+name = "oscairn-lv2-urids"
 version = "0.1.0"
 
 [[package]]

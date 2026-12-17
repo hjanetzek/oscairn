@@ -16,9 +16,11 @@ use std::collections::BTreeMap;
 
 mod assets;
 mod assignments;
+mod budget;
 mod controllers;
 mod controls;
 mod library;
+mod packages_read;
 mod recording;
 mod repositories;
 mod scenes;
@@ -746,6 +748,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.reload_performance().map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"reloaded":true}"#.to_owned())
         }
+        "library.save" => packages_read::library_save(session, p),
+        "library.load" => packages_read::library_load(session, p),
+        "packages.installed" => packages_read::installed(session, p),
+        "packages.removal" => packages_read::removal(session, p),
+        "packages.preinstalled" => packages_read::preinstalled(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
@@ -867,6 +874,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
             repositories::mutate(session, method, p)
+        }
+        "budget.set" | "budget.forget" | "budget.estimate" | "memory.alwaysAvailable" | "memory.launch" | "memory.reserve" | "memory.unreserve"
+        | "memory.lock" | "memory.unlock" | "memory.letGo" | "memory.shell" | "memory.closed" | "memory.state" | "memory.release" => {
+            budget::call(session, "", method, p)
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
