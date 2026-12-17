@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod assets;
 mod assignments;
+mod budget;
 mod controller_input;
 mod controls;
 mod library;
@@ -36,6 +37,7 @@ mod trust;
 mod undo;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
+pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, Budget, Cost, Estimate, MemoryState, Released};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
     bank_kind, navigation_key, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Navigation,
@@ -437,6 +439,7 @@ pub struct Session {
     trust: trust::State,
     library: Option<crate::files::library::Library>,
     repositories: repositories::State,
+    budget: budget::State,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -642,6 +645,7 @@ impl Session {
             trust: trust::State::default(),
             library: None,
             repositories: repositories::State::default(),
+            budget: budget::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
@@ -1030,6 +1034,7 @@ impl Session {
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
+        self.tend_residents();
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
@@ -1086,6 +1091,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        self.measure();
         Ok(())
     }
 
