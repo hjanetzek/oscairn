@@ -79,7 +79,7 @@ impl Default for Archive {
     }
 }
 
-fn refuse(why: impl AsRef<str>) -> String {
+pub(super) fn refuse(why: impl AsRef<str>) -> String {
     format!("refused: {}", why.as_ref())
 }
 
@@ -106,7 +106,7 @@ fn delete_app_data(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn format_package4_error(err: oscairn_package::Error) -> String {
+pub(super) fn format_package4_error(err: oscairn_package::Error) -> String {
     let text = err.to_string();
     if text.starts_with("not a usable") {
         text
@@ -115,7 +115,7 @@ fn format_package4_error(err: oscairn_package::Error) -> String {
     }
 }
 
-fn looks_like_zip(path: &Path) -> bool {
+pub(super) fn looks_like_zip(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else { return false };
     let mut magic = [0u8; 4];
     if f.read_exact(&mut magic).is_err() {
@@ -124,15 +124,15 @@ fn looks_like_zip(path: &Path) -> bool {
     matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
 }
 
-struct OpenedPackage4 {
-    manifest: Manifest,
-    signature: Option<Signature>,
-    here: Vec<bool>,
+pub(super) struct OpenedPackage4 {
+    pub(super) manifest: Manifest,
+    pub(super) signature: Option<Signature>,
+    pub(super) here: Vec<bool>,
 }
 
 /// `openPackage4` (`package4.cpp`): open a format 4 `.olib` or package folder and verify its
 /// manifest and optional signature, returning `Ok(None)` when `path` is not a format 4 container.
-fn open_package4(path: &Path) -> Result<Option<OpenedPackage4>, String> {
+pub(super) fn open_package4(path: &Path) -> Result<Option<OpenedPackage4>, String> {
     let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
     if is_dir && !fs::metadata(path.join("blobs")).is_ok_and(|m| m.is_dir()) {
         return Ok(None);
@@ -163,7 +163,7 @@ fn open_package4(path: &Path) -> Result<Option<OpenedPackage4>, String> {
 
 impl Session {
     /// `Session::judge` (`trust.cpp`): revoked wins, then trusted for `kind`'s scope, else unknown or unsigned.
-    fn judge(&self, kind: &str, signatures: &[Signature]) -> Result<Signer, String> {
+    pub(super) fn judge(&self, kind: &str, signatures: &[Signature]) -> Result<Signer, String> {
         let mut out = Signer {
             kind: kind.to_owned(),
             status: if signatures.is_empty() { "unsigned" } else { "unknown" }.to_owned(),

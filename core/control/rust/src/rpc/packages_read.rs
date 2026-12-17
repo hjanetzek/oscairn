@@ -7,7 +7,7 @@ use crate::files::packages::Withdrawal;
 use crate::json::{quote, Value};
 use crate::session::{PackagePart, PackagePartInfo, Session};
 
-fn withdrawn_json(w: &Withdrawal) -> String {
+pub(super) fn withdrawn_json(w: &Withdrawal) -> String {
     if w.reason.is_empty() {
         "null".to_owned()
     } else {

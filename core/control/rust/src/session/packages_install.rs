@@ -1,0 +1,2537 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Slice 7a of RFC 0049 stage 4 section 6: `library.install`, `packages.list`, `packages.job`,
+//! and shared format 4 install helpers (`install_parts`, `record_parts`, `held_listings`,
+//! `verified_held_builds`, `store_build`, `confirm_apps`).
+//!
+//! Matches `core/control/src/performance.cpp`, `core/control/src/package4.cpp`, and
+//! `core/control/src/packages.cpp`.
+
+use super::packages_read::{
+    app_folder, app_versions, asset_library_root, asset_library_version, bad, make_tree_writable, open_library, present, read_bounded, read_recorded,
+    recorded_file, remove_app, same_version, settle_apps, store_folder, stored_builds, stored_plugin, write_recorded, InstalledPackage, PackagePartInfo,
+    PluginKey, Recorded, RECORDED_MUTEX,
+};
+use super::packages_uninstall::{format_package4_error, looks_like_zip, open_package4, refuse, OpenedPackage4, Signer};
+use super::Session;
+use crate::files::info::{self, Origin};
+use crate::files::item_types::{self, ItemType};
+use crate::files::library::{remove_stale_staging, staging_folder};
+use crate::files::packages::{self, Lists, Withdrawal};
+use crate::files::repository::{self, Seen};
+use crate::files::setlist;
+use crate::files::signing::{self, read_signatures, write_signatures};
+use crate::files::{data_home, write_atomically, write_atomically_bytes};
+use crate::json::{self, quote, Value};
+use oscairn_package::container::Container;
+use oscairn_package::manifest::{Item, Kind, Part};
+use oscairn_package::read::{self as pkg_read, Package as Package4, PartState, Selection, SkipPart};
+use oscairn_package::rules::{plain_id, platform};
+use oscairn_package::signing::{item_message, key_id, verify, Signature};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const OSCAIRN_VERSION: &str = match option_env!("OSCAIRN_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const APP_PERMISSIONS: [&str; 10] = ["play", "edit", "library", "system", "controls", "midi", "audio", "background", "network", "files"];
+
+/// `Control::AppConsent` (#710): what the person confirmed for one app in the install prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppConsent {
+    pub version: String,
+    pub key: String,
+    pub permissions: Vec<String>,
+}
+
+/// `Control::CodeRefused` (#719): refusal carrying a structured `reason` and judged signers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeRefused {
+    pub reason: String,
+    pub message: String,
+    pub code: Vec<Signer>,
+}
+
+/// Failure returned by `library.install` / `install_parts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    CodeRefused(CodeRefused),
+    Invalid(String),
+    Failed(String),
+}
+
+impl From<String> for InstallError {
+    fn from(message: String) -> Self {
+        InstallError::Failed(message)
+    }
+}
+
+/// `Control::Installed`: outcome of installing an archive or package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub added: u32,
+    pub skipped: u32,
+    pub other_build: bool,
+    pub notes: Vec<String>,
+    pub code: Vec<Signer>,
+    pub dependencies: Vec<(String, String)>,
+}
+
+/// One version of a repository package in `packages.job` (`Control::PackageVersion`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageVersion {
+    pub version: String,
+    pub channel: String,
+    pub yanked: String,
+    pub incompatible: String,
+    pub sha256: String,
+    pub size: u64,
+    pub installed: u64,
+    pub types: BTreeMap<String, u64>,
+    pub dependencies: Vec<(String, String)>,
+    pub withdrawn: Withdrawal,
+    pub parts: Vec<PackagePartInfo>,
+    pub exports: Vec<(String, String)>,
+}
+
+/// One package listed by a repository in `packages.job` (`Control::RepositoryPackage`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepositoryPackage {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub license: String,
+    pub publisher: String,
+    pub publisher_key: String,
+    pub tags: Vec<String>,
+    pub versions: Vec<PackageVersion>,
+}
+
+/// `Control::PackageJob`: state of an async repository list/install job.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageJob {
+    pub id: u64,
+    pub state: String,
+    pub error: String,
+    pub reason: String,
+    pub repository: String,
+    pub name: String,
+    pub claimed_name: String,
+    pub root_key: String,
+    pub serial: u64,
+    pub packages: Vec<RepositoryPackage>,
+    pub package: String,
+    pub version: String,
+    pub installed: Installed,
+}
+
+/// Failure starting a package job (`packages.list`, and in slice 7b `packages.install` / `addPart`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageJobError {
+    Invalid(String),
+    Busy(String),
+    Failed(String),
+}
+
+struct PackageWork {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    job: Arc<Mutex<PackageJob>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for PackageWork {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// State held on `Session` for app install consent and the single active package job.
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) app_consent: BTreeMap<String, AppConsent>,
+    package_jobs: u64,
+    package_work: Option<PackageWork>,
+    preinstall_folder: PathBuf,
+}
+
+/// `AppRecord` (`performance.cpp`): `Apps/<id>@<version>/installed.json`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(super) struct AppRecord {
+    pub(super) read: bool,
+    pub(super) listing: String,
+    pub(super) name: String,
+    pub(super) key: String,
+    pub(super) status: String,
+    pub(super) installed: u64,
+    pub(super) confirmed: u64,
+    pub(super) permissions: Vec<String>,
+}
+
+fn json_text(v: Option<&Value>) -> Result<String, String> {
+    match v {
+        Some(Value::String(s)) if s.len() <= 4096 && !s.contains('\0') => Ok(s.clone()),
+        Some(Value::String(_)) => Err(bad("invalid string")),
+        _ => Err(bad("expected string")),
+    }
+}
+
+fn json_field<'a>(v: Option<&'a Value>, key: &str) -> Result<&'a Value, String> {
+    match v {
+        Some(Value::Object(_)) => v.and_then(|o| o.member(key)).ok_or_else(|| bad(format!("missing field {key}"))),
+        _ => Err(bad("expected object")),
+    }
+}
+
+fn json_array(v: Option<&Value>, limit: usize) -> Result<&[Value], String> {
+    match v {
+        Some(Value::Array(a)) if a.len() <= limit => Ok(a),
+        Some(Value::Array(_)) => Err(bad("too many entries")),
+        _ => Err(bad("expected array")),
+    }
+}
+
+fn json_number(v: Option<&Value>) -> Result<f64, String> {
+    match v {
+        Some(Value::Number(s)) => {
+            let n: f64 = s.parse().map_err(|_| bad("invalid number"))?;
+            if !n.is_finite() {
+                return Err(bad("invalid number"));
+            }
+            Ok(n)
+        }
+        _ => Err(bad("expected number")),
+    }
+}
+
+pub(super) fn app_record(id: &str, version: &str) -> AppRecord {
+    let parse = || -> Result<AppRecord, String> {
+        let bytes = read_bounded(&app_folder(id, version)?.join("installed.json"), 64 * 1024)?;
+        let doc = json::parse(&bytes).ok_or_else(|| "invalid JSON".to_owned())?;
+        let listing = json_text(Some(json_field(Some(&doc), "listing")?))?;
+        let name = json_text(Some(json_field(Some(&doc), "name")?))?;
+        let installed = json_number(Some(json_field(Some(&doc), "installed")?))? as u64;
+        let key = json_text(Some(json_field(Some(&doc), "key")?))?;
+        let mut status = String::new();
+        if let Some(s) = doc.member("status") {
+            let v = json_text(Some(s))?;
+            if matches!(v.as_str(), "trusted" | "unknown" | "unsigned") {
+                status = v;
+            }
+        }
+        let mut permissions = Vec::new();
+        for k in json_array(Some(json_field(Some(&doc), "permissions")?), 64)? {
+            permissions.push(json_text(Some(k))?);
+        }
+        let confirmed = if let Some(c) = doc.member("confirmed") { json_number(Some(c))? as u64 } else { 0 };
+        Ok(AppRecord { read: true, listing, name, key, status, installed, confirmed, permissions })
+    };
+    parse().unwrap_or_default()
+}
+
+fn owner_file(id: &str) -> Result<PathBuf, String> {
+    Ok(data_home()?.join("AppOwners").join(id.to_ascii_lowercase()))
+}
+
+fn data_owner(id: &str) -> Result<(Option<(String, String)>, bool), String> {
+    let file = owner_file(id)?;
+    if !file.exists() {
+        return Ok((None, true));
+    }
+    let Ok(text) = fs::read_to_string(&file) else { return Ok((None, false)) };
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let (Some(who), Some(key)) = (lines.next(), lines.next()) else {
+        return Ok((None, false));
+    };
+    Ok((Some((who.to_owned(), key.to_owned())), true))
+}
+
+fn device_name(id: &str) -> bool {
+    const NAMES: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6",
+        "lpt7", "lpt8", "lpt9",
+    ];
+    let head = id.split('.').next().unwrap_or(id).to_ascii_lowercase();
+    NAMES.contains(&head.as_str())
+}
+
+fn app_case_twin(id: &str) -> Result<String, String> {
+    let home = data_home()?;
+    for folder in ["Apps", "AppData"] {
+        let Ok(dir) = fs::read_dir(home.join(folder)) else { continue };
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let other = name.rsplit_once('@').map_or(name.as_str(), |(head, _)| head);
+            if other != id && other.eq_ignore_ascii_case(id) {
+                return Ok(other.to_owned());
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+#[cfg(unix)]
+fn set_path_writable(path: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        perms.set_mode(if writable { mode | 0o200 } else { mode & !0o222 });
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_path_writable(path: &Path, writable: bool) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mut perms = meta.permissions();
+        perms.set_readonly(!writable);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+/// `appWritable(root, writable)`: never follows symlinks.
+fn app_writable(root: &Path, writable: bool) {
+    if writable {
+        make_tree_writable(root);
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(root) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mut dirs = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                if m.is_dir() {
+                    dirs.push(p.clone());
+                    stack.push(p);
+                } else {
+                    set_path_writable(&p, false);
+                }
+            }
+        }
+        for d in dirs.into_iter().rev() {
+            set_path_writable(&d, false);
+        }
+    }
+    set_path_writable(root, false);
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &Path) {}
+
+fn copy_recursive(from: &Path, to: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    if meta.is_dir() {
+        fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+        for entry in fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
+            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        fs::copy(from, to).map_err(|e| format!("{}: {e}", to.display()))?;
+    } else if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(from).map_err(|e| format!("{}: {e}", from.display()))?;
+            std::os::unix::fs::symlink(target, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// `moveInto` (`performance.cpp`): rename where possible, otherwise copy recursively.
+fn move_into(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_recursive(from, to)
+}
+
+fn is_hidden_rel(rel: &Path) -> bool {
+    rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+}
+
+fn generic_rel(rel: &Path) -> String {
+    rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+}
+
+/// `bundleDigest` (`package.cpp:212`): SHA-256 of a regular file, or sorted `<path>\n<sha256>\n` lines.
+pub(super) fn bundle_digest(build: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(build).map_err(|e| format!("{}: {e}", build.display()))?;
+    if meta.is_file() {
+        return info::sha256_file(build);
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![build.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = entry.path();
+            let m = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if m.file_type().is_symlink() {
+                return Err(format!("a link in a plugin build: {}", path.display()));
+            }
+            if m.is_dir() {
+                stack.push(path);
+            } else if m.is_file() {
+                let rel = path.strip_prefix(build).map_err(|e| e.to_string())?;
+                if !is_hidden_rel(rel) {
+                    files.push(generic_rel(rel));
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut lines = String::new();
+    for f in files {
+        let sha = info::sha256_file(&build.join(&f))?;
+        lines.push_str(&f);
+        lines.push('\n');
+        lines.push_str(&sha);
+        lines.push('\n');
+    }
+    Ok(oscairn_package::sha256(lines.as_bytes()))
+}
+
+#[derive(Clone, Debug, Default)]
+struct PluginIdentity {
+    format: String,
+    id: String,
+    version: String,
+    name: String,
+    license: String,
+    opens_state_from: String,
+    sound_changes: String,
+    claim_key: String,
+    kept: bool,
+}
+
+fn read_plugin_identity(folder: &Path) -> PluginIdentity {
+    let parse = || -> Result<PluginIdentity, String> {
+        let bytes = read_bounded(&folder.join("plugin.json"), 64 * 1024)?;
+        let doc = json::parse(&bytes).ok_or_else(|| "invalid JSON".to_owned())?;
+        let mut p = PluginIdentity {
+            format: json_text(Some(json_field(Some(&doc), "format")?))?,
+            id: json_text(Some(json_field(Some(&doc), "id")?))?,
+            version: json_text(Some(json_field(Some(&doc), "version")?))?,
+            name: json_text(Some(json_field(Some(&doc), "name")?))?,
+            license: json_text(Some(json_field(Some(&doc), "license")?))?,
+            ..PluginIdentity::default()
+        };
+        if let Some(Value::String(_)) = doc.member("opensStateFrom") {
+            p.opens_state_from = json_text(doc.member("opensStateFrom"))?;
+            p.claim_key = json_text(Some(json_field(Some(&doc), "claimKey")?))?;
+            if let Some(Value::String(_)) = doc.member("soundChanges") {
+                p.sound_changes = json_text(doc.member("soundChanges"))?;
+            }
+        }
+        p.kept = matches!(doc.member("kept"), Some(Value::Bool(true)));
+        Ok(p)
+    };
+    parse().unwrap_or_default()
+}
+
+fn write_plugin_identity(folder: &Path, p: &PluginIdentity) -> Result<(), String> {
+    let claim = if p.opens_state_from.is_empty() {
+        String::new()
+    } else {
+        let changes = if p.sound_changes.is_empty() {
+            String::new()
+        } else {
+            format!(r#","soundChanges":{}"#, quote(&p.sound_changes))
+        };
+        format!(r#","opensStateFrom":{}{changes},"claimKey":{}"#, quote(&p.opens_state_from), quote(&p.claim_key))
+    };
+    let kept = if p.kept { r#","kept":true"# } else { "" };
+    let text = format!(
+        r#"{{"format":{},"id":{},"version":{},"name":{},"license":{}{claim}{kept}}}"#,
+        quote(&p.format),
+        quote(&p.id),
+        quote(&p.version),
+        quote(&p.name),
+        quote(&p.license),
+    );
+    write_atomically(&folder.join("plugin.json"), &format!("{text}\n"))
+}
+
+fn format_estimate_cpu(cpu: f64) -> String {
+    // Matches C's `%.6g` closely for non-negative estimates.
+    let s = format!("{cpu:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Parameters for `store_build` (`performance.cpp:387`), including `Layouts/` preservation (#753).
+pub(super) struct StoreBuild<'a> {
+    pub(super) format: &'a str,
+    pub(super) id: &'a str,
+    pub(super) version: &'a str,
+    pub(super) name: &'a str,
+    pub(super) for_platform: &'a str,
+    pub(super) build: &'a Path,
+    pub(super) signatures: &'a [Signature],
+    pub(super) move_files: bool,
+    pub(super) license: &'a str,
+    pub(super) cpu: f64,
+    pub(super) memory: u64,
+}
+
+/// `storeBuild` (`performance.cpp:387`): put one platform's build into the store atomically,
+/// preserving a sibling `Layouts/` directory (#753).
+pub(super) fn store_build(b: &StoreBuild<'_>) -> Result<(), String> {
+    let folder = store_folder(b.format, b.id, b.version)?;
+    fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut identity = read_plugin_identity(&folder);
+    if identity.id != b.id || identity.version != b.version || identity.format != b.format {
+        identity = PluginIdentity::default();
+    }
+    identity.format = b.format.to_owned();
+    identity.id = b.id.to_owned();
+    identity.version = b.version.to_owned();
+    identity.name = b.name.to_owned();
+    if !b.license.is_empty() {
+        identity.license = b.license.to_owned();
+    }
+    write_plugin_identity(&folder, &identity)?;
+    let partial = folder.join(format!(".{}.partial", b.for_platform));
+    let _ = fs::remove_dir_all(&partial);
+    fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    let fname = b.build.file_name().ok_or_else(|| "invalid build path".to_owned())?;
+    let dest = partial.join(fname);
+    if b.move_files {
+        move_into(b.build, &dest)?;
+    } else {
+        copy_recursive(b.build, &dest)?;
+    }
+    // Preserve sibling Layouts/ directory (#753); never follow a symlink.
+    if let Some(parent) = b.build.parent() {
+        let layouts = parent.join("Layouts");
+        if fs::symlink_metadata(&layouts).is_ok_and(|m| m.file_type().is_dir()) {
+            let layouts_dest = partial.join("Layouts");
+            if b.move_files {
+                move_into(&layouts, &layouts_dest)?;
+            } else {
+                copy_recursive(&layouts, &layouts_dest)?;
+            }
+        }
+    }
+    if !b.signatures.is_empty() {
+        let sig_name = format!("{}.sig", fname.to_string_lossy());
+        write_signatures(&partial.join(sig_name), b.signatures)?;
+    }
+    if b.cpu > 0.0 || b.memory > 0 {
+        let est = format!("{{\"cpu\":{},\"memory\":{}}}\n", format_estimate_cpu(b.cpu), b.memory);
+        write_atomically(&partial.join("estimate.json"), &est)?;
+    }
+    let target = folder.join(b.for_platform);
+    let _ = fs::remove_dir_all(&target);
+    fs::rename(&partial, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(())
+}
+
+fn stored_signed_by(format: &str, id: &str, version: &str, public_key: &str) -> bool {
+    let Ok(builds) = stored_builds(format, id, version) else { return false };
+    builds.values().any(|p| {
+        let sig_path = PathBuf::from(format!("{}.sig", p.to_string_lossy()));
+        read_signatures(&sig_path).is_ok_and(|list| list.iter().any(|s| s.key == public_key))
+    })
+}
+
+/// `verifiedHeldBuilds` (`performance.cpp:3539`, `#745`): verified plugins belonging to a held
+/// build part matching `part`'s full 5-field identity and listing.
+pub(super) fn verified_held_builds(records: &[Recorded], part: &Part) -> Vec<PluginKey> {
+    if part.kind != Kind::Build {
+        return Vec::new();
+    }
+    for r in records {
+        if r.package.other_build {
+            continue;
+        }
+        for (i, q) in r.package.parts.iter().enumerate() {
+            let Some(listing) = r.listings.get(i) else { break };
+            if q.kind != "build" || q.id != part.id || q.version != part.version || q.platform != part.platform || listing != &part.listing {
+                continue;
+            }
+            let builds = r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins);
+            if !builds.is_empty() && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some()) {
+                return builds.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn kind_from_name(name: &str) -> Option<Kind> {
+    match name {
+        "build" => Some(Kind::Build),
+        "assets" => Some(Kind::Assets),
+        "library" => Some(Kind::Library),
+        "licenses" => Some(Kind::Licenses),
+        "app" => Some(Kind::App),
+        _ => None,
+    }
+}
+
+fn signer_file(id: &str) -> Result<PathBuf, String> {
+    Ok(data_home()?.join("AssetLibraries").join(id).join(".signer"))
+}
+
+fn recorded_owner(all: &[Recorded], kind: &str, id: &str) -> (String, String) {
+    let part_kind = if kind == "asset" { "assets" } else { "library" };
+    for r in all {
+        if r.package.other_build && r.package.signers.is_empty() {
+            continue;
+        }
+        let signer = r.package.signers.first().map_or("unsigned", String::as_str).to_owned();
+        if r.package.kind == kind && r.package.id == id {
+            return (signer, r.package.version.clone());
+        }
+        for q in &r.package.parts {
+            if q.kind == part_kind && q.id == id {
+                return (signer, q.version.clone());
+            }
+        }
+    }
+    (String::new(), String::new())
+}
+
+fn recorded_listing(all: &[Recorded], kind: &str, id: &str, version: &str) -> String {
+    for r in all {
+        for (i, q) in r.package.parts.iter().enumerate() {
+            let Some(listing) = r.listings.get(i) else { break };
+            if q.kind == kind && q.id == id && q.version == version && !listing.is_empty() {
+                return listing.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+fn library_owner(kind: &str, id: &str, libraries_dir: &Path, assets_dir: &Path) -> Result<(String, String), String> {
+    let file = if kind == "asset" { signer_file(id)? } else { libraries_dir.join(id).join("signer") };
+    if let Ok(text) = fs::read_to_string(&file) {
+        let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+        let owner = lines.next().unwrap_or("").to_owned();
+        let here = lines.next().unwrap_or("").to_owned();
+        if !owner.is_empty() {
+            return Ok((owner, here));
+        }
+    }
+    let missing = if kind == "asset" {
+        asset_library_version(assets_dir, id).is_empty()
+    } else {
+        !file.parent().is_some_and(Path::is_dir)
+    };
+    if missing {
+        return Ok((String::new(), String::new()));
+    }
+    let (mut owner, here) = {
+        let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorded_owner(&read_recorded()?.0, kind, id)
+    };
+    if owner.is_empty() {
+        owner = "unsigned".to_owned();
+    }
+    let content = if kind == "asset" { format!("{owner}\n") } else { format!("{owner}\n{here}\n") };
+    write_atomically(&file, &content)?;
+    Ok((owner, here))
+}
+
+fn owner_conflict(kind: &str, id: &str, version: &str, signer: &str, chosen: bool, libraries_dir: &Path, assets_dir: &Path) -> Result<String, String> {
+    let (owner, mut here) = library_owner(kind, id, libraries_dir, assets_dir)?;
+    if kind == "asset" {
+        here = asset_library_version(assets_dir, id);
+    }
+    let what = format!("{}{id}", if kind == "asset" { "the asset library " } else { "the library " });
+    if owner == "unsigned" && signer != owner && !chosen {
+        return Ok(format!("{what} is installed here unsigned; a signed package replaces it only when you choose to replace it"));
+    }
+    if !owner.is_empty() && owner != signer && owner != "unsigned" {
+        return Ok(format!("{what} is installed here from the key {owner}; this package is signed by {signer}, another publisher"));
+    }
+    if !chosen && !version.is_empty() && !here.is_empty() && repository::older(version, &here) {
+        return Ok(format!("{what} {here} here is newer than this package's {version}"));
+    }
+    Ok(String::new())
+}
+
+fn owner_kept(kind: &str, id: &str, version: &str, signer: &str, libraries_dir: &Path) -> Result<(), String> {
+    if kind == "asset" {
+        write_atomically(&signer_file(id)?, &format!("{signer}\n"))
+    } else {
+        let file = libraries_dir.join(id).join("signer");
+        let mut here = version.to_owned();
+        if here.is_empty() {
+            if let Ok(text) = fs::read_to_string(&file) {
+                here = text.split('\n').nth(1).unwrap_or("").strip_suffix('\r').unwrap_or("").to_owned();
+            }
+        }
+        write_atomically(&file, &format!("{signer}\n{here}\n"))
+    }
+}
+
+fn pkg_bad(why: impl AsRef<str>) -> String {
+    format!("not a usable Oscairn package: {}", why.as_ref())
+}
+
+struct StagedLibrary {
+    part_idx: usize,
+    root: PathBuf,
+    files: BTreeMap<String, String>,
+    types: Vec<ItemType>,
+}
+
+struct StagedAsset {
+    part_idx: usize,
+    root: PathBuf,
+    licenses: Option<PathBuf>,
+    files: Vec<(String, String)>,
+}
+
+struct StagedBuildEntry {
+    platform: String,
+    path: String,
+    sha256: String,
+    signatures: Vec<Signature>,
+    cpu: f64,
+    memory: u64,
+    license: String,
+    source_url: String,
+    source_revision: String,
+}
+
+struct StagedPlugin {
+    format: String,
+    id: String,
+    version: String,
+    name: String,
+    opens_state_from: String,
+    sound_changes: String,
+    builds: Vec<StagedBuildEntry>,
+}
+
+struct StagedPlugins {
+    into: PathBuf,
+    plugins: Vec<StagedPlugin>,
+}
+
+#[derive(Default)]
+struct StagedParts {
+    libraries: Vec<StagedLibrary>,
+    assets: Vec<StagedAsset>,
+    plugins: Option<StagedPlugins>,
+}
+
+fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files: &[(String, String)], known_types: &[ItemType]) -> Result<StagedLibrary, String> {
+    let mut declared = Vec::new();
+    for (path, _sha) in listing_files {
+        let Some(rest) = path.strip_prefix("Types/") else { continue };
+        let Some((owner, tail)) = rest.split_once('/') else {
+            return Err(pkg_bad(format!("an item type that is not Types/<package ID>/<file>.json: {path}")));
+        };
+        if tail.contains('/') || !plain_id(owner) || !path.ends_with(".json") {
+            return Err(pkg_bad(format!("an item type that is not Types/<package ID>/<file>.json: {path}")));
+        }
+        let bytes = read_bounded(&root.join(path), 64 * 1024).map_err(pkg_bad)?;
+        let t = item_types::read_declared_type(known_types, &bytes, owner).map_err(pkg_bad)?;
+        if declared.iter().any(|d: &ItemType| d.id == t.id || d.folder.eq_ignore_ascii_case(&t.folder)) {
+            return Err(pkg_bad(format!("two item types with one ID or folder: {}", t.id)));
+        }
+        for known in known_types {
+            if (known.id == t.id && known.owner != owner) || (known.id != t.id && known.folder.eq_ignore_ascii_case(&t.folder)) {
+                return Err(pkg_bad(format!("the item type {} is another package's here, or takes another type's folder ({})", t.id, known.id)));
+            }
+        }
+        declared.push(t);
+    }
+    let mut all_types: Vec<ItemType> = known_types.to_vec();
+    all_types.extend(declared.iter().cloned());
+
+    let mut folders: BTreeSet<String> = ["Types", "Assets"].iter().map(|s| (*s).to_owned()).collect();
+    let mut kept: BTreeMap<String, String> = BTreeMap::new();
+    for t in &all_types {
+        folders.insert(t.folder.clone());
+        if !t.handler.is_empty() {
+            if let Some(ext) = t.extensions.first() {
+                kept.insert(t.folder.clone(), ext.clone());
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    for (path, sha) in listing_files {
+        let top = path.split('/').next().unwrap_or(path);
+        if !folders.contains(top) {
+            let needs: Vec<String> = p4.manifest.dependencies.iter().map(|d| format!("{} {} or later", d.id, d.version)).collect();
+            let tail = if needs.is_empty() {
+                String::new()
+            } else {
+                format!("; it needs the packages {}, which may declare it", needs.join(", "))
+            };
+            return Err(pkg_bad(format!("a file in a folder of no item type this device knows: {path}{tail}")));
+        }
+        if let Some(ext) = kept.get(top) {
+            let file = path.strip_prefix(&format!("{top}/")).unwrap_or("");
+            let valid = file.len() == 64 + ext.len()
+                && file.ends_with(ext.as_str())
+                && file.get(..64).is_some_and(|h| h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            if !valid {
+                return Err(pkg_bad(format!("a file in {top}/ that is not <id>{ext}: {path}")));
+            }
+        }
+        files.insert(path.clone(), sha.clone());
+    }
+    let mut ids = BTreeSet::new();
+    for item in &part.items {
+        let Some(t) = item_types::item_type(&all_types, &item.kind) else {
+            return Err(pkg_bad(format!("an item's kind or ID is wrong: {}", item.path)));
+        };
+        if t.kind() != item.kind || !t.indexed() || !plain_id(&item.id) || !ids.insert(item.id.clone()) {
+            return Err(pkg_bad(format!("an item's kind or ID is wrong: {}", item.path)));
+        }
+        let Some((top, tail)) = item.path.split_once('/') else {
+            return Err(pkg_bad(format!("an item is not in its part: {}", item.path)));
+        };
+        let doc_rel = format!("{}/{}", item.path, t.document);
+        if top != t.folder || tail.contains('/') || !files.contains_key(&doc_rel) {
+            return Err(pkg_bad(format!("an item is not in its part: {}", item.path)));
+        }
+        if !item.signatures.is_empty() {
+            let hash = info::content_hash_file(&root.join(&doc_rel)).map_err(|_| pkg_bad(format!("a signed item without its info: {}", item.path)))?;
+            let msg = item_message(&hash);
+            for s in &item.signatures {
+                if !verify(s, &msg) {
+                    return Err(pkg_bad(format!("an item's signature does not verify: {}", item.path)));
+                }
+            }
+        }
+    }
+    for item in &part.items {
+        if item.kind != "setlist" {
+            continue;
+        }
+        let file = root.join(&item.path).join("setlist.json");
+        let bytes = read_bounded(&file, 1 << 20).map_err(|_| pkg_bad(format!("a setlist larger than 1 MiB: {}", item.path)))?;
+        let sl = setlist::read_setlist(&bytes, &all_types).map_err(|e| pkg_bad(format!("the setlist {} cannot be read: {e}", item.path)))?;
+        for pid in setlist::setlist_performances(&sl) {
+            if !part.items.iter().any(|i| i.kind == "performance" && i.id == pid) {
+                return Err(pkg_bad(format!("the setlist {} names a Performance its part does not hold: {pid}", item.name)));
+            }
+        }
+    }
+    Ok(StagedLibrary { part_idx: 0, root: root.to_path_buf(), files, types: declared })
+}
+
+fn stage_parts(p: &Package4, into: &Path, this_platform_only: bool) -> Result<StagedParts, String> {
+    let mut out = StagedParts::default();
+    let known_types = item_types::built_in();
+    let licenses = p
+        .manifest
+        .parts
+        .iter()
+        .zip(&p.parts)
+        .find_map(|(part, state)| match (part.kind, state) {
+            (Kind::Licenses, PartState::Read { root, .. }) => Some(root.clone()),
+            _ => None,
+        });
+    let mut required = BTreeSet::new();
+    let mut optional_only = BTreeSet::new();
+    for part in &p.manifest.parts {
+        if part.kind == Kind::Library && !part.optional {
+            for i in &part.items {
+                required.insert(i.id.clone());
+            }
+        }
+    }
+    for part in &p.manifest.parts {
+        if part.kind == Kind::Library && part.optional {
+            for i in &part.items {
+                if !required.contains(&i.id) {
+                    optional_only.insert(i.id.clone());
+                }
+            }
+        }
+    }
+    let this_platform = platform();
+    for (idx, (part, state)) in p.manifest.parts.iter().zip(&p.parts).enumerate() {
+        let PartState::Read { listing, root } = state else { continue };
+        let listing_files: Vec<(String, String)> = listing.files.iter().map(|f| (f.path.clone(), f.sha256.clone())).collect();
+        match part.kind {
+            Kind::Library => {
+                let mut lib = validate_library_part(p, part, root, &listing_files, &known_types)?;
+                lib.part_idx = idx;
+                if !part.optional && !optional_only.is_empty() {
+                    for i in &part.items {
+                        if i.kind != "performance" {
+                            continue;
+                        }
+                        if let Ok(bytes) = fs::read(root.join(&i.path).join("performance.json")) {
+                            let doc = String::from_utf8_lossy(&bytes);
+                            for oid in &optional_only {
+                                let needle = format!("\"sound\":{}", quote(oid));
+                                if doc.contains(&needle) {
+                                    return Err(pkg_bad(format!(
+                                        "the required library {} has {}, which needs {oid} from an optional part",
+                                        part.id, i.name
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                out.libraries.push(lib);
+            }
+            Kind::Assets => {
+                let asset_dir = into.join(format!(".assets-{}", part.listing));
+                fs::create_dir_all(&asset_dir).map_err(|e| format!("{}: {e}", asset_dir.display()))?;
+                fs::rename(root, asset_dir.join("Assets")).map_err(|e| format!("{}: {e}", root.display()))?;
+                let inner_lic = asset_dir.join("Assets").join("Licenses");
+                let staged_lic = asset_dir.join("Licenses");
+                let lic_out = if inner_lic.is_dir() {
+                    fs::rename(&inner_lic, &staged_lic).map_err(|e| format!("{}: {e}", inner_lic.display()))?;
+                    Some(staged_lic)
+                } else if let Some(ref l) = licenses {
+                    copy_recursive(l, &staged_lic)?;
+                    Some(staged_lic)
+                } else {
+                    None
+                };
+                let files: Vec<(String, String)> = listing_files.into_iter().filter(|(f, _)| !f.starts_with("Licenses/")).collect();
+                out.assets.push(StagedAsset { part_idx: idx, root: asset_dir, licenses: lic_out, files });
+            }
+            Kind::Build if !this_platform_only || part.platform == this_platform => {
+                let plugins = match out.plugins.as_mut() {
+                    Some(existing) => existing,
+                    None => {
+                        let builds_dir = into.join(".builds");
+                        fs::create_dir_all(&builds_dir).map_err(|e| format!("{}: {e}", builds_dir.display()))?;
+                        if let Some(ref l) = licenses {
+                            copy_recursive(l, &builds_dir.join("Licenses"))?;
+                        }
+                        out.plugins.insert(StagedPlugins { into: builds_dir, plugins: Vec::new() })
+                    }
+                };
+                fs::rename(root, plugins.into.join(&part.listing)).map_err(|e| format!("{}: {e}", root.display()))?;
+                for b in &part.builds {
+                    let pos = plugins.plugins.iter().position(|q| q.format == b.format && q.id == b.id && q.version == b.version);
+                    let target = if let Some(i) = pos {
+                        plugins.plugins.get_mut(i)
+                    } else {
+                        let Some(m) = p.manifest.plugins.iter().find(|q| q.format == b.format && q.id == b.id && q.version == b.version) else {
+                            return Err(pkg_bad(format!("a build of a plugin it does not list: {}", b.id)));
+                        };
+                        plugins.plugins.push(StagedPlugin {
+                            format: m.format.clone(),
+                            id: m.id.clone(),
+                            version: m.version.clone(),
+                            name: m.name.clone(),
+                            opens_state_from: m.opens_state_from.clone(),
+                            sound_changes: m.sound_changes.clone(),
+                            builds: Vec::new(),
+                        });
+                        plugins.plugins.last_mut()
+                    };
+                    if let Some(t) = target {
+                        t.builds.push(StagedBuildEntry {
+                            platform: part.platform.clone(),
+                            path: format!("{}/{}", part.listing, b.path),
+                            sha256: b.sha256.clone(),
+                            signatures: b.signatures.clone(),
+                            cpu: b.cpu,
+                            memory: b.memory,
+                            license: part.license.clone(),
+                            source_url: part.source_url.clone(),
+                            source_revision: part.source_revision.clone(),
+                        });
+                    }
+                }
+            }
+            Kind::Build | Kind::Licenses | Kind::App => {}
+        }
+    }
+    Ok(out)
+}
+
+fn manifest_json_v3_for_library(p4: &Package4, part: &Part, files: &BTreeMap<String, String>) -> String {
+    let items: Vec<String> = part
+        .items
+        .iter()
+        .map(|i| {
+            let sigs: Vec<String> = i.signatures.iter().map(signing::json).collect();
+            format!(
+                r#"{{"kind":{},"id":{},"name":{},"path":{},"signatures":[{}]}}"#,
+                quote(&i.kind),
+                quote(&i.id),
+                quote(&i.name),
+                quote(&i.path),
+                sigs.join(","),
+            )
+        })
+        .collect();
+    let files_json: Vec<String> = files.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v))).collect();
+    let source = if p4.manifest.source_url.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(r#"{{"url":{},"revision":{}}}"#, quote(&p4.manifest.source_url), quote(&p4.manifest.source_revision))
+    };
+    format!(
+        "{{\"format\":\"oscairn.library\",\"version\":3,\"id\":{},\"name\":{},\"kind\":\"library\",\"license\":{},\"source\":{source},\"items\":[{}],\"plugins\":[],\"assets\":null,\"dependencies\":{{\"assets\":[]}},\"files\":{{{}}}}}\n",
+        quote(&part.id),
+        quote(&part.name),
+        quote(&p4.manifest.license),
+        items.join(","),
+        files_json.join(","),
+    )
+}
+
+fn install_asset_library(id: &str, version: &str, files: &[(String, String)], src_assets: &Path, license: &str, dependency: bool, licenses: Option<&Path>) -> Result<(), String> {
+    let folder = data_home()?.join("AssetLibraries").join(id);
+    let partial = folder.join(format!(".{version}.partial"));
+    let _ = fs::remove_dir_all(&partial);
+    fs::create_dir_all(&partial).map_err(|e| format!("{}: {e}", partial.display()))?;
+    for (rel, _sha) in files {
+        let from = src_assets.join(rel);
+        let to = partial.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        fs::copy(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    let mut old = Vec::new();
+    if let Ok(dir) = fs::read_dir(&folder) {
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() && !name.starts_with('.') {
+                old.push(entry.path());
+            }
+        }
+    }
+    let mut going = Vec::new();
+    for o in old {
+        if let Some(name) = o.file_name().map(|n| n.to_string_lossy().into_owned()) {
+            let g = folder.join(format!(".{name}.going"));
+            let _ = fs::remove_dir_all(&g);
+            if fs::rename(&o, &g).is_ok() {
+                going.push(g);
+            }
+        }
+    }
+    fs::rename(&partial, folder.join(version)).map_err(|e| format!("{}: {e}", folder.display()))?;
+    for g in going {
+        let _ = fs::remove_dir_all(g);
+    }
+    let mut dep = dependency;
+    if dep {
+        if let Ok(text) = fs::read_to_string(folder.join(".terms")) {
+            if let Some(line) = text.lines().next() {
+                if line.split('\t').skip(1).last() == Some("0") {
+                    dep = false;
+                }
+            }
+        }
+    }
+    if license.contains('\t') || license.contains('\n') || license.contains('\r') {
+        return Err("license contains tabs or line breaks".to_owned());
+    }
+    write_atomically(&folder.join(".terms"), &format!("{license}\t{}\n", if dep { "1" } else { "0" }))?;
+    let lic_dest = folder.join(".licenses");
+    let _ = fs::remove_dir_all(&lic_dest);
+    if let Some(src) = licenses.filter(|p| p.is_dir()) {
+        copy_recursive(src, &lic_dest)?;
+    }
+    Ok(())
+}
+
+fn fresh_id() -> String {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let seed = format!("{}-{nanos}-{seq}", std::process::id());
+    oscairn_package::sha256(seed.as_bytes()).get(..32).unwrap_or(&seed).to_owned()
+}
+
+fn as_listed(item: &Item, folder: &Path, files: &BTreeMap<String, String>) -> bool {
+    let prefix = format!("{}/", item.path);
+    let mut listed = BTreeMap::new();
+    for (k, v) in files {
+        if k.starts_with(&prefix) {
+            listed.insert(k.clone(), v.clone());
+        }
+    }
+    let mut there = BTreeMap::new();
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { return false };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(rel_sub) = path.strip_prefix(folder) else { return false };
+            let rel = format!("{}/{}", item.path, generic_rel(rel_sub));
+            if rel.contains("/.") {
+                continue;
+            }
+            let Ok(m) = fs::symlink_metadata(&path) else { return false };
+            if m.file_type().is_symlink() {
+                return false;
+            }
+            if m.is_dir() {
+                stack.push(path);
+            } else if m.is_file() {
+                let Ok(sha) = info::sha256_file(&path) else { return false };
+                there.insert(rel, sha);
+            }
+        }
+    }
+    there == listed
+}
+
+fn backup_folder(folder: &Path, aside: &Path, kept: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+    if !fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
+    if kept.iter().any(|(k, _)| k == folder) {
+        return Ok(());
+    }
+    let to = aside.join(kept.len().to_string());
+    fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = entry.path();
+            let rel = path.strip_prefix(folder).map_err(|e| e.to_string())?;
+            let there = to.join(rel);
+            let m = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if m.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    let target = fs::read_link(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    std::os::unix::fs::symlink(target, &there).map_err(|e| format!("{}: {e}", there.display()))?;
+                }
+            } else if m.is_dir() {
+                fs::create_dir_all(&there).map_err(|e| format!("{}: {e}", there.display()))?;
+                stack.push(path);
+            } else if m.len() < (1 << 20) {
+                fs::copy(&path, &there).map_err(|e| format!("{}: {e}", there.display()))?;
+            } else if fs::hard_link(&path, &there).is_err() {
+                fs::copy(&path, &there).map_err(|e| format!("{}: {e}", there.display()))?;
+            }
+        }
+    }
+    kept.push((folder.to_path_buf(), to));
+    Ok(())
+}
+
+fn inject_fault(done: &str) -> Result<(), String> {
+    if std::env::var("OSCAIRN_INSTALL_FAULT").is_ok_and(|f| f == done) {
+        return Err(format!("a failure injected after the {done}"));
+    }
+    Ok(())
+}
+
+fn is_safe_relative_exec(rel: &Path) -> bool {
+    use std::path::Component;
+    !rel.as_os_str().is_empty()
+        && rel.is_relative()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn add_installed(out: &mut Installed, i: Installed) {
+    out.added = out.added.saturating_add(i.added);
+    out.skipped = out.skipped.saturating_add(i.skipped);
+    out.other_build = out.other_build || i.other_build;
+    out.notes.extend(i.notes);
+    out.code.extend(i.code);
+}
+
+fn package_installed(id: &str, min_version: &str) -> Result<bool, String> {
+    let records = {
+        let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        read_recorded()?.0
+    };
+    let lib = open_library()?;
+    let libs = lib.installed();
+    let assets = data_home()?.join("assets");
+    for r in &records {
+        if r.package.id == id && present(r, &libs, &assets)? && (min_version.is_empty() || !repository::older(&r.package.version, min_version)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn extract_trust_keys(all: &[super::trust::TrustedKey]) -> (Vec<String>, Vec<String>) {
+    let mut trusted = Vec::new();
+    let mut revoked = Vec::new();
+    for k in all {
+        if k.revoked {
+            revoked.push(k.key.clone());
+        } else if k.scope.iter().any(|s| s == "repositories") {
+            trusted.push(k.key.clone());
+        }
+    }
+    (trusted, revoked)
+}
+
+fn open_source(source: &str, cancel: Arc<AtomicBool>) -> Result<Box<dyn repository::Source>, String> {
+    if source.is_empty() || source.len() > 4096 {
+        return Err("a repository is a folder holding repository.json, or its https:// address".to_owned());
+    }
+    if packages::web(source) {
+        repository::web(source, Some(cancel))
+    } else {
+        repository::folder(Path::new(source))
+    }
+}
+
+impl Session {
+    /// `Session::confirmApps` (`performance.cpp`): set or clear app install consents for the next call.
+    pub fn confirm_apps(&mut self, consent: BTreeMap<String, AppConsent>) {
+        self.packages_install.app_consent = consent;
+    }
+
+    /// `Session::revokedFile(Package4)` (`packages.cpp:723`).
+    pub(super) fn revoked_file4(&self, p: &Package4) -> Result<String, String> {
+        let mut signers = Vec::new();
+        let mut builds = Vec::new();
+        if let Some(sig) = p.signature.as_ref().filter(|s| !s.key.is_empty()) {
+            signers.push(key_id(&sig.key));
+        }
+        let this_platform = platform();
+        for part in &p.manifest.parts {
+            for b in &part.builds {
+                for s in &b.signatures {
+                    signers.push(key_id(&s.key));
+                }
+                if part.platform == this_platform {
+                    builds.push(b.sha256.clone());
+                }
+            }
+        }
+        let repos = self.repositories().map_err(|e| e.to_string())?;
+        for r in repos {
+            if !r.enabled {
+                continue;
+            }
+            let lists = Lists {
+                own: packages::kept_revocations(&r.key)?,
+                official: Vec::new(),
+                own_name: r.name,
+                official_name: String::new(),
+            };
+            let w = packages::withdrawal(&lists, &p.manifest.id, &p.manifest.release, &signers, &builds);
+            if !w.reason.is_empty() {
+                return Ok(refuse(packages::withdrawn_saying(&p.manifest.id, &p.manifest.release, &w)));
+            }
+        }
+        Ok(String::new())
+    }
+
+    /// `Session::heldListings` (`performance.cpp:3957`): parts currently installed on this device,
+    /// carrying their full 5-field `SkipPart` identity (`kind`, `id`, `version`, `platform`, `listing`).
+    pub fn held_listings(&self) -> Result<Vec<SkipPart>, String> {
+        let lib = open_library()?;
+        let libraries = lib.installed();
+        let assets = data_home()?.join("assets");
+        let this_platform = platform();
+        let records = {
+            let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            read_recorded()?.0
+        };
+        let mut out = Vec::new();
+        for r in &records {
+            for (i, q) in r.package.parts.iter().enumerate() {
+                let Some(listing) = r.listings.get(i) else { break };
+                if listing.is_empty() {
+                    continue;
+                }
+                let here = match q.kind.as_str() {
+                    "library" => libraries.iter().any(|l| l.id == q.id),
+                    "assets" => asset_library_version(&assets, &q.id) == q.version,
+                    "build" => {
+                        !r.package.other_build && q.platform == this_platform && {
+                            let builds = r.part_builds.get(i).filter(|b| !b.is_empty()).unwrap_or(&r.plugins);
+                            !builds.is_empty() && builds.iter().all(|(f, id, v)| stored_plugin(f, id, v).ok().flatten().is_some())
+                        }
+                    }
+                    "app" => {
+                        q.platform == this_platform && {
+                            let a = app_record(&q.id, &q.version);
+                            a.read && a.listing == *listing
+                        }
+                    }
+                    _ => false,
+                };
+                if here {
+                    if let Some(kind) = kind_from_name(&q.kind) {
+                        out.push(SkipPart {
+                            kind,
+                            id: q.id.clone(),
+                            version: q.version.clone(),
+                            platform: q.platform.clone(),
+                            listing: listing.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Session::recordParts` (`performance.cpp:3916`).
+    pub fn record_parts(
+        &self,
+        p: &Package4,
+        optional: &[String],
+        repository: &str,
+        other_build: bool,
+        app_grants: &BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        let existing = {
+            let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            read_recorded()?.0
+        };
+        let lib = open_library()?;
+        let libraries_dir = lib.libraries().to_path_buf();
+        let this_platform = platform();
+        let mut signers = Vec::new();
+        if !other_build {
+            if let Some(sig) = p.signature.as_ref().filter(|s| !s.key.is_empty()) {
+                signers.push(key_id(&sig.key));
+            }
+        }
+        let mut r = Recorded {
+            package: InstalledPackage {
+                id: p.manifest.id.clone(),
+                version: p.manifest.release.clone(),
+                kind: "package".to_owned(),
+                repository: repository.to_owned(),
+                sha256: if other_build { String::new() } else { p.manifest_sha256.clone() },
+                signers,
+                other_build,
+                withdrawn: Withdrawal::default(),
+                dependency: false,
+                name: p.manifest.name.clone(),
+                parts: Vec::new(),
+            },
+            plugins: Vec::new(),
+            needs: p.manifest.dependencies.iter().map(|d| (d.id.clone(), d.version.clone())).collect(),
+            listings: Vec::new(),
+            optional: optional.to_vec(),
+            grants: Vec::new(),
+            part_builds: Vec::new(),
+        };
+        for (part, state) in p.manifest.parts.iter().zip(&p.parts) {
+            if matches!(part.kind, Kind::Build | Kind::App) && part.platform != this_platform {
+                continue;
+            }
+            if part.optional && !optional.iter().any(|o| o == &part.id) {
+                continue;
+            }
+            if part.kind == Kind::Library && !libraries_dir.join(&part.id).is_dir() {
+                continue;
+            }
+            let mut grants = Vec::new();
+            if part.kind == Kind::App {
+                let here = app_record(&part.id, &part.version);
+                if !here.read || here.listing != part.listing {
+                    continue;
+                }
+                grants = app_grants.get(&part.id).cloned().unwrap_or(here.permissions);
+            }
+            let mut builds = Vec::new();
+            if part.kind == Kind::Build {
+                if matches!(state, PartState::Absent) {
+                    builds = verified_held_builds(&existing, part);
+                    if builds.is_empty() {
+                        continue;
+                    }
+                } else {
+                    for b in &part.builds {
+                        builds.push((b.format.clone(), b.id.clone(), b.version.clone()));
+                    }
+                }
+            }
+            r.package.parts.push(PackagePartInfo {
+                kind: part.kind.name().to_owned(),
+                role: if part.optional { "optional" } else { "required" }.to_owned(),
+                id: part.id.clone(),
+                version: part.version.clone(),
+                name: part.name.clone(),
+                platform: part.platform.clone(),
+                items: u32::try_from(part.items.len()).unwrap_or(u32::MAX),
+                size: 0,
+                installed: part.installed,
+                here: true,
+                status: String::new(),
+            });
+            r.listings.push(part.listing.clone());
+            r.grants.push(grants);
+            r.plugins.extend(builds.iter().cloned());
+            r.part_builds.push(builds);
+        }
+        if r.package.parts.is_empty() {
+            return Ok(());
+        }
+        let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut all, _) = read_recorded()?;
+        all.retain(|x| x.package.id != p.manifest.id);
+        all.push(r);
+        write_recorded(&all)
+    }
+
+    fn check_or_install_plugins(
+        &self,
+        p4: &Package4,
+        sp: &StagedPlugins,
+        accept_unsigned: bool,
+        check_only: bool,
+        replace: bool,
+    ) -> Result<Installed, InstallError> {
+        let mut out = Installed::default();
+        let this_platform = platform();
+        let mut revoked: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut replaced: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut unknown = String::new();
+        let signer_label = |sigs: &[Signature]| -> String {
+            if sigs.is_empty() {
+                return "no one (unsigned)".to_owned();
+            }
+            match self.judge("plugin", sigs) {
+                Ok(s) if !s.key_name.is_empty() => format!("{} ({})", s.key, s.key_name),
+                Ok(s) => s.key,
+                Err(_) => "no one (unsigned)".to_owned(),
+            }
+        };
+        for plugin in &sp.plugins {
+            let there = stored_builds(&plugin.format, &plugin.id, &plugin.version)?;
+            let mut pinned = Vec::new();
+            for bp in there.values() {
+                let sig_path = PathBuf::from(format!("{}.sig", bp.to_string_lossy()));
+                if let Ok(list) = read_signatures(&sig_path) {
+                    pinned.extend(list);
+                }
+            }
+            for build in &plugin.builds {
+                if let Some(existing) = there.get(&build.platform) {
+                    if !replace || bundle_digest(existing).ok().as_deref() == Some(build.sha256.as_str()) {
+                        continue;
+                    }
+                    // shortcut: check open Performance node host paths once Session exposes host descriptor paths.
+                    replaced.insert((plugin.id.clone(), build.platform.clone()));
+                }
+                let what = format!("{} {} ({})", plugin.name, plugin.version, build.platform);
+                let is_replaced = replaced.contains(&(plugin.id.clone(), build.platform.clone()));
+                if !pinned.is_empty() && !is_replaced && !build.signatures.iter().any(|b| pinned.iter().any(|k| k.key == b.key)) {
+                    revoked.insert((plugin.id.clone(), build.path.clone()));
+                    out.notes.push(format!(
+                        "{what} is signed by {}, not by {}, who signed the {} {} installed here; it was not installed",
+                        signer_label(&build.signatures),
+                        signer_label(&pinned),
+                        plugin.name,
+                        plugin.version
+                    ));
+                    continue;
+                }
+                let mut s = self.judge("plugin", &build.signatures)?;
+                s.name = plugin.name.clone();
+                s.version = plugin.version.clone();
+                s.platform = build.platform.clone();
+                if s.status == "revoked" {
+                    revoked.insert((plugin.id.clone(), build.path.clone()));
+                    out.notes.push(format!("{what} is signed by a revoked key ({}); it was not installed", s.key));
+                } else if s.status != "trusted" {
+                    if !unknown.is_empty() {
+                        unknown.push_str(", ");
+                    }
+                    unknown.push_str(&what);
+                    if s.status == "unsigned" {
+                        unknown.push_str(" unsigned");
+                    } else {
+                        unknown.push_str(&format!(" by an unknown key {}", s.key));
+                    }
+                }
+                out.code.push(s);
+            }
+        }
+        if !unknown.is_empty() && !accept_unsigned {
+            return Err(InstallError::CodeRefused(CodeRefused {
+                reason: "unknown-source".to_owned(),
+                message: format!("it runs code from an unknown source: {unknown}; install it accepting unsigned code to go ahead"),
+                code: out.code,
+            }));
+        }
+        if check_only {
+            return Ok(out);
+        }
+        for (pi, plugin) in sp.plugins.iter().enumerate() {
+            if !plugin.builds.iter().any(|b| b.platform == this_platform) {
+                out.notes.push(format!("{} {} has no build for this device in the archive", plugin.name, plugin.version));
+            }
+            let there = stored_builds(&plugin.format, &plugin.id, &plugin.version)?;
+            for build in &plugin.builds {
+                if let Some(existing) = there.get(&build.platform) {
+                    if !replaced.contains(&(plugin.id.clone(), build.platform.clone())) {
+                        if bundle_digest(existing).ok().as_deref() != Some(build.sha256.as_str()) {
+                            out.notes.push(format!(
+                                "a different {} build of {} {} is already installed; it was kept",
+                                build.platform, plugin.name, plugin.version
+                            ));
+                            out.other_build = true;
+                        }
+                        continue;
+                    }
+                }
+                if revoked.contains(&(plugin.id.clone(), build.path.clone())) {
+                    continue;
+                }
+                let later = sp.plugins.get(pi + 1..).is_some_and(|rest| rest.iter().any(|q| q.builds.iter().any(|b| b.path == build.path)));
+                let license = if build.license.is_empty() { &p4.manifest.license } else { &build.license };
+                store_build(&StoreBuild {
+                    format: &plugin.format,
+                    id: &plugin.id,
+                    version: &plugin.version,
+                    name: &plugin.name,
+                    for_platform: &build.platform,
+                    build: &sp.into.join(&build.path),
+                    signatures: &build.signatures,
+                    move_files: !later,
+                    license,
+                    cpu: build.cpu,
+                    memory: build.memory,
+                })?;
+                let (src_url, src_rev) = if !build.source_url.is_empty() {
+                    (&build.source_url, &build.source_revision)
+                } else {
+                    (&p4.manifest.source_url, &p4.manifest.source_revision)
+                };
+                let folder = store_folder(&plugin.format, &plugin.id, &plugin.version)?;
+                if !src_url.is_empty() {
+                    let json = format!("{{\"url\":{},\"revision\":{}}}\n", quote(src_url), quote(src_rev));
+                    write_atomically(&folder.join("source.json"), &json)?;
+                }
+            }
+            let folder = store_folder(&plugin.format, &plugin.id, &plugin.version)?;
+            let sig_key = p4.signature.as_ref().map(|s| s.key.as_str()).unwrap_or("");
+            let claimed = !plugin.opens_state_from.is_empty()
+                && !sig_key.is_empty()
+                && plugin.builds.iter().any(|b| b.signatures.iter().any(|s| s.key == sig_key))
+                && stored_signed_by(&plugin.format, &plugin.id, &plugin.version, sig_key);
+            if claimed && folder.is_dir() {
+                let mut identity = read_plugin_identity(&folder);
+                if !identity.claim_key.is_empty() && identity.claim_key != sig_key {
+                    out.notes.push(format!("{} {} has a claim recorded under another key; this archive's was not kept", plugin.name, plugin.version));
+                } else {
+                    identity.opens_state_from = plugin.opens_state_from.clone();
+                    identity.sound_changes = plugin.sound_changes.clone();
+                    identity.claim_key = sig_key.to_owned();
+                    write_plugin_identity(&folder, &identity)?;
+                }
+            }
+            let lic_src = sp.into.join("Licenses");
+            if lic_src.is_dir() && folder.is_dir() {
+                let lic_dst = folder.join("Licenses");
+                let _ = fs::remove_dir_all(&lic_dst);
+                copy_recursive(&lic_src, &lic_dst)?;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_library_unit(
+        &self,
+        p4: &Package4,
+        part: &Part,
+        unit: &StagedLibrary,
+        as_library: bool,
+        chosen: &[String],
+    ) -> Result<Installed, String> {
+        let mut lib = open_library()?;
+        let mut out = Installed::default();
+        let mut all_types = item_types::built_in();
+        all_types.extend(unit.types.iter().cloned());
+        let mut items: Vec<&Item> = Vec::new();
+        for id in chosen {
+            if !part.items.iter().any(|i| &i.id == id) {
+                return Err(bad(format!("no item {id} in that archive")));
+            }
+        }
+        for i in &part.items {
+            if chosen.is_empty() || chosen.iter().any(|c| c == &i.id) {
+                items.push(i);
+            }
+        }
+        if as_library {
+            let root = lib.libraries().join(&part.id);
+            let fresh_root = !root.exists();
+            fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+            let mut created: Vec<PathBuf> = Vec::new();
+            let mut aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let step = (|| -> Result<(), String> {
+                for i in &items {
+                    let Some(t) = item_types::item_type(&all_types, &i.kind) else {
+                        return Err(bad(format!("unknown item kind {}", i.kind)));
+                    };
+                    let to = root.join(&i.path);
+                    let meta = fs::symlink_metadata(&to);
+                    if meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) || (meta.is_ok() && as_listed(i, &to, &unit.files)) {
+                        out.skipped += 1;
+                        continue;
+                    }
+                    if let Some(parent) = to.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                    }
+                    if meta.is_err() {
+                        created.push(to.clone());
+                        move_into(&unit.root.join(&i.path), &to)?;
+                        out.added += 1;
+                        continue;
+                    }
+                    let Some(parent) = to.parent() else { return Err(bad("invalid item path")) };
+                    let Some(fname) = to.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                        return Err(bad("invalid item path"));
+                    };
+                    let fresh = parent.join(format!(".{fname}.new"));
+                    let old = parent.join(format!(".{fname}.old"));
+                    let _ = fs::remove_dir_all(&fresh);
+                    let _ = fs::remove_dir_all(&old);
+                    if let Err(e) = move_into(&unit.root.join(&i.path), &fresh) {
+                        let _ = fs::remove_dir_all(&fresh);
+                        return Err(e);
+                    }
+                    let _ = fs::OpenOptions::new().write(true).open(fresh.join(&t.document)).and_then(|f| f.set_modified(SystemTime::now()));
+                    fs::rename(&to, &old).map_err(|e| format!("{}: {e}", to.display()))?;
+                    aside.push((to.clone(), old));
+                    fs::rename(&fresh, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                    created.push(to);
+                    out.added += 1;
+                }
+                if let Ok(bytes) = read_bounded(&root.join("library.json"), MAX_MANIFEST_BYTES) {
+                    if let Some(doc) = json::parse(&bytes) {
+                        if let Ok(prev_items) = json_array(doc.member("items"), 1 << 20) {
+                            for prev in prev_items {
+                                let Ok(path) = json_text(prev.member("path")) else { continue };
+                                if part.items.iter().any(|i| i.path == path) {
+                                    continue;
+                                }
+                                let gone = root.join(&path);
+                                let Some(parent) = gone.parent() else { continue };
+                                let Some(name) = gone.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+                                if !all_types.iter().any(|t| t.indexed() && parent == root.join(&t.folder))
+                                    || name.is_empty()
+                                    || name.starts_with('.')
+                                    || !fs::symlink_metadata(&gone).is_ok_and(|m| m.file_type().is_dir())
+                                {
+                                    continue;
+                                }
+                                let old = parent.join(format!(".{name}.old"));
+                                let _ = fs::remove_dir_all(&old);
+                                if fs::rename(&gone, &old).is_ok() {
+                                    aside.push((gone, old));
+                                }
+                            }
+                        }
+                    }
+                }
+                write_atomically(&root.join("library.json"), &manifest_json_v3_for_library(p4, part, &unit.files))?;
+                Ok(())
+            })();
+            if let Err(e) = step {
+                for made in created {
+                    let _ = fs::remove_dir_all(made);
+                }
+                for (was, old) in aside {
+                    let _ = fs::rename(old, was);
+                }
+                if fresh_root {
+                    let _ = fs::remove_dir_all(&root);
+                }
+                let _ = lib.rescan();
+                return Err(e);
+            }
+            for (_, old) in aside {
+                let _ = fs::remove_dir_all(old);
+            }
+            let _ = lib.rescan();
+            return Ok(out);
+        }
+        // Unlocked: copy into the user's own storage under fresh IDs (sounds, performances, setlists).
+        let rank = |kind: &str| match kind {
+            "sound" => 0u8,
+            "performance" => 1,
+            _ => 2,
+        };
+        items.sort_by_key(|i| rank(&i.kind));
+        let _ = lib.rescan();
+        let mut ids: BTreeMap<String, String> = BTreeMap::new();
+        for i in items {
+            let Some(t) = item_types::item_type(&all_types, &i.kind) else {
+                return Err(bad(format!("unknown item kind {}", i.kind)));
+            };
+            if let Some(copy) = lib.items().iter().find(|x| x.library.is_empty() && x.origin.library == part.id && x.origin.item == i.id) {
+                if copy.hash == copy.origin.hash {
+                    ids.insert(i.id.clone(), copy.id.clone());
+                    out.skipped += 1;
+                    continue;
+                }
+            }
+            let src_doc = unit.root.join(&i.path).join(&t.document);
+            if i.kind == "performance" && !ids.is_empty() {
+                if let Ok(bytes) = read_bounded(&src_doc, 4 * 1024 * 1024) {
+                    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+                    for (from, id) in &ids {
+                        let needle = format!("\"sound\":{}", quote(from));
+                        let with = format!("\"sound\":{}", quote(id));
+                        text = text.replace(&needle, &with);
+                    }
+                    write_atomically(&src_doc, &text)?;
+                }
+            }
+            if i.kind == "setlist" && !ids.is_empty() {
+                let bytes = read_bounded(&src_doc, 1024 * 1024)?;
+                let mut sl = setlist::read_setlist(&bytes, &all_types)?;
+                for page in &mut sl.pages {
+                    for slot in page.slots.iter_mut().flatten() {
+                        if let Some(copy_id) = ids.get(&slot.id) {
+                            slot.id = copy_id.clone();
+                        }
+                    }
+                }
+                if let Some(folder) = src_doc.parent() {
+                    let _ = setlist::write_setlist(folder, sl, &all_types)?;
+                }
+            }
+            let hash = info::content_hash_file(&src_doc)?;
+            if let Some(here) = lib.items().iter().find(|x| {
+                if x.in_place || x.kind != i.kind || (x.id != i.id && x.origin.item != i.id) {
+                    return false;
+                }
+                let there = Path::new(&x.path).join(&t.document);
+                info::content_hash_file(&there).ok().as_deref() == Some(hash.as_str())
+            }) {
+                ids.insert(i.id.clone(), here.id.clone());
+                out.skipped += 1;
+                continue;
+            }
+            let to = lib.new_folder(&i.name, &i.kind)?;
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            move_into(&unit.root.join(&i.path), &to)?;
+            let doc = to.join(&t.document);
+            let mut item_info = info::read_info_file(&doc, &t.format, &all_types)?;
+            item_info.id = fresh_id();
+            item_info.parent.clear();
+            item_info.revision = fresh_id();
+            item_info.hash = info::content_hash_file(&doc)?;
+            item_info.origin = Origin { library: part.id.clone(), item: i.id.clone(), hash: item_info.hash.clone() };
+            info::write_info(&doc, &item_info)?;
+            ids.insert(i.id.clone(), item_info.id);
+            out.added += 1;
+        }
+        let _ = lib.rescan();
+        Ok(out)
+    }
+
+    /// `Session::installParts` (`performance.cpp:3628`): install a staged format 4 package.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_parts(
+        &mut self,
+        p: &Package4,
+        as_library_own: bool,
+        chosen: &[String],
+        optional: &[String],
+        accept_unsigned: bool,
+        check_only: bool,
+        replace: bool,
+        record_as: Option<&str>,
+        consent: &BTreeMap<String, AppConsent>,
+    ) -> Result<Installed, InstallError> {
+        let into = staging_folder("install")?;
+        fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+        let staged = match stage_parts(p, &into, false) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&into);
+                return Err(InstallError::Failed(e));
+            }
+        };
+        let result = self.install_staged_parts(p, &staged, as_library_own, chosen, optional, accept_unsigned, check_only, replace, record_as, consent);
+        let _ = fs::remove_dir_all(&into);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_staged_parts(
+        &mut self,
+        p: &Package4,
+        staged: &StagedParts,
+        as_library_own: bool,
+        chosen: &[String],
+        optional: &[String],
+        accept_unsigned: bool,
+        check_only: bool,
+        replace: bool,
+        record_as: Option<&str>,
+        consent: &BTreeMap<String, AppConsent>,
+    ) -> Result<Installed, InstallError> {
+        settle_apps()?;
+        let mut out = Installed::default();
+        let records = {
+            let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            read_recorded()?.0
+        };
+        let signer = p.signer();
+        let lib = open_library()?;
+        let libraries_dir = lib.libraries().to_path_buf();
+        let assets_dir = data_home()?.join("assets");
+        let this_platform = platform();
+
+        // Shared asset libraries: signer owns the ID, one listing per version, never older.
+        let mut assets_to_install = Vec::new();
+        for u in &staged.assets {
+            let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
+            let here = asset_library_version(&assets_dir, &part.id);
+            if here.is_empty() {
+                assets_to_install.push(u);
+                continue;
+            }
+            let owner = library_owner("asset", &part.id, &libraries_dir, &assets_dir)?.0;
+            if owner != signer && !(owner == "unsigned" && replace) {
+                return Err(InstallError::Failed(refuse(format!(
+                    "the asset library {} is installed here from the key {owner}; this package is signed by {signer}, another publisher",
+                    part.id
+                ))));
+            }
+            if here == part.version {
+                let listing = recorded_listing(&records, "assets", &part.id, &part.version);
+                if !listing.is_empty() && listing != part.listing {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "the asset library {} {} here is not the one this package carries: one version has one set of files",
+                        part.id, part.version
+                    ))));
+                }
+                continue;
+            }
+            if repository::older(&part.version, &here) {
+                out.notes.push(format!(
+                    "{} carries the asset library {} {}; the newer {here} here is kept",
+                    p.manifest.name, part.id, part.version
+                ));
+                continue;
+            }
+            assets_to_install.push(u);
+        }
+
+        // Libraries: chosen optional ones, one listing per version, chosen items alone when named.
+        let mut libraries_to_install: Vec<(&StagedLibrary, Vec<String>)> = Vec::new();
+        for u in &staged.libraries {
+            let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
+            if part.optional && !optional.iter().any(|o| o == &part.id) {
+                continue;
+            }
+            let locked = as_library_own || part.id != p.manifest.id;
+            if locked {
+                let _ = library_owner("library", &part.id, &libraries_dir, &assets_dir)?;
+            }
+            let listing = recorded_listing(&records, "library", &part.id, &part.version);
+            if !listing.is_empty() && listing != part.listing {
+                return Err(InstallError::Failed(refuse(format!(
+                    "the library {} {} here is not the one this package carries: one version has one set of files",
+                    part.id, part.version
+                ))));
+            }
+            if locked && listing.is_empty() {
+                let why = owner_conflict("library", &part.id, &part.version, &signer, replace, &libraries_dir, &assets_dir)?;
+                if !why.is_empty() {
+                    if part.id == p.manifest.id {
+                        return Err(InstallError::Failed(refuse(why)));
+                    }
+                    out.notes.push(format!("{} carries the library {} {}, not installed: {why}", p.manifest.name, part.id, part.version));
+                    continue;
+                }
+            }
+            let items: Vec<String> = part.items.iter().filter(|i| chosen.iter().any(|c| c == &i.id)).map(|i| i.id.clone()).collect();
+            if !chosen.is_empty() && items.is_empty() {
+                continue;
+            }
+            libraries_to_install.push((u, items));
+        }
+        for id in chosen {
+            let found = staged
+                .libraries
+                .iter()
+                .filter_map(|u| p.manifest.parts.get(u.part_idx))
+                .any(|part| part.items.iter().any(|x| &x.id == id));
+            if !found {
+                return Err(InstallError::Failed(refuse(format!("no item {id} in that package"))));
+            }
+        }
+
+        // Skipped build parts (#745): verify manifest build claims against verified held builds.
+        for (part, state) in p.manifest.parts.iter().zip(&p.parts) {
+            if part.kind != Kind::Build || part.platform != this_platform || !matches!(state, PartState::Absent) {
+                continue;
+            }
+            let mut verified = verified_held_builds(&records, part);
+            let mut claimed: Vec<PluginKey> = part.builds.iter().map(|b| (b.format.clone(), b.id.clone(), b.version.clone())).collect();
+            verified.sort();
+            verified.dedup();
+            claimed.sort();
+            claimed.dedup();
+            if verified.is_empty() || verified != claimed {
+                return Err(InstallError::Failed(refuse("a build part does not match the build installed here")));
+            }
+        }
+
+        // Apps: judge, verify permissions/updates/data ownership, check consent.
+        struct AppInstall {
+            part_idx: usize,
+            root: PathBuf,
+            signer: Signer,
+            key: String,
+            permissions: Vec<String>,
+            confirmed: u64,
+        }
+        let mut unconfirmed = String::new();
+        let mut apps_to_install = Vec::new();
+        let mut app_grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (idx, (part, state)) in p.manifest.parts.iter().zip(&p.parts).enumerate() {
+            if part.kind != Kind::App || part.platform != this_platform {
+                continue;
+            }
+            let mut s = self.judge("app", &part.signatures)?;
+            s.name = part.name.clone();
+            s.version = part.version.clone();
+            s.platform = part.platform.clone();
+            let what = format!("the app {} {}", part.name, part.version);
+            if s.status == "revoked" {
+                return Err(InstallError::Failed(refuse(format!("{what} is signed by a revoked key ({})", s.key))));
+            }
+            let PartState::Read { root, .. } = state else {
+                let here = app_record(&part.id, &part.version);
+                if !here.read || here.listing != part.listing {
+                    return Err(InstallError::Failed(refuse(format!("{what} is not installed here"))));
+                }
+                app_grants.insert(part.id.clone(), here.permissions);
+                continue;
+            };
+            if device_name(&part.id) {
+                return Err(InstallError::Failed(refuse(format!("the app ID {} names a device on Windows", part.id))));
+            }
+            let twin = app_case_twin(&part.id)?;
+            if !twin.is_empty() {
+                return Err(InstallError::Failed(refuse(format!(
+                    "the app {twin} is installed or has kept data here, whose ID differs from {} in case alone",
+                    part.id
+                ))));
+            }
+            let mut asked = Vec::new();
+            let app_bytes = read_bounded(&root.join("app.json"), 256 * 1024)?;
+            let app_doc = json::parse(&app_bytes).ok_or_else(|| bad("invalid app.json"))?;
+            if let Some(list) = app_doc.member("permissions") {
+                for x in json_array(Some(list), 64)? {
+                    let name = json_text(Some(x))?;
+                    if !APP_PERMISSIONS.contains(&name.as_str()) {
+                        return Err(InstallError::Failed(refuse(format!("{what} asks for an unknown permission: {name}"))));
+                    }
+                    if !asked.iter().any(|a| a == &name) {
+                        asked.push(name);
+                    }
+                }
+            }
+            let key = if s.status == "unsigned" { String::new() } else { s.public_key.clone() };
+            let versions = app_versions(&part.id, false)?;
+            let mut granted: Option<Vec<String>> = None;
+            let mut confirmed: u64 = 0;
+            if versions.iter().any(|v| v == &part.version) {
+                let here = app_record(&part.id, &part.version);
+                if !here.read {
+                    return Err(InstallError::Failed(refuse(format!("the record of {what} here cannot be read; remove it and install it again"))));
+                }
+                if here.listing != part.listing {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} here is not the one this package carries: one version has one set of files"
+                    ))));
+                }
+                app_grants.insert(part.id.clone(), here.permissions);
+                continue;
+            }
+            for v in &versions {
+                if same_version(v, &part.version) {
+                    return Err(InstallError::Failed(refuse(format!("{what} is the same version as the {v} here, under another name"))));
+                }
+            }
+            if let Some(newest) = versions.last() {
+                if repository::older(&part.version, newest) {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "the app {} {newest} here is newer than this package's {}",
+                        part.name, part.version
+                    ))));
+                }
+                let here = app_record(&part.id, newest);
+                if !here.read {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "the record of the app {} {newest} here cannot be read, so no update can be held to its publisher; remove it and install it again",
+                        part.name
+                    ))));
+                }
+                if here.key.is_empty() {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "the app {} {newest} here was installed unsigned, so no update can be shown to be its publisher's; remove it first",
+                        part.name
+                    ))));
+                }
+                let Some(by) = part.signatures.iter().find(|x| x.key == here.key) else {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} is not signed by the key that installed it ({})",
+                        key_id(&here.key)
+                    ))));
+                };
+                let mut pinned = self.judge("app", std::slice::from_ref(by))?;
+                if pinned.status != "trusted" {
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} is signed by the key that installed it, which is not trusted for apps here"
+                    ))));
+                }
+                pinned.name = s.name;
+                pinned.version = s.version;
+                pinned.platform = s.platform;
+                s = pinned;
+                granted = Some(here.permissions);
+                confirmed = here.confirmed;
+            } else {
+                let (owner, read_ok) = data_owner(&part.id)?;
+                let data_dir = data_home()?.join("AppData").join(&part.id);
+                let has_data = fs::read_dir(&data_dir).is_ok_and(|mut d| d.next().is_some());
+                if !read_ok || owner.as_ref().is_some_and(|(w, k)| w != &part.id || k != &key) || (owner.is_none() && has_data) {
+                    let who = owner.as_ref().map_or(part.id.as_str(), |(w, _)| w.as_str());
+                    return Err(InstallError::Failed(refuse(format!(
+                        "there is kept data of the app {who} here that is not this publisher's; remove that data first (apps.removeData)"
+                    ))));
+                }
+            }
+            let shown = if s.status == "unsigned" { "" } else { s.public_key.as_str() };
+            let yes = consent.get(&part.id).filter(|c| c.version == part.version && c.key == shown);
+            let asks_more = match &granted {
+                None => true,
+                Some(g) => asked.iter().any(|x| !g.iter().any(|k| k == x)),
+            };
+            if asks_more {
+                if yes.is_some_and(|c| asked.iter().all(|x| c.permissions.iter().any(|k| k == x))) {
+                    confirmed = unix_now();
+                } else {
+                    if !unconfirmed.is_empty() {
+                        unconfirmed.push_str(", ");
+                    }
+                    unconfirmed.push_str(&format!("{} {}", part.name, part.version));
+                }
+            }
+            s.id = part.id.clone();
+            s.permissions = asked.clone();
+            s.granted = granted;
+            app_grants.insert(part.id.clone(), asked.clone());
+            apps_to_install.push(AppInstall { part_idx: idx, root: root.clone(), signer: s, key, permissions: asked, confirmed });
+        }
+
+        let unknown_app = apps_to_install.iter().any(|a| a.signer.status != "trusted");
+        let decided = out.notes.clone();
+        if let Some(sp) = &staged.plugins {
+            add_installed(&mut out, self.check_or_install_plugins(p, sp, accept_unsigned || unknown_app, true, replace)?);
+        }
+        for a in &apps_to_install {
+            out.code.push(a.signer.clone());
+        }
+        let unknown_build = out.code.iter().any(|s| s.kind != "app" && matches!(s.status.as_str(), "unsigned" | "unknown"));
+        if !unconfirmed.is_empty() && (accept_unsigned || !unknown_build) {
+            return Err(InstallError::CodeRefused(CodeRefused {
+                reason: "permissions".to_owned(),
+                message: format!("the app {unconfirmed} waits for you to confirm what it may do; install it from the install prompt"),
+                code: out.code,
+            }));
+        }
+        if unknown_app && !accept_unsigned {
+            let mut unknown = String::new();
+            for s in &out.code {
+                if matches!(s.status.as_str(), "unsigned" | "unknown") {
+                    if !unknown.is_empty() {
+                        unknown.push_str(", ");
+                    }
+                    unknown.push_str(&format!("{} {} ({})", s.name, s.version, s.platform));
+                    if s.status == "unsigned" {
+                        unknown.push_str(" unsigned");
+                    } else {
+                        unknown.push_str(&format!(" by an unknown key {}", s.key));
+                    }
+                }
+            }
+            return Err(InstallError::CodeRefused(CodeRefused {
+                reason: "unknown-source".to_owned(),
+                message: format!("it runs code from an unknown source: {unknown}; install it accepting unsigned code to go ahead"),
+                code: out.code,
+            }));
+        }
+        if check_only {
+            return Ok(out);
+        }
+        out.code.clear();
+        out.notes = decided;
+
+        // Rollback snapshot (#220).
+        let aside = staging_folder("install")?;
+        let mut kept: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut undo_paths: Vec<PathBuf> = Vec::new();
+        let mut undo_apps: Vec<PathBuf> = Vec::new();
+        let mut undo_files: Vec<PathBuf> = Vec::new();
+        let prev_recorded = {
+            let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rf = recorded_file()?;
+            if rf.exists() {
+                read_bounded(&rf, MAX_MANIFEST_BYTES).ok()
+            } else {
+                None
+            }
+        };
+
+        let apply: Result<(), InstallError> = (|| {
+            for u in assets_to_install {
+                let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
+                let before = asset_library_version(&assets_dir, &part.id);
+                let asset_lib_dir = data_home()?.join("AssetLibraries").join(&part.id);
+                if before.is_empty() {
+                    undo_paths.push(asset_lib_dir);
+                } else {
+                    backup_folder(&asset_lib_dir, &aside, &mut kept)?;
+                }
+                let license = if part.license.is_empty() { &p.manifest.license } else { &part.license };
+                install_asset_library(&part.id, &part.version, &u.files, &u.root.join("Assets"), license, true, u.licenses.as_deref())?;
+                write_atomically(&signer_file(&part.id)?, &format!("{signer}\n"))?;
+                let _ = self.register_asset_folder(&data_home()?.join("AssetLibraries").join(&part.id).join(&part.version).to_string_lossy());
+                out.added = out.added.saturating_add(u32::try_from(u.files.len()).unwrap_or(u32::MAX));
+            }
+            inject_fault("assets")?;
+
+            if let Some(sp) = &staged.plugins {
+                for q in &sp.plugins {
+                    let folder = store_folder(&q.format, &q.id, &q.version)?;
+                    if folder.exists() {
+                        backup_folder(&folder, &aside, &mut kept)?;
+                    } else {
+                        undo_paths.push(folder);
+                    }
+                }
+                add_installed(&mut out, self.check_or_install_plugins(p, sp, accept_unsigned, false, replace)?);
+                for q in &p.manifest.plugins {
+                    let folder = store_folder(&q.format, &q.id, &q.version)?;
+                    if !folder.is_dir() {
+                        continue;
+                    }
+                    let mut needs = String::new();
+                    for d in &q.assets {
+                        needs.push_str(&format!("{}\t{}\n", d.id, d.version));
+                    }
+                    let list = folder.join("assets.tsv");
+                    if needs.is_empty() {
+                        let _ = fs::remove_file(list);
+                    } else {
+                        write_atomically(&list, &needs)?;
+                    }
+                }
+            }
+            inject_fault("builds")?;
+
+            libraries_to_install.sort_by_key(|(u, _)| p.manifest.parts.get(u.part_idx).is_some_and(|part| part.optional));
+            for (u, items) in libraries_to_install {
+                let Some(part) = p.manifest.parts.get(u.part_idx) else { continue };
+                let as_library = as_library_own || part.id != p.manifest.id;
+                let root = libraries_dir.join(&part.id);
+                if as_library && !root.exists() {
+                    undo_paths.push(root);
+                } else if as_library {
+                    backup_folder(&root, &aside, &mut kept)?;
+                }
+                add_installed(&mut out, self.install_library_unit(p, part, u, as_library, &items)?);
+                if as_library && recorded_listing(&records, "library", &part.id, &part.version).is_empty() {
+                    owner_kept("library", &part.id, &part.version, &signer, &libraries_dir)?;
+                }
+            }
+            inject_fault("libraries")?;
+
+            for app in apps_to_install {
+                let Some(part) = p.manifest.parts.get(app.part_idx) else { continue };
+                let folder = app_folder(&part.id, &part.version)?;
+                remove_app(&folder);
+                undo_apps.push(folder.clone());
+                fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+                let plat_dir = folder.join(&this_platform);
+                move_into(&app.root, &plat_dir)?;
+                if let Ok(bytes) = read_bounded(&plat_dir.join("app.json"), 256 * 1024) {
+                    if let Some(doc) = json::parse(&bytes) {
+                        if let Some(Value::String(prog)) = doc.member("builds").and_then(|b| b.member(&this_platform)) {
+                            let rel = Path::new(prog);
+                            if is_safe_relative_exec(rel) {
+                                make_executable(&plat_dir.join(rel));
+                            }
+                        }
+                    }
+                }
+                let granted_json: Vec<String> = app.permissions.iter().map(|x| quote(x)).collect();
+                let installed_json = format!(
+                    "{{\"listing\":{},\"name\":{},\"installed\":{},\"key\":{},\"status\":{},\"permissions\":[{}],\"confirmed\":{}}}\n",
+                    quote(&part.listing),
+                    quote(&part.name),
+                    part.installed,
+                    quote(&app.key),
+                    quote(&app.signer.status),
+                    granted_json.join(","),
+                    app.confirmed,
+                );
+                write_atomically(&folder.join("installed.json"), &installed_json)?;
+                app_writable(&folder, false);
+                let of = owner_file(&part.id)?;
+                if !of.exists() {
+                    undo_files.push(of.clone());
+                    if let Some(parent) = of.parent() {
+                        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                    }
+                    write_atomically(&of, &format!("{}\n{}\n", part.id, app.key))?;
+                }
+                let data_dir = data_home()?.join("AppData").join(&part.id);
+                fs::create_dir_all(&data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+                out.code.push(app.signer);
+            }
+            inject_fault("apps")?;
+
+            if let Some(repo) = record_as {
+                self.record_parts(p, optional, repo, out.other_build, &app_grants)?;
+            }
+            inject_fault("record")?;
+            Ok(())
+        })();
+
+        if let Err(err) = apply {
+            for f in undo_files.into_iter().rev() {
+                let _ = fs::remove_file(f);
+            }
+            for a in undo_apps.into_iter().rev() {
+                remove_app(&a);
+            }
+            for d in undo_paths.into_iter().rev() {
+                let _ = fs::remove_dir_all(d);
+            }
+            for (folder, copy) in kept {
+                let _ = fs::remove_dir_all(&folder);
+                let _ = fs::rename(copy, folder);
+            }
+            {
+                let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Ok(rf) = recorded_file() {
+                    match prev_recorded {
+                        Some(bytes) => {
+                            let _ = write_atomically_bytes(&rf, &bytes);
+                        }
+                        None => {
+                            let _ = fs::remove_file(rf);
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&aside);
+            if let Ok(mut l) = open_library() {
+                let _ = l.rescan();
+            }
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&aside);
+
+        for q in &p.manifest.plugins {
+            for d in &q.assets {
+                let have_ver = asset_library_version(&assets_dir, &d.id);
+                let missing = asset_library_root(&assets_dir, &d.id).is_none() || (!d.version.is_empty() && repository::older(&have_ver, &d.version));
+                if missing {
+                    let suffix = if have_ver.is_empty() { String::new() } else { format!(" (this device has {have_ver})") };
+                    out.notes.push(format!("{} needs the asset library {} {} or later, which is not installed{suffix}", q.name, d.id, d.version));
+                }
+            }
+        }
+        for d in &p.manifest.dependencies {
+            if !package_installed(&d.id, &d.version)? {
+                out.notes.push(format!("{} needs the package {} {} or later, which is not installed", p.manifest.name, d.id, d.version));
+            }
+        }
+        for q in &p.manifest.plugins {
+            let has_build = p
+                .manifest
+                .parts
+                .iter()
+                .any(|part| part.kind == Kind::Build && part.platform == this_platform && part.builds.iter().any(|b| b.format == q.format && b.id == q.id && b.version == q.version));
+            if !has_build {
+                out.notes.push(format!("{} {} has no build for this device in the package", q.name, q.version));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Session::installArchive` (`performance.cpp:3032`).
+    pub fn install_archive(
+        &mut self,
+        file: &str,
+        as_library: bool,
+        chosen: &[String],
+        accept_unsigned: bool,
+        optional: Option<&[String]>,
+    ) -> Result<Installed, InstallError> {
+        let home = data_home()?;
+        fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
+        remove_stale_staging(&home);
+        let path = Path::new(file);
+        if let Some(OpenedPackage4 { manifest, here, .. }) = open_package4(path)? {
+            let picked: Vec<String> = match optional {
+                Some(list) => list.to_vec(),
+                None => manifest
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, q)| q.optional && here.get(*i).copied().unwrap_or(false))
+                    .map(|(_, q)| q.id.clone())
+                    .collect(),
+            };
+            let into = staging_folder("install")?;
+            let container = Container::open(path).map_err(format_package4_error)?;
+            let selection = Selection {
+                platform: Some(platform()),
+                optional: picked.clone(),
+                skip: Vec::new(),
+                room: None,
+            };
+            let pkg = pkg_read::read(&container, &into, &selection).map_err(format_package4_error)?;
+            let keep = home.join("Parts");
+            let consent = self.packages_install.app_consent.clone();
+            let result = (|| -> Result<Installed, InstallError> {
+                for (part, state) in pkg.manifest.parts.iter().zip(&pkg.parts) {
+                    if matches!(state, PartState::Read { .. }) {
+                        let bytes = container.blob_bytes(&part.listing, part.listing_size).map_err(format_package4_error)?;
+                        fs::create_dir_all(&keep).map_err(|e| format!("{}: {e}", keep.display()))?;
+                        write_atomically_bytes(&keep.join(format!("{}.json", part.listing)), &bytes)?;
+                    }
+                }
+                let why = self.revoked_file4(&pkg)?;
+                if !why.is_empty() {
+                    return Err(InstallError::Failed(why));
+                }
+                let staged = stage_parts(&pkg, &into, false)?;
+                self.install_staged_parts(&pkg, &staged, as_library, chosen, &picked, accept_unsigned, false, false, Some(""), &consent)
+            })();
+            let _ = fs::remove_dir_all(&into);
+            return result;
+        }
+        // shortcut: legacy format 3 archive install (package.cpp's readPackage) is not ported to Rust yet.
+        let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());
+        if !is_dir && !looks_like_zip(path) {
+            return Err(InstallError::Failed("not a usable Oscairn archive: it is not a zip archive".to_owned()));
+        }
+        Err(InstallError::Failed("not a usable Oscairn archive: format 3 archives are not supported by the Rust session yet".to_owned()))
+    }
+
+    /// `Session::listRepository` (`packages.cpp:457`).
+    pub fn list_repository(&mut self, source: &str) -> Result<u64, PackageJobError> {
+        if let Some(id) = self.packages_install.package_work.as_ref().map(|w| w.id) {
+            if self.package_job(id).is_ok_and(|j| j.state == "running") {
+                return Err(PackageJobError::Busy("a package job is running; wait for it to finish".to_owned()));
+            }
+        }
+        let all_keys = self.trusted_keys().map_err(|e| match e {
+            super::trust::TrustError::Invalid(m) => PackageJobError::Invalid(m),
+            super::trust::TrustError::Failed(m) => PackageJobError::Failed(m),
+        })?;
+        let (trusted, revoked) = extract_trust_keys(&all_keys);
+        let known = self.repositories().map_err(|e| PackageJobError::Failed(e.to_string()))?;
+        let ships = self.shipped_repositories();
+        let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
+        let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
+        let kept_dir = data_home().map_err(PackageJobError::Failed)?.join("Repositories");
+
+        self.packages_install.package_jobs += 1;
+        let id = self.packages_install.package_jobs;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(Mutex::new(PackageJob { id, state: "running".to_owned(), ..PackageJob::default() }));
+        let source_owned = source.to_owned();
+        let cancel_bg = Arc::clone(&cancel);
+        let job_bg = Arc::clone(&job);
+
+        // Drop the previous completed job (joins its thread) before starting the next.
+        self.packages_install.package_work = None;
+        let handle = thread::spawn(move || {
+            let mut out = PackageJob { id, ..PackageJob::default() };
+            let run = (|| -> Result<(), String> {
+                let mut from = open_source(&source_owned, cancel_bg)?;
+                let mut seen = Seen::default();
+                let open_res = repository::open(&mut *from, &trusted, &revoked, &mut seen, Some(&kept_dir), &expected);
+                out.root_key = seen.root_key;
+                out.claimed_name = seen.name;
+                let index = open_res?;
+                packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
+                packages::keep_revocations(&index)?;
+                if let Some(r) = packages::known_as(&known, &source_owned, &index.root_key) {
+                    out.name = r.name.clone();
+                }
+                out.repository = index.repository.clone();
+                out.serial = index.serial;
+                let official_key = packages::official().key;
+                let lists = Lists {
+                    own: vec![index.revoked],
+                    official: if index.root_key == official_key {
+                        Vec::new()
+                    } else {
+                        packages::kept_revocations(&official_key)?
+                    },
+                    own_name: if out.name.is_empty() { packages::address_of(&source_owned) } else { out.name.clone() },
+                    official_name,
+                };
+                let r = packages::known_as(&known, &source_owned, &index.root_key);
+                let address = if packages::web(&source_owned) {
+                    packages::address_of(&source_owned)
+                } else if let Some(found) = r.filter(|x| packages::web(&x.address)) {
+                    found.address.clone()
+                } else {
+                    String::new()
+                };
+                let this_platform = platform();
+                for p in index.packages {
+                    let mut listed = RepositoryPackage {
+                        id: p.id.clone(),
+                        name: p.name,
+                        summary: p.summary,
+                        license: p.license,
+                        publisher: p.publisher_name,
+                        publisher_key: p.publisher_key.clone(),
+                        tags: p.tags,
+                        versions: Vec::new(),
+                    };
+                    let pub_keys = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
+                    for v in p.versions {
+                        let incompatible = repository::incompatible(&v, OSCAIRN_VERSION, &this_platform);
+                        let withdrawn = packages::withdrawal(&lists, &p.id, &v.version, &pub_keys, &[]);
+                        let parts: Vec<PackagePartInfo> = v
+                            .parts
+                            .into_iter()
+                            .map(|q| PackagePartInfo {
+                                kind: q.kind,
+                                role: q.role,
+                                id: q.id,
+                                version: q.version,
+                                name: String::new(),
+                                platform: String::new(),
+                                items: u32::try_from(q.items).unwrap_or(u32::MAX),
+                                size: q.size,
+                                installed: q.installed,
+                                here: true,
+                                status: String::new(),
+                            })
+                            .collect();
+                        let exports: Vec<(String, String)> = if address.is_empty() {
+                            Vec::new()
+                        } else {
+                            v.exports
+                                .into_iter()
+                                .map(|e| {
+                                    let suffix = if e.is_empty() { String::new() } else { format!("-{e}") };
+                                    let url = format!("{address}/exports/{}/{}/{}-{}{suffix}.olib", p.id, v.version, p.id, v.version);
+                                    (e, url)
+                                })
+                                .collect()
+                        };
+                        listed.versions.push(PackageVersion {
+                            version: v.version,
+                            channel: v.channel,
+                            yanked: v.yanked,
+                            incompatible,
+                            sha256: v.manifest_sha256,
+                            size: v.size,
+                            installed: v.installed,
+                            types: v.types.into_iter().collect(),
+                            dependencies: v.dependencies,
+                            withdrawn,
+                            parts,
+                            exports,
+                        });
+                    }
+                    out.packages.push(listed);
+                }
+                Ok(())
+            })();
+            match run {
+                Ok(()) => out.state = "done".to_owned(),
+                Err(e) => {
+                    out.state = "failed".to_owned();
+                    out.error = e;
+                }
+            }
+            out.id = id;
+            if let Ok(mut guard) = job_bg.lock() {
+                *guard = out;
+            }
+        });
+        self.packages_install.package_work = Some(PackageWork { id, cancel, job, thread: Some(handle) });
+        Ok(id)
+    }
+
+    /// `Session::packageJob` (`packages.cpp:750`).
+    pub fn package_job(&mut self, id: u64) -> Result<PackageJob, String> {
+        let Some(work) = self.packages_install.package_work.as_ref().filter(|w| w.id == id) else {
+            return Err(format!("no package job {id}"));
+        };
+        let guard = work.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.clone())
+    }
+}
