@@ -19,7 +19,12 @@
 namespace fs = std::filesystem;
 using namespace oscairn;
 using Event = kick::clap::Event;
+#ifdef OSCAIRN_LV2_HOST_ORACLE_CPP
+namespace oscairn { std::shared_ptr<PluginHost> loadLv2PluginCpp(const std::string&, const std::string&, double, uint32_t, ProcessingMode, Lv2BufferLimits); }
+#else
 namespace oscairn { std::shared_ptr<PluginHost> loadLv2Plugin(const std::string&, const std::string&, double, uint32_t, ProcessingMode, Lv2BufferLimits); }
+#define loadLv2PluginCpp loadLv2Plugin
+#endif
 
 static std::string hex(const std::string& bytes) {
     if (bytes.empty()) return "-";
@@ -87,7 +92,7 @@ int main() {
             bundle = unhex(tb); id = unhex(ti);
             Lv2BufferLimits limits{def, maxp, maxt};
             try {
-                slots[slot] = loadLv2Plugin(bundle, id, rate, frames, mode ? ProcessingMode::Offline : ProcessingMode::Realtime, limits);
+                slots[slot] = loadLv2PluginCpp(bundle, id, rate, frames, mode ? ProcessingMode::Offline : ProcessingMode::Realtime, limits);
                 std::printf("load %zu ok\n", slot);
             } catch (const std::exception& e) {
                 std::printf("load %zu err %s\n", slot, error_text(e).c_str());
