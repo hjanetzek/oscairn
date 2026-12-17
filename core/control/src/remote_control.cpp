@@ -661,8 +661,11 @@ namespace oscairn
     namespace { // a package's parts (RFC 0050), as library.contents, packages.installed and packages.job give them
         std::vector<Control::PackagePartInfo> partsOf(V list) {
             std::vector<Control::PackagePartInfo> out;
-            for(auto q:array(list))out.push_back({string(field(q,"kind")),string(field(q,"role")),string(field(q,"id")),string(field(q,"version")),string(field(q,"name")),string(field(q,"platform")),
-                                                  uint32_t(integer(field(q,"items"))),uint64_t(integer(field(q,"size"))),uint64_t(integer(field(q,"installed"))),boolean(field(q,"here"))});
+            for(auto q:array(list)) {
+                out.push_back({string(field(q,"kind")),string(field(q,"role")),string(field(q,"id")),string(field(q,"version")),string(field(q,"name")),string(field(q,"platform")),
+                               uint32_t(integer(field(q,"items"))),uint64_t(integer(field(q,"size"))),uint64_t(integer(field(q,"installed"))),boolean(field(q,"here"))});
+                if(const auto s=detail::member(q,"status"))out.back().status=string(s);
+            }
             return out;
         }
     }
