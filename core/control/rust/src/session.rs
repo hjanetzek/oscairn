@@ -938,19 +938,24 @@ impl Session {
             return Ok(());
         }
         let prior = self.off_modes.get(&node).copied();
+        let restore = |s: &mut Self| match prior {
+            Some(m) => {
+                s.off_modes.insert(node, m);
+            }
+            None => {
+                s.off_modes.remove(&node);
+            }
+        };
         let result = self.edit_wires(|s| {
             s.off_modes.insert(node, mode);
-            s.build_parts()
+            if let Err(e) = s.build_parts() {
+                restore(s);
+                return Err(e);
+            }
+            Ok(())
         });
         if let Err(e) = result {
-            match prior {
-                Some(m) => {
-                    self.off_modes.insert(node, m);
-                }
-                None => {
-                    self.off_modes.remove(&node);
-                }
-            }
+            restore(self);
             return Err(e);
         }
         self.ramp_gains = true; // as set_node_enabled
