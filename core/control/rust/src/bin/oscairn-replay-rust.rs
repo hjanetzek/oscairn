@@ -34,7 +34,7 @@ fn generic(path: &Path) -> String {
 /// A client in --socket mode: its connection (none once the server closed it), or an app's, restricted, in process.
 enum Connection {
     Socket(Option<Stream>),
-    Local(JsonRpc),
+    Local(Box<JsonRpc>),
 }
 
 /// --socket: the server, its private folder and endpoint, and the clients' connections.
@@ -175,7 +175,7 @@ impl Replay {
                 }
                 let mut rpc = JsonRpc::new();
                 rpc.restrict(bits);
-                sockets.clients.insert(n, Connection::Local(rpc));
+                sockets.clients.insert(n, Connection::Local(Box::new(rpc)));
             }
             "poll" if self.sockets.is_some() => {
                 let now = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
