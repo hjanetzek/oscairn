@@ -14,7 +14,10 @@ use std::time::Instant;
 struct GateGuard(*const AtomicBool);
 impl Drop for GateGuard {
     fn drop(&mut self) {
-        unsafe { (&*self.0).store(false, Ordering::Release) };
+        unsafe {
+            crate::tsan::release(&*self.0);
+            (&*self.0).store(false, Ordering::Release);
+        }
     }
 }
 
@@ -37,7 +40,9 @@ impl Host {
         if head.wrapping_sub(self.tail.load(Ordering::Acquire)) == MAX_EVENTS {
             return false;
         }
+        crate::tsan::acquire(&self.tail);
         self.commands[head % MAX_EVENTS] = *event;
+        crate::tsan::release(&self.head);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
@@ -157,6 +162,7 @@ impl Host {
             self.state_silences.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        crate::tsan::acquire(&self.gate);
         let _guard = GateGuard(&self.gate as *const AtomicBool);
         if self.faulted.load(Ordering::SeqCst) {
             silence(outputs, no, frames);
@@ -172,11 +178,13 @@ impl Host {
         let mut total = 0usize;
         let mut tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
+        crate::tsan::acquire(&self.head);
         while tail != head && total < MAX_BLOCK_EVENTS {
             self.ordered[total] = Timed { event: self.commands[tail % MAX_EVENTS], order: total as u32 };
             total += 1;
             tail = tail.wrapping_add(1);
         }
+        crate::tsan::release(&self.tail);
         self.tail.store(tail, Ordering::Release);
         let event_slice: &[Event] = if count == 0 { &[] } else { unsafe { std::slice::from_raw_parts(events, count as usize) } };
         for event in event_slice {
