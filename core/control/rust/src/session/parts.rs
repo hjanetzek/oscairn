@@ -508,8 +508,11 @@ impl Session {
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
             s.forget_part_controls(id); // its controls go with it, and every target on them
             s.scenes.forget_part(id);
+            s.physical.assignments.retain(|o| o.part != id);
             s.build_parts()
-        })
+        })?;
+        self.controller.invalidate();
+        Ok(())
     }
 
     /// Session::insertIntoPart: a node into the part's chain at `index` (its length appends).
