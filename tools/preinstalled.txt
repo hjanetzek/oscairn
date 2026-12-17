@@ -3,8 +3,8 @@
 # tools/preinstall-fetch.py fetches and checks them; tools/release-macos.sh fails if one does not
 # verify. An asset library a listed package needs must be listed too, at the version the device
 # would pick (the newest stable one).
-org.oscairn.fm 0.6.11
-org.oscairn.va 0.14.2
+org.oscairn.fm 0.6.12
+org.oscairn.va 0.15.1
 org.oscairn.organ 0.1.2
 org.oscairn.sampler 0.10.4
 org.oscairn.effects 0.3.9
