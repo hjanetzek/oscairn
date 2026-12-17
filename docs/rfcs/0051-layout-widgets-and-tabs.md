@@ -258,6 +258,9 @@ Layout format version 2 adds one element (version 1 files still read, unchanged)
     { "module": "Vowel", "field": "", "index": 0 },
     { "id": 42 } ],
   "data": ["formants"],                      // optional: plugin-computed feeds it draws (below)
+  "selection": "operator",                   // optional (#716): the selection or table it shares
+  "knobs": [                                 // optional (#736): per entry of `selection`, indices into `parameters`
+    [0, 1], [2, 3] ],                        //   the screen knobs play for the chosen entry
   "fallback": { "element": "range", "parameter": { "module": "Vowel", "field": "", "index": 0 },
                 "high": { "id": 42 } },      // drawn when the widget cannot be
   "place": { "x": 0, "y": 0, "w": 6, "h": 4 } }
@@ -269,6 +272,9 @@ Layout format version 2 adds one element (version 1 files still read, unchanged)
   a `selection` (`id`, `count` from 1 to 64, `label`) is drawn by the host once, as a row of numbered buttons the
   cursor reaches and a press then the dial, or a touch, chooses on, and is no parameter (not saved, not automated, played by no screen
   knob). A `detail` from it shows the chosen entry's controls, which the knobs under the screen play first.
+- `knobs` (optional, #736) names, per entry of the shared `selection`, the indices into `parameters` the screen knobs
+  play for the chosen entry; it requires `selection`, has as many entries as the selection, and each index is a bound
+  parameter. The knobs follow the selection without a `detail`, after any detail's controls.
 - `fallback` is any vocabulary element (or a `label`): it is drawn where widgets are compiled out, where the
   host does not support `api`, where the file fails to compile or breaks its limits at run time. Required, so
   a widget never leaves a hole.

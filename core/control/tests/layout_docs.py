@@ -118,4 +118,21 @@ for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='
     compared += 1
 assert compared > 60, f'only {compared} widget cases compared'
 
+# A widget's screen-knob mapping (#736): per entry of its shared selection, indices into its bound parameters.
+def knob_widget(knobs, selection=True):
+    widget = {'element': 'widget', 'source': 'widgets/w.slint', 'component': 'W', 'api': 1,
+              'place': {'x': 0, 'y': 0, 'w': 1, 'h': 1}, 'fallback': stepper,
+              'parameters': [stepper['parameter'], range_['parameter']], 'knobs': knobs}
+    if selection:
+        widget['selection'] = 'op'
+    return {**base, 'version': 2, 'pages': [{'id': 'p', 'title': 'P', 'elements': [
+        {'element': 'selection', 'id': 'op', 'count': 2}, widget]}]}
+
+
+assert refused(knob_widget([[1, 0], [0, 1]])) == [], refused(knob_widget([[1, 0], [0, 1]]))
+assert refused(knob_widget([[0], [0]], selection=False)), 'a widget mapping knobs without a selection is refused'
+assert refused(knob_widget([[0], [-1]])), 'a negative knob parameter index is refused'
+assert refused(knob_widget([[0], [128]])), 'a knob parameter index past 127 is refused'
+assert refused(knob_widget([[0], [0]] * 33)), 'more than 64 knob entries is refused'
+
 print('PASSED')

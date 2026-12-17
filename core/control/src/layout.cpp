@@ -2,6 +2,9 @@
 #include "oscairn/layout.h"
 #include "sheredom/json.h"
 #include "JsonInput.h"
+#include <cstdlib>
+#include <climits>
+#include <cmath>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -269,7 +272,7 @@ namespace oscairn
                     else if(kind == "view") allowed.push_back("name");
                     else if(kind == "table") allowed.insert(allowed.end(), {"rows", "columns"});
                     else if(kind == "detail") allowed.insert(allowed.end(), {"from", "elements"});
-                    else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "data", "selection", "fallback"});
+                    else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "knobs", "data", "selection", "fallback"});
                     else if(kind == "selection" && two) allowed.push_back("count");
                     else if(kind == "selection") return problem(file, here, "is a selection, which needs format version 2");
                     else if(kind == "widget") return problem(file, here, "is a widget, which needs format version 2");
@@ -397,12 +400,15 @@ namespace oscairn
                         if(auto e = wholeMember(el, "api", file, here, api); e) return e;
                         if(api < 1 || api > 0xFFFFFFFFll) return problem(file, here + "/api", "is not a widget API version");
                         if(!detail::member(el, "place")) return missing(file, here, "place");
+                        long long bound = 0;
                         if(const V params = detail::member(el, "parameters"))
                         {
                             if(params->type != json_type_array) return problem(file, here + "/parameters", "is not an array of parameters");
-                            if(static_cast<const json_array_s*>(params->payload)->length > 128) return problem(file, here + "/parameters", "binds more than 128 parameters");
+                            const auto* list = static_cast<const json_array_s*>(params->payload);
+                            if(list->length > 128) return problem(file, here + "/parameters", "binds more than 128 parameters");
+                            bound = static_cast<long long>(list->length);
                             std::size_t k = 0;
-                            for(auto* r = static_cast<const json_array_s*>(params->payload)->start; r; r = r->next, ++k)
+                            for(auto* r = list->start; r; r = r->next, ++k)
                             {
                                 Ref ref1;
                                 const std::string at = here + "/parameters/" + std::to_string(k);
@@ -416,12 +422,47 @@ namespace oscairn
                             for(auto* d = names ? static_cast<const json_array_s*>(data->payload)->start : nullptr; d; d = d->next) names = names && d->value->type == json_type_string;
                             if(!names) return problem(file, here + "/data", "is not an array of feed names");
                         }
+                        bool hasSelection = false;
+                        std::string selectionName;
+                        long long selectionCount = 0;
                         if(detail::member(el, "selection"))
                         {
-                            std::string name;
-                            if(auto e = stringMember(el, "selection", file, here + "/selection", name); e) return e;
-                            if(std::none_of(tables.begin(), tables.end(), [&](const auto& t) { return t.first == name; }))
-                                return problem(file, here + "/selection", "points to no selection or table on the page: \"" + name + "\"");
+                            if(auto e = stringMember(el, "selection", file, here + "/selection", selectionName); e) return e;
+                            const auto table = std::find_if(tables.begin(), tables.end(), [&](const auto& t) { return t.first == selectionName; });
+                            if(table == tables.end())
+                                return problem(file, here + "/selection", "points to no selection or table on the page: \"" + selectionName + "\"");
+                            hasSelection = true;
+                            selectionCount = table->second;
+                        }
+                        if(const V knobs = detail::member(el, "knobs"))
+                        {
+                            if(!hasSelection) return problem(file, here + "/knobs", "needs a \"selection\"");
+                            if(knobs->type != json_type_array) return problem(file, here + "/knobs", "is not an array of knob parameters");
+                            const auto* entries = static_cast<const json_array_s*>(knobs->payload);
+                            if(entries->length > 64) return problem(file, here + "/knobs", "has more than 64 entries");
+                            if(static_cast<long long>(entries->length) != selectionCount)
+                                return problem(file, here + "/knobs", "has " + std::to_string(entries->length) + " entries; selection \"" + selectionName + "\" has " + std::to_string(selectionCount));
+                            std::size_t e = 0;
+                            for(auto* entry = entries->start; entry; entry = entry->next, ++e)
+                            {
+                                const std::string at = here + "/knobs/" + std::to_string(e);
+                                if(entry->value->type != json_type_array) return problem(file, at, "is not an array of parameter indices");
+                                const auto* list = static_cast<const json_array_s*>(entry->value->payload);
+                                if(list->length > 128) return problem(file, at, "names more than 128 parameters");
+                                std::size_t k = 0;
+                                for(auto* v = list->start; v; v = v->next, ++k)
+                                {
+                                    const std::string ip = at + "/" + std::to_string(k);
+                                    if(v->value->type != json_type_number) return problem(file, ip, "is not a whole number");
+                                    const auto* num = static_cast<const json_number_s*>(v->value->payload);
+                                    const double d = std::strtod(std::string(num->number, num->number_size).c_str(), nullptr);
+                                    if(!std::isfinite(d) || std::trunc(d) != d) return problem(file, ip, "is not a whole number");
+                                    const long long idx = d >= 9223372036854775808.0 ? LLONG_MAX : d <= -9223372036854775808.0 ? LLONG_MIN : static_cast<long long>(d);
+                                    if(d != static_cast<double>(idx)) return problem(file, ip, "is not a whole number");
+                                    if(idx < 0 || idx >= bound)
+                                        return problem(file, ip, bound == 0 ? "is not a bound parameter index (the widget binds none)" : "is not a bound parameter index (0 to " + std::to_string(bound - 1) + ")");
+                                }
+                            }
                         }
                         const V fallback = detail::member(el, "fallback");
                         if(!fallback) return missing(file, here, "fallback");
@@ -619,7 +660,17 @@ namespace oscairn
     std::filesystem::path layoutFolder(const std::filesystem::path& build, const std::string& id)
     {
         std::error_code e;
-        const auto layouts = (std::filesystem::is_directory(build, e) ? build : build.parent_path()) / "Layouts";
+        std::filesystem::path layouts;
+        if(std::filesystem::is_directory(build, e))
+        {
+            const auto inside = build / "Layouts";
+            const auto beside = build.parent_path() / "Layouts";
+            std::error_code ie, be;
+            const bool hasInside = std::filesystem::exists(std::filesystem::symlink_status(inside, ie));
+            const bool hasBeside = !hasInside && !build.parent_path().empty() && std::filesystem::exists(std::filesystem::symlink_status(beside, be));
+            layouts = hasBeside ? beside : inside;
+        }
+        else layouts = build.parent_path() / "Layouts";
         if(!layoutFolderName(id)) return layouts;
         // By the name as listed, so a case-insensitive file system matches as a device's does, and never through a link.
         for(std::filesystem::directory_iterator it(layouts, e), end; !e && it != end; it.increment(e))

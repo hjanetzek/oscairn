@@ -229,7 +229,9 @@ if(NOT CMAKE_CROSSCOMPILING)
         endif()
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
-    set_tests_properties(control-rust PROPERTIES TIMEOUT 300)
+    # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
+    # 7 workspace crates in ~270s on macos-15, leaving <30s for files_vectors under a 300s timeout.
+    set_tests_properties(control-rust PROPERTIES TIMEOUT 600)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         set(control_replay_driver "${oscairn_replay_rust}")
         set(control_replay_transcripts ${control_rust_transcripts})
@@ -256,7 +258,7 @@ if(Python3_Interpreter_FOUND)
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)
-    set_tests_properties(control-replay PROPERTIES TIMEOUT 180) # every transcript in one run: 41 s under TSan on main before the controller-input transcripts
+    set_tests_properties(control-replay PROPERTIES TIMEOUT 360) # every transcript in one run: reached 172.59 s under TSan on PR #751 (#23), leaving <8 s headroom
 endif()
 
 add_library(oscairn-control-fixture MODULE tests/control_fixture.cpp)
