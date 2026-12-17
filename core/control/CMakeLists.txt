@@ -164,6 +164,7 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/capture_recording.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/trust_keys_setlists.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_export.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.

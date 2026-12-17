@@ -25,6 +25,7 @@ mod assignments;
 mod budget;
 mod controller_input;
 mod controls;
+mod export;
 mod library;
 mod packages_read;
 mod packages_uninstall;
@@ -45,6 +46,7 @@ pub use controller_input::{
     NavigationAction, Waiting, ENCODINGS, GROUP_ROLES, MIDI_MESSAGES,
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
+pub use export::ExportSigning;
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{

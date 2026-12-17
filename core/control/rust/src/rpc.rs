@@ -19,6 +19,7 @@ mod assignments;
 mod budget;
 mod controllers;
 mod controls;
+mod export;
 mod library;
 mod packages_read;
 mod packages_uninstall;
@@ -751,6 +752,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "library.save" => packages_read::library_save(session, p),
         "library.load" => packages_read::library_load(session, p),
+        "library.export" => export::library_export(session, p),
+        "library.exportLibrary" => export::library_export_library(session, p),
         "packages.installed" => packages_read::installed(session, p),
         "packages.removal" => packages_read::removal(session, p),
         "packages.preinstalled" => packages_read::preinstalled(session, p),
