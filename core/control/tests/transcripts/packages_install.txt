@@ -1,5 +1,5 @@
-# RFC 0049 stage 4 section 6 slice 7a (#23): library.install, packages.list,
-# and packages.job. Blessed from the C++ Session.
+# RFC 0049 stage 4 section 6 slices 7a-7b (#23): library.install, packages.list,
+# packages.install, packages.addPart, and packages.job. Blessed from the C++ Session.
 ! session 48000 512
 
 # Missing / empty / non-zip targets for library.install.
@@ -90,3 +90,71 @@
 4< {"jsonrpc":"2.0","id":80,"error":{"code":-32008,"message":"packages.list takes no file path from an app","data":{"permissions":[]}}}
 4> {"jsonrpc":"2.0","id":81,"method":"packages.job","params":{"job":1}}
 4< {"jsonrpc":"2.0","id":81,"error":{"code":-32602,"message":"no package job 1","data":null}}
+
+# Parameter validation: packages.install.
+> {"jsonrpc":"2.0","id":90,"method":"packages.install","params":{}}
+< {"jsonrpc":"2.0","id":90,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":91,"method":"packages.install","params":{"source":42,"id":"org.example.x"}}
+< {"jsonrpc":"2.0","id":91,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":92,"method":"packages.install","params":{"source":"<data>/repo"}}
+< {"jsonrpc":"2.0","id":92,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":93,"method":"packages.install","params":{"source":"<data>/repo","id":123}}
+< {"jsonrpc":"2.0","id":93,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":94,"method":"packages.install","params":{"source":"<data>/repo","id":""}}
+< {"jsonrpc":"2.0","id":94,"error":{"code":-32602,"message":"which package?","data":null}}
+> {"jsonrpc":"2.0","id":95,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","version":1}}
+< {"jsonrpc":"2.0","id":95,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":96,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","acceptUnsignedCode":"yes"}}
+< {"jsonrpc":"2.0","id":96,"error":{"code":-32602,"message":"Expected a boolean","data":null}}
+> {"jsonrpc":"2.0","id":97,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","replace":"yes"}}
+< {"jsonrpc":"2.0","id":97,"error":{"code":-32602,"message":"Expected a boolean","data":null}}
+> {"jsonrpc":"2.0","id":98,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","optional":"all"}}
+< {"jsonrpc":"2.0","id":98,"error":{"code":-32602,"message":"Expected an array","data":null}}
+> {"jsonrpc":"2.0","id":99,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","optional":[1]}}
+< {"jsonrpc":"2.0","id":99,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":100,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","grant":[]}}
+< {"jsonrpc":"2.0","id":100,"error":{"code":-32602,"message":"grant is an object of {version, key, permissions} by app ID","data":null}}
+> {"jsonrpc":"2.0","id":101,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","grant":{"app":{"version":"1.0","key":"","permissions":["bogus"]}}}}
+< {"jsonrpc":"2.0","id":101,"error":{"code":-32602,"message":"grant names an unknown permission: bogus","data":null}}
+> {"jsonrpc":"2.0","id":102,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x","extra":1}}
+< {"jsonrpc":"2.0","id":102,"error":{"code":-32602,"message":"Unknown or duplicate parameter field","data":null}}
+
+# Parameter validation and missing package: packages.addPart.
+> {"jsonrpc":"2.0","id":110,"method":"packages.addPart","params":{}}
+< {"jsonrpc":"2.0","id":110,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":111,"method":"packages.addPart","params":{"id":"org.example.x"}}
+< {"jsonrpc":"2.0","id":111,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":112,"method":"packages.addPart","params":{"id":1,"part":"opt"}}
+< {"jsonrpc":"2.0","id":112,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":113,"method":"packages.addPart","params":{"id":"org.example.x","part":1}}
+< {"jsonrpc":"2.0","id":113,"error":{"code":-32602,"message":"Expected a string","data":null}}
+> {"jsonrpc":"2.0","id":114,"method":"packages.addPart","params":{"id":"org.example.x","part":"opt","extra":1}}
+< {"jsonrpc":"2.0","id":114,"error":{"code":-32602,"message":"Unknown or duplicate parameter field","data":null}}
+> {"jsonrpc":"2.0","id":115,"method":"packages.addPart","params":{"id":"org.example.x","part":"opt","grant":[]}}
+< {"jsonrpc":"2.0","id":115,"error":{"code":-32602,"message":"grant is an object of {version, key, permissions} by app ID","data":null}}
+> {"jsonrpc":"2.0","id":116,"method":"packages.addPart","params":{"id":"org.example.x","part":"opt","grant":{"app":{"version":"1.0","key":"","permissions":["bogus"]}}}}
+< {"jsonrpc":"2.0","id":116,"error":{"code":-32602,"message":"grant names an unknown permission: bogus","data":null}}
+> {"jsonrpc":"2.0","id":117,"method":"packages.addPart","params":{"id":"no.such.pkg","part":"opt"}}
+< {"jsonrpc":"2.0","id":117,"error":{"code":-32602,"message":"no package no.such.pkg with parts is installed","data":null}}
+> {"jsonrpc":"2.0","id":118,"method":"packages.addPart","params":{"id":"no.such.pkg","part":"opt","grant":{"com.example.app":{"version":"1.0","key":"","permissions":["play"]}}}}
+< {"jsonrpc":"2.0","id":118,"error":{"code":-32602,"message":"no package no.such.pkg with parts is installed","data":null}}
+
+# App-connection grants (-32008): client 2 (play only) and client 4 (system only).
+2> {"jsonrpc":"2.0","id":120,"method":"packages.install","params":{"source":"https://repo.example.com","id":"org.example.x"}}
+2< {"jsonrpc":"2.0","id":120,"error":{"code":-32008,"message":"packages.install needs the system permission","data":{"permissions":["system"]}}}
+2> {"jsonrpc":"2.0","id":121,"method":"packages.addPart","params":{"id":"org.example.x","part":"opt"}}
+2< {"jsonrpc":"2.0","id":121,"error":{"code":-32008,"message":"packages.addPart needs the system permission","data":{"permissions":["system"]}}}
+4> {"jsonrpc":"2.0","id":122,"method":"packages.install","params":{"source":"https://repo.example.com","id":"org.example.x","grant":{"app":{"version":"1.0","key":"","permissions":["play"]}}}}
+4< {"jsonrpc":"2.0","id":122,"error":{"code":-32008,"message":"packages.install takes no grant from an app: only the person confirms what an app may do","data":{"permissions":[]}}}
+4> {"jsonrpc":"2.0","id":123,"method":"packages.addPart","params":{"id":"org.example.x","part":"opt","grant":{"app":{"version":"1.0","key":"","permissions":["play"]}}}}
+4< {"jsonrpc":"2.0","id":123,"error":{"code":-32008,"message":"packages.addPart takes no grant from an app: only the person confirms what an app may do","data":{"permissions":[]}}}
+4> {"jsonrpc":"2.0","id":124,"method":"packages.install","params":{"source":"<data>/repo","id":"org.example.x"}}
+4< {"jsonrpc":"2.0","id":124,"error":{"code":-32008,"message":"packages.install takes no file path from an app","data":{"permissions":[]}}}
+4> {"jsonrpc":"2.0","id":125,"method":"packages.install","params":{"source":"https://repo.example.com","id":"org.example.x","replace":true}}
+4< {"jsonrpc":"2.0","id":125,"error":{"code":-32008,"message":"packages.install takes no replace from an app: replacing what is installed is the user's choice","data":{"permissions":[]}}}
+4> {"jsonrpc":"2.0","id":126,"method":"packages.addPart","params":{"id":"no.such.pkg","part":"opt"}}
+4< {"jsonrpc":"2.0","id":126,"error":{"code":-32602,"message":"no package no.such.pkg with parts is installed","data":null}}
+
+# Deterministic job creation (missing repo starts job 1).
+> {"jsonrpc":"2.0","id":130,"method":"packages.install","params":{"source":"<data>/missing-repo","id":"org.example.x"}}
+< {"jsonrpc":"2.0","id":130,"result":{"job":1}}
