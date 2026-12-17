@@ -15,7 +15,7 @@ fn withdrawn_json(w: &Withdrawal) -> String {
     }
 }
 
-fn parts_json(list: &[PackagePartInfo]) -> String {
+pub(super) fn parts_json(list: &[PackagePartInfo]) -> String {
     let out: Vec<String> = list
         .iter()
         .map(|q| {
@@ -38,7 +38,7 @@ fn parts_json(list: &[PackagePartInfo]) -> String {
     join(&out)
 }
 
-fn part_json(x: &PackagePart, bytes: bool) -> String {
+pub(super) fn part_json(x: &PackagePart, bytes: bool) -> String {
     let extra = if bytes { format!(r#","bytes":{}"#, x.bytes) } else { String::new() };
     format!(r#"{{"id":{},"version":{},"kind":{},"name":{}{extra}}}"#, quote(&x.id), quote(&x.version), quote(&x.kind), quote(&x.name))
 }

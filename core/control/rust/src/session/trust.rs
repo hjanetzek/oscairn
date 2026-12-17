@@ -158,6 +158,13 @@ impl Session {
         keys
     }
 
+    pub(super) fn trust_keys_with_built_in(&self) -> Result<Vec<TrustedKey>, String> {
+        let keys = read_trust().map_err(|e| match e {
+            TrustError::Invalid(s) | TrustError::Failed(s) => s,
+        })?;
+        Ok(self.with_built_in(keys))
+    }
+
     /// `Session::trustedKeys`: `trust.json`'s, then the built-in publisher keys, then the shipped
     /// repositories' root keys (trusted for `repositories` only), each unless `trust.json` overrides it.
     pub fn trusted_keys(&self) -> Result<Vec<TrustedKey>, TrustError> {

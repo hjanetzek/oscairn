@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Integration tests for RFC 0049 stage 4 section 6 slice 5:
+//! library.contents, library.uninstall, packages.removePart, and packages.uninstall.
+
+use oscairn_control::json::{self, Value};
+use oscairn_control::{JsonRpc, Session};
+use oscairn_package::manifest::Manifest;
+use oscairn_package::rules::platform;
+use oscairn_package::signing::Key;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempHome {
+    path: PathBuf,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl TempHome {
+    fn new(label: &str) -> Result<Self, String> {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("oscairn-pkguninst-{label}-{}-{n}", std::process::id()));
+        if path.exists() {
+            fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        let prev = std::env::var_os("OSCAIRN_DATA_HOME");
+        std::env::set_var("OSCAIRN_DATA_HOME", &path);
+        Ok(Self { path, prev })
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
+            None => std::env::remove_var("OSCAIRN_DATA_HOME"),
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn call(rpc: &mut JsonRpc, session: &mut Session, method: &str, params: &str) -> Result<Value, String> {
+    let req = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+    let reply = rpc.dispatch(session, req.as_bytes()).ok_or("no reply")?;
+    json::parse(reply.as_bytes()).ok_or_else(|| format!("invalid reply JSON: {reply}"))
+}
+
+fn as_str(v: Option<&Value>) -> Result<&str, String> {
+    match v {
+        Some(Value::String(s)) => Ok(s),
+        other => Err(format!("expected string, got {other:?}")),
+    }
+}
+
+fn as_u64(v: Option<&Value>) -> Result<u64, String> {
+    match v {
+        Some(Value::Number(s)) => s.parse::<u64>().map_err(|e| e.to_string()),
+        other => Err(format!("expected number, got {other:?}")),
+    }
+}
+
+fn as_bool(v: Option<&Value>) -> Result<bool, String> {
+    match v {
+        Some(Value::Bool(b)) => Ok(*b),
+        other => Err(format!("expected bool, got {other:?}")),
+    }
+}
+
+fn as_array(v: Option<&Value>) -> Result<&[Value], String> {
+    match v {
+        Some(Value::Array(a)) => Ok(a),
+        other => Err(format!("expected array, got {other:?}")),
+    }
+}
+
+fn err_code(v: &Value) -> Result<&str, String> {
+    match v.member("error").and_then(|e| e.member("code")) {
+        Some(Value::Number(s)) => Ok(s),
+        other => Err(format!("expected error code, got {other:?} in {v:?}")),
+    }
+}
+
+fn err_msg(v: &Value) -> Result<&str, String> {
+    as_str(v.member("error").and_then(|e| e.member("message")))
+}
+
+fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn seed_library(home: &Path, id: &str, name: &str) -> Result<(), String> {
+    let dir = home.join("Libraries").join(id);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_file(&dir.join("library.json"), format!(r#"{{"format":"oscairn.library","version":1,"id":"{id}","name":"{name}"}}"#).as_bytes())
+}
+
+fn seed_plugin(home: &Path, format: &str, id: &str, version: &str, name: &str) -> Result<(), String> {
+    let folder = home.join("Plugins").join(format).join(oscairn_package::rules::plugin_folder_name(id, version));
+    write_file(
+        &folder.join("plugin.json"),
+        format!(r#"{{"format":"{format}","id":"{id}","version":"{version}","name":"{name}","license":"MIT"}}"#).as_bytes(),
+    )?;
+    let plat = folder.join(platform());
+    let ext = if format == "clap" { "clap" } else { "lv2" };
+    write_file(&plat.join(format!("dummy.{ext}")), b"stub")
+}
+
+fn seed_app(home: &Path, id: &str, version: &str, name: &str, listing: &str) -> Result<(), String> {
+    let folder = home.join("Apps").join(format!("{id}@{version}"));
+    write_file(
+        &folder.join("installed.json"),
+        format!(r#"{{"listing":"{listing}","name":"{name}","installed":100,"key":"","status":"unsigned","permissions":[]}}"#).as_bytes(),
+    )?;
+    write_file(&folder.join("app.json"), b"{}")
+}
+
+fn write_packages_json(home: &Path, packages_array_body: &str) -> Result<(), String> {
+    write_file(
+        &home.join("packages.json"),
+        format!("{{\"format\":\"oscairn.packages\",\"version\":2,\"packages\":[{packages_array_body}]}}\n").as_bytes(),
+    )
+}
+
+#[test]
+fn library_uninstall_and_dependent_refusals() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("lib-uninst")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+
+    // Missing library.
+    let miss = call(&mut rpc, &mut session, "library.uninstall", r#"{"library":"nope"}"#)?;
+    assert_eq!(err_code(&miss)?, "-32005");
+    assert_eq!(err_msg(&miss)?, "Performance: no such library installed");
+
+    // Unknown field evenIfUsed rejected on RPC.
+    let bad_field = call(&mut rpc, &mut session, "library.uninstall", r#"{"library":"nope","evenIfUsed":true}"#)?;
+    assert_eq!(err_code(&bad_field)?, "-32602");
+
+    // Standalone library with no dependents.
+    seed_library(&home.path, "solo-lib", "Solo")?;
+    let ok = call(&mut rpc, &mut session, "library.uninstall", r#"{"library":"solo-lib"}"#)?;
+    assert!(as_bool(ok.member("result").and_then(|r| r.member("accepted")))?);
+    assert!(!home.path.join("Libraries/solo-lib").exists());
+
+    // #586: library held by a format 4 package, which is needed by two dependents.
+    seed_library(&home.path, "base-lib", "Base")?;
+    seed_library(&home.path, "dep-one", "Dep One")?;
+    seed_library(&home.path, "dep-two", "Dep Two")?;
+    write_packages_json(
+        &home.path,
+        concat!(
+            r#"{"id":"base-pkg","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Base Pkg","#,
+            r#""parts":[{"kind":"library","role":"required","id":"base-lib","version":"1.0.0","platform":"","name":"Base","items":0,"installed":10,"listing":"aaaa"}],"optional":[]},"#,
+            r#"{"id":"dep-one","version":"2.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{"id":"base-pkg","version":"1.0.0"}],"name":"Dep One"}"#,
+        ),
+    )?;
+    let ref1 = call(&mut rpc, &mut session, "library.uninstall", r#"{"library":"base-lib"}"#)?;
+    assert_eq!(err_code(&ref1)?, "-32005");
+    assert_eq!(err_msg(&ref1)?, "Performance: base-pkg is needed by dep-one 2.0.0; remove it first");
+    assert!(home.path.join("Libraries/base-lib").exists());
+
+    // Two dependents -> plural "remove them first".
+    write_packages_json(
+        &home.path,
+        concat!(
+            r#"{"id":"base-pkg","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Base Pkg","#,
+            r#""parts":[{"kind":"library","role":"required","id":"base-lib","version":"1.0.0","platform":"","name":"Base","items":0,"installed":10,"listing":"aaaa"}],"optional":[]},"#,
+            r#"{"id":"dep-one","version":"2.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{"id":"base-pkg","version":"1.0.0"}],"name":"Dep One"},"#,
+            r#"{"id":"dep-two","version":"","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{"id":"base-pkg","version":"1.0.0"}],"name":"Dep Two"}"#,
+        ),
+    )?;
+    let ref2 = call(&mut rpc, &mut session, "library.uninstall", r#"{"library":"base-lib"}"#)?;
+    assert_eq!(err_code(&ref2)?, "-32005");
+    assert_eq!(err_msg(&ref2)?, "Performance: base-pkg is needed by dep-one 2.0.0, dep-two; remove them first");
+
+    // evenIfUsed bypasses refusal.
+    session.uninstall_library_even_if_used("base-lib", true)?;
+    assert!(!home.path.join("Libraries/base-lib").exists());
+    Ok(())
+}
+
+#[test]
+fn packages_remove_part_preserves_siblings() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("rem-part")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+
+    seed_library(&home.path, "req-lib", "Required")?;
+    seed_library(&home.path, "opt-lib", "Optional")?;
+    seed_app(&home.path, "com.example.app", "1.0.0", "App", "cccc")?;
+    let plat = platform();
+    write_packages_json(
+        &home.path,
+        &format!(
+            concat!(
+                r#"{{"id":"suite","version":"1.0.0","kind":"package","repository":"https://r.example","plugins":[],"sha256":"abc","signers":[],"otherBuild":false,"needs":[],"name":"Suite","#,
+                r#""parts":["#,
+                r#"{{"kind":"library","role":"required","id":"req-lib","version":"1.0.0","platform":"","name":"Required","items":0,"installed":10,"listing":"aaaa"}},"#,
+                r#"{{"kind":"library","role":"optional","id":"opt-lib","version":"1.0.0","platform":"","name":"Optional","items":0,"installed":20,"listing":"bbbb"}},"#,
+                r#"{{"kind":"app","role":"optional","id":"com.example.app","version":"1.0.0","platform":"{plat}","name":"App","items":0,"installed":30,"listing":"cccc","permissions":["play"]}}"#,
+                r#"],"optional":["opt-lib"]}}"#,
+            ),
+            plat = plat,
+        ),
+    )?;
+
+    // Refuses missing package, required library part, and non-library optional part.
+    let e1 = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"missing","part":"opt-lib"}"#)?;
+    assert_eq!(err_msg(&e1)?, "refused: no package missing with parts is installed");
+    let e2 = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"req-lib"}"#)?;
+    assert_eq!(err_msg(&e2)?, "refused: req-lib is not an optional part of suite installed here");
+    let e3 = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"com.example.app"}"#)?;
+    assert_eq!(err_msg(&e3)?, "refused: com.example.app is not an optional part of suite installed here");
+
+    // Removes optional library part and keeps app's listing and permissions aligned.
+    let ok = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"opt-lib"}"#)?;
+    assert!(as_bool(ok.member("result").and_then(|r| r.member("accepted")))?);
+    assert!(!home.path.join("Libraries/opt-lib").exists());
+    assert!(home.path.join("Libraries/req-lib").exists());
+
+    let raw = fs::read(home.path.join("packages.json")).map_err(|e| e.to_string())?;
+    let doc = json::parse(&raw).ok_or("invalid packages.json")?;
+    let pkg = as_array(doc.member("packages"))?.first().ok_or("no package")?;
+    let parts = as_array(pkg.member("parts"))?;
+    assert_eq!(parts.len(), 2);
+    let app_part = parts.get(1).ok_or("no app part")?;
+    assert_eq!(as_str(app_part.member("listing"))?, "cccc");
+    let perms = as_array(app_part.member("permissions"))?;
+    assert_eq!(perms.len(), 1);
+    assert_eq!(as_str(perms.first())?, "play");
+    assert!(as_array(pkg.member("optional"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn packages_uninstall_format4_shared_unused_and_appdata() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("pkg-uninst")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+
+    seed_library(&home.path, "main-lib", "Main")?;
+    seed_library(&home.path, "shared-lib", "Shared")?;
+    seed_library(&home.path, "dep-a", "Dep A")?;
+    seed_library(&home.path, "dep-b", "Dep B")?;
+    seed_plugin(&home.path, "clap", "org.example.synth", "1.0.0", "Synth")?;
+    seed_app(&home.path, "com.example.App", "1.0.0", "MyApp", "dddd")?;
+    write_file(&home.path.join("AppData/com.example.App/save.txt"), b"state")?;
+    write_file(&home.path.join("AppOwners/com.example.app"), b"com.example.App\n\n")?;
+
+    // main-pkg needs dep-a, which needs dep-b; holder-pkg shares shared-lib and needs nothing.
+    write_packages_json(
+        &home.path,
+        &format!(
+            concat!(
+                r#"{{"id":"main-pkg","version":"1.0.0","kind":"package","repository":"","plugins":[{{"format":"clap","id":"org.example.synth","version":"1.0.0"}}],"sha256":"","signers":[],"otherBuild":false,"needs":[{{"id":"dep-a","version":"1.0.0"}}],"name":"Main Pkg","#,
+                r#""parts":["#,
+                r#"{{"kind":"library","role":"required","id":"main-lib","version":"1.0.0","platform":"","name":"Main","items":0,"installed":10,"listing":"1111"}},"#,
+                r#"{{"kind":"library","role":"required","id":"shared-lib","version":"1.0.0","platform":"","name":"Shared","items":0,"installed":10,"listing":"2222"}},"#,
+                r#"{{"kind":"build","role":"required","id":"","version":"","platform":"{plat}","name":"","items":0,"installed":10,"listing":"3333","builds":[{{"format":"clap","id":"org.example.synth","version":"1.0.0"}}]}},"#,
+                r#"{{"kind":"app","role":"required","id":"com.example.App","version":"1.0.0","platform":"{plat}","name":"MyApp","items":0,"installed":10,"listing":"dddd","permissions":[]}}"#,
+                r#"],"optional":[]}},"#,
+                r#"{{"id":"holder-pkg","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Holder","#,
+                r#""parts":[{{"kind":"library","role":"required","id":"shared-lib","version":"1.0.0","platform":"","name":"Shared","items":0,"installed":10,"listing":"2222"}}],"optional":[]}},"#,
+                r#"{{"id":"dep-a","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{{"id":"dep-b","version":"1.0.0"}}],"name":"Dep A"}},"#,
+                r#"{{"id":"dep-b","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Dep B"}}"#,
+            ),
+            plat = plat,
+        ),
+    )?;
+
+    // Refused to uninstall dep-a while main-pkg depends on it.
+    let refused = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"dep-a"}"#)?;
+    assert_eq!(err_code(&refused)?, "-32005");
+    assert!(err_msg(&refused)?.contains("is used by Main Pkg 1.0.0; nothing was removed"));
+
+    // Uninstall main-pkg with withUnused: true and withData: true.
+    let ok = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"main-pkg","withUnused":true,"withData":true}"#)?;
+    let removed = as_array(ok.member("result").and_then(|r| r.member("removed")))?;
+    let ids: Vec<&str> = removed.iter().map(|x| as_str(x.member("id"))).collect::<Result<_, _>>()?;
+    assert_eq!(ids, vec!["main-pkg", "dep-a", "dep-b"]);
+    assert!(!home.path.join("Libraries/main-lib").exists());
+    assert!(!home.path.join("Libraries/dep-a").exists());
+    assert!(!home.path.join("Libraries/dep-b").exists());
+    assert!(home.path.join("Libraries/shared-lib").exists(), "shared library part held by holder-pkg must stay");
+    assert!(!home.path.join("Apps/com.example.App@1.0.0").exists());
+    assert!(!home.path.join("AppData/com.example.App").exists());
+    assert!(!home.path.join("AppOwners/com.example.app").exists());
+
+    // Remaining packages.json holds only holder-pkg.
+    let inst = call(&mut rpc, &mut session, "packages.installed", "{}")?;
+    let pkgs = as_array(inst.member("result").and_then(|r| r.member("packages")))?;
+    assert_eq!(pkgs.len(), 1);
+    assert_eq!(as_str(pkgs.first().and_then(|p| p.member("id")))?, "holder-pkg");
+    Ok(())
+}
+
+#[test]
+fn library_contents_format4_and_hostile_inputs() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("contents")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+
+    // Missing file and non-zip file.
+    let miss = call(&mut rpc, &mut session, "library.contents", r#"{"file":"/nonexistent/path/x.olib"}"#)?;
+    assert_eq!(err_code(&miss)?, "-32005");
+    assert_eq!(err_msg(&miss)?, "not a usable Oscairn archive: it is not a zip archive");
+
+    let junk = home.path.join("junk.olib");
+    write_file(&junk, b"not a zip at all")?;
+    let bad = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&junk.to_string_lossy())))?;
+    assert_eq!(err_msg(&bad)?, "not a usable Oscairn archive: it is not a zip archive");
+
+    // Corrupt format 4 folder (has blobs/ but no library.json).
+    let corrupt = home.path.join("corrupt");
+    fs::create_dir_all(corrupt.join("blobs")).map_err(|e| e.to_string())?;
+    let c_err = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&corrupt.to_string_lossy())))?;
+    assert_eq!(err_code(&c_err)?, "-32005");
+    assert!(err_msg(&c_err)?.starts_with("not a usable Oscairn package:"));
+
+    // Valid signed format 4 .olib with a library part and an app part for this platform.
+    let src_lib = home.path.join("src-lib");
+    write_file(&src_lib.join("Sounds/Lead/sound.json"), br#"{"format":"oscairn.sound","version":1}"#)?;
+    let src_app = home.path.join("src-app");
+    write_file(&src_app.join("app.json"), br#"{"format":"oscairn.app","version":1,"id":"com.example.demo","versionName":"1.0.0","name":"Demo","entry":"index.html","permissions":[]}"#)?;
+    write_file(&src_app.join("index.html"), b"<h1>hi</h1>")?;
+
+    let plat = platform();
+    let manifest_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.pack","name":"Demo Pack","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"plugins":[],"parts":["#,
+            r#"{{"kind":"library","role":"required","id":"org.example.lib","version":"1.0.0","name":"Demo Lib","listing":{{"sha256":"{z1}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"s1","name":"Lead","path":"Sounds/Lead"}}]}},"#,
+            r#"{{"kind":"app","role":"required","id":"com.example.demo","version":"1.0.0","name":"Demo App","platform":"{plat}","listing":{{"sha256":"{z2}","size":1}},"installed":1,"sha256":"{z2}","signatures":[]}}"#,
+            r#"]}}"#,
+        ),
+        plat = plat,
+        z1 = "1".repeat(64),
+        z2 = "2".repeat(64),
+    );
+    let manifest = Manifest::parse(manifest_json.as_bytes()).map_err(|e| e.to_string())?;
+    let key = Key::from_seed(&[7u8; 32]);
+    let olib = home.path.join("demo.olib");
+    let _ = oscairn_package::write::write(&olib, &manifest, &[src_lib, src_app], Some(&key)).map_err(|e| e.to_string())?;
+
+    let res = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))?;
+    let r = res.member("result").ok_or_else(|| format!("expected result, got {res:?}"))?;
+    assert_eq!(as_str(r.member("id"))?, "org.example.pack");
+    assert_eq!(as_str(r.member("kind"))?, "package");
+    assert_eq!(as_u64(r.member("format"))?, 4);
+    assert_eq!(as_str(r.member("release"))?, "1.0.0");
+    assert_eq!(as_str(r.member("signer").and_then(|s| s.member("status")))?, "unknown");
+    assert_eq!(as_str(r.member("signer").and_then(|s| s.member("publicKey")))?, key.public_key());
+
+    let parts = as_array(r.member("parts"))?;
+    assert_eq!(parts.len(), 2);
+    let app_part = parts.get(1).ok_or("no app part")?;
+    assert_eq!(as_str(app_part.member("kind"))?, "app");
+    assert_eq!(as_str(app_part.member("status"))?, "", "#717: app part emits status field");
+    assert!(as_bool(app_part.member("here"))?);
+
+    let code = as_array(r.member("code"))?;
+    assert_eq!(code.len(), 1);
+    let app_code = code.first().ok_or("no code entry")?;
+    assert_eq!(as_str(app_code.member("kind"))?, "app");
+    assert_eq!(as_str(app_code.member("status"))?, "unsigned");
+    assert_eq!(app_code.member("granted"), Some(&Value::Null));
+
+    // Trust the key for content -> signer.status becomes "trusted".
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":false}}"#, key.public_key()),
+    )?;
+    let trusted = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))?;
+    assert_eq!(as_str(trusted.member("result").and_then(|x| x.member("signer")).and_then(|s| s.member("status")))?, "trusted");
+
+    // Revoke the key -> signer.status becomes "revoked".
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":true}}"#, key.public_key()),
+    )?;
+    let revoked = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))?;
+    assert_eq!(as_str(revoked.member("result").and_then(|x| x.member("signer")).and_then(|s| s.member("status")))?, "revoked");
+    Ok(())
+}
+
+#[test]
+fn packages_uninstall_even_if_used_selective_and_symlink_appdata() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("pkg-uninst-extra")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+
+    // Even if used forces uninstall of a dependency.
+    seed_library(&home.path, "dep-x", "Dep X")?;
+    seed_library(&home.path, "dep-y", "Dep Y")?;
+    seed_library(&home.path, "top", "Top")?;
+    seed_app(&home.path, "com.example.keep", "1.0.0", "Keep", "eeee")?;
+    write_file(&home.path.join("AppData/com.example.keep/data.bin"), b"keep")?;
+
+    let outside = home.path.join("outside-target");
+    write_file(&outside.join("secret.txt"), b"do-not-delete")?;
+    seed_app(&home.path, "com.example.link", "1.0.0", "Link", "ffff")?;
+    fs::create_dir_all(home.path.join("AppData")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, home.path.join("AppData/com.example.link")).map_err(|e| e.to_string())?;
+
+    write_packages_json(
+        &home.path,
+        &format!(
+            concat!(
+                r#"{{"id":"top","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{{"id":"dep-x","version":"1.0.0"}},{{"id":"dep-y","version":"1.0.0"}}],"name":"Top","#,
+                r#""parts":["#,
+                r#"{{"kind":"library","role":"required","id":"top","version":"1.0.0","platform":"","name":"Top","items":0,"installed":1,"listing":"a"}},"#,
+                r#"{{"kind":"app","role":"required","id":"com.example.keep","version":"1.0.0","platform":"{plat}","name":"Keep","items":0,"installed":1,"listing":"eeee","permissions":[]}}"#,
+                r#"],"optional":[]}},"#,
+                r#"{{"id":"dep-x","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Dep X"}},"#,
+                r#"{{"id":"dep-y","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Dep Y"}},"#,
+                r#"{{"id":"link-pkg","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Link","#,
+                r#""parts":[{{"kind":"app","role":"required","id":"com.example.link","version":"1.0.0","platform":"{plat}","name":"Link","items":0,"installed":1,"listing":"ffff","permissions":[]}}],"optional":[]}}"#,
+            ),
+            plat = plat,
+        ),
+    )?;
+
+    // Selective withUnused removes dep-x only, leaves dep-y; withData omitted keeps AppData.
+    let ok = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"top","withUnused":["dep-x"]}"#)?;
+    let ids: Vec<&str> = as_array(ok.member("result").and_then(|r| r.member("removed")))?
+        .iter()
+        .map(|x| as_str(x.member("id")))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(ids, vec!["top", "dep-x"]);
+    assert!(home.path.join("Libraries/dep-y").exists());
+    assert!(home.path.join("AppData/com.example.keep/data.bin").exists());
+
+    // Symlink AppData is unlinked without deleting the target directory's files.
+    let _ = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"link-pkg","withData":true}"#)?;
+    assert!(fs::symlink_metadata(home.path.join("AppData/com.example.link")).is_err());
+    assert!(outside.join("secret.txt").exists(), "symlink target must remain intact");
+
+    // Re-seed a dependent on dep-y and force-uninstall with evenIfUsed: true.
+    seed_library(&home.path, "user-lib", "User")?;
+    write_packages_json(
+        &home.path,
+        concat!(
+            r#"{"id":"user-lib","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[{"id":"dep-y","version":"1.0.0"}],"name":"User"},"#,
+            r#"{"id":"dep-y","version":"1.0.0","kind":"library","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Dep Y"}"#,
+        ),
+    )?;
+    let forced = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"dep-y","evenIfUsed":true}"#)?;
+    assert_eq!(as_array(forced.member("result").and_then(|r| r.member("removed")))?.len(), 1);
+    assert!(!home.path.join("Libraries/dep-y").exists());
+    Ok(())
+}

@@ -21,6 +21,7 @@ mod controllers;
 mod controls;
 mod library;
 mod packages_read;
+mod packages_uninstall;
 mod recording;
 mod repositories;
 mod scenes;
@@ -753,6 +754,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "packages.installed" => packages_read::installed(session, p),
         "packages.removal" => packages_read::removal(session, p),
         "packages.preinstalled" => packages_read::preinstalled(session, p),
+        "library.contents" => packages_uninstall::library_contents(session, p),
+        "library.uninstall" => packages_uninstall::library_uninstall(session, p),
+        "packages.removePart" => packages_uninstall::remove_part(session, p),
+        "packages.uninstall" => packages_uninstall::uninstall(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
