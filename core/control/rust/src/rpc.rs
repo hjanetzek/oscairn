@@ -14,11 +14,13 @@ use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod assets;
 mod assignments;
 mod controllers;
 mod controls;
 mod library;
 mod recording;
+mod repositories;
 mod scenes;
 mod trust;
 pub(crate) use controls::curve_from;
@@ -861,6 +863,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "setlists.save" => trust::setlists_save(session, p),
         "library.types" | "library.libraries" | "library.folders" | "library.addFolder" | "library.removeFolder" | "library.rescan" | "library.query"
         | "library.favorite" | "library.tag" | "library.edit" | "library.copy" | "library.delete" => library::handle(session, method, p),
+        "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" => assets::dispatch(session, method, p),
+        "packages.repositories" => repositories::repositories(session, p),
+        "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
+            repositories::mutate(session, method, p)
+        }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }

@@ -181,6 +181,30 @@ mod unix {
         let (unit, avail, blocks) = (u64::from(stat.f_frsize), u64::from(stat.f_bavail), u64::from(stat.f_blocks));
         Ok((avail.saturating_mul(unit), blocks.saturating_mul(unit)))
     }
+
+    /// Available bytes for an unprivileged user on `path`'s filesystem (`std::filesystem::space().available`).
+    pub fn available_space(path: &Path) -> io::Result<u64> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `c` is NUL-terminated and `stat` is writable for `statvfs`.
+        if unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `statvfs` returned 0, so `stat` is initialized.
+        let stat = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let frsize = if stat.f_frsize != 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+        #[allow(clippy::unnecessary_cast)]
+        Ok((stat.f_bavail as u64).saturating_mul(frsize))
+    }
+
+    /// Plain-file flag, hard link count, and byte size for `path`, without following symlinks (`lstat`).
+    pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.is_file(), meta.nlink(), meta.len()))
+    }
 }
 
 #[cfg(windows)]
@@ -570,5 +594,56 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok((available, capacity))
+    }
+
+    /// Available bytes for the calling user on `path`'s filesystem (`std::filesystem::space().available`).
+    pub fn available_space(path: &Path) -> io::Result<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut available: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated and `available` is writable.
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(available)
+    }
+
+    /// Plain-file flag (not a directory or reparse point), hard link count, and byte size, without following links.
+    pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        };
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated; handle is closed by `Handle`.
+        let file = Handle(unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        });
+        if file.0 == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-data Windows struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `file.0` is a valid handle and `info` is writable.
+        if unsafe { GetFileInformationByHandle(file.0, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let plain = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok((plain, u64::from(info.nNumberOfLinks), size))
     }
 }

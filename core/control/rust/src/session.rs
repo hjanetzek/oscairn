@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
 
+mod assets;
 mod assignments;
 mod controller_input;
 mod controls;
@@ -27,10 +28,12 @@ mod library;
 mod parts;
 mod performance;
 mod recording;
+mod repositories;
 mod scenes;
 mod setlists;
 mod trust;
 mod undo;
+pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
@@ -45,6 +48,7 @@ pub use parts::{
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
 pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
+pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
 
@@ -430,6 +434,7 @@ pub struct Session {
     performance: performance::State,
     trust: trust::State,
     library: Option<crate::files::library::Library>,
+    repositories: repositories::State,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -634,6 +639,7 @@ impl Session {
             recording: recording::State::default(),
             trust: trust::State::default(),
             library: None,
+            repositories: repositories::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
