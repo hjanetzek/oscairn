@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 mod assignments;
 mod controllers;
 mod controls;
+mod library;
 mod recording;
 mod scenes;
 mod trust;
@@ -858,6 +859,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "keys.list" | "keys.make" => trust::keys(session, method, p),
         "setlists.get" => trust::setlists_get(session, p),
         "setlists.save" => trust::setlists_save(session, p),
+        "library.types" | "library.libraries" | "library.folders" | "library.addFolder" | "library.removeFolder" | "library.rescan" | "library.query"
+        | "library.favorite" | "library.tag" | "library.edit" | "library.copy" | "library.delete" => library::handle(session, method, p),
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }

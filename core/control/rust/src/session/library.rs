@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Library browsing, indexed folders, and item metadata (`Session::libraryTypes`, `libraries`,
+//! `libraryFolders`, `addLibraryFolder`, `removeLibraryFolder`, `libraryRescan`, `libraryQuery`,
+//! `libraryFavorite`, `libraryTag`, `libraryEdit`, `libraryCopy`, `deleteLibraryItem`), ported
+//! from `core/control/src/performance.cpp`, `budget.cpp` and `session.h`.
+
+use super::performance::{bad, check_info_fields};
+use super::{PerformanceInfo, Session};
+use crate::files::{info, item_types, library};
+use crate::json::{self, Value};
+use std::path::Path;
+
+/// Errors returned by library methods that distinguish invalid arguments (`-32602`) from failures (`-32005`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibraryError {
+    Invalid(String),
+    Failed(String),
+}
+
+/// An item type listed by `library.types` (`Control::LibraryType`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryType {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub plural: String,
+    pub storage: String,
+    pub owner: String,
+    pub read_only: bool,
+}
+
+/// One item returned by `library.query`, with its resolved type ID and session-level flags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryQueryItem {
+    pub item: library::LibraryItem,
+    pub type_id: String,
+    pub unfit: String,
+    pub missing: bool,
+}
+
+/// The result of `library.query` (`Control::LibraryResult`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LibraryQueryResult {
+    pub items: Vec<LibraryQueryItem>,
+    pub tags: Vec<(String, u32)>,
+    pub total: u32,
+    pub tag_colors: Vec<(String, String)>,
+    pub hidden_tags: Vec<String>,
+}
+
+fn type_of<'a>(types: &'a [item_types::ItemType], kind: &str) -> Result<&'a item_types::ItemType, String> {
+    item_types::item_type(types, kind).filter(|t| t.indexed()).ok_or_else(|| bad(format!("no item type {kind} in the library")))
+}
+
+/// Recursively copies `from` into `to` (which must not yet exist), rejecting symbolic links.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let entries = std::fs::read_dir(from).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if kind.is_symlink() {
+            return Err(format!("cannot copy symbolic link {}", src.display()));
+        } else if kind.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else if kind.is_file() {
+            std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a saved Performance or Sound folder names a plugin build not in the store (`Session::missingPlugins`).
+fn missing_plugins(directory: &str) -> bool {
+    let dir = Path::new(directory);
+    let sound = dir.join("sound.json");
+    let file = if sound.exists() { sound } else { dir.join("performance.json") };
+    let Ok(bytes) = info::read_bounded(&file, info::MAX_FILE) else { return false };
+    let Some(doc) = json::parse(&bytes) else { return false };
+    let Some(Value::Array(nodes)) = doc.member("nodes") else { return false };
+    if nodes.len() > 256 {
+        return false;
+    }
+    for node in nodes {
+        let Some(plugin) = node.member("plugin") else { continue };
+        let (Some(Value::String(format)), Some(Value::String(id)), Some(Value::String(version))) =
+            (plugin.member("format"), plugin.member("id"), plugin.member("version"))
+        else {
+            return false;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        // shortcut: no bundledPlugins_ on the Rust Session yet, so only the plugin store is checked.
+        if Session::stored_plugin(format, id, version).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+impl Session {
+    /// Returns `(id, kind)` if `id_or_kind` names an indexed item type known to the library.
+    pub(crate) fn indexed_item_type(&mut self, id_or_kind: &str) -> Result<Option<(String, String)>, String> {
+        let lib = self.library()?;
+        Ok(item_types::item_type(&lib.types, id_or_kind).filter(|t| t.indexed()).map(|t| (t.id.clone(), t.kind().to_owned())))
+    }
+
+    /// `Session::libraryTypes`.
+    pub fn library_types(&mut self) -> Result<Vec<LibraryType>, String> {
+        let lib = self.library()?;
+        let installed = lib.installed();
+        Ok(lib
+            .types
+            .iter()
+            .map(|t| LibraryType {
+                id: t.id.clone(),
+                kind: t.kind().to_owned(),
+                name: t.name.clone(),
+                plural: t.plural.clone(),
+                storage: t.storage.clone(),
+                owner: t.owner.clone(),
+                read_only: !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner),
+            })
+            .collect())
+    }
+
+    /// `Session::libraries`.
+    pub fn libraries(&mut self) -> Result<Vec<library::InstalledLibrary>, String> {
+        Ok(self.library()?.installed())
+    }
+
+    /// `Session::libraryFolders`.
+    pub fn library_folders(&mut self) -> Result<Vec<String>, String> {
+        Ok(self.library()?.folders().to_vec())
+    }
+
+    /// `Session::addLibraryFolder`.
+    pub fn add_library_folder(&mut self, folder: &str) -> Result<(), LibraryError> {
+        let lib = self.library().map_err(LibraryError::Failed)?;
+        lib.add_folder(folder).map_err(|e| if e.starts_with("not a folder: ") { LibraryError::Invalid(e) } else { LibraryError::Failed(e) })
+    }
+
+    /// `Session::removeLibraryFolder`.
+    pub fn remove_library_folder(&mut self, folder: &str) -> Result<(), LibraryError> {
+        let lib = self.library().map_err(LibraryError::Failed)?;
+        lib.remove_folder(folder).map_err(|e| {
+            if e.starts_with("not a folder the library indexes: ") {
+                LibraryError::Invalid(e)
+            } else {
+                LibraryError::Failed(e)
+            }
+        })
+    }
+
+    /// `Session::libraryRescan`.
+    pub fn library_rescan(&mut self) -> Result<u32, String> {
+        Ok(self.library()?.rescan())
+    }
+
+    /// `Session::libraryQuery`.
+    pub fn library_query(&mut self, query: &library::LibraryQuery) -> Result<LibraryQueryResult, String> {
+        let lib = self.library()?;
+        lib.collect();
+        let result = lib.query(query);
+        let types: Vec<String> =
+            result.items.iter().map(|i| item_types::item_type(&lib.types, &i.kind).map_or_else(|| i.kind.clone(), |t| t.id.clone())).collect();
+        let items = result
+            .items
+            .into_iter()
+            .zip(types)
+            .map(|(item, type_id)| {
+                let missing = missing_plugins(&item.path);
+                // shortcut: Rust Session has no budget_ yet (so budget_.cpu == 0 and unfit stays empty).
+                LibraryQueryItem { item, type_id, unfit: String::new(), missing }
+            })
+            .collect();
+        Ok(LibraryQueryResult { items, tags: result.tags, total: result.total, tag_colors: result.tag_colors, hidden_tags: result.hidden_tags })
+    }
+
+    /// `Session::libraryFavorite`.
+    pub fn library_favorite(&mut self, id: &str, favorite: bool) -> Result<(), String> {
+        self.library()?.set_favorite(id, favorite)
+    }
+
+    /// `Session::libraryTag`.
+    pub fn library_tag(&mut self, tag: &str, hidden: bool, color: &str) -> Result<(), LibraryError> {
+        let lib = self.library().map_err(LibraryError::Failed)?;
+        lib.set_tag(tag, hidden, color).map_err(|e| {
+            if e == "invalid tag" || e == "a tag's color is #rrggbb, or empty for none" {
+                LibraryError::Invalid(e)
+            } else {
+                LibraryError::Failed(e)
+            }
+        })
+    }
+
+    /// `Session::libraryEdit`.
+    pub fn library_edit(&mut self, id: &str, edit: &PerformanceInfo) -> Result<(), String> {
+        let updated = {
+            let lib = self.library()?;
+            let item = lib.find(id).ok_or_else(|| bad("no such library item"))?;
+            if !item.library.is_empty() {
+                return Err(bad("a locked library's items cannot be edited; copy it into your own first"));
+            }
+            if item.read_only {
+                return Err(bad("it is read-only: the package of its type is not installed, or it is indexed in place"));
+            }
+            let t = type_of(&lib.types, &item.kind)?;
+            let doc = Path::new(&item.path).join(&t.document);
+            let mut cur = info::read_info_file(&doc, &t.format, &lib.types)?;
+            check_info_fields(&edit.name, &edit.description, &edit.tags, &edit.color)?;
+            cur.name.clone_from(&edit.name);
+            cur.description.clone_from(&edit.description);
+            cur.tags.clone_from(&edit.tags);
+            cur.color.clone_from(&edit.color);
+            info::write_info(&doc, &cur)?;
+            lib.rescan();
+            (cur.name, cur.description, cur.tags, cur.color)
+        };
+        if self.performance.info.id == id {
+            let (name, description, tags, color) = updated;
+            self.performance.info.name = name;
+            self.performance.info.description = description;
+            self.performance.info.tags = tags;
+            self.performance.info.color = color;
+        }
+        Ok(())
+    }
+
+    /// `Session::libraryCopy`.
+    pub fn library_copy(&mut self, id: &str) -> Result<String, String> {
+        let lib = self.library()?;
+        let from = lib.find(id).ok_or_else(|| bad("no such library item"))?.clone();
+        if from.read_only {
+            return Err(bad("it is read-only: the package of its type is not installed, or it is indexed in place"));
+        }
+        let locked = !from.library.is_empty();
+        let name = if locked { from.name.clone() } else { format!("{} copy", if from.name.is_empty() { "Untitled" } else { &from.name }) };
+        let to = lib.new_folder(&name, &from.kind)?;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = copy_tree(Path::new(&from.path), &to) {
+            let _ = std::fs::remove_dir_all(&to);
+            return Err(e);
+        }
+        let rewrite = (|| -> Result<String, String> {
+            let t = type_of(&lib.types, &from.kind)?;
+            let doc = to.join(&t.document);
+            let mut cur = info::read_info_file(&doc, &t.format, &lib.types)?;
+            cur.id = library::random_id();
+            cur.name = name;
+            cur.parent.clear();
+            cur.revision = library::random_id();
+            cur.hash = info::content_hash_file(&doc)?;
+            if locked {
+                cur.origin = info::Origin { library: from.library, item: from.id, hash: cur.hash.clone() };
+            }
+            info::write_info(&doc, &cur)?;
+            lib.rescan();
+            Ok(cur.id)
+        })();
+        if rewrite.is_err() {
+            let _ = std::fs::remove_dir_all(&to);
+        }
+        rewrite
+    }
+
+    /// `Session::deleteLibraryItem`.
+    pub fn delete_library_item(&mut self, id: &str) -> Result<(), String> {
+        let lib = self.library()?;
+        let item = lib.find(id).ok_or_else(|| bad("no such library item"))?;
+        if item.in_place {
+            return Err(bad("an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead"));
+        }
+        let path = item.path.clone();
+        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+        lib.rescan();
+        lib.forget_orphans();
+        Ok(())
+    }
+}

@@ -86,7 +86,7 @@ pub(super) struct State {
     fresh: bool,
     /// The builds add() was given in this process (addedBuilds), by canonical path.
     added: std::collections::BTreeSet<PathBuf>,
-    info: PerformanceInfo,
+    pub(super) info: PerformanceInfo,
     /// The folder the open Performance's saved files are in (openRoot_), as given.
     open_root: Option<String>,
     /// Whether this engine has opened or saved one (opened_), which reopenPerformance reads.
