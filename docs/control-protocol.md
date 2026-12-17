@@ -1907,7 +1907,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `kind` `build`, `assets`, `library`, `licenses` or `app`, `role` `required` or `optional` (only a library part
   may be optional: an example library), `items` a library part's item count, `installed` the bytes it
   installs and `here` whether the archive holds it (an archive made for one device leaves out other
-  platforms' builds). Its `items` and `code` are those of the parts it holds. `library.install` and
+  platforms' builds); an app part also carries `status`, how its publisher was judged when installed
+  (`trusted`, `unknown` or `unsigned`; empty when not judged, as in an archive's contents). Its `items` and `code` are those of the parts it holds. `library.install` and
   `packages.install` take an optional `optional`, the IDs of the optional parts to install: absent, from a
   file every one the archive holds, from a repository the ones its last install chose (a part new since
   then is left out) or, for a first install, every one. Required parts always install, in order: asset
@@ -1937,7 +1938,7 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   that the package does not carry come from the newest stable release of a package in the same
   repository carrying them. `packages.list`'s versions gain `parts` (the assets and library parts, with
   `size`, without names or platforms; absent for a version 3 release). `packages.installed` lists such a
-  package as `kind` `package` at its release, with the `parts` it holds (only such a package has `parts`); its parts are not rows of their own. `packages.json` is
+  package as `kind` `package` at its release, with the `parts` it holds (only such a package has `parts`); its parts are not rows of their own. An app part carries `status` as `library.contents` does: `trusted`, `unknown` or `unsigned` from its installed record (empty for one installed before the judgment was kept). `packages.json` is
   then version 2. `packages.addPart` (`{id,part}` and optional `grant`, from the trusted client only, as for `packages.install`) adds an optional part to an installed package from the
   repository it came from, at its installed release, fetching only that part, and returns `{job}`
   (refused for a package installed from a file: install the file again with the part chosen).
@@ -1949,8 +1950,9 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
   data folder, the program its `app.json` names for this platform made runnable and nothing else (a
   package keeps no file modes), with `Apps/<id>@<version>/installed.json` written last (`{listing,name,
-  installed,key,permissions,confirmed}`: the one key the install was judged by, empty when unsigned, the
-  permissions granted, and when the person confirmed them, in seconds since 1970); the whole version folder is then read-only, and one without `installed.json` is
+  installed,key,status,permissions,confirmed}`: the one key the install was judged by, empty when unsigned,
+  how that signer was judged (`trusted`, `unknown` or `unsigned`; absent in records written before it was
+  kept), the permissions granted, and when the person confirmed them, in seconds since 1970); the whole version folder is then read-only, and one without `installed.json` is
   an install cut short. The app's data folder `AppData/<id>/` is made and bound to that key
   (`AppOwners/<id in lower case>`). Nothing runs at install. Its build is judged as code against the
   keys trusted for `apps` (a key trusted for plugins only is `unknown` for an app): unsigned or unknown
