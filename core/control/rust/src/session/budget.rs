@@ -701,6 +701,11 @@ impl Session {
         }
     }
 
+    /// `budget_.cpu > 0 ? memoryCeiling() : 0` (used by `Session::admitRecording`).
+    pub(crate) fn recording_ceiling(&self) -> u64 {
+        if self.budget.budget.cpu > 0.0 { self.memory_ceiling() } else { 0 }
+    }
+
     /// `Session::warmMemory`.
     pub(crate) fn warm_memory(&self) -> u64 {
         // shortcut: in-process plugins report 0 resident bytes (as in C++ performance.cpp's warmMemory).
@@ -718,8 +723,8 @@ impl Session {
                 n = n.saturating_add(self.node_cost(node, "", 0).memory);
             }
         }
-        // shortcut: no prepared next Performance or recorder committed rings in Rust yet.
-        n
+        // shortcut: no prepared next Performance in Rust yet.
+        n.saturating_add(self.recording.recorder.committed_bytes())
     }
 
     /// `Session::evictOpportunistic`.

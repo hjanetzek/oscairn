@@ -69,7 +69,7 @@ pub use parts::{
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
-pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
+pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
@@ -499,6 +499,7 @@ impl OffMode {
 /// The audio thread's Session.
 pub struct SessionAudio {
     graph: GraphAudio,
+    recorder: oscairn_engine_core::recorder::RecorderAudio,
     shared: Arc<Shared>,
     transport: Transport,
     max_frames: u32,
@@ -604,8 +605,10 @@ impl Session {
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
         let capacity = NOTE_QUEUE + 256 + 1; // the queue, maxInputEvents and one
+        let (recording_state, recorder_audio) = recording::State::new(rate, frames);
         let audio = SessionAudio {
             graph: graph_audio,
+            recorder: recorder_audio,
             shared: shared.clone(),
             transport,
             max_frames: frames,
@@ -674,7 +677,7 @@ impl Session {
             floor: 0,
             saved: 0,
             performance: performance::State::default(),
-            recording: recording::State::default(),
+            recording: recording_state,
             trust: trust::State::default(),
             library: None,
             repositories: repositories::State::default(),
@@ -1167,6 +1170,7 @@ impl Session {
         self.service_controllers();
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
+        self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         self.tend_residents();
         if !self.staged {
@@ -1790,7 +1794,11 @@ impl SessionAudio {
         s.status_tempo.store(t.tempo, Relaxed);
         s.status_beat.store(t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
         let (events, tags) = (self.merged.get(..count).unwrap_or_default(), self.merged_sources.get(..count));
-        let ok = self.graph.process(outputs, frames, Some(&t), events, tags);
+        let frames_before = s.frames_processed.load(Relaxed);
+        self.recorder.begin(frames_before, &t);
+        self.recorder.graph_events(events);
+        let ok = self.graph.process_with_listener(outputs, frames, Some(&t), events, tags, Some(&mut self.recorder));
+        self.recorder.end(&self.graph, outputs, frames);
         self.transport.advance(frames);
         s.frames_processed.fetch_add(u64::from(frames), Relaxed);
         ok

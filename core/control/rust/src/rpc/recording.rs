@@ -2,9 +2,9 @@
 //! `capture.*` and `record.*` (json_rpc.cpp:1018-1180), plus `take_json` shared with the `record`
 //! notification topic.
 
-use super::{encode, fields, integer, invalid, join, node, number, string, Failure, Result};
+use super::{boolean, encode, fields, integer, invalid, join, node, number, string, Failure, Result};
 use crate::json::{self, Value};
-use crate::session::{RecordError, RecordTap, Session, Take, TapKind};
+use crate::session::{RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Session, Take, TapKind};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -55,7 +55,7 @@ fn map_record_error(err: RecordError) -> Failure {
         RecordError::Memory(m) => refused(m, "memory"),
         RecordError::Invalid(m) => Failure::new(-32602, m),
         RecordError::Busy(m) => refused(m, "busy"),
-        RecordError::Other(m) => Failure::new(-32005, m),
+        RecordError::Retro(m) | RecordError::Drive(m) | RecordError::Other(m) => Failure::new(-32005, m),
     }
 }
 
@@ -64,7 +64,7 @@ fn map_capture_error(err: RecordError) -> Failure {
         RecordError::Memory(m) => refused(m, "memory"),
         RecordError::Invalid(m) => Failure::with_data(-32602, m, r#"{"reason":"invalid"}"#),
         RecordError::Busy(m) => refused(m, "busy"),
-        RecordError::Other(m) => Failure::new(-32005, m),
+        RecordError::Retro(m) | RecordError::Drive(m) | RecordError::Other(m) => Failure::new(-32005, m),
     }
 }
 
@@ -273,6 +273,70 @@ pub(super) fn recording(session: &mut Session, method: &str, p: &Value) -> Resul
                 memory.join(","),
             ))
         }
+        "record.start" => {
+            fields(p, &["taps", "name", "from", "until", "keepGoing"])?;
+            let taps = parse_taps(session, p)?;
+            let mut when = RecordWhen::default();
+            if let Some(f) = p.member("from") {
+                if matches!(f, Value::String(_)) {
+                    if string(Some(f))? != "now" {
+                        return Err(invalid(r#"from is "now", {"secondsAgo":s} or {"bar":"next"|"last"}"#));
+                    }
+                } else {
+                    fields(f, &["secondsAgo", "bar"])?;
+                    if f.member("secondsAgo").is_some() {
+                        when.from = RecordFrom::SecondsAgo;
+                        when.seconds = number(f.member("secondsAgo"))?;
+                        if !(0.0..=3600.0).contains(&when.seconds) {
+                            return Err(invalid("secondsAgo is 0 to 3600"));
+                        }
+                    } else if f.member("bar").is_some() {
+                        let b = string(f.member("bar"))?;
+                        if b != "next" && b != "last" {
+                            return Err(invalid("bar is next or last"));
+                        }
+                        when.from = if b == "next" { RecordFrom::NextBar } else { RecordFrom::LastBar };
+                    } else {
+                        return Err(invalid(r#"from is "now", {"secondsAgo":s} or {"bar":"next"|"last"}"#));
+                    }
+                }
+            }
+            if let Some(u) = p.member("until") {
+                if matches!(u, Value::String(_)) {
+                    if string(Some(u))? != "stop" {
+                        return Err(invalid(r#"until is "stop", {"bars":n} or {"seconds":s}"#));
+                    }
+                } else {
+                    fields(u, &["bars", "seconds"])?;
+                    if u.member("bars").is_some() {
+                        when.until = RecordUntil::Bars;
+                        when.length = number(u.member("bars"))?;
+                    } else if u.member("seconds").is_some() {
+                        when.until = RecordUntil::Seconds;
+                        when.length = number(u.member("seconds"))?;
+                    } else {
+                        return Err(invalid(r#"until is "stop", {"bars":n} or {"seconds":s}"#));
+                    }
+                    if !(when.length > 0.0 && when.length <= 86400.0) {
+                        return Err(invalid("a take's length is more than 0 and at most a day"));
+                    }
+                }
+            }
+            if p.member("keepGoing").is_some() {
+                when.keep_going = boolean(p.member("keepGoing"))?;
+            }
+            if when.from == RecordFrom::SecondsAgo && session.record_retro_seconds() == 0.0 {
+                return Err(refused("the capture buffer is off; set capture.buffer to a length first", "off"));
+            }
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let take = session.record_start(&taps, name, when).map_err(|e| match e {
+                RecordError::Retro(m) => refused(m, "retro"),
+                RecordError::Invalid(m) => refused(m, "unknownTap"),
+                RecordError::Busy(m) => refused(m, "busy"),
+                RecordError::Memory(m) | RecordError::Drive(m) | RecordError::Other(m) => refused(m, "drive"),
+            })?;
+            Ok(format!(r#"{{"take":{take}}}"#))
+        }
         "record.retro" => {
             fields(p, &["seconds", "taps"])?;
             let taps = parse_taps(session, p)?;
@@ -284,7 +348,7 @@ pub(super) fn recording(session: &mut Session, method: &str, p: &Value) -> Resul
                 RecordError::Memory(m) => refused(m, "memory"),
                 RecordError::Invalid(m) => refused(m, "unknownTap"),
                 RecordError::Busy(m) => refused(m, "busy"),
-                RecordError::Other(m) => Failure::new(-32005, m),
+                RecordError::Retro(m) | RecordError::Drive(m) | RecordError::Other(m) => Failure::new(-32005, m),
             })?;
             Ok(ACCEPTED.to_owned())
         }
@@ -394,7 +458,12 @@ pub(super) fn recording(session: &mut Session, method: &str, p: &Value) -> Resul
             }
             Ok(export_json(id, &job))
         }
-        // shortcut: record.start and record.play wait for the RT Recorder engine (RFC 0049 step 4.7 slice 2).
+        "record.play" => {
+            fields(p, &["take"])?;
+            let take = integer(p.member("take"), u32::MAX)?;
+            session.record_play(take).map_err(map_record_error)?;
+            Ok(ACCEPTED.to_owned())
+        }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }

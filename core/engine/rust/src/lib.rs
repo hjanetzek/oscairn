@@ -20,6 +20,7 @@ mod notes;
 mod package;
 mod plan;
 pub mod pool;
+pub mod recorder;
 mod route;
 mod run;
 #[cfg(test)]
