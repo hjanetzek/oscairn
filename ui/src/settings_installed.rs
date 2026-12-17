@@ -57,6 +57,9 @@ pub struct Item {
     pub package: bool,
     /// It carries an app, whose data folder stays unless the removal says otherwise.
     pub app: bool,
+    /// How the engine judged the app's publisher when installed: `trusted`, `unknown` or `unsigned`; empty when the
+    /// package carries no app or its record was written before the judgment was kept.
+    pub publisher_status: String,
 }
 
 impl Item {
@@ -196,8 +199,14 @@ impl Installed {
                     .map(|x| {
                         let text = |k: &str| x[k].as_str().unwrap_or_default().to_string();
                         let name = if text("name").is_empty() { text("id") } else { text("name") };
-                        let app = x["parts"].as_array().is_some_and(|p| p.iter().any(|q| q["kind"] == "app"));
-                        Item { id: text("id"), version: text("version"), kind: text("kind"), name, repository: text("repository"), signers: x["signers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(), items: None, package: true, app }
+                        let parts = x["parts"].as_array();
+                        let app = parts.is_some_and(|p| p.iter().any(|q| q["kind"] == "app"));
+                        let publisher_status = parts.into_iter().flatten().filter(|q| q["kind"] == "app").fold(String::new(), |status, q| match q["status"].as_str() {
+                            Some("unknown") => "unknown".into(),
+                            Some("unsigned") if status.is_empty() => "unsigned".into(),
+                            _ => status,
+                        });
+                        Item { id: text("id"), version: text("version"), kind: text("kind"), name, repository: text("repository"), signers: x["signers"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(), items: None, package: true, app, publisher_status }
                     })
                     .collect();
                 // Removed is not always gone at once: the lists are read again until the package no longer shows.
@@ -298,7 +307,17 @@ impl Page for Installed {
         if list.is_empty() {
             return vec![faint(row("Nothing installed", ""))];
         }
-        list.iter().map(|i| faint(row(&i.name, format!("{} {}", kind_word(&i.kind), i.version).trim_end()))).collect()
+        list.iter()
+            .map(|i| {
+                let mut value = format!("{} {}", kind_word(&i.kind), i.version).trim_end().to_string();
+                let mark = crate::apps::publisher_mark(&i.publisher_status);
+                if !mark.is_empty() {
+                    value.push_str(" · ");
+                    value.push_str(mark);
+                }
+                faint(row(&i.name, value))
+            })
+            .collect()
     }
 
     fn info(&self, at: Option<usize>) -> Vec<InfoLine> {
@@ -407,6 +426,10 @@ fn item_lines(i: &Item, detail: bool) -> Vec<InfoLine> {
         lines.push(head("Publisher"));
         lines.extend(wrapped(if i.repository.is_empty() { "installed from a file" } else { &i.repository }));
     }
+    let mark = crate::apps::publisher_mark(&i.publisher_status);
+    if !mark.is_empty() {
+        lines.extend(failed(mark));
+    }
     if detail && !i.signers.is_empty() {
         lines.push(head("Key fingerprint"));
         lines.extend(i.signers.iter().map(|id| line(&fingerprint(id))));
@@ -485,7 +508,7 @@ mod tests {
 
     #[test]
     fn panel_shows_a_libraries_detail_in_full() {
-        let i = Item { id: "p1".into(), version: "".into(), kind: "plugin".into(), name: "MyPack".into(), repository: String::new(), signers: vec!["abcdefgh".into(), "ijkl".into()], items: None, package: true, app: false };
+        let i = Item { id: "p1".into(), version: "".into(), kind: "plugin".into(), name: "MyPack".into(), repository: String::new(), signers: vec!["abcdefgh".into(), "ijkl".into()], items: None, package: true, app: false, publisher_status: String::new() };
         let lines = item_lines(&i, true);
         let line_text = |n: usize| lines[n].text.as_str();
         assert!(lines[0].head && line_text(0) == "Plugin");
@@ -499,5 +522,40 @@ mod tests {
         assert!(lines[8].head && line_text(8) == "Key fingerprint");
         assert_eq!(line_text(9), "abcd efgh");
         assert_eq!(line_text(10), "ijkl");
+    }
+
+    #[test]
+    fn installed_rows_and_detail_mark_only_apps_with_unknown_or_unsigned_publishers() {
+        let packages = json!({"packages": [
+            {"id": "a", "version": "1.0", "kind": "package", "name": "Legacy", "parts": [{"kind": "app", "id": "a", "version": "1.0", "platform": "p"}]},
+            {"id": "b", "version": "1.0", "kind": "package", "name": "Plain"},
+            {"id": "c", "version": "1.0", "kind": "package", "name": "Trusted", "parts": [{"kind": "app", "id": "c", "version": "1.0", "platform": "p", "status": "trusted"}]},
+            {"id": "d", "version": "1.0", "kind": "package", "name": "Unknown", "parts": [{"kind": "app", "id": "d", "version": "1.0", "platform": "p", "status": "unknown"}]},
+            {"id": "e", "version": "1.0", "kind": "package", "name": "Unsigned", "parts": [{"kind": "app", "id": "e", "version": "1.0", "platform": "p", "status": "unsigned"}]},
+            {"id": "f", "version": "1.0", "kind": "package", "name": "Mixed", "parts": [
+                {"kind": "app", "id": "f", "version": "1.0", "platform": "p", "status": "unsigned"},
+                {"kind": "app", "id": "g", "version": "1.0", "platform": "p", "status": "unknown"}
+            ]},
+            {"id": "h", "version": "1.0", "kind": "package", "name": "Odd", "parts": [{"kind": "app", "id": "h", "version": "1.0", "platform": "p", "status": "Unknown"}]}
+        ]});
+        let mut page = Installed::default();
+        page.reply(Step::Installed, Ok(packages), &mut Ctx::default());
+        let rows = page.rows();
+        assert_eq!(
+            rows.iter().map(|r| (r.label.as_str(), r.value.as_str())).collect::<Vec<_>>(),
+            [
+                ("Legacy", "Library 1.0"),
+                ("Mixed", "Library 1.0 · unknown publisher"),
+                ("Odd", "Library 1.0"),
+                ("Plain", "Library 1.0"),
+                ("Trusted", "Library 1.0"),
+                ("Unknown", "Library 1.0 · unknown publisher"),
+                ("Unsigned", "Library 1.0 · unsigned"),
+            ]
+        );
+        let unknown = page.list().into_iter().find(|i| i.name == "Unknown").unwrap();
+        assert!(item_lines(&unknown, false).iter().any(|l| l.failed && l.text == "unknown publisher"));
+        let trusted = page.list().into_iter().find(|i| i.name == "Trusted").unwrap();
+        assert!(!item_lines(&trusted, false).iter().any(|l| l.failed));
     }
 }

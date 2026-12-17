@@ -205,6 +205,8 @@ def canonical(value, audio, names, render=False, messages=False):
         return ('null',)
     if isinstance(value, Decimal):
         return ('number', value)
+    if not audio and isinstance(value, str) and value.startswith('<') and '>\\' in value:
+        value = value.replace('\\', '/')
     return ('string', value)
 
 
@@ -464,6 +466,12 @@ def self_test():
     windows = [b'! fixture synth D:/a/b.clap', b'> {}', b'< {"path":"\\\\?\\D:\\a\\b.clap"}']
     if d := compare(unix, windows):
         failures.append(f'a Windows path in its extended form: should compare equal, got {d}')
+    unix_sub = [b'! fixture data /tmp/d', b'> {}', b'< {"path":"/tmp/d/Performances/Alpha.oscairn"}']
+    win_sub = [b'! fixture data D:/tmp/d', b'> {}', b'< {"path":"D:\\\\tmp\\\\d\\\\Performances\\\\Alpha.oscairn"}']
+    if d := compare(unix_sub, win_sub):
+        failures.append(f'a Windows path under a fixture: should compare equal, got {d}')
+    if not compare(unix_sub, win_sub, audio=True):
+        failures.append('a Windows path under a fixture with --audio: should differ, compared equal')
     if not compare(base, changed(b'0123456789abcdef', b'fedcba9876543210'), audio=True):
         failures.append('an audio hash with --audio: should differ, compared equal')
     # Fresh IDs: which are equal is compared, not their values; a files answer's hashes only between runs.
@@ -511,7 +519,7 @@ def self_test():
         pass
     for f in failures:
         print('FAIL: ' + f)
-    print(f'{len(same) + len(differ) + 11 - len(failures)} of {len(same) + len(differ) + 11} comparison checks pass')
+    print(f'{len(same) + len(differ) + 13 - len(failures)} of {len(same) + len(differ) + 13} comparison checks pass')
     return 1 if failures else 0
 
 

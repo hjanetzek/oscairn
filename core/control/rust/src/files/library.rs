@@ -146,7 +146,7 @@ fn random() -> u32 {
     h.finish() as u32
 }
 
-fn random_id() -> String {
+pub(crate) fn random_id() -> String {
     format!("{:08x}{:08x}", random(), random())
 }
 

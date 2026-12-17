@@ -19,6 +19,9 @@ pub struct Apps {
     failure: String,
     /// Tests: the apps' folder and the configuration folder, instead of the shell's.
     folders: Option<(Option<PathBuf>, Option<PathBuf>)>,
+    /// Tests: the data folder whose installed apps the page reads, instead of the shell's.
+    #[cfg(test)]
+    installed: Option<PathBuf>,
 }
 
 const ASK: &str = "Ask each time";
@@ -29,16 +32,26 @@ impl Apps {
         self.folders = Some((apps, config));
     }
 
+    #[cfg(test)]
+    pub fn set_installed(&mut self, data: Option<PathBuf>) {
+        self.installed = data;
+    }
+
     fn chosen_name(&self, action: &str) -> String {
         let offers = self.registry.offers(action);
-        self.registry.defaults.get(action).and_then(|d| offers.iter().find(|o| o.app == *d)).map_or(ASK.into(), |o| o.name.clone())
+        self.registry.defaults.get(action).and_then(|d| offers.iter().find(|o| o.app == *d)).map_or(ASK.into(), |o| o.label())
     }
 }
 
 impl Page for Apps {
     fn open(&mut self, _c: &mut Ctx) {
         self.registry = match &self.folders {
-            Some((apps, config)) => Registry::load(apps.as_deref(), config.as_deref()),
+            Some((apps, config)) => {
+                let registry = Registry::load(apps.as_deref(), config.as_deref());
+                #[cfg(test)]
+                let registry = registry.with_installed(self.installed.as_deref());
+                registry
+            }
             None => Registry::found(),
         };
         self.actions = self.registry.contested();
@@ -59,7 +72,7 @@ impl Page for Apps {
         if let Some(action) = at.and_then(|i| self.actions.get(i)) {
             lines.push(head("Offered by"));
             for o in self.registry.offers(action) {
-                lines.push(line(&o.name));
+                lines.push(line(&o.label()));
             }
             lines.push(head("Now"));
             lines.push(line(&self.chosen_name(action)));
@@ -75,7 +88,7 @@ impl Page for Apps {
         let Some(action) = self.actions.get(at) else { return };
         let now = self.registry.defaults.get(action).cloned();
         let mut items = vec![menu::Item::ticked(ASK, 0, now.is_none())];
-        items.extend(self.registry.offers(action).iter().enumerate().map(|(i, o)| menu::Item::ticked(o.name.clone(), i + 1, now.as_deref() == Some(o.app.as_str()))));
+        items.extend(self.registry.offers(action).iter().enumerate().map(|(i, o)| menu::Item::ticked(o.label(), i + 1, now.as_deref() == Some(o.app.as_str()))));
         self.choosing = Some(at);
         c.menu = Some((action_name(&self.registry, action), items));
     }
@@ -133,5 +146,52 @@ mod tests {
         page.press(0, &mut c);
         page.chosen(0, &mut c);
         assert!(matches!(Registry::load(Some(&apps), Some(&config)).answerer(SEND_PERFORMANCE), Answerer::Choose(_)));
+    }
+
+    #[test]
+    fn installed_apps_with_unknown_or_unsigned_publishers_are_marked_in_the_list_and_chooser() {
+        let root = std::env::temp_dir().join(format!("oscairn-ui-settings-apps-installed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (apps, config, data) = (root.join("apps"), root.join("config"), root.join("data"));
+        let mut parts = Vec::new();
+        for (id, name, status) in [
+            ("com.example.trusted", "Trusted", "trusted"),
+            ("com.example.unknown", "Unknown", "unknown"),
+            ("com.example.unsigned", "Unsigned", "unsigned"),
+        ] {
+            let version = data.join("Apps").join(format!("{id}@1.0.0"));
+            let build = version.join(platform());
+            std::fs::create_dir_all(&build).unwrap();
+            std::fs::write(
+                build.join("app.json"),
+                json!({"format": "oscairn.app", "version": 1, "id": id, "name": name, "appVersion": "1.0.0",
+                    "builds": {platform(): "bin/app"}, "offers": [{"action": SEND_PERFORMANCE}], "permissions": ["library"]}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(version.join("installed.json"), json!({"status": status}).to_string()).unwrap();
+            parts.push(json!({"kind": "app", "id": id, "version": "1.0.0", "platform": platform(), "permissions": ["library"], "status": status}));
+        }
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("packages.json"), json!({"format": "oscairn.packages", "version": 2, "packages": [{"id": "p", "kind": "package", "parts": parts}]}).to_string()).unwrap();
+        let mut page = Apps::default();
+        page.set_folders(Some(apps), Some(config));
+        page.set_installed(Some(data));
+        let mut c = Ctx::default();
+        page.open(&mut c);
+        let r = page.rows();
+        assert_eq!((r.len(), r[0].label.as_str(), r[0].value.as_str()), (1, "Add to setlist", "Ask each time ›"));
+        let offered: Vec<String> = page.info(Some(0)).into_iter().filter(|l| !l.head).map(|l| l.text.to_string()).collect();
+        assert!(offered.contains(&"Trusted".to_string()), "{offered:?}");
+        assert!(offered.contains(&"Unknown (unknown publisher)".to_string()), "{offered:?}");
+        assert!(offered.contains(&"Unsigned (unsigned)".to_string()), "{offered:?}");
+        page.press(0, &mut c);
+        let (_, items) = c.menu.take().unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["Ask each time", "Setlist", "Trusted", "Unknown (unknown publisher)", "Unsigned (unsigned)"]
+        );
+        page.chosen(3, &mut c);
+        assert_eq!(page.rows()[0].value.as_str(), "Unknown (unknown publisher) ›");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
