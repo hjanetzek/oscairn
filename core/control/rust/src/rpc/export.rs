@@ -15,6 +15,16 @@ fn export_signing(v: Option<&Value>) -> Result<ExportSigning> {
     })
 }
 
+pub(super) fn performance_export(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["file", "editedSounds", "sign"])?;
+    let file = string(p.member("file"))?;
+    let edited_sounds = p.member("editedSounds").is_some() && boolean(p.member("editedSounds"))?;
+    let sign = export_signing(p.member("sign"))?;
+    let notes = session.export_performance(file, edited_sounds, &sign).map_err(|e| Failure::new(-32005, e))?;
+    let encoded: Vec<String> = notes.iter().map(|n| quote(n)).collect();
+    Ok(format!(r#"{{"exported":true,"notes":{}}}"#, join(&encoded)))
+}
+
 pub(super) fn library_export(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &["id", "file", "editedSounds", "sign"])?;
     let id = string(p.member("id"))?;

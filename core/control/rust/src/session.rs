@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod assets;
 mod assignments;
+mod audition;
 mod budget;
 mod controller_input;
 mod controls;
@@ -55,6 +56,7 @@ pub struct EffectResources {
     pub tail_active: bool,
 }
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
+pub use audition::{Audition, AuditionError, Compared};
 pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, AppRunningCallback, Budget, Cost, Estimate, MemoryState, Released};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
@@ -73,7 +75,7 @@ pub use parts::{
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
+pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
@@ -122,11 +124,11 @@ impl Session {
             audio_underruns: 0,
             audio_device_list: 0,
             midi_port_list: 0,
-            refused_loads: 0,
-            refusal: String::new(),
+            refused_loads: self.performance.refused_loads,
+            refusal: self.performance.refusal.clone(),
             graph_event_drops: 0,
             midi_event_drops: self.midi_event_drops(),
-            notices: Vec::new(),
+            notices: self.performance.notices.clone(),
         }
     }
 }
@@ -473,6 +475,7 @@ pub struct Session {
     floor: u64,
     saved: u64,
     performance: performance::State,
+    audition: Option<audition::Auditioning>,
     trust: trust::State,
     library: Option<crate::files::library::Library>,
     repositories: repositories::State,
@@ -685,6 +688,7 @@ impl Session {
             floor: 0,
             saved: 0,
             performance: performance::State::default(),
+            audition: None,
             recording: recording_state,
             trust: trust::State::default(),
             library: None,

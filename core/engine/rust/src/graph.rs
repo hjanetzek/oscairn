@@ -901,6 +901,11 @@ impl Graph {
         Ok(next)
     }
 
+    /// Graph::reserveIds: keep IDs already assigned to a prepared replacement graph so plugins added meanwhile cannot take them.
+    pub fn reserve_ids(&mut self, next: &Graph) {
+        self.next_id = self.next_id.max(next.next_id);
+    }
+
     /// The live gains' targets (Graph::liveGain for each slot), as the route edits freeze them.
     fn live_gains(&self) -> [f32; LIVE_GAINS] {
         std::array::from_fn(|i| f32::from_bits(self.exchange.live_target.get(i).map_or(1f32.to_bits(), |t| t.load(Relaxed))))

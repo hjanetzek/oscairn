@@ -917,7 +917,8 @@ impl Session {
         self.mark_saved();
         l.rescan();
         l.used(&self.performance.info.id)?;
-        self.remember();
+        self.library = None; // refresh cached Session::library() on next lookup
+        self.remember(&folder);
         self.performance.open_root = Some(folder.to_string_lossy().into_owned());
         Ok(self.performance.info.id.clone())
     }

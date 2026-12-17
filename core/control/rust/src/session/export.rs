@@ -733,6 +733,38 @@ struct StagedBuild {
 }
 
 impl Session {
+    /// `Session::exportPerformance`: exports the currently open Performance (without modifying its in-memory info) as a format 4 `.olib`.
+    pub fn export_performance(&mut self, file: &str, edited_sounds: bool, sign: &ExportSigning) -> Result<Vec<String>, String> {
+        self.export_archive(file, edited_sounds, sign, |session, stage, package| {
+            let name = if session.performance.info.name.is_empty() {
+                Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            } else {
+                session.performance.info.name.clone()
+            };
+            let leaf = session
+                .library()?
+                .new_folder(&name, "performance")?
+                .file_name()
+                .ok_or_else(|| bad("invalid performance folder name"))?
+                .to_os_string();
+            let folder = PathBuf::from("Performances").join(leaf);
+            fs::create_dir_all(stage.join("Performances")).map_err(|e| format!("{}: {e}", stage.display()))?;
+            let target = stage.join(&folder);
+            let (saved, _) = session.write_document(&target.to_string_lossy(), session.performance.info.clone())?;
+            package.id = saved.id.clone();
+            package.name = saved.name.clone();
+            package.items.push(PackageItem {
+                kind: "performance".to_owned(),
+                id: saved.id,
+                name: saved.name,
+                path: generic_string(&folder),
+                signatures: Vec::new(),
+            });
+            // shortcut: Part does not track its source Sound (`PartSource`) yet in Rust, so no editedSounds are gathered here.
+            Ok(Vec::new())
+        })
+    }
+
     /// `Session::exportLibraryItem`: exports one library item (with its Sounds, assets, and plugin builds) as a format 4 `.olib`.
     pub fn export_library_item(&mut self, id: &str, file: &str, edited_sounds: bool, sign: &ExportSigning) -> Result<Vec<String>, String> {
         let item = self.library()?.find(id).cloned().ok_or_else(|| bad("no such library item"))?;

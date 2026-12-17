@@ -168,8 +168,8 @@ pub(super) struct Scenes {
     pub(super) selected: u32,
     pub(super) next: u32,
     pub(super) mapping: u32,
-    pending: Option<(u32, f64)>, // a scene waiting for its beat, and that beat
-    transition: Option<Transition>,
+    pub(super) pending: Option<(u32, f64)>, // a scene waiting for its beat, and that beat
+    pub(super) transition: Option<Transition>,
     applying: bool,
 }
 impl Default for Scenes {
@@ -257,7 +257,7 @@ impl Session {
 
     /// Session::capture: all of it as it is now, pending edits included. The tempo is not captured: a scene carries
     /// one only when the user asks it to (scenes.tempo), so recalling a stored scene leaves the tempo alone (#471).
-    fn capture(&self, scene: &mut Scene) {
+    pub(super) fn capture(&self, scene: &mut Scene) {
         scene.off = self.disabled.iter().copied().collect();
         scene.off_wires.clear();
         scene.wires.clear();

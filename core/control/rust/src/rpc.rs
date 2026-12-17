@@ -20,7 +20,9 @@ mod assignments;
 mod budget;
 mod controllers;
 mod controls;
+mod audition;
 mod export;
+mod performance;
 mod library;
 mod packages_install;
 mod packages_read;
@@ -794,6 +796,16 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.reload_performance().map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"reloaded":true}"#.to_owned())
         }
+        "performance.prepare" => performance::prepare(session, p),
+        "performance.warmth" => performance::warmth(session, p),
+        "performance.contents" => performance::contents(session, p),
+        "performance.import" => performance::import(session, p),
+        "performance.reopen" => performance::reopen(session, p),
+        "performance.export" => export::performance_export(session, p),
+        "audition.start" => audition::start(session, p),
+        "audition.stop" => audition::stop(session, p),
+        "audition.switch" => audition::switch(session, p),
+        "audition.get" => audition::get(session, p),
         "library.save" => packages_read::library_save(session, p),
         "library.load" => packages_read::library_load(session, p),
         "library.export" => export::library_export(session, p),
