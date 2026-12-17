@@ -392,7 +392,7 @@ impl Settings {
     }
 
     fn job_json(&self, id: u64, state: &str, error: &str, root: &str, claimed: &str) -> Value {
-        json!({"job": id, "state": state, "error": error, "repository": "", "name": "", "claimedName": claimed, "rootKey": root, "serial": 0, "packages": [], "package": "", "version": "", "installed": {"added": 0, "skipped": 0, "notes": [], "code": [], "dependencies": []}})
+        json!({"job": id, "state": state, "error": error, "reason": "", "repository": "", "name": "", "claimedName": claimed, "rootKey": root, "serial": 0, "packages": [], "package": "", "version": "", "installed": {"added": 0, "skipped": 0, "notes": [], "code": [], "dependencies": []}})
     }
 
     /// The repositories' requests (json_rpc.cpp:1036-1122), the errors as the real engine words them.
@@ -528,11 +528,13 @@ impl Settings {
                         let unknown_app = code.as_array().is_some_and(|c| c.iter().any(|s| s["kind"] == "app" && s["status"] != "trusted"));
                         if let Some(app) = waiting.filter(|_| accept || !blocked) {
                             answer["state"] = "failed".into();
+                            answer["reason"] = "permissions".into();
                             answer["error"] = json!("the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
                             answer["installed"]["code"] = json!([app]);
                         } else if (blocked || unknown_app) && !accept {
                             // Refused before anything is installed, its signers listed to ask about (json_rpc.cpp `installed.code`).
                             answer["state"] = "failed".into();
+                            answer["reason"] = "unknown-source".into();
                             answer["error"] = json!("it runs code from an unknown source: Fuzz 1.0; install it accepting unsigned code to go ahead");
                             answer["installed"]["code"] = code;
                         } else if installed.is_null() {

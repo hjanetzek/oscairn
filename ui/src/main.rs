@@ -40,7 +40,6 @@ mod palette;
 mod params;
 mod plugin_layout;
 mod tabs;
-mod fm;
 mod piano;
 mod part;
 mod row;

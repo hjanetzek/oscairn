@@ -98,6 +98,8 @@ pub struct Library {
     pub notifications: Vec<(String, Value)>,
     /// A method that fails: its message.
     pub fail: Vec<(String, String)>,
+    /// A refusal for `library.install` with its own data, before the normal handler.
+    pub install_error: Option<Error>,
     /// The setlists' documents, by their info's id.
     pub docs: Vec<Value>,
     /// Archives that can be read, by their file: what `library.contents` says of each.
@@ -141,6 +143,7 @@ impl Library {
             calls: vec![],
             notifications: vec![],
             fail: vec![],
+            install_error: None,
             docs: vec![],
             archives: vec![],
             folders: vec![],
@@ -272,6 +275,11 @@ impl Library {
         if let Some((_, why)) = self.fail.iter().find(|f| f.0 == method) {
             return Err(refused(-32005, why));
         }
+        if method == "library.install" {
+            if let Some(e) = self.install_error.clone() {
+                return Err(e);
+            }
+        }
         match method {
             "library.query" => self.query(p),
             "library.libraries" => {
@@ -384,7 +392,7 @@ impl Library {
                 self.jobs[at - 1].1 += 1;
                 let (what, asked) = self.jobs[at - 1].clone();
                 let id = at as u64;
-                let mut doc = json!({"job": id, "state": "running", "error": "", "repository": "", "name": "", "claimedName": "", "rootKey": "", "serial": 1, "packages": [], "package": "", "version": "", "installed": {"added": 0, "skipped": 0, "notes": [], "code": []}});
+                let mut doc = json!({"job": id, "state": "running", "error": "", "reason": "", "repository": "", "name": "", "claimedName": "", "rootKey": "", "serial": 1, "packages": [], "package": "", "version": "", "installed": {"added": 0, "skipped": 0, "notes": [], "code": []}});
                 if asked <= self.job_polls {
                     return Ok(doc);
                 }
@@ -423,6 +431,7 @@ impl Library {
                 let yes = |a: &Value| Some(&params["grant"][a["id"].as_str().unwrap_or_default()]).filter(|g| g["version"] == a["version"] && g["key"] == a["publicKey"]).and_then(|g| g["permissions"].as_array()).is_some_and(|g| a["permissions"].as_array().into_iter().flatten().all(|x| g.contains(x)));
                 if code.as_array().is_some_and(|c| c.iter().any(|a| a["kind"] == "app" && !yes(a))) {
                     doc["state"] = json!("failed");
+                    doc["reason"] = json!("permissions");
                     doc["error"] = json!("the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
                     doc["installed"]["code"] = code;
                     return Ok(doc);
@@ -431,6 +440,7 @@ impl Library {
                 let blocked = code.as_array().is_some_and(|c| c.iter().any(|s| s["status"] == "unsigned" || (s["status"] == "unknown" && !self.trusted.iter().any(|t| t["key"] == s["publicKey"]))));
                 if blocked && !accept {
                     doc["state"] = json!("failed");
+                    doc["reason"] = json!("unknown-source");
                     doc["error"] = json!("refused: the plugins in this package run code from an unknown source");
                     doc["name"] = json!(self.repos.iter().find(|r| r.0 == source).map(|r| r.1.clone()).unwrap_or_default());
                     doc["installed"]["code"] = code;
@@ -479,12 +489,14 @@ impl Library {
                 let yes = |a: &Value| Some(&p["grant"][a["id"].as_str().unwrap_or_default()]).filter(|g| g["version"] == a["version"] && g["key"] == a["publicKey"]).and_then(|g| g["permissions"].as_array()).is_some_and(|g| a["permissions"].as_array().into_iter().flatten().all(|x| g.contains(x)));
                 if code.iter().any(|a| a["kind"] == "app" && !yes(a)) {
                     let mut e = refused(-32005, "the app Gig 1.0.0 waits for you to confirm what it may do; install it from the install prompt");
-                    e.data = json!({"code": code});
+                    e.data = json!({"reason": "permissions", "code": code});
                     return Err(e);
                 }
                 // Plugin code from a key not trusted, or unsigned, is refused unless the user saw it and said yes (RFC 0006).
                 if !accept && code.iter().any(|c| c["status"] == "unknown" || c["status"] == "unsigned") {
-                    return Err(refused(-32005, "The plugins in this archive run code from an unknown source"));
+                    let mut e = refused(-32005, "The plugins in this archive run code from an unknown source");
+                    e.data = json!({"reason": "unknown-source", "code": code});
+                    return Err(e);
                 }
                 let wanted: Vec<String> = p["items"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
                 let locked = p["asLibrary"] == true;

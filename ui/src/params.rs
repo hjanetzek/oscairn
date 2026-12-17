@@ -26,13 +26,12 @@
 //! differs from it (#511). A layout page's tile is marked the same way, and Backspace puts the cursor's tile back at
 //! the defaults. The engine is told the screen shows a list, so those knobs navigate rather than play.
 
-use crate::fm;
 use crate::grid::{self, by_priority, Control, Laid, Param, FLAG_HIDDEN};
 use crate::nav::{Action, Cursor};
 use crate::plugin_layout;
 use crate::tabs::{self, Entry, Model};
 use crate::views;
-use crate::{GridBox, GridCard, GridHeading, GridLabel, GridPanel, GridPoint, GridShape, GridState, GridTile, Shell};
+use crate::{GridCard, GridHeading, GridLabel, GridPanel, GridPoint, GridShape, GridState, GridTile, Shell};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
 use std::collections::{HashMap, VecDeque};
@@ -109,17 +108,16 @@ fn sync_panels(current: ModelRc<GridPanel>, new: Vec<GridPanel>) -> Option<Model
     let Some(m) = current.as_any().downcast_ref::<VecModel<GridPanel>>().filter(|m| m.row_count() == new.len()) else { return Some(Rc::new(VecModel::from(new)).into()) };
     for (k, mut row) in new.into_iter().enumerate() {
         let Some(old) = m.row_data(k) else { continue };
-        if (old.x, old.y, old.w, old.h) != (row.x, row.y, row.w, row.h) || old.title != row.title || old.node != row.node {
+        if (old.x, old.y, old.w, old.h) != (row.x, row.y, row.w, row.h) || old.title != row.title {
             m.set_row_data(k, row);
             continue;
         }
-        let (shapes, points, labels, boxes) = (sync(old.shapes.clone(), row.shapes.iter().collect(), |a, b| a == b), sync(old.points.clone(), row.points.iter().collect(), |a, b| a == b), sync(old.labels.clone(), row.labels.iter().collect(), |a, b| a == b), sync(old.boxes.clone(), row.boxes.iter().collect(), |a, b| a == b));
+        let (shapes, points, labels) = (sync(old.shapes.clone(), row.shapes.iter().collect(), |a, b| a == b), sync(old.points.clone(), row.points.iter().collect(), |a, b| a == b), sync(old.labels.clone(), row.labels.iter().collect(), |a, b| a == b));
         // A list whose length changed is a model of its own: the row takes it (and keeps the others in place).
-        if shapes.is_some() || points.is_some() || labels.is_some() || boxes.is_some() {
+        if shapes.is_some() || points.is_some() || labels.is_some() {
             row.shapes = shapes.unwrap_or(old.shapes);
             row.points = points.unwrap_or(old.points);
             row.labels = labels.unwrap_or(old.labels);
-            row.boxes = boxes.unwrap_or(old.boxes);
             m.set_row_data(k, row);
         }
     }
@@ -159,8 +157,6 @@ enum Strip {
     Tabs,
     /// A third level's tabs (a layout file's nested pages): those under the tab shown.
     Subs,
-    /// The master's overview: the view's own parameters, then its operators, in the order they are drawn.
-    Overview,
 }
 
 /// A stop of the cursor above the tiles: a row of tabs (the search is the top bar's).
@@ -176,14 +172,6 @@ enum At {
     Tile(usize),
 }
 
-/// What an entry of the overview's row is: one of the view's own parameters, or a cell of the operator table (the
-/// operator 0 to 7, the column among the table's).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Over {
-    Param(usize),
-    Cell(usize, usize),
-}
-
 /// What the dial and a press do now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Edit {
@@ -192,8 +180,6 @@ enum Edit {
     Value(usize, usize),
     /// A tile's dropdown is open.
     List(usize),
-    /// One of the overview's own parameters (the algorithm) takes the dial.
-    Param(usize),
 }
 
 /// The labels of a row or rail of tabs: each name's short form on one and on two lines, and the heading the names share
@@ -259,26 +245,10 @@ pub struct Screen {
     message: String,
     /// The page last published to the screen knobs.
     published: Value,
-    /// The master's selected one (0 to 7): the detail shows it, the knobs play it, the overview marks it.
-    operator: usize,
-    /// The table's column the cursor was last in (kept from row to row, and when it comes back to the table).
-    cell_col: usize,
-    /// The operators the host has soloed, and the mutes they had before (the host's solo, where the plugin's mute is
-    /// transient: `fm::SoloFrom::Others`). Nothing is saved: it is the page's, and goes with it.
-    soloed: Vec<bool>,
-    baseline: Vec<f64>,
-    /// The first row of the detail's tiles in view, and the area's height it was laid out for.
-    detail_row: usize,
     height: f32,
     /// The page is taller than the view: the shared scroll bar shows, in the lane the tiles were laid out
     /// narrower by (issue #269).
     long: bool,
-    /// What the master's indexes are called (the folded tabs' names).
-    names: Vec<(u64, String)>,
-    /// The detail tile the cursor left upward, which a step down from the overview comes back to.
-    memory: Option<usize>,
-    /// Where each FM operator's most recent voice is on its envelope (the dots), when the plugin says.
-    positions: Vec<Option<views::Along>>,
     /// The parameters (node, id) a physical control plays but has not picked up, and where the control sits (0 to 1
     /// across the range): each of this node's tiles draws a hollow handle there (#545).
     waiting: Vec<(u64, u32, f64)>,
@@ -430,16 +400,8 @@ impl Screen {
             view_held: None,
             message: String::new(),
             published: Value::Null,
-            operator: 0,
-            cell_col: 0,
-            soloed: vec![],
-            baseline: vec![],
-            detail_row: 0,
             height: 0.,
             long: false,
-            names: vec![],
-            memory: None,
-            positions: vec![],
             waiting: vec![],
             out: vec![],
             texts_out: 0,
@@ -739,25 +701,16 @@ impl Screen {
         self.pick_layout();
         self.look_widgets();
         let groups = self.groups();
-        let (scale, spacing) = self.ui.upgrade().map_or((1., 1.), |ui| {
-            let theme = ui.global::<crate::Theme>();
-            (theme.get_font_scale(), theme.get_spacing())
-        });
-        self.names = self.entries.get(self.entry).and_then(|e| self.model.pages[e.page].indexed.as_ref()).map(|i| i.names.clone()).unwrap_or_default();
-        let master = grid::Master { height: if self.height > 0. { self.height } else { 405. }, selected: self.operator, row: self.detail_row, scale, spacing, names: &self.names };
         let (placed, groups) = self.split_placed(groups);
         // The page can be taller than the view: the shared scroll bar shows, in the lane the tiles leave by the
         // theme's scroll gap (issue #269). Laid out first at the width given, to know; if it overflows, again
         // narrower by the lane so the bar never draws over a tile.
-        self.laid = self.lay(&groups, &placed, self.width, &master);
+        self.laid = self.lay(&groups, &placed, self.width);
         let view = if self.height > 0. { self.height } else { 405. };
         let lane = self.scroll_lane();
         self.long = lane > 0. && self.laid.height > view;
         if self.long {
-            self.laid = self.lay(&groups, &placed, (self.width - lane).max(0.), &master);
-        }
-        if let Some(d) = &self.laid.detail {
-            self.detail_row = d.row;
+            self.laid = self.lay(&groups, &placed, (self.width - lane).max(0.));
         }
         if self.cursor.is_some_and(|c| c >= self.laid.tiles.len()) {
             self.cursor = None;
@@ -794,7 +747,7 @@ impl Screen {
 
     /// The groups flowed on the grid, the placed controls at their cells of the layout's grid above them (a row of cells is
     /// as high as its controls need and its share of the view's height left: a page that does not fit scrolls).
-    fn lay(&self, groups: &[(String, Vec<usize>)], placed: &[(usize, plugin_layout::Place)], width: f32, master: &grid::Master) -> grid::Laid {
+    fn lay(&self, groups: &[(String, Vec<usize>)], placed: &[(usize, plugin_layout::Place)], width: f32) -> grid::Laid {
         if self.lists() {
             let (row, gap) = self.ui.upgrade().map_or((22., 4.), |ui| {
                 let theme = ui.global::<crate::Theme>();
@@ -802,7 +755,7 @@ impl Screen {
             });
             return grid::list_layout(&self.params, groups, width, row, gap, &|i| self.control(i));
         }
-        let mut flowed = grid::layout_with(&self.params, groups, width, self.gap, &|i| self.control(i), master);
+        let mut flowed = grid::layout(&self.params, groups, width, self.gap, &|i| self.control(i));
         let page = self.entries.get(self.entry).map_or(0, |e| e.page);
         let tab = self.entries.get(self.entry).and_then(|e| e.tab);
         // The page's widgets at their places (each a drawn one's stops or its fallback's controls); a drawn one's
@@ -881,7 +834,7 @@ impl Screen {
             let (top, end) = (at.y as usize, (at.y + at.h) as usize - 1);
             grid::Rect { x: at.x as f32 * (column + self.gap), y: row_y[top], w: at.w as f32 * column + (at.w - 1) as f32 * self.gap, h: row_y[end] + row_h[end] + spare[end] - row_y[top] }
         };
-        let mut tiles: Vec<grid::Tile> = placed.iter().map(|&(param, at)| grid::Tile { param, rect: cells(at), control: self.control(param), linked: false, compact: false, line: lined[at.y as usize], stage: None, stop: None }).collect();
+        let mut tiles: Vec<grid::Tile> = placed.iter().map(|&(param, at)| grid::Tile { param, rect: cells(at), control: self.control(param), linked: false, line: lined[at.y as usize], stop: None }).collect();
         // A drawn widget's stops are tiles at their rectangles, in the widget's order, where its place comes in reading order.
         let widget_rects: Vec<grid::Rect> = widgets.iter().map(|w| cells(w.place)).collect();
         for (w, (widget, stops)) in widgets.iter().zip(&self.stops).enumerate() {
@@ -894,9 +847,7 @@ impl Screen {
                 rect: grid::Rect { x: r.x + s.x * r.w, y: r.y + s.y * r.h, w: s.w * r.w, h: s.h * r.h },
                 control: Control::Stop,
                 linked: false,
-                compact: false,
                 line: false,
-                stage: None,
                 stop: Some((w, k)),
             });
             tiles.splice(at..at, stop_tiles);
@@ -922,12 +873,7 @@ impl Screen {
         flowed.tiles.iter_mut().for_each(|t| t.rect.y += down);
         flowed.height += down;
         flowed.widgets = widget_rects;
-        // A master's detail counts the first of the tiles: the placed ones come after it.
-        if flowed.detail.is_some() {
-            flowed.tiles.extend(tiles);
-        } else {
-            flowed.tiles.splice(0..0, tiles);
-        }
+        flowed.tiles.splice(0..0, tiles);
         flowed
     }
 
@@ -1006,43 +952,6 @@ impl Screen {
         theme.get_scroll_lane() + theme.get_scroll_gap()
     }
 
-    /// The FM operator view of the page shown, if it has one.
-    fn fm(&self) -> Option<&views::FmShape> {
-        self.laid.panels.iter().find_map(|p| match &p.view {
-            views::View::Fm(f) => Some(f),
-            _ => None,
-        })
-    }
-
-    /// The master's selected operator (0 to 7).
-    fn selected_operator(&self) -> usize {
-        self.operator
-    }
-
-    /// Selects an operator: the detail shows its parameters (the row kept, as the sweep of one parameter across
-    /// operators wants), the knobs play them. Selecting is not an edit: nothing is sent but the knobs' page.
-    fn select(&mut self, n: usize) {
-        let count = self.laid.detail.as_ref().map_or(0, |d| d.count);
-        let n = n.min(count.saturating_sub(1));
-        if n != self.operator {
-            self.operator = n;
-            self.relayout();
-        }
-    }
-
-    /// Where each FM operator's most recent voice is on its envelope line, from the plugin (`None`: no dot for
-    /// it). The only call that draws dots: nothing runs while it is not called, and a repaint costs one
-    /// page's drawing, so a source that has nothing to say simply stops calling (after a last call with every
-    /// operator `None`, which takes the dots away). Whether a page wants them: `wants_positions`.
-    #[allow(dead_code)] // the engine's side is a proposal; the tests call it
-    pub fn set_positions(&mut self, positions: Vec<Option<views::Along>>) {
-        if positions == self.positions {
-            return;
-        }
-        self.positions = positions;
-        self.show();
-    }
-
     /// The engine's `controllers` notification: what its physical controls wait to pick up (`waiting`). The page keeps
     /// the parameters' and repaints only when this node's changed and the page is on screen (`shown` draws them later).
     pub fn controllers(&mut self, state: &Value, on_screen: bool) {
@@ -1063,22 +972,14 @@ impl Screen {
         }
     }
 
-    /// Whether the page shown has an FM view, which draws dots when `set_positions` gives it positions.
-    #[allow(dead_code)]
-    pub fn wants_positions(&self) -> bool {
-        self.fm().is_some()
-    }
-
-    /// The tiles shown, by priority, for the device's screen knobs (as ParameterGrid::publishScreen). On a page
-    /// with an FM view the selected operator's parameters come first, so the knobs play the operator in view.
+    /// The tiles shown, by priority, for the device's screen knobs (as ParameterGrid::publishScreen).
     fn shown_params(&self) -> Vec<usize> {
         if self.params.is_empty() {
             return Vec::new();
         }
-        let detail = self.laid.detail.as_ref().map_or(0, |d| d.tiles);
         // A button is pressed, not turned: no knob plays it.
         // A selection is the host's own (no screen knob plays it: the engine does not know it).
-        let mut shown: Vec<usize> = self.laid.tiles.iter().skip(detail).filter(|t| t.control != Control::Button && t.param < self.own).map(|t| t.param).collect();
+        let mut shown: Vec<usize> = self.laid.tiles.iter().filter(|t| t.control != Control::Button && t.param < self.own).map(|t| t.param).collect();
         by_priority(&self.params, &mut shown);
         // A layout's selected table row and its detail come first, so the knobs play the row in view.
         if let Some(l) = self.picked.map(|k| &self.layouts[k]) {
@@ -1087,22 +988,6 @@ impl Screen {
             shown.sort_by_key(|i| !first.contains(i)); // stable: the order within each part stays
             let mut seen = vec![];
             shown.retain(|i| !seen.contains(i) && { seen.push(*i); true });
-        }
-        // The selected one's parameters, all of them in the plugin's priority order, then the view's own, then the rest.
-        if let Some(d) = &self.laid.detail {
-            // The table's row of the selected operator first, its columns left to right (level, coarse, fine, ratio,
-            // detune: not the switched ones), so the knobs play what the row shows; then its other parameters.
-            let row: Vec<usize> = self.fm().and_then(|f| f.operators.get(self.operator).map(|o| f.columns().into_iter().filter(|c| !c.toggles()).filter_map(|c| c.param(o)).collect())).unwrap_or_default();
-            let mut first = row.clone();
-            first.extend(d.params.iter().copied().filter(|i| !row.contains(i)));
-            first.extend(d.own.iter().copied());
-            first.extend(shown);
-            let mut seen: Vec<usize> = Vec::new();
-            first.retain(|i| !seen.contains(i) && {
-                seen.push(*i);
-                true
-            });
-            shown = first;
         }
         shown
     }
@@ -1359,31 +1244,11 @@ impl Screen {
         let p = &self.params[t.param];
         let v = self.value(p);
         let norm = p.norm(v);
-        let (scale, spacing) = self.ui.upgrade().map_or((1., 1.), |ui| {
-            let theme = ui.global::<crate::Theme>();
-            (theme.get_font_scale(), theme.get_spacing())
-        });
         let mut value = self.value_text(p);
         let mut name = self.picked.and_then(|k| self.layouts[k].pages.get(self.entries.get(self.entry)?.page)?.items.iter().find(|x| x.param == t.param && x.label.is_some())?.label.clone()).unwrap_or_else(|| p.name.clone());
-        // Under the heading "Operator 5" a control's own name does not say the number again; the cursor's readout and the
-        // knobs keep the full name.
-        if let (true, Some(d)) = (t.compact, &self.laid.detail) {
-            name = grid::without_index(&name, d.index);
-        }
         // A widget's stop is named by its label (a stop with none, the widget's one stop, by its parameter).
         if let Some(label) = t.stop.and_then(|(w, k)| self.stops.get(w)?.as_ref()?.get(k)).map(|s| s.label.clone()).filter(|l| !l.is_empty()) {
             name = label;
-        }
-        if let Some(stage) = &t.stage {
-            name = stage.name.clone();
-            value = match stage.kind {
-                grid::StageKind::Level => value,
-                // A time from the plugin's seconds where it gives them, else its own text; a rate's seconds are what a stage
-                // across the envelope's whole range takes, not the stage's own length, and are marked so; without them the
-                // raw value says "rate" (the stage's length depends on the levels it runs between: only the plugin knows it).
-                grid::StageKind::Time => grid::stage_seconds(p, norm).map_or(value, grid::seconds_text),
-                grid::StageKind::Rate => grid::stage_seconds(p, norm).map_or_else(|| format!("{} rate", tidy(v)), |s| format!("{} /range", grid::seconds_text(s))),
-            };
         }
         let mut high = 0.;
         if t.control == Control::Range {
@@ -1442,12 +1307,8 @@ impl Screen {
             editing,
             part,
             linked: t.linked,
-            cell: t.control == Control::Knob && t.compact && grid::knob_is_cell(t.rect.w, t.rect.h, scale, spacing),
-            compact: t.compact,
             line: t.line,
             symbol,
-            // A master's detail follows the operator in front: its controls fill in that operator's color.
-            op: self.laid.detail.as_ref().filter(|_| t.compact).map_or(-1, |d| (d.index as i32 - 1).clamp(0, 7)),
             // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
             // values have no plugin default to differ from: it says which differ from their reference (#531).
             default: if is_stop || t.param >= self.own {
@@ -1471,23 +1332,10 @@ impl Screen {
             members: &panel.params,
             norm: &norm,
             text: &text,
-            focus: self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| t.param).or_else(|| match self.over() {
-                Some(Over::Param(p)) => Some(p),
-                _ => None,
-            }),
+            focus: self.cursor.and_then(|c| self.laid.tiles.get(c)).map(|t| t.param),
             w: panel.rect.w,
             h: panel.rect.h,
             top: grid::envelope_top(scale, spacing),
-            scale,
-            spacing,
-            selected: self.selected_operator(),
-            cell: match self.over() {
-                Some(Over::Cell(n, k)) => Some((n, k)),
-                _ => None,
-            },
-            editing: matches!(self.edit, Edit::Param(_)),
-            soloed: &self.soloed,
-            positions: &self.positions,
         };
         f(&ctx)
     }
@@ -1508,7 +1356,6 @@ impl Screen {
             .collect();
         let points: Vec<GridPoint> = d.handles.iter().map(|h| GridPoint { x: h.at.0, y: h.at.1, lit: focus.is_some_and(|f| h.params.contains(&f)), held: !taken.is_empty() && h.params == taken }).collect();
         let labels: Vec<GridLabel> = d.labels.into_iter().map(|l| GridLabel { x: l.x, y: l.y, w: l.w, h: l.h, text: l.text.into(), ink: l.ink.0, bold: l.bold, align: l.align }).collect();
-        let boxes: Vec<GridBox> = d.boxes.into_iter().map(|b| GridBox { x: b.x, y: b.y, w: b.w, h: b.h, fill: b.fill.0, edge: b.edge.map_or(-1, |e| e.0), text: b.text.into(), text_ink: b.text_ink.0, bold: b.bold, mark: b.mark }).collect();
         GridPanel {
             x: panel.rect.x,
             y: panel.rect.y,
@@ -1518,9 +1365,6 @@ impl Screen {
             shapes: ModelRc::new(VecModel::from(shapes)),
             points: ModelRc::new(VecModel::from(points)),
             labels: ModelRc::new(VecModel::from(labels)),
-            boxes: ModelRc::new(VecModel::from(boxes)),
-            // The FM overview's handles are the operator in front's, in its color.
-            node: if matches!(panel.view, views::View::Fm(_)) { views::Ink::operator(self.operator).0 } else { 0 },
         }
     }
 
@@ -1810,20 +1654,6 @@ impl Screen {
         }
     }
 
-    /// A parameter of the overview's stepped `by`, as a tile's value is.
-    fn dial_param(&mut self, i: usize, by: i32) {
-        let p = self.params[i].clone();
-        let now = self.value(&p);
-        let step = if p.stepped { 1. } else { (p.max - p.min) / 100. };
-        let mut to = (now + step * by as f64).clamp(p.min.min(p.max), p.max.max(p.min));
-        if p.stepped {
-            to = to.round();
-        }
-        if to != now {
-            self.set(&p, to);
-        }
-    }
-
     /// A press on the cursor's tile.
     fn press(&mut self, k: usize) {
         let Some(t) = self.laid.tiles.get(k).cloned() else { return };
@@ -1887,9 +1717,6 @@ impl Screen {
         if self.sub_names().len() > 1 {
             out.push(Stop::Row(Strip::Subs));
         }
-        if self.laid.detail.is_some() {
-            out.push(Stop::Row(Strip::Overview));
-        }
         out
     }
 
@@ -1900,13 +1727,12 @@ impl Screen {
         self.sides = [ui.get_grid_page_side(), ui.get_grid_tab_side(), ui.get_grid_sub_side()];
     }
 
-    /// The side a row is drawn on (the overview's is over the tiles).
+    /// The side a row is drawn on.
     fn side_of(&self, row: Strip) -> i32 {
         match row {
             Strip::Pages => self.sides[0],
             Strip::Tabs => self.sides[1],
             Strip::Subs => self.sides[2],
-            Strip::Overview => 0,
         }
     }
 
@@ -1972,77 +1798,12 @@ impl Screen {
 
     /// Puts the cursor on a stop (one cursor at a time).
     fn go(&mut self, to: At) {
-        let left = self.cursor.filter(|&c| self.laid.detail.as_ref().is_some_and(|d| c < d.tiles));
         self.strip = None;
         self.cursor = None;
         match to {
-            At::Bar(Stop::Row(row), i) => {
-                self.strip = Some((row, i));
-                if left.is_some() {
-                    self.memory = left;
-                }
-                // Looking at an operator is not an edit: the detail follows the cursor along the overview.
-                if let Some(Over::Cell(n, k)) = self.over() {
-                    self.cell_col = k;
-                    self.select(n);
-                }
-            }
+            At::Bar(Stop::Row(row), i) => self.strip = Some((row, i)),
             At::Tile(t) => self.cursor = Some(t),
         }
-    }
-
-    /// What the cursor is on in the overview's row, if it is on it.
-    fn over(&self) -> Option<Over> {
-        let (Strip::Overview, i) = self.strip? else { return None };
-        let own = &self.laid.detail.as_ref()?.own;
-        let stops = self.stops();
-        Some(if i < own.len() { Over::Param(own[i]) } else { Over::Cell((i - own.len()) / stops, (i - own.len()) % stops) })
-    }
-
-    /// How many stops a row of the operator table has: a cell for each column (one at least).
-    fn stops(&self) -> usize {
-        self.fm().map_or(1, |f| f.columns().len().max(1))
-    }
-
-    /// The overview's stop of the cell (row, column).
-    fn cell_stop(&self, row: usize, col: usize) -> usize {
-        self.laid.detail.as_ref().map_or(0, |d| d.own.len()) + row * self.stops() + col.min(self.stops() - 1)
-    }
-
-    /// Whether the cursor's tile `t` is on the detail's last (`by` 1) or first (`by` -1) row shown and rows go on that way.
-    fn can_page(&self, t: usize, by: i32) -> bool {
-        let Some(d) = &self.laid.detail else { return false };
-        // The stages' rows come first and do not page; the other controls' rows do.
-        t >= d.fixed && t < d.tiles && if by > 0 { (t - d.fixed) / d.columns == (d.tiles - d.fixed - 1) / d.columns && d.row + d.per < d.rows } else { t - d.fixed < d.columns && d.row > 0 }
-    }
-
-    /// The detail's rows turned by `by`, one row at a time: whether they moved.
-    fn page_rows(&mut self, by: i32) -> bool {
-        let Some(d) = &self.laid.detail else { return false };
-        let to = (d.row as i32 + by).clamp(0, d.rows.saturating_sub(d.per) as i32) as usize;
-        if to == d.row {
-            return false;
-        }
-        self.detail_row = to;
-        self.relayout();
-        true
-    }
-
-    /// The page keys' step on a page with a master: the selected one `by` on, the cursor staying on its place in the
-    /// detail (so one parameter is swept across the operators). False at either end: the keys then turn the page.
-    fn step_operator(&mut self, by: i32) -> bool {
-        let Some(d) = &self.laid.detail else { return false };
-        let to = self.operator as i32 + by;
-        if to < 0 || to >= d.count as i32 {
-            return false;
-        }
-        self.end_gestures();
-        self.edit = Edit::None;
-        self.select(to as usize);
-        if let Some((Strip::Overview, _)) = self.strip {
-            self.strip = Some((Strip::Overview, self.cell_stop(self.operator, self.cell_col)));
-        }
-        true
     }
 
     /// The row's stop on its selected entry.
@@ -2051,7 +1812,6 @@ impl Screen {
             Stop::Row(Strip::Pages) => At::Bar(stop, self.shown_page().unwrap_or(0)),
             Stop::Row(Strip::Tabs) => At::Bar(stop, self.shown_group()),
             Stop::Row(Strip::Subs) => At::Bar(stop, self.shown_sub()),
-            Stop::Row(Strip::Overview) => At::Bar(stop, self.cell_stop(self.operator, self.cell_col)),
         }
     }
 
@@ -2061,7 +1821,6 @@ impl Screen {
             Strip::Pages => self.model.pages.len(),
             Strip::Tabs => self.tab_names().len(),
             Strip::Subs => self.sub_names().len(),
-            Strip::Overview => self.laid.detail.as_ref().map_or(0, |d| d.own.len() + d.count * self.stops()),
         }
     }
 
@@ -2084,19 +1843,11 @@ impl Screen {
             let forward = by > 0;
             at = match at {
                 At::Tile(t) => {
-                    let (columns, per, fixed) = self.laid.detail.as_ref().map_or((1, 1, 0), |d| (d.columns, d.per, d.fixed));
-                    if forward && self.can_page(t, 1) && t + 1 == self.laid.detail.as_ref().map_or(0, |d| d.tiles) {
-                        // Past the last tile of the rows in view the rows go on: a row on, the cursor at its start.
-                        self.page_rows(1);
-                        At::Tile((fixed + (per - 1) * columns).min(self.laid.tiles.len().saturating_sub(1)))
-                    } else if forward && t + 1 >= n && !below.is_empty() {
+                    if forward && t + 1 >= n && !below.is_empty() {
                         // Tabs along the bottom: after the last tile.
                         self.selected(below[0])
                     } else if forward {
                         At::Tile((t + 1).min(self.laid.tiles.len().saturating_sub(1)))
-                    } else if t == fixed && self.can_page(t, -1) {
-                        self.page_rows(-1);
-                        At::Tile((fixed + columns - 1).min(self.laid.tiles.len().saturating_sub(1)))
                     } else if t > 0 {
                         At::Tile(t - 1)
                     } else {
@@ -2153,13 +1904,6 @@ impl Screen {
             dx -= sx;
             dy -= sy;
             at = match at {
-                At::Tile(t) if sy != 0 && self.can_page(t, sy) => {
-                    // Down from the last row in view or up from the first, where rows go on: a row on, the same column.
-                    let (columns, per, fixed) = self.laid.detail.as_ref().map_or((1, 1, 0), |d| (d.columns, d.per, d.fixed));
-                    self.page_rows(sy);
-                    let row = if sy > 0 { per - 1 } else { 0 };
-                    At::Tile((fixed + row * columns + (t - fixed) % columns).min(self.laid.tiles.len().saturating_sub(1)))
-                }
                 At::Tile(t) => match grid::arrow(&self.laid.tiles, t, sx, sy) {
                     Some(to) => At::Tile(to),
                     None => {
@@ -2167,39 +1911,6 @@ impl Screen {
                         stacks[side].last().map_or(at, |&stop| self.selected(stop))
                     }
                 },
-                // The operator table: across a row's columns, down and up its rows (up from the first to the view's own
-                // parameters, then to the rows above), down from the last to the tiles; the dial goes by all in turn.
-                At::Bar(stop @ Stop::Row(Strip::Overview), i) => {
-                    let own = self.laid.detail.as_ref().map_or(0, |d| d.own.len());
-                    let (stops, count) = (self.stops(), self.laid.detail.as_ref().map_or(0, |d| d.count));
-                    if i < own {
-                        if sx != 0 {
-                            At::Bar(stop, (i as i32 + sx).clamp(0, own as i32 - 1) as usize)
-                        } else if sy < 0 {
-                            outer(stop).map_or(at, |up| self.selected(up))
-                        } else {
-                            At::Bar(stop, self.cell_stop(self.operator, self.cell_col))
-                        }
-                    } else {
-                        let (row, col) = ((i - own) / stops, (i - own) % stops);
-                        if sx != 0 {
-                            At::Bar(stop, self.cell_stop(row, (col as i32 + sx).clamp(0, stops as i32 - 1) as usize))
-                        } else if sy < 0 && row > 0 {
-                            At::Bar(stop, self.cell_stop(row - 1, col))
-                        } else if sy < 0 && own > 0 {
-                            At::Bar(stop, 0)
-                        } else if sy < 0 {
-                            outer(stop).map_or(at, |up| self.selected(up))
-                        } else if row + 1 < count {
-                            At::Bar(stop, self.cell_stop(row + 1, col))
-                        } else {
-                            match self.memory.filter(|&m| m < self.laid.tiles.len()) {
-                                Some(m) => At::Tile(m),
-                                None => first_tile(at),
-                            }
-                        }
-                    }
-                }
                 At::Bar(stop @ Stop::Row(row), i) => {
                     let side = side_of(stop);
                     let along = if side % 2 == 0 { sx } else { sy };
@@ -2233,120 +1944,8 @@ impl Screen {
             Strip::Pages => self.go_page(i),
             Strip::Tabs => self.go_tab(i),
             Strip::Subs => self.go_sub(i),
-            // A press on one of the view's own parameters gives it the dial; on a cell of the table it switches a mark
-            // (mute, solo, mode) or gives the cell's value the dial, which the press or Cancel ends.
-            Strip::Overview => {
-                match self.over() {
-                    Some(Over::Param(p)) => {
-                        self.edit = Edit::Param(p);
-                        self.begin(self.params[p].id);
-                    }
-                    Some(Over::Cell(n, k)) => self.confirm_cell(n, k),
-                    None => {}
-                }
-                return;
-            }
         }
         self.go(At::Bar(Stop::Row(row), i));
-    }
-
-    /// A press on the table's cell (operator `n`, column `k`): a switched cell (mute, solo, mode) switches; another gives
-    /// its value the dial; one that cannot be edited does nothing (the readout says why).
-    fn confirm_cell(&mut self, n: usize, k: usize) {
-        let Some(fm) = self.fm().cloned() else { return };
-        let (Some(&column), Some(o)) = (fm.columns().get(k), fm.operators.get(n)) else { return };
-        if fm.disabled(n, column, &self.params).is_some() {
-            return;
-        }
-        if column.toggles() {
-            self.toggle_cell(n, column);
-        } else if let Some(p) = column.param(o) {
-            self.edit = Edit::Param(p);
-            self.begin(self.params[p].id);
-        }
-    }
-
-    /// Switches mute, solo or the mode of operator `n`: one edit of the plugin's field; the host's solo, where the plugin
-    /// has none, mutes the others over a mute the plugin says is transient (and gives them back when the solo ends).
-    fn toggle_cell(&mut self, n: usize, column: fm::Column) {
-        let Some(fm) = self.fm().cloned() else { return };
-        let Some(o) = fm.operators.get(n) else { return };
-        let flip = |s: &Self, p: usize| {
-            let q = &s.params[p];
-            if s.value(q) > q.min {
-                q.min
-            } else {
-                q.max
-            }
-        };
-        match column {
-            fm::Column::Mute => {
-                if let Some(m) = o.mute {
-                    let to = flip(self, m);
-                    self.edit_mute(m, to);
-                    if self.soloed.iter().any(|&s| s) {
-                        self.baseline[n] = to;
-                    }
-                }
-            }
-            fm::Column::Solo => match fm.solo_from(&self.params) {
-                fm::SoloFrom::Field => {
-                    if let Some(s) = o.solo {
-                        let (p, to) = (self.params[s].clone(), flip(self, s));
-                        self.set_once(&p, to);
-                    }
-                }
-                fm::SoloFrom::Others => self.solo_others(&fm, n),
-                fm::SoloFrom::None => {}
-            },
-            fm::Column::Mode => {
-                if let Some(x) = o.fixed {
-                    let (p, to) = (self.params[x].clone(), flip(self, x));
-                    self.set_once(&p, to);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// An edit of a mute: a transient one is set alone (no gesture, so no undo step, and nothing the plugin saves); another
-    /// is the player's edit as any parameter's.
-    fn edit_mute(&mut self, m: usize, to: f64) {
-        let p = self.params[m].clone();
-        if p.transient {
-            self.set(&p, to);
-        } else {
-            self.set_once(&p, to);
-        }
-    }
-
-    /// The host's solo of operator `n`: it is soloed or not, and every operator is muted unless it is soloed; with none soloed
-    /// the mutes are what they were before the first solo.
-    fn solo_others(&mut self, fm: &fm::FmShape, n: usize) {
-        let count = fm.operators.len();
-        if self.soloed.len() != count {
-            self.soloed = vec![false; count];
-            self.baseline = vec![0.; count];
-        }
-        if !self.soloed.iter().any(|&s| s) {
-            self.baseline = fm.operators.iter().map(|o| o.mute.map_or(0., |m| self.value(&self.params[m]))).collect();
-        }
-        self.soloed[n] = !self.soloed[n];
-        let any = self.soloed.iter().any(|&s| s);
-        for (m, o) in fm.operators.iter().enumerate() {
-            let Some(mute) = o.mute else { continue };
-            let q = self.params[mute].clone();
-            let to = if !any {
-                self.baseline[m]
-            } else if self.soloed[m] {
-                q.min
-            } else {
-                q.max
-            };
-            if to != self.value(&q) {
-                self.edit_mute(mute, to);
-            }
-        }
     }
 
     pub fn act(&mut self, action: Action) -> Outcome {
@@ -2369,12 +1968,6 @@ impl Screen {
                 self.edit = Edit::None;
             }
             (Edit::List(_), Action::Cancel(_)) => self.edit = Edit::None,
-            (Edit::Param(p), Action::Move { by, .. }) => self.dial_param(p, by),
-            (Edit::Param(p), Action::Arrow { dx, dy }) => self.dial_param(p, dx - dy),
-            (Edit::Param(_), Action::Confirm(_) | Action::Cancel(_)) => {
-                self.end_gestures();
-                self.edit = Edit::None;
-            }
             (Edit::Value(k, part), Action::Move { by, .. }) => self.dial(k, part, by),
             (Edit::Value(k, part), Action::Arrow { dx, dy }) => self.dial(k, part, dx - dy),
             (Edit::Value(k, 0), Action::Confirm(_)) if self.laid.tiles[k].control == Control::Range => {
@@ -2409,7 +2002,7 @@ impl Screen {
             (Edit::None, Action::Move { by, .. }) => self.step(by),
             (Edit::None, Action::Arrow { dx, dy }) => self.arrow(dx, dy),
             (_, Action::Page(by)) => {
-                let _ = self.step_operator(by) || self.turn_page(by);
+                let _ = self.turn_page(by);
             }
             (Edit::None, Action::End(by)) => {
                 let last = self.laid.tiles.len().checked_sub(1);
@@ -2573,39 +2166,15 @@ impl Screen {
     pub fn view_down(&mut self, panel: i32, x: f32, y: f32) -> bool {
         let k = panel as usize;
         let Some(p) = self.laid.panels.get(k) else { return false };
-        let Some((held, ids, operator)) = self.with_view(p, |c| views::grab(&p.view, c, (x, y)).map(|h| (h.clone(), views::touched(&p.view, c, &h), views::operator_held(&p.view, c, &h)))) else { return false };
+        let Some((held, ids)) = self.with_view(p, |c| views::grab(&p.view, c, (x, y)).map(|h| (h.clone(), views::touched(&p.view, c, &h)))) else { return false };
         self.end_gestures();
         self.edit = Edit::None;
         self.cursor = None;
         self.strip = None;
-        if let Some(n) = operator {
-            self.select(n);
-        }
-        if let views::Held::Rows(by) = held {
-            self.page_rows(by);
-            self.show();
-            return true;
-        }
-        if let views::Held::Operator(by) = held {
-            // The heading's selector: a step to the previous or next operator, the row of controls kept.
-            let to = (self.operator as i32 + by).clamp(0, self.laid.detail.as_ref().map_or(0, |d| d.count) as i32 - 1);
-            self.select(to as usize);
-            self.show();
-            return true;
-        }
-        // A tap on a cell that cannot be edited puts the cursor there, so the readout says why.
-        if let views::Held::Cell { row, col } = held {
-            self.strip = Some((Strip::Overview, self.cell_stop(row, col)));
-            self.cell_col = col;
-        }
         for i in ids {
             self.begin(self.params[i].id);
         }
-        let on_grab = views::drags_on_grab(&held);
         self.view_held = Some((k, held));
-        if on_grab {
-            self.view_move(panel, x, y);
-        }
         self.show();
         true
     }
@@ -2640,25 +2209,8 @@ impl Screen {
         self.show();
     }
 
-    /// The touch ends at (x, y): what letting go sets (a tap on the routing), then the gestures end.
-    pub fn view_up(&mut self, panel: i32, x: f32, y: f32) {
-        let k = panel as usize;
-        if let (Some(p), Some((held_panel, held))) = (self.laid.panels.get(k).cloned(), self.view_held.clone()) {
-            let p = &p;
-            if held_panel == k {
-                let sets = self.with_view(p, |c| views::release(&p.view, c, &held, (x, y)));
-                self.view_sets(sets);
-                // Letting go on the switched cell it began on (mute, solo, mode) switches it: a tap.
-                if let views::Held::Mark { row, col } = held {
-                    let again = self.with_view(p, |c| views::grab(&p.view, c, (x, y)));
-                    if again == Some(views::Held::Mark { row, col }) {
-                        if let Some(&column) = self.fm().and_then(|f| f.columns().get(col).copied()).as_ref() {
-                            self.toggle_cell(row, column);
-                        }
-                    }
-                }
-            }
-        }
+    /// The touch ends: the gestures end.
+    pub fn view_up(&mut self, _panel: i32, _x: f32, _y: f32) {
         self.view_held = None;
         self.end_gestures();
         self.show();

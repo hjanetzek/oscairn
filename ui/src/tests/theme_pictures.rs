@@ -6,11 +6,8 @@
 //! theme-orange-play, theme-blue-play.
 
 use super::bar::play_on_the_shell;
-use super::fm::{fm_n_text, fm_n_values};
-use super::fm_master::plugin;
 use super::library_shell::Shelf;
 use super::owner::{lib_png, scene};
-use super::shots::{open_with, panels};
 use super::*;
 
 /// Light, a blue accent, square: radius 0, square buttons, flat, sections (and so a list's items) joined edge to edge.
@@ -228,126 +225,6 @@ fn the_scroll_thumb_corner_is_drawn_scaled() {
     let at = |dx: f32, dy: f32| s.f.screen.pixels[(y + dy).ceil() as usize * s.f.screen.w + (x + dx).ceil() as usize];
     let (corner, inside) = (at(8., 8.), at(ui.get_thumb_w() * k / 2., ui.get_thumb_h() * k / 2.));
     assert_eq!(corner, inside, "the thumb in its lane is the thumb's: {corner:?} against {inside:?}");
-}
-
-/// The drawn corner radius of the FM table's operator-1 level fill bar, in pixels, measured on the window buffer: the
-/// leftmost operator-color pixel on the bar's top row is that radius in from the bar's true left (its mid row's left edge
-/// starts there), so their difference is the corner as drawn.
-fn drawn_bar_radius(s: &Screen, bar: &crate::GridBox, op: slint::Color) -> usize {
-    let (ur, ug, ub) = (i32::from(op.red()), i32::from(op.green()), i32::from(op.blue()));
-    let bar_h = f64::from(bar.h).round() as usize;
-    // The operator color's connected regions; the fill bar is the one whose height is the bar's (the others are the
-    // square chips, round nodes and value cells).
-    let mut pts: Vec<(usize, usize)> = Vec::new();
-    for y in 0..s.h {
-        for x in 0..s.w {
-            let p = s.pixels[y * s.w + x];
-            if (i32::from(p.r) - ur).abs() < 10 && (i32::from(p.g) - ug).abs() < 10 && (i32::from(p.b) - ub).abs() < 10 {
-                pts.push((x, y));
-            }
-        }
-    }
-    let mut used = vec![false; pts.len()];
-    for i in 0..pts.len() {
-        if used[i] {
-            continue;
-        }
-        let mut stack = vec![i];
-        used[i] = true;
-        let mut region: Vec<usize> = Vec::new();
-        while let Some(j) = stack.pop() {
-            region.push(j);
-            let (jx, jy) = pts[j];
-            for k in 0..pts.len() {
-                if !used[k] && pts[k].0 + 3 >= jx && pts[k].0 <= jx + 3 && pts[k].1 + 3 >= jy && pts[k].1 <= jy + 3 {
-                    used[k] = true;
-                    stack.push(k);
-                }
-            }
-        }
-        let (mut minx, mut maxx, mut miny, mut maxy) = (s.w, 0, s.h, 0);
-        for &j in &region {
-            minx = minx.min(pts[j].0);
-            maxx = maxx.max(pts[j].0);
-            miny = miny.min(pts[j].1);
-            maxy = maxy.max(pts[j].1);
-        }
-        let (h, _w) = (maxy - miny + 1, maxx - minx + 1);
-        if (h as isize - bar_h as isize).abs() <= 1 {
-            let mid_y = miny + h / 2;
-            let inside = |x: usize, y: usize| x >= minx && x <= maxx && y >= miny && y <= maxy;
-            let top_l = region.iter().map(|&j| pts[j]).filter(|&(x, y)| y == miny && inside(x, y)).map(|(x, _)| x).min();
-            let mid_l = region.iter().map(|&j| pts[j]).filter(|&(x, y)| y == mid_y && inside(x, y)).map(|(x, _)| x).min();
-            if let (Some(t), Some(m)) = (top_l, mid_l) {
-                return t.saturating_sub(m);
-            }
-        }
-    }
-    panic!("the fill bar's region not found (bar {bar_h} tall)");
-}
-
-// The FM master and detail page in the light theme (docs/rust-ui.md "Themes", the audit's check d): the page's
-// outer margin (where nothing is drawn) is the theme's background, none of the default theme's dark-only inks
-// (surface, background or text) covers it, the operator cells are drawn in the theme's own derived operator
-// colors, and the cursor's ring around a table row is the theme's focus, visible on the light background.
-#[test]
-fn the_fm_master_in_the_light_theme_draws_the_themes_ink() {
-    use crate::nav::Action;
-    use slint::Model as _;
-    let light = theme::chosen(&theme::Places::default(), "oscairn-light", "");
-    let (mut s, mut p) = super::fm_table::open_at(super::fm_table::ENGINE, (1280, 720), 1., &light, crate::TabPlacement::Side, 1);
-    // A cursor on the table: the Focus ring around the selected operator's box (as `the_dial_walks` moves to it).
-    p.act(Action::Move { pane: None, by: 1 });
-    p.act(Action::Move { pane: None, by: -1 });
-    s.frame();
-    let g = s.ui.global::<crate::Theme>();
-    assert_eq!(g.get_id(), "oscairn-light", "the theme applied");
-    assert!(!g.get_dark(), "a light background");
-    let total = (s.w * s.h) as f64;
-    let near = |color: slint::Color, tol: u8| -> u64 {
-        s.pixels.iter().filter(|p| p.r.abs_diff(color.red()) <= tol && p.g.abs_diff(color.green()) <= tol && p.b.abs_diff(color.blue()) <= tol).count() as u64
-    };
-    // The outer margin (the window's top-left, where nothing is drawn) is the theme's background, not a surface.
-    let corner = s.pixels[0];
-    let bg = g.get_background();
-    assert_eq!((corner.r, corner.g, corner.b), (bg.red(), bg.green(), bg.blue()), "the background where nothing is drawn");
-    // No dark-theme-only ink covers the page: far less than a percent in either the default theme's surface or background.
-    let dark_surface = slint::Color::from_rgb_u8(0x1D, 0x21, 0x27);
-    let dark_background = slint::Color::from_rgb_u8(0x11, 0x13, 0x17);
-    assert!(near(dark_surface, 6) as f64 / total < 0.003, "a dark surface literal covers the FM page");
-    assert!(near(dark_background, 6) as f64 / total < 0.001, "a dark background literal covers the FM page");
-    // The operators are drawn in the theme's own derived colors (src/palette.rs), not a literal.
-    let ops = g.get_operators().iter().collect::<Vec<_>>();
-    assert!(ops.iter().any(|c| near(*c, 8) > 0), "an operator's color from the theme is drawn");
-    // The cursor's ring is drawn in the theme's Focus ink, and its pixels are the theme's focus, visible on white.
-    let focus = g.get_focus();
-    assert!(panels(&s.ui)[0].shapes.iter().any(|x| x.ink == 12), "the cursor's Focus ring rings the selected operator");
-    assert!(near(focus, 6) as f64 / total > 0.0001, "the theme's focus ink (the cursor's ring) is visible in the light theme");
-    shot(&s, "fm-master-light");
-}
-
-// The grid's short boxes (the FM table's level fill bar) take the scaled radius, not the half radius: a bar shorter than
-// a touch row draws a corner smaller than radius / 2 and never more than half its own height. (The keyboard's keys are
-// button-radius, equal to the scaled radius at the touch height, so they are unchanged there; the piano's keys keep their
-// own key-radius.)
-#[test]
-fn the_grids_short_boxes_use_the_scaled_radius_not_the_half() {
-    fit_to_window();
-    let mut s = Screen::sized(1280, 720);
-    s.set_scale(1.);
-    theme::apply(&s.ui, &orange());
-    s.ui.global::<crate::Theme>().set_tab_placement(crate::TabPlacement::Top);
-    let mut vals = fm_n_values(1., false);
-    vals.push((101, 90.)); // operator 1's level high, so its fill bar draws wide
-    let mut p = open_with(&mut s, plugin(8, true), &vals, &fm_n_text);
-    p.shown();
-    s.frame();
-    let t = s.ui.global::<crate::Theme>();
-    let bar = panels(&s.ui)[0].boxes.iter().find(|b| b.fill == 16 && b.edge == -1 && b.text.is_empty()).expect("operator 1's level fill bar");
-    let drawn = drawn_bar_radius(&s, &bar, t.get_operators().iter().next().unwrap());
-    assert!(drawn < f64::from(t.get_radius() / 2.) as usize, "the short bar's corner is scaled, not radius / 2: drawn {drawn} against {}", f64::from(t.get_radius() / 2.) as usize);
-    assert!(drawn < f64::from(bar.h / 2.) as usize, "a corner never past half its own height: drawn {drawn} of half {}", f64::from(bar.h / 2.) as usize);
-    png(&s, "grid-scaled-radius");
 }
 
 // The text keyboard in the light theme: the overlay's painted surface is the theme's (light, not a

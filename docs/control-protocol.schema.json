@@ -8459,7 +8459,25 @@
                 "message": {
                   "type": "string"
                 },
-                "data": {}
+                "data": {
+                  "description": "Error-specific details. A code refusal (library.install, packages.install) has reason \"unknown-source\" or \"permissions\" and code, the signers judged; a failed packages.job has the same reason beside installed.code.",
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "description": "Why an install was refused for its code: \"unknown-source\" or \"permissions\"."
+                    },
+                    "code": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  }
+                }
               },
               "required": [
                 "code",
