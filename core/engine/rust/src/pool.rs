@@ -261,6 +261,20 @@ impl Host {
         }
     }
 
+    pub fn effect_context(&self) -> Result<Instance, Failure> {
+        match self {
+            Host::Direct(h) => h.effect_context(),
+            Host::Pool(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
+        }
+    }
+
+    pub fn presets(&self) -> Vec<(String, String)> {
+        match self {
+            Host::Direct(h) => h.presets(),
+            Host::Pool(p) => p.base().presets(),
+        }
+    }
+
     pub fn effect_resources(&self) -> Option<oscairn_effect_resources_t> {
         match self {
             Host::Direct(h) => h.effect_resources(),

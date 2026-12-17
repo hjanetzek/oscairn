@@ -421,6 +421,16 @@ impl Graph {
         Ok(id)
     }
 
+    /// Graph::addEffectContext: a native effect context created from `source` as a node of its own.
+    pub fn add_effect_context(&mut self, source: u32) -> Result<u32, String> {
+        if self.next_id >= GRAPH_INPUT {
+            return Err("Graph node IDs exhausted".into());
+        }
+        let parent = self.hosts.get(&source).ok_or_else(|| "no such graph node".to_string())?;
+        let instance = parent.host.effect_context().map_err(|f| f.message)?;
+        self.add_host(Arc::new(Host::direct(instance)))
+    }
+
     /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
     /// counted afresh.
     pub fn add_host(&mut self, host: Arc<Host>) -> Result<u32, String> {
