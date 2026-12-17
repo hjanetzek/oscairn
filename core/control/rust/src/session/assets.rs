@@ -897,15 +897,21 @@ impl Session {
 
     /// `Session::uninstallAssetLibrary`: removes an installed asset package library when unused.
     pub fn uninstall_asset_library(&self, id: &str) -> Result<(), String> {
+        self.uninstall_asset_library_with_force(id, false)
+    }
+
+    pub(super) fn uninstall_asset_library_with_force(&self, id: &str, even_if_used: bool) -> Result<(), String> {
         let data = data_home()?;
         let root = data.join("assets");
         if library_version(&root, id).is_empty() {
             return Err(bad(format!("no asset library {id} is installed from a package")));
         }
         let mut lib = Library::new(Path::new(""), built_in(), "")?;
-        let users = self.asset_library_users(&data, &root, id, &mut lib);
-        if !users.is_empty() {
-            return Err(bad(format!("the asset library {id} is used by {}", users.join(", "))));
+        if !even_if_used {
+            let users = self.asset_library_users(&data, &root, id, &mut lib);
+            if !users.is_empty() {
+                return Err(bad(format!("the asset library {id} is used by {}", users.join(", "))));
+            }
         }
         remove_library(&root, id)?;
         let _ = sweep(&root, true)?;

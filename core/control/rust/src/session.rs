@@ -27,6 +27,7 @@ mod controller_input;
 mod controls;
 mod library;
 mod packages_read;
+mod packages_uninstall;
 mod parts;
 mod performance;
 mod recording;
@@ -45,6 +46,7 @@ pub use controller_input::{
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
+pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
     functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, DEVICE_MATCHES,
     DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
