@@ -187,15 +187,19 @@ namespace
         Fixture f(path);
         oscairn::JsonRpc app(f.session);
         app.restrict(~0u);
-        for( const std::string method : {"library.install","packages.install"} )
+        for( const std::string method : {"library.install","packages.install","packages.addPart"} )
         {
-            const auto params = method == "library.install" ? R"({"file":"x.olib","grant":{"com.example.gig":["system"]}})" : R"({"source":"https://example.com","id":"a","grant":{"com.example.gig":["system"]}})";
+            const auto params = method == "library.install" ? R"({"file":"x.olib","grant":{"com.example.gig":["system"]}})"
+                              : method == "packages.install" ? R"({"source":"https://example.com","id":"a","grant":{"com.example.gig":["system"]}})"
+                              : R"({"id":"a","part":"p","grant":{"com.example.gig":["system"]}})";
             const auto refused = app.dispatch(R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}");
             if( !refused || refused->find("-32008") == std::string::npos || refused->find("takes no grant from an app") == std::string::npos )
                 throw std::runtime_error("an app gave a grant to " + method + ": " + refused.value_or(""));
         }
         const auto trusted = f.rpc.dispatch(R"({"jsonrpc":"2.0","id":1,"method":"library.install","params":{"file":"/nonexistent.olib","grant":{"com.example.gig":{"version":"1.0","key":"","permissions":["system"]}}}})");
         if( !trusted || trusted->find("takes no grant") != std::string::npos || trusted->find("-32602") != std::string::npos ) throw std::runtime_error("the trusted client's grant was refused: " + trusted.value_or(""));
+        const auto trustedPart = f.rpc.dispatch(R"({"jsonrpc":"2.0","id":1,"method":"packages.addPart","params":{"id":"no.such.pkg","part":"p","grant":{"com.example.gig":{"version":"1.0","key":"","permissions":["system"]}}}})");
+        if( !trustedPart || trustedPart->find("no package no.such.pkg with parts is installed") == std::string::npos ) throw std::runtime_error("the trusted client's addPart grant was refused: " + trustedPart.value_or(""));
         std::cout << "ok: only the trusted client gives a grant\n";
     }
 }

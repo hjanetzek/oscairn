@@ -722,7 +722,7 @@ namespace oscairn
             if( rule == table.end() ) throw Failure{ -32008, std::string(method) + " is not open to apps", R"({"permissions":[]})" };
             if( rule->second && !(rule->second & granted) ) refuse(method,rule->second);
             // Only the person confirms what an app may do (#710), through the trusted client: an app never gives itself a grant.
-            if( (method == "library.install" || method == "packages.install") && member(p,"grant") )
+            if( (method == "library.install" || method == "packages.install" || method == "packages.addPart") && member(p,"grant") )
                 throw Failure{ -32008, std::string(method) + " takes no grant from an app: only the person confirms what an app may do", R"({"permissions":[]})" };
             if( const auto topics = member(p,"topics"); method == "subscribe" && topics && topics->type == json_type_array )
                 for( auto* e = static_cast<const json_array_s*>(topics->payload)->start; e; e = e->next )
@@ -1481,13 +1481,13 @@ namespace oscairn
             }
             // An installed package's optional part, added from its repository or removed alone (RFC 0050).
             if(method=="packages.addPart" || method=="packages.removePart") {
-                fields(p,{"id","part"});
+                const bool add=method=="packages.addPart";
+                if(add)fields(p,{"id","part","grant"});else fields(p,{"id","part"});
                 const auto id=std::string(string(member(p,"id"))),part=std::string(string(member(p,"part")));
+                if(add)c.confirmApps(grantOf(p)); // copied into the job (#718)
+                struct Clear { Control& c; bool active; ~Clear() { if(active)c.confirmApps({}); } } clear{c,add};
                 try{
-                    if(method=="packages.addPart"){
-                        c.confirmApps({}); // it carries no grant (#710): an app it would install anew waits for the prompt
-                        return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
-                    }
+                    if(add)return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
                     c.removePackagePart(id,part);return R"({"accepted":true})";
                 }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::logic_error& e){throw Failure{-32007,e.what(),R"({"reason":"busy"})"};}

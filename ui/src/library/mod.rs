@@ -32,7 +32,8 @@ mod side;
 
 pub use filters::Installed;
 pub use catalog::{offers, older, why_not, CodeQuestion, Installed as InstalledPackage, Listing, Offer, Package};
-pub use catalog_flow::{install_ended, install_params, trust_params, Ctx as InstallCtx, Ended};
+#[allow(unused_imports)] // add_part_params / AddPartCtx are ready for RFC 0050's part-picker UI (#718).
+pub use catalog_flow::{add_part_params, install_ended, install_params, trust_params, AddPartCtx, Ctx as InstallCtx, Ended};
 pub use install::{describe_signer, fingerprint, Signer};
 pub use item::{count, empty_saying, library_line, wrap, Item, Kind, INFO_WIDTH};
 #[cfg(test)]
@@ -211,6 +212,9 @@ enum NoticeFor {
 pub(crate) enum AppsAfter {
     /// A repository's package (packages.install).
     Catalog(catalog_flow::Ctx),
+    /// An optional part of an installed package (packages.addPart, #718).
+    #[allow(dead_code)]
+    AddPart(catalog_flow::AddPartCtx),
     /// An archive (library.install): its request.
     Archive(Value),
 }
@@ -1264,6 +1268,7 @@ impl Screen {
             Answer::Next(_) => self.ask_apps(after, prompt),
             Answer::Confirmed { grant, accept } => match after {
                 AppsAfter::Catalog(ctx) => self.install_package(catalog_flow::Ctx { grant: crate::apps::prompt::merged(&ctx.grant, grant), accept: ctx.accept || accept, ..ctx }),
+                AppsAfter::AddPart(ctx) => self.add_package_part(catalog_flow::AddPartCtx { grant: crate::apps::prompt::merged(&ctx.grant, grant), ..ctx }),
                 AppsAfter::Archive(mut params) => {
                     params["grant"] = crate::apps::prompt::merged(&params["grant"], grant);
                     if accept {
