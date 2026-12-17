@@ -40,6 +40,15 @@ mod trust;
 mod undo;
 mod versions;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
+
+/// Native effect-context resource counters (oscairn_effect_resources_t).
+pub struct EffectResources {
+    pub shared_bytes: u64,
+    pub context_bytes: u64,
+    pub capacity: u32,
+    pub prepared: u32,
+    pub tail_active: bool,
+}
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, Budget, Cost, Estimate, MemoryState, Released};
 pub use controller_input::InputKind as ControlInputKind;
@@ -119,6 +128,7 @@ impl Session {
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
+const UNTAGGED_SOURCE: u8 = 0xFF; // note_zone.h's untaggedSource
 const MASTER_SLOTS: [u32; 2] = [1, 2]; // Session::masterSlots
 pub const COMMAND_CAPACITY: usize = 4096; // Session::commandCapacity
 const HISTORY_CAPACITY: usize = 4096; // Session::historyCapacity
@@ -731,6 +741,70 @@ impl Session {
         }
         self.staged = true;
         Ok(id)
+    }
+
+    /// Session::addEffectContext: a native effect context created from `source` as a node of its own.
+    pub fn add_effect_context(&mut self, name: &str, source: u32) -> Result<u32, String> {
+        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
+            return Err(format!("duplicate node name: {name}"));
+        }
+        let id = self.graph.add_effect_context(source)?;
+        self.nodes.insert(id, name.to_owned());
+        if let Some(node) = self.graph.node(id) {
+            let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
+            self.observed.extend(values);
+        }
+        self.staged = true;
+        Ok(id)
+    }
+
+    /// Session::effectResources: a node's native effect-context resource counters, or `None`.
+    pub fn effect_resources(&self, node: u32) -> Result<Option<EffectResources>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.effect_resources().map(|r| EffectResources {
+            shared_bytes: r.shared_bytes,
+            context_bytes: r.context_bytes,
+            capacity: r.capacity,
+            prepared: r.prepared,
+            tail_active: r.tail_active,
+        }))
+    }
+
+    /// Session::supportsState: whether a node supports saving/restoring plugin state.
+    pub fn supports_state(&self, node: u32) -> Result<bool, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.supports_state())
+    }
+
+    /// Session::saveState: save a node's state bundle to `directory`.
+    pub fn save_state(&mut self, node: u32, directory: &str) -> Result<(), oscairn_clap_host::Failure> {
+        if self.graph.node(node).is_none() {
+            return Err(oscairn_clap_host::Failure::invalid(format!("no node {node}")));
+        }
+        let _ = self.service();
+        if self.pending.iter().any(|((n, _), q)| *n == node && !q.is_empty()) {
+            return Err(oscairn_clap_host::Failure::runtime("Parameter edits are still pending; retry state export after processing"));
+        }
+        let host = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?.host.clone();
+        host.save_state(directory)
+    }
+
+    /// Session::hasPluginWindow: whether a node exposes a native plugin window.
+    pub fn has_window(&self, node: u32) -> Result<bool, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.has_window())
+    }
+
+    /// Session::showPluginWindow: show or hide a node's native plugin window.
+    pub fn show_window(&self, node: u32, show: bool, title: &str) -> Result<(), oscairn_clap_host::Failure> {
+        let n = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?;
+        n.host.show_window(show, title)
+    }
+
+    /// Session::presets: a node's presets as `(uri, name)` pairs.
+    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.presets())
     }
 
     /// Session::dropNode: the node out of the graph and everything kept of it.
@@ -1514,11 +1588,24 @@ impl Session {
     /// is on its way.
     // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
     pub fn note(&mut self, on: bool, key: i32, velocity: f64, channel: i32) -> Result<bool, String> {
+        self.note_from(on, key, velocity, channel, "")
+    }
+    /// Session::note with an optional named MIDI input (session.cpp).
+    pub fn note_from(&mut self, on: bool, key: i32, velocity: f64, channel: i32, input: &str) -> Result<bool, String> {
         if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("invalid note key, channel or velocity".into());
         }
         let on = on && velocity > 0.0;
-        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), BUILT_IN_SOURCE))
+        let source = if input.is_empty() {
+            BUILT_IN_SOURCE
+        } else if let Some(ep) = self.midi_inputs.iter().find(|e| e.name == input) {
+            ep.source
+        } else if on {
+            return Err(format!("no MIDI input named {input}"));
+        } else {
+            UNTAGGED_SOURCE // gone since its note on: the release reaches every zone
+        };
+        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), source))
     }
     fn enqueue(&mut self, event: &Event, source: u8) -> bool {
         let s = &self.shared;

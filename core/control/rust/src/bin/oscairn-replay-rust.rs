@@ -4,7 +4,7 @@
 //! it answers is recorded through OSCAIRN_TRANSCRIPT, which replay.py sets and then compares.
 //!   oscairn-replay-rust [--socket] [--fixture KEY=PATH]... TRANSCRIPT|-
 //! With "-" the lines come from stdin and each answer also goes to stdout, one line per line that
-//! has one. Host lines the Rust Session cannot do yet (repeat) stop the replay with an error.
+//! has one. Unknown host lines stop the replay with an error.
 //! With --socket each client is a connection of its own to a LocalServer in this process, as
 //! replay.cpp's --socket (which says what a socket cannot carry and how replay.py compares it).
 
@@ -80,6 +80,7 @@ struct Replay {
     clients: BTreeMap<u32, JsonRpc>,
     sockets: Option<Sockets>,
     live: bool,
+    repeat: Option<(u32, Vec<Vec<u8>>)>, // "! repeat N" until "! end"
     inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
     panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
 }
@@ -136,6 +137,22 @@ impl Replay {
         Ok(())
     }
     fn line(&mut self, text: &[u8]) -> Result<(), String> {
+        if let Some((_, body)) = self.repeat.as_mut() {
+            if text.starts_with(b"! repeat") {
+                return Err("a repeat inside a repeat".into());
+            }
+            if text != b"! end" {
+                body.push(text.to_vec());
+                return Ok(());
+            }
+            let (times, body) = self.repeat.take().unwrap();
+            for _ in 0..times {
+                for line in &body {
+                    self.line(line)?;
+                }
+            }
+            return Ok(());
+        }
         if text.is_empty() || text.first() == Some(&b'#') {
             mark(text);
             return Ok(());
@@ -421,7 +438,14 @@ impl Replay {
                 std::io::Write::write_all(&mut file, format!("{id}\t{fingerprint}\t\t{name}\n").as_bytes()).map_err(|e| e.to_string())?;
                 mark(text);
             }
-            _ => return Err("unknown host line".into()),
+            "repeat" => {
+                let times: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                if times == 0 {
+                    return Err("repeat N, N at least 1".into());
+                }
+                self.repeat = Some((times, Vec::new()));
+            }
+            _ => return Err("unknown host line (! end without ! repeat?)".into()),
         }
         Ok(())
     }
@@ -533,6 +557,10 @@ fn run() -> i32 {
             status = 1;
             break;
         }
+    }
+    if r.repeat.is_some() && status == 0 {
+        eprintln!("{from}: ! repeat without ! end");
+        status = 1;
     }
     r.clients.clear();
     r.sockets = None;

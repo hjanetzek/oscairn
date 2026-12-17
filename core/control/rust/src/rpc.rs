@@ -491,15 +491,6 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                     return Err(invalid("Unknown subscription topic"));
                 }
             }
-            // shortcut: status comes with its section; not found until then.
-            if topics.iter().any(|t| {
-                !matches!(
-                    t,
-                    Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers", "record"].contains(&s.as_str())
-                )
-            }) {
-                return Err(Failure::new(-32601, "Method not found"));
-            }
             for topic in topics {
                 client.subscription(session, string(Some(topic))?, method == "subscribe", all);
             }
@@ -548,6 +539,27 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "graph.get" => {
             fields(p, &[])?;
             Ok(graph_json(session))
+        }
+        "effects.create" => {
+            fields(p, &["name", "source"])?;
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let source = node(session, p.member("source"))?;
+            if !name.is_empty() && session.node_id(name).is_some() {
+                return Err(invalid(&format!("duplicate node name: {name}")));
+            }
+            let id = session.add_effect_context(name, source).map_err(|e| Failure::new(-32004, &e))?;
+            Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "effects.resources" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            match session.effect_resources(n).map_err(|e| invalid(&e))? {
+                None => Ok("null".into()),
+                Some(r) => Ok(format!(
+                    r#"{{"sharedBytes":{},"contextBytes":{},"capacity":{},"prepared":{},"tailActive":{}}}"#,
+                    r.shared_bytes, r.context_bytes, r.capacity, r.prepared, r.tail_active
+                )),
+            }
         }
         "graph.add" => {
             fields(p, &["name", "path", "pluginId"])?;
@@ -800,6 +812,71 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                 json::quote(&i.color),
                 i.unsaved
             ))
+        }
+        "state.info" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let supported = session.supports_state(n).map_err(|e| invalid(&e))?;
+            Ok(format!(r#"{{"supported":{supported}}}"#))
+        }
+        "state.save" => {
+            fields(p, &["node", "directory"])?;
+            let n = node(session, p.member("node"))?;
+            let dir = string(p.member("directory"))?;
+            session.save_state(n, dir).map_err(|f| {
+                if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+                    invalid(&f.message)
+                } else {
+                    Failure::new(-32005, f.message)
+                }
+            })?;
+            Ok(r#"{"saved":true}"#.into())
+        }
+        "window.info" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let available = session.has_window(n).map_err(|e| invalid(&e))?;
+            Ok(format!(r#"{{"available":{available}}}"#))
+        }
+        "window.show" => {
+            fields(p, &["node", "show", "title"])?;
+            let n = node(session, p.member("node"))?;
+            let show = boolean(p.member("show"))?;
+            let title = if p.member("title").is_some() { string(p.member("title"))? } else { "" };
+            session.show_window(n, show, title).map_err(|f| {
+                if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+                    invalid(&f.message)
+                } else {
+                    Failure::new(-32005, f.message)
+                }
+            })?;
+            Ok(format!(r#"{{"shown":{show}}}"#))
+        }
+        "presets.list" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let values: Vec<String> = session
+                .presets(n)
+                .map_err(|e| invalid(&e))?
+                .into_iter()
+                .map(|(uri, name)| format!(r#"{{"uri":{},"name":{}}}"#, json::quote(&uri), json::quote(&name)))
+                .collect();
+            Ok(format!(r#"{{"presets":{}}}"#, join(&values)))
+        }
+        "properties.list" => {
+            fields(p, &["node"])?;
+            let _ = node(session, p.member("node"))?;
+            Ok(r#"{"properties":[]}"#.into())
+        }
+        "properties.get" | "properties.request" | "properties.set" => {
+            if method == "properties.set" {
+                fields(p, &["node", "uri", "value"])?;
+            } else {
+                fields(p, &["node", "uri"])?;
+            }
+            let _ = node(session, p.member("node"))?;
+            let _ = string(p.member("uri"))?;
+            Err(invalid("Unknown property URI"))
         }
         "sounds.get" => {
             fields(p, &["node"])?;
@@ -1721,14 +1798,16 @@ fn notes_send(session: &mut Session, p: &Value) -> Result<String> {
     if !(0.0..=1.0).contains(&velocity) {
         return Err(invalid("Velocity must be between 0 and 1"));
     }
-    if p.member("input").is_some() {
-        if string(p.member("input"))?.is_empty() {
+    let input = if p.member("input").is_some() {
+        let name = string(p.member("input"))?;
+        if name.is_empty() {
             return Err(invalid("Empty input name"));
         }
-        // shortcut: named MIDI inputs come with controller input (PR 9); until then not found in the Rust.
-        return Err(Failure::new(-32601, "Method not found"));
-    }
-    if !session.note(on, key as i32, velocity, channel as i32).map_err(|e| invalid(&e))? {
+        name
+    } else {
+        ""
+    };
+    if !session.note_from(on, key as i32, velocity, channel as i32, input).map_err(|e| invalid(&e))? {
         return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
     }
     Ok(r#"{"accepted":true}"#.to_owned())
@@ -1810,6 +1889,9 @@ pub struct JsonRpc {
     controllers: bool,
     last_controllers: Option<u64>,
     last_controllers_value: String,
+    status: bool,
+    last_status: Option<u64>,
+    last_status_value: String,
     record: bool,
     last_record: Option<u64>,
     last_record_value: String,
@@ -1897,6 +1979,13 @@ impl JsonRpc {
                     self.last_controllers_value.clear();
                 }
                 self.controllers = enabled;
+            }
+            "status" => {
+                if enabled && !self.status {
+                    self.last_status = None;
+                    self.last_status_value.clear();
+                }
+                self.status = enabled;
             }
             "record" => {
                 if enabled && !self.record {
@@ -2006,6 +2095,15 @@ impl JsonRpc {
                 self.last_controllers_value = state;
                 self.last_controllers = Some(now);
             }
+        }
+        // Status carries CPU and memory figures that change on every look: 4 times a second is enough.
+        if self.status && self.last_status.is_none_or(|last| now < last || now - last >= 250_000_000) {
+            let value = session_status_json(session);
+            if value != self.last_status_value {
+                send("status", &value);
+                self.last_status_value = value;
+            }
+            self.last_status = Some(now);
         }
         // Recording (RFC 0020): the takes being written and each whose state changed since, at most
         // 10 times a second.
@@ -2197,7 +2295,7 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["record"]}}"#)
             .unwrap()
             .contains("record needs the library permission"));
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"presets.list"}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"presets.list"}"#).unwrap().contains("-32602"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         for method in ["library.install", "packages.install", "packages.addPart"] {
