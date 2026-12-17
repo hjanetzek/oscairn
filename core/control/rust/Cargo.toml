@@ -36,11 +36,18 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 # Sample packs and waveforms (src/session/samples.rs): built here (vendor/README.md).
 samplepack = { path = "vendor/samplepack" }
 
+# RFC drivenbymoss (draft): DrivenByMoss (LGPL-3.0-only, Jürgen Moßgraber's controllers ported to Rust) as a crate of the
+# Session's, its controllers run in the control thread (src/drivenbymoss.rs). Optional: the feature drivenbymoss. Its Lua
+# controllers (the crate's default feature lua) stay off.
+drivenbymoss = { git = "https://github.com/hjanetzek/drivenbymoss-rust", rev = "418a57cb6af59c7a320e5d7d77ee96dbbeb7c1ef", default-features = false, optional = true }
+
 # The engine core's features, and `sanitized`: a sanitizer's build (the package check accepts its runtime).
 [features]
 sanitized = ["oscairn-package/sanitized"]
 lv2 = ["oscairn-engine-core/lv2"]
 cost-counters = ["oscairn-engine-core/cost-counters"]
+# RFC drivenbymoss (draft): controllers with modes, through DrivenByMoss.
+drivenbymoss = ["dep:drivenbymoss"]
 
 # The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
 [target.'cfg(unix)'.dependencies]

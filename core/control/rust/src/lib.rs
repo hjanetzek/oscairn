@@ -9,6 +9,9 @@ pub use oscairn_clap_host::eprintln;
 pub mod app_audio;
 pub mod asset_store; // its answer and table, for the tests that lend a worker the store
 pub mod auv3;
+/// RFC drivenbymoss (draft): controllers with modes, through DrivenByMoss.
+#[cfg(feature = "drivenbymoss")]
+pub mod drivenbymoss;
 pub mod files;
 mod link;
 /// JSON as the C++ reads it, shared with the layout reader (core/layout/rust).
