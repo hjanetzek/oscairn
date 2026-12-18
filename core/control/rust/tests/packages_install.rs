@@ -158,7 +158,10 @@ fn make_signed_pack(home: &Path, plugin_key: &Key, app_key: &Key, pkg_key: &Key)
     write_file(&src_app.join("bin/demo"), b"#!/bin/sh\nexit 0\n")?;
 
     let src_lib = home.join("src-lib");
-    write_file(&src_lib.join("Sounds/Lead/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"s1","name":"Lead"}}"#)?;
+    write_file(
+        &src_lib.join("Sounds/Lead/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"s1","name":"Lead"}}"#,
+    )?;
 
     let b_digest = bundle_digest(&src_build.join("demo.clap")).map_err(|e| e.to_string())?;
     let b_sig = plugin_key.sign(&build_message("clap", "org.example.synth", "1.0.0", &plat, &b_digest));
@@ -222,7 +225,12 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
         "trust.set",
         &format!(r#"{{"key":"{}","name":"Plugin Pub","scope":["plugins"],"revoked":false}}"#, plugin_key.public_key()),
     )?;
-    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"App Pub","scope":["apps"],"revoked":false}}"#, app_key.public_key()))?;
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"App Pub","scope":["apps"],"revoked":false}}"#, app_key.public_key()),
+    )?;
     let r2 = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{olib_q},"asLibrary":true}}"#))?;
     assert_eq!(err_code(&r2)?, "-32005");
     assert_eq!(err_reason(&r2)?, "permissions");
@@ -252,7 +260,11 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
     assert_eq!(as_u64(ok.member("skipped"))?, 0);
 
     // #753: sibling Layouts/ directory preserved beside stored plugin build.
-    let store_plat = home.path.join("Plugins/clap").join(plugin_folder_name("org.example.synth", "1.0.0")).join(&plat);
+    let store_plat = home
+        .path
+        .join("Plugins/clap")
+        .join(plugin_folder_name("org.example.synth", "1.0.0"))
+        .join(&plat);
     assert!(store_plat.join("demo.clap").is_file());
     assert!(store_plat.join("demo.clap.sig").is_file());
     assert!(store_plat.join("Layouts/main.json").is_file(), "#753: Layouts/ must be preserved");
@@ -272,7 +284,10 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
     let pkgs = as_array(listed.member("result").and_then(|r| r.member("packages")))?;
     assert_eq!(pkgs.len(), 1);
     let parts = as_array(pkgs.first().and_then(|p| p.member("parts")))?;
-    let app_part = parts.iter().find(|p| p.member("kind") == Some(&Value::String("app".to_owned()))).ok_or("missing app part")?;
+    let app_part = parts
+        .iter()
+        .find(|p| p.member("kind") == Some(&Value::String("app".to_owned())))
+        .ok_or("missing app part")?;
     assert_eq!(as_str(app_part.member("status"))?, "trusted");
 
     // 5-field SkipPart identity in held_listings().
@@ -283,7 +298,11 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
     assert!(held.iter().any(|h| h.kind == Kind::Library && h.id == "org.example.pack" && h.version == "1.0.0"));
 
     // #745: spoofed manifest build claim on a skipped (Absent) build part is refused.
-    let build_listing = held.iter().find(|h| h.kind == Kind::Build).map(|h| h.listing.clone()).ok_or("no build listing")?;
+    let build_listing = held
+        .iter()
+        .find(|h| h.kind == Kind::Build)
+        .map(|h| h.listing.clone())
+        .ok_or("no build listing")?;
     let z = "2".repeat(64);
     let spoof_json = format!(
         concat!(
@@ -301,9 +320,17 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
         z = z,
     );
     let spoof_manifest = Manifest::parse(spoof_json.as_bytes()).map_err(|e| e.to_string())?;
-    let spoof_pkg = Package4 { manifest: spoof_manifest, manifest_sha256: "3".repeat(64), signature: None, parts: vec![PartState::Absent] };
+    let spoof_pkg = Package4 {
+        manifest: spoof_manifest,
+        manifest_sha256: "3".repeat(64),
+        signature: None,
+        parts: vec![PartState::Absent],
+    };
     let spoof_res = session.install_parts(&spoof_pkg, true, &[], &[], true, true, false, None, &BTreeMap::new());
-    assert_eq!(spoof_res, Err(InstallError::Failed("refused: a build part does not match the build installed here".to_owned())));
+    assert_eq!(
+        spoof_res,
+        Err(InstallError::Failed("refused: a build part does not match the build installed here".to_owned()))
+    );
 
     // Matching (non-spoofed) skipped build part passes check_only!
     let legit_json = format!(
@@ -321,7 +348,12 @@ fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String>
         z = z,
     );
     let legit_manifest = Manifest::parse(legit_json.as_bytes()).map_err(|e| e.to_string())?;
-    let legit_pkg = Package4 { manifest: legit_manifest, manifest_sha256: "4".repeat(64), signature: None, parts: vec![PartState::Absent] };
+    let legit_pkg = Package4 {
+        manifest: legit_manifest,
+        manifest_sha256: "4".repeat(64),
+        signature: None,
+        parts: vec![PartState::Absent],
+    };
     let legit_res = session.install_parts(&legit_pkg, true, &[], &[], true, true, false, None, &BTreeMap::<String, AppConsent>::new());
     assert!(legit_res.is_ok(), "expected matching held build part to pass, got {legit_res:?}");
 
@@ -541,7 +573,10 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
 
     // Build dependency library package: org.example.dep 1.0.0.
     let dep_lib = home.path.join("src-dep-lib");
-    write_file(&dep_lib.join("Sounds/Base/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"dep-s1","name":"Base"}}"#)?;
+    write_file(
+        &dep_lib.join("Sounds/Base/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"dep-s1","name":"Base"}}"#,
+    )?;
     let z = "a".repeat(64);
     let dep_manifest_json = format!(
         concat!(
@@ -574,9 +609,15 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     write_file(&app_dir.join("bin/run"), b"#!/bin/sh\nexit 0\n")?;
 
     let req_lib = home.path.join("src-main-req");
-    write_file(&req_lib.join("Sounds/Main/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"main-s1","name":"Main"}}"#)?;
+    write_file(
+        &req_lib.join("Sounds/Main/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"main-s1","name":"Main"}}"#,
+    )?;
     let opt_lib = home.path.join("src-main-opt");
-    write_file(&opt_lib.join("Sounds/Extra/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"opt-s1","name":"Extra"}}"#)?;
+    write_file(
+        &opt_lib.join("Sounds/Extra/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"opt-s1","name":"Extra"}}"#,
+    )?;
 
     let b1_digest = bundle_digest(&build_v1.join("synth.clap")).map_err(|e| e.to_string())?;
     let b1_sig = plugin_key.sign(&build_message("clap", "org.example.main.synth", "1.0.0", &plat, &b1_digest));
@@ -609,7 +650,8 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     );
     let main_manifest = Manifest::parse(main_manifest_json.as_bytes()).map_err(|e| e.to_string())?;
     let main_olib = home.path.join("main.olib");
-    let _ = oscairn_package::write::write(&main_olib, &main_manifest, &[build_v1, app_dir, req_lib, opt_lib], Some(&pkg_key)).map_err(|e| e.to_string())?;
+    let _ = oscairn_package::write::write(&main_olib, &main_manifest, &[build_v1, app_dir, req_lib, opt_lib], Some(&pkg_key))
+        .map_err(|e| e.to_string())?;
 
     let repo = home.path.join("repo");
     let pub_dep = publish_olib_to_repo(&repo, &dep_olib, &pkg_key)?;
@@ -618,14 +660,16 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let repo_q = json::quote(&repo.to_string_lossy());
 
     // Trust repo root, plugin, and app keys.
-    let _ =
-        call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Repo","scope":["repositories"],"revoked":false}}"#, root_key.public_key()))?;
-    let _ =
-        call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Plugin","scope":["plugins"],"revoked":false}}"#, plugin_key.public_key()))?;
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Repo","scope":["repositories"],"revoked":false}}"#, root_key.public_key()))?;
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Plugin","scope":["plugins"],"revoked":false}}"#, plugin_key.public_key()))?;
     let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"App","scope":["apps"],"revoked":false}}"#, app_key.public_key()))?;
 
     // Plant a different plugin build at the same slot so replace=false refuses and replace=true succeeds.
-    let store_plat = home.path.join("Plugins/clap").join(plugin_folder_name("org.example.main.synth", "1.0.0")).join(&plat);
+    let store_plat = home
+        .path
+        .join("Plugins/clap")
+        .join(plugin_folder_name("org.example.main.synth", "1.0.0"))
+        .join(&plat);
     write_file(&store_plat.join("synth.clap"), b"older-different-binary")?;
 
     // Missing app grant fails with #719 reason "permissions" and installs neither dependency nor main.
@@ -640,7 +684,10 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let installed0 = call(&mut rpc, &mut session, "packages.installed", "{}")?;
     assert_eq!(as_array(installed0.member("result").and_then(|r| r.member("packages")))?.len(), 0);
 
-    let grant = format!(r#"{{"com.example.mainapp":{{"version":"1.0.0","key":"{}","permissions":["play"]}}}}"#, app_key.public_key());
+    let grant = format!(
+        r#"{{"com.example.mainapp":{{"version":"1.0.0","key":"{}","permissions":["play"]}}}}"#,
+        app_key.public_key()
+    );
 
     // Valid grant + replace=true + optional=[] installs dep + main, preserves Layouts/, replaces synth.clap.
     let j2 = as_u64(
@@ -682,16 +729,28 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     // App connection with system (8) + grant -> -32008 refused.
     let mut app_rpc = JsonRpc::new();
     app_rpc.restrict(8);
-    let refused =
-        call(&mut app_rpc, &mut session, "packages.addPart", &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#))?;
+    let refused = call(
+        &mut app_rpc,
+        &mut session,
+        "packages.addPart",
+        &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#),
+    )?;
     assert_eq!(err_code(&refused)?, "-32008");
-    assert_eq!(err_msg(&refused)?, "packages.addPart takes no grant from an app: only the person confirms what an app may do");
+    assert_eq!(
+        err_msg(&refused)?,
+        "packages.addPart takes no grant from an app: only the person confirms what an app may do"
+    );
 
     // Trusted client with grant -> addPart reinstalls the app and adds the optional library part.
     let j4 = as_u64(
-        call(&mut rpc, &mut session, "packages.addPart", &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#))?
-            .member("result")
-            .and_then(|r| r.member("job")),
+        call(
+            &mut rpc,
+            &mut session,
+            "packages.addPart",
+            &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#),
+        )?
+        .member("result")
+        .and_then(|r| r.member("job")),
     )?;
     let r4 = poll_job(&mut rpc, &mut session, j4)?;
     assert_eq!(as_str(r4.member("state"))?, "done", "r4={r4:?}");
@@ -722,6 +781,9 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     assert!(fi.member("result").is_some(), "fi={fi:?}");
     let ap_file = call(&mut rpc, &mut session, "packages.addPart", r#"{"id":"org.example.fileonly","part":"opt"}"#)?;
     assert_eq!(err_code(&ap_file)?, "-32602");
-    assert_eq!(err_msg(&ap_file)?, "org.example.fileonly was installed from a file: install that file again with opt chosen");
+    assert_eq!(
+        err_msg(&ap_file)?,
+        "org.example.fileonly was installed from a file: install that file again with opt chosen"
+    );
     Ok(())
 }

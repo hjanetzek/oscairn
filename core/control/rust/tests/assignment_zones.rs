@@ -70,13 +70,22 @@ fn removing_a_part_drops_its_sound_assignments_and_undo_restores_them() -> Resul
 
     assert!(session.assignments().iter().all(|o| o.part != part2), "removed part's Sound assignments must be dropped");
     assert!(session.assignments().iter().any(|o| o.control == "knob:2" && o.part == part1), "other part's Sound assignments stay");
-    assert!(session.assignments().iter().any(|o| o.control == "fader:1" && o.part == 0), "Performance-level overrides referencing the removed part stay");
+    assert!(
+        session.assignments().iter().any(|o| o.control == "fader:1" && o.part == 0),
+        "Performance-level overrides referencing the removed part stay"
+    );
     session.reset_control("knob:1")?;
 
     assert!(session.undo()?);
     assert!(session.parts().iter().any(|p| p.id == part2), "undo restores the part");
-    assert!(session.assignments().iter().any(|o| o.control == "knob:1" && o.part == part2), "undo restores the part's non-passing Sound assignment");
-    assert!(session.assignments().iter().any(|o| o.control == "wheel:2" && o.part == part2 && o.passes), "undo restores the part's passing Sound assignment");
+    assert!(
+        session.assignments().iter().any(|o| o.control == "knob:1" && o.part == part2),
+        "undo restores the part's non-passing Sound assignment"
+    );
+    assert!(
+        session.assignments().iter().any(|o| o.control == "wheel:2" && o.part == part2 && o.passes),
+        "undo restores the part's passing Sound assignment"
+    );
 
     assert!(session.redo()?);
     assert!(session.assignments().iter().all(|o| o.part != part2), "redo drops the part's Sound assignments again");

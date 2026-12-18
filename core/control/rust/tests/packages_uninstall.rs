@@ -123,7 +123,10 @@ fn seed_app(home: &Path, id: &str, version: &str, name: &str, listing: &str) -> 
 }
 
 fn write_packages_json(home: &Path, packages_array_body: &str) -> Result<(), String> {
-    write_file(&home.join("packages.json"), format!("{{\"format\":\"oscairn.packages\",\"version\":2,\"packages\":[{packages_array_body}]}}\n").as_bytes())
+    write_file(
+        &home.join("packages.json"),
+        format!("{{\"format\":\"oscairn.packages\",\"version\":2,\"packages\":[{packages_array_body}]}}\n").as_bytes(),
+    )
 }
 
 #[test]
@@ -331,10 +334,7 @@ fn library_contents_format4_and_hostile_inputs() -> Result<(), String> {
     let src_lib = home.path.join("src-lib");
     write_file(&src_lib.join("Sounds/Lead/sound.json"), br#"{"format":"oscairn.sound","version":1}"#)?;
     let src_app = home.path.join("src-app");
-    write_file(
-        &src_app.join("app.json"),
-        br#"{"format":"oscairn.app","version":1,"id":"com.example.demo","versionName":"1.0.0","name":"Demo","entry":"index.html","permissions":[]}"#,
-    )?;
+    write_file(&src_app.join("app.json"), br#"{"format":"oscairn.app","version":1,"id":"com.example.demo","versionName":"1.0.0","name":"Demo","entry":"index.html","permissions":[]}"#)?;
     write_file(&src_app.join("index.html"), b"<h1>hi</h1>")?;
 
     let plat = platform();
@@ -379,12 +379,22 @@ fn library_contents_format4_and_hostile_inputs() -> Result<(), String> {
     assert_eq!(app_code.member("granted"), Some(&Value::Null));
 
     // Trust the key for content -> signer.status becomes "trusted".
-    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":false}}"#, key.public_key()))?;
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":false}}"#, key.public_key()),
+    )?;
     let trusted = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))?;
     assert_eq!(as_str(trusted.member("result").and_then(|x| x.member("signer")).and_then(|s| s.member("status")))?, "trusted");
 
     // Revoke the key -> signer.status becomes "revoked".
-    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":true}}"#, key.public_key()))?;
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"Test Pub","scope":["content"],"revoked":true}}"#, key.public_key()),
+    )?;
     let revoked = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&olib.to_string_lossy())))?;
     assert_eq!(as_str(revoked.member("result").and_then(|x| x.member("signer")).and_then(|s| s.member("status")))?, "revoked");
     Ok(())
@@ -432,7 +442,10 @@ fn packages_uninstall_even_if_used_selective_and_symlink_appdata() -> Result<(),
 
     // Selective withUnused removes dep-x only, leaves dep-y; withData omitted keeps AppData.
     let ok = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"top","withUnused":["dep-x"]}"#)?;
-    let ids: Vec<&str> = as_array(ok.member("result").and_then(|r| r.member("removed")))?.iter().map(|x| as_str(x.member("id"))).collect::<Result<_, _>>()?;
+    let ids: Vec<&str> = as_array(ok.member("result").and_then(|r| r.member("removed")))?
+        .iter()
+        .map(|x| as_str(x.member("id")))
+        .collect::<Result<_, _>>()?;
     assert_eq!(ids, vec!["top", "dep-x"]);
     assert!(home.path.join("Libraries/dep-y").exists());
     assert!(home.path.join("AppData/com.example.keep/data.bin").exists());

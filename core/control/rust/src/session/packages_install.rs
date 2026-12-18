@@ -500,7 +500,11 @@ fn write_plugin_identity(folder: &Path, p: &PluginIdentity) -> Result<(), String
     let claim = if p.opens_state_from.is_empty() {
         String::new()
     } else {
-        let changes = if p.sound_changes.is_empty() { String::new() } else { format!(r#","soundChanges":{}"#, quote(&p.sound_changes)) };
+        let changes = if p.sound_changes.is_empty() {
+            String::new()
+        } else {
+            format!(r#","soundChanges":{}"#, quote(&p.sound_changes))
+        };
         format!(r#","opensStateFrom":{}{changes},"claimKey":{}"#, quote(&p.opens_state_from), quote(&p.claim_key))
     };
     let kept = if p.kept { r#","kept":true"# } else { "" };
@@ -682,7 +686,11 @@ fn library_owner(kind: &str, id: &str, libraries_dir: &Path, assets_dir: &Path) 
             return Ok((owner, here));
         }
     }
-    let missing = if kind == "asset" { asset_library_version(assets_dir, id).is_empty() } else { !file.parent().is_some_and(Path::is_dir) };
+    let missing = if kind == "asset" {
+        asset_library_version(assets_dir, id).is_empty()
+    } else {
+        !file.parent().is_some_and(Path::is_dir)
+    };
     if missing {
         return Ok((String::new(), String::new()));
     }
@@ -783,13 +791,7 @@ struct StagedParts {
     plugins: Option<StagedPlugins>,
 }
 
-fn validate_library_part(
-    p4: &Package4,
-    part: &Part,
-    root: &Path,
-    listing_files: &[(String, String)],
-    known_types: &[ItemType],
-) -> Result<StagedLibrary, String> {
+fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files: &[(String, String)], known_types: &[ItemType]) -> Result<StagedLibrary, String> {
     let mut declared = Vec::new();
     for (path, _sha) in listing_files {
         let Some(rest) = path.strip_prefix("Types/") else { continue };
@@ -829,7 +831,11 @@ fn validate_library_part(
         let top = path.split('/').next().unwrap_or(path);
         if !folders.contains(top) {
             let needs: Vec<String> = p4.manifest.dependencies.iter().map(|d| format!("{} {} or later", d.id, d.version)).collect();
-            let tail = if needs.is_empty() { String::new() } else { format!("; it needs the packages {}, which may declare it", needs.join(", ")) };
+            let tail = if needs.is_empty() {
+                String::new()
+            } else {
+                format!("; it needs the packages {}, which may declare it", needs.join(", "))
+            };
             return Err(pkg_bad(format!("a file in a folder of no item type this device knows: {path}{tail}")));
         }
         if let Some(ext) = kept.get(top) {
@@ -887,10 +893,15 @@ fn validate_library_part(
 fn stage_parts(p: &Package4, into: &Path, this_platform_only: bool) -> Result<StagedParts, String> {
     let mut out = StagedParts::default();
     let known_types = item_types::built_in();
-    let licenses = p.manifest.parts.iter().zip(&p.parts).find_map(|(part, state)| match (part.kind, state) {
-        (Kind::Licenses, PartState::Read { root, .. }) => Some(root.clone()),
-        _ => None,
-    });
+    let licenses = p
+        .manifest
+        .parts
+        .iter()
+        .zip(&p.parts)
+        .find_map(|(part, state)| match (part.kind, state) {
+            (Kind::Licenses, PartState::Read { root, .. }) => Some(root.clone()),
+            _ => None,
+        });
     let mut required = BTreeSet::new();
     let mut optional_only = BTreeSet::new();
     for part in &p.manifest.parts {
@@ -927,7 +938,10 @@ fn stage_parts(p: &Package4, into: &Path, this_platform_only: bool) -> Result<St
                             for oid in &optional_only {
                                 let needle = format!("\"sound\":{}", quote(oid));
                                 if doc.contains(&needle) {
-                                    return Err(pkg_bad(format!("the required library {} has {}, which needs {oid} from an optional part", part.id, i.name)));
+                                    return Err(pkg_bad(format!(
+                                        "the required library {} has {}, which needs {oid} from an optional part",
+                                        part.id, i.name
+                                    )));
                                 }
                             }
                         }
@@ -1038,15 +1052,7 @@ fn manifest_json_v3_for_library(p4: &Package4, part: &Part, files: &BTreeMap<Str
     )
 }
 
-fn install_asset_library(
-    id: &str,
-    version: &str,
-    files: &[(String, String)],
-    src_assets: &Path,
-    license: &str,
-    dependency: bool,
-    licenses: Option<&Path>,
-) -> Result<(), String> {
+fn install_asset_library(id: &str, version: &str, files: &[(String, String)], src_assets: &Path, license: &str, dependency: bool, licenses: Option<&Path>) -> Result<(), String> {
     let folder = data_home()?.join("AssetLibraries").join(id);
     let partial = folder.join(format!(".{version}.partial"));
     let _ = fs::remove_dir_all(&partial);
@@ -1193,7 +1199,9 @@ fn inject_fault(done: &str) -> Result<(), String> {
 
 fn is_safe_relative_exec(rel: &Path) -> bool {
     use std::path::Component;
-    !rel.as_os_str().is_empty() && rel.is_relative() && rel.components().all(|c| matches!(c, Component::Normal(_)))
+    !rel.as_os_str().is_empty()
+        && rel.is_relative()
+        && rel.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn add_installed(out: &mut Installed, i: Installed) {
@@ -1264,7 +1272,8 @@ fn blob_bytes(from: &mut dyn repository::Source, sha256: &str, size: u64, what: 
         partial
     } else {
         _gone = RemoveOnDrop(None);
-        let ok = fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == size) && oscairn_package::write::sha256_file(&local).is_ok_and(|h| h == sha256);
+        let ok = fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == size)
+            && oscairn_package::write::sha256_file(&local).is_ok_and(|h| h == sha256);
         if !ok {
             return Err(format!("refused: the package file for {what} is missing, or not the one the index names (changed or damaged): {rel}"));
         }
@@ -1335,7 +1344,12 @@ fn restore4(
         }
     }
     let this_platform = platform();
-    let selection = Selection { platform: Some(this_platform.clone()), optional: optional.to_vec(), skip: skip.clone(), room: None };
+    let selection = Selection {
+        platform: Some(this_platform.clone()),
+        optional: optional.to_vec(),
+        skip: skip.clone(),
+        room: None,
+    };
     for round in 0u8.. {
         let missing = pkg_read::missing(&container, &selection).map_err(format_package4_error)?;
         if missing.is_empty() {
@@ -1361,7 +1375,10 @@ fn restore4(
             }
             if let Some(avail) = oscairn_package::space::available(&cache) {
                 if avail < bytes {
-                    return Err(format!("not a usable Oscairn package: there is not room for it on this device: it needs {} MiB", bytes >> 20));
+                    return Err(format!(
+                        "not a usable Oscairn package: there is not room for it on this device: it needs {} MiB",
+                        bytes >> 20
+                    ));
                 }
             }
         }
@@ -1386,7 +1403,12 @@ fn restore4(
     Ok(pkg)
 }
 
-fn newest_version<'a>(package: &'a repository::Package, least: &str, lists: &Lists, this_platform: &str) -> Option<&'a repository::Version> {
+fn newest_version<'a>(
+    package: &'a repository::Package,
+    least: &str,
+    lists: &Lists,
+    this_platform: &str,
+) -> Option<&'a repository::Version> {
     let pub_keys = if package.publisher_key.is_empty() { Vec::new() } else { vec![package.publisher_key.clone()] };
     let mut pick: Option<&repository::Version> = None;
     for v in &package.versions {
@@ -1431,7 +1453,11 @@ impl ResolveCtx<'_> {
             Some(list) => list.to_vec(),
             None => {
                 let there = self.have.iter().find(|x| x.id == p.id && x.kind == "package");
-                v.parts.iter().filter(|q| q.role == "optional" && there.is_none_or(|t| t.parts.iter().any(|h| h.id == q.id))).map(|q| q.id.clone()).collect()
+                v.parts
+                    .iter()
+                    .filter(|q| q.role == "optional" && there.is_none_or(|t| t.parts.iter().any(|h| h.id == q.id)))
+                    .map(|q| q.id.clone())
+                    .collect()
             }
         };
         let into = staging_folder("install")?;
@@ -1474,8 +1500,11 @@ impl ResolveCtx<'_> {
             }
             for q in &got.manifest.plugins {
                 for d in &q.assets {
-                    let carried =
-                        got.manifest.parts.iter().any(|part| part.kind == Kind::Assets && part.id == d.id && !repository::older(&part.version, &d.version));
+                    let carried = got
+                        .manifest
+                        .parts
+                        .iter()
+                        .any(|part| part.kind == Kind::Assets && part.id == d.id && !repository::older(&part.version, &d.version));
                     if !carried {
                         list.push((d.id.clone(), d.version.clone(), true));
                     }
@@ -1500,14 +1529,20 @@ impl ResolveCtx<'_> {
                 continue;
             }
             if self.chain.len() >= DEEPEST {
-                return Err(format!("refused: package dependencies nested deeper than {DEEPEST}: {} -> {d_id}", self.chain.join(" -> ")));
+                return Err(format!(
+                    "refused: package dependencies nested deeper than {DEEPEST}: {} -> {d_id}",
+                    self.chain.join(" -> ")
+                ));
             }
             let mut found: Option<(&repository::Package, &repository::Version)> = None;
             for p in &self.index.packages {
                 let v = if asset {
                     let mut best: Option<&repository::Version> = None;
                     for c in &p.versions {
-                        let has_asset = c.parts.iter().any(|q| q.kind == "assets" && q.id == d_id && !repository::older(&q.version, &d_ver));
+                        let has_asset = c
+                            .parts
+                            .iter()
+                            .any(|q| q.kind == "assets" && q.id == d_id && !repository::older(&q.version, &d_ver));
                         if has_asset
                             && c.yanked.is_empty()
                             && (c.channel.is_empty() || c.channel == "stable")
@@ -1529,7 +1564,11 @@ impl ResolveCtx<'_> {
             }
             let Some((dependency, release)) = found else {
                 let kind = if asset { "asset library " } else { "package " };
-                return Err(format!("{} needs the {kind}{d_id} {d_ver} or later, which {} does not have", self.chain.join(" -> "), self.called));
+                return Err(format!(
+                    "{} needs the {kind}{d_id} {d_ver} or later, which {} does not have",
+                    self.chain.join(" -> "),
+                    self.called
+                ));
             };
             if self.planned.contains(&dependency.id) {
                 continue;
@@ -1592,7 +1631,12 @@ impl Session {
             if !r.enabled {
                 continue;
             }
-            let lists = Lists { own: packages::kept_revocations(&r.key)?, official: Vec::new(), own_name: r.name, official_name: String::new() };
+            let lists = Lists {
+                own: packages::kept_revocations(&r.key)?,
+                official: Vec::new(),
+                own_name: r.name,
+                official_name: String::new(),
+            };
             let w = packages::withdrawal(&lists, &p.manifest.id, &p.manifest.release, &signers, &builds);
             if !w.reason.is_empty() {
                 return Ok(refuse(packages::withdrawn_saying(&p.manifest.id, &p.manifest.release, &w)));
@@ -1638,7 +1682,13 @@ impl Session {
                 };
                 if here {
                     if let Some(kind) = kind_from_name(&q.kind) {
-                        out.push(SkipPart { kind, id: q.id.clone(), version: q.version.clone(), platform: q.platform.clone(), listing: listing.clone() });
+                        out.push(SkipPart {
+                            kind,
+                            id: q.id.clone(),
+                            version: q.version.clone(),
+                            platform: q.platform.clone(),
+                            listing: listing.clone(),
+                        });
                     }
                 }
             }
@@ -1841,8 +1891,10 @@ impl Session {
                 if let Some(existing) = there.get(&build.platform) {
                     if !replaced.contains(&(plugin.id.clone(), build.platform.clone())) {
                         if bundle_digest(existing).ok().as_deref() != Some(build.sha256.as_str()) {
-                            out.notes
-                                .push(format!("a different {} build of {} {} is already installed; it was kept", build.platform, plugin.name, plugin.version));
+                            out.notes.push(format!(
+                                "a different {} build of {} {} is already installed; it was kept",
+                                build.platform, plugin.name, plugin.version
+                            ));
                             out.other_build = true;
                         }
                         continue;
@@ -1905,7 +1957,14 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_library_unit(&self, p4: &Package4, part: &Part, unit: &StagedLibrary, as_library: bool, chosen: &[String]) -> Result<Installed, String> {
+    fn install_library_unit(
+        &self,
+        p4: &Package4,
+        part: &Part,
+        unit: &StagedLibrary,
+        as_library: bool,
+        chosen: &[String],
+    ) -> Result<Installed, String> {
         let mut lib = open_library()?;
         let mut out = Installed::default();
         let mut all_types = item_types::built_in();
@@ -2174,7 +2233,10 @@ impl Session {
                 continue;
             }
             if repository::older(&part.version, &here) {
-                out.notes.push(format!("{} carries the asset library {} {}; the newer {here} here is kept", p.manifest.name, part.id, part.version));
+                out.notes.push(format!(
+                    "{} carries the asset library {} {}; the newer {here} here is kept",
+                    p.manifest.name, part.id, part.version
+                ));
                 continue;
             }
             assets_to_install.push(u);
@@ -2215,7 +2277,11 @@ impl Session {
             libraries_to_install.push((u, items));
         }
         for id in chosen {
-            let found = staged.libraries.iter().filter_map(|u| p.manifest.parts.get(u.part_idx)).any(|part| part.items.iter().any(|x| &x.id == id));
+            let found = staged
+                .libraries
+                .iter()
+                .filter_map(|u| p.manifest.parts.get(u.part_idx))
+                .any(|part| part.items.iter().any(|x| &x.id == id));
             if !found {
                 return Err(InstallError::Failed(refuse(format!("no item {id} in that package"))));
             }
@@ -2303,7 +2369,9 @@ impl Session {
                     return Err(InstallError::Failed(refuse(format!("the record of {what} here cannot be read; remove it and install it again"))));
                 }
                 if here.listing != part.listing {
-                    return Err(InstallError::Failed(refuse(format!("{what} here is not the one this package carries: one version has one set of files"))));
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} here is not the one this package carries: one version has one set of files"
+                    ))));
                 }
                 app_grants.insert(part.id.clone(), here.permissions);
                 continue;
@@ -2315,7 +2383,10 @@ impl Session {
             }
             if let Some(newest) = versions.last() {
                 if repository::older(&part.version, newest) {
-                    return Err(InstallError::Failed(refuse(format!("the app {} {newest} here is newer than this package's {}", part.name, part.version))));
+                    return Err(InstallError::Failed(refuse(format!(
+                        "the app {} {newest} here is newer than this package's {}",
+                        part.name, part.version
+                    ))));
                 }
                 let here = app_record(&part.id, newest);
                 if !here.read {
@@ -2331,11 +2402,16 @@ impl Session {
                     ))));
                 }
                 let Some(by) = part.signatures.iter().find(|x| x.key == here.key) else {
-                    return Err(InstallError::Failed(refuse(format!("{what} is not signed by the key that installed it ({})", key_id(&here.key)))));
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} is not signed by the key that installed it ({})",
+                        key_id(&here.key)
+                    ))));
                 };
                 let mut pinned = self.judge("app", std::slice::from_ref(by))?;
                 if pinned.status != "trusted" {
-                    return Err(InstallError::Failed(refuse(format!("{what} is signed by the key that installed it, which is not trusted for apps here"))));
+                    return Err(InstallError::Failed(refuse(format!(
+                        "{what} is signed by the key that installed it, which is not trusted for apps here"
+                    ))));
                 }
                 pinned.name = s.name;
                 pinned.version = s.version;
@@ -2603,11 +2679,11 @@ impl Session {
             }
         }
         for q in &p.manifest.plugins {
-            let has_build = p.manifest.parts.iter().any(|part| {
-                part.kind == Kind::Build
-                    && part.platform == this_platform
-                    && part.builds.iter().any(|b| b.format == q.format && b.id == q.id && b.version == q.version)
-            });
+            let has_build = p
+                .manifest
+                .parts
+                .iter()
+                .any(|part| part.kind == Kind::Build && part.platform == this_platform && part.builds.iter().any(|b| b.format == q.format && b.id == q.id && b.version == q.version));
             if !has_build {
                 out.notes.push(format!("{} {} has no build for this device in the package", q.name, q.version));
             }
@@ -2631,13 +2707,22 @@ impl Session {
         if let Some(OpenedPackage4 { manifest, here, .. }) = open_package4(path)? {
             let picked: Vec<String> = match optional {
                 Some(list) => list.to_vec(),
-                None => {
-                    manifest.parts.iter().enumerate().filter(|(i, q)| q.optional && here.get(*i).copied().unwrap_or(false)).map(|(_, q)| q.id.clone()).collect()
-                }
+                None => manifest
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, q)| q.optional && here.get(*i).copied().unwrap_or(false))
+                    .map(|(_, q)| q.id.clone())
+                    .collect(),
             };
             let into = staging_folder("install")?;
             let container = Container::open(path).map_err(format_package4_error)?;
-            let selection = Selection { platform: Some(platform()), optional: picked.clone(), skip: Vec::new(), room: None };
+            let selection = Selection {
+                platform: Some(platform()),
+                optional: picked.clone(),
+                skip: Vec::new(),
+                room: None,
+            };
             let pkg = pkg_read::read(&container, &into, &selection).map_err(format_package4_error)?;
             let keep = home.join("Parts");
             let consent = self.packages_install.app_consent.clone();
@@ -2719,7 +2804,11 @@ impl Session {
                 let official_key = packages::official().key;
                 let lists = Lists {
                     own: vec![index.revoked],
-                    official: if index.root_key == official_key { Vec::new() } else { packages::kept_revocations(&official_key)? },
+                    official: if index.root_key == official_key {
+                        Vec::new()
+                    } else {
+                        packages::kept_revocations(&official_key)?
+                    },
                     own_name: if out.name.is_empty() { packages::address_of(&source_owned) } else { out.name.clone() },
                     official_name,
                 };
@@ -2807,8 +2896,15 @@ impl Session {
                 guard.job = out;
             }
         });
-        self.packages_install.package_work =
-            Some(PackageWork { id, cancel, shared, accept_unsigned: false, consent: BTreeMap::new(), replace: false, thread: Some(handle) });
+        self.packages_install.package_work = Some(PackageWork {
+            id,
+            cancel,
+            shared,
+            accept_unsigned: false,
+            consent: BTreeMap::new(),
+            replace: false,
+            thread: Some(handle),
+        });
         Ok(id)
     }
 
@@ -2898,7 +2994,11 @@ impl Session {
                 let official_key = packages::official().key;
                 let lists = Lists {
                     own: vec![index.revoked.clone()],
-                    official: if index.root_key == official_key { Vec::new() } else { packages::kept_revocations(&official_key)? },
+                    official: if index.root_key == official_key {
+                        Vec::new()
+                    } else {
+                        packages::kept_revocations(&official_key)?
+                    },
                     own_name: called.clone(),
                     official_name,
                 };
@@ -3000,7 +3100,15 @@ impl Session {
                 }
             }
         });
-        self.packages_install.package_work = Some(PackageWork { id: job_id, cancel, shared, accept_unsigned, consent, replace, thread: Some(handle) });
+        self.packages_install.package_work = Some(PackageWork {
+            id: job_id,
+            cancel,
+            shared,
+            accept_unsigned,
+            consent,
+            replace,
+            thread: Some(handle),
+        });
         Ok(job_id)
     }
 
@@ -3011,7 +3119,9 @@ impl Session {
             return Err(PackageJobError::Invalid(format!("no package {id} with parts is installed")));
         };
         if p.repository.is_empty() {
-            return Err(PackageJobError::Invalid(format!("{id} was installed from a file: install that file again with {part} chosen")));
+            return Err(PackageJobError::Invalid(format!(
+                "{id} was installed from a file: install that file again with {part} chosen"
+            )));
         }
         let mut optional = vec![part.to_owned()];
         for q in &p.parts {
@@ -3062,8 +3172,18 @@ impl Session {
             if let Some(top) = parts.last() {
                 // Packages with parts (RFC 0050): the package's code judged before anything goes in,
                 // then each package it needs, then the package.
-                if let Err(err) = self.install_staged_parts(&top.package, &top.staged, true, &[], &top.optional, accept_unsigned, true, replace, None, &consent)
-                {
+                if let Err(err) = self.install_staged_parts(
+                    &top.package,
+                    &top.staged,
+                    true,
+                    &[],
+                    &top.optional,
+                    accept_unsigned,
+                    true,
+                    replace,
+                    None,
+                    &consent,
+                ) {
                     record_err(&mut done, err);
                 }
                 let total = parts.len();
@@ -3084,7 +3204,9 @@ impl Session {
                         ) {
                             Ok(installed) => {
                                 if dependency {
-                                    done.installed.dependencies.push((x.package.manifest.id.clone(), x.package.manifest.release.clone()));
+                                    done.installed
+                                        .dependencies
+                                        .push((x.package.manifest.id.clone(), x.package.manifest.release.clone()));
                                 }
                                 done.installed.added = done.installed.added.saturating_add(installed.added);
                                 done.installed.skipped = done.installed.skipped.saturating_add(installed.skipped);

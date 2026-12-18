@@ -117,7 +117,17 @@ pub struct Cost {
 
 impl Default for Cost {
     fn default() -> Self {
-        Self { name: String::new(), plugin: String::new(), cpu: 0.0, memory: 0, measured: false, part: String::new(), certain: true, rest: 0.0, earlier: false }
+        Self {
+            name: String::new(),
+            plugin: String::new(),
+            cpu: 0.0,
+            memory: 0,
+            measured: false,
+            part: String::new(),
+            certain: true,
+            rest: 0.0,
+            earlier: false,
+        }
     }
 }
 
@@ -633,7 +643,9 @@ impl Session {
             return Err("a budget's cpu is a share of the audio thread's time, 0 to 64".into());
         }
         if budget.device != 0
-            && (budget.system > budget.device || budget.floor > budget.device - budget.system || budget.margin > budget.device - budget.system - budget.floor)
+            && (budget.system > budget.device
+                || budget.floor > budget.device - budget.system
+                || budget.margin > budget.device - budget.system - budget.floor)
         {
             return Err("a budget's system share, floor and margin must fit the device's memory".into());
         }
@@ -694,11 +706,7 @@ impl Session {
 
     /// `budget_.cpu > 0 ? memoryCeiling() : 0` (used by `Session::admitRecording`).
     pub(crate) fn recording_ceiling(&self) -> u64 {
-        if self.budget.budget.cpu > 0.0 {
-            self.memory_ceiling()
-        } else {
-            0
-        }
+        if self.budget.budget.cpu > 0.0 { self.memory_ceiling() } else { 0 }
     }
 
     /// `Session::warmMemory`.
@@ -1109,7 +1117,11 @@ impl Session {
                 } else {
                     1
                 };
-                let added = if keep_memory && per_context.is_finite() && (0.0..=MAX_MEMORY_VALUE).contains(&per_context) { per_context as u64 } else { 0 };
+                let added = if keep_memory && per_context.is_finite() && (0.0..=MAX_MEMORY_VALUE).contains(&per_context) {
+                    per_context as u64
+                } else {
+                    0
+                };
                 let possible = !memory_only
                     && cpu.is_finite()
                     && (0.0..=1.0).contains(&cpu)
@@ -1559,7 +1571,12 @@ impl Session {
                 percent(budget_cpu)
             )
         } else {
-            format!("needs {} of the audio time where this device allows {} on each of {} cores", percent(e.cpu), percent(budget_cpu), e.cores)
+            format!(
+                "needs {} of the audio time where this device allows {} on each of {} cores",
+                percent(e.cpu),
+                percent(budget_cpu),
+                e.cores
+            )
         };
         let ceiling = self.memory_ceiling();
         let recording = 0u64;
@@ -1862,10 +1879,7 @@ mod tests {
         let err = s.set_budget(Budget { cpu: 0.8, device: GIB, app_cap: GIB + 1, ..Budget::default() }).err().unwrap_or_default();
         assert_eq!(err, "a budget's cap on apps' reservations is within the device's memory");
         // system + floor + margin > device.
-        let err = s
-            .set_budget(Budget { cpu: 0.8, device: GIB, system: 600 * MIB, floor: 400 * MIB, margin: 200 * MIB, ..Budget::default() })
-            .err()
-            .unwrap_or_default();
+        let err = s.set_budget(Budget { cpu: 0.8, device: GIB, system: 600 * MIB, floor: 400 * MIB, margin: 200 * MIB, ..Budget::default() }).err().unwrap_or_default();
         assert_eq!(err, "a budget's system share, floor and margin must fit the device's memory");
         // Overflow-safe check when system == u64::MAX.
         assert!(s.set_budget(Budget { cpu: 0.8, device: GIB, system: u64::MAX, ..Budget::default() }).is_err());
@@ -1964,14 +1978,7 @@ mod tests {
         // Prime baseline.
         record_sample(&mut m, &mut l, SampleInput { total_blocks: 10, total_cpu_us: 1000.0, ..SampleInput::default() }, 48000.0, 128, 20000);
         // Warmup (< 32 blocks seen): ignored.
-        record_sample(
-            &mut m,
-            &mut l,
-            SampleInput { total_blocks: 30, total_cpu_us: 3000.0, silent: true, sounds: 1, ..SampleInput::default() },
-            48000.0,
-            128,
-            20000,
-        );
+        record_sample(&mut m, &mut l, SampleInput { total_blocks: 30, total_cpu_us: 3000.0, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
         assert_eq!(m.samples, 0);
         // Past warmup, feed enough silent ticks (128/48000 = 2666.67 us/block; 266.67 us = 0.1 share).
         let mut blocks = 30u64;
@@ -1979,14 +1986,7 @@ mod tests {
         for _ in 0..6 {
             blocks += 40;
             cpu_us += 40.0 * (128.0 / 48000.0 * 1e6 * 0.1);
-            record_sample(
-                &mut m,
-                &mut l,
-                SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() },
-                48000.0,
-                128,
-                20000,
-            );
+            record_sample(&mut m, &mut l, SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
         }
         assert!(m.samples >= 200);
         assert!((m.rest - 0.1).abs() < 1e-4, "rest={}", m.rest);
@@ -1995,14 +1995,7 @@ mod tests {
         let prev_samples = m.samples;
         blocks += 10;
         cpu_us += 10.0 * (128.0 / 48000.0 * 1e6 * 1.5);
-        record_sample(
-            &mut m,
-            &mut l,
-            SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() },
-            48000.0,
-            128,
-            20000,
-        );
+        record_sample(&mut m, &mut l, SampleInput { total_blocks: blocks, total_cpu_us: cpu_us, silent: true, sounds: 1, ..SampleInput::default() }, 48000.0, 128, 20000);
         assert_eq!(m.samples, prev_samples);
     }
 
@@ -2013,28 +2006,8 @@ mod tests {
         let mut feeds = Feeds::new();
         feeds.insert("part 1".into(), vec!["part 2".into()]);
         let plugins = vec![
-            Cost {
-                name: "synth".into(),
-                plugin: "p.synth".into(),
-                cpu: 0.3,
-                memory: 50 * MIB,
-                measured: true,
-                part: "part 1".into(),
-                certain: true,
-                rest: 0.3,
-                earlier: false,
-            },
-            Cost {
-                name: "verb".into(),
-                plugin: "p.verb".into(),
-                cpu: 0.3,
-                memory: 50 * MIB,
-                measured: true,
-                part: "part 2".into(),
-                certain: true,
-                rest: 0.3,
-                earlier: false,
-            },
+            Cost { name: "synth".into(), plugin: "p.synth".into(), cpu: 0.3, memory: 50 * MIB, measured: true, part: "part 1".into(), certain: true, rest: 0.3, earlier: false },
+            Cost { name: "verb".into(), plugin: "p.verb".into(), cpu: 0.3, memory: 50 * MIB, measured: true, part: "part 2".into(), certain: true, rest: 0.3, earlier: false },
         ];
         // Combined chain 0.6 > 0.5 budget -> refused because rest == 0.6 too.
         let e = s.estimate_of(plugins.clone(), &[], &feeds, &Feeds::new());
@@ -2051,16 +2024,7 @@ mod tests {
         assert!(e2.fits && e2.uncertain);
 
         // Memory-only refusal never rescued by rest.
-        let big = vec![Cost {
-            name: "huge".into(),
-            plugin: "p.huge".into(),
-            cpu: 0.1,
-            memory: 300 * MIB,
-            measured: true,
-            certain: true,
-            rest: 0.05,
-            ..Cost::default()
-        }];
+        let big = vec![Cost { name: "huge".into(), plugin: "p.huge".into(), cpu: 0.1, memory: 300 * MIB, measured: true, certain: true, rest: 0.05, ..Cost::default() }];
         let e3 = s.estimate_of(big, &[], &Feeds::new(), &Feeds::new());
         assert!(!e3.fits && !e3.uncertain);
         Ok(())

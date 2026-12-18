@@ -203,7 +203,11 @@ fn copy_entry(from: &Path, to: &Path, overwrite: bool) -> Result<(), String> {
 }
 
 fn signing_key(name: &str) -> Result<signing::Key, String> {
-    if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('.')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
         return Err("a key's name is letters, digits, '.', '-' and '_', at most 64, not starting with '.'".to_owned());
     }
     let file = data_home()?.join("Keys").join(format!("{name}.key"));
@@ -396,7 +400,11 @@ fn export_content_asset(root: &Path, handler: &str, id: &str, types: &[item_type
     let t = item_types::handler_type(types, handler).ok_or_else(|| bad(format!("no type here keeps {handler}s, so {handler} {id} cannot go")))?;
     let ext = t.extensions.first().ok_or_else(|| bad(format!("no extension for {handler} type")))?;
     let name = format!("{}/{id}{ext}", t.folder);
-    let type_file = if t.owner.is_empty() { None } else { Some(data_home()?.join("Types").join(&t.owner).join(format!("{}.json", t.id))) };
+    let type_file = if t.owner.is_empty() {
+        None
+    } else {
+        Some(data_home()?.join("Types").join(&t.owner).join(format!("{}.json", t.id)))
+    };
     if handler == "waveform" {
         let file = root.join("waveforms").join(format!("{id}.owf"));
         if !file.is_file() {
@@ -469,7 +477,15 @@ fn stored_name(format: &str, id: &str, version: &str) -> Result<String, String> 
     Ok(if p.id == id && !p.name.is_empty() { p.name } else { id.to_owned() })
 }
 
-fn build_signatures(build: &Path, format: &str, id: &str, version: &str, for_platform: &str, digest: &str, notes: &mut Vec<String>) -> Vec<signing::Signature> {
+fn build_signatures(
+    build: &Path,
+    format: &str,
+    id: &str,
+    version: &str,
+    for_platform: &str,
+    digest: &str,
+    notes: &mut Vec<String>,
+) -> Vec<signing::Signature> {
     let mut out = Vec::new();
     let message = signing::build_message(format, id, version, for_platform, digest);
     let sig_path = PathBuf::from(format!("{}.sig", build.display()));
@@ -561,7 +577,11 @@ fn read_recorded() -> Vec<RecordedPackage> {
             };
             let mut plugins = Vec::new();
             for p in array(Some(field(r, "plugins")?), 4096)? {
-                plugins.push((text(Some(field(p, "format")?))?, text(Some(field(p, "id")?))?, text(Some(field(p, "version")?))?));
+                plugins.push((
+                    text(Some(field(p, "format")?))?,
+                    text(Some(field(p, "id")?))?,
+                    text(Some(field(p, "version")?))?,
+                ));
             }
             let mut parts = Vec::new();
             if let Some(pv) = r.member("parts") {
@@ -618,7 +638,14 @@ fn recorded_present(r: &RecordedPackage, libraries: &[library::InstalledLibrary]
     r.plugins.iter().any(|(f, i, v)| Session::stored_plugin(f, i, v).is_some())
 }
 
-fn packages_holding(format: &str, id: &str, version: &str, libraries: &[library::InstalledLibrary], assets: &Path, data: &Path) -> Vec<RecordedPackage> {
+fn packages_holding(
+    format: &str,
+    id: &str,
+    version: &str,
+    libraries: &[library::InstalledLibrary],
+    assets: &Path,
+    data: &Path,
+) -> Vec<RecordedPackage> {
     read_recorded()
         .into_iter()
         .filter(|r| {
@@ -688,11 +715,7 @@ fn library_id_from_title(title: &str) -> String {
         }
     }
     let trimmed = id.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).trim_end_matches('.');
-    if trimmed.is_empty() {
-        "library".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    if trimmed.is_empty() { "library".to_owned() } else { trimmed.to_owned() }
 }
 
 struct BuildEntry {
@@ -718,7 +741,12 @@ impl Session {
             } else {
                 session.performance.info.name.clone()
             };
-            let leaf = session.library()?.new_folder(&name, "performance")?.file_name().ok_or_else(|| bad("invalid performance folder name"))?.to_os_string();
+            let leaf = session
+                .library()?
+                .new_folder(&name, "performance")?
+                .file_name()
+                .ok_or_else(|| bad("invalid performance folder name"))?
+                .to_os_string();
             let folder = PathBuf::from("Performances").join(leaf);
             fs::create_dir_all(stage.join("Performances")).map_err(|e| format!("{}: {e}", stage.display()))?;
             let target = stage.join(&folder);
@@ -764,7 +792,11 @@ impl Session {
                 }
             }
         }
-        let title = if name.is_empty() { Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() } else { name.to_owned() };
+        let title = if name.is_empty() {
+            Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
         let id = library_id_from_title(&title);
         let mut staged = Vec::new();
         let mut notes = self.export_archive(file, false, sign, |session, stage, package| {
@@ -1043,13 +1075,7 @@ impl Session {
                         }
                     }
                     let sigs = build_signatures(&from_path, &format, &id, &version, &for_platform, &digest, &mut notes);
-                    entry.plugins.push(BuildEntry {
-                        format: format.clone(),
-                        id: id.clone(),
-                        version: version.clone(),
-                        name: plugin_name.clone(),
-                        signatures: sigs,
-                    });
+                    entry.plugins.push(BuildEntry { format: format.clone(), id: id.clone(), version: version.clone(), name: plugin_name.clone(), signatures: sigs });
                 }
             }
         }
@@ -1110,8 +1136,11 @@ impl Session {
             let license = and_of(&terms);
             if copyleft(&license) && sources.len() != 1 {
                 let front = b.plugins.first().map(|x| x.name.as_str()).unwrap_or_default();
-                let why =
-                    if sources.len() > 1 { " has builds from two sources in one part".to_owned() } else { format!(" is under {license} and has no source") };
+                let why = if sources.len() > 1 {
+                    " has builds from two sources in one part".to_owned()
+                } else {
+                    format!(" is under {license} and has no source")
+                };
                 return Err(format!("{front}{why}; an export carries each copyleft build with its source"));
             }
             let source_field = match sources.iter().next() {
@@ -1147,8 +1176,11 @@ impl Session {
                 if !seen_sources.insert(source.id.clone()) {
                     continue;
                 }
-                let repo_field =
-                    if source.repository.starts_with("https://") { format!(r#","repository":{}"#, quote(&source.repository)?) } else { String::new() };
+                let repo_field = if source.repository.starts_with("https://") {
+                    format!(r#","repository":{}"#, quote(&source.repository)?)
+                } else {
+                    String::new()
+                };
                 dependencies.push(format!(r#"{{"id":{},"version":{}{repo_field}}}"#, quote(&source.id)?, quote(&source.version)?));
                 for q in &source.parts {
                     if q.kind != "library" || q.role != "required" || !carried.insert(q.id.clone()) {
@@ -1189,7 +1221,10 @@ impl Session {
                                 for i in array(Some(field(&lib, "items")?), 1usize << 20)? {
                                     let mut sigs = Vec::new();
                                     for s in array(Some(field(i, "signatures")?), 64)? {
-                                        sigs.push(signing::Signature { key: text(Some(field(s, "key")?))?, signature: text(Some(field(s, "signature")?))? });
+                                        sigs.push(signing::Signature {
+                                            key: text(Some(field(s, "key")?))?,
+                                            signature: text(Some(field(s, "signature")?))?,
+                                        });
                                     }
                                     held.push(PackageItem {
                                         kind: text(Some(field(i, "kind")?))?,
@@ -1276,7 +1311,11 @@ impl Session {
             }
         }
         let license_field = if license.is_empty() { String::new() } else { format!(r#","license":{}"#, quote(&license)?) };
-        let deps_field = if dependencies.is_empty() { String::new() } else { format!(r#","dependencies":{{"packages":[{}]}}"#, dependencies.join(",")) };
+        let deps_field = if dependencies.is_empty() {
+            String::new()
+        } else {
+            format!(r#","dependencies":{{"packages":[{}]}}"#, dependencies.join(","))
+        };
         let manifest_text = format!(
             r#"{{"format":"oscairn.package","version":4,"id":{},"name":{},"release":{}{license_field}{source_field}{deps_field},"plugins":[{}],"parts":[{}]}}"#,
             quote(&package.id)?,
@@ -1287,11 +1326,7 @@ impl Session {
         );
         let wrap_pkg = |e: oscairn_package::Error| {
             let why = e.to_string();
-            if why.starts_with("not a usable") {
-                why
-            } else {
-                format!("not a usable Oscairn package: {why}")
-            }
+            if why.starts_with("not a usable") { why } else { format!("not a usable Oscairn package: {why}") }
         };
         let parsed = Manifest::parse(manifest_text.as_bytes()).map_err(wrap_pkg)?;
         pkg_write::write(archive, &parsed, &folders, if sign.archive { key.as_ref() } else { None }).map_err(wrap_pkg)?;

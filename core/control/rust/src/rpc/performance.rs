@@ -38,8 +38,11 @@ pub(super) fn contents(session: &Session, p: &Value) -> Result<String> {
     fields(p, &["directory"])?;
     let dir = string(p.member("directory"))?;
     let held = session.performance_contents(dir).map_err(|e| Failure::new(-32005, e))?;
-    let parts: Vec<String> =
-        held.parts.iter().map(|x| format!(r#"{{"id":{},"name":{},"bus":{}}}"#, x.id, quote(&x.name), if x.bus { "true" } else { "false" })).collect();
+    let parts: Vec<String> = held
+        .parts
+        .iter()
+        .map(|x| format!(r#"{{"id":{},"name":{},"bus":{}}}"#, x.id, quote(&x.name), if x.bus { "true" } else { "false" }))
+        .collect();
     let scenes: Vec<String> = held.scenes.iter().map(|x| format!(r#"{{"id":{},"name":{}}}"#, x.id, quote(&x.name))).collect();
     Ok(format!(r#"{{"parts":{},"scenes":{}}}"#, join(&parts), join(&scenes)))
 }

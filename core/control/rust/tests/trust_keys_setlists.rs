@@ -125,24 +125,28 @@ fn trust_store_lifecycle_and_validation() {
 
     // Hostile inputs.
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "trust.set", r#"{"key":"ab","name":"x","scope":[]}"#)).0, -32602);
-    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"x","scope":[]}}"#, "A".repeat(64)))).0, -32602);
+    assert_eq!(
+        err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"x","scope":[]}}"#, "A".repeat(64)))).0,
+        -32602
+    );
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"","scope":[]}}"#))).0, -32602);
     assert_eq!(
         err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"{}","scope":[]}}"#, "a".repeat(257)))).0,
         -32602
     );
-    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":["everything"]}}"#))).0, -32602);
     assert_eq!(
-        err_code_msg(&call(
-            &mut rpc,
-            &mut session,
-            "trust.set",
-            &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":["apps","apps","apps","apps","apps"]}}"#)
-        ))
-        .0,
+        err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":["everything"]}}"#))).0,
         -32602
     );
-    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":[],"revoked":1}}"#))).0, -32602);
+    assert_eq!(
+        err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":["apps","apps","apps","apps","apps"]}}"#)))
+            .0,
+        -32602
+    );
+    assert_eq!(
+        err_code_msg(&call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{VENDOR_KEY}","name":"x","scope":[],"revoked":1}}"#))).0,
+        -32602
+    );
 
     // Damaged trust.json.
     std::fs::write(home.path.join("trust.json"), b"not json").unwrap();

@@ -115,7 +115,11 @@ pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result
                 || "null".to_owned(),
                 |c| {
                     let sound_changes = if c.sound_changes.is_empty() { "null".to_owned() } else { quote(&c.sound_changes) };
-                    format!(r#"{{"opensStateFrom":{},"soundChanges":{sound_changes},"key":{},"checked":false}}"#, quote(&c.opens_state_from), quote(&c.key))
+                    format!(
+                        r#"{{"opensStateFrom":{},"soundChanges":{sound_changes},"key":{},"checked":false}}"#,
+                        quote(&c.opens_state_from),
+                        quote(&c.key)
+                    )
                 },
             );
             let move_id = if j.move_id.is_empty() { "null".to_owned() } else { quote(&j.move_id) };

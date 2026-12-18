@@ -17,16 +17,16 @@ use std::collections::BTreeMap;
 mod apps;
 mod assets;
 mod assignments;
-mod audition;
 mod budget;
 mod controllers;
 mod controls;
+mod audition;
 mod export;
+mod performance;
 mod library;
 mod packages_install;
 mod packages_read;
 mod packages_uninstall;
-mod performance;
 mod plugins;
 mod recording;
 mod repositories;
@@ -34,8 +34,8 @@ mod scenes;
 mod trust;
 mod versions;
 pub use apps::AppRelay;
-pub(crate) use assignments::host_controllers;
 pub(crate) use controls::curve_from;
+pub(crate) use assignments::host_controllers;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -390,11 +390,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
     }
     // Only the person confirms what an app may do (#710), through the trusted client: an app never gives itself a grant.
     if matches!(method, "library.install" | "packages.install" | "packages.addPart") && p.member("grant").is_some() {
-        return Err(Failure::with_data(
-            -32008,
-            format!("{method} takes no grant from an app: only the person confirms what an app may do"),
-            r#"{"permissions":[]}"#,
-        ));
+        return Err(Failure::with_data(-32008, format!("{method} takes no grant from an app: only the person confirms what an app may do"), r#"{"permissions":[]}"#));
     }
     if method == "subscribe" {
         if let Some(Value::Array(topics)) = p.member("topics") {
@@ -536,7 +532,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             } else {
                 fields(p, &[])?;
             }
-            let d = (if method == "audio.set" { session.set_audio(&setting) } else { session.audio_devices() }).map_err(|e| Failure::new(-32005, e))?;
+            let d = (if method == "audio.set" { session.set_audio(&setting) } else { session.audio_devices() })
+                .map_err(|e| Failure::new(-32005, e))?;
             let list = |devices: &[crate::session::AudioDevice]| {
                 let out: Vec<String> = devices
                     .iter()
@@ -675,8 +672,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
-        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output"
-        | "parts.send" => parts_edit(session, method, p),
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send" => {
+            parts_edit(session, method, p)
+        }
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
         | "scenes.untouched" => scenes::scenes(session, method, p),
         "master.set" => scenes::master_set(session, p),
@@ -1076,38 +1074,18 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "keys.list" | "keys.make" => trust::keys(session, method, p),
         "setlists.get" => trust::setlists_get(session, p),
         "setlists.save" => trust::setlists_save(session, p),
-        "library.types"
-        | "library.libraries"
-        | "library.folders"
-        | "library.addFolder"
-        | "library.removeFolder"
-        | "library.rescan"
-        | "library.query"
-        | "library.favorite"
-        | "library.tag"
-        | "library.edit"
-        | "library.copy"
-        | "library.delete" => library::handle(session, method, p),
-        "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" => versions::dispatch(session, method, p),
+        "library.types" | "library.libraries" | "library.folders" | "library.addFolder" | "library.removeFolder" | "library.rescan" | "library.query"
+        | "library.favorite" | "library.tag" | "library.edit" | "library.copy" | "library.delete" => library::handle(session, method, p),
+        "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" => {
+            versions::dispatch(session, method, p)
+        }
         "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" => assets::dispatch(session, method, p),
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
             repositories::mutate(session, method, p)
         }
-        "budget.set"
-        | "budget.forget"
-        | "budget.estimate"
-        | "memory.alwaysAvailable"
-        | "memory.launch"
-        | "memory.reserve"
-        | "memory.unreserve"
-        | "memory.lock"
-        | "memory.unlock"
-        | "memory.letGo"
-        | "memory.shell"
-        | "memory.closed"
-        | "memory.state"
-        | "memory.release" => {
+        "budget.set" | "budget.forget" | "budget.estimate" | "memory.alwaysAvailable" | "memory.launch" | "memory.reserve" | "memory.unreserve"
+        | "memory.lock" | "memory.unlock" | "memory.letGo" | "memory.shell" | "memory.closed" | "memory.state" | "memory.release" => {
             let app = client.app.clone();
             let out = budget::call(session, &app, method, p)?;
             if method == "memory.launch" && out.contains(r#""admitted":true"#) {
@@ -1630,7 +1608,14 @@ fn splits_json(splits: &[crate::session::Split]) -> String {
                         })
                         .collect::<Vec<_>>(),
                 );
-                format!(r#"{{"id":{},"kind":"{}","splitter":{},"joiner":{},"lanes":{}}}"#, s.id, s.kind.name(), s.splitter, s.joiner, lanes)
+                format!(
+                    r#"{{"id":{},"kind":"{}","splitter":{},"joiner":{},"lanes":{}}}"#,
+                    s.id,
+                    s.kind.name(),
+                    s.splitter,
+                    s.joiner,
+                    lanes
+                )
             })
             .collect::<Vec<_>>(),
     )
@@ -1721,7 +1706,9 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
         "parts.send" => {
             fields(p, &["part", "bus", "level"])?;
             let level = if p.member("level").is_some() { Some(number(p.member("level"))?) } else { None };
-            session.set_send(integer(p.member("part"), u32::MAX)?, integer(p.member("bus"), u32::MAX)?, level).map_err(refused)?;
+            session
+                .set_send(integer(p.member("part"), u32::MAX)?, integer(p.member("bus"), u32::MAX)?, level)
+                .map_err(refused)?;
         }
         "parts.addSplit" => {
             fields(p, &["part", "index", "split", "lane", "kind", "splitter", "joiner"])?;
@@ -2561,20 +2548,17 @@ mod tests {
         let start = cpp.find("appGrants()").unwrap();
         let table = &cpp[start..start + cpp[start..].find("return table;").unwrap()];
         let bits = |names: &str| {
-            names
-                .split('|')
-                .map(|n| match n.trim() {
-                    "Any" => 0,
-                    "Play" => PLAY,
-                    "Edit" => EDIT,
-                    "Library" => LIBRARY,
-                    "System" => SYSTEM,
-                    other => {
-                        assert_eq!(other, "", "unknown grant {other}");
-                        0
-                    }
-                })
-                .fold(0, |a, b| a | b)
+            names.split('|').map(|n| match n.trim() {
+                "Any" => 0,
+                "Play" => PLAY,
+                "Edit" => EDIT,
+                "Library" => LIBRARY,
+                "System" => SYSTEM,
+                other => {
+                    assert_eq!(other, "", "unknown grant {other}");
+                    0
+                }
+            }).fold(0, |a, b| a | b)
         };
         let mut found = Vec::new();
         for entry in table.split("{\"").skip(1) {
@@ -2661,8 +2645,7 @@ mod tests {
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         for method in ["library.install", "packages.install", "packages.addPart"] {
-            let asked =
-                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"file":"x.olib","source":"https://x","grant":{{"a":["system"]}}}}}}"#);
+            let asked = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"file":"x.olib","source":"https://x","grant":{{"a":["system"]}}}}}}"#);
             assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
         }
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x","extra":1}}"#).unwrap().contains("-32602"));
