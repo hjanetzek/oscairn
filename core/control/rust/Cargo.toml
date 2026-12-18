@@ -11,7 +11,8 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 # The Session plays the graph of the engine core (RFC 0049: Rust components call each other directly, not through C seams).
-oscairn-engine-core = { path = "../../engine/rust" }
+# With the package reader's C call (engine/rust/src/package.rs): the engine host links this staticlib in place of the engine core's (hosts/engine).
+oscairn-engine-core = { path = "../../engine/rust", features = ["package"] }
 oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
 # DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
