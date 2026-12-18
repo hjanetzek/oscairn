@@ -3,7 +3,7 @@
 //! keeps each part's own wires, built from its chain, and compiles them with the user's into the graph's routes and
 //! note connections, each part's fader and pan as live gains.
 
-use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, OffMode, RouteKey, Session, Wire, WireKind, WireOwner};
+use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, OffMode, RouteKey, Session, Wire, WireKind, WireOwner, WireVia};
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, MASTER_SLOTS};
 use oscairn_engine_core::graph::{self, Connection, Zone};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +18,12 @@ const MAX_SOURCES: u8 = 64; // note_zone.h's maxSources
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
 /// A chain entry with this bit stands for one of the part's splits (parts.h's splitMark).
 pub const SPLIT_MARK: u32 = 0x8000_0000;
+/// Split::Kind names (parts.h's splitKinds).
+pub const SPLIT_KINDS: [&str; 5] = ["copy", "leftRight", "midSide", "bands", "ports"];
+pub const SPLIT_PLUGIN: &str = "org.oscairn.split";
+pub const JOIN_PLUGIN: &str = "org.oscairn.join";
+pub(super) const BUS_VISITS: usize = 256; // Session::busVisits
+pub(super) const SPLIT_VISITS: usize = 4096; // Session::splitVisits
 
 pub const PEDAL_NAMES: [&str; 3] = ["sustain", "sostenuto", "soft"];
 pub const RECEIVE_NAMES: [&str; 3] = ["all", "none", "own"];
@@ -356,21 +362,104 @@ pub const PAD_SCALES: [(&str, &[u8]); 12] = [
     ("Blues", &[0, 3, 5, 6, 7, 10]),
 ];
 const INVALID_KEY: &str = "a key's root is 0 to 11, and its scale holds its root";
+/// parts.h's Split::Kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitKind {
+    Copy,
+    LeftRight,
+    MidSide,
+    Bands,
+    Ports,
+}
+impl SplitKind {
+    pub fn named(name: &str) -> Option<Self> {
+        SPLIT_KINDS.iter().position(|k| *k == name).map(|i| match i {
+            0 => SplitKind::Copy,
+            1 => SplitKind::LeftRight,
+            2 => SplitKind::MidSide,
+            3 => SplitKind::Bands,
+            _ => SplitKind::Ports,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            SplitKind::Copy => "copy",
+            SplitKind::LeftRight => "leftRight",
+            SplitKind::MidSide => "midSide",
+            SplitKind::Bands => "bands",
+            SplitKind::Ports => "ports",
+        }
+    }
+}
+/// parts.h's Lane: a split's branch, its chain and Mix, and for a ports split the output port it starts at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lane {
+    pub chain: Vec<u32>,
+    pub zones: Vec<NoteZone>,
+    pub port: u32,
+    pub level: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+}
+impl Default for Lane {
+    fn default() -> Self {
+        Lane { chain: Vec::new(), zones: Vec::new(), port: 0, level: 1.0, pan: 0.0, mute: false, solo: false }
+    }
+}
+/// parts.h's Split.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Split {
+    pub id: u32,
+    pub kind: SplitKind,
+    pub splitter: u32,
+    pub joiner: u32,
+    pub lanes: Vec<Lane>,
+}
+/// parts.h's Send: a part's sound copied to a bus at a level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Send {
+    pub bus: u32,
+    pub level: f64,
+}
+/// parts.h's ChainPlace: where a chain edit applies, the part's own chain (split 0) or one lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainPlace {
+    pub split: u32,
+    pub lane: u32,
+}
+/// Session::BusEntry: where sound sent to a bus enters it, and the Mix on the way.
+#[derive(Clone, Debug)]
+struct BusEntry {
+    node: u32,
+    port: u32,
+    level: f64,
+    pan: f64,
+    mute: bool,
+    split: u32,
+    lane: u32,
+    fader: bool,
+    via: Vec<WireVia>,
+    fixed: f64,
+    fixed_mute: bool,
+    faders: Vec<u32>,
+}
 
-/// parts.h's Part: an input, the chain of nodes it reaches in order, and the graph output port it plays to.
-// shortcut: no splits, buses, sends, MIDI out or library source yet; graph.get writes them empty until parts.addSplit,
-// parts.output, parts.send, parts.midiOut and the library bring them.
+/// parts.h's Part: an input, the chain of nodes it reaches in order, its splits, and where it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
     pub id: u32,
     pub name: String,
     pub input: PartInput,
     pub chain: Vec<u32>,
+    pub splits: Vec<Split>,
     pub output: u32,
     pub level: f64,
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
+    pub bus: u32,
+    pub sends: Vec<Send>,
     pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
 }
 
@@ -403,13 +492,246 @@ fn give(used: &mut BTreeSet<u8>, fresh: &mut BTreeSet<u8>) -> Option<u8> {
 }
 
 /// buildPart's End: where the chain has got to, a box (or the input) whose sound and notes reach the next entry.
+#[derive(Clone)]
 struct End {
     node: u32,
     audio: bool,
     notes: bool,
     port: u32,
     zones: Vec<NoteZone>,
-    zoned: bool, // its zones come from the part's input, not the wire
+    zoned: bool, // its zones come from the part's input or a lane, not the wire
+    level: f64,
+    pan: f64,
+    mute: bool,
+    split: u32,
+    lane: u32,
+}
+impl Default for End {
+    fn default() -> Self {
+        End { node: 0, audio: false, notes: false, port: 0, zones: Vec::new(), zoned: false, level: 1.0, pan: 0.0, mute: false, split: 0, lane: 0 }
+    }
+}
+
+/// parts.cpp's splitOf.
+fn split_of(p: &Part, id: u32) -> Result<&Split, String> {
+    p.splits.iter().find(|s| s.id == id).ok_or_else(|| "unknown split".to_owned())
+}
+fn split_of_mut(p: &mut Part, id: u32) -> Result<&mut Split, String> {
+    p.splits.iter_mut().find(|s| s.id == id).ok_or_else(|| "unknown split".to_owned())
+}
+/// parts.cpp's chainAt.
+fn chain_at(p: &mut Part, place: ChainPlace) -> Result<&mut Vec<u32>, String> {
+    if place.split == 0 {
+        return Ok(&mut p.chain);
+    }
+    let split = split_of_mut(p, place.split)?;
+    split.lanes.get_mut(place.lane as usize).map(|l| &mut l.chain).ok_or_else(|| "unknown lane".to_owned())
+}
+/// parts.cpp's eachChain: the part's own chain and each lane's.
+fn each_chain_mut(p: &mut Part, mut f: impl FnMut(&mut Vec<u32>)) {
+    f(&mut p.chain);
+    for s in &mut p.splits {
+        for l in &mut s.lanes {
+            f(&mut l.chain);
+        }
+    }
+}
+/// parts.cpp's holds: whether any chain of the part holds the entry.
+fn holds(p: &Part, entry: u32) -> bool {
+    p.chain.contains(&entry) || p.splits.iter().any(|s| s.lanes.iter().any(|l| l.chain.contains(&entry)))
+}
+/// parts.cpp's forgetSplits: the splits in a chain that is leaving the part, and those inside them.
+fn forget_splits(p: &mut Part, chain: &[u32]) -> Vec<Split> {
+    let mut gone = Vec::new();
+    for &entry in chain {
+        if entry & SPLIT_MARK != 0 {
+            let id = entry & !SPLIT_MARK;
+            let Some(split) = p.splits.iter().find(|s| s.id == id).cloned() else { continue };
+            for l in &split.lanes {
+                let mut inner = forget_splits(p, &l.chain);
+                gone.append(&mut inner);
+            }
+            p.splits.retain(|s| s.id != split.id);
+            gone.push(split);
+        }
+    }
+    gone
+}
+/// parts.cpp's checkLane.
+fn check_lane(l: &Lane) -> Result<(), String> {
+    if !l.level.is_finite() || l.level < 0.0 || !l.pan.is_finite() || !(-1.0..=1.0).contains(&l.pan) {
+        return Err("invalid lane level or pan".into());
+    }
+    if l.zones.len() > ZONE_CAPACITY || l.zones.iter().any(|z| !z.valid()) {
+        return Err("invalid or too many note zones".into());
+    }
+    Ok(())
+}
+/// parts.cpp's intersectZones: the two zone lists a note passes in turn, as one.
+fn intersect_zones(first: &[NoteZone], then: &[NoteZone]) -> Vec<NoteZone> {
+    let mut out = Vec::new();
+    for a in first {
+        for b in then {
+            // b sees a's output: the key after a's transpose, the velocity after a's shaping.
+            let mut z = *a;
+            z.low_key = a.low_key.max((i32::from(b.low_key) - i32::from(a.transpose)).clamp(0, 127) as u8);
+            z.high_key = a.high_key.min((i32::from(b.high_key) - i32::from(a.transpose)).clamp(0, 127) as u8);
+            if a.fixed_velocity > 0.0 {
+                if a.fixed_velocity < b.low_velocity || a.fixed_velocity > b.high_velocity {
+                    continue;
+                }
+            } else {
+                z.low_velocity = a.low_velocity.max(b.low_velocity.powf(1.0 / a.curve));
+                z.high_velocity = a.high_velocity.min(b.high_velocity.powf(1.0 / a.curve));
+            }
+            z.channels = a.channels & b.channels;
+            z.sources = a.sources & b.sources;
+            let transpose = i32::from(a.transpose) + i32::from(b.transpose);
+            if !(-127..=127).contains(&transpose) {
+                continue;
+            }
+            z.transpose = transpose as i8;
+            if b.fixed_velocity > 0.0 {
+                z.fixed_velocity = b.fixed_velocity;
+            } else if a.fixed_velocity > 0.0 {
+                z.fixed_velocity = a.fixed_velocity.powf(b.curve);
+            } else {
+                z.curve = (a.curve * b.curve).min(16.0); // the steepest one zone holds
+            }
+            if i32::from(a.high_key) < i32::from(b.low_key) - i32::from(a.transpose)
+                || i32::from(a.low_key) > i32::from(b.high_key) - i32::from(a.transpose)
+                || z.low_key > z.high_key
+                || z.low_velocity > z.high_velocity
+                || z.channels == 0
+            {
+                continue;
+            }
+            if z.valid() {
+                out.push(z);
+            }
+        }
+    }
+    out
+}
+/// Session::busWays: the most ways from any bus to other buses, counted up to busVisits + 1.
+pub(super) fn bus_ways(parts: &[Part]) -> usize {
+    fn count(id: u32, parts: &[Part], ways: &mut BTreeMap<u32, usize>) -> usize {
+        if let Some(&w) = ways.get(&id) {
+            return w;
+        }
+        ways.insert(id, 0); // 0 while being worked out (a loop adds none)
+        let mut n = 1usize;
+        if let Some(p) = parts.iter().find(|p| p.id == id) {
+            if p.bus != 0 {
+                n = (n + count(p.bus, parts, ways)).min(BUS_VISITS + 1);
+            }
+            for s in &p.sends {
+                n = (n + count(s.bus, parts, ways)).min(BUS_VISITS + 1);
+            }
+        }
+        ways.insert(id, n);
+        n
+    }
+    let mut ways = BTreeMap::new();
+    let mut most = 0;
+    for p in parts.iter().filter(|p| p.input.kind == InputKind::Bus) {
+        most = most.max(count(p.id, parts, &mut ways));
+    }
+    most
+}
+/// Session::offMode's default for a node, from the parts and their buses (splitPaths' offModeOf).
+fn off_mode_of(node: u32, parts: &[Part], off_modes: &BTreeMap<u32, OffMode>) -> OffMode {
+    if let Some(&mode) = off_modes.get(&node) {
+        return mode;
+    }
+    for part in parts {
+        let lane = part.splits.iter().any(|s| s.lanes.iter().any(|l| l.chain.contains(&node)));
+        if lane || part.chain.contains(&node) {
+            if lane {
+                return OffMode::Silent;
+            }
+            for other in parts {
+                if other.id != part.id && (other.bus == part.id || other.sends.iter().any(|s| s.bus == part.id)) {
+                    return OffMode::Silent;
+                }
+            }
+            return OffMode::BypassTrails;
+        }
+    }
+    OffMode::Silent // in no part: a user wire branch
+}
+/// Session::splitPaths: the entries one part's split walk visits, each as often as its ways reach it, counted up to
+/// splitVisits + 1.
+pub(super) fn split_paths(parts: &[Part], disabled: &BTreeSet<u32>, off_modes: &BTreeMap<u32, OffMode>) -> usize {
+    const CAP: usize = SPLIT_VISITS + 1;
+    fn add(a: usize, b: usize) -> usize {
+        if a >= CAP || b >= CAP || a > CAP - b { CAP } else { a + b }
+    }
+    fn mul(a: usize, b: usize) -> usize {
+        if a != 0 && b != 0 && (a >= CAP || b >= CAP || a > CAP / b) { CAP } else { a * b }
+    }
+    struct Walk<'a> {
+        part: &'a Part,
+        parts: &'a [Part],
+        disabled: &'a BTreeSet<u32>,
+        off_modes: &'a BTreeMap<u32, OffMode>,
+        active: BTreeSet<u32>,
+        aggregate: BTreeMap<u32, (usize, usize)>,
+    }
+    impl Walk<'_> {
+        fn lanes(&mut self, id: u32) -> (usize, usize) {
+            if let Some(&done) = self.aggregate.get(&id) {
+                return done;
+            }
+            if !self.active.insert(id) {
+                return (0, 0); // a loop adds none
+            }
+            let (mut ways, mut visits) = (0, 0);
+            if let Some(split) = self.part.splits.iter().find(|s| s.id == id) {
+                let chains: Vec<Vec<u32>> = split.lanes.iter().map(|l| l.chain.clone()).collect();
+                for chain in &chains {
+                    let (lw, lv) = self.walk(chain);
+                    ways = add(ways, lw);
+                    visits = add(visits, lv);
+                }
+            }
+            self.active.remove(&id);
+            self.aggregate.insert(id, (ways, visits));
+            (ways, visits)
+        }
+        fn walk(&mut self, chain: &[u32]) -> (usize, usize) {
+            let (mut ways, mut visits) = (1usize, 0usize);
+            for &entry in chain {
+                if entry & SPLIT_MARK == 0 {
+                    visits = add(visits, ways);
+                    ways = if self.disabled.contains(&entry) && off_mode_of(entry, self.parts, self.off_modes) != OffMode::Silent {
+                        add(ways, 1)
+                    } else {
+                        1
+                    };
+                    continue;
+                }
+                let id = entry & !SPLIT_MARK;
+                let Some(split) = self.part.splits.iter().find(|s| s.id == id) else { continue };
+                let (kind, joiner) = (split.kind, split.joiner);
+                let (lanes_ways, lane_visits) = self.lanes(id);
+                let input = if kind == SplitKind::Copy { ways } else { add(ways, 1) };
+                visits = add(visits, add(ways, mul(input, lane_visits)));
+                ways = add(mul(input, lanes_ways), usize::from(joiner != 0));
+            }
+            (ways, visits)
+        }
+    }
+    let mut most = 0;
+    for part in parts {
+        let mut w = Walk { part, parts, disabled, off_modes, active: BTreeSet::new(), aggregate: BTreeMap::new() };
+        let (ways, visits) = w.walk(&part.chain);
+        most = most.max(add(visits, ways)); // the final loop over the chain's ends
+        if most >= CAP {
+            return CAP;
+        }
+    }
+    most
 }
 
 impl Session {
@@ -478,11 +800,14 @@ impl Session {
             name: name.to_owned(),
             input,
             chain: Vec::new(),
+            splits: Vec::new(),
             output: output.unwrap_or(first),
             level: 1.0,
             pan: 0.0,
             mute: false,
             solo: false,
+            bus: 0,
+            sends: Vec::new(),
             key: None,
         };
         if channels_of(&self.graph, GRAPH_OUTPUT, part.output, true).is_none() {
@@ -499,16 +824,105 @@ impl Session {
         Ok(self.next_part - 1)
     }
 
+    /// Session::findBus: a part that is a bus.
+    fn find_bus(&self, id: u32) -> Result<&Part, String> {
+        let bus = self.find_part(id)?;
+        if bus.input.kind != InputKind::Bus {
+            return Err("not a bus".into());
+        }
+        Ok(bus)
+    }
+
+    /// Session::setPartOutput: a part plays to a graph output port, or through a bus.
+    pub fn set_part_output(&mut self, id: u32, bus: u32, port: Option<u32>) -> Result<(), String> {
+        self.find_part(id)?;
+        if bus != 0 {
+            self.find_bus(bus)?;
+            if self.feeds(bus, id) {
+                return Err("that would loop the bus into itself".into());
+            }
+            let mut next = self.parts.clone();
+            for p in &mut next {
+                if p.id == id {
+                    p.bus = bus;
+                }
+            }
+            if bus_ways(&next) > BUS_VISITS {
+                return Err("a bus would reach other buses by more than 256 ways".into());
+            }
+        }
+        let output = port.or_else(|| self.graph.output_ports().first().map(|p| p.id)).ok_or("the graph has no audio outputs")?;
+        if bus == 0 && channels_of(&self.graph, GRAPH_OUTPUT, output, true).is_none() {
+            return Err("no such graph output port".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.bus = bus;
+                if bus == 0 {
+                    p.output = output;
+                }
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::setSend: a part's sound sent to a bus at a level, or the send removed when no level is given.
+    pub fn set_send(&mut self, id: u32, bus: u32, level: Option<f64>) -> Result<(), String> {
+        self.find_part(id)?;
+        self.find_bus(bus)?;
+        if let Some(level) = level {
+            if !level.is_finite() || level < 0.0 {
+                return Err("invalid send level".into());
+            }
+            if self.feeds(bus, id) {
+                return Err("that would loop the bus into itself".into());
+            }
+            let mut next = self.parts.clone();
+            for p in &mut next {
+                if p.id == id && !p.sends.iter().any(|s| s.bus == bus) {
+                    p.sends.push(Send { bus, level });
+                }
+            }
+            if bus_ways(&next) > BUS_VISITS {
+                return Err("a bus would reach other buses by more than 256 ways".into());
+            }
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                if let Some(level) = level {
+                    if let Some(send) = p.sends.iter_mut().find(|s| s.bus == bus) {
+                        send.level = level;
+                    } else {
+                        p.sends.push(Send { bus, level });
+                    }
+                } else {
+                    p.sends.retain(|s| s.bus != bus);
+                    s.drop_send_targets();
+                }
+            }
+            s.build_parts()
+        })
+    }
+
     /// Session::removePart: the part and its own wires; its plugins stay in the graph.
-    // shortcut: no buses or sends yet to take the part out of; they come with their sections.
     pub fn remove_part(&mut self, id: u32) -> Result<(), String> {
         self.find_part(id)?;
+        let main = self.graph.output_ports().first().map(|p| p.id).ok_or("the graph has no audio outputs")?;
         self.edit_wires(|s| {
             s.parts.retain(|p| p.id != id);
             s.wires.retain(|w| !(w.owner == WireOwner::Part && w.part == id));
             s.forget_part_controls(id); // its controls go with it, and every target on them
             s.scenes.forget_part(id);
             s.physical.assignments.retain(|o| o.part != id);
+            // Parts that played through a removed bus play to the main output; their sends to it end.
+            for p in &mut s.parts {
+                if p.bus == id {
+                    p.bus = 0;
+                    p.output = main;
+                }
+                p.sends.retain(|send| send.bus != id);
+            }
+            s.drop_send_targets(); // its own sends' and those into it
             s.build_parts()
         })?;
         self.controller.invalidate();
@@ -516,26 +930,26 @@ impl Session {
     }
 
     /// Session::insertIntoPart: a node into the part's chain at `index` (its length appends).
-    // shortcut: no splits yet, so no node is a split's and every lane is unknown (splitNode, chainAt).
-    pub fn insert_into_part(&mut self, id: u32, index: u32, node: u32, split: u32) -> Result<(), String> {
+    pub fn insert_into_part(&mut self, id: u32, index: u32, node: u32, place: ChainPlace) -> Result<(), String> {
         if node & SPLIT_MARK != 0 || !self.graph.contains(node) {
             return Err("unknown node".into());
         }
-        let part = self.find_part(id)?;
-        if split != 0 {
-            return Err("unknown split".into());
+        if self.split_node(node, false) {
+            return Err("the node belongs to a split".into());
         }
+        let part = self.find_part(id)?;
+        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
         let index = index as usize;
-        if index > part.chain.len() {
+        if index > size {
             return Err("chain position out of range".into());
         }
         // A node belongs to one part (RFC 0011): in two, it would play twice and both would own it.
-        if self.parts.iter().any(|p| p.chain.contains(&node)) {
+        if self.parts.iter().any(|p| holds(p, node)) {
             return Err("the node is already in a part".into());
         }
         self.edit_wires(|s| {
             if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
-                p.chain.insert(index, node);
+                chain_at(p, place)?.insert(index, node);
             }
             s.build_parts()
         })
@@ -544,39 +958,295 @@ impl Session {
     /// Session::removeFromPart: a node out of the part's chains; it stays in the graph.
     pub fn remove_from_part(&mut self, id: u32, node: u32) -> Result<(), String> {
         let part = self.find_part(id)?;
-        if node & SPLIT_MARK != 0 || !part.chain.contains(&node) {
+        if node & SPLIT_MARK != 0 || !holds(part, node) {
             return Err("the node is not in this part".into());
         }
         self.edit_wires(|s| {
             if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
-                p.chain.retain(|&n| n != node);
+                each_chain_mut(p, |c| c.retain(|&n| n != node));
             }
             s.build_parts()
         })
     }
 
     /// Session::movePartNode: the chain's entry at `from` moved to `to`.
-    // shortcut: no splits yet, so every lane is unknown (chainAt).
-    pub fn move_part_node(&mut self, id: u32, from: u32, to: u32, split: u32) -> Result<(), String> {
-        let size = self.find_part(id)?.chain.len();
-        if split != 0 {
-            return Err("unknown split".into());
-        }
+    pub fn move_part_node(&mut self, id: u32, from: u32, to: u32, place: ChainPlace) -> Result<(), String> {
+        let part = self.find_part(id)?;
+        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
         let (from, to) = (from as usize, to as usize);
         if from >= size || to >= size {
             return Err("chain position out of range".into());
         }
         self.edit_wires(|s| {
             if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
-                let entry = p.chain.remove(from);
-                p.chain.insert(to, entry);
+                let c = chain_at(p, place)?;
+                let entry = c.remove(from);
+                c.insert(to, entry);
             }
             s.build_parts()
         })
     }
 
+    /// Session::splitNode: a split's Split or Join node, or a ports split's plugin; modes: only those its kind sets.
+    pub(super) fn split_node(&self, node: u32, modes: bool) -> bool {
+        self.parts.iter().any(|p| {
+            p.splits
+                .iter()
+                .any(|s| node != 0 && (s.splitter == node || s.joiner == node) && !(modes && s.kind == SplitKind::Ports))
+        })
+    }
+
+    /// Session::hasOutput: whether a node has the audio output port.
+    fn has_output(&self, node: u32, port: u32) -> bool {
+        self.graph.node(node).is_some_and(|n| n.host.ports(false, |p| p.iter().any(|p| p.id == port)))
+    }
+
+    /// Session::dropSplitNodes: a split's own Split and Join nodes leave the graph; a ports split's plugin stays.
+    fn drop_split_nodes(&mut self, split: &Split) {
+        if split.kind == SplitKind::Ports {
+            return;
+        }
+        for node in [split.splitter, split.joiner] {
+            if node != 0 {
+                self.wires.retain(|w| w.from != node && w.to != node);
+                self.drop_node(node);
+            }
+        }
+    }
+
+    /// Session::addSplit: a split into the part's chain at `index`.
+    pub fn add_split(
+        &mut self,
+        id: u32,
+        index: u32,
+        place: ChainPlace,
+        kind: SplitKind,
+        splitter: u32,
+        joiner: u32,
+    ) -> Result<u32, String> {
+        let part = self.find_part(id)?;
+        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
+        if index as usize > size {
+            return Err("chain position out of range".into());
+        }
+        let plugin_of = |node: u32| -> String {
+            self.graph.node(node).map(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned())).unwrap_or_default()
+        };
+        let free = |node: u32| -> bool { !self.split_node(node, false) && !self.parts.iter().any(|p| holds(p, node)) };
+        let joins = matches!(kind, SplitKind::LeftRight | SplitKind::MidSide);
+        let mut lanes = vec![Lane::default(), Lane::default()];
+        if kind == SplitKind::Ports {
+            let outputs = self
+                .graph
+                .node(splitter)
+                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
+                .unwrap_or_default();
+            if splitter == 0
+                || joiner != 0
+                || !self.graph.contains(splitter)
+                || splitter == GRAPH_INPUT
+                || splitter == GRAPH_OUTPUT
+                || !free(splitter)
+                || outputs.len() < 2
+            {
+                return Err("a ports split needs a plugin in no part with several audio outputs, and no Join node".into());
+            }
+            lanes = outputs.into_iter().take(16).map(|port| Lane { port, ..Lane::default() }).collect();
+        } else if if kind == SplitKind::Copy {
+            splitter != 0 || joiner != 0
+        } else {
+            plugin_of(splitter) != SPLIT_PLUGIN
+                || !free(splitter)
+                || (if joins { plugin_of(joiner) != JOIN_PLUGIN || !free(joiner) || joiner == splitter } else { joiner != 0 })
+        } {
+            return Err("this kind of split needs its own Split node, and a Join node for left/right and mid/side".into());
+        }
+        let mut split = 1u32;
+        for s in &part.splits {
+            split = split.max(s.id + 1);
+        }
+        if split >= SPLIT_MARK {
+            return Err("too many splits".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                chain_at(p, place)?.insert(index as usize, SPLIT_MARK | split);
+                p.splits.push(Split { id: split, kind, splitter, joiner, lanes });
+            }
+            s.build_parts()
+        })?;
+        // The nodes' modes (plugins/splitters): Split 0 left/right, 1 mid/side, 2 bands, with the band count; Join likewise, 2 a sum.
+        if splitter != 0 && kind != SplitKind::Ports {
+            let _ = self.apply_parameter(splitter, 1, if kind == SplitKind::LeftRight { 0.0 } else if kind == SplitKind::MidSide { 1.0 } else { 2.0 });
+            let _ = self.apply_parameter(splitter, 2, 2.0);
+        }
+        if joiner != 0 {
+            let _ = self.apply_parameter(joiner, 1, if kind == SplitKind::LeftRight { 0.0 } else { 1.0 });
+        }
+        Ok(split)
+    }
+
+    /// Session::removeSplit: the split's lanes join into its first lane (its plugin stays for a ports split).
+    pub fn remove_split(&mut self, id: u32, split: u32) -> Result<(), String> {
+        split_of(self.find_part(id)?, split)?;
+        self.edit_wires(|s| {
+            let mut p = s.find_part(id)?.clone();
+            let removed = split_of(&p, split)?.clone();
+            let lanes = removed.lanes.clone();
+            for lane in lanes.iter().skip(1) {
+                for gone in forget_splits(&mut p, &lane.chain) {
+                    s.drop_split_nodes(&gone);
+                }
+            }
+            s.drop_split_nodes(&removed);
+            p.splits.retain(|x| x.id != split);
+            let mut kept = lanes.first().map(|l| l.chain.clone()).unwrap_or_default();
+            if removed.kind == SplitKind::Ports {
+                kept.insert(0, removed.splitter); // its plugin stays in the part
+            }
+            let mark = SPLIT_MARK | split;
+            each_chain_mut(&mut p, |c| {
+                if let Some(at) = c.iter().position(|&x| x == mark) {
+                    c.splice(at..=at, kept.iter().copied());
+                }
+            });
+            if let Some(slot) = s.parts.iter_mut().find(|x| x.id == id) {
+                *slot = p;
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::addLane: a lane added to a split, for a ports split the first output port without one.
+    pub fn add_lane(&mut self, id: u32, split: u32) -> Result<u32, String> {
+        let part = self.find_part(id)?;
+        let s = split_of(part, split)?;
+        if matches!(s.kind, SplitKind::LeftRight | SplitKind::MidSide) {
+            return Err("left/right and mid/side splits have two lanes".into());
+        }
+        if s.lanes.len() >= if s.kind == SplitKind::Bands { 4 } else { 16 } {
+            return Err(if s.kind == SplitKind::Bands { "at most 4 bands" } else { "at most 16 lanes" }.into());
+        }
+        let mut added = Lane::default();
+        if s.kind == SplitKind::Ports {
+            let ports = self
+                .graph
+                .node(s.splitter)
+                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
+                .unwrap_or_default();
+            let free = ports.iter().find(|&&port| !s.lanes.iter().any(|l| l.port == port)).copied();
+            added.port = free.ok_or("every output port has its lane")?;
+        }
+        let kind = s.kind;
+        let splitter = s.splitter;
+        let mut lane = 0u32;
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                let lanes = &mut split_of_mut(p, split)?.lanes;
+                lane = lanes.len() as u32;
+                lanes.push(added);
+            }
+            s.build_parts()
+        })?;
+        if kind == SplitKind::Bands {
+            let _ = self.apply_parameter(splitter, 2, f64::from(lane + 1));
+        }
+        Ok(lane)
+    }
+
+    /// Session::removeLane: a lane removed; a copy split's last lane takes the split with it.
+    pub fn remove_lane(&mut self, id: u32, split: u32, lane: u32) -> Result<(), String> {
+        let part = self.find_part(id)?;
+        let s = split_of(part, split)?;
+        if lane as usize >= s.lanes.len() {
+            return Err("unknown lane".into());
+        }
+        if if s.kind == SplitKind::Ports { s.lanes.len() <= 1 } else { s.kind != SplitKind::Copy && s.lanes.len() <= 2 } {
+            return Err(if s.kind == SplitKind::Ports {
+                "a ports split keeps a lane; remove the split instead"
+            } else {
+                "this split keeps at least two lanes; remove the split instead"
+            }
+            .into());
+        }
+        let (kind, splitter) = (s.kind, s.splitter);
+        self.edit_wires(|s| {
+            let mut p = s.find_part(id)?.clone();
+            let chain = split_of(&p, split)?.lanes.get(lane as usize).ok_or_else(|| "unknown lane".to_owned())?.chain.clone();
+            for gone in forget_splits(&mut p, &chain) {
+                s.drop_split_nodes(&gone);
+            }
+            let lanes = &mut split_of_mut(&mut p, split)?.lanes;
+            lanes.remove(lane as usize);
+            if lanes.is_empty() {
+                p.splits.retain(|x| x.id != split);
+                let mark = SPLIT_MARK | split;
+                each_chain_mut(&mut p, |c| c.retain(|&x| x != mark));
+            }
+            if let Some(slot) = s.parts.iter_mut().find(|x| x.id == id) {
+                *slot = p;
+            }
+            s.build_parts()
+        })?;
+        if kind == SplitKind::Bands {
+            let len = self.find_part(id).and_then(|p| split_of(p, split)).map(|s| s.lanes.len())?;
+            let _ = self.apply_parameter(splitter, 2, len as f64);
+        }
+        Ok(())
+    }
+
+    /// Session::setLane: a lane's Mix and zones.
+    pub fn set_lane(&mut self, id: u32, split: u32, lane: u32, settings: &Lane) -> Result<(), String> {
+        check_lane(settings)?;
+        let part = self.find_part(id)?;
+        if lane as usize >= split_of(part, split)?.lanes.len() {
+            return Err("unknown lane".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                let l = split_of_mut(p, split)?.lanes.get_mut(lane as usize).ok_or_else(|| "unknown lane".to_owned())?;
+                l.zones = settings.zones.clone();
+                l.level = settings.level;
+                l.pan = settings.pan;
+                l.mute = settings.mute;
+                l.solo = settings.solo;
+            }
+            s.build_parts()
+        })
+    }
+
+    /// parts.lane's read of a lane, for the fields the request leaves out; none when it does not exist.
+    pub fn lane_settings(&self, id: u32, split: u32, lane: u32) -> Option<Lane> {
+        self.find_part(id).ok().and_then(|p| split_of(p, split).ok()).and_then(|s| s.lanes.get(lane as usize)).cloned()
+    }
+
+    /// Session::feeds: whether sound from part `from` can reach part `to` through outputs and sends.
+    fn feeds(&self, from: u32, to: u32) -> bool {
+        let mut pending = vec![from];
+        let mut seen = BTreeSet::new();
+        while let Some(at) = pending.pop() {
+            if at == to {
+                return true;
+            }
+            if !seen.insert(at) {
+                continue;
+            }
+            let Some(p) = self.parts.iter().find(|p| p.id == at) else { return false };
+            for s in p.sends.iter().rev() {
+                pending.push(s.bus);
+            }
+            if p.bus != 0 {
+                pending.push(p.bus);
+            }
+        }
+        false
+    }
+
     /// Session::buildParts: every part's own wires built again.
     pub(super) fn build_parts(&mut self) -> Result<(), String> {
+        if split_paths(&self.parts, &self.disabled, &self.off_modes) > SPLIT_VISITS {
+            return Err("a part's splits would make more than 4096 paths".into());
+        }
         for part in self.parts.clone() {
             self.build_part(&part)?;
         }
@@ -584,16 +1254,376 @@ impl Session {
     }
 
     /// Session::heard: not silenced by another part's solo.
-    // shortcut: no buses or sends yet, so a part feeds only itself (feeds).
     fn heard(&self, part: &Part) -> bool {
-        part.solo || !self.parts.iter().any(|q| q.solo)
+        if !self.parts.iter().any(|q| q.solo) {
+            return true;
+        }
+        self.parts.iter().any(|q| q.solo && (self.feeds(part.id, q.id) || self.feeds(q.id, part.id)))
     }
 
-    /// Session::buildPart: the part's own wires built again, its input into the first box, box to box, and the last
-    /// boxes to its output through its fader. A rebuilt wire keeps the Mix settings of the one it replaces, and a note
-    /// wire its zones unless the part's input sets them.
-    // shortcut: no splits, buses or sends yet, so each box passes one end on (an off one bypassed adds its own), the one
-    // destination is the part's output, and no two ways reach one place (merge); they come with their sections.
+    /// Session::busEntries: where sound sent to a bus enters it, and the Mix on the way.
+    fn bus_entries(&self, id: u32) -> Result<Vec<BusEntry>, String> {
+        let mut visits = 0;
+        self.bus_entries_inner(id, &mut visits)
+    }
+    fn bus_entries_inner(&self, id: u32, visits: &mut usize) -> Result<Vec<BusEntry>, String> {
+        *visits += 1;
+        if *visits > BUS_VISITS {
+            return Ok(Vec::new());
+        }
+        let bus = self.find_part(id)?;
+        let mut split_steps = 0;
+        self.bus_reach(bus, &bus.chain, visits, &mut split_steps)
+    }
+    fn bus_reach(&self, bus: &Part, rest: &[u32], visits: &mut usize, split_steps: &mut usize) -> Result<Vec<BusEntry>, String> {
+        *split_steps += 1;
+        if *split_steps > SPLIT_VISITS {
+            return Ok(Vec::new());
+        }
+        for (i, &entry) in rest.iter().enumerate() {
+            if entry & SPLIT_MARK == 0 {
+                // An off box does what its OffMode says (issue 477): silent, nothing enters the bus at all;
+                // bypass, what reached it goes on past it to the next box.
+                if self.disabled.contains(&entry) {
+                    if self.off_mode(entry) == OffMode::Silent {
+                        return Ok(Vec::new());
+                    }
+                    continue;
+                }
+                if takes_audio(&self.graph, entry) {
+                    return Ok(vec![BusEntry {
+                        node: entry,
+                        port: main_port(&self.graph, entry, true)?,
+                        level: 1.0,
+                        pan: 0.0,
+                        mute: false,
+                        split: 0,
+                        lane: 0,
+                        fader: false,
+                        via: Vec::new(),
+                        fixed: 1.0,
+                        fixed_mute: false,
+                        faders: Vec::new(),
+                    }]);
+                }
+                continue;
+            }
+            let split = split_of(bus, entry & !SPLIT_MARK)?;
+            if split.kind == SplitKind::Ports {
+                if takes_audio(&self.graph, split.splitter) {
+                    return Ok(vec![BusEntry {
+                        node: split.splitter,
+                        port: main_port(&self.graph, split.splitter, true)?,
+                        level: 1.0,
+                        pan: 0.0,
+                        mute: false,
+                        split: 0,
+                        lane: 0,
+                        fader: false,
+                        via: Vec::new(),
+                        fixed: 1.0,
+                        fixed_mute: false,
+                        faders: Vec::new(),
+                    }]);
+                }
+                continue;
+            }
+            if split.splitter != 0 {
+                return Ok(vec![BusEntry {
+                    node: split.splitter,
+                    port: main_port(&self.graph, split.splitter, true)?,
+                    level: 1.0,
+                    pan: 0.0,
+                    mute: false,
+                    split: 0,
+                    lane: 0,
+                    fader: false,
+                    via: Vec::new(),
+                    fixed: 1.0,
+                    fixed_mute: false,
+                    faders: Vec::new(),
+                }]);
+            }
+            let solo = split.lanes.iter().any(|l| l.solo);
+            let mut out = Vec::new();
+            for (k, lane) in split.lanes.iter().enumerate() {
+                let mut sequence = lane.chain.clone();
+                sequence.extend_from_slice(rest.get(i + 1..).unwrap_or(&[]));
+                for mut x in self.bus_reach(bus, &sequence, visits, split_steps)? {
+                    x.level *= lane.level;
+                    x.pan = (x.pan + lane.pan).clamp(-1.0, 1.0);
+                    x.mute = x.mute || lane.mute || (solo && !lane.solo);
+                    x.fixed *= lane.level;
+                    x.fixed_mute = x.fixed_mute || lane.mute || (solo && !lane.solo);
+                    for v in &mut x.via {
+                        v.level *= lane.level;
+                        v.pan = (v.pan + lane.pan).clamp(-1.0, 1.0);
+                        v.mute = v.mute || lane.mute || (solo && !lane.solo);
+                    }
+                    if x.split == 0 {
+                        x.split = split.id;
+                        x.lane = k as u32;
+                    }
+                    out.push(x);
+                }
+            }
+            return Ok(out);
+        }
+        // No box: the sound goes on, through the bus's own fader, pan and mute, and into the buses it sends to.
+        let mut out = if bus.bus != 0 {
+            self.bus_entries_inner(bus.bus, visits)?
+        } else {
+            vec![BusEntry {
+                node: GRAPH_OUTPUT,
+                port: bus.output,
+                level: 1.0,
+                pan: 0.0,
+                mute: false,
+                split: 0,
+                lane: 0,
+                fader: false,
+                via: Vec::new(),
+                fixed: 1.0,
+                fixed_mute: false,
+                faders: Vec::new(),
+            }]
+        };
+        let mute = bus.mute || !self.heard(bus);
+        let here = WireVia { bus: bus.id, level: bus.level, pan: bus.pan, mute };
+        for x in &mut out {
+            x.level *= bus.level;
+            x.pan = (x.pan + bus.pan).clamp(-1.0, 1.0);
+            x.mute = x.mute || mute;
+            x.fader = true;
+            x.fixed_mute = x.fixed_mute || !self.heard(bus);
+            x.faders.insert(0, bus.id); // its level and mute are its live gain's
+            for v in &mut x.via {
+                v.level *= bus.level;
+                v.pan = (v.pan + bus.pan).clamp(-1.0, 1.0);
+                v.mute = v.mute || mute;
+            }
+            x.via.insert(0, here);
+        }
+        for send in &bus.sends {
+            for mut x in self.bus_entries_inner(send.bus, visits)? {
+                x.level *= bus.level * send.level;
+                x.mute = x.mute || mute;
+                x.fader = true;
+                x.fixed *= send.level;
+                x.fixed_mute = x.fixed_mute || !self.heard(bus);
+                x.faders.insert(0, bus.id);
+                for v in &mut x.via {
+                    v.level *= bus.level * send.level;
+                    v.mute = v.mute || mute;
+                }
+                x.via.insert(0, here);
+                out.push(x);
+            }
+        }
+        Ok(out)
+    }
+
+    /// parts.cpp's add: a part's wire, keeping the Mix settings of the wire it replaces.
+    fn add_wire(&mut self, previous: &[Wire], part_id: u32, mut w: Wire, keep_zones: bool) -> usize {
+        (w.owner, w.part, w.id) = (WireOwner::Part, part_id, self.next_wire);
+        self.next_wire += 1;
+        if let Some(p) = previous.iter().find(|p| (p.kind, p.from, p.to, p.from_port, p.to_port) == (w.kind, w.from, w.to, w.from_port, w.to_port)) {
+            (w.level, w.pan, w.mute, w.solo, w.enabled, w.connected) = (p.level, p.pan, p.mute, p.solo, p.enabled, p.connected);
+            if keep_zones {
+                w.zones = p.zones.clone();
+            }
+        }
+        let at = self.wires.len();
+        self.wires.push(w);
+        at
+    }
+    /// parts.cpp's audioWire: an audio wire from an End, carrying its split lane's Mix when it comes from one.
+    fn audio_wire(&mut self, previous: &[Wire], part_id: u32, e: &End, to: u32, to_port: u32) -> usize {
+        let w = Wire { from: e.node, from_port: e.port, to, to_port, ..Wire::default() };
+        let at = self.add_wire(previous, part_id, w, false);
+        if e.split != 0 {
+            if let Some(w) = self.wires.get_mut(at) {
+                (w.level, w.pan, w.mute, w.solo, w.split, w.lane) = (e.level, e.pan, e.mute, false, e.split, e.lane);
+            }
+        }
+        at
+    }
+    /// parts.cpp's merge: two ways to one place are one wire, as scenes, undo and turning a wire off know it.
+    fn merge_wire(&mut self, part_id: u32) {
+        let Some(last_wire) = self.wires.last() else { return };
+        let w = last_wire.clone();
+        let same_pos = self.wires.get(..self.wires.len() - 1).unwrap_or(&[]).iter().position(|x| {
+            x.owner == WireOwner::Part
+                && x.part == part_id
+                && x.kind == WireKind::Audio
+                && x.from == w.from
+                && x.from_port == w.from_port
+                && x.to == w.to
+                && x.to_port == w.to_port
+                && x.send == w.send
+                && x.split == w.split
+                && x.lane == w.lane
+                && x.fader == w.fader
+        });
+        let Some(at) = same_pos else { return };
+        let Some(same) = self.wires.get_mut(at) else { return };
+        let a = if same.mute { 0.0 } else { same.level };
+        let b = if w.mute { 0.0 } else { w.level };
+        if a + b > 0.0 {
+            same.pan = (same.pan * a + w.pan * b) / (a + b);
+            same.share = (same.share * a + w.share * b) / (a + b);
+        }
+        same.level = if same.mute == w.mute { same.level + w.level } else { a + b };
+        same.mute = same.mute && w.mute;
+        if same.live && w.live && same.faders == w.faders {
+            let x = if same.fixed_mute { 0.0 } else { same.fixed };
+            let y = if w.fixed_mute { 0.0 } else { w.fixed };
+            same.fixed = if same.fixed_mute == w.fixed_mute { same.fixed + w.fixed } else { x + y };
+            same.unsent = if same.fixed_mute == w.fixed_mute {
+                same.unsent + w.unsent
+            } else {
+                (if same.fixed_mute { 0.0 } else { same.unsent }) + (if w.fixed_mute { 0.0 } else { w.unsent })
+            };
+            same.fixed_mute = same.fixed_mute && w.fixed_mute;
+        } else {
+            // Two ways through different faders cannot share one live gain: baked, and those faders compile plans.
+            same.live = false;
+            for f in &w.faders {
+                if !same.faders.contains(f) {
+                    same.faders.push(*f);
+                }
+            }
+        }
+        same.via.extend(w.via.iter().copied());
+        self.wires.pop();
+    }
+
+    /// buildPart's into: a box's incoming wires and where its sound and notes reach the next entry.
+    fn enter_node(&mut self, part_id: u32, node: u32, ends: Vec<End>, previous: &[Wire]) -> Result<Vec<End>, String> {
+        for e in &ends {
+            if e.audio && takes_audio(&self.graph, node) {
+                let to_port = main_port(&self.graph, node, true)?;
+                self.audio_wire(previous, part_id, e, node, to_port);
+            }
+            if e.notes && takes_notes(&self.graph, node) {
+                let w = Wire { kind: WireKind::Notes, from: e.node, to: node, zones: e.zones.clone(), ..Wire::default() };
+                self.add_wire(previous, part_id, w, !e.zoned);
+            }
+        }
+        let (audio, notes) = (sends_audio(&self.graph, node), sends_notes(&self.graph, node));
+        let port = if audio { main_port(&self.graph, node, false)? } else { 0 };
+        let next = End { node, audio, notes, port, ..End::default() };
+        // An off plugin does what its OffMode says (issue 477): what reached it passes around it (with its tail
+        // ringing out on top, or cut at once by compile), or nothing does.
+        if self.disabled.contains(&node) {
+            if self.off_mode(node) == OffMode::Silent {
+                return Ok(vec![next]);
+            }
+            let mut on = ends;
+            on.push(next);
+            return Ok(on);
+        }
+        Ok(vec![next])
+    }
+
+    /// buildPart's walk: the chain's entries, through each split's lanes and joining after them.
+    fn walk_part(&mut self, part: &Part, chain: &[u32], mut ends: Vec<End>, previous: &[Wire], visits: &mut usize) -> Result<Vec<End>, String> {
+        for &entry in chain {
+            *visits += ends.len();
+            if *visits > SPLIT_VISITS {
+                return Ok(Vec::new());
+            }
+            if entry & SPLIT_MARK == 0 {
+                ends = self.enter_node(part.id, entry, ends, previous)?;
+                continue;
+            }
+            let split = split_of(part, entry & !SPLIT_MARK)?;
+            let solo = split.lanes.iter().any(|l| l.solo);
+            // A ports split's plugin takes the notes and sound as a box in the chain; each lane starts at its port.
+            // What passes the plugin switched off goes on in the first lane.
+            let played = if split.kind == SplitKind::Ports { self.enter_node(part.id, split.splitter, ends.clone(), previous)? } else { Vec::new() };
+            // Kinds with a Split node: the sound goes into it, and each lane's sound starts at one of its outputs.
+            if split.splitter != 0 && split.kind != SplitKind::Ports {
+                let mut sound = ends.clone();
+                for e in &mut sound {
+                    e.notes = false;
+                }
+                self.enter_node(part.id, split.splitter, sound, previous)?;
+            }
+            let mut joined = Vec::new();
+            let outputs = self
+                .graph
+                .node(split.splitter)
+                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
+                .unwrap_or_default();
+            let inputs = self
+                .graph
+                .node(split.joiner)
+                .map(|n| n.host.ports(true, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
+                .unwrap_or_default();
+            for (i, lane) in split.lanes.iter().enumerate() {
+                let mut input = if split.kind == SplitKind::Ports { Vec::new() } else { ends.clone() };
+                for mut e in played.clone() {
+                    if e.node == split.splitter {
+                        e.port = lane.port;
+                        e.audio = e.audio && self.has_output(split.splitter, lane.port); // a port the plugin no longer has: silent
+                    } else if i != 0 {
+                        continue;
+                    }
+                    input.push(e);
+                }
+                for e in &mut input {
+                    e.zoned = true;
+                    if split.splitter != 0 && split.kind != SplitKind::Ports {
+                        e.audio = false;
+                    }
+                    if e.notes && !lane.zones.is_empty() {
+                        e.zones = if e.zones.is_empty() { lane.zones.clone() } else { intersect_zones(&e.zones, &lane.zones) };
+                        if e.zones.is_empty() {
+                            e.notes = false; // no note gets through both
+                        }
+                    }
+                }
+                if split.splitter != 0 && split.kind != SplitKind::Ports {
+                    let port = *outputs.get(i).ok_or("no split output port")?;
+                    input.retain(|e| e.notes);
+                    input.push(End { node: split.splitter, audio: true, port, ..End::default() });
+                }
+                for mut out in self.walk_part(part, &lane.chain, input, previous, visits)? {
+                    out.level *= lane.level;
+                    out.pan = (out.pan + lane.pan).clamp(-1.0, 1.0);
+                    out.mute = out.mute || lane.mute || (solo && !lane.solo);
+                    if out.split == 0 {
+                        out.split = split.id;
+                        out.lane = i as u32;
+                    }
+                    if split.joiner != 0 && out.audio {
+                        let port = *inputs.get(i).ok_or("no join input port")?;
+                        self.audio_wire(previous, part.id, &out, split.joiner, port);
+                        out.audio = false;
+                    }
+                    if out.audio || out.notes {
+                        joined.push(out);
+                    }
+                    if *visits + joined.len() > SPLIT_VISITS {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            if split.joiner != 0 {
+                let mut j = End { node: split.joiner, audio: sends_audio(&self.graph, split.joiner), ..End::default() };
+                if j.audio {
+                    j.port = main_port(&self.graph, split.joiner, false)?;
+                }
+                joined.push(j);
+            }
+            ends = joined;
+        }
+        Ok(ends)
+    }
+
+    /// Session::buildPart: the part's own wires built again: its input into the first box, box to box, through each
+    /// split's lanes and joining after them, the last boxes to its output or bus, and its sends.
     fn build_part(&mut self, part: &Part) -> Result<(), String> {
         let mut previous = Vec::new();
         self.wires.retain(|w| {
@@ -603,17 +1633,6 @@ impl Session {
             }
             !own
         });
-        let add = |s: &mut Session, mut w: Wire, keep_zones: bool| {
-            (w.owner, w.part, w.id) = (WireOwner::Part, part.id, s.next_wire);
-            s.next_wire += 1;
-            if let Some(p) = previous.iter().find(|p| (p.kind, p.from, p.to, p.from_port, p.to_port) == (w.kind, w.from, w.to, w.from_port, w.to_port)) {
-                (w.level, w.pan, w.mute, w.solo, w.enabled, w.connected) = (p.level, p.pan, p.mute, p.solo, p.enabled, p.connected);
-                if keep_zones {
-                    w.zones = p.zones.clone();
-                }
-            }
-            s.wires.push(w);
-        };
         let input = End {
             node: GRAPH_INPUT,
             audio: part.input.kind == InputKind::Audio,
@@ -621,36 +1640,88 @@ impl Session {
             port: part.input.port,
             zones: input_zones(&self.input_for(part, &self.physical.assignments), &self.midi_inputs, part.id),
             zoned: true,
+            ..End::default()
         };
-        let mut ends = vec![input];
-        for &node in &part.chain {
-            for e in &ends {
-                if e.audio && takes_audio(&self.graph, node) {
-                    let to_port = main_port(&self.graph, node, true)?;
-                    add(self, Wire { from: e.node, from_port: e.port, to: node, to_port, ..Wire::default() }, false);
-                }
-                if e.notes && takes_notes(&self.graph, node) {
-                    add(self, Wire { kind: WireKind::Notes, from: e.node, to: node, zones: e.zones.clone(), ..Wire::default() }, !e.zoned);
-                }
-            }
-            let (audio, notes) = (sends_audio(&self.graph, node), sends_notes(&self.graph, node));
-            let port = if audio { main_port(&self.graph, node, false)? } else { 0 };
-            let next = End { node, audio, notes, port, zones: Vec::new(), zoned: false };
-            // An off plugin does what its OffMode says (issue 477): what reached it passes around it (with its tail
-            // ringing out on top, or cut at once by compile), or nothing does.
-            if self.disabled.contains(&node) && self.off_mode(node) != OffMode::Silent {
-                ends.push(next);
-            } else {
-                ends = vec![next];
-            }
-        }
+        let mut visits = 0;
+        let ends = self.walk_part(part, &part.chain, vec![input], &previous, &mut visits)?;
+        let destinations = if part.bus != 0 {
+            self.bus_entries(part.bus)?
+        } else {
+            vec![BusEntry {
+                node: GRAPH_OUTPUT,
+                port: part.output,
+                level: 1.0,
+                pan: 0.0,
+                mute: false,
+                split: 0,
+                lane: 0,
+                fader: false,
+                via: Vec::new(),
+                fixed: 1.0,
+                fixed_mute: false,
+                faders: Vec::new(),
+            }]
+        };
         let (unheard, mute) = (!self.heard(part), part.mute || !self.heard(part));
         for e in ends.iter().filter(|e| e.audio) {
-            // The fader wire (audioWire, then enter with the output as the one destination, at unity).
-            add(self, Wire { from: e.node, from_port: e.port, to: GRAPH_OUTPUT, to_port: part.output, ..Wire::default() }, false);
-            if let Some(w) = self.wires.last_mut() {
-                (w.fader, w.level, w.mute, w.fixed, w.fixed_mute, w.live, w.faders) = (true, part.level, mute, 1.0, unheard, true, vec![part.id]);
-                w.pan = part.pan.clamp(-1.0, 1.0);
+            for d in &destinations {
+                let at = self.audio_wire(&previous, part.id, e, d.node, d.port);
+                let Some(w) = self.wires.get_mut(at) else { continue };
+                w.fader = true;
+                w.level = part.level * e.level * d.level;
+                w.mute = mute || e.mute || d.mute;
+                w.fixed = e.level * d.fixed;
+                w.fixed_mute = unheard || e.mute || d.fixed_mute;
+                w.live = true;
+                w.faders = d.faders.clone();
+                w.faders.insert(0, part.id);
+                if d.split != 0 || d.fader {
+                    w.pan = (e.pan + d.pan).clamp(-1.0, 1.0);
+                }
+                if d.split != 0 && e.split == 0 {
+                    (w.split, w.lane) = (d.split, d.lane);
+                }
+                w.via = d.via.clone();
+                for v in &mut w.via {
+                    v.level *= part.level * e.level;
+                    v.pan = (part.pan + e.pan + v.pan).clamp(-1.0, 1.0);
+                    v.mute = v.mute || mute || e.mute;
+                }
+                w.share = e.pan + d.pan; // the part's pan, with its lane's and the bus lane's
+                w.pan = (part.pan + w.share).clamp(-1.0, 1.0);
+                // Through empty buses its meter is at its own fader, before theirs.
+                if !w.via.is_empty() {
+                    w.via.insert(0, WireVia { bus: part.id, level: part.level * e.level, pan: (part.pan + e.pan).clamp(-1.0, 1.0), mute: mute || e.mute });
+                }
+                self.merge_wire(part.id);
+            }
+            for send in &part.sends {
+                for d in self.bus_entries(send.bus)? {
+                    let at = self.audio_wire(&previous, part.id, e, d.node, d.port);
+                    let Some(w) = self.wires.get_mut(at) else { continue };
+                    w.send = send.bus;
+                    w.level = send.level * part.level * e.level * d.level;
+                    w.mute = mute || e.mute || d.mute;
+                    w.fixed = send.level * e.level * d.fixed;
+                    w.fixed_mute = unheard || e.mute || d.fixed_mute;
+                    w.live = true;
+                    w.faders = d.faders.clone();
+                    w.faders.insert(0, part.id);
+                    if d.split != 0 || d.fader {
+                        w.pan = (e.pan + d.pan).clamp(-1.0, 1.0);
+                    }
+                    if d.split != 0 && e.split == 0 {
+                        (w.split, w.lane) = (d.split, d.lane);
+                    }
+                    w.via = d.via.clone();
+                    for v in &mut w.via {
+                        v.level *= send.level * part.level * e.level;
+                        v.pan = (e.pan + v.pan).clamp(-1.0, 1.0);
+                        v.mute = v.mute || mute || e.mute;
+                    }
+                    w.unsent = e.level * d.fixed;
+                    self.merge_wire(part.id);
+                }
             }
         }
         Ok(())

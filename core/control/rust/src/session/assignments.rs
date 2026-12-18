@@ -961,11 +961,14 @@ mod tests {
             name: name.to_owned(),
             input: PartInput { kind, ..PartInput::default() },
             chain,
+            splits: Vec::new(),
             output: 0,
+            bus: 0,
             level: 1.0,
             pan: 0.0,
             mute: false,
             solo: false,
+            sends: Vec::new(),
             key: None,
         };
         let source = |roles: bool| AssignmentSource {

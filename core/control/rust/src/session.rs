@@ -27,6 +27,7 @@ mod controller_input;
 mod controls;
 mod export;
 mod library;
+mod packages_install;
 mod packages_read;
 mod packages_uninstall;
 mod parts;
@@ -37,6 +38,7 @@ mod scenes;
 mod setlists;
 mod trust;
 mod undo;
+mod versions;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
 pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, Budget, Cost, Estimate, MemoryState, Released};
@@ -47,11 +49,14 @@ pub use controller_input::{
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
+pub use packages_install::{
+    AppConsent, CodeRefused, InstallError, Installed, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
+};
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, DeviceRule, EndpointKind, InputKind, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, DEVICE_MATCHES,
-    DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, Send,
+    Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
@@ -59,6 +64,7 @@ pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
+pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionMove, VersionScope, VersionUndone};
 
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,8 +252,16 @@ pub enum WireOwner {
     User,
 }
 
+/// A part wire through empty buses: a part's fader (fader wires), then those buses, in order along each way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireVia {
+    pub bus: u32,
+    pub level: f64,
+    pub pan: f64,
+    pub mute: bool,
+}
+
 /// One audio or note edge (parts.h's Wire).
-// shortcut: no wire through an empty bus yet, so no `via`; it comes with buses.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wire {
     pub id: u32,
@@ -274,6 +288,8 @@ pub struct Wire {
     pub fader: bool,
     /// Fader wires: the pan its lane and buses add to the part's, before the clamp.
     pub share: f64,
+    /// Part wires through empty buses: its part's fader (fader wires), then those buses, in order along each way.
+    pub via: Vec<WireVia>,
     pub connected: bool,
     pub enabled: bool,
     /// Live gains: the parts whose faders scale it, its level and mute with those at unity, and whether they hold.
@@ -306,6 +322,7 @@ impl Default for Wire {
             lane: 0,
             fader: false,
             share: 0.0,
+            via: Vec::new(),
             connected: true,
             enabled: true,
             faders: Vec::new(),
@@ -443,7 +460,9 @@ pub struct Session {
     trust: trust::State,
     library: Option<crate::files::library::Library>,
     repositories: repositories::State,
+    packages_install: packages_install::State,
     budget: budget::State,
+    versions: versions::State,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -649,11 +668,14 @@ impl Session {
             trust: trust::State::default(),
             library: None,
             repositories: repositories::State::default(),
+            packages_install: packages_install::State::default(),
             budget: budget::State::default(),
+            versions: versions::State::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
+        session.recover_version_moves();
         Ok(session)
     }
 
@@ -844,10 +866,12 @@ impl Session {
 
     /// Session::remove: a node and its wires, and out of every part's chain; with `reconnect`, each user wire into it
     /// joined to each user wire of the same kind out.
-    // shortcut: no splits yet to take the node out of; they come with their section.
     pub fn remove(&mut self, node: u32, reconnect: bool) -> Result<(), String> {
         if !self.graph.contains(node) {
             return Err("unknown node".into());
+        }
+        if self.split_node(node, false) {
+            return Err("the node belongs to a split: remove the split instead".into());
         }
         self.edit_wires(|s| {
             if reconnect {
@@ -868,6 +892,11 @@ impl Session {
             s.drop_node(node);
             for p in &mut s.parts {
                 p.chain.retain(|&n| n != node);
+                for split in &mut p.splits {
+                    for lane in &mut split.lanes {
+                        lane.chain.retain(|&n| n != node);
+                    }
+                }
             }
             s.build_parts()?;
             s.forget_node_controls(node)?;
@@ -876,18 +905,28 @@ impl Session {
         })
     }
 
-    /// Session::offMode: the mode a node is off with, its own or the default where it is placed (issue 477): Silent in no
-    /// part (a user wire branch), BypassTrails in a part's chain.
-    // shortcut: no split lanes or buses yet, whose plugins default to Silent; they come with their sections.
+    /// Session::offMode: the mode a node is off with, its own or the default where it is placed (issue 477): Silent in
+    /// no part (a user wire branch), in a split lane, or in a part other parts play into or send to (a bus); BypassTrails
+    /// in a series chain.
     pub fn off_mode(&self, node: u32) -> OffMode {
         if let Some(&mode) = self.off_modes.get(&node) {
             return mode;
         }
-        if self.parts.iter().any(|p| p.chain.contains(&node)) {
-            OffMode::BypassTrails
-        } else {
-            OffMode::Silent
+        for part in &self.parts {
+            let lane = part.splits.iter().any(|s| s.lanes.iter().any(|l| l.chain.contains(&node)));
+            if lane || part.chain.contains(&node) {
+                if lane {
+                    return OffMode::Silent;
+                }
+                for other in &self.parts {
+                    if other.id != part.id && (other.bus == part.id || other.sends.iter().any(|s| s.bus == part.id)) {
+                        return OffMode::Silent;
+                    }
+                }
+                return OffMode::BypassTrails;
+            }
         }
+        OffMode::Silent // in no part: a user wire branch
     }
 
     /// Session::setNodeOffMode: an edit, staged; scenes leave it alone.
@@ -898,10 +937,27 @@ impl Session {
         if self.off_modes.contains_key(&node) && self.off_mode(node) == mode {
             return Ok(());
         }
-        self.edit_wires(|s| {
+        let prior = self.off_modes.get(&node).copied();
+        let restore = |s: &mut Self| match prior {
+            Some(m) => {
+                s.off_modes.insert(node, m);
+            }
+            None => {
+                s.off_modes.remove(&node);
+            }
+        };
+        let result = self.edit_wires(|s| {
             s.off_modes.insert(node, mode);
-            s.build_parts()
-        })?;
+            if let Err(e) = s.build_parts() {
+                restore(s);
+                return Err(e);
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            restore(self);
+            return Err(e);
+        }
         self.ramp_gains = true; // as set_node_enabled
         Ok(())
     }
@@ -1686,7 +1742,7 @@ mod tests {
         };
         let node = session.add("synth", &synth, "")?;
         let part = session.add_part("Keys", PartInput::default(), None)?;
-        session.insert_into_part(part, 0, node, 0)?;
+        session.insert_into_part(part, 0, node, Default::default())?;
         session.commit()?;
         session.note(true, 60, 0.8, 0)?;
         assert!(render(&mut session, 8)? > 0.0, "the held note sounds");

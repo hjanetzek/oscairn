@@ -166,7 +166,9 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_export.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt")
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_install.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
     list(APPEND control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/protocol_basics.txt"
@@ -198,6 +200,9 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt")
@@ -220,11 +225,14 @@ if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
     # With the layout reader it shares with the UI (core/layout/rust), and the JSON reader in it.
-    set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} test --release --locked
+    set(control_versions_worker "$<$<TARGET_EXISTS:oscairn-plugin-worker>:$<TARGET_FILE:oscairn-plugin-worker>>")
+    set(control_cargo ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
+        OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} test --release --locked
         -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --release --locked
+        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
+            OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} build --release --locked
             -p oscairn-control --bins --target-dir "${control_cargo_dir}" ${core_cargo_source}
         BYPRODUCTS "${oscairn_replay_rust}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
@@ -238,8 +246,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
-    # 7 workspace crates in ~270s on macos-15, leaving <30s for files_vectors under a 300s timeout.
-    set_tests_properties(control-rust PROPERTIES TIMEOUT 600)
+    # 7 workspace crates with release LTO (codegen-units=1) — ~663s on macos-15 after Section 6 added new modules/tests.
+    set_tests_properties(control-rust PROPERTIES TIMEOUT 1500)
     if(OSCAIRN_CONTROL STREQUAL "rust")
         set(control_replay_driver "${oscairn_replay_rust}")
         set(control_replay_transcripts ${control_rust_transcripts})

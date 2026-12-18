@@ -7,7 +7,7 @@ use super::{array, boolean, fields, join, string, Failure, Result};
 use crate::json::{quote, Value};
 use crate::session::{Session, Signer};
 
-fn signer_json(s: &Signer) -> String {
+pub(super) fn signer_json(s: &Signer) -> String {
     let list = |v: &[String]| {
         let out: Vec<String> = v.iter().map(|x| quote(x)).collect();
         join(&out)

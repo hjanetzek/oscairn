@@ -1,0 +1,789 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Integration tests for RFC 0049 stage 4 section 6 slice 7a:
+//! library.install, packages.list, packages.job, and shared format 4 install invariants
+//! (5-field SkipPart held_listings, #745 verified_held_builds spoof refusal, #753 Layouts/
+//! preservation, #717 app.signer.status in installed.json, #719 structured refusal reason).
+
+use oscairn_control::json::{self, Value};
+use oscairn_control::session::{AppConsent, InstallError};
+use oscairn_control::{JsonRpc, Session};
+use oscairn_package::manifest::{Kind, Manifest};
+use oscairn_package::read::{Package as Package4, PartState};
+use oscairn_package::rules::{platform, plugin_folder_name};
+use oscairn_package::signing::{app_message, build_message, index_message, key_id, Key};
+use oscairn_package::write::bundle_digest;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempHome {
+    path: PathBuf,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl TempHome {
+    fn new(label: &str) -> Result<Self, String> {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("oscairn-pkginst-{label}-{}-{n}", std::process::id()));
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        let prev = std::env::var_os("OSCAIRN_DATA_HOME");
+        std::env::set_var("OSCAIRN_DATA_HOME", &path);
+        Ok(Self { path, prev })
+    }
+}
+
+#[cfg(unix)]
+fn make_writable_recursive(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = fs::symlink_metadata(root) {
+        if !m.file_type().is_symlink() {
+            let mut p = m.permissions();
+            p.set_mode(p.mode() | 0o200);
+            let _ = fs::set_permissions(root, p);
+            if m.is_dir() {
+                if let Ok(entries) = fs::read_dir(root) {
+                    for e in entries.flatten() {
+                        make_writable_recursive(&e.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_writable_recursive(_root: &Path) {}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
+            None => std::env::remove_var("OSCAIRN_DATA_HOME"),
+        }
+        make_writable_recursive(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn call(rpc: &mut JsonRpc, session: &mut Session, method: &str, params: &str) -> Result<Value, String> {
+    let req = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+    let reply = rpc.dispatch(session, req.as_bytes()).ok_or("no reply")?;
+    json::parse(reply.as_bytes()).ok_or_else(|| format!("invalid reply JSON: {reply}"))
+}
+
+fn as_str(v: Option<&Value>) -> Result<&str, String> {
+    match v {
+        Some(Value::String(s)) => Ok(s),
+        other => Err(format!("expected string, got {other:?}")),
+    }
+}
+
+fn as_u64(v: Option<&Value>) -> Result<u64, String> {
+    match v {
+        Some(Value::Number(s)) => s.parse::<u64>().map_err(|e| e.to_string()),
+        other => Err(format!("expected number, got {other:?}")),
+    }
+}
+
+fn as_array(v: Option<&Value>) -> Result<&[Value], String> {
+    match v {
+        Some(Value::Array(a)) => Ok(a),
+        other => Err(format!("expected array, got {other:?}")),
+    }
+}
+
+fn err_code(v: &Value) -> Result<&str, String> {
+    match v.member("error").and_then(|e| e.member("code")) {
+        Some(Value::Number(s)) => Ok(s),
+        other => Err(format!("expected error code, got {other:?} in {v:?}")),
+    }
+}
+
+fn err_msg(v: &Value) -> Result<&str, String> {
+    as_str(v.member("error").and_then(|e| e.member("message")))
+}
+
+fn err_reason(v: &Value) -> Result<&str, String> {
+    as_str(v.member("error").and_then(|e| e.member("data")).and_then(|d| d.member("reason")))
+}
+
+fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn poll_job(rpc: &mut JsonRpc, session: &mut Session, job_id: u64) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let res = call(rpc, session, "packages.job", &format!(r#"{{"job":{job_id}}}"#))?;
+        let r = res.member("result").ok_or_else(|| format!("expected result, got {res:?}"))?;
+        let state = as_str(r.member("state"))?;
+        if state != "running" {
+            return Ok(r.clone());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("package job {job_id} timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn make_signed_pack(home: &Path, plugin_key: &Key, app_key: &Key, pkg_key: &Key) -> Result<(PathBuf, Vec<u8>), String> {
+    let plat = platform();
+    let src_build = home.join("src-build");
+    write_file(&src_build.join("demo.clap"), b"fake-clap-binary")?;
+    write_file(&src_build.join("Layouts/main.json"), br#"{"format":"oscairn.layout","version":1}"#)?;
+
+    let src_app = home.join("src-app");
+    write_file(
+        &src_app.join("app.json"),
+        &format!(
+            r#"{{"format":"oscairn.app","version":1,"id":"com.example.demo","appVersion":"1.0.0","name":"Demo","entry":"index.html","permissions":["play"],"builds":{{{plat}:"bin/demo"}}}}"#,
+            plat = json::quote(&plat),
+        )
+        .into_bytes(),
+    )?;
+    write_file(&src_app.join("index.html"), b"<h1>demo</h1>")?;
+    write_file(&src_app.join("bin/demo"), b"#!/bin/sh\nexit 0\n")?;
+
+    let src_lib = home.join("src-lib");
+    write_file(
+        &src_lib.join("Sounds/Lead/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"s1","name":"Lead"}}"#,
+    )?;
+
+    let b_digest = bundle_digest(&src_build.join("demo.clap")).map_err(|e| e.to_string())?;
+    let b_sig = plugin_key.sign(&build_message("clap", "org.example.synth", "1.0.0", &plat, &b_digest));
+    let a_digest = bundle_digest(&src_app).map_err(|e| e.to_string())?;
+    let a_sig = app_key.sign(&app_message("com.example.demo", "1.0.0", &plat, &a_digest));
+
+    let z1 = "1".repeat(64);
+    let z2 = "2".repeat(64);
+    let z3 = "3".repeat(64);
+    let manifest_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.pack","name":"Demo Pack","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"#,
+            r#""plugins":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","name":"Demo Synth"}}],"#,
+            r#""parts":["#,
+            r#"{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z1}","size":1}},"installed":1,"builds":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","path":"demo.clap","sha256":"{b_digest}","signatures":[{{"key":"{pk}","signature":"{ps}"}}]}}]}},"#,
+            r#"{{"kind":"app","role":"required","id":"com.example.demo","version":"1.0.0","name":"Demo App","platform":"{plat}","listing":{{"sha256":"{z2}","size":1}},"installed":1,"sha256":"{a_digest}","signatures":[{{"key":"{ak}","signature":"{asig}"}}]}},"#,
+            r#"{{"kind":"library","role":"required","id":"org.example.pack","version":"1.0.0","name":"Demo Pack","listing":{{"sha256":"{z3}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"s1","name":"Lead","path":"Sounds/Lead"}}]}}"#,
+            r#"]}}"#,
+        ),
+        plat = plat,
+        z1 = z1,
+        z2 = z2,
+        z3 = z3,
+        b_digest = b_digest,
+        pk = b_sig.key,
+        ps = b_sig.signature,
+        a_digest = a_digest,
+        ak = a_sig.key,
+        asig = a_sig.signature,
+    );
+    let manifest = Manifest::parse(manifest_json.as_bytes()).map_err(|e| e.to_string())?;
+    let olib = home.join("demo-pack.olib");
+    let written = oscairn_package::write::write(&olib, &manifest, &[src_build, src_app, src_lib], Some(pkg_key)).map_err(|e| e.to_string())?;
+    Ok((olib, written))
+}
+
+#[test]
+fn library_install_signed_format4_layouts_and_app_grants() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("roundtrip")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+
+    let plugin_key = Key::from_seed(&[1u8; 32]);
+    let app_key = Key::from_seed(&[2u8; 32]);
+    let pkg_key = Key::from_seed(&[3u8; 32]);
+    let (olib, _) = make_signed_pack(&home.path, &plugin_key, &app_key, &pkg_key)?;
+    let olib_q = json::quote(&olib.to_string_lossy());
+
+    // 1. Neither key is trusted: refused with structured reason "unknown-source" (#719).
+    let r1 = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{olib_q},"asLibrary":true}}"#))?;
+    assert_eq!(err_code(&r1)?, "-32005");
+    assert_eq!(err_reason(&r1)?, "unknown-source");
+
+    // 2. Trust plugin and app keys, omit grant: refused with structured reason "permissions" (#719).
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"Plugin Pub","scope":["plugins"],"revoked":false}}"#, plugin_key.public_key()),
+    )?;
+    let _ = call(
+        &mut rpc,
+        &mut session,
+        "trust.set",
+        &format!(r#"{{"key":"{}","name":"App Pub","scope":["apps"],"revoked":false}}"#, app_key.public_key()),
+    )?;
+    let r2 = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{olib_q},"asLibrary":true}}"#))?;
+    assert_eq!(err_code(&r2)?, "-32005");
+    assert_eq!(err_reason(&r2)?, "permissions");
+
+    // 3. Grant with wrong key or missing permission is still refused with "permissions".
+    let r3 = call(
+        &mut rpc,
+        &mut session,
+        "library.install",
+        &format!(r#"{{"file":{olib_q},"asLibrary":true,"grant":{{"com.example.demo":{{"version":"1.0.0","key":"","permissions":["play"]}}}}}}"#),
+    )?;
+    assert_eq!(err_code(&r3)?, "-32005");
+    assert_eq!(err_reason(&r3)?, "permissions");
+
+    // 4. Valid grant succeeds.
+    let r4 = call(
+        &mut rpc,
+        &mut session,
+        "library.install",
+        &format!(
+            r#"{{"file":{olib_q},"asLibrary":true,"grant":{{"com.example.demo":{{"version":"1.0.0","key":"{}","permissions":["play"]}}}}}}"#,
+            app_key.public_key()
+        ),
+    )?;
+    let ok = r4.member("result").ok_or_else(|| format!("expected result, got {r4:?}"))?;
+    assert_eq!(as_u64(ok.member("added"))?, 1);
+    assert_eq!(as_u64(ok.member("skipped"))?, 0);
+
+    // #753: sibling Layouts/ directory preserved beside stored plugin build.
+    let store_plat = home
+        .path
+        .join("Plugins/clap")
+        .join(plugin_folder_name("org.example.synth", "1.0.0"))
+        .join(&plat);
+    assert!(store_plat.join("demo.clap").is_file());
+    assert!(store_plat.join("demo.clap.sig").is_file());
+    assert!(store_plat.join("Layouts/main.json").is_file(), "#753: Layouts/ must be preserved");
+
+    // #717: app installed.json records signer status "trusted" and read-only folder.
+    let app_dir = home.path.join("Apps/com.example.demo@1.0.0");
+    let inst_bytes = fs::read(app_dir.join("installed.json")).map_err(|e| e.to_string())?;
+    let inst_doc = json::parse(&inst_bytes).ok_or("invalid installed.json")?;
+    assert_eq!(as_str(inst_doc.member("status"))?, "trusted", "#717: status in installed.json");
+    assert_eq!(as_str(inst_doc.member("key"))?, app_key.public_key());
+    assert_eq!(as_array(inst_doc.member("permissions"))?.len(), 1);
+    assert!(home.path.join("AppData/com.example.demo").is_dir());
+    assert!(home.path.join("AppOwners/com.example.demo").is_file());
+
+    // #717: packages.installed surfaces app part status.
+    let listed = call(&mut rpc, &mut session, "packages.installed", "{}")?;
+    let pkgs = as_array(listed.member("result").and_then(|r| r.member("packages")))?;
+    assert_eq!(pkgs.len(), 1);
+    let parts = as_array(pkgs.first().and_then(|p| p.member("parts")))?;
+    let app_part = parts
+        .iter()
+        .find(|p| p.member("kind") == Some(&Value::String("app".to_owned())))
+        .ok_or("missing app part")?;
+    assert_eq!(as_str(app_part.member("status"))?, "trusted");
+
+    // 5-field SkipPart identity in held_listings().
+    let held = session.held_listings()?;
+    assert_eq!(held.len(), 3);
+    assert!(held.iter().any(|h| h.kind == Kind::Build && h.platform == plat && !h.listing.is_empty()));
+    assert!(held.iter().any(|h| h.kind == Kind::App && h.id == "com.example.demo" && h.version == "1.0.0" && h.platform == plat));
+    assert!(held.iter().any(|h| h.kind == Kind::Library && h.id == "org.example.pack" && h.version == "1.0.0"));
+
+    // #745: spoofed manifest build claim on a skipped (Absent) build part is refused.
+    let build_listing = held
+        .iter()
+        .find(|h| h.kind == Kind::Build)
+        .map(|h| h.listing.clone())
+        .ok_or("no build listing")?;
+    let z = "2".repeat(64);
+    let spoof_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.spoof","name":"Spoof","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"#,
+            r#""plugins":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","name":"Demo Synth"}},{{"format":"clap","id":"org.example.fake","version":"9.9.9","name":"Fake"}}],"#,
+            r#""parts":["#,
+            r#"{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{build_listing}","size":1}},"installed":1,"builds":["#,
+            r#"{{"format":"clap","id":"org.example.synth","version":"1.0.0","path":"demo.clap","sha256":"{z}","signatures":[]}},"#,
+            r#"{{"format":"clap","id":"org.example.fake","version":"9.9.9","path":"demo.clap","sha256":"{z}","signatures":[]}}"#,
+            r#"]}}]}}"#,
+        ),
+        plat = plat,
+        build_listing = build_listing,
+        z = z,
+    );
+    let spoof_manifest = Manifest::parse(spoof_json.as_bytes()).map_err(|e| e.to_string())?;
+    let spoof_pkg = Package4 {
+        manifest: spoof_manifest,
+        manifest_sha256: "3".repeat(64),
+        signature: None,
+        parts: vec![PartState::Absent],
+    };
+    let spoof_res = session.install_parts(&spoof_pkg, true, &[], &[], true, true, false, None, &BTreeMap::new());
+    assert_eq!(
+        spoof_res,
+        Err(InstallError::Failed("refused: a build part does not match the build installed here".to_owned()))
+    );
+
+    // Matching (non-spoofed) skipped build part passes check_only!
+    let legit_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.legit","name":"Legit","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"#,
+            r#""plugins":[{{"format":"clap","id":"org.example.synth","version":"1.0.0","name":"Demo Synth"}}],"#,
+            r#""parts":["#,
+            r#"{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{build_listing}","size":1}},"installed":1,"builds":["#,
+            r#"{{"format":"clap","id":"org.example.synth","version":"1.0.0","path":"demo.clap","sha256":"{z}","signatures":[]}}"#,
+            r#"]}}]}}"#,
+        ),
+        plat = plat,
+        build_listing = build_listing,
+        z = z,
+    );
+    let legit_manifest = Manifest::parse(legit_json.as_bytes()).map_err(|e| e.to_string())?;
+    let legit_pkg = Package4 {
+        manifest: legit_manifest,
+        manifest_sha256: "4".repeat(64),
+        signature: None,
+        parts: vec![PartState::Absent],
+    };
+    let legit_res = session.install_parts(&legit_pkg, true, &[], &[], true, true, false, None, &BTreeMap::<String, AppConsent>::new());
+    assert!(legit_res.is_ok(), "expected matching held build part to pass, got {legit_res:?}");
+
+    // Ensure session clears consent after install_archive.
+    let uninstall = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"org.example.pack","withData":true}"#)?;
+    assert!(uninstall.member("result").is_some(), "uninstall failed: {uninstall:?}");
+    let after_reinstall = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{olib_q},"asLibrary":true}}"#))?;
+    assert_eq!(err_reason(&after_reinstall)?, "permissions", "consent must not leak across calls");
+    Ok(())
+}
+
+#[test]
+fn packages_list_and_job_lifecycle() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("pkg-list")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+
+    // Unknown job -> -32602.
+    let miss = call(&mut rpc, &mut session, "packages.job", r#"{"job":42}"#)?;
+    assert_eq!(err_code(&miss)?, "-32602");
+    assert_eq!(err_msg(&miss)?, "no package job 42");
+
+    // Empty source -> starts job 1, fails with C++ message.
+    let start1 = call(&mut rpc, &mut session, "packages.list", r#"{"source":""}"#)?;
+    let job1 = as_u64(start1.member("result").and_then(|r| r.member("job")))?;
+    assert_eq!(job1, 1);
+    let done1 = poll_job(&mut rpc, &mut session, job1)?;
+    assert_eq!(as_str(done1.member("state"))?, "failed");
+    assert_eq!(as_str(done1.member("error"))?, "a repository is a folder holding repository.json, or its https:// address");
+    assert_eq!(as_str(done1.member("reason"))?, "");
+
+    // Missing folder -> starts job 2, fails with "not a repository: no repository.json in ...".
+    let missing_dir = home.path.join("no-such-repo");
+    let start2 = call(&mut rpc, &mut session, "packages.list", &format!(r#"{{"source":{}}}"#, json::quote(&missing_dir.to_string_lossy())))?;
+    let job2 = as_u64(start2.member("result").and_then(|r| r.member("job")))?;
+    assert_eq!(job2, 2);
+    let done2 = poll_job(&mut rpc, &mut session, job2)?;
+    assert_eq!(as_str(done2.member("state"))?, "failed");
+    assert!(as_str(done2.member("error"))?.starts_with("not a repository: no repository.json in "));
+
+    // Previous job ID 1 is now gone.
+    let old = call(&mut rpc, &mut session, "packages.job", r#"{"job":1}"#)?;
+    assert_eq!(err_code(&old)?, "-32602");
+    assert_eq!(err_msg(&old)?, "no package job 1");
+    Ok(())
+}
+
+/// Wrap `data` in a minimal valid gzip stream (RFC 1952 + stored DEFLATE blocks) using
+/// `oscairn_package::zip::Crc32`.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff];
+    let mut offset = 0usize;
+    loop {
+        let remaining = data.len().saturating_sub(offset);
+        let chunk_len = remaining.min(65535);
+        let is_final = offset + chunk_len >= data.len();
+        out.push(if is_final { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(&(!len_u16).to_le_bytes());
+        if let Some(slice) = data.get(offset..offset + chunk_len) {
+            out.extend_from_slice(slice);
+        }
+        offset += chunk_len;
+        if is_final {
+            break;
+        }
+    }
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn put_blob(repo: &Path, bytes: &[u8]) -> Result<(String, u64), String> {
+    let sha = oscairn_package::sha256(bytes);
+    let prefix = sha.get(..2).ok_or("short sha256")?;
+    write_file(&repo.join("blobs").join(prefix).join(&sha), bytes)?;
+    Ok((sha, bytes.len() as u64))
+}
+
+struct PublishedPkg {
+    id: String,
+    name: String,
+    version: String,
+    publisher_key_id: String,
+    manifest_sha: String,
+    manifest_size: u64,
+    sig_sha: String,
+    sig_size: u64,
+    parts_json: String,
+}
+
+fn publish_olib_to_repo(repo: &Path, olib: &Path, pkg_key: &Key) -> Result<PublishedPkg, String> {
+    let container = oscairn_package::container::Container::open(olib).map_err(|e| e.to_string())?;
+    let (manifest, _) = oscairn_package::read::read_manifest(&container).map_err(|e| e.to_string())?;
+    let manifest_bytes = container.manifest().to_vec();
+    let sig_bytes = container.signature().ok_or("unsigned olib")?.to_vec();
+    let (manifest_sha, manifest_size) = put_blob(repo, &manifest_bytes)?;
+    let (sig_sha, sig_size) = put_blob(repo, &sig_bytes)?;
+    for (sha, size) in container.zip_blobs() {
+        let bytes = container.blob_bytes(&sha, size).map_err(|e| e.to_string())?;
+        let _ = put_blob(repo, &bytes)?;
+    }
+    let parts: Vec<String> = manifest
+        .parts
+        .iter()
+        .map(|q| {
+            let role = if q.optional { "optional" } else { "required" };
+            format!(
+                r#"{{"kind":{},"role":{},"id":{},"version":{},"items":{},"size":{},"installed":{}}}"#,
+                json::quote(q.kind.name()),
+                json::quote(role),
+                json::quote(&q.id),
+                json::quote(&q.version),
+                q.items.len(),
+                q.listing_size,
+                q.installed,
+            )
+        })
+        .collect();
+    Ok(PublishedPkg {
+        id: manifest.id,
+        name: manifest.name,
+        version: manifest.release,
+        publisher_key_id: key_id(&pkg_key.public_key()),
+        manifest_sha,
+        manifest_size,
+        sig_sha,
+        sig_size,
+        parts_json: format!("[{}]", parts.join(",")),
+    })
+}
+
+fn write_repo_index(repo: &Path, root_key: &Key, index_key: &Key, serial: u64, pkgs: &[PublishedPkg]) -> Result<(), String> {
+    let rev_bytes = br#"{"format":"oscairn.repository-revocations","version":1,"keys":[],"versions":[],"builds":[]}"#;
+    let rev_sha = oscairn_package::sha256(rev_bytes);
+    write_file(&repo.join("revocations").join(format!("{rev_sha}.json")), rev_bytes)?;
+
+    let pkg_entries: Vec<String> = pkgs
+        .iter()
+        .map(|p| {
+            format!(
+                concat!(
+                    r#"{{"id":{id},"name":{name},"summary":"Test","license":"MIT","tags":[],"#,
+                    r#""publisher":{{"id":"org.example","name":"Example","key":{pk}}},"#,
+                    r#""versions":[{{"version":{ver},"channel":"stable","yanked":"","requires":{{}},"#,
+                    r#""manifest":{{"sha256":{msha},"size":{msz}}},"#,
+                    r#""signature":{{"sha256":{ssha},"size":{ssz}}},"#,
+                    r#""parts":{parts},"types":{{}},"platforms":{{}},"common":{{"size":0,"installed":0}},"noExport":true}}]}}"#,
+                ),
+                id = json::quote(&p.id),
+                name = json::quote(&p.name),
+                pk = json::quote(&p.publisher_key_id),
+                ver = json::quote(&p.version),
+                msha = json::quote(&p.manifest_sha),
+                msz = p.manifest_size,
+                ssha = json::quote(&p.sig_sha),
+                ssz = p.sig_size,
+                parts = p.parts_json,
+            )
+        })
+        .collect();
+    let index_json = format!(
+        r#"{{"format":"oscairn.repository-index","version":2,"repository":"org.example.repo","serial":{serial},"packages":[{}]}}"#,
+        pkg_entries.join(",")
+    );
+    let index_gz = gzip_stored(index_json.as_bytes());
+    let index_sha = oscairn_package::sha256(&index_gz);
+    write_file(&repo.join("index").join(format!("{index_sha}.json.gz")), &index_gz)?;
+
+    let delegation = root_key.sign(&index_message(format!("{}\n", index_key.public_key()).as_bytes()));
+    let root_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.repository","version":1,"repository":"org.example.repo","name":"Test Repo","serial":{serial},"#,
+            r#""rootKey":"{rk}","indexKey":{{"key":"{ik}","signature":"{dsig}"}},"#,
+            r#""index":{{"path":"index/{isha}.json.gz","sha256":"{isha}","size":{isz}}},"#,
+            r#""revocations":{{"path":"revocations/{rsha}.json","sha256":"{rsha}","size":{rsz}}}}}"#,
+        ),
+        serial = serial,
+        rk = root_key.public_key(),
+        ik = index_key.public_key(),
+        dsig = delegation.signature,
+        isha = index_sha,
+        isz = index_gz.len(),
+        rsha = rev_sha,
+        rsz = rev_bytes.len(),
+    );
+    let root_bytes = root_json.as_bytes();
+    write_file(&repo.join("repository.json"), root_bytes)?;
+    let root_sig = index_key.sign(&index_message(root_bytes));
+    let sig_json = format!(r#"[{{"key":"{}","signature":"{}"}}]"#, root_sig.key, root_sig.signature);
+    write_file(&repo.join("repository.sig"), sig_json.as_bytes())?;
+    Ok(())
+}
+
+#[test]
+fn packages_install_and_add_part_local_repo() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("repo-install")?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let plat = platform();
+
+    let root_key = Key::from_seed(&[10u8; 32]);
+    let index_key = Key::from_seed(&[11u8; 32]);
+    let pkg_key = Key::from_seed(&[12u8; 32]);
+    let plugin_key = Key::from_seed(&[13u8; 32]);
+    let app_key = Key::from_seed(&[14u8; 32]);
+
+    // Build dependency library package: org.example.dep 1.0.0.
+    let dep_lib = home.path.join("src-dep-lib");
+    write_file(
+        &dep_lib.join("Sounds/Base/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"dep-s1","name":"Base"}}"#,
+    )?;
+    let z = "a".repeat(64);
+    let dep_manifest_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.dep","name":"Dep Pack","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"plugins":[],"#,
+            r#""parts":[{{"kind":"library","role":"required","id":"org.example.dep","version":"1.0.0","name":"Dep Pack","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"dep-s1","name":"Base","path":"Sounds/Base"}}]}}]}}"#,
+        ),
+        z = z,
+    );
+    let dep_manifest = Manifest::parse(dep_manifest_json.as_bytes()).map_err(|e| e.to_string())?;
+    let dep_olib = home.path.join("dep.olib");
+    let _ = oscairn_package::write::write(&dep_olib, &dep_manifest, &[dep_lib], Some(&pkg_key)).map_err(|e| e.to_string())?;
+
+    // Build main package: org.example.main 1.0.0 depending on org.example.dep >= 1.0.0,
+    // with plugin build (+ Layouts/), required app, required library, and optional library.
+    let build_v1 = home.path.join("src-main-build-v1");
+    write_file(&build_v1.join("synth.clap"), b"clap-binary-v1")?;
+    write_file(&build_v1.join("Layouts/panel.json"), br#"{"format":"oscairn.layout","version":1,"v":1}"#)?;
+
+    let app_dir = home.path.join("src-main-app");
+    write_file(
+        &app_dir.join("app.json"),
+        &format!(
+            r#"{{"format":"oscairn.app","version":1,"id":"com.example.mainapp","appVersion":"1.0.0","name":"Main App","entry":"index.html","permissions":["play"],"builds":{{{plat}:"bin/run"}}}}"#,
+            plat = json::quote(&plat),
+        )
+        .into_bytes(),
+    )?;
+    write_file(&app_dir.join("index.html"), b"<h1>main</h1>")?;
+    write_file(&app_dir.join("bin/run"), b"#!/bin/sh\nexit 0\n")?;
+
+    let req_lib = home.path.join("src-main-req");
+    write_file(
+        &req_lib.join("Sounds/Main/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"main-s1","name":"Main"}}"#,
+    )?;
+    let opt_lib = home.path.join("src-main-opt");
+    write_file(
+        &opt_lib.join("Sounds/Extra/sound.json"),
+        br#"{"format":"oscairn.sound","version":1,"info":{"id":"opt-s1","name":"Extra"}}"#,
+    )?;
+
+    let b1_digest = bundle_digest(&build_v1.join("synth.clap")).map_err(|e| e.to_string())?;
+    let b1_sig = plugin_key.sign(&build_message("clap", "org.example.main.synth", "1.0.0", &plat, &b1_digest));
+    let a_digest = bundle_digest(&app_dir).map_err(|e| e.to_string())?;
+    let a_sig = app_key.sign(&app_message("com.example.mainapp", "1.0.0", &plat, &a_digest));
+
+    let main_manifest_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.main","name":"Main Pack","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[{{"id":"org.example.dep","version":"1.0.0"}}]}},"#,
+            r#""plugins":[{{"format":"clap","id":"org.example.main.synth","version":"1.0.0","name":"Main Synth"}}],"#,
+            r#""parts":["#,
+            r#"{{"kind":"build","role":"required","platform":"{plat}","listing":{{"sha256":"{z1}","size":1}},"installed":1,"builds":[{{"format":"clap","id":"org.example.main.synth","version":"1.0.0","path":"synth.clap","sha256":"{bd}","signatures":[{{"key":"{pk}","signature":"{ps}"}}]}}]}},"#,
+            r#"{{"kind":"app","role":"required","id":"com.example.mainapp","version":"1.0.0","name":"Main App","platform":"{plat}","listing":{{"sha256":"{z2}","size":1}},"installed":1,"sha256":"{ad}","signatures":[{{"key":"{ak}","signature":"{asig}"}}]}},"#,
+            r#"{{"kind":"library","role":"required","id":"org.example.main","version":"1.0.0","name":"Main Pack","listing":{{"sha256":"{z3}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"main-s1","name":"Main","path":"Sounds/Main"}}]}},"#,
+            r#"{{"kind":"library","role":"optional","id":"org.example.main.extras","version":"1.0.0","name":"Main Extras","listing":{{"sha256":"{z4}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"opt-s1","name":"Extra","path":"Sounds/Extra"}}]}}"#,
+            r#"]}}"#,
+        ),
+        plat = plat,
+        z1 = "1".repeat(64),
+        z2 = "2".repeat(64),
+        z3 = "3".repeat(64),
+        z4 = "4".repeat(64),
+        bd = b1_digest,
+        pk = b1_sig.key,
+        ps = b1_sig.signature,
+        ad = a_digest,
+        ak = a_sig.key,
+        asig = a_sig.signature,
+    );
+    let main_manifest = Manifest::parse(main_manifest_json.as_bytes()).map_err(|e| e.to_string())?;
+    let main_olib = home.path.join("main.olib");
+    let _ = oscairn_package::write::write(&main_olib, &main_manifest, &[build_v1, app_dir, req_lib, opt_lib], Some(&pkg_key))
+        .map_err(|e| e.to_string())?;
+
+    let repo = home.path.join("repo");
+    let pub_dep = publish_olib_to_repo(&repo, &dep_olib, &pkg_key)?;
+    let pub_main = publish_olib_to_repo(&repo, &main_olib, &pkg_key)?;
+    write_repo_index(&repo, &root_key, &index_key, 1, &[pub_dep, pub_main])?;
+    let repo_q = json::quote(&repo.to_string_lossy());
+
+    // Trust repo root, plugin, and app keys.
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Repo","scope":["repositories"],"revoked":false}}"#, root_key.public_key()))?;
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"Plugin","scope":["plugins"],"revoked":false}}"#, plugin_key.public_key()))?;
+    let _ = call(&mut rpc, &mut session, "trust.set", &format!(r#"{{"key":"{}","name":"App","scope":["apps"],"revoked":false}}"#, app_key.public_key()))?;
+
+    // Plant a different plugin build at the same slot so replace=false refuses and replace=true succeeds.
+    let store_plat = home
+        .path
+        .join("Plugins/clap")
+        .join(plugin_folder_name("org.example.main.synth", "1.0.0"))
+        .join(&plat);
+    write_file(&store_plat.join("synth.clap"), b"older-different-binary")?;
+
+    // Missing app grant fails with #719 reason "permissions" and installs neither dependency nor main.
+    let j1 = as_u64(
+        call(&mut rpc, &mut session, "packages.install", &format!(r#"{{"source":{repo_q},"id":"org.example.main","optional":[],"replace":true}}"#))?
+            .member("result")
+            .and_then(|r| r.member("job")),
+    )?;
+    let r1 = poll_job(&mut rpc, &mut session, j1)?;
+    assert_eq!(as_str(r1.member("state"))?, "failed", "r1={r1:?}");
+    assert_eq!(as_str(r1.member("reason"))?, "permissions");
+    let installed0 = call(&mut rpc, &mut session, "packages.installed", "{}")?;
+    assert_eq!(as_array(installed0.member("result").and_then(|r| r.member("packages")))?.len(), 0);
+
+    let grant = format!(
+        r#"{{"com.example.mainapp":{{"version":"1.0.0","key":"{}","permissions":["play"]}}}}"#,
+        app_key.public_key()
+    );
+
+    // Valid grant + replace=true + optional=[] installs dep + main, preserves Layouts/, replaces synth.clap.
+    let j2 = as_u64(
+        call(
+            &mut rpc,
+            &mut session,
+            "packages.install",
+            &format!(r#"{{"source":{repo_q},"id":"org.example.main","optional":[],"replace":true,"grant":{grant}}}"#),
+        )?
+        .member("result")
+        .and_then(|r| r.member("job")),
+    )?;
+    let r2 = poll_job(&mut rpc, &mut session, j2)?;
+    assert_eq!(as_str(r2.member("state"))?, "done", "r2={r2:?}");
+    let deps = as_array(r2.member("installed").and_then(|i| i.member("dependencies")))?;
+    assert_eq!(deps.len(), 1);
+    assert_eq!(as_str(deps.first().and_then(|d| d.member("id")))?, "org.example.dep");
+    assert_eq!(fs::read(store_plat.join("synth.clap")).map_err(|e| e.to_string())?, b"clap-binary-v1");
+    assert!(store_plat.join("Layouts/panel.json").is_file(), "#753: Layouts/ preserved");
+    assert!(home.path.join("Libraries/org.example.dep").is_dir());
+    assert!(home.path.join("Libraries/org.example.main").is_dir());
+    assert!(!home.path.join("Libraries/org.example.main.extras").exists());
+
+    // #718: remove the installed app folder so addPart must reinstall the app anew.
+    let installed_app = home.path.join("Apps/com.example.mainapp@1.0.0");
+    make_writable_recursive(&installed_app);
+    fs::remove_dir_all(&installed_app).map_err(|e| e.to_string())?;
+
+    // Without grant -> addPart fails with reason "permissions".
+    let j3 = as_u64(
+        call(&mut rpc, &mut session, "packages.addPart", r#"{"id":"org.example.main","part":"org.example.main.extras"}"#)?
+            .member("result")
+            .and_then(|r| r.member("job")),
+    )?;
+    let r3 = poll_job(&mut rpc, &mut session, j3)?;
+    assert_eq!(as_str(r3.member("state"))?, "failed", "r3={r3:?}");
+    assert_eq!(as_str(r3.member("reason"))?, "permissions");
+
+    // App connection with system (8) + grant -> -32008 refused.
+    let mut app_rpc = JsonRpc::new();
+    app_rpc.restrict(8);
+    let refused = call(
+        &mut app_rpc,
+        &mut session,
+        "packages.addPart",
+        &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#),
+    )?;
+    assert_eq!(err_code(&refused)?, "-32008");
+    assert_eq!(
+        err_msg(&refused)?,
+        "packages.addPart takes no grant from an app: only the person confirms what an app may do"
+    );
+
+    // Trusted client with grant -> addPart reinstalls the app and adds the optional library part.
+    let j4 = as_u64(
+        call(
+            &mut rpc,
+            &mut session,
+            "packages.addPart",
+            &format!(r#"{{"id":"org.example.main","part":"org.example.main.extras","grant":{grant}}}"#),
+        )?
+        .member("result")
+        .and_then(|r| r.member("job")),
+    )?;
+    let r4 = poll_job(&mut rpc, &mut session, j4)?;
+    assert_eq!(as_str(r4.member("state"))?, "done", "r4={r4:?}");
+    assert!(installed_app.join("installed.json").is_file());
+    assert!(home.path.join("Libraries/org.example.main.extras").is_dir());
+
+    // File-installed package -> addPart refuses with exact C++ message.
+    let file_pkg_key = Key::from_seed(&[15u8; 32]);
+    let file_manifest_json = format!(
+        concat!(
+            r#"{{"format":"oscairn.package","version":4,"id":"org.example.fileonly","name":"File Only","release":"1.0.0","license":"MIT","#,
+            r#""dependencies":{{"packages":[]}},"plugins":[],"#,
+            r#""parts":[{{"kind":"library","role":"required","id":"org.example.fileonly","version":"1.0.0","name":"File Only","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"sound","id":"f-s1","name":"F","path":"Sounds/F"}}]}}]}}"#,
+        ),
+        z = "b".repeat(64),
+    );
+    let file_src = home.path.join("src-fileonly");
+    write_file(&file_src.join("Sounds/F/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"f-s1","name":"F"}}"#)?;
+    let file_olib = home.path.join("fileonly.olib");
+    let _ = oscairn_package::write::write(
+        &file_olib,
+        &Manifest::parse(file_manifest_json.as_bytes()).map_err(|e| e.to_string())?,
+        &[file_src],
+        Some(&file_pkg_key),
+    )
+    .map_err(|e| e.to_string())?;
+    let fi = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&file_olib.to_string_lossy())))?;
+    assert!(fi.member("result").is_some(), "fi={fi:?}");
+    let ap_file = call(&mut rpc, &mut session, "packages.addPart", r#"{"id":"org.example.fileonly","part":"opt"}"#)?;
+    assert_eq!(err_code(&ap_file)?, "-32602");
+    assert_eq!(
+        err_msg(&ap_file)?,
+        "org.example.fileonly was installed from a file: install that file again with opt chosen"
+    );
+    Ok(())
+}

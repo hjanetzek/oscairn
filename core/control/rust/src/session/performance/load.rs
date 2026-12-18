@@ -14,11 +14,12 @@
 //! or in a scene) is refused, never opened with it lost. Each comes with its section.
 
 use super::super::assignments::{press_control, valid_physical_control};
-use super::super::{functions_from, pedals_from, DeviceRule, InputKind, NoteZone, PartInput, DEVICE_MATCHES, DEVICE_RULE_KINDS};
+use super::super::{functions_from, pedals_from, DeviceRule, InputKind, Lane, NoteZone, PartInput, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS};
 use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
+use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
@@ -281,6 +282,106 @@ fn input_from(v: &Value) -> Result<PartInput, String> {
         input.functions = functions_from(&classes).map_err(bad)?;
     }
     Ok(input)
+}
+
+/// read's chain: node keys and {"split":id} entries, every node and split once in the part.
+fn read_chain(
+    list: &Value,
+    node_of: &impl Fn(&Value) -> Result<u32, String>,
+    part_nodes: &mut BTreeSet<u32>,
+    seen: &mut BTreeSet<u32>,
+) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for n in array(list, 256)? {
+        let id = if matches!(n, Value::Object(_)) {
+            fields(n, &["split"])?;
+            let s = integer(field(n, "split")?, u32::MAX)?;
+            if s == 0 || s >= crate::session::SPLIT_MARK {
+                return Err(bad("invalid split entry"));
+            }
+            crate::session::SPLIT_MARK | s
+        } else {
+            let id = node_of(n)?;
+            if id == GRAPH_INPUT || id == GRAPH_OUTPUT {
+                return Err(bad("invalid part chain"));
+            }
+            if !part_nodes.insert(id) {
+                return Err(bad("a node appears in two parts"));
+            }
+            id
+        };
+        if !seen.insert(id) {
+            return Err(bad("a node or split appears twice in a part"));
+        }
+        out.push(id);
+    }
+    Ok(out)
+}
+/// read's own: a split's Split and Join nodes, by key, for the kinds that have them.
+#[allow(clippy::too_many_arguments)]
+fn read_split_node(
+    sp: &Value,
+    name: &str,
+    plugin: Option<&str>,
+    needed: bool,
+    next: &Graph,
+    node_of: &impl Fn(&Value) -> Result<u32, String>,
+    seen: &mut BTreeSet<u32>,
+    part_nodes: &mut BTreeSet<u32>,
+) -> Result<u32, String> {
+    let v = field(sp, name)?;
+    if matches!(v, Value::Null) {
+        if needed {
+            return Err(bad("a split is missing its nodes"));
+        }
+        return Ok(0);
+    }
+    let id = node_of(v)?;
+    let wrong = !needed
+        || id == GRAPH_INPUT
+        || id == GRAPH_OUTPUT
+        || !seen.insert(id)
+        || !part_nodes.insert(id)
+        || match plugin {
+            Some(p) => next.node(id).is_none_or(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned()) != p),
+            None => next.node(id).is_none_or(|n| n.host.ports(false, |ports| ports.len()) < 2),
+        };
+    if wrong {
+        return Err(bad("invalid split node"));
+    }
+    Ok(id)
+}
+/// checkPorts: a ports split's lanes each name a different audio output port of its plugin.
+fn check_ports_split(splitter: u32, lanes: &[Lane], next: &Graph) -> Result<(), String> {
+    let outputs = next.node(splitter).map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default();
+    let mut used = BTreeSet::new();
+    for l in lanes {
+        if !used.insert(l.port) || !outputs.contains(&l.port) {
+            return Err(bad("a ports split's lane on an unknown or repeated port"));
+        }
+    }
+    Ok(())
+}
+/// read's reach: each split is reached once from the part's own chain.
+fn reach_splits(chain: &[u32], splits: &[Split], reached: &mut BTreeSet<u32>) -> Result<(), String> {
+    for &e in chain {
+        if e & crate::session::SPLIT_MARK != 0 {
+            let Some(split) = splits.iter().find(|s| s.id == (e & !crate::session::SPLIT_MARK)) else {
+                return Err(bad("unknown or repeated split entry"));
+            };
+            if !reached.insert(split.id) {
+                return Err(bad("unknown or repeated split entry"));
+            }
+            for l in &split.lanes {
+                reach_splits(&l.chain, splits, reached)?;
+            }
+        }
+    }
+    Ok(())
+}
+/// busOf: a part that is a bus of this Performance.
+fn bus_of(parts: &[Part], id: u32) -> Result<&Part, String> {
+    parts.iter().find(|p| p.id == id && p.input.kind == InputKind::Bus).ok_or_else(|| bad("unknown bus"))
 }
 /// read's checks of the controls' targets, linear in them: a loop ("controls loop"), else a lane's control with a table
 /// curve at or below it.
@@ -1149,10 +1250,8 @@ impl Session {
             if id == 0 || !part_ids.insert(id) {
                 return Err(bad("invalid or duplicate part"));
             }
-            for (section, what) in [("splits", "a split"), ("bus", "a bus"), ("sends", "a send"), ("from", "a part's Sound")] {
-                if !empty(p.member(section)) {
-                    return Err(unheld(what));
-                }
+            if !empty(p.member("from")) {
+                return Err(unheld("a part's Sound"));
             }
             if json::parse(br#"{"devices":[],"channel":0}"#).as_ref() != p.member("midiOut") {
                 return Err(unheld("a part's MIDI out"));
@@ -1162,40 +1261,155 @@ impl Session {
                 Value::Null => None,
                 k => Some(key_from(k)?),
             };
-            let mut chain = Vec::new();
-            for n in array(field(p, "chain")?, 256)? {
-                if matches!(n, Value::Object(_)) {
-                    return Err(unheld("a split"));
+            let mut seen = BTreeSet::new();
+            let chain = read_chain(field(p, "chain")?, &node_of, &mut part_nodes, &mut seen)?;
+            let mut splits: Vec<Split> = Vec::new();
+            for sp in array(field(p, "splits")?, 256)? {
+                fields(sp, &["id", "kind", "splitter", "joiner", "lanes"])?;
+                let sid = integer(field(sp, "id")?, u32::MAX)?;
+                if sid == 0 || sid >= crate::session::SPLIT_MARK {
+                    return Err(bad("invalid split"));
                 }
-                let id = node_of(n)?;
-                if id == GRAPH_INPUT || id == GRAPH_OUTPUT {
-                    return Err(bad("invalid part chain"));
+                let kind = SplitKind::named(text(Some(field(sp, "kind")?))?).ok_or_else(|| bad("invalid split kind"))?;
+                let joins = matches!(kind, SplitKind::LeftRight | SplitKind::MidSide);
+                let splitter = read_split_node(
+                    sp,
+                    "splitter",
+                    if kind == SplitKind::Ports { None } else { Some(crate::session::parts::SPLIT_PLUGIN) },
+                    kind != SplitKind::Copy,
+                    &next,
+                    &node_of,
+                    &mut seen,
+                    &mut part_nodes,
+                )?;
+                let joiner = read_split_node(
+                    sp,
+                    "joiner",
+                    Some(crate::session::parts::JOIN_PLUGIN),
+                    joins,
+                    &next,
+                    &node_of,
+                    &mut seen,
+                    &mut part_nodes,
+                )?;
+                let mut lanes = Vec::new();
+                for l in array(field(sp, "lanes")?, 16)? {
+                    fields(l, &["chain", "zones", "level", "pan", "mute", "solo", "port"])?;
+                    let lchain = read_chain(field(l, "chain")?, &node_of, &mut part_nodes, &mut seen)?;
+                    let zones = zones_from(field(l, "zones")?)?;
+                    let has_port = l.member("port").is_some();
+                    if has_port != (kind == SplitKind::Ports) {
+                        return Err(bad("a ports split's lanes, and only they, name a port"));
+                    }
+                    let port = if has_port { integer(field(l, "port")?, u32::MAX)? } else { 0 };
+                    let (level, pan) = (number(field(l, "level")?)?, number(field(l, "pan")?)?);
+                    let mute = boolean(field(l, "mute")?)?;
+                    let solo = boolean(field(l, "solo")?)?;
+                    if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
+                        return Err(bad("invalid lane level or pan"));
+                    }
+                    lanes.push(Lane { chain: lchain, zones, port, level, pan, mute, solo });
                 }
-                if !part_nodes.insert(id) {
-                    return Err(bad("a node appears in two parts"));
+                if lanes.is_empty() || splits.iter().any(|s| s.id == sid) {
+                    return Err(bad("invalid or duplicate split"));
                 }
-                if chain.contains(&id) {
-                    return Err(bad("a node or split appears twice in a part"));
+                if (joins && lanes.len() != 2) || (kind == SplitKind::Bands && !(2..=4).contains(&lanes.len())) {
+                    return Err(bad("wrong number of lanes for the split's kind"));
                 }
-                chain.push(id);
+                if kind == SplitKind::Ports {
+                    check_ports_split(splitter, &lanes, &next)?;
+                }
+                splits.push(Split { id: sid, kind, splitter, joiner, lanes });
             }
-            let (level, pan) = (number(field(p, "level")?)?, number(field(p, "pan")?)?);
+            let mut reached = BTreeSet::new();
+            reach_splits(&chain, &splits, &mut reached)?;
+            if reached.len() != splits.len() {
+                return Err(bad("a split is not in the part's chain"));
+            }
+            let bus = integer(field(p, "bus")?, u32::MAX)?;
+            let level = number(field(p, "level")?)?;
+            let mute = boolean(field(p, "mute")?)?;
+            let solo = boolean(field(p, "solo")?)?;
+            let pan = number(field(p, "pan")?)?;
             if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
                 return Err(bad("invalid part level or pan"));
+            }
+            let mut sends = Vec::new();
+            for s in array(field(p, "sends")?, 256)? {
+                fields(s, &["bus", "level"])?;
+                let send = Send { bus: integer(field(s, "bus")?, u32::MAX)?, level: number(field(s, "level")?)? };
+                if send.level < 0.0 {
+                    return Err(bad("invalid send level"));
+                }
+                sends.push(send);
             }
             parts.push(Part {
                 id,
                 name: text(p.member("name"))?.to_owned(),
                 input,
                 chain,
+                splits,
                 output: integer(field(p, "output")?, u32::MAX)?,
+                bus,
                 level,
                 pan,
-                mute: boolean(field(p, "mute")?)?,
-                solo: boolean(field(p, "solo")?)?,
+                mute,
+                solo,
+                sends,
                 key,
             });
             next_part = next_part.max(id + 1);
+        }
+        for p in &parts {
+            if p.bus != 0 {
+                bus_of(&parts, p.bus)?;
+            }
+            for s in &p.sends {
+                bus_of(&parts, s.bus)?;
+            }
+        }
+        {
+            let mut into: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for p in &parts {
+                let below = into.entry(p.id).or_default();
+                if p.bus != 0 {
+                    below.push(p.bus);
+                }
+                for s in &p.sends {
+                    below.push(s.bus);
+                }
+            }
+            let mut state: BTreeMap<u32, u8> = BTreeMap::new();
+            let mut path: Vec<(u32, usize)> = Vec::new();
+            for &root in into.keys() {
+                if state.get(&root).copied().unwrap_or(0) != 0 {
+                    continue;
+                }
+                state.insert(root, 1);
+                path.push((root, 0));
+                while let Some(&mut (at, ref mut k)) = path.last_mut() {
+                    let below = into.get(&at).map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(&j) = below.get(*k) {
+                        *k += 1;
+                        if state.get(&j).copied().unwrap_or(0) == 1 {
+                            return Err(bad("a bus loops into itself"));
+                        }
+                        if state.get(&j).copied().unwrap_or(0) == 0 {
+                            state.insert(j, 1);
+                            path.push((j, 0));
+                        }
+                        continue;
+                    }
+                    state.insert(at, 2);
+                    path.pop();
+                }
+            }
+            if bus_ways(&parts) > BUS_VISITS {
+                return Err(bad("a bus reaches other buses by more than 256 ways"));
+            }
+            if split_paths(&parts, &disabled, &off_modes) > SPLIT_VISITS {
+                return Err(bad("a part's splits make more than 4096 paths"));
+            }
         }
         for c in array(field(d, "wires")?, MAX_AUDIO_CONNECTIONS)? {
             let (kind, owner) = (text(c.member("kind"))?, text(c.member("owner"))?);
@@ -1239,12 +1453,15 @@ impl Session {
             }
             w.enabled = boolean(field(c, "enabled")?)?;
             (w.send, w.split, w.lane) = (integer(field(c, "send")?, u32::MAX)?, integer(field(c, "split")?, u32::MAX)?, integer(field(c, "lane")?, u32::MAX)?);
-            if w.split != 0 || w.send != 0 {
-                return Err(unheld(if w.split != 0 { "a split" } else { "a send" }));
+            if w.split != 0 && w.owner != WireOwner::Part {
+                return Err(bad("only a part's wire joins a lane"));
             }
             w.fader = boolean(field(c, "fader")?)?;
             if w.fader && w.owner != WireOwner::Part {
                 return Err(bad("only a part's wire carries its fader"));
+            }
+            if w.send != 0 && (w.owner != WireOwner::Part || !parts.iter().any(|p| p.id == w.send)) {
+                return Err(bad("a send wire of an unknown bus"));
             }
             wires.push(w);
         }
@@ -1513,8 +1730,16 @@ impl Session {
                         fields(t, &with(&["part", "bus"]))?;
                         target.kind = TargetKind::SendLevel;
                         (target.part, target.bus) = (integer(field(t, "part")?, u32::MAX)?, integer(field(t, "bus")?, u32::MAX)?);
-                        // shortcut: no sends yet (a part with one is refused above), so no part has the send.
-                        return Err(bad("control target of an unknown send"));
+                        let send_exists = parts
+                            .iter()
+                            .find(|p| p.id == target.part)
+                            .is_some_and(|p| p.sends.iter().any(|s| s.bus == target.bus));
+                        if !send_exists {
+                            return Err(bad("control target of an unknown send"));
+                        }
+                        if mc.part != 0 && mc.part != target.part {
+                            return Err(bad("a part's control targets only its own sends"));
+                        }
                     }
                     "control" => {
                         fields(t, &with(&["control"]))?;
@@ -2147,8 +2372,8 @@ mod tests {
         let a = session.add("synth", &synth, "")?;
         let b = session.add("echo", &effect, "")?;
         let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
-        session.insert_into_part(part, 0, a, 0)?;
-        session.insert_into_part(part, 1, b, 0)?;
+        session.insert_into_part(part, 0, a, Default::default())?;
+        session.insert_into_part(part, 1, b, Default::default())?;
         session.commit()?;
         session.note(true, 60, 0.8, 0)?;
         render(&mut session, 8)?;
@@ -2180,7 +2405,7 @@ mod tests {
         session.set_controllers(vec![wheels], Vec::new())?;
         let a = session.add("synth", &synth, "")?;
         let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
-        session.insert_into_part(part, 0, a, 0)?;
+        session.insert_into_part(part, 0, a, Default::default())?;
         let control = session.add_macro("Tone", part)?;
         session.commit()?;
         let target = super::super::super::Assignment { kind: AssignmentKind::Control, id: control, ..Default::default() };
@@ -2291,5 +2516,19 @@ mod tests {
             };
             assert_eq!(held, 1, "{what}");
         }
+    }
+
+    // read's reach: a split that the part's own chain does not reach is refused, not opened without it.
+    #[test]
+    fn load_refuses_a_split_outside_the_part_chain() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let part = r#"{"id":1,"name":"P","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[],"splits":[{"id":1,"kind":"copy","splitter":null,"joiner":null,"lanes":[{"chain":[],"zones":[],"level":1,"pan":0,"mute":false,"solo":false},{"chain":[],"zones":[],"level":1,"pan":0,"mute":false,"solo":false}]}],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}"#;
+        let doc = EMPTY
+            .replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads())
+            .replace(r#""parts":[]"#, &format!("\"parts\":[{part}]"));
+        std::fs::write(folder.path.join("performance.json"), doc).unwrap();
+        let mut session = Session::new(48000.0, 256).unwrap();
+        let err = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+        assert_eq!(err, "Performance: a split is not in the part's chain");
     }
 }

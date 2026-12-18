@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! library.install, packages.list, packages.install, packages.addPart and packages.job,
+//! matching core/control/src/json_rpc.cpp.
+
+use super::packages_read::{parts_json, withdrawn_json};
+use super::packages_uninstall::signer_json;
+use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result, PERMISSION_NAMES};
+use crate::json::{quote, Value};
+use crate::session::{AppConsent, InstallError, PackageJobError, Session, Signer};
+use std::collections::BTreeMap;
+
+fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
+    let Some(o) = v.member("optional") else { return Ok(None) };
+    let mut out = Vec::new();
+    for t in array(Some(o), 4096, 0)? {
+        out.push(string(Some(t))?.to_owned());
+    }
+    Ok(Some(out))
+}
+
+fn code_json(list: &[Signer]) -> String {
+    let out: Vec<String> = list.iter().map(signer_json).collect();
+    join(&out)
+}
+
+/// `grantOf` (`json_rpc.cpp`): what the person confirmed in the install prompt, by app ID:
+/// `{version, key, permissions}`.
+pub(super) fn grant_of(p: &Value) -> Result<BTreeMap<String, AppConsent>> {
+    let mut out = BTreeMap::new();
+    let Some(g) = p.member("grant") else { return Ok(out) };
+    let Value::Object(entries) = g else {
+        return Err(invalid("grant is an object of {version, key, permissions} by app ID"));
+    };
+    if entries.len() > 64 {
+        return Err(invalid("grant names at most 64 apps"));
+    }
+    for (app_id, value) in entries {
+        fields(value, &["version", "key", "permissions"])?;
+        let version = string(value.member("version"))?.to_owned();
+        let key = string(value.member("key"))?.to_owned();
+        let mut permissions = Vec::new();
+        for x in array(value.member("permissions"), 16, 0)? {
+            let name = string(Some(x))?;
+            if !PERMISSION_NAMES.contains(&name) {
+                return Err(Failure::new(-32602, format!("grant names an unknown permission: {name}")));
+            }
+            permissions.push(name.to_owned());
+        }
+        out.insert(app_id.clone(), AppConsent { version, key, permissions });
+    }
+    Ok(out)
+}
+
+pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant"])?;
+    let file = string(p.member("file"))?;
+    let mut chosen = Vec::new();
+    if let Some(items) = p.member("items") {
+        for t in array(Some(items), 65536, 0)? {
+            chosen.push(string(Some(t))?.to_owned());
+        }
+    }
+    let grant = grant_of(p)?;
+    let as_library = p.member("asLibrary").is_some() && boolean(p.member("asLibrary"))?;
+    let accept_unsigned = p.member("acceptUnsignedCode").is_some() && boolean(p.member("acceptUnsignedCode"))?;
+    let optional = optional_of(p)?;
+    session.confirm_apps(grant);
+    let result = session.install_archive(file, as_library, &chosen, accept_unsigned, optional.as_deref());
+    session.confirm_apps(BTreeMap::new());
+    match result {
+        Ok(r) => {
+            let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
+            Ok(format!(
+                r#"{{"added":{},"skipped":{},"notes":{},"code":{}}}"#,
+                r.added,
+                r.skipped,
+                join(&notes),
+                code_json(&r.code)
+            ))
+        }
+        Err(InstallError::CodeRefused(e)) => Err(Failure::with_data(
+            -32005,
+            e.message,
+            format!(r#"{{"reason":{},"code":{}}}"#, quote(&e.reason), code_json(&e.code)),
+        )),
+        Err(InstallError::Invalid(m)) => Err(Failure::new(-32602, m)),
+        Err(InstallError::Failed(m)) => Err(Failure::new(-32005, m)),
+    }
+}
+
+fn map_job_result(result: std::result::Result<u64, PackageJobError>) -> Result<String> {
+    match result {
+        Ok(job) => Ok(format!(r#"{{"job":{job}}}"#)),
+        Err(PackageJobError::Invalid(m)) => Err(Failure::new(-32602, m)),
+        Err(PackageJobError::Busy(m)) => Err(Failure::with_data(-32007, m, r#"{"reason":"busy"}"#)),
+        Err(PackageJobError::Failed(m)) => Err(Failure::new(-32005, m)),
+    }
+}
+
+pub(super) fn packages_list(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["source"])?;
+    let source = string(p.member("source"))?;
+    session.confirm_apps(BTreeMap::new());
+    let result = session.list_repository(source);
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
+}
+
+pub(super) fn packages_install(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["source", "id", "version", "acceptUnsignedCode", "replace", "optional", "grant"])?;
+    let source = string(p.member("source"))?;
+    let grant = grant_of(p)?;
+    let id = string(p.member("id"))?;
+    let version = match p.member("version") {
+        Some(v) => string(Some(v))?,
+        None => "",
+    };
+    let accept_unsigned = p.member("acceptUnsignedCode").is_some() && boolean(p.member("acceptUnsignedCode"))?;
+    let replace = p.member("replace").is_some() && boolean(p.member("replace"))?;
+    let optional = optional_of(p)?;
+    session.confirm_apps(grant);
+    let result = session.install_from_repository(source, id, version, accept_unsigned, replace, optional.as_deref());
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
+}
+
+pub(super) fn packages_add_part(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["id", "part", "grant"])?;
+    let id = string(p.member("id"))?;
+    let part = string(p.member("part"))?;
+    let grant = grant_of(p)?;
+    session.confirm_apps(grant);
+    let result = session.add_package_part(id, part);
+    session.confirm_apps(BTreeMap::new());
+    map_job_result(result)
+}
+
+pub(super) fn packages_job(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["job"])?;
+    let id = u64::from(integer(p.member("job"), u32::MAX)?);
+    let j = session.package_job(id).map_err(|m| Failure::new(-32602, m))?;
+    let packages: Vec<String> = j
+        .packages
+        .iter()
+        .map(|x| {
+            let tags: Vec<String> = x.tags.iter().map(|t| quote(t)).collect();
+            let versions: Vec<String> = x
+                .versions
+                .iter()
+                .map(|v| {
+                    let types: Vec<String> = v.types.iter().map(|(kind, n)| format!("{}:{n}", quote(kind))).collect();
+                    let needs: Vec<String> = v
+                        .dependencies
+                        .iter()
+                        .map(|(id, least)| format!(r#"{{"id":{},"version":{}}}"#, quote(id), quote(least)))
+                        .collect();
+                    let exports: Vec<String> = v
+                        .exports
+                        .iter()
+                        .map(|(platform, address)| format!(r#"{{"platform":{},"address":{}}}"#, quote(platform), quote(address)))
+                        .collect();
+                    let parts = if v.parts.is_empty() { String::new() } else { format!(r#","parts":{}"#, parts_json(&v.parts)) };
+                    format!(
+                        r#"{{"version":{},"channel":{},"yanked":{},"incompatible":{},"sha256":{},"size":{},"installed":{},"types":{{{}}},"dependencies":{},"withdrawn":{},"exports":{}{parts}}}"#,
+                        quote(&v.version),
+                        quote(&v.channel),
+                        quote(&v.yanked),
+                        quote(&v.incompatible),
+                        quote(&v.sha256),
+                        v.size,
+                        v.installed,
+                        types.join(","),
+                        join(&needs),
+                        withdrawn_json(&v.withdrawn),
+                        join(&exports),
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"id":{},"name":{},"summary":{},"license":{},"publisher":{},"publisherKey":{},"tags":{},"versions":{}}}"#,
+                quote(&x.id),
+                quote(&x.name),
+                quote(&x.summary),
+                quote(&x.license),
+                quote(&x.publisher),
+                quote(&x.publisher_key),
+                join(&tags),
+                join(&versions),
+            )
+        })
+        .collect();
+    let notes: Vec<String> = j.installed.notes.iter().map(|n| quote(n)).collect();
+    let dependencies: Vec<String> = j
+        .installed
+        .dependencies
+        .iter()
+        .map(|(id, version)| format!(r#"{{"id":{},"version":{}}}"#, quote(id), quote(version)))
+        .collect();
+    Ok(format!(
+        r#"{{"job":{},"state":{},"error":{},"reason":{},"repository":{},"name":{},"claimedName":{},"rootKey":{},"serial":{},"packages":{},"package":{},"version":{},"installed":{{"added":{},"skipped":{},"notes":{},"code":{},"dependencies":{}}}}}"#,
+        j.id,
+        quote(&j.state),
+        quote(&j.error),
+        quote(&j.reason),
+        quote(&j.repository),
+        quote(&j.name),
+        quote(&j.claimed_name),
+        quote(&j.root_key),
+        j.serial,
+        join(&packages),
+        quote(&j.package),
+        quote(&j.version),
+        j.installed.added,
+        j.installed.skipped,
+        join(&notes),
+        code_json(&j.installed.code),
+        join(&dependencies),
+    ))
+}

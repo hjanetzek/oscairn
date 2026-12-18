@@ -130,7 +130,7 @@ pub(super) fn open_library() -> Result<Library, String> {
 }
 
 /// `state_files::read`: a regular file read up to `limit` bytes.
-fn read_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(file).map_err(|_| format!("cannot read {}", file.display()))?;
     if !meta.is_file() {
         return Err(format!("cannot read {}", file.display()));
@@ -226,7 +226,7 @@ pub(super) fn stored_builds(format: &str, id: &str, version: &str) -> Result<BTr
     Ok(out)
 }
 
-fn stored_plugin(format: &str, id: &str, version: &str) -> Result<Option<PathBuf>, String> {
+pub(super) fn stored_plugin(format: &str, id: &str, version: &str) -> Result<Option<PathBuf>, String> {
     let mut builds = stored_builds(format, id, version)?;
     Ok(builds.remove(&platform()))
 }
@@ -297,7 +297,7 @@ fn app_record_status(id: &str, version: &str) -> String {
     parse().unwrap_or_default()
 }
 
-fn same_version(a: &str, b: &str) -> bool {
+pub(super) fn same_version(a: &str, b: &str) -> bool {
     !repository::older(a, b) && !repository::older(b, a)
 }
 
@@ -401,7 +401,7 @@ pub(super) fn remove_app(folder: &Path) {
     }
 }
 
-fn recorded_file() -> Result<PathBuf, String> {
+pub(super) fn recorded_file() -> Result<PathBuf, String> {
     Ok(data_home()?.join("packages.json"))
 }
 
@@ -637,7 +637,7 @@ pub(super) fn asset_library_version(assets: &Path, id: &str) -> String {
     String::new()
 }
 
-fn asset_library_root(assets: &Path, id: &str) -> Option<PathBuf> {
+pub(super) fn asset_library_root(assets: &Path, id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains('/') || id.starts_with('.') {
         return None;
     }
@@ -648,7 +648,7 @@ fn asset_library_root(assets: &Path, id: &str) -> Option<PathBuf> {
     Some(asset_libraries_dir(assets).join(id).join(version))
 }
 
-fn asset_installed_libraries(assets: &Path) -> Vec<String> {
+pub(super) fn asset_installed_libraries(assets: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let Ok(dir) = fs::read_dir(asset_libraries_dir(assets)) else { return out };
     for entry in dir.flatten() {
