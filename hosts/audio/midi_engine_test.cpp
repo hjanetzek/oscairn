@@ -60,6 +60,11 @@ int main( int argc, char** argv )
         auto status = call( "session.status" )["result"];
         check( status["midiInputs"].size() == 1 && status["midiInputs"][0]["name"] == "Keys" && status["midiOutputs"].size() == 1 && status["midiOutputs"][0]["name"] == "Module", "the ports are listed by name" );
         const auto source = int( status["midiInputs"][0]["source"] );
+        // The hosts the session asks: the controller ports (controllers.inputs) and the audio devices (audio.devices).
+        const auto inputs = call( "controllers.inputs" )["result"]["inputs"];
+        check( inputs.size() == 1 && inputs[0]["name"] == "Keys", "the controller host lists the input" );
+        const auto audio = call( "audio.devices" )["result"];
+        check( audio["outputs"].size() == 1 && audio["outputs"][0]["name"] == "Test" && audio["output"] == "Test", "the audio host lists the device" );
         check( source >= 1 && source < 64, "an input has a source number" );
         // The blocks the device plays, as it would between the loop's ticks; the stream is looked for each time (a reopened device is another).
         double peak = 0;
