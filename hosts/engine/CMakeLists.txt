@@ -75,6 +75,12 @@ if(Python3_Interpreter_FOUND)
         # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
         add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
         set_tests_properties(engine-rust-session PROPERTIES TIMEOUT 120)
+        # Its plugins' sound assets resolved, in a worker and in the engine: a plugin heard only once its asset resolved.
+        add_library(oscairn-asset-synth MODULE tests/asset_synth.cpp)
+        target_link_libraries(oscairn-asset-synth PRIVATE oscairn_clap_headers)
+        set_target_properties(oscairn-asset-synth PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+        add_test(NAME engine-rust-assets COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_assets.py" $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:oscairn-asset-synth>)
+        set_tests_properties(engine-rust-assets PROPERTIES TIMEOUT 120)
     endif()
 endif()
 

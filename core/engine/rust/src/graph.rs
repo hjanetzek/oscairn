@@ -29,7 +29,7 @@ use crate::run::Run;
 use clap_sys::events::clap_event_transport;
 use crate::plugin::Plugin;
 use crate::worker_host::GroupRoute;
-use oscairn_clap_host::TransportWatch;
+use oscairn_clap_host::{oscairn_clap_assets, TransportWatch};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -295,6 +295,7 @@ pub struct Graph {
     control_targets: ControlTargets,
     planned: BTreeMap<u32, *const Host>, // the nodes at the last commit, by their plugin (Graph::planned_)
     settle_at: u64,                          // the frame a played change's ramp is over by, or 0 (settled)
+    assets: Option<oscairn_clap_assets>,     // where its plugins resolve sound assets (Graph::assets_): the Session's store
 }
 
 // SAFETY: its tables are its own, reached only through it; the plugins (Instance) are Send. It stays on the thread
@@ -429,6 +430,7 @@ impl Graph {
             control_targets: BTreeMap::new(),
             planned: BTreeMap::new(),
             settle_at: 0,
+            assets: None,
         };
         Ok((graph, audio))
     }
@@ -525,6 +527,7 @@ impl Graph {
         }
         let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
+        host.set_assets(self.assets); // a pool passes it on to the instances it loads later
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         let id = self.next_id;
         self.next_id += 1;
@@ -563,7 +566,9 @@ impl Graph {
             return Err("no such graph node".into());
         }
         let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
-        self.set_host(id, Arc::new(Host::wrap(instance, self.rate, self.max_frames)))
+        let host = Host::wrap(instance, self.rate, self.max_frames);
+        host.set_assets(self.assets);
+        self.set_host(id, Arc::new(host))
     }
 
     /// Graph::setHost: node `id` played by another plugin (a stand-in in its place), the node's counters kept.
@@ -947,7 +952,21 @@ impl Graph {
     pub fn prepare_replacement(&self) -> Result<Graph, Refused> {
         let (mut next, _) = Graph::new(self.rate, self.max_frames)?;
         next.next_id = self.next_id;
+        next.assets = self.assets;
         Ok(next)
+    }
+
+    /// Graph::setAssets: where the plugins it loads from now on resolve sound assets (none: they cannot), and those it
+    /// holds. The store outlives every plugin given it.
+    pub fn set_assets(&mut self, assets: Option<oscairn_clap_assets>) {
+        self.assets = assets;
+        for node in self.hosts.values() {
+            node.host.set_assets(assets);
+        }
+    }
+    /// The store set_assets gave, for a plugin loaded beside the graph and then added to it.
+    pub fn assets(&self) -> Option<oscairn_clap_assets> {
+        self.assets
     }
 
     /// Graph::reserveIds: keep IDs already assigned to a prepared replacement graph so plugins added meanwhile cannot take them.

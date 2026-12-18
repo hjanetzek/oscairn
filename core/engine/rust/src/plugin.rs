@@ -144,7 +144,8 @@ impl Plugin {
     pub fn set_assets(&self, assets: Option<oscairn_clap_assets>) {
         match self {
             Plugin::Clap(h) => h.set_assets(assets),
-            Plugin::Worker(_) => {} // shortcut: a worker's asset requests are not answered yet (worker_host/face.rs)
+            // The worker's requests are answered from the resolver the table is over (face.rs's answer).
+            Plugin::Worker(w) => w.set_assets(assets.map_or(std::ptr::null_mut(), |a| a.context)),
         }
     }
     pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {

@@ -43,6 +43,9 @@ namespace oscairn::host
             if( !session_ ) throw std::runtime_error( std::string( "the session did not start: " ) + why );
             audio_ = oscairn_session_take_audio( session_ );
             midi_ = oscairn_session_controller_midi( session_ );
+            // The Session's store (session.cpp's graph_.setAssets): its plugins resolve sound assets, in workers too.
+            lendAssets( &assets_, []( void* session, const void* table, AssetAnswer answer ) { oscairn_session_set_assets( static_cast<OscairnSession*>( session ), table, answer ); },
+                        session_ );
         }
         ~RustSession()
         {
@@ -331,6 +334,7 @@ namespace oscairn::host
             }, reply, size );
         }
 
+        assets::Store assets_; // outlives the session, whose plugins resolve through it
         OscairnSession* session_ = nullptr;
         OscairnSessionAudio* audio_ = nullptr;
         OscairnControllerMidi* midi_ = nullptr;

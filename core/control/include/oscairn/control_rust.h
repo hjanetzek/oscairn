@@ -66,6 +66,11 @@ OscairnControllerMidi* oscairn_session_controller_midi( const OscairnSession* se
 void oscairn_controller_midi_free( OscairnControllerMidi* midi );
 bool oscairn_controller_midi_push( const OscairnControllerMidi* midi, uint8_t source, const uint8_t* bytes, size_t size );
 void oscairn_session_set_controller_wake( OscairnSession* session, void ( *wake )( void* ), void* context );
+/// The host's sound asset store for the session's plugins: `table` an oscairn_clap_assets (clap_host.h; copied) a plugin in
+/// this process calls, `answer` what answers a worker's asset request from the table's context (plugin_host.h's
+/// lendAssets gives both). Null `table`: none. The store outlives the session.
+void oscairn_session_set_assets( OscairnSession* session, const void* table,
+                                 void ( *answer )( void* assets, const char* request, size_t size, void ( *keep )( void* to, const char* bytes, size_t size ), void* to ) );
 void oscairn_session_service_controllers( OscairnSession* session );
 /// Session::controllerControl: kind 0 absolute, 1 relative, 2 switch; with `navigation`, action 0 move, 1 confirm, 2 cancel, 3 step.
 bool oscairn_session_controller_control( OscairnSession* session, const char* control, uint32_t kind, double value, bool navigation, uint32_t action, int32_t pane, int32_t steps );
