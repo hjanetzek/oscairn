@@ -1944,7 +1944,11 @@ namespace oscairn
                 fields(p,{"node","path","pluginId","preset"});
                 const auto path=std::string(string(member(p,"path")));
                 if(path.empty() || path.find('\0')!=std::string::npos)invalid("Invalid plugin path");
-                try{c.replace(node(c,member(p,"node")),path,std::string(string(member(p,"pluginId"))),member(p,"preset")?std::string(string(member(p,"preset"))):std::string{});}
+                // Read in order, not as arguments: their evaluation order is the compiler's (clang left to right, GCC right to left), which changed which error came first.
+                const auto id=node(c,member(p,"node"));
+                const auto pluginId=std::string(string(member(p,"pluginId")));
+                const auto preset=member(p,"preset")?std::string(string(member(p,"preset"))):std::string{};
+                try{c.replace(id,path,pluginId,preset);}
                 catch(const std::runtime_error& e){throw Failure{-32004,e.what()};}
                 return "{\"revision\":"+std::to_string(c.graphState().revision)+'}';
             }
