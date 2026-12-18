@@ -973,6 +973,7 @@ namespace
         }
         // Issue 760: a callback preempted at the start of the fade is not stopped audio. Hold it past the initial
         // fadeSeconds, then let it render: the final one-block ramp must be heard before the old node goes.
+        // The 300 ms hold is two of the 150 ms fadeSeconds in session.h; the step bound is the existing issue-350 ramp bound.
         {
             const auto lone = tempPath / "steps-lone-preempted"; many(lone, 0, argv[4], 1);
             Live l; l.serve(4);
