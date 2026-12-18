@@ -956,9 +956,8 @@ impl Session {
     /// Session::dropSendTargets: targets on sends that no longer exist.
     pub(super) fn drop_send_targets(&mut self) {
         let parts = &self.parts;
-        let gone = |t: &MacroTarget| {
-            t.kind == TargetKind::SendLevel && parts.iter().find(|p| p.id == t.part).is_none_or(|p| !p.sends.iter().any(|s| s.bus == t.bus))
-        };
+        let gone =
+            |t: &MacroTarget| t.kind == TargetKind::SendLevel && parts.iter().find(|p| p.id == t.part).is_none_or(|p| !p.sends.iter().any(|s| s.bus == t.bus));
         for m in &mut self.controls.list {
             m.targets.retain(|t| !gone(t));
         }

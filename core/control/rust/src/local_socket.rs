@@ -378,27 +378,17 @@ impl ServerState {
             if app.is_empty() {
                 return Err("A request names the app it is for".to_owned());
             }
-            self.find_newest_open(|p| p.main && p.app == app && p.host == from_id)
-                .ok_or_else(|| format!("{app} is not connected"))?
+            self.find_newest_open(|p| p.main && p.app == app && p.host == from_id).ok_or_else(|| format!("{app} is not connected"))?
         };
         if !from_app.is_empty() {
-            let waiting = self
-                .requests
-                .values()
-                .filter(|r| self.peer_by_id(r.asker).is_some_and(|p| p.stream.is_open() && p.app == from_app))
-                .count();
+            let waiting = self.requests.values().filter(|r| self.peer_by_id(r.asker).is_some_and(|p| p.stream.is_open() && p.app == from_app)).count();
             if waiting >= MAX_REQUESTS_PER_APP {
                 return Err(format!("This app has {MAX_REQUESTS_PER_APP} requests waiting for an answer"));
             }
         }
         let n = self.next_request;
         self.next_request = self.next_request.wrapping_add(1);
-        let params = format!(
-            r#"{{"request":{n},"app":{},"action":{},"argument":{}}}"#,
-            json::quote(&from_app),
-            json::quote(action),
-            json::quote(argument)
-        );
+        let params = format!(r#"{{"request":{n},"app":{},"action":{},"argument":{}}}"#, json::quote(&from_app), json::quote(action), json::quote(argument));
         if !from_app.is_empty() {
             self.check_room(to_id, &from_app, params.len() + 64)?;
         }
@@ -509,10 +499,7 @@ impl ServerState {
         for p in self.all_peers() {
             if p.main && p.stream.is_open() {
                 let silent = if p.silent_since != 0 && !served && now > p.silent_since { (now - p.silent_since) / 1_000_000 } else { 0 };
-                status
-                    .entry(p.host)
-                    .or_default()
-                    .push(format!(r#"{{"app":{},"connection":{},"silent":{silent}}}"#, json::quote(&p.app), p.id));
+                status.entry(p.host).or_default().push(format!(r#"{{"app":{},"connection":{},"silent":{silent}}}"#, json::quote(&p.app), p.id));
             }
         }
         for p in self.peers.iter_mut().chain(self.joining.iter_mut()) {
@@ -632,11 +619,7 @@ impl ServerState {
                 .unwrap_or_else(|| "a batch".to_owned());
         }
         self.accept(true);
-        let ids: Vec<u64> = self
-            .all_peers()
-            .filter(|p| Some(p.id) != self.runner_id && p.stream.is_open())
-            .map(|p| p.id)
-            .collect();
+        let ids: Vec<u64> = self.all_peers().filter(|p| Some(p.id) != self.runner_id && p.stream.is_open()).map(|p| p.id).collect();
         for id in ids {
             let mut requests = 0usize;
             let mut reads = 0usize;
@@ -766,10 +749,7 @@ impl ServerState {
         let format_busy = |req: &Value| -> Option<String> {
             let Value::Object(_) = req else { return None };
             let id = req.member("id")?;
-            Some(format!(
-                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32009,"message":{msg},"data":{{"busy":{busy_method},"ms":{ms}}}}}}}"#,
-                id_token(id)
-            ))
+            Some(format!(r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32009,"message":{msg},"data":{{"busy":{busy_method},"ms":{ms}}}}}}}"#, id_token(id)))
         };
         let mut out = Vec::new();
         let is_object = matches!(doc, Value::Object(_));
@@ -807,9 +787,10 @@ impl ServerState {
         let mut keep = BTreeMap::new();
         let entries = std::mem::take(map);
         for (app, since) in entries {
-            let back = peers.iter().chain(joining.iter()).any(|p| {
-                p.stream.is_open() && (p.app == app || (launches && p.rpc.as_ref().is_some_and(|r| r.launched().iter().any(|l| l == &app))))
-            });
+            let back = peers
+                .iter()
+                .chain(joining.iter())
+                .any(|p| p.stream.is_open() && (p.app == app || (launches && p.rpc.as_ref().is_some_and(|r| r.launched().iter().any(|l| l == &app)))));
             if !back && gone >= since && gone - since < APP_GRACE_NS {
                 keep.insert(app, since);
             } else if !back {
@@ -1103,9 +1084,7 @@ impl LocalServer {
     /// window still open quits normally.
     pub fn released(&self) -> bool {
         let s = lock_state(&self.shared.state);
-        s.ever_attached
-            && !s.abandoned
-            && !s.peers.iter().any(|p| p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released()))
+        s.ever_attached && !s.abandoned && !s.peers.iter().any(|p| p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released()))
     }
 
     /// Answer as soon as a request arrives: a thread of the server's own waits on the sockets and calls `wake` (on that
@@ -1264,11 +1243,7 @@ impl LocalServer {
                 }
                 let (was_attached, was_released) = {
                     let s = lock_state(&self.shared.state);
-                    s.peers
-                        .iter()
-                        .find(|p| p.id == peer_id)
-                        .and_then(|p| p.rpc.as_ref())
-                        .map_or((false, false), |r| (r.attached(), r.released()))
+                    s.peers.iter().find(|p| p.id == peer_id).and_then(|p| p.rpc.as_ref()).map_or((false, false), |r| (r.attached(), r.released()))
                 };
                 let reply = self.run_one(session, peer_id, &line);
                 let mut s = lock_state(&self.shared.state);
@@ -1278,20 +1253,13 @@ impl LocalServer {
                     }
                     break;
                 }
-                let (now_attached, now_released) = s
-                    .peers
-                    .iter()
-                    .find(|p| p.id == peer_id)
-                    .and_then(|p| p.rpc.as_ref())
-                    .map_or((false, false), |r| (r.attached(), r.released()));
+                let (now_attached, now_released) =
+                    s.peers.iter().find(|p| p.id == peer_id).and_then(|p| p.rpc.as_ref()).map_or((false, false), |r| (r.attached(), r.released()));
                 if !was_attached && now_attached {
                     s.ever_attached = true;
                     s.abandoned = false;
                 }
-                if !was_released
-                    && now_released
-                    && !s.peers.iter().any(|p| p.id != peer_id && p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released()))
-                {
+                if !was_released && now_released && !s.peers.iter().any(|p| p.id != peer_id && p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released())) {
                     s.abandoned = false;
                 }
                 if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {

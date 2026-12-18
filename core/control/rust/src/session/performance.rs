@@ -545,11 +545,7 @@ impl Session {
         self.performance.opened = true;
         let Some(last) = self.performance.last.clone() else { return };
         let canonical = weakly_canonical(folder).unwrap_or_else(|| folder.to_path_buf());
-        let id_part = if self.performance.info.id.is_empty() {
-            String::new()
-        } else {
-            format!(r#","id":{}"#, json::quote(&self.performance.info.id))
-        };
+        let id_part = if self.performance.info.id.is_empty() { String::new() } else { format!(r#","id":{}"#, json::quote(&self.performance.info.id)) };
         let text = format!(r#"{{"performance":{}{id_part}}}"#, json::quote(&canonical.to_string_lossy())) + "\n";
         if text == self.performance.remembered {
             return; // written only when it changes: the same one opened again writes nothing

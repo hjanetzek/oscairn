@@ -227,12 +227,8 @@ fn ensure_user_library(root: &Path) -> Result<StoredLibrary, String> {
     }
     let user_dir = root.join("user");
     std::fs::create_dir_all(&user_dir).map_err(|e| format!("cannot create {}: {e}", user_dir.display()))?;
-    let entry = StoredLibrary {
-        id: "user".to_owned(),
-        name: "User library".to_owned(),
-        path: user_dir.to_string_lossy().into_owned(),
-        fingerprint: String::new(),
-    };
+    let entry =
+        StoredLibrary { id: "user".to_owned(), name: "User library".to_owned(), path: user_dir.to_string_lossy().into_owned(), fingerprint: String::new() };
     libraries.insert("user".to_owned(), entry.clone());
     save_libraries(root, &libraries)?;
     Ok(entry)
@@ -491,9 +487,13 @@ fn stored_identity(folder: &Path) -> StoredIdentity {
     let empty = StoredIdentity { id: String::new(), version: String::new(), name: String::new() };
     let Ok(bytes) = crate::files::info::read_bounded(&folder.join("plugin.json"), 64 * 1024) else { return empty };
     let Some(doc) = json::parse(&bytes) else { return empty };
-    let (Ok(_format), Ok(id), Ok(version), Ok(name), Ok(_license)) =
-        (json_text(doc.member("format")), json_text(doc.member("id")), json_text(doc.member("version")), json_text(doc.member("name")), json_text(doc.member("license")))
-    else {
+    let (Ok(_format), Ok(id), Ok(version), Ok(name), Ok(_license)) = (
+        json_text(doc.member("format")),
+        json_text(doc.member("id")),
+        json_text(doc.member("version")),
+        json_text(doc.member("name")),
+        json_text(doc.member("license")),
+    ) else {
         return empty;
     };
     StoredIdentity { id, version, name }
@@ -621,11 +621,7 @@ fn write_recorded(data: &Path, all: &[Recorded]) -> Result<(), String> {
         if !out.is_empty() {
             out.push(',');
         }
-        let plugins: Vec<String> = r
-            .plugins
-            .iter()
-            .map(|(f, i, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(i), quote(v)))
-            .collect();
+        let plugins: Vec<String> = r.plugins.iter().map(|(f, i, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(i), quote(v))).collect();
         let signers: Vec<String> = r.signers.iter().map(|k| quote(k)).collect();
         let needs: Vec<String> = r.needs.iter().map(|(i, v)| format!(r#"{{"id":{},"version":{}}}"#, quote(i), quote(v))).collect();
         out += &format!(

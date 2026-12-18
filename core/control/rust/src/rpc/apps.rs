@@ -16,7 +16,8 @@ pub trait AppRelay {
     fn pong(&mut self, ping: u64) -> std::result::Result<String, String>;
 }
 
-const PLAIN_ERR: &str = "An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot";
+const PLAIN_ERR: &str =
+    "An app's ID and version are 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot";
 const NAME_ERR: &str = "An app or action is named with 1 to 128 letters, digits, dots, hyphens and underscores";
 const APP_ID_ERR: &str = "An app's ID is 1 to 64 letters, digits, dots, hyphens and underscores, beginning with a letter or digit and not ending in a dot";
 

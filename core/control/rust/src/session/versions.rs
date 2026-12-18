@@ -16,8 +16,8 @@ use crate::files::library::{random_id, remove_stale_staging, staging_folder, Lib
 use crate::files::repository::older;
 use crate::files::setlist::setlist_performances;
 use crate::files::versions::{
-    self as fv, claim_for, inside_data, read_journal, remove_move_dir, settle_swap, settle_undo, stored_builds, write_journal, Journal, JournalItem,
-    MovesLock, PluginVersion, VersionClaim,
+    self as fv, claim_for, inside_data, read_journal, remove_move_dir, settle_swap, settle_undo, stored_builds, write_journal, Journal, JournalItem, MovesLock,
+    PluginVersion, VersionClaim,
 };
 use crate::files::{data_home, write_atomically};
 use crate::json::{quote, Value};
@@ -403,10 +403,7 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
         let mut entries = String::new();
         for e in fv::elements(lock.and_then(|l| l.member("plugins"))) {
             let version = fv::text(e.member("version"));
-            if fv::text(e.member("format")) == t.plugin.format
-                && fv::text(e.member("id")) == t.plugin.id
-                && (version == t.plugin.version || version == t.to)
-            {
+            if fv::text(e.member("format")) == t.plugin.format && fv::text(e.member("id")) == t.plugin.id && (version == t.plugin.version || version == t.to) {
                 continue;
             }
             if !entries.is_empty() {
@@ -572,10 +569,7 @@ impl Session {
             return Err(VersionError::Invalid("name the plugin by format, ID and version, and the version to move to".into()));
         }
         if !older(&plugin.version, &to) {
-            return Err(VersionError::Invalid(format!(
-                "only a newer version than {} can be moved to; going back is undoing the move",
-                plugin.version
-            )));
+            return Err(VersionError::Invalid(format!("only a newer version than {} can be moved to; going back is undoing the move", plugin.version)));
         }
         if items.len() + unknown.len() > MOST_ITEMS {
             return Err(VersionError::Invalid(format!("at most {MOST_ITEMS} items at once")));
@@ -674,14 +668,7 @@ impl Session {
                 let checked = match check_item(&item, &worker_ref.target, &copy, &cancel) {
                     Ok(c) => c,
                     Err(err) => Some(Checked {
-                        item: VersionItem {
-                            id: item.id,
-                            name: item.name,
-                            kind: item.kind,
-                            status: "refused".into(),
-                            reason: err,
-                            ..VersionItem::default()
-                        },
+                        item: VersionItem { id: item.id, name: item.name, kind: item.kind, status: "refused".into(), reason: err, ..VersionItem::default() },
                         copy: PathBuf::new(),
                         was: String::new(),
                         wrote: String::new(),
@@ -757,12 +744,7 @@ impl Session {
                 let dir = fv::moves_folder()?.join(&journal.move_id);
                 std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
                 for c in &ready {
-                    journal.items.push(JournalItem {
-                        id: c.item.id.clone(),
-                        kind: c.item.kind.clone(),
-                        revision: c.wrote.clone(),
-                        path: c.inside.clone(),
-                    });
+                    journal.items.push(JournalItem { id: c.item.id.clone(), kind: c.item.kind.clone(), revision: c.wrote.clone(), path: c.inside.clone() });
                 }
                 write_journal(&journal)?;
                 for c in &ready {
@@ -847,14 +829,8 @@ impl Session {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Ok(m) = read_journal(&name) {
-                let mut v = VersionMove {
-                    move_id: m.move_id,
-                    date: m.date,
-                    plugin: m.plugin,
-                    to: m.to,
-                    items: Vec::with_capacity(m.items.len()),
-                    undoable: false,
-                };
+                let mut v =
+                    VersionMove { move_id: m.move_id, date: m.date, plugin: m.plugin, to: m.to, items: Vec::with_capacity(m.items.len()), undoable: false };
                 for i in &m.items {
                     if l.find(&i.id).is_some_and(|now| now.revision == i.revision) {
                         v.undoable = true;
@@ -885,9 +861,9 @@ impl Session {
             {
                 let l = self.library().map_err(VersionError::Failed)?;
                 for i in &j.items {
-                    if l.find(&i.id)
-                        .is_some_and(|now| now.revision == i.revision && inside_data(Path::new(&now.path)) == i.path && moves_dir.join(move_id).join(&i.id).is_dir())
-                    {
+                    if l.find(&i.id).is_some_and(|now| {
+                        now.revision == i.revision && inside_data(Path::new(&now.path)) == i.path && moves_dir.join(move_id).join(&i.id).is_dir()
+                    }) {
                         j.undoing.push(i.id.clone());
                     }
                 }

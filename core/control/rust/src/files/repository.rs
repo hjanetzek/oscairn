@@ -355,7 +355,9 @@ pub struct Revocations {
 /// A revocation list's JSON read and checked; one that is not whole and well formed is refused.
 pub fn revocations(json: &[u8]) -> Result<Revocations, String> {
     let d = parse(json, "the revocation list")?;
-    if required(d.member("format"), "revocation list: format")? != "oscairn.repository-revocations" || number(d.member("version"), "revocation list: version")? != 1 {
+    if required(d.member("format"), "revocation list: format")? != "oscairn.repository-revocations"
+        || number(d.member("version"), "revocation list: version")? != 1
+    {
         return Err(bad("the revocation list is not format oscairn.repository-revocations, version 1"));
     }
     // Each of the three lists must be there, each entry whole: nothing is read as "nothing revoked".
@@ -371,7 +373,8 @@ pub fn revocations(json: &[u8]) -> Result<Revocations, String> {
             r.reason = required(e.member("reason"), "revocation list: reason")?;
             r.date = required(e.member("date"), "revocation list: date")?;
             let t = r.date.as_bytes();
-            if r.reason.is_empty() || t.len() != 10 || t.get(4) != Some(&b'-') || t.get(7) != Some(&b'-') || !t.iter().all(|&c| c == b'-' || c.is_ascii_digit()) {
+            if r.reason.is_empty() || t.len() != 10 || t.get(4) != Some(&b'-') || t.get(7) != Some(&b'-') || !t.iter().all(|&c| c == b'-' || c.is_ascii_digit())
+            {
                 return Err(bad(&format!("an entry in `{list}` has no reason, or a date that is not YYYY-MM-DD")));
             }
             out.push(r);
@@ -720,7 +723,14 @@ pub struct Seen {
 /// index last read from this repository is kept there: used again while the root's serial is the same, and brought up
 /// to date by the delta the root names from its serial, else fetched whole. `expected`, when not empty, holds the only
 /// root keys this source may have.
-pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], seen: &mut Seen, cache: Option<&Path>, expected: &[String]) -> Result<Index, String> {
+pub fn open(
+    source: &mut dyn Source,
+    trusted: &[String],
+    revoked: &[String],
+    seen: &mut Seen,
+    cache: Option<&Path>,
+    expected: &[String],
+) -> Result<Index, String> {
     let root_bytes = source.read("repository.json", MAX_ROOT)?;
     let root = parse(&root_bytes, "repository.json")?;
     let r = Some(&root);
@@ -894,7 +904,11 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
                 version.manifest_size = number(member(member(v, "manifest"), "size"), "manifest.size")?;
                 version.signature_sha256 = required(member(member(v, "signature"), "sha256"), "signature.sha256")?;
                 version.signature_size = number(member(member(v, "signature"), "size"), "signature.size")?;
-                if !hex(&version.manifest_sha256, 64) || !hex(&version.signature_sha256, 64) || version.manifest_size > (16 << 20) || version.signature_size > 4096 {
+                if !hex(&version.manifest_sha256, 64)
+                    || !hex(&version.signature_sha256, 64)
+                    || version.manifest_size > (16 << 20)
+                    || version.signature_size > 4096
+                {
                     return Err(wrong(&version));
                 }
                 for q in each(member(v, "parts")) {
@@ -926,7 +940,9 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
                 }
             }
             for dep in each(member(member(v, "requires"), "packages")) {
-                version.dependencies.push((required(member(Some(dep), "id"), "requires.packages.id")?, required(member(Some(dep), "version"), "requires.packages.version")?));
+                version
+                    .dependencies
+                    .push((required(member(Some(dep), "id"), "requires.packages.id")?, required(member(Some(dep), "version"), "requires.packages.version")?));
             }
             let sizes = |version: &mut Version, s: &Value| -> Result<(), String> {
                 version.size = version.size.wrapping_add(number(s.member("size"), "size")?);

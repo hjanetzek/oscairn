@@ -158,35 +158,20 @@ fn plugins_store_lifecycle() -> Result<(), String> {
     assert_eq!(candidates.first().and_then(|c| c.member("version")), Some(&Value::String("1.0.0".into())));
 
     // Keep 1.0.0 -> dry-run becomes empty.
-    let kept = call(
-        &mut session,
-        &mut rpc,
-        "plugins.keep",
-        r#"{"format":"clap","id":"org.test.demo","version":"1.0.0","keep":true}"#,
-    )?;
+    let kept = call(&mut session, &mut rpc, "plugins.keep", r#"{"format":"clap","id":"org.test.demo","version":"1.0.0","keep":true}"#)?;
     assert!(kept.member("result").is_some());
     let dry_kept = call(&mut session, &mut rpc, "plugins.removeUnused", "{}")?;
     assert_eq!(dry_kept.member("result").and_then(|r| r.member("plugins")), Some(&Value::Array(Vec::new())));
 
     // Trying to removeUnused while kept returns removed:false with keptBy.
-    let tried = call(
-        &mut session,
-        &mut rpc,
-        "plugins.removeUnused",
-        r#"{"remove":[{"format":"clap","id":"org.test.demo","version":"1.0.0"}]}"#,
-    )?;
+    let tried = call(&mut session, &mut rpc, "plugins.removeUnused", r#"{"remove":[{"format":"clap","id":"org.test.demo","version":"1.0.0"}]}"#)?;
     let Some(Value::Array(tried_list)) = tried.member("result").and_then(|r| r.member("plugins")) else {
         return Err(format!("expected tried list: {tried:?}"));
     };
     assert_eq!(tried_list.first().and_then(|u| u.member("removed")), Some(&Value::Bool(false)));
 
     // Unkeep and removeUnused deletes 1.0.0, skips 2.0.0 (newest).
-    let _ = call(
-        &mut session,
-        &mut rpc,
-        "plugins.keep",
-        r#"{"format":"clap","id":"org.test.demo","version":"1.0.0","keep":false}"#,
-    )?;
+    let _ = call(&mut session, &mut rpc, "plugins.keep", r#"{"format":"clap","id":"org.test.demo","version":"1.0.0","keep":false}"#)?;
     let removed = call(
         &mut session,
         &mut rpc,
@@ -200,23 +185,14 @@ fn plugins_store_lifecycle() -> Result<(), String> {
     assert_eq!(rem_list.get(1).and_then(|u| u.member("removed")), Some(&Value::Bool(false)));
 
     // Remove 2.0.0 directly.
-    let rem_direct = call(
-        &mut session,
-        &mut rpc,
-        "plugins.remove",
-        &format!(r#"{{"format":"clap","id":"org.test.demo","version":"2.0.0","platform":"{foreign}"}}"#),
-    )?;
+    let rem_direct =
+        call(&mut session, &mut rpc, "plugins.remove", &format!(r#"{{"format":"clap","id":"org.test.demo","version":"2.0.0","platform":"{foreign}"}}"#))?;
     assert!(rem_direct.member("result").is_some());
     let after = call(&mut session, &mut rpc, "plugins.list", "{}")?;
     assert_eq!(after.member("result").and_then(|r| r.member("plugins")), Some(&Value::Array(Vec::new())));
 
     // Keeping an uninstalled plugin fails with -32005.
-    let missing_keep = call(
-        &mut session,
-        &mut rpc,
-        "plugins.keep",
-        r#"{"format":"clap","id":"org.test.demo","version":"2.0.0","keep":true}"#,
-    )?;
+    let missing_keep = call(&mut session, &mut rpc, "plugins.keep", r#"{"format":"clap","id":"org.test.demo","version":"2.0.0","keep":true}"#)?;
     assert_eq!(error_code(&missing_keep), Some(-32005));
 
     Ok(())
@@ -259,12 +235,7 @@ fn pads_panel_lamps_and_midi_ignore() -> Result<(), String> {
         }
         Ok(Lamps { supported: true, sent: lamps.len() as u32, unknown: vec!["ghost".into()] })
     })));
-    let with_host = call(
-        &mut session,
-        &mut rpc,
-        "panel.lamps",
-        r#"{"set":[{"control":"pad1","color":[10,20,30]},{"lamp":7,"level":128}]}"#,
-    )?;
+    let with_host = call(&mut session, &mut rpc, "panel.lamps", r#"{"set":[{"control":"pad1","color":[10,20,30]},{"lamp":7,"level":128}]}"#)?;
     assert_eq!(with_host.member("result").and_then(|r| r.member("supported")), Some(&Value::Bool(true)));
     assert_eq!(with_host.member("result").and_then(|r| r.member("sent")), Some(&Value::Number("2".into())));
     let recorded = seen.lock().map_err(|e| e.to_string())?.clone();
@@ -295,25 +266,12 @@ fn notes_controller_input_and_clock_outputs() -> Result<(), String> {
     let mut rpc = JsonRpc::new();
 
     session.set_midi_inputs(vec![MidiEndpoint { kind: EndpointKind::Usb, port: 1, name: "Board".into(), source: 3 }]);
-    assert!(call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"channel":1,"input":"Board"}"#)
-        ?.member("result")
-        .is_some());
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"input":""}"#)?),
-        Some(-32602)
-    );
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"input":"Unknown"}"#)?),
-        Some(-32602)
-    );
+    assert!(call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"channel":1,"input":"Board"}"#)?.member("result").is_some());
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"input":""}"#)?), Some(-32602));
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "notes.controller", r#"{"controller":74,"value":100,"input":"Unknown"}"#)?), Some(-32602));
 
     // transport.set / transport.get clockOutputs round-trip.
-    let set = call(
-        &mut session,
-        &mut rpc,
-        "transport.set",
-        r#"{"clockOutputs":[{"kind":"usb","port":1,"pattern":"Synth","match":"contains"}]}"#,
-    )?;
+    let set = call(&mut session, &mut rpc, "transport.set", r#"{"clockOutputs":[{"kind":"usb","port":1,"pattern":"Synth","match":"contains"}]}"#)?;
     assert!(set.member("result").is_some());
     let got = call(&mut session, &mut rpc, "transport.get", "{}")?;
     let Some(Value::Array(outs)) = got.member("result").and_then(|r| r.member("clockOutputs")) else {
@@ -328,10 +286,7 @@ fn notes_controller_input_and_clock_outputs() -> Result<(), String> {
     assert_eq!(got_empty.member("result").and_then(|r| r.member("clockOutputs")), Some(&Value::Array(Vec::new())));
 
     // Reject invalid device rule.
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "transport.set", r#"{"clockOutputs":[{"kind":"bogus"}]}"#)?),
-        Some(-32602)
-    );
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "transport.set", r#"{"clockOutputs":[{"kind":"bogus"}]}"#)?), Some(-32602));
 
     Ok(())
 }
@@ -342,28 +297,13 @@ fn graph_replace_and_instruments_share_validation() -> Result<(), String> {
     let mut rpc = JsonRpc::new();
 
     // graph.replace validation.
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":1,"path":"","pluginId":"x"}"#)?),
-        Some(-32602)
-    );
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":999,"path":"/tmp/x.clap","pluginId":"x"}"#)?),
-        Some(-32001)
-    );
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":1,"path":"/tmp/x.clap","pluginId":"x","extra":1}"#)?),
-        Some(-32602)
-    );
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":1,"path":"","pluginId":"x"}"#)?), Some(-32602));
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":999,"path":"/tmp/x.clap","pluginId":"x"}"#)?), Some(-32001));
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "graph.replace", r#"{"node":1,"path":"/tmp/x.clap","pluginId":"x","extra":1}"#)?), Some(-32602));
 
     // instruments.share validation.
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "instruments.share", r#"{"source":999}"#)?),
-        Some(-32001)
-    );
-    assert_eq!(
-        error_code(&call(&mut session, &mut rpc, "instruments.share", r#"{"source":1,"extra":true}"#)?),
-        Some(-32602)
-    );
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "instruments.share", r#"{"source":999}"#)?), Some(-32001));
+    assert_eq!(error_code(&call(&mut session, &mut rpc, "instruments.share", r#"{"source":1,"extra":true}"#)?), Some(-32602));
 
     Ok(())
 }

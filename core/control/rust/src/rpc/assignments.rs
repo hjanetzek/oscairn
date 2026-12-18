@@ -241,7 +241,11 @@ pub(crate) fn host_controllers(text: &str) -> std::result::Result<HostController
         let mut ports = Vec::new();
         for x in array(p.member("ports"), 64, 0)? {
             fields(x, &["input", "device", "port"])?;
-            ports.push(ControllerPort { input: string(x.member("input"))?.to_owned(), device: string(x.member("device"))?.to_owned(), port: integer(x.member("port"), u32::MAX)? });
+            ports.push(ControllerPort {
+                input: string(x.member("input"))?.to_owned(),
+                device: string(x.member("device"))?.to_owned(),
+                port: integer(x.member("port"), u32::MAX)?,
+            });
         }
         let mut ignored = Vec::new();
         if p.member("ignored").is_some() {

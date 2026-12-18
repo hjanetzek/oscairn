@@ -9,21 +9,21 @@
 use oscairn_control::files::info::{content_hash_file, info_json, read_info, read_info_file, write_info, Info};
 use oscairn_control::files::item_types::{add_item_type, built_in, read_declared_type, read_item_type, ItemType};
 use oscairn_control::files::library::{fields_json, read_extracted, stamp, Library, LibraryItem, LibraryQuery};
+use oscairn_control::files::packages::{self, Known, Lists, Repository};
+use oscairn_control::files::preinstall;
+use oscairn_control::files::repository::{self, Index, Revocations, Revoked};
 use oscairn_control::files::setlist::{read_setlist, setlist_from_version_1, setlist_json, setlist_performances, write_setlist, Setlist};
 use oscairn_control::files::signing::{
     archive_message, build_message, index_message, item_message, key_id, load_key, read_signatures, verify, write_private_file, write_signatures, Signature,
 };
-use oscairn_control::json::{self, quote, Value};
-use oscairn_control::files::repository::{self, Index, Revocations, Revoked};
-use oscairn_control::files::packages::{self, Known, Lists, Repository};
-use oscairn_control::files::preinstall;
 use oscairn_control::files::versions::{self, Journal, PluginVersion};
-use std::collections::BTreeSet;
+use oscairn_control::json::{self, quote, Value};
 use oscairn_layout::Param;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn count(v: &Value) -> usize {
     1 + match v {
@@ -250,7 +250,6 @@ fn placeless(scratch: &Path, text: String) -> String {
 fn setlist_out(s: &Setlist) -> String {
     format!("{}\n{}", setlist_json(s), setlist_performances(s).join(","))
 }
-
 
 // ---- repositories: files_vectors.cpp's scenarios, built the same way and read by files::repository
 
@@ -496,7 +495,9 @@ fn listing(folder: &Path) -> String {
             } else if p.is_file() {
                 let rel = p.strip_prefix(base).unwrap().components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
                 // The cached index names this build's platform: hash it with the placeholders, so every runner records the same.
-                let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).replace(&oscairn_package::rules::platform(), "$PLATFORM").replace(&other_platform(), "$OTHERPLATFORM");
+                let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap())
+                    .replace(&oscairn_package::rules::platform(), "$PLATFORM")
+                    .replace(&other_platform(), "$OTHERPLATFORM");
                 out.push(format!("{rel} {}", sha(text.as_bytes())));
             }
         }
@@ -611,7 +612,14 @@ fn repository_run(input: &[u8], on_web: bool, scratch: &Path) -> String {
 fn revocations_dump(r: &Revocations) -> String {
     [&r.keys, &r.versions, &r.builds]
         .iter()
-        .map(|list| format!("[{}]", list.iter().map(|e| format!("{}{}{}{}{}{};", quote(&e.key), quote(&e.id), quote(&e.version), quote(&e.sha256), quote(&e.reason), quote(&e.date))).collect::<String>()))
+        .map(|list| {
+            format!(
+                "[{}]",
+                list.iter()
+                    .map(|e| format!("{}{}{}{}{}{};", quote(&e.key), quote(&e.id), quote(&e.version), quote(&e.sha256), quote(&e.reason), quote(&e.date)))
+                    .collect::<String>()
+            )
+        })
         .collect()
 }
 
@@ -638,7 +646,9 @@ fn run(op: &str, format: &str, need_id: bool, input: &[u8], scratch: &Path) -> S
         "revocations" => attempt(|| repository::revocations(input).map(|r| revocations_dump(&r))),
         "pieces" => attempt(|| {
             repository::pieces(input).map(|list| {
-                list.iter().map(|p| format!("{}{}{}{} {} {}\n", quote(&p.sha256), quote(&p.kind), quote(&p.path), quote(&p.platform), p.size, p.installed)).collect()
+                list.iter()
+                    .map(|p| format!("{}{}{}{} {} {}\n", quote(&p.sha256), quote(&p.kind), quote(&p.path), quote(&p.platform), p.size, p.installed))
+                    .collect()
             })
         }),
         "gunzip" => attempt(|| repository::gunzip(input, format.parse().unwrap()).map(|b| String::from_utf8_lossy(&b).into_owned())),
@@ -871,7 +881,9 @@ fn index_dump(home: &Path, input: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let read = (|| -> rusqlite::Result<()> {
         let db = rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut s = db.prepare("SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields FROM items ORDER BY path")?;
+        let mut s = db.prepare(
+            "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields FROM items ORDER BY path",
+        )?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             let path = match r.get_ref(0)? {
@@ -888,7 +900,11 @@ fn index_dump(home: &Path, input: &str) -> Vec<u8> {
                                 file = file || n == stamp_of(&f.path());
                             }
                         }
-                        if file { b"\"file\"".to_vec() } else { n.to_string().into_bytes() }
+                        if file {
+                            b"\"file\"".to_vec()
+                        } else {
+                            n.to_string().into_bytes()
+                        }
                     }
                     ValueRef::Text(t) => {
                         let made = (c == 3 || c == 8) && t.len() == 16 && !input.as_bytes().windows(16).any(|w| w == t);
@@ -1032,7 +1048,12 @@ fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     return s(names.join(","));
                 }
                 "types" => {
-                    let mut kinds: Vec<String> = library.as_ref().map_or_else(built_in, |l| l.types.clone()).iter().map(|t| format!("{}{}", t.kind(), if t.owner.is_empty() { String::new() } else { format!("@{}", t.owner) })).collect();
+                    let mut kinds: Vec<String> = library
+                        .as_ref()
+                        .map_or_else(built_in, |l| l.types.clone())
+                        .iter()
+                        .map(|t| format!("{}{}", t.kind(), if t.owner.is_empty() { String::new() } else { format!("@{}", t.owner) }))
+                        .collect();
                     kinds.sort();
                     kinds.dedup();
                     return s(kinds.join(","));
@@ -1145,24 +1166,13 @@ fn windows_scratch_paths_are_placeless() {
         let got = placeless_bytes_with(text.as_bytes().to_vec(), &prefixes, windows);
         assert_eq!(String::from_utf8_lossy(&got), want);
     };
-    check(
-        &format!("error: no info block in {short}\\File.oscairn\\performance.json\n"),
-        "error: no info block in <dir>/File.oscairn/performance.json\n",
-        true,
-    );
-    let json = format!("{{\"path\":\"{}\\\\Home\\\\Libraries\\\\org.example.new\\\\Performances\\\\Organ.oscairn\",\"name\":\"Organ newer\"}}", escaped(&short));
-    check(
-        &json,
-        "{\"path\":\"<dir>/Home/Libraries/org.example.new/Performances/Organ.oscairn\",\"name\":\"Organ newer\"}",
-        true,
-    );
+    check(&format!("error: no info block in {short}\\File.oscairn\\performance.json\n"), "error: no info block in <dir>/File.oscairn/performance.json\n", true);
+    let json =
+        format!("{{\"path\":\"{}\\\\Home\\\\Libraries\\\\org.example.new\\\\Performances\\\\Organ.oscairn\",\"name\":\"Organ newer\"}}", escaped(&short));
+    check(&json, "{\"path\":\"<dir>/Home/Libraries/org.example.new/Performances/Organ.oscairn\",\"name\":\"Organ newer\"}", true);
     let json = format!("{{\"path\":\"{}\\\\Home\\\\Performances\\\\Bass.oscairn\"}}", escaped(&long));
     check(&json, "{\"path\":\"<dir>/Home/Performances/Bass.oscairn\"}", true);
-    check(
-        r"\\?\C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1\Home\Performances\Bass.oscairn",
-        "<dir>/Home/Performances/Bass.oscairn",
-        true,
-    );
+    check(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\oscairn-files-vectors-1\Home\Performances\Bass.oscairn", "<dir>/Home/Performances/Bass.oscairn", true);
     check(&format!("folders: {short}\\Home|{long}\\Other\n"), "folders: <dir>/Home|<dir>/Other\n", true);
     let unix = path_prefixes(&["/tmp/oscairn-files-vectors-1".to_owned()]);
     let got = placeless_bytes_with(b"/tmp/oscairn-files-vectors-1/Home\\name\n".to_vec(), &unix, false);
@@ -1267,7 +1277,13 @@ fn repositories_of(list: Option<&Value>) -> Vec<Repository> {
         .iter()
         .map(|r| {
             let r = Some(r);
-            Repository { address: text_of(at(r, 0)), name: text_of(at(r, 1)), key: text_of(at(r, 2)), origin: text_of(at(r, 3)), enabled: at(r, 4) != Some(&Value::Bool(false)) }
+            Repository {
+                address: text_of(at(r, 0)),
+                name: text_of(at(r, 1)),
+                key: text_of(at(r, 2)),
+                origin: text_of(at(r, 3)),
+                enabled: at(r, 4) != Some(&Value::Bool(false)),
+            }
         })
         .collect()
 }
@@ -1296,10 +1312,19 @@ fn known_run(input: &[u8], scratch: &Path) -> Vec<u8> {
     }));
     put(&file, input);
     o.extend(b"listed: ");
-    o.extend(attempt(|| {
-        let device = Repository { address: "/Volumes/Packages".into(), name: "Oscairn".into(), key: packages::official().key, origin: "device".into(), enabled: true };
-        Ok(packages::listed(vec![packages::official(), device], true)?.iter().map(|r| format!("\n{}", repository_dump(r))).collect())
-    }).into_bytes());
+    o.extend(
+        attempt(|| {
+            let device = Repository {
+                address: "/Volumes/Packages".into(),
+                name: "Oscairn".into(),
+                key: packages::official().key,
+                origin: "device".into(),
+                enabled: true,
+            };
+            Ok(packages::listed(vec![packages::official(), device], true)?.iter().map(|r| format!("\n{}", repository_dump(r))).collect())
+        })
+        .into_bytes(),
+    );
     put(&home.path.join("Repositories/old.json"), b"{}");
     o.extend(b"\nsee: ");
     o.extend(attempt(|| packages::see(&"a".repeat(64), "org.example", 7, &["b".repeat(64)]).map(|()| "ok".into())).into_bytes());
@@ -1361,7 +1386,8 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     s(packages::listed(shipped, at(arg, 1) == Some(&Value::Bool(true)))?.iter().map(|r| format!("\n{}", repository_dump(r))).collect())
                 }
                 "checked" => {
-                    let r = Repository { address: text_of(at(arg, 0)), name: text_of(at(arg, 1)), key: text_of(at(arg, 2)), origin: "x".into(), enabled: false };
+                    let r =
+                        Repository { address: text_of(at(arg, 0)), name: text_of(at(arg, 1)), key: text_of(at(arg, 2)), origin: "x".into(), enabled: false };
                     s(repository_dump(&packages::checked(&r, &text_of(at(arg, 3)))?))
                 }
                 "address" => {
@@ -1372,9 +1398,20 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     let known = repositories_of(at(arg, 0));
                     s(packages::known_as(&known, &text_of(at(arg, 1)), &text_of(at(arg, 2))).map_or("none".into(), repository_dump))
                 }
-                "recorded" => s(packages::recorded_keys(&repositories_of(at(arg, 0)), &repositories_of(at(arg, 1)), &text_of(at(arg, 2)), Path::new(&text_of(at(arg, 3)))).join(",")),
+                "recorded" => s(packages::recorded_keys(
+                    &repositories_of(at(arg, 0)),
+                    &repositories_of(at(arg, 1)),
+                    &text_of(at(arg, 2)),
+                    Path::new(&text_of(at(arg, 3))),
+                )
+                .join(",")),
                 "keep" => {
-                    let index = Index { root_key: text_of(at(arg, 0)), repository: text_of(at(arg, 1)), revocations_json: text_of(at(arg, 2)).into_bytes(), ..Index::default() };
+                    let index = Index {
+                        root_key: text_of(at(arg, 0)),
+                        repository: text_of(at(arg, 1)),
+                        revocations_json: text_of(at(arg, 2)).into_bytes(),
+                        ..Index::default()
+                    };
                     packages::keep_revocations(&index)?;
                     s("kept".into())
                 }
@@ -1385,8 +1422,14 @@ fn repositories_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                 }
                 "withdrawal" => {
                     let member = |k: &str| arg.and_then(|a| a.member(k));
-                    let lists_of = |k: &str| elements(member(k)).iter().map(|r| repository::revocations(text_of(Some(r)).as_bytes())).collect::<Result<Vec<_>, _>>();
-                    let lists = Lists { own: lists_of("own")?, official: lists_of("official")?, own_name: text_of(member("ownName")), official_name: text_of(member("officialName")) };
+                    let lists_of =
+                        |k: &str| elements(member(k)).iter().map(|r| repository::revocations(text_of(Some(r)).as_bytes())).collect::<Result<Vec<_>, _>>();
+                    let lists = Lists {
+                        own: lists_of("own")?,
+                        official: lists_of("official")?,
+                        own_name: text_of(member("ownName")),
+                        official_name: text_of(member("officialName")),
+                    };
                     let (id, version) = (text_of(member("id")), text_of(member("version")));
                     let w = packages::withdrawal(&lists, &id, &version, &strings_of(member("signers")), &strings_of(member("builds")));
                     let saying = if w.reason.is_empty() { String::new() } else { format!(" {}", packages::withdrawn_saying(&id, &version, &w)) };
@@ -1514,7 +1557,8 @@ fn moves_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                     let mut l = held(&versions::MovesLock::new()?).to_owned();
                     #[cfg(unix)]
                     {
-                        let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.path.join(".moves.lock")).unwrap();
+                        let other =
+                            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.path.join(".moves.lock")).unwrap();
                         if text_of(arg) == "shared" { other.try_lock_shared() } else { other.try_lock() }.expect("cannot hold the lock");
                         {
                             let lock = versions::MovesLock::new()?;
@@ -1590,13 +1634,21 @@ fn claim_run(format: &str, input: &[u8], scratch: &Path) -> Vec<u8> {
         o += &format!(
             "{from} to {to}: {}\n",
             attempt(|| Ok(match versions::claim_for(&plugin(from), to, &trusted)? {
-                Some(c) => format!("{}{}{}", quote(&c.opens_state_from), quote(&c.sound_changes), if c.key == publisher.public_key() { "publisher".into() } else { quote(&c.key) }),
+                Some(c) => format!(
+                    "{}{}{}",
+                    quote(&c.opens_state_from),
+                    quote(&c.sound_changes),
+                    if c.key == publisher.public_key() { "publisher".into() } else { quote(&c.key) }
+                ),
                 None => "none".into(),
             }))
         );
     }
     let only_other: BTreeSet<String> = [other.public_key()].into_iter().collect();
-    o += &format!("untrusted: {}\n", attempt(|| Ok(if versions::claim_for(&plugin("1.0"), "1.1", &only_other)?.is_some() { "claim" } else { "none" }.to_owned())));
+    o += &format!(
+        "untrusted: {}\n",
+        attempt(|| Ok(if versions::claim_for(&plugin("1.0"), "1.1", &only_other)?.is_some() { "claim" } else { "none" }.to_owned()))
+    );
     for version in ["1.0", "1.1"] {
         for (p, b) in versions::stored_builds("clap", "org.example.synth", version).unwrap() {
             o += &format!("{version} {p} {} {}\n", b.file_name().unwrap().to_string_lossy(), oscairn_package::write::bundle_digest(&b).unwrap());
@@ -1670,7 +1722,9 @@ fn layout_params(folder: &Path) -> HashMap<String, Vec<Param>> {
 fn key_twice(v: &Value) -> bool {
     match v {
         Value::Array(items) => items.iter().any(key_twice),
-        Value::Object(members) => members.iter().enumerate().any(|(i, (k, _))| members[..i].iter().any(|(j, _)| j == k)) || members.iter().any(|(_, v)| key_twice(v)),
+        Value::Object(members) => {
+            members.iter().enumerate().any(|(i, (k, _))| members[..i].iter().any(|(j, _)| j == k)) || members.iter().any(|(_, v)| key_twice(v))
+        }
         _ => false,
     }
 }
@@ -1680,7 +1734,8 @@ fn key_twice(v: &Value) -> bool {
 /// listed differences, counted: a key given twice (the first counts now, as the check reads it; serde_json took the
 /// last); files the check refuses that the old reader drew; and files the check passes that the old reader refused.
 fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<String, Vec<Param>>) -> (usize, usize, usize, Vec<String>) {
-    let recorded: Vec<Value> = std::fs::read(folder.join("layouts-drawn.txt")).unwrap().split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| json::parse(l).unwrap()).collect();
+    let recorded: Vec<Value> =
+        std::fs::read(folder.join("layouts-drawn.txt")).unwrap().split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| json::parse(l).unwrap()).collect();
     assert_eq!(recorded.len(), cases.len(), "layouts-drawn.txt has a line per layout case");
     let drawn = |n: usize| -> String {
         match (recorded[n].member("drawn"), recorded[n].member("same")) {
@@ -1712,7 +1767,13 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
             (false, Ok(l)) => {
                 // What version 2 added is empty in every file the old reader drew (no nested pages, no tabs block, no widgets, no
                 // selections).
-                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", widgets: []", "").replace(", places: [-1, -1, -1]", "").replace(", selections: []", "").replace(" }, None)", " })");
+                let new = format!("{l:?}")
+                    .replace(", tab: None", "")
+                    .replace(", tabs: [], groups: []", "")
+                    .replace(", widgets: []", "")
+                    .replace(", places: [-1, -1, -1]", "")
+                    .replace(", selections: []", "")
+                    .replace(" }, None)", " })");
                 if new == old {
                     continue;
                 }
@@ -1728,10 +1789,7 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "7 of 11579 cases still differ on Windows (library remove_folder canonicalization + POSIX-only repositories/moves vectors, #681)"
-)]
+#[cfg_attr(windows, ignore = "7 of 11579 cases still differ on Windows (library remove_folder canonicalization + POSIX-only repositories/moves vectors, #681)")]
 fn the_rust_readers_give_what_the_cpp_recorded() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/files.txt");
     let all = std::fs::read(&file).unwrap();
@@ -1825,7 +1883,12 @@ fn the_rust_readers_give_what_the_cpp_recorded() {
     }
     let _ = std::fs::remove_dir_all(&scratch);
     let (twice, refused_now, drawn_now, drawn_failures) = layouts_drawn(file.parent().unwrap(), &layouts, &sets);
-    assert!(drawn_failures.is_empty(), "{} layouts draw otherwise than before:\n{}", drawn_failures.len(), drawn_failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        drawn_failures.is_empty(),
+        "{} layouts draw otherwise than before:\n{}",
+        drawn_failures.len(),
+        drawn_failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
     // The listed differences of what the UI draws (each kind in the pull request, #23): the check refuses what the old
     // reader drew (a field the format does not define, a value of the wrong type, a row a table lacks, a key given twice
     // since #722); the check passes what it refused (an empty page, a detail before its table, 1.0, 1e0, -0, "", " 0"

@@ -70,19 +70,11 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
     match result {
         Ok(r) => {
             let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
-            Ok(format!(
-                r#"{{"added":{},"skipped":{},"notes":{},"code":{}}}"#,
-                r.added,
-                r.skipped,
-                join(&notes),
-                code_json(&r.code)
-            ))
+            Ok(format!(r#"{{"added":{},"skipped":{},"notes":{},"code":{}}}"#, r.added, r.skipped, join(&notes), code_json(&r.code)))
         }
-        Err(InstallError::CodeRefused(e)) => Err(Failure::with_data(
-            -32005,
-            e.message,
-            format!(r#"{{"reason":{},"code":{}}}"#, quote(&e.reason), code_json(&e.code)),
-        )),
+        Err(InstallError::CodeRefused(e)) => {
+            Err(Failure::with_data(-32005, e.message, format!(r#"{{"reason":{},"code":{}}}"#, quote(&e.reason), code_json(&e.code))))
+        }
         Err(InstallError::Invalid(m)) => Err(Failure::new(-32602, m)),
         Err(InstallError::Failed(m)) => Err(Failure::new(-32005, m)),
     }
@@ -190,12 +182,8 @@ pub(super) fn packages_job(session: &mut Session, p: &Value) -> Result<String> {
         })
         .collect();
     let notes: Vec<String> = j.installed.notes.iter().map(|n| quote(n)).collect();
-    let dependencies: Vec<String> = j
-        .installed
-        .dependencies
-        .iter()
-        .map(|(id, version)| format!(r#"{{"id":{},"version":{}}}"#, quote(id), quote(version)))
-        .collect();
+    let dependencies: Vec<String> =
+        j.installed.dependencies.iter().map(|(id, version)| format!(r#"{{"id":{},"version":{}}}"#, quote(id), quote(version))).collect();
     Ok(format!(
         r#"{{"job":{},"state":{},"error":{},"reason":{},"repository":{},"name":{},"claimedName":{},"rootKey":{},"serial":{},"packages":{},"package":{},"version":{},"installed":{{"added":{},"skipped":{},"notes":{},"code":{},"dependencies":{}}}}}"#,
         j.id,

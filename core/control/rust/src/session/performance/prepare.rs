@@ -9,9 +9,9 @@
 //! not ported yet, so every prepare reads fresh instances (never taking warm or playing ones,
 //! matching C++ `readTaking(root, false, false, 0, shares)`).
 
-use super::load::{field, performance_root, stamp, text, Prepared};
 use super::super::Session;
 use super::bad;
+use super::load::{field, performance_root, stamp, text, Prepared};
 use crate::files::data_home;
 use crate::json;
 use oscairn_clap_host::state;
@@ -55,11 +55,7 @@ impl Session {
             }
             if !e.seamless && !e.fades {
                 let b = self.budget();
-                let used = if self.memory_classes() {
-                    self.reserved_memory(false).saturating_add(b.margin).saturating_add(self.committed_memory())
-                } else {
-                    0
-                };
+                let used = if self.memory_classes() { self.reserved_memory(false).saturating_add(b.margin).saturating_add(self.committed_memory()) } else { 0 };
                 if !self.memory_classes() || used.saturating_add(e.memory) > b.device {
                     eprintln!("oscairn: not prepared: beside the open Performance it would not fit; it opens at the cue");
                     return Ok(false);
@@ -93,11 +89,7 @@ impl Session {
         self.performance.prepared_more.retain(|p| named.contains(&p.root));
         let first_dir = directories.get(first).map(String::as_str).unwrap_or_default();
         let first_root = performance_root(first_dir)?;
-        let already_first = self
-            .performance
-            .prepared
-            .as_ref()
-            .is_some_and(|p| p.root == first_root && p.stamp == stamp(&first_root));
+        let already_first = self.performance.prepared.as_ref().is_some_and(|p| p.root == first_root && p.stamp == stamp(&first_root));
         if !already_first {
             self.prepare_next(first_dir)?;
         }
@@ -177,18 +169,9 @@ impl Session {
             let e = self.estimate(&root.to_string_lossy())?;
             estimated_memory = e.memory;
             let b = self.budget();
-            let opp_next = self
-                .performance
-                .prepared
-                .as_ref()
-                .filter(|_| self.performance.prepared_opportunistic)
-                .map_or(0, |p| p.estimated_memory);
-            let used = self
-                .reserved_memory(false)
-                .saturating_add(b.margin)
-                .saturating_add(self.committed_memory())
-                .saturating_add(opp_next)
-                .saturating_add(held);
+            let opp_next = self.performance.prepared.as_ref().filter(|_| self.performance.prepared_opportunistic).map_or(0, |p| p.estimated_memory);
+            let used =
+                self.reserved_memory(false).saturating_add(b.margin).saturating_add(self.committed_memory()).saturating_add(opp_next).saturating_add(held);
             if !e.fits || used.saturating_add(e.memory) > b.device {
                 eprintln!("oscairn: not prepared ahead: beside the open Performance and the entries held it would not fit; it opens at the cue");
                 return Ok(None);

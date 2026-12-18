@@ -93,7 +93,17 @@ pub struct LibraryQuery {
 
 impl Default for LibraryQuery {
     fn default() -> Self {
-        LibraryQuery { text: String::new(), tags: Vec::new(), favorites: false, recent: false, limit: 200, kind: String::new(), source: String::new(), id: String::new(), types: Vec::new() }
+        LibraryQuery {
+            text: String::new(),
+            tags: Vec::new(),
+            favorites: false,
+            recent: false,
+            limit: 200,
+            kind: String::new(),
+            source: String::new(),
+            id: String::new(),
+            types: Vec::new(),
+        }
     }
 }
 
@@ -370,7 +380,11 @@ fn extract(helper: &str, s: &Shared) {
             eprintln!("oscairn: no fields for {}: {why}{tail}", job.path);
         }
         if d.id.is_empty() {
-            d.id = if job.t.identity == "content" { sha256_file(Path::new(&job.path)).unwrap_or_else(|_| sha256(job.path.as_bytes())) } else { sha256(job.path.as_bytes()) };
+            d.id = if job.t.identity == "content" {
+                sha256_file(Path::new(&job.path)).unwrap_or_else(|_| sha256(job.path.as_bytes()))
+            } else {
+                sha256(job.path.as_bytes())
+            };
         }
         let Ok(mut q) = s.queue.lock() else { return };
         q.pending.remove(&job.path);
@@ -423,7 +437,9 @@ impl Index {
 
     fn open(&mut self) -> bool {
         use rusqlite::{types::ValueRef, Connection, OpenFlags};
-        let Ok(db) = Connection::open_with_flags(&self.file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        let Ok(db) =
+            Connection::open_with_flags(&self.file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        else {
             return false;
         };
         let _ = db.busy_timeout(Duration::from_millis(2000)); // another session's library on the same data folder (tests)
@@ -621,7 +637,7 @@ pub struct Library {
     hidden_tags: Vec<String>,
     folders: Vec<String>,
     tag_colors: BTreeMap<String, String>,
-    index: Option<Index>,        // opened at the first rescan
+    index: Option<Index>,           // opened at the first rescan
     extraction: Option<Extraction>, // started when a file first needs its extractor
 }
 
@@ -650,7 +666,7 @@ impl Library {
         remove_stale_staging(&l.home);
         l.read_user();
         let _ = std::fs::remove_file(l.cache.join("index.json")); // the index before step 5's
-        // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
+                                                                  // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
         for owner in entries(&l.home.join("Types")) {
             for file in entries(&owner) {
                 if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
@@ -669,7 +685,8 @@ impl Library {
         }
         // The Setlist app's own files from before setlists were library items (version 1), each
         // made a library setlist once, the file removed (docs/setlist-format.md).
-        let old: Vec<PathBuf> = entries(&l.home.join("Setlists")).into_iter().filter(|f| is_file(f) && f.extension().is_some_and(|x| x == "json") && !hidden(f)).collect();
+        let old: Vec<PathBuf> =
+            entries(&l.home.join("Setlists")).into_iter().filter(|f| is_file(f) && f.extension().is_some_and(|x| x == "json") && !hidden(f)).collect();
         for file in old {
             let converted = read_bounded(&file, 1024 * 1024).and_then(|text| setlist_from_version_1(&text)).and_then(|mut s| {
                 s.info.id = random_id();
@@ -739,7 +756,13 @@ impl Library {
         let items = &mut self.items;
         // An item found: what was read before when its file has the same time, else read now and
         // kept in the index. Its place in items, or none.
-        let mut found = |items: &mut Vec<LibraryItem>, index: &mut Index, path: &str, modified: i64, kind: &str, read: &mut dyn FnMut() -> Option<LibraryItem>| -> Option<usize> {
+        let mut found = |items: &mut Vec<LibraryItem>,
+                         index: &mut Index,
+                         path: &str,
+                         modified: i64,
+                         kind: &str,
+                         read: &mut dyn FnMut() -> Option<LibraryItem>|
+         -> Option<usize> {
             seen.insert(path.to_owned());
             let (item, fresh) = match cached.remove(path) {
                 Some((m, item)) if m == modified && item.kind == kind => (Some(item), false),
@@ -850,7 +873,12 @@ impl Library {
                     let path = file.to_string_lossy().into_owned();
                     let Some(modified) = stamp(file) else { return };
                     let mut read = || {
-                        let mut item = LibraryItem { kind: t.kind().to_owned(), name: file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), path: path.clone(), ..LibraryItem::default() };
+                        let mut item = LibraryItem {
+                            kind: t.kind().to_owned(),
+                            name: file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                            path: path.clone(),
+                            ..LibraryItem::default()
+                        };
                         if !t.extractor.is_empty() && !helper.is_empty() {
                             // Its extractor reads it off this thread (step 4); it is listed once that answers.
                             let e = extraction.get_or_insert_with(|| Extraction::new(helper.clone()));
@@ -994,7 +1022,8 @@ impl Library {
     /// A folder for a new item of a type the library indexes (its kind or ID) named `name`, its
     /// name made safe and unique.
     pub fn new_folder(&self, name: &str, kind: &str) -> Result<PathBuf, String> {
-        let mut safe: String = name.bytes().map(|c| if c.is_ascii_alphanumeric() || c == b' ' || c == b'-' || c == b'_' { char::from(c) } else { '_' }).collect();
+        let mut safe: String =
+            name.bytes().map(|c| if c.is_ascii_alphanumeric() || c == b' ' || c == b'-' || c == b'_' { char::from(c) } else { '_' }).collect();
         safe.truncate(safe.trim_end_matches(' ').len());
         let t = item_type(&self.types, kind).filter(|t| t.indexed()).ok_or_else(|| format!("no item type {kind} keeps folders in the library"))?;
         if safe.is_empty() {
@@ -1239,7 +1268,10 @@ mod tests {
     fn an_extractor_answer_lists_the_file_with_its_identity_and_fields() {
         let identity = "ab".repeat(32);
         let item = listed_by("answers", &format!("#!/bin/sh\n[ \"$1 $2\" = \"--extract audio\" ] || exit 3\necho '{{\"identity\":\"{identity}\",\"fields\":{{\"length\":\"3:20\",\"other\":\"x\"}}}}'\n")).expect("listed");
-        assert_eq!((item.id.as_str(), item.fields.clone(), item.in_place, item.read_only), (identity.as_str(), vec![("length".to_owned(), "3:20".to_owned())], true, true));
+        assert_eq!(
+            (item.id.as_str(), item.fields.clone(), item.in_place, item.read_only),
+            (identity.as_str(), vec![("length".to_owned(), "3:20".to_owned())], true, true)
+        );
     }
 
     #[test]
