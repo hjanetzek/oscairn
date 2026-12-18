@@ -14,12 +14,12 @@
 //! or in a scene) is refused, never opened with it lost. Each comes with its section.
 
 use super::super::assignments::{press_control, valid_physical_control};
-use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::super::{functions_from, pedals_from, DeviceRule, InputKind, Lane, NoteZone, PartInput, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS};
 use super::super::{
     Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
+use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
@@ -432,8 +432,7 @@ fn control_graph(macros: &[Macro]) -> Option<&'static str> {
     if macros.iter().zip(&tabled).any(|(m, &t)| m.source_node != 0 && t) {
         return Some("a control a plugin's lane drives has a table curve below it");
     }
-    (super::super::controls::control_paths(macros) > super::super::controls::CONTROL_VISITS)
-        .then_some("a control reaches other controls by more than 4096 paths")
+    (super::super::controls::control_paths(macros) > super::super::controls::CONTROL_VISITS).then_some("a control reaches other controls by more than 4096 paths")
 }
 /// newId: a part, scene or control ID; the next one is the largest plus one.
 fn new_id(v: &Value) -> Result<u32, String> {
@@ -1324,7 +1323,16 @@ impl Session {
                     &mut seen,
                     &mut part_nodes,
                 )?;
-                let joiner = read_split_node(sp, "joiner", Some(crate::session::parts::JOIN_PLUGIN), joins, &next, &node_of, &mut seen, &mut part_nodes)?;
+                let joiner = read_split_node(
+                    sp,
+                    "joiner",
+                    Some(crate::session::parts::JOIN_PLUGIN),
+                    joins,
+                    &next,
+                    &node_of,
+                    &mut seen,
+                    &mut part_nodes,
+                )?;
                 let mut lanes = Vec::new();
                 for l in array(field(sp, "lanes")?, 16)? {
                     fields(l, &["chain", "zones", "level", "pan", "mute", "solo", "port"])?;
@@ -1766,7 +1774,10 @@ impl Session {
                         fields(t, &with(&["part", "bus"]))?;
                         target.kind = TargetKind::SendLevel;
                         (target.part, target.bus) = (integer(field(t, "part")?, u32::MAX)?, integer(field(t, "bus")?, u32::MAX)?);
-                        let send_exists = parts.iter().find(|p| p.id == target.part).is_some_and(|p| p.sends.iter().any(|s| s.bus == target.bus));
+                        let send_exists = parts
+                            .iter()
+                            .find(|p| p.id == target.part)
+                            .is_some_and(|p| p.sends.iter().any(|s| s.bus == target.bus));
                         if !send_exists {
                             return Err(bad("control target of an unknown send"));
                         }
@@ -2561,7 +2572,9 @@ mod tests {
     fn load_refuses_a_split_outside_the_part_chain() {
         let folder = TemporaryDirectory::new().unwrap();
         let part = r#"{"id":1,"name":"P","input":{"kind":"notes","port":0,"zones":[],"devices":[],"maxNotes":0,"reserve":0,"priority":0,"receive":{}},"chain":[],"splits":[{"id":1,"kind":"copy","splitter":null,"joiner":null,"lanes":[{"chain":[],"zones":[],"level":1,"pan":0,"mute":false,"solo":false},{"chain":[],"zones":[],"level":1,"pan":0,"mute":false,"solo":false}]}],"output":0,"level":1,"pan":0,"mute":false,"solo":false,"bus":0,"sends":[],"midiOut":{"devices":[],"channel":0},"key":null,"from":null}"#;
-        let doc = EMPTY.replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads()).replace(r#""parts":[]"#, &format!("\"parts\":[{part}]"));
+        let doc = EMPTY
+            .replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads())
+            .replace(r#""parts":[]"#, &format!("\"parts\":[{part}]"));
         std::fs::write(folder.path.join("performance.json"), doc).unwrap();
         let mut session = Session::new(48000.0, 256).unwrap();
         let err = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();

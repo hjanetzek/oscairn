@@ -227,8 +227,10 @@ mod tests {
 
         // Shell, alwaysAvailable, launch, reserve, lock, state, release, estimate, forget.
         assert!(req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":4,"method":"memory.shell","params":{"bytes":134217728}}"#).contains(r#""accepted":true"#));
-        assert!(req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":5,"method":"memory.alwaysAvailable","params":{"apps":[{"app":"sys","reserve":67108864}]}}"#)
-            .contains(r#""accepted":true"#));
+        assert!(
+            req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":5,"method":"memory.alwaysAvailable","params":{"apps":[{"app":"sys","reserve":67108864}]}}"#)
+                .contains(r#""accepted":true"#)
+        );
         let launched = req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":6,"method":"memory.launch","params":{"app":"looper","reserve":268435456}}"#);
         assert_eq!(launched, r#"{"jsonrpc":"2.0","id":6,"result":{"admitted":true,"offerNext":false,"reason":""}}"#);
         assert!(req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":7,"method":"memory.reserve","params":{"app":"looper","reason":"recording"}}"#)

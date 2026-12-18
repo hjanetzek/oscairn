@@ -136,8 +136,12 @@ fn plan_move_undo_forget_round_trip() {
     let mut rpc = JsonRpc::new();
 
     // Plan finds the item (noClaim because there is no signed claim).
-    let plan_resp =
-        call(&mut session, &mut rpc, "versions.plan", r#"{"plugin":{"format":"clap","id":"org.test.synth","version":"1.0"},"to":"2.0","scope":{"all":true}}"#);
+    let plan_resp = call(
+        &mut session,
+        &mut rpc,
+        "versions.plan",
+        r#"{"plugin":{"format":"clap","id":"org.test.synth","version":"1.0"},"to":"2.0","scope":{"all":true}}"#,
+    );
     let plan_id = u64_of(result(&plan_resp).member("job"));
     let plan = poll_until_done(&mut session, &mut rpc, plan_id);
     assert_eq!(str_of(plan.member("state")), "done");
@@ -288,7 +292,12 @@ fn hostile_journals_and_recovery_and_unknown_items() {
         state: "swapping".into(),
         plugin: PluginVersion { format: "clap".into(), id: "x".into(), version: "1".into() },
         to: "2".into(),
-        items: vec![JournalItem { id: "perf_rec".into(), kind: "performance".into(), revision: "r2".into(), path: "Performances/Rec.oscairn".into() }],
+        items: vec![JournalItem {
+            id: "perf_rec".into(),
+            kind: "performance".into(),
+            revision: "r2".into(),
+            path: "Performances/Rec.oscairn".into(),
+        }],
         undoing: Vec::new(),
     })
     .unwrap();
@@ -313,8 +322,12 @@ fn hostile_journals_and_recovery_and_unknown_items() {
     // Missing worker returns -32005.
     session.set_version_worker("");
     if option_env!("OSCAIRN_VERSIONS_WORKER").is_none_or(|s| s.is_empty() || !Path::new(s).is_file()) {
-        let (c, m) =
-            error(&call(&mut session, &mut rpc, "versions.plan", r#"{"plugin":{"format":"clap","id":"x","version":"1"},"to":"2","scope":{"all":true}}"#));
+        let (c, m) = error(&call(
+            &mut session,
+            &mut rpc,
+            "versions.plan",
+            r#"{"plugin":{"format":"clap","id":"x","version":"1"},"to":"2","scope":{"all":true}}"#,
+        ));
         assert_eq!(c, -32005);
         assert!(m.contains("no plugin worker program"), "{m}");
     }
@@ -322,7 +335,12 @@ fn hostile_journals_and_recovery_and_unknown_items() {
     // Unknown item in plan is returned as refused "not in the library".
     home.install_dummy_plugin("clap", "x", "2");
     session.set_version_worker(home.fake_worker());
-    let plan = call(&mut session, &mut rpc, "versions.plan", r#"{"plugin":{"format":"clap","id":"x","version":"1"},"to":"2","scope":{"items":["ghost"]}}"#);
+    let plan = call(
+        &mut session,
+        &mut rpc,
+        "versions.plan",
+        r#"{"plugin":{"format":"clap","id":"x","version":"1"},"to":"2","scope":{"items":["ghost"]}}"#,
+    );
     let done = poll_until_done(&mut session, &mut rpc, u64_of(result(&plan).member("job")));
     let Value::Array(items) = done.member("items").unwrap() else { panic!("items") };
     assert_eq!(items.len(), 1);

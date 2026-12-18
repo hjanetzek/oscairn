@@ -443,7 +443,11 @@ pub(super) fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
             };
             let mut plugins = Vec::new();
             for p in array(Some(field(Some(r), "plugins")?), 4096)? {
-                plugins.push((text(Some(field(Some(p), "format")?))?, text(Some(field(Some(p), "id")?))?, text(Some(field(Some(p), "version")?))?));
+                plugins.push((
+                    text(Some(field(Some(p), "format")?))?,
+                    text(Some(field(Some(p), "id")?))?,
+                    text(Some(field(Some(p), "version")?))?,
+                ));
             }
             if let Some(v) = r.member("sha256") {
                 pkg.sha256 = text(Some(v))?;
@@ -494,7 +498,11 @@ pub(super) fn read_recorded() -> Result<(Vec<Recorded>, bool), String> {
                     let mut builds = Vec::new();
                     if let Some(bv) = q.member("builds") {
                         for b in array(Some(bv), 64)? {
-                            builds.push((text(Some(field(Some(b), "format")?))?, text(Some(field(Some(b), "id")?))?, text(Some(field(Some(b), "version")?))?));
+                            builds.push((
+                                text(Some(field(Some(b), "format")?))?,
+                                text(Some(field(Some(b), "id")?))?,
+                                text(Some(field(Some(b), "version")?))?,
+                            ));
                         }
                     }
                     part_builds.push(builds);
@@ -525,7 +533,11 @@ pub(super) fn write_recorded(all: &[Recorded]) -> Result<(), String> {
         if !out.is_empty() {
             out.push(',');
         }
-        let plugins: Vec<String> = r.plugins.iter().map(|(f, i, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(i), quote(v))).collect();
+        let plugins: Vec<String> = r
+            .plugins
+            .iter()
+            .map(|(f, i, v)| format!(r#"{{"format":{},"id":{},"version":{}}}"#, quote(f), quote(i), quote(v)))
+            .collect();
         let signers: Vec<String> = r.package.signers.iter().map(|k| quote(k)).collect();
         let needs: Vec<String> = r.needs.iter().map(|(i, v)| format!(r#"{{"id":{},"version":{}}}"#, quote(i), quote(v))).collect();
         out += &format!(
@@ -843,7 +855,11 @@ fn plugins_of(document: &Path) -> Result<BTreeSet<PluginKey>, String> {
     if let Some(doc) = json::parse(&bytes) {
         for node in node_list(&doc)? {
             let plugin = field(Some(node), "plugin")?;
-            out.insert((text(Some(field(Some(plugin), "format")?))?, text(Some(field(Some(plugin), "id")?))?, text(Some(field(Some(plugin), "version")?))?));
+            out.insert((
+                text(Some(field(Some(plugin), "format")?))?,
+                text(Some(field(Some(plugin), "id")?))?,
+                text(Some(field(Some(plugin), "version")?))?,
+            ));
         }
     }
     Ok(out)
@@ -910,8 +926,11 @@ impl Session {
     /// `Session::loadPerformanceFromLibrary` (`library.load`).
     pub fn load_performance_from_library(&mut self, id: &str, fresh: bool) -> Result<(), String> {
         let mut l = open_library()?;
-        let path =
-            l.find(id).filter(|item| item.kind == "performance").map(|item| item.path.clone()).ok_or_else(|| bad("no such Performance in the library"))?;
+        let path = l
+            .find(id)
+            .filter(|item| item.kind == "performance")
+            .map(|item| item.path.clone())
+            .ok_or_else(|| bad("no such Performance in the library"))?;
         self.load_performance(&path, fresh)?;
         l.used(id)?;
         Ok(())
@@ -1184,8 +1203,12 @@ impl Session {
         for w in &self.performance.warm {
             if let Some(host) = &w.host {
                 let path = host.descriptor(|d| d.path.to_string_lossy().into_owned());
-                let deps =
-                    host.asset_dependencies().unwrap_or_default().into_iter().map(|(library, path, sha256, _)| AssetRef { library, path, sha256 }).collect();
+                let deps = host
+                    .asset_dependencies()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(library, path, sha256, _)| AssetRef { library, path, sha256 })
+                    .collect();
                 warm_hosts.push(LoadedHost { path, assets: deps });
             }
         }
@@ -1207,7 +1230,9 @@ impl Session {
                 }
                 refs_match(&x.refs) || it.iter().any(|u| u.plugins.iter().any(|k| x.plugins.contains(k)))
             };
-            let loaded_match = |h: &LoadedHost| refs_match(&h.assets) || it.iter().any(|u| u.folders.iter().any(|f| h.path.starts_with(f)));
+            let loaded_match = |h: &LoadedHost| {
+                refs_match(&h.assets) || it.iter().any(|u| u.folders.iter().any(|f| h.path.starts_with(f)))
+            };
             let met = |least: &str| {
                 units.iter().any(|u| {
                     u.part.id == target_id

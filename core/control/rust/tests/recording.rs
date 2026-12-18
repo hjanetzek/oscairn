@@ -114,19 +114,13 @@ fn recording_slice_one_end_to_end() {
     assert!(!storage.contains(r#""capacity":0"#), "{storage}");
 
     // record.export copies atomically into destination and refuses duplicate destination or missing take.
-    let bad_exp =
-        call(&mut rpc, &mut session, "record.export", &format!(r#"{{"take":999,"folder":{}}}"#, oscairn_control::json::quote(&export_into.to_string_lossy())));
+    let bad_exp = call(&mut rpc, &mut session, "record.export", &format!(r#"{{"take":999,"folder":{}}}"#, oscairn_control::json::quote(&export_into.to_string_lossy())));
     assert!(bad_exp.contains(r#""code":-32602"#) && bad_exp.contains("no such take"), "{bad_exp}");
 
     let rel_exp = call(&mut rpc, &mut session, "record.export", &format!(r#"{{"take":{first_id},"folder":"relative"}}"#));
     assert!(rel_exp.contains(r#""code":-32602"#) && rel_exp.contains("folder is not a folder that is there"), "{rel_exp}");
 
-    let exp = call(
-        &mut rpc,
-        &mut session,
-        "record.export",
-        &format!(r#"{{"take":{first_id},"folder":{}}}"#, oscairn_control::json::quote(&export_into.to_string_lossy())),
-    );
+    let exp = call(&mut rpc, &mut session, "record.export", &format!(r#"{{"take":{first_id},"folder":{}}}"#, oscairn_control::json::quote(&export_into.to_string_lossy())));
     assert!(exp.contains(r#""job":1"#), "{exp}");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut done = false;

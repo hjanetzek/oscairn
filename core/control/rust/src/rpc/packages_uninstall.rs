@@ -38,10 +38,17 @@ pub(super) fn library_contents(session: &Session, p: &Value) -> Result<String> {
     fields(p, &["file"])?;
     let file = string(p.member("file"))?;
     let a = session.archive_contents(file).map_err(|e| Failure::new(-32005, e))?;
-    let items: Vec<String> = a.items.iter().map(|i| format!(r#"{{"kind":{},"id":{},"name":{}}}"#, quote(&i.kind), quote(&i.id), quote(&i.name))).collect();
+    let items: Vec<String> = a
+        .items
+        .iter()
+        .map(|i| format!(r#"{{"kind":{},"id":{},"name":{}}}"#, quote(&i.kind), quote(&i.id), quote(&i.name)))
+        .collect();
     let code: Vec<String> = a.code.iter().map(signer_json).collect();
-    let source =
-        if a.source_url.is_empty() { "null".to_owned() } else { format!(r#"{{"url":{},"revision":{}}}"#, quote(&a.source_url), quote(&a.source_revision)) };
+    let source = if a.source_url.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(r#"{{"url":{},"revision":{}}}"#, quote(&a.source_url), quote(&a.source_revision))
+    };
     Ok(format!(
         r#"{{"id":{},"name":{},"kind":{},"items":{},"code":{},"signer":{},"license":{},"source":{source},"format":{},"release":{},"parts":{}}}"#,
         quote(&a.id),
@@ -86,7 +93,9 @@ pub(super) fn uninstall(session: &mut Session, p: &Value) -> Result<String> {
     }
     let even_if_used = p.member("evenIfUsed").is_some() && boolean(p.member("evenIfUsed"))?;
     let with_data = p.member("withData").is_some() && boolean(p.member("withData"))?;
-    let removed = session.uninstall_package(id, version, &with_unused, all_unused, even_if_used, with_data).map_err(|e| Failure::new(-32005, e))?;
+    let removed = session
+        .uninstall_package(id, version, &with_unused, all_unused, even_if_used, with_data)
+        .map_err(|e| Failure::new(-32005, e))?;
     let out: Vec<String> = removed.iter().map(|x| part_json(x, false)).collect();
     Ok(format!(r#"{{"removed":{}}}"#, join(&out)))
 }

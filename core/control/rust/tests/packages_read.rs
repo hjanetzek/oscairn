@@ -184,7 +184,10 @@ fn packages_installed_and_removal_dependents() -> Result<(), String> {
     }
 
     // Format 4 package "pkg-top" needing "samples" and containing library "lib-a" and app "org.x.app".
-    write_file(&home.path.join("Apps/org.x.app@1.0/installed.json"), br#"{"listing":"abc","name":"App","installed":1,"key":"k","permissions":[]}"#)?;
+    write_file(
+        &home.path.join("Apps/org.x.app@1.0/installed.json"),
+        br#"{"listing":"abc","name":"App","installed":1,"key":"k","permissions":[]}"#,
+    )?;
     // Incomplete app folder and .removing folder to verify settleApps sweeps them.
     fs::create_dir_all(home.path.join("Apps/org.x.partial@0.1")).map_err(|e| e.to_string())?;
     fs::create_dir_all(home.path.join("Apps/.org.x.old@0.1.removing")).map_err(|e| e.to_string())?;

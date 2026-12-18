@@ -334,17 +334,11 @@ fn performance_prepare_and_warmth() -> Result<(), String> {
     let qb = quote(&dir_b.to_string_lossy());
 
     // Initially neither is warm.
-    assert_eq!(
-        bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?,
-        vec![false, false]
-    );
+    assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?, vec![false, false]);
 
     // Single prepare.
     assert!(as_bool(result_of(&call(&mut rpc, &mut s2, "performance.prepare", &format!(r#"{{"directory":{qa}}}"#))?)?.member("prepared"))?);
-    assert_eq!(
-        bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?,
-        vec![true, false]
-    );
+    assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?, vec![true, false]);
     let ms = s2.memory_state();
     assert!(ms.next_prepared && ms.next_committed);
 
@@ -353,27 +347,18 @@ fn performance_prepare_and_warmth() -> Result<(), String> {
     let mr = result_of(&multi)?;
     assert!(as_bool(mr.member("prepared"))?);
     assert_eq!(bool_list(mr.member("held"))?, vec![true, true]);
-    assert_eq!(
-        bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?,
-        vec![true, true]
-    );
+    assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?, vec![true, true]);
 
     // Touching A/performance.json invalidates its warmth.
     thread::sleep(Duration::from_millis(20));
     let doc_a = dir_a.join("performance.json");
     let bytes = fs::read(&doc_a).map_err(|e| e.to_string())?;
     fs::write(&doc_a, &bytes).map_err(|e| e.to_string())?;
-    assert_eq!(
-        bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?,
-        vec![false, true]
-    );
+    assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?, vec![false, true]);
 
     // Clearing via empty directory drops everything.
     assert!(!as_bool(result_of(&call(&mut rpc, &mut s2, "performance.prepare", r#"{"directory":""}"#)?)?.member("prepared"))?);
-    assert_eq!(
-        bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?,
-        vec![false, false]
-    );
+    assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa},{qb}]}}"#))?)?.member("warm"))?, vec![false, false]);
     assert!(!s2.memory_state().next_prepared);
 
     // Empty `directories` array is rejected (-32602).

@@ -4,7 +4,8 @@
 
 use super::packages_read::{
     app_folder, app_record, app_versions, asset_library_version, bad, forget_removed, make_tree_writable, open_library, present, read_recorded, remove_app,
-    settle_apps, store_folder, stored_builds, stored_identity, write_recorded, InstalledPackage, PackagePart, PackagePartInfo, Recorded, RECORDED_MUTEX,
+    settle_apps, store_folder, stored_builds, stored_identity, write_recorded, InstalledPackage, PackagePart, PackagePartInfo, Recorded,
+    RECORDED_MUTEX,
 };
 use super::Session;
 use crate::files::data_home;
@@ -163,7 +164,11 @@ pub(super) fn open_package4(path: &Path) -> Result<Option<OpenedPackage4>, Strin
 impl Session {
     /// `Session::judge` (`trust.cpp`): revoked wins, then trusted for `kind`'s scope, else unknown or unsigned.
     pub(super) fn judge(&self, kind: &str, signatures: &[Signature]) -> Result<Signer, String> {
-        let mut out = Signer { kind: kind.to_owned(), status: if signatures.is_empty() { "unsigned" } else { "unknown" }.to_owned(), ..Signer::default() };
+        let mut out = Signer {
+            kind: kind.to_owned(),
+            status: if signatures.is_empty() { "unsigned" } else { "unknown" }.to_owned(),
+            ..Signer::default()
+        };
         let Some(first) = signatures.first() else { return Ok(out) };
         let scope = match kind {
             "plugin" => "plugins",
@@ -414,7 +419,12 @@ impl Session {
         if !even_if_used && (for_platform.is_empty() || for_platform == this_platform) {
             let holders: Vec<InstalledPackage> = {
                 let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                read_recorded()?.0.into_iter().filter(|r| r.plugins.iter().any(|(f, i, v)| f == format && i == id && v == version)).map(|r| r.package).collect()
+                read_recorded()?
+                    .0
+                    .into_iter()
+                    .filter(|r| r.plugins.iter().any(|(f, i, v)| f == format && i == id && v == version))
+                    .map(|r| r.package)
+                    .collect()
             };
             for h in holders {
                 self.refuse_dependents(&h.id, &h.version, &h.kind)?;
@@ -481,8 +491,11 @@ impl Session {
                         all.retain(|x| !(x.package.id == p.id && x.package.kind == "package"));
                         write_recorded(&all)?;
                     }
-                    let held_library =
-                        |lib_id: &str| records.iter().any(|r| r.package.id != p.id && r.package.parts.iter().any(|x| x.kind == "library" && x.id == lib_id));
+                    let held_library = |lib_id: &str| {
+                        records
+                            .iter()
+                            .any(|r| r.package.id != p.id && r.package.parts.iter().any(|x| x.kind == "library" && x.id == lib_id))
+                    };
                     let mut lib = open_library()?;
                     for q in &p.parts {
                         if q.kind == "library" && !held_library(&q.id) {
@@ -494,8 +507,9 @@ impl Session {
                     for r in records {
                         if r.package.id == p.id && r.package.kind == "package" {
                             for (f, i, v) in &r.plugins {
-                                let held_plugin =
-                                    records.iter().any(|o| o.package.id != p.id && o.plugins.iter().any(|(of, oi, ov)| of == f && oi == i && ov == v));
+                                let held_plugin = records
+                                    .iter()
+                                    .any(|o| o.package.id != p.id && o.plugins.iter().any(|(of, oi, ov)| of == f && oi == i && ov == v));
                                 if stored_identity(&store_folder(f, i, v)?).id == *i && !held_plugin {
                                     self.remove_plugin_inner(f, i, v, "", anyway)?;
                                 }
@@ -508,7 +522,9 @@ impl Session {
                         }
                     }
                     for q in &p.parts {
-                        let held_app = records.iter().any(|r| r.package.id != p.id && r.package.parts.iter().any(|x| x.kind == "app" && x.id == q.id));
+                        let held_app = records
+                            .iter()
+                            .any(|r| r.package.id != p.id && r.package.parts.iter().any(|x| x.kind == "app" && x.id == q.id));
                         if q.kind == "app" && !held_app {
                             for v in app_versions(&q.id, true)? {
                                 remove_app(&app_folder(&q.id, &v)?);
@@ -550,8 +566,11 @@ impl Session {
     ) -> Result<Vec<PackagePart>, String> {
         settle_apps()?;
         let removal = self.package_removal(id, version)?;
-        let name =
-            if removal.package.version.is_empty() { removal.package.name.clone() } else { format!("{} {}", removal.package.name, removal.package.version) };
+        let name = if removal.package.version.is_empty() {
+            removal.package.name.clone()
+        } else {
+            format!("{} {}", removal.package.name, removal.package.version)
+        };
         let mut list = String::new();
         for d in &removal.dependents {
             if d.kind == "open" {

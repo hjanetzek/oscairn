@@ -186,7 +186,12 @@ fn query_favorite_tag_edit_copy_delete_roundtrip() {
     );
 
     // Edit metadata (and confirm open performance.info is untouched when ID differs).
-    call(&mut rpc, &mut session, "library.edit", r##"{"id":"id-alpha","name":"Alpha Edited","description":"Updated","tags":["pad"],"color":"#445566"}"##);
+    call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        r##"{"id":"id-alpha","name":"Alpha Edited","description":"Updated","tags":["pad"],"color":"#445566"}"##,
+    );
     let eq = call(&mut rpc, &mut session, "library.query", r#"{"id":"id-alpha"}"#);
     let edited = &array_field(eq.member("result").unwrap(), "items")[0];
     assert_eq!(str_field(edited, "name"), "Alpha Edited");
@@ -256,7 +261,12 @@ fn locked_library_in_place_and_missing_plugins() {
     assert_eq!(str_field(fitem, "library"), "pack1");
 
     // Editing a locked library item is refused.
-    let (code, msg) = err_code_msg(&call(&mut rpc, &mut session, "library.edit", r#"{"id":"factory-1","name":"X","description":"","tags":[]}"#));
+    let (code, msg) = err_code_msg(&call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        r#"{"id":"factory-1","name":"X","description":"","tags":[]}"#,
+    ));
     assert_eq!((code, msg.as_str()), (-32005, "Performance: a locked library's items cannot be edited; copy it into your own first"));
 
     // Copying a locked library item succeeds without " copy" suffix and sets origin.
@@ -277,15 +287,17 @@ fn locked_library_in_place_and_missing_plugins() {
     let wav_id = str_field(&wav, "id");
     assert_eq!(wav.member("readOnly"), Some(&Value::Bool(true)));
 
-    let (_, edit_msg) = err_code_msg(&call(&mut rpc, &mut session, "library.edit", &format!(r#"{{"id":"{wav_id}","name":"X","description":"","tags":[]}}"#)));
+    let (_, edit_msg) = err_code_msg(&call(
+        &mut rpc,
+        &mut session,
+        "library.edit",
+        &format!(r#"{{"id":"{wav_id}","name":"X","description":"","tags":[]}}"#),
+    ));
     assert_eq!(edit_msg, "Performance: it is read-only: the package of its type is not installed, or it is indexed in place");
     let (_, copy_msg) = err_code_msg(&call(&mut rpc, &mut session, "library.copy", &format!(r#"{{"id":"{wav_id}"}}"#)));
     assert_eq!(copy_msg, "Performance: it is read-only: the package of its type is not installed, or it is indexed in place");
     let (_, del_msg) = err_code_msg(&call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{wav_id}"}}"#)));
-    assert_eq!(
-        del_msg,
-        "Performance: an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead"
-    );
+    assert_eq!(del_msg, "Performance: an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead");
     assert!(wav_dir.join("kick.wav").exists());
 }
 

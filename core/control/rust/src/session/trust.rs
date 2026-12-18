@@ -126,7 +126,11 @@ fn official_publisher() -> TrustedKey {
 }
 
 fn key_file(name: &str) -> Result<PathBuf, TrustError> {
-    if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_')) {
+    if name.is_empty()
+        || name.len() > 64
+        || name.starts_with('.')
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
         return Err(TrustError::Invalid("a key's name is letters, digits, '.', '-' and '_', at most 64, not starting with '.'".to_owned()));
     }
     Ok(data_home().map_err(TrustError::Failed)?.join("Keys").join(format!("{name}.key")))
@@ -167,7 +171,13 @@ impl Session {
         let mut keys = self.with_built_in(read_trust()?);
         for r in self.shipped_repositories() {
             if !keys.iter().any(|k| k.key == r.key) {
-                keys.push(TrustedKey { id: signing::key_id(&r.key), key: r.key, name: r.name, scope: vec!["repositories".to_owned()], revoked: false });
+                keys.push(TrustedKey {
+                    id: signing::key_id(&r.key),
+                    key: r.key,
+                    name: r.name,
+                    scope: vec!["repositories".to_owned()],
+                    revoked: false,
+                });
             }
         }
         Ok(keys)

@@ -108,7 +108,12 @@ fn repository_round_trip_persistence_and_trust() {
     assert!(as_bool(list[0].member("enabled")));
 
     // Add with trailing slash and omitted name -> stripped slash, default name "Repository <keyId>", trusts key.
-    let r = call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://repo.example.com///","key":"{KEY_A}"}}"#));
+    let r = call(
+        &mut session,
+        &mut rpc,
+        "packages.addRepository",
+        &format!(r#"{{"address":"https://repo.example.com///","key":"{KEY_A}"}}"#),
+    );
     assert!(as_bool(result(&r).member("accepted")));
 
     let r = call(&mut session, &mut rpc, "packages.repositories", "{}");
@@ -137,7 +142,12 @@ fn repository_round_trip_persistence_and_trust() {
     assert!(!as_bool(list[1].member("enabled")));
 
     // Add a second repo sharing KEY_A and remove the first -> KEY_A stays trusted because still shared.
-    call(&mut session2, &mut rpc2, "packages.addRepository", &format!(r#"{{"address":"https://mirror.example.com","key":"{KEY_A}","name":"Mirror"}}"#));
+    call(
+        &mut session2,
+        &mut rpc2,
+        "packages.addRepository",
+        &format!(r#"{{"address":"https://mirror.example.com","key":"{KEY_A}","name":"Mirror"}}"#),
+    );
     call(&mut session2, &mut rpc2, "packages.removeRepository", r#"{"address":"https://repo.example.com/"}"#);
     let trust_text = std::fs::read_to_string(home.path.join("trust.json")).unwrap();
     assert!(trust_text.contains(KEY_A));
@@ -164,9 +174,19 @@ fn repository_disambiguation_and_device_repositories() {
     assert!(as_bool(result(&r).member("accepted")));
 
     // Add a user repo named "  oscairn " (collides with Oscairn, different key) -> disambiguated by key.
-    call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://fake.example.com","key":"{KEY_B}","name":"  oscairn "}}"#));
+    call(
+        &mut session,
+        &mut rpc,
+        "packages.addRepository",
+        &format!(r#"{{"address":"https://fake.example.com","key":"{KEY_B}","name":"  oscairn "}}"#),
+    );
     // Add another user repo with same name "Vendor" and same key KEY_A -> disambiguated by address.
-    call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://vendor2.example.com","key":"{KEY_A}","name":"Vendor"}}"#));
+    call(
+        &mut session,
+        &mut rpc,
+        "packages.addRepository",
+        &format!(r#"{{"address":"https://vendor2.example.com","key":"{KEY_A}","name":"Vendor"}}"#),
+    );
 
     let r = call(&mut session, &mut rpc, "packages.repositories", "{}");
     let list = as_array(result(&r).member("repositories"));
@@ -210,8 +230,7 @@ fn repository_hostile_and_revoked_inputs() {
     assert_eq!(code, -32602);
     // Name > 256 bytes rejected.
     let long_name = "x".repeat(257);
-    let (code, _) =
-        error(&call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://a.com","key":"{KEY_A}","name":"{long_name}"}}"#)));
+    let (code, _) = error(&call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://a.com","key":"{KEY_A}","name":"{long_name}"}}"#)));
     assert_eq!(code, -32602);
     // Duplicate official in setDeviceRepositories rejected.
     let (code, _) = error(&call(
@@ -228,8 +247,7 @@ fn repository_hostile_and_revoked_inputs() {
         format!("{{\"format\":\"oscairn.trust\",\"version\":1,\"keys\":[\n  {{\"key\":\"{KEY_C}\",\"name\":\"Bad\",\"scope\":[],\"revoked\":true}}\n]}}\n"),
     )
     .unwrap();
-    let (code, msg) =
-        error(&call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://revoked.example.com","key":"{KEY_C}"}}"#)));
+    let (code, msg) = error(&call(&mut session, &mut rpc, "packages.addRepository", &format!(r#"{{"address":"https://revoked.example.com","key":"{KEY_C}"}}"#)));
     assert_eq!(code, -32602);
     assert!(msg.contains("revoked"));
 }
@@ -330,7 +348,11 @@ fn assets_uninstall_and_collect_respect_users_and_dependency() {
     // Mark org.test.manual as used by a saved Performance root.
     let perf_dir = home.path.join("ext-perf");
     std::fs::create_dir_all(&perf_dir).unwrap();
-    std::fs::write(perf_dir.join("performance.json"), r#"{"nodes":[{"assets":[{"library":"org.test.manual","path":"tone.wav","sha256":"0000"}]}]}"#).unwrap();
+    std::fs::write(
+        perf_dir.join("performance.json"),
+        r#"{"nodes":[{"assets":[{"library":"org.test.manual","path":"tone.wav","sha256":"0000"}]}]}"#,
+    )
+    .unwrap();
     std::fs::write(home.path.join("assets").join("roots.tsv"), format!("{}\torg.test.manual\t0000\ttone.wav\n", perf_dir.display())).unwrap();
 
     // Uninstall of used library is refused.

@@ -11,8 +11,8 @@
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
 use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, EndpointKind, MidiClockEvent, MidiEndpoint, SessionAudio, GROUP_ROLES};
-use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use oscairn_engine_core::Event;
+use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -82,12 +82,12 @@ struct Replay {
     sockets: Option<Sockets>,
     live: bool,
     repeat: Option<(u32, Vec<Vec<u8>>)>, // "! repeat N" until "! end"
-    inputs: Vec<MidiEndpoint>,           // the host's MIDI inputs, as "! input" lines gave them
-    panel: Vec<ControlGroup>,            // the host profile's groups, as "! panel" lines gave them
-    outputs: Vec<MidiEndpoint>,          // the host's MIDI outputs, as "! output" lines gave them
-    input_channels: u32,                 // the session's audio inputs ("! session RATE FRAMES INPUTS")
-    events: Vec<(Event, u8)>,            // "! event" lines', for the next render's first block
-    clocks: Vec<MidiClockEvent>,         // "! clock" lines', likewise
+    inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
+    panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
+    outputs: Vec<MidiEndpoint>, // the host's MIDI outputs, as "! output" lines gave them
+    input_channels: u32,        // the session's audio inputs ("! session RATE FRAMES INPUTS")
+    events: Vec<(Event, u8)>,   // "! event" lines', for the next render's first block
+    clocks: Vec<MidiClockEvent>, // "! clock" lines', likewise
 }
 
 /// "HEX": 1 to 3 bytes in lowercase hex.
