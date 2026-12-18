@@ -281,7 +281,7 @@ pub unsafe extern "C" fn oscairn_server_released(server: *const LocalServer) -> 
 
 /// One block (Session::process): the layout's `inputs` (`input_count` channels), `outputs`, `count` events (kick::clap::Event,
 /// 64 bytes each, sorted, offsets in the block) each from its source in `sources` (null: untagged), `clock_count` MIDI clock
-/// messages. False: invalid arguments, outputs silenced. Allocates nothing, takes no lock.
+/// messages. False: invalid arguments or a panic part-way, outputs silenced. Allocates nothing, takes no lock.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)] // Session::process's own
 pub unsafe extern "C" fn oscairn_session_audio_process_with(
@@ -297,16 +297,19 @@ pub unsafe extern "C" fn oscairn_session_audio_process_with(
     clocks: *const MidiClockEvent,
     clock_count: u32,
 ) -> bool {
-    guard(false, None, || {
-        // SAFETY: a live audio side, on the audio thread alone.
-        let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
-        // SAFETY: the caller's arrays of those counts.
-        let (inputs, outputs, events, clocks) = unsafe {
-            (slice(inputs, input_count as usize), slice(outputs, output_count as usize), slice(events, count as usize), slice(clocks, clock_count as usize))
-        };
-        // SAFETY: as above; `count` sources when not null.
-        let sources = unsafe { slice(sources, if sources.is_null() { 0 } else { count as usize }) };
-        audio.process_with(inputs, outputs, frames, events, clocks, sources)
+    // SAFETY: a live audio side, on the audio thread alone.
+    let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
+    // SAFETY: the caller's arrays of those counts.
+    let (inputs, outputs, events, clocks) = unsafe {
+        (slice(inputs, input_count as usize), slice(outputs, output_count as usize), slice(events, count as usize), slice(clocks, clock_count as usize))
+    };
+    // SAFETY: as above; `count` sources when not null.
+    let sources = unsafe { slice(sources, if sources.is_null() { 0 } else { count as usize }) };
+    // A panic part-way leaves the outputs silent (the device plays them whatever this returns, ChannelMap.h), never the
+    // last block again.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| audio.process_with(inputs, outputs, frames, events, clocks, sources))).unwrap_or_else(|_| {
+        audio.fail_block(outputs, frames);
+        false
     })
 }
 
@@ -761,5 +764,23 @@ mod tests {
         // SAFETY: report NUL-ended it.
         assert_eq!(unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap(), "a panic in the Rust control layer");
         assert!(guard(std::ptr::null_mut::<u8>(), None, || panic!("inside")).is_null());
+    }
+
+    /// A block that panics part-way leaves its outputs silent and sends no MIDI, not what was there before.
+    #[test]
+    fn a_panicking_block_is_silent() -> Result<(), String> {
+        let mut session = Session::new(48000.0, 256)?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        let (mut left, mut right) = (vec![0.5f32; 256], vec![0.5f32; 256]);
+        let outputs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        crate::session::PANIC_IN_BLOCK.store(true, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a live audio side, two channels of 256 frames, no inputs, events or clocks.
+        let played = unsafe {
+            oscairn_session_audio_process_with(&mut audio, std::ptr::null(), 0, outputs.as_ptr(), 2, 256, std::ptr::null(), 0, std::ptr::null(), std::ptr::null(), 0)
+        };
+        assert!(!played, "the block failed");
+        assert!(left.iter().chain(&right).all(|&x| x == 0.0), "and its outputs are silent");
+        assert!(audio.midi_output().is_empty(), "with no MIDI out");
+        Ok(())
     }
 }

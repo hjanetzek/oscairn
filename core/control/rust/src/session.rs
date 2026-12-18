@@ -218,6 +218,9 @@ const MAX_SOURCES: usize = 64; // note_zone.h's maxSources
 pub const MAX_INPUT_EVENTS: usize = 256; // Session::maxInputEvents
 pub const MAX_CLOCK_EVENTS: usize = 1024; // Session::maxClockEvents
 const MAX_MIDI_OUT: usize = 1024 + 8; // Graph::maxMidiOut and the clock's
+/// The next block panics once past its argument checks (capi.rs's test of the seam's guard).
+#[cfg(test)]
+pub(crate) static PANIC_IN_BLOCK: AtomicBool = AtomicBool::new(false);
 const MASTER_SLOTS: [u32; 2] = [1, 2]; // Session::masterSlots
 pub const COMMAND_CAPACITY: usize = 4096; // Session::commandCapacity
 const HISTORY_CAPACITY: usize = 4096; // Session::historyCapacity
@@ -2183,6 +2186,11 @@ impl SessionAudio {
             self.graph.silence(outputs, frames);
             return false;
         }
+        #[cfg(test)]
+        #[allow(clippy::panic)]
+        if PANIC_IN_BLOCK.swap(false, Relaxed) {
+            panic!("a block's panic, for the seam's test");
+        }
         // A new Performance: the transport starts again, and the clock messages of the last block were the last one's.
         let mut clocks = clocks;
         if self.graph.begin_block() {
@@ -2330,6 +2338,13 @@ impl SessionAudio {
 
     /// Session::midiOutput (audio thread, after process): the block's MIDI for hardware outputs in time order; each
     /// message's ports are the output numbers in the session status's midiOutputs, a bit each.
+    /// A block that ended part-way (a panic caught at the seam): silence in `outputs` for `frames` and no MIDI out, never
+    /// what the last block left there, as a block refused for its arguments.
+    pub fn fail_block(&mut self, outputs: &[*mut f32], frames: u32) {
+        self.graph.silence(outputs, frames);
+        self.midi_out_count = 0;
+    }
+
     pub fn midi_output(&self) -> &[MidiMessage] {
         self.midi_out.get(..self.midi_out_count).unwrap_or_default()
     }
