@@ -14,8 +14,10 @@ target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
     OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
 # RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine's AudioEngine (compiled here, in a namespace of its own)
-# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h), the staticlib first on
-# the link line so that it, not the engine core's, holds the Rust both carry.
+# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h). Its staticlib comes first on
+# the link line and is built with the engine core's features and flags (core/control/rust/Cargo.toml), so it holds every
+# symbol of the engine core's staticlib, which the C++ libraries bring after it: the linker resolves them all from it and
+# pulls no object of the other, so the binary has one engine core whatever the linker (GNU ld stops on a duplicate).
 if(OSCAIRN_CONTROL STREQUAL "rust")
     if(WIN32)
         message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
