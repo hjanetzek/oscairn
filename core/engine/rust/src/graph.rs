@@ -4,9 +4,9 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! shortcut: in-process CLAP plugins only, with notes, audio routes and parameter lanes (mappings and controls); no worker
-//! placement, shared engines or effect contexts, MIDI taps, listener or audio helpers yet. Each comes with the Session
-//! section that first needs it (the #23 plan for step 4).
+//! shortcut: in-process CLAP plugins only, with notes, audio routes, parameter lanes (mappings and controls) and a
+//! listener; no worker placement, shared engines or effect contexts, MIDI taps or audio helpers yet. Each comes with
+//! the Session section that first needs it (the #23 plan for step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -182,7 +182,14 @@ struct Plan {
     replacement: u64, // Graph::Plan::replacementSerial: a plan from publish_replacement differs from the one before
     ramp_gains: bool, // a played change: the gains of routes in both plans, and those ending, ramp over 5 ms
 }
+/// Graph::Listener: receives note events entering or emitted by each node during a block.
+/// Called on the audio thread; implementations must not allocate, take locks, or perform I/O.
+pub trait Listener {
+    fn events(&mut self, node: u32, events: &[Event], emitted: bool);
+}
+
 struct Step {
+    node: u32,
     host: Arc<Host>,
     _activity: Arc<Activity>,
     _peaks: Arc<Peaks>,
@@ -224,6 +231,9 @@ struct Exchange {
     queue_head: AtomicUsize,
     queue_tail: AtomicUsize,
     frames: AtomicU64, // the frames processed, written by the audio thread alone (Graph::frames_)
+    rate: AtomicU64,   // sample rate bits (Graph::set_sample_rate), written by control thread, read by audio thread
+    pause_held: AtomicBool,   // Graph::pause_ (AudioPause): control thread wants audio blocks paused
+    pause_inside: AtomicBool, // audio thread is currently inside GraphAudio::process
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -339,6 +349,9 @@ impl Graph {
             queue_head: AtomicUsize::new(0),
             queue_tail: AtomicUsize::new(0),
             frames: AtomicU64::new(0),
+            rate: AtomicU64::new(rate.to_bits()),
+            pause_held: AtomicBool::new(false),
+            pause_inside: AtomicBool::new(false),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -389,6 +402,57 @@ impl Graph {
     pub fn rate(&self) -> f64 {
         self.rate
     }
+
+    /// Graph::setSampleRate: pauses the audio thread while reconfiguring every live and retired plugin host at `rate`
+    /// (keeping `max_frames`). Returns an error listing every host that refused, after attempting the rest.
+    pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err("A sample rate must be positive".into());
+        }
+        if rate == self.rate {
+            return Ok(());
+        }
+        struct PauseHold<'a>(&'a Exchange);
+        impl Drop for PauseHold<'_> {
+            fn drop(&mut self) {
+                self.0.pause_held.store(false, SeqCst);
+            }
+        }
+        self.exchange.pause_held.store(true, SeqCst);
+        let _hold = PauseHold(&self.exchange);
+        while self.exchange.pause_inside.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        let mut done = std::collections::BTreeSet::new();
+        let mut failed = String::new();
+        let mut follow = |host: &Arc<Host>| {
+            if !done.insert(Arc::as_ptr(host) as usize) {
+                return;
+            }
+            if let Err(e) = host.reconfigure(rate, self.max_frames) {
+                let name = host.descriptor(|d| d.name.to_string_lossy().into_owned());
+                if !failed.is_empty() {
+                    failed.push_str("; ");
+                }
+                failed.push_str(&name);
+                failed.push_str(": ");
+                failed.push_str(&e.message);
+            }
+        };
+        for node in self.hosts.values() {
+            follow(&node.host);
+        }
+        for host in &self.removed {
+            follow(host);
+        }
+        self.rate = rate;
+        self.exchange.rate.store(rate.to_bits(), Release);
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Not at the new sample rate: {failed}"))
+        }
+    }
     pub fn output_ports(&self) -> &[Port] {
         &self.outputs
     }
@@ -419,6 +483,16 @@ impl Graph {
             Hosted { host: Arc::new(host), activity: Arc::default(), peaks: Arc::new(Default::default()), retiring: false, audio_inputs, audio_outputs };
         self.hosts.insert(id, hosted);
         Ok(id)
+    }
+
+    /// Graph::addEffectContext: a native effect context created from `source` as a node of its own.
+    pub fn add_effect_context(&mut self, source: u32) -> Result<u32, String> {
+        if self.next_id >= GRAPH_INPUT {
+            return Err("Graph node IDs exhausted".into());
+        }
+        let parent = self.hosts.get(&source).ok_or_else(|| "no such graph node".to_string())?;
+        let instance = parent.host.effect_context().map_err(|f| f.message)?;
+        self.add_host(Arc::new(Host::direct(instance)))
     }
 
     /// Graph::add(host): a plugin already loaded (taken over from another graph, or kept warm) as a node of its own,
@@ -827,6 +901,11 @@ impl Graph {
         Ok(next)
     }
 
+    /// Graph::reserveIds: keep IDs already assigned to a prepared replacement graph so plugins added meanwhile cannot take them.
+    pub fn reserve_ids(&mut self, next: &Graph) {
+        self.next_id = self.next_id.max(next.next_id);
+    }
+
     /// The live gains' targets (Graph::liveGain for each slot), as the route edits freeze them.
     fn live_gains(&self) -> [f32; LIVE_GAINS] {
         std::array::from_fn(|i| f32::from_bits(self.exchange.live_target.get(i).map_or(1f32.to_bits(), |t| t.load(Relaxed))))
@@ -938,6 +1017,11 @@ impl Graph {
             drop(unsafe { Box::from_raw(old) });
         }
         Ok(())
+    }
+
+    /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
+    pub fn sounding(&self, node: u32) -> u32 {
+        self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
     }
 
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
@@ -1069,6 +1153,7 @@ impl Graph {
         for s in &out.steps {
             let n = hosted(s.node)?;
             plan.steps.push(Step {
+                node: s.node,
                 host: n.host.clone(),
                 _activity: n.activity.clone(),
                 _peaks: n.peaks.clone(),
@@ -1313,11 +1398,12 @@ unsafe extern "C" fn fact_note_ports(c: *mut c_void, id: u32, outputs: bool) -> 
     graph_of(c).hosts.get(&id).map_or(0, |n| if outputs { n.host.note_output_ports() } else { n.host.note_input_ports() })
 }
 
-/// One block's plugin calls (graph.cpp's Calls): the plan playing, the block's frames and transport.
-struct Calls {
+/// One block's plugin calls (graph.cpp's Calls): the plan playing, the block's frames, transport and optional listener.
+struct Calls<'a> {
     plan: *const Plan,
     frames: u32,
     transport: *const clap_event_transport,
+    listener: Option<&'a mut dyn Listener>,
 }
 fn step<'a>(c: *mut c_void, s: u32) -> Option<&'a Step> {
     // SAFETY: the Calls of the block running, its plan alive for the block.
@@ -1325,7 +1411,7 @@ fn step<'a>(c: *mut c_void, s: u32) -> Option<&'a Step> {
     // SAFETY: as above.
     unsafe { &*calls.plan }.steps.get(s as usize)
 }
-fn calls<'a>(c: *mut c_void) -> &'a Calls {
+fn calls<'a>(c: *mut c_void) -> &'a Calls<'a> {
     // SAFETY: as `step`.
     unsafe { &*c.cast::<Calls>() }
 }
@@ -1399,7 +1485,19 @@ unsafe extern "C" fn p_sound(_: *mut c_void, _: u32, _: u32) -> u32 {
     0 // no sound contexts yet
 }
 unsafe extern "C" fn p_parameters(_: *mut c_void, _: u32, _: u32, _: oscairn_emit, _: *mut c_void) {}
-unsafe extern "C" fn p_listen(_: *mut c_void, _: u32, _: *const oscairn_event, _: u32, _: bool) {}
+unsafe extern "C" fn p_listen(c: *mut c_void, node: u32, events: *const oscairn_event, count: u32, sent: bool) {
+    if count == 0 || events.is_null() {
+        return;
+    }
+    // SAFETY: `c` is `&mut Calls` from `process_with_listener` with `parallel: false`, so callbacks
+    // run sequentially on the audio thread and no other reference to `Calls` is live during this call.
+    let cx = unsafe { &mut *c.cast::<Calls<'_>>() };
+    if let Some(listener) = cx.listener.as_deref_mut() {
+        // SAFETY: `events` points to `count` initialized `oscairn_event`s (same layout as `Event`) for this call.
+        let slice = unsafe { std::slice::from_raw_parts(events.cast::<Event>(), count as usize) };
+        listener.events(node, slice, sent);
+    }
+}
 unsafe extern "C" fn p_now(_: *mut c_void) -> i64 {
     now()
 }
@@ -1456,6 +1554,10 @@ impl GraphAudio {
     /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
         let x = &*self.exchange;
+        let rate = f64::from_bits(x.rate.load(Acquire));
+        if rate != self.rate {
+            self.rate = rate;
+        }
         let (head, tail) = (x.head.load(Relaxed), x.tail.load(Acquire));
         if !self.current.is_null() && head - tail == RETIRED {
             return false;
@@ -1503,9 +1605,54 @@ impl GraphAudio {
         self.panic_notes = true;
     }
 
+    /// Graph::audioOutput: the last block's output channel `channel` (in port order) for `node`, or `None`.
+    /// Audio thread only; allocates nothing and takes no locks.
+    pub fn audio_output(&self, node: u32, channel: u32, frames: u32) -> Option<&[f32]> {
+        if self.current.is_null() || node == GRAPH_INPUT || node == GRAPH_OUTPUT || frames > self.max_frames {
+            return None;
+        }
+        // SAFETY: `self.current` is owned by `GraphAudio` for the current block; its output buffers
+        // stay alive until the next `begin_block` retires the plan.
+        let plan = unsafe { &*self.current };
+        let step = plan.steps.iter().find(|s| s.node == node)?;
+        if channel >= step.outputs || step.buffers_out.is_null() {
+            return None;
+        }
+        // SAFETY: `channel < step.outputs` and `buffers_out` has `step.outputs` channel pointers.
+        let ptr = unsafe { *step.buffers_out.add(channel as usize) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` points to a buffer of `self.max_frames` floats and `frames <= self.max_frames`.
+        Some(unsafe { std::slice::from_raw_parts(ptr, frames as usize) })
+    }
+
+    /// Graph::liveGainFrom: the live gain slot's value at the start of the current block.
+    pub fn live_gain_from(&self, slot: u8) -> f32 {
+        self.live_from[slot as usize]
+    }
+
+    /// Graph::liveGainTo: the live gain slot's value at the end of the current block.
+    pub fn live_gain_to(&self, slot: u8) -> f32 {
+        self.live_to[slot as usize]
+    }
+
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
     /// `events` entering at the graph input, tagged with their sources. False: invalid arguments, outputs silenced.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32, transport: Option<&clap_event_transport>, events: &[Event], tags: Option<&[u8]>) -> bool {
+        self.process_with_listener(outputs, frames, transport, events, tags, None)
+    }
+
+    /// As `process`, forwarding per-node incoming and emitted note events to `listener` when present.
+    pub fn process_with_listener(
+        &mut self,
+        outputs: &[*mut f32],
+        frames: u32,
+        transport: Option<&clap_event_transport>,
+        events: &[Event],
+        tags: Option<&[u8]>,
+        listener: Option<&mut dyn Listener>,
+    ) -> bool {
         let clear = |outputs: &[*mut f32]| {
             for &o in outputs.iter().filter(|o| !o.is_null()) {
                 // SAFETY: the caller's channel, `frames` long.
@@ -1524,6 +1671,22 @@ impl GraphAudio {
             return false;
         }
         let x = &*self.exchange;
+        x.pause_inside.store(true, SeqCst);
+        struct PauseBlock<'a>(&'a Exchange);
+        impl Drop for PauseBlock<'_> {
+            fn drop(&mut self) {
+                self.0.pause_inside.store(false, SeqCst);
+            }
+        }
+        let _block = PauseBlock(x);
+        if x.pause_held.load(SeqCst) {
+            clear(outputs);
+            return true;
+        }
+        let rate = f64::from_bits(x.rate.load(Acquire));
+        if rate != self.rate {
+            self.rate = rate;
+        }
         x.frames.store(x.frames.load(Relaxed) + u64::from(frames), Relaxed); // this thread's alone
         let (panic_input, panic_notes) = (std::mem::take(&mut self.panic_input), std::mem::take(&mut self.panic_notes));
         for i in 1..LIVE_GAINS {
@@ -1565,8 +1728,9 @@ impl GraphAudio {
         beat.set_i64(16, (self.free_beats * BEAT_FACTOR).round() as i64);
         beat.set_f64(24, tempo);
         self.free_beats += f64::from(frames) / self.rate * tempo / 60.0;
-        let calls = Calls { plan: self.current, frames, transport: transport.map_or(std::ptr::null(), std::ptr::from_ref) };
-        let plugins = plugins(std::ptr::from_ref(&calls).cast_mut().cast());
+        let listening = listener.is_some();
+        let mut calls = Calls { plan: self.current, frames, transport: transport.map_or(std::ptr::null(), std::ptr::from_ref), listener };
+        let plugins = plugins(std::ptr::from_mut(&mut calls).cast());
         let period = (f64::from(frames) / self.rate * 1e6) as f32;
         let deadline = period * (1.0 - MIXING_RESERVE);
         let changed = self.watch.changed(transport, frames, self.rate);
@@ -1585,7 +1749,7 @@ impl GraphAudio {
             beat: &beat,
             panic_input,
             panic_notes,
-            listening: false,
+            listening,
             parallel: false, // shortcut: no audio helpers yet; a wave's steps render here in turn, which sounds the same
             deadlines: self.deadlines,
             transport_wake: changed,

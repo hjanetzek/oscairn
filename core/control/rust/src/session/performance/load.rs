@@ -36,8 +36,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_DOCUMENT: u64 = 4 * 1024 * 1024;
-const MAX_AUDIO_CONNECTIONS: usize = 4096; // Graph::maxAudioConnections
-const MAX_AUDIO_CHANNELS: usize = 256; // Graph::maxAudioChannels
+pub(super) const MAX_AUDIO_CONNECTIONS: usize = 4096; // Graph::maxAudioConnections
+pub(super) const MAX_AUDIO_CHANNELS: usize = 256; // Graph::maxAudioChannels
 const WARM_LIMIT: usize = 32; // Session::warmLimit, without memory classes
 
 /// Where an instance's state came from (Session::Loaded): its build's digest and the saved state it opened from.
@@ -90,14 +90,17 @@ struct Saved {
 }
 
 /// A Performance read, ready to publish (Session::Prepared).
-struct Prepared {
-    next: Graph,
+pub(in crate::session) struct Prepared {
+    pub(super) root: PathBuf,
+    pub(super) stamp: Option<u128>,
+    pub(in crate::session) estimated_memory: u64,
+    pub(super) next: Graph,
     pads: super::super::PadMap,
     info: PerformanceInfo,
     lock: Vec<LockEntry>,
     tempo: f64,
     clock: ClockSource,
-    names: BTreeMap<u32, String>,
+    pub(super) names: BTreeMap<u32, String>,
     wires: Vec<Wire>,
     parts: Vec<Part>,
     next_part: u32,
@@ -149,20 +152,20 @@ impl Drop for TemporaryDirectory {
 }
 
 // The document's readers (performance.cpp's text, field, fields, array, number, integer, boolean), as their errors say.
-fn text(v: Option<&Value>) -> Result<&str, String> {
+pub(super) fn text(v: Option<&Value>) -> Result<&str, String> {
     let Some(Value::String(s)) = v else { return Err(bad("expected string")) };
     if s.len() > 4096 || s.contains('\0') {
         return Err(bad("invalid string"));
     }
     Ok(s)
 }
-fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
+pub(super) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
     if !matches!(v, Value::Object(_)) {
         return Err(bad("expected object"));
     }
     v.member(key).ok_or_else(|| bad(format!("missing field {key}")))
 }
-fn fields(v: &Value, allowed: &[&str]) -> Result<(), String> {
+pub(super) fn fields(v: &Value, allowed: &[&str]) -> Result<(), String> {
     let Value::Object(members) = v else { return Err(bad("expected object")) };
     for (i, (name, _)) in members.iter().enumerate() {
         if members.iter().take(i).any(|(seen, _)| seen == name) || !allowed.contains(&name.as_str()) {
@@ -171,24 +174,24 @@ fn fields(v: &Value, allowed: &[&str]) -> Result<(), String> {
     }
     Ok(())
 }
-fn array(v: &Value, limit: usize) -> Result<&[Value], String> {
+pub(super) fn array(v: &Value, limit: usize) -> Result<&[Value], String> {
     let Value::Array(items) = v else { return Err(bad("expected array")) };
     if items.len() > limit {
         return Err(bad("too many entries"));
     }
     Ok(items)
 }
-fn number(v: &Value) -> Result<f64, String> {
+pub(super) fn number(v: &Value) -> Result<f64, String> {
     let Value::Number(n) = v else { return Err(bad("expected number")) };
     n.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| bad("invalid number"))
 }
-fn boolean(v: &Value) -> Result<bool, String> {
+pub(super) fn boolean(v: &Value) -> Result<bool, String> {
     match v {
         Value::Bool(b) => Ok(*b),
         _ => Err(bad("expected boolean")),
     }
 }
-fn integer(v: &Value, max: u32) -> Result<u32, String> {
+pub(super) fn integer(v: &Value, max: u32) -> Result<u32, String> {
     let n = number(v)?;
     if n < 0.0 || n > f64::from(max) || n != n.floor() {
         return Err(bad("invalid integer"));
@@ -196,10 +199,10 @@ fn integer(v: &Value, max: u32) -> Result<u32, String> {
     Ok(n as u32)
 }
 /// A section the Rust Session does not hold yet: refused unless it is empty (or what the C++ writes for none).
-fn unheld(what: &str) -> String {
+pub(super) fn unheld(what: &str) -> String {
     bad(format!("{what}: not in the Rust control layer yet"))
 }
-fn empty(v: Option<&Value>) -> bool {
+pub(super) fn empty(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
         Some(Value::Array(a)) => a.is_empty(),
@@ -209,7 +212,7 @@ fn empty(v: Option<&Value>) -> bool {
     }
 }
 /// zonesFrom: RFC 0011 note zones as the document writes them, every field there.
-fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
+pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
     let mut zones = Vec::new();
     for z in array(v, 8)? {
         // NoteZones::capacity
@@ -255,7 +258,7 @@ fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
     Ok(rules)
 }
 /// A part's input as read reads it: every field there but `receive` (pedalsIn, functionsIn: absent, every device's).
-fn input_from(v: &Value) -> Result<PartInput, String> {
+pub(super) fn input_from(v: &Value) -> Result<PartInput, String> {
     fields(v, &["kind", "port", "zones", "devices", "maxNotes", "reserve", "priority", "receive"])?;
     let kind = match text(Some(field(v, "kind")?))? {
         "notes" => InputKind::Notes,
@@ -440,7 +443,7 @@ fn new_id(v: &Value) -> Result<u32, String> {
     Ok(n)
 }
 /// keyFrom: a key, its root and its scale's pitch classes above the root, ascending from 0 (RFC 0033).
-fn key_from(v: &Value) -> Result<MusicalKey, String> {
+pub(super) fn key_from(v: &Value) -> Result<MusicalKey, String> {
     fields(v, &["root", "scale"])?;
     let mut k = MusicalKey { root: integer(field(v, "root")?, 11)? as u8, scale: 0 };
     let mut last = -1i32;
@@ -458,7 +461,7 @@ fn key_from(v: &Value) -> Result<MusicalKey, String> {
     Ok(k)
 }
 /// masterFrom: the Performance's level and pan on its main output, top-level and in each scene.
-fn master_from(v: &Value) -> Result<(f64, f64), String> {
+pub(super) fn master_from(v: &Value) -> Result<(f64, f64), String> {
     fields(v, &["level", "pan"])?;
     let (level, pan) = (number(field(v, "level")?)?, number(field(v, "pan")?)?);
     if !(0.0..=2.0).contains(&level) || !(-1.0..=1.0).contains(&pan) {
@@ -467,7 +470,7 @@ fn master_from(v: &Value) -> Result<(f64, f64), String> {
     Ok((level, pan))
 }
 /// sceneScope: the names of the kinds a scene applies.
-fn scene_scope(v: &Value) -> Result<u32, String> {
+pub(super) fn scene_scope(v: &Value) -> Result<u32, String> {
     let mut scope = 0;
     for k in array(v, SCENE_KINDS.len())? {
         let name = text(Some(k))?;
@@ -482,7 +485,7 @@ fn pick(s: &Value, key: &str, names: &[&str]) -> Result<usize, String> {
     names.iter().position(|n| *n == name).ok_or_else(|| bad(format!("invalid scene {key}")))
 }
 /// sceneTransition: how a scene moves there, its glide (at most a minute), curve and launch.
-fn scene_moves(s: &Value, scene: &mut Scene) -> Result<(), String> {
+pub(super) fn scene_moves(s: &Value, scene: &mut Scene) -> Result<(), String> {
     scene.glide = integer(field(s, "glide")?, u32::MAX)?;
     if scene.glide > 60000 {
         return Err(bad("a scene's glide is at most a minute"));
@@ -495,7 +498,7 @@ fn scene_moves(s: &Value, scene: &mut Scene) -> Result<(), String> {
 }
 /// sceneTempo: the tempo a scene sets, if any (issue #471), and for a ramp its length (seconds, or negative for beats) and
 /// curve.
-fn scene_tempo(s: &Value, scene: &mut Scene) -> Result<(), String> {
+pub(super) fn scene_tempo(s: &Value, scene: &mut Scene) -> Result<(), String> {
     if s.member("tempo").is_some() {
         let tempo = number(field(s, "tempo")?)?;
         if !(1.0..=1000.0).contains(&tempo) {
@@ -520,7 +523,7 @@ fn scene_tempo(s: &Value, scene: &mut Scene) -> Result<(), String> {
     Ok(())
 }
 /// wireRef: a wire as a scene names it, its ends through `node` (a key to a node).
-fn wire_ref(r: &Value, node: &dyn Fn(&Value) -> Result<u32, String>) -> Result<WireRef, String> {
+pub(super) fn wire_ref(r: &Value, node: &dyn Fn(&Value) -> Result<u32, String>) -> Result<WireRef, String> {
     let kind = text(Some(field(r, "kind")?))?;
     if kind != "audio" && kind != "notes" {
         return Err(bad("invalid scene wire kind"));
@@ -556,7 +559,7 @@ fn strtoul(n: &str) -> u32 {
 }
 /// parameterRefs: each node's parameters the document names (mappings, controls, scenes, assignments), by node key:
 /// what a stand-in for a plugin that is not here must answer to.
-fn parameter_refs(d: &Value) -> Result<BTreeMap<String, BTreeSet<u32>>, String> {
+pub(super) fn parameter_refs(d: &Value) -> Result<BTreeMap<String, BTreeSet<u32>>, String> {
     let mut refs: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut each = |list: Option<&Value>, node: &str, param: &str| -> Result<(), String> {
         let Some(Value::Array(list)) = list else { return Ok(()) };
@@ -583,7 +586,7 @@ fn parameter_refs(d: &Value) -> Result<BTreeMap<String, BTreeSet<u32>>, String> 
     Ok(refs)
 }
 /// Whether the node in `graph` has parameter `param`.
-fn has_param(graph: &Graph, node: u32, param: u32) -> bool {
+pub(super) fn has_param(graph: &Graph, node: u32, param: u32) -> bool {
     graph.node(node).is_some_and(|n| n.host.parameters(|ps| ps.iter().any(|p| p.id == param)))
 }
 /// A port list as the document has it: each port's ID, channels and flags (checkPorts).
@@ -601,16 +604,16 @@ fn check_ports(list: &Value, expected: &[(u32, u32, u32)]) -> Result<(), String>
     }
     Ok(())
 }
-fn check_host_ports(node: &Value, h: &Host) -> Result<(), String> {
+pub(super) fn check_host_ports(node: &Value, h: &Host) -> Result<(), String> {
     let list = |input| h.ports(input, |p| p.iter().map(|p| (p.id, p.channels, p.flags)).collect::<Vec<_>>());
     check_ports(field(node, "inputs")?, &list(true))?;
     check_ports(field(node, "outputs")?, &list(false))
 }
-fn check_note_ports(node: &Value, h: &Host) -> Result<bool, String> {
+pub(super) fn check_note_ports(node: &Value, h: &Host) -> Result<bool, String> {
     Ok(integer(field(node, "noteInputs")?, 16)? == h.note_input_ports() && integer(field(node, "noteOutputs")?, 16)? == h.note_output_ports())
 }
 /// A document's lock (readLock).
-fn read_lock(d: &Value) -> Result<Vec<LockEntry>, String> {
+pub(super) fn read_lock(d: &Value) -> Result<Vec<LockEntry>, String> {
     let lock = field(d, "lock")?;
     fields(lock, &["plugins"])?;
     let mut out = Vec::new();
@@ -656,7 +659,7 @@ fn read_info(d: &Value) -> Result<PerformanceInfo, String> {
     Ok(out)
 }
 /// performanceRoot: the folder, made canonical.
-fn performance_root(directory: &str) -> Result<PathBuf, String> {
+pub(super) fn performance_root(directory: &str) -> Result<PathBuf, String> {
     if directory.is_empty() || directory.contains('\0') {
         return Err(bad("invalid directory"));
     }
@@ -664,7 +667,7 @@ fn performance_root(directory: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(at).map_err(|e| state::std_fs_error("canonical", &e, &[at, Path::new("")]).message)
 }
 /// What a Performance was read from (stamp): performance.json's last write, as a number.
-fn stamp(root: &Path) -> Option<u128> {
+pub(super) fn stamp(root: &Path) -> Option<u128> {
     let when = std::fs::metadata(root.join("performance.json")).and_then(|m| m.modified()).ok()?;
     Some(when.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos()))
 }
@@ -678,12 +681,24 @@ fn same_tree(a: &Path, b: &Path) -> bool {
     l == r && l.iter().all(|f| matches!((std::fs::read(a.join(f)), std::fs::read(b.join(f))), (Ok(x), Ok(y)) if x == y))
 }
 /// stateRefusal and stateFileMissing: what a stand-in would take the place of (#331).
-fn state_refusal(e: &str) -> bool {
+/// Reads and parses `root/performance.json` with the same bounds and preflight depth as `performance.cpp`'s `document`.
+pub(super) fn read_document(root: &Path) -> Result<Value, String> {
+    let file = root.join("performance.json");
+    // A missing document in the C++'s own words (its file_size, MSVC's on Windows); state::read says the rest.
+    std::fs::metadata(&file).map_err(|e| state::std_fs_error("file_size", &e, &[&file]).message)?;
+    let bytes = state::read(&file, MAX_DOCUMENT).map_err(|f| f.message)?;
+    if let Some(error) = json::preflight(&bytes, 32) {
+        return Err(bad(error));
+    }
+    json::parse(&bytes).ok_or_else(|| bad("invalid JSON"))
+}
+
+pub(super) fn state_refusal(e: &str) -> bool {
     e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
-fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
+pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
@@ -764,7 +779,10 @@ impl Session {
             return Some(at);
         }
         let data = crate::files::data_home().ok()?;
-        within(&at, &data.join("Plugins")).then_some(at)
+        if within(&at, &data.join("Plugins")) {
+            return Some(at);
+        }
+        self.hosts.bundled_plugins.iter().any(|root| within(&at, root)).then_some(at)
     }
     /// storedPlugin: this platform's build of the plugin in the store.
     pub(in crate::session) fn stored_plugin(format: &str, id: &str, version: &str) -> Option<PathBuf> {
@@ -794,22 +812,45 @@ impl Session {
     /// Session::openPerformance, with no budget: seamless, nothing let go for it.
     fn open_performance(&mut self, directory: &str) -> Result<(), String> {
         let root = performance_root(directory)?;
+        // Opening a Performance keeps what an audition tried; auditionStart sets its own after (performance.cpp:1139).
+        self.audition = None;
         if !self.staged {
             self.record(); // an edit not yet a step (a control moved) is one before holding asks whether any was made
         }
-        let mut prepared = self.read_taking(&root)?;
+        let fresh = self.performance.fresh;
+        let keep = self.performance.keep_instances;
+        let mut prepared = None;
+        if let Some(p) = self.performance.prepared.take() {
+            self.performance.prepared_opportunistic = false;
+            if !fresh && !keep && p.root == root && p.stamp == stamp(&root) {
+                prepared = Some(*p);
+            }
+        } else {
+            self.performance.prepared_opportunistic = false;
+        }
+        if prepared.is_none() && !fresh && !keep {
+            let now = stamp(&root);
+            if let Some(pos) = self.performance.prepared_more.iter().position(|p| p.root == root && p.stamp == now) {
+                prepared = Some(self.performance.prepared_more.swap_remove(pos));
+            }
+        }
+        let mut prepared = match prepared {
+            Some(p) => p,
+            None => self.read_taking(&root, !fresh && !keep, !fresh && !keep)?,
+        };
         self.open(&mut prepared)?;
-        self.remember();
-        self.performance.open_root = Some(root.to_string_lossy().into_owned());
+        if !keep {
+            self.remember(&root);
+            self.performance.open_root = Some(root.to_string_lossy().into_owned());
+        }
         Ok(())
     }
 
     /// Session::readTaking: read with the instances it may take over: those kept warm, and the playing ones free.
     // shortcut: no workers, so none fails or stops during the read, and it is read once.
-    fn read_taking(&mut self, root: &Path) -> Result<Prepared, String> {
-        let fresh = self.performance.fresh;
-        let mut free: Vec<Free> = if fresh { Vec::new() } else { std::mem::take(&mut self.performance.warm) };
-        if !fresh {
+    pub(super) fn read_taking(&mut self, root: &Path, take_warm: bool, take_playing: bool) -> Result<Prepared, String> {
+        let mut free: Vec<Free> = if take_warm { std::mem::take(&mut self.performance.warm) } else { Vec::new() };
+        if take_playing {
             let mut more = self.free_instances(&BTreeSet::new());
             // The middle rule (RFC 0021): a playing instance is kept warm instead of taken over while that fits the warm limit.
             for (count, f) in more.iter_mut().enumerate() {
@@ -817,7 +858,7 @@ impl Session {
             }
             free.extend(more);
         }
-        let result = self.read(root, &mut free);
+        let result = self.read(root, &mut free, take_playing);
         // Those kept warm it did not take stay kept warm; after a read that failed, not as holding what they held.
         for mut f in free.into_iter().filter(|f| f.node == 0 && f.host.is_some()) {
             if result.is_err() {
@@ -927,16 +968,9 @@ impl Session {
     }
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
-    fn read(&mut self, root: &Path, free: &mut [Free]) -> Result<Prepared, String> {
+    fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
         validate_tree(root)?;
-        let file = root.join("performance.json");
-        // A missing document in the C++'s own words (its file_size, MSVC's on Windows); state::read says the rest.
-        std::fs::metadata(&file).map_err(|e| state::std_fs_error("file_size", &e, &[&file]).message)?;
-        let bytes = state::read(&file, MAX_DOCUMENT).map_err(|f| f.message)?;
-        if let Some(error) = json::preflight(&bytes, 32) {
-            return Err(bad(error));
-        }
-        let doc = json::parse(&bytes).ok_or_else(|| bad("invalid JSON"))?;
+        let doc = read_document(root)?;
         let d = &doc;
         fields(
             d,
@@ -1028,7 +1062,11 @@ impl Session {
         // The plugin and build a node would load, which an instance it takes over must be (want, same).
         let want = |s: &mut Session, plugin: &Value| -> Result<Option<(String, String, String, PathBuf)>, String> {
             let (format, id, saved) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("version"))?);
-            let Some(wanted) = s.saved_build(text(plugin.member("pathHint"))?).or_else(|| Session::stored_plugin(format, id, saved)) else { return Ok(None) };
+            let Some(wanted) =
+                s.saved_build(text(plugin.member("pathHint"))?).or_else(|| Session::stored_plugin(format, id, saved)).or_else(|| s.bundled_plugin(format, id))
+            else {
+                return Ok(None);
+            };
             let build = s.build_digest(&wanted.to_string_lossy(), false);
             Ok((!build.is_empty()).then(|| (id.to_owned(), saved.to_owned(), build, wanted)))
         };
@@ -1044,12 +1082,14 @@ impl Session {
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
         let (mut off_modes, mut roles, mut disabled) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         let mut holders = BTreeSet::new();
-        for node in nodes {
-            let key = text(node.member("key"))?;
-            let plugin = field(node, "plugin")?;
-            if let Some(n) = self.holding(root, key, text(plugin.member("id"))?, text(plugin.member("version"))?, &holders) {
-                holds.insert(key.to_owned(), n);
-                holders.insert(n);
+        if take_playing {
+            for node in nodes {
+                let key = text(node.member("key"))?;
+                let plugin = field(node, "plugin")?;
+                if let Some(n) = self.holding(root, key, text(plugin.member("id"))?, text(plugin.member("version"))?, &holders) {
+                    holds.insert(key.to_owned(), n);
+                    holders.insert(n);
+                }
             }
         }
         let fed = self.unfed(holders);
@@ -1092,7 +1132,7 @@ impl Session {
                         holders.remove(&n);
                     }
                     // claim: a playing instance with the node's sounds prepared beside its own, selected at the cue.
-                    if !fresh {
+                    if take_playing && !fresh {
                         let mut w = None;
                         let candidates: Vec<u32> = self.nodes.keys().copied().collect();
                         for n in candidates {
@@ -1167,8 +1207,9 @@ impl Session {
                     // Loaded afresh: the build at its saved path, else the store's.
                     let version = text(plugin.member("version"))?;
                     let mut reason = "not installed".to_owned();
-                    let candidates = [self.saved_build(path), Session::stored_plugin(format, id, version)];
-                    if candidates[0].is_none() && Path::new(path).exists() {
+                    let saved_path = self.saved_build(path);
+                    let candidates = [saved_path.clone(), Session::stored_plugin(format, id, version), self.bundled_plugin(format, id)];
+                    if saved_path.is_none() && Path::new(path).exists() {
                         reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".into();
                     }
                     for candidate in candidates.into_iter().flatten() {
@@ -1501,6 +1542,9 @@ impl Session {
             put_back(s); // let go for a fresh one: it plays on
         }
         Ok(Prepared {
+            root: root.to_path_buf(),
+            stamp: stamp(root),
+            estimated_memory: 0,
             next,
             pads,
             info,
@@ -2149,6 +2193,7 @@ impl Session {
         self.wires = std::mem::take(&mut p.wires);
         self.performance.leaving = leaving;
         (self.next_part, self.next_wire, self.pads) = (p.next_part, p.next_wire, p.pads);
+        self.held_pads = [super::super::HeldPad::default(); super::super::PADS];
         self.performance.edited.clear();
         self.pending.clear();
         self.command_count = 0;
@@ -2260,6 +2305,10 @@ impl Session {
     /// Session::keepWarm: a node of the last Performance rung out, kept loaded out of the graph for a later change to take
     /// over (RFC 0021) when a Performance opened it; else removed.
     fn keep_warm(&mut self, n: u32) {
+        if self.audition.is_some() {
+            self.graph.remove(n);
+            return;
+        }
         let Some(loaded) = self.performance.loaded.get(&n).cloned() else {
             self.graph.remove(n);
             return;

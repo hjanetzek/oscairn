@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Integration tests for RFC 0049 step 4.7 slice 1 (capture buffer, take discovery, rename/delete,
-//! storage, export job lifecycle, and the `record` subscription topic).
+//! Integration tests for RFC 0049 step 4.7 (capture buffer, take discovery, rename/delete,
+//! storage, export job lifecycle, `record.start`/`record.stop`/`record.play`, and the `record`
+//! subscription topic).
 
 use oscairn_control::{JsonRpc, Session};
 use std::fs;
@@ -162,9 +163,84 @@ fn recording_slice_one_end_to_end() {
     assert!(sub.contains(r#""accepted":true"#), "{sub}");
     assert!(rpc.notifications(&mut session, 100_000_000).is_empty());
 
-    // record.start / record.play stay -32601 until slice 2.
-    assert!(call(&mut rpc, &mut session, "record.start", "{}").contains(r#""code":-32601"#));
-    assert!(call(&mut rpc, &mut session, "record.play", r#"{"take":0}"#).contains(r#""code":-32601"#));
+    // record.start validation and live recording lifecycle (slice 2).
+    let bad_from = call(&mut rpc, &mut session, "record.start", r#"{"from":"yesterday"}"#);
+    assert!(bad_from.contains(r#""code":-32602"#), "{bad_from}");
+    let bad_until = call(&mut rpc, &mut session, "record.start", r#"{"until":{"seconds":0}}"#);
+    assert!(bad_until.contains(r#""code":-32602"#) && bad_until.contains("more than 0"), "{bad_until}");
+    let bad_ago = call(&mut rpc, &mut session, "record.start", r#"{"from":{"secondsAgo":5000}}"#);
+    assert!(bad_ago.contains(r#""code":-32602"#) && bad_ago.contains("secondsAgo is 0 to 3600"), "{bad_ago}");
+
+    // secondsAgo when capture buffer is off returns -32007 with reason "off".
+    assert!(call(&mut rpc, &mut session, "record.retro", r#"{"seconds":0}"#).contains(r#""accepted":true"#));
+    let off = call(&mut rpc, &mut session, "record.start", r#"{"from":{"secondsAgo":1}}"#);
+    assert!(off.contains(r#""code":-32007"#) && off.contains(r#""reason":"off""#), "{off}");
+
+    // record.play(0) is accepted when idle; unknown take is -32602.
+    assert!(call(&mut rpc, &mut session, "record.play", r#"{"take":0}"#).contains(r#""accepted":true"#));
+    let no_play = call(&mut rpc, &mut session, "record.play", r#"{"take":999}"#);
+    assert!(no_play.contains(r#""code":-32602"#) && no_play.contains("no such take"), "{no_play}");
+
+    // Start a live take, render blocks, refuse a second concurrent open take, then stop and wait.
+    let Some(mut audio) = session.take_audio() else {
+        panic!("expected SessionAudio");
+    };
+    let started = call(&mut rpc, &mut session, "record.start", r#"{"name":"Live"}"#);
+    assert!(started.contains(r#""take":1"#), "{started}");
+    let busy = call(&mut rpc, &mut session, "record.start", r#"{"name":"Second"}"#);
+    assert!(busy.contains(r#""code":-32007"#) && busy.contains(r#""reason":"busy""#), "{busy}");
+
+    for _ in 0..4 {
+        let mut left = [0.0_f32; 256];
+        let mut right = [0.0_f32; 256];
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256));
+    }
+    assert!(call(&mut rpc, &mut session, "record.stop", r#"{"take":1}"#).contains(r#""accepted":true"#));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut take_done = false;
+    while Instant::now() < deadline {
+        assert!(session.service().is_ok());
+        if let Some(t) = session.record_takes().into_iter().find(|t| t.take == 1) {
+            if t.state == "done" {
+                assert_eq!(t.frames, 1024);
+                assert!(t.files.iter().any(|f| f == "Main.wav"), "{:?}", t.files);
+                assert!(t.files.iter().any(|f| f == "Notes.mid"), "{:?}", t.files);
+                take_done = true;
+                break;
+            }
+            assert_ne!(t.state, "failed", "take failed: {}", t.error);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(take_done, "live take did not finish in time");
+
+    // Play back the finished take and verify playing flag, then stop.
+    assert!(call(&mut rpc, &mut session, "record.play", r#"{"take":1}"#).contains(r#""accepted":true"#));
+    let playing_takes = call(&mut rpc, &mut session, "record.takes", "{}");
+    assert!(playing_takes.contains(r#""take":1"#) && playing_takes.contains(r#""playing":true"#), "{playing_takes}");
+    assert!(call(&mut rpc, &mut session, "record.play", r#"{"take":0}"#).contains(r#""accepted":true"#));
+
+    // Notes-only take cannot be played back.
+    let notes_only = call(&mut rpc, &mut session, "record.start", r#"{"name":"Midi","taps":[{"kind":"notes"}]}"#);
+    assert!(notes_only.contains(r#""take":2"#), "{notes_only}");
+    let mut left = [0.0_f32; 256];
+    let mut right = [0.0_f32; 256];
+    assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256));
+    assert!(call(&mut rpc, &mut session, "record.stop", r#"{"take":2}"#).contains(r#""accepted":true"#));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut notes_done = false;
+    while Instant::now() < deadline {
+        assert!(session.service().is_ok());
+        if session.record_takes().into_iter().any(|t| t.take == 2 && t.state == "done") {
+            notes_done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(notes_done, "notes-only take did not finish in time");
+    let no_audio = call(&mut rpc, &mut session, "record.play", r#"{"take":2}"#);
+    assert!(no_audio.contains(r#""code":-32602"#) && no_audio.contains("that take has no audio to play"), "{no_audio}");
 
     std::env::remove_var("OSCAIRN_DATA_HOME");
     let _ = fs::remove_dir_all(&root);

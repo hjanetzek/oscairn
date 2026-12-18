@@ -20,6 +20,7 @@ mod notes;
 mod package;
 mod plan;
 pub mod pool;
+pub mod recorder;
 mod route;
 mod run;
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod samples;
 mod work;
 mod worker;
 mod worker_host;
+pub use worker_host::{PlacementMode, PlacementPolicy};
 
 use audio::{Audio, Bus};
 use bindings::*;

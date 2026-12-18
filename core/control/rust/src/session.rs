@@ -22,16 +22,23 @@ use std::sync::Arc;
 
 mod assets;
 mod assignments;
+mod audition;
 mod budget;
 mod controller_input;
 mod controls;
 mod export;
+mod hosts;
 mod library;
 mod packages_install;
+pub use hosts::{
+    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
+    PlacementMode, PlacementPolicy,
+};
 mod packages_read;
 mod packages_uninstall;
 mod parts;
 mod performance;
+mod plugins;
 mod recording;
 mod repositories;
 mod scenes;
@@ -40,8 +47,18 @@ mod trust;
 mod undo;
 mod versions;
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
+
+/// Native effect-context resource counters (oscairn_effect_resources_t).
+pub struct EffectResources {
+    pub shared_bytes: u64,
+    pub context_bytes: u64,
+    pub capacity: u32,
+    pub prepared: u32,
+    pub tail_active: bool,
+}
 pub use assignments::{role_name, Assignment, AssignmentKind, AssignmentOverride, ControlState, ScreenPage};
-pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, Budget, Cost, Estimate, MemoryState, Released};
+pub use audition::{Audition, AuditionError, Compared};
+pub use budget::{AppLaunch, AppLetGoCallback, AppMemory, AppRunningCallback, Budget, Cost, Estimate, MemoryState, Released};
 pub use controller_input::InputKind as ControlInputKind;
 pub use controller_input::{
     bank_kind, navigation_key, ControlGroup, ControlInput, ControlView, ControllerMidi, ControllerPort, ControllerState, GroupMidi, GroupRow, Navigation,
@@ -59,8 +76,9 @@ pub use parts::{
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, LockEntry, Origin, PerformanceInfo};
-pub use recording::{Overrun, RecordError, RecordTap, Take, TapKind};
+pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
+pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
+pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
@@ -108,17 +126,18 @@ impl Session {
             audio_underruns: 0,
             audio_device_list: 0,
             midi_port_list: 0,
-            refused_loads: 0,
-            refusal: String::new(),
+            refused_loads: self.performance.refused_loads,
+            refusal: self.performance.refusal.clone(),
             graph_event_drops: 0,
             midi_event_drops: self.midi_event_drops(),
-            notices: Vec::new(),
+            notices: self.performance.notices.clone(),
         }
     }
 }
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
+const UNTAGGED_SOURCE: u8 = 0xFF; // note_zone.h's untaggedSource
 const MASTER_SLOTS: [u32; 2] = [1, 2]; // Session::masterSlots
 pub const COMMAND_CAPACITY: usize = 4096; // Session::commandCapacity
 const HISTORY_CAPACITY: usize = 4096; // Session::historyCapacity
@@ -187,6 +206,7 @@ impl AtomicF64 {
 
 /// What the control and audio threads share.
 struct Shared {
+    rate: AtomicF64,
     playing: AtomicBool,
     stopped: AtomicBool, // set_playing(false) since the last service
     tempo: AtomicF64,    // written by the control thread only (issue #471)
@@ -213,6 +233,8 @@ struct Shared {
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
     input_controls: AtomicBool,
+    clock_ports: AtomicU64,
+    ignored_sources: AtomicU64,
 }
 
 fn all_notes_off(s: &Shared) {
@@ -352,6 +374,27 @@ pub struct PadMap {
 pub const PADS: usize = 16;
 pub const PAD_BANKS: usize = 8;
 
+/// One held pad's note and pressure mode, kept until released even if the pad map changes (`Session::HeldPad`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldPad {
+    key: i16,
+    channel: i8,
+    pressure: u8,
+}
+
+impl Default for HeldPad {
+    fn default() -> Self {
+        Self { key: -1, channel: 0, pressure: 0 }
+    }
+}
+
+/// Errors from `Session::replace` distinguishing invalid arguments (`-32602`) from runtime failures (`-32004`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplaceError {
+    Invalid(String),
+    Failed(String),
+}
+
 impl Default for PadMap {
     /// Chromatic from C2 (36), each bank the next 16 notes, wrapping past 127; any channel, as played, poly pressure.
     fn default() -> Self {
@@ -378,6 +421,7 @@ pub struct TransportState {
     pub playing: bool,
     pub tempo: f64,
     pub beat: f64,
+    pub clock_outputs: Vec<DeviceRule>,
 }
 
 /// The control thread's Session.
@@ -414,6 +458,10 @@ pub struct Session {
     info_revision: u64,
     info_reserved: u64,
     pads: PadMap,
+    held_pads: [HeldPad; PADS],
+    ignored_inputs: Vec<String>,
+    host_ignored: Vec<String>,
+    clock_outputs: Vec<DeviceRule>,
     // Each node's stored mode when off (graph.offMode, issue 477); absent: the default where it is placed (off_mode).
     off_modes: BTreeMap<u32, OffMode>,
     // Plugins switched off (graph.enable, scenes), and those of them that have rung out since (Session::disabled_,
@@ -457,12 +505,14 @@ pub struct Session {
     floor: u64,
     saved: u64,
     performance: performance::State,
+    audition: Option<audition::Auditioning>,
     trust: trust::State,
     library: Option<crate::files::library::Library>,
     repositories: repositories::State,
     packages_install: packages_install::State,
     budget: budget::State,
     versions: versions::State,
+    hosts: hosts::Hosts,
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -489,6 +539,7 @@ impl OffMode {
 /// The audio thread's Session.
 pub struct SessionAudio {
     graph: GraphAudio,
+    recorder: oscairn_engine_core::recorder::RecorderAudio,
     shared: Arc<Shared>,
     transport: Transport,
     max_frames: u32,
@@ -568,6 +619,7 @@ impl Session {
         }
         let (graph, graph_audio) = Graph::new(rate, frames).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
+            rate: AtomicF64::new(rate),
             playing: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             tempo: AtomicF64::new(120.0),
@@ -590,12 +642,16 @@ impl Session {
             frames_processed: AtomicU64::new(0),
             poly_aftertouch: AtomicBool::new(true),
             input_controls: AtomicBool::new(true),
+            clock_ports: AtomicU64::new(0),
+            ignored_sources: AtomicU64::new(0),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
         let capacity = NOTE_QUEUE + 256 + 1; // the queue, maxInputEvents and one
+        let (recording_state, recorder_audio) = recording::State::new(rate, frames);
         let audio = SessionAudio {
             graph: graph_audio,
+            recorder: recorder_audio,
             shared: shared.clone(),
             transport,
             max_frames: frames,
@@ -636,6 +692,10 @@ impl Session {
             info_revision: 0,
             info_reserved: 0,
             pads: PadMap::default(),
+            held_pads: [HeldPad::default(); PADS],
+            ignored_inputs: Vec::new(),
+            host_ignored: Vec::new(),
+            clock_outputs: Vec::new(),
             off_modes: BTreeMap::new(),
             disabled: BTreeSet::new(),
             rung_out: BTreeSet::new(),
@@ -664,13 +724,15 @@ impl Session {
             floor: 0,
             saved: 0,
             performance: performance::State::default(),
-            recording: recording::State::default(),
+            audition: None,
+            recording: recording_state,
             trust: trust::State::default(),
             library: None,
             repositories: repositories::State::default(),
             packages_install: packages_install::State::default(),
             budget: budget::State::default(),
             versions: versions::State::default(),
+            hosts: hosts::Hosts::default(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
@@ -731,6 +793,70 @@ impl Session {
         }
         self.staged = true;
         Ok(id)
+    }
+
+    /// Session::addEffectContext: a native effect context created from `source` as a node of its own.
+    pub fn add_effect_context(&mut self, name: &str, source: u32) -> Result<u32, String> {
+        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
+            return Err(format!("duplicate node name: {name}"));
+        }
+        let id = self.graph.add_effect_context(source)?;
+        self.nodes.insert(id, name.to_owned());
+        if let Some(node) = self.graph.node(id) {
+            let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
+            self.observed.extend(values);
+        }
+        self.staged = true;
+        Ok(id)
+    }
+
+    /// Session::effectResources: a node's native effect-context resource counters, or `None`.
+    pub fn effect_resources(&self, node: u32) -> Result<Option<EffectResources>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.effect_resources().map(|r| EffectResources {
+            shared_bytes: r.shared_bytes,
+            context_bytes: r.context_bytes,
+            capacity: r.capacity,
+            prepared: r.prepared,
+            tail_active: r.tail_active,
+        }))
+    }
+
+    /// Session::supportsState: whether a node supports saving/restoring plugin state.
+    pub fn supports_state(&self, node: u32) -> Result<bool, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.supports_state())
+    }
+
+    /// Session::saveState: save a node's state bundle to `directory`.
+    pub fn save_state(&mut self, node: u32, directory: &str) -> Result<(), oscairn_clap_host::Failure> {
+        if self.graph.node(node).is_none() {
+            return Err(oscairn_clap_host::Failure::invalid(format!("no node {node}")));
+        }
+        let _ = self.service();
+        if self.pending.iter().any(|((n, _), q)| *n == node && !q.is_empty()) {
+            return Err(oscairn_clap_host::Failure::runtime("Parameter edits are still pending; retry state export after processing"));
+        }
+        let host = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?.host.clone();
+        host.save_state(directory)
+    }
+
+    /// Session::hasPluginWindow: whether a node exposes a native plugin window.
+    pub fn has_window(&self, node: u32) -> Result<bool, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.has_window())
+    }
+
+    /// Session::showPluginWindow: show or hide a node's native plugin window.
+    pub fn show_window(&self, node: u32, show: bool, title: &str) -> Result<(), oscairn_clap_host::Failure> {
+        let n = self.graph.node(node).ok_or_else(|| oscairn_clap_host::Failure::invalid(format!("no node {node}")))?;
+        n.host.show_window(show, title)
+    }
+
+    /// Session::presets: a node's presets as `(uri, name)` pairs.
+    pub fn presets(&self, node: u32) -> Result<Vec<(String, String)>, String> {
+        let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
+        Ok(n.host.presets())
     }
 
     /// Session::dropNode: the node out of the graph and everything kept of it.
@@ -1093,6 +1219,7 @@ impl Session {
         self.service_controllers();
         self.shared.stopped.store(false, Relaxed); // shortcut: no note effects to stop yet (stopNoteEffects)
         self.graph.service();
+        self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         self.tend_residents();
         if !self.staged {
@@ -1430,11 +1557,23 @@ impl Session {
             ClockSource::Internal
         }
     }
+    /// Session::setClockOutputs (`transport.set` `clockOutputs`).
+    pub fn set_clock_outputs(&mut self, devices: Vec<DeviceRule>) -> Result<(), String> {
+        if devices.len() > 16 || devices.iter().any(|r| !r.valid()) {
+            return Err("invalid or too many device rules".into());
+        }
+        let mask = if devices.is_empty() { 0 } else { parts::resolve_devices(&devices, &[]) & !1 };
+        self.clock_outputs = devices;
+        self.shared.clock_ports.store(mask, Release);
+        Ok(())
+    }
+    pub fn clock_outputs(&self) -> &[DeviceRule] {
+        &self.clock_outputs
+    }
     pub fn pad_map(&self) -> &PadMap {
         &self.pads
     }
     /// Session::setPadMap: held pads keep the notes they started.
-    // shortcut: no pads.play or pads.pressure yet, so nothing reads the map but pads.get; they come with the pads section.
     pub fn set_pad_map(&mut self, map: PadMap) -> Result<(), String> {
         if !map.valid() {
             return Err("invalid pad map".into());
@@ -1442,19 +1581,94 @@ impl Session {
         self.pads = map;
         Ok(())
     }
+    /// Session::pad (`pads.play`).
+    pub fn pad(&mut self, index: u32, on: bool, velocity: f64, channel: i32) -> Result<bool, String> {
+        if index >= PADS as u32 || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
+            return Err("invalid pad, channel or velocity".into());
+        }
+        let idx = index as usize;
+        let prev = self.held_pads.get(idx).copied().unwrap_or_default();
+        let mut ok = true;
+        if prev.key >= 0 {
+            ok = self.note(false, i32::from(prev.key), 0.0, i32::from(prev.channel))?;
+            if let Some(slot) = self.held_pads.get_mut(idx) {
+                slot.key = -1;
+            }
+        }
+        if !on {
+            return Ok(ok);
+        }
+        let Some(&a) = self.pads.banks.get(usize::from(self.pads.bank)).and_then(|b| b.get(idx)) else {
+            return Err("invalid pad, channel or velocity".into());
+        };
+        let held = HeldPad { key: i16::from(a.note), channel: if a.channel >= 0 { a.channel } else { channel as i8 }, pressure: a.pressure };
+        if let Some(slot) = self.held_pads.get_mut(idx) {
+            *slot = held;
+        }
+        let vel = if a.velocity > 0.0 { a.velocity } else { velocity };
+        Ok(self.note(true, i32::from(a.note), vel, i32::from(held.channel))? && ok)
+    }
+    /// Session::padPressure (`pads.pressure`).
+    pub fn pad_pressure(&mut self, index: u32, pressure: f64) -> Result<bool, String> {
+        if index >= PADS as u32 || !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
+            return Err("invalid pad or pressure".into());
+        }
+        let held = self.held_pads.get(index as usize).copied().unwrap_or_default();
+        if held.key < 0 || held.pressure == 0 {
+            return Ok(true);
+        }
+        let value = (pressure * 127.0).round() as u8;
+        let event = if held.pressure == 1 {
+            Event::midi(0xa0 | held.channel as u8, held.key as u8, value, 0)
+        } else {
+            Event::midi(0xd0 | held.channel as u8, value, 0, 0)
+        };
+        Ok(self.enqueue(&event, BUILT_IN_SOURCE))
+    }
+    /// Session::ignoreMidiInputs (`midi.ignore`).
+    pub fn ignore_midi_inputs(&mut self, names: Vec<String>) {
+        self.ignored_inputs = names;
+        self.apply_ignored();
+    }
+    pub(super) fn apply_ignored(&self) {
+        let mut mask = 0u64;
+        for input in &self.midi_inputs {
+            if input.source < 64 && (self.ignored_inputs.iter().any(|n| n == &input.name) || self.host_ignored.iter().any(|n| n == &input.name)) {
+                mask |= 1u64 << input.source;
+            }
+        }
+        self.shared.ignored_sources.store(mask, Release);
+    }
+    /// Bitmask of ignored MIDI input source indices.
+    pub fn ignored_sources(&self) -> u64 {
+        self.shared.ignored_sources.load(Acquire)
+    }
     /// Session::transportState: as the audio thread last saw it.
     pub fn transport_state(&self) -> TransportState {
         let s = &self.shared;
-        TransportState { playing: s.status_playing.load(SeqCst), tempo: s.status_tempo.load(SeqCst), beat: s.status_beat.load(SeqCst) }
+        TransportState {
+            playing: s.status_playing.load(SeqCst),
+            tempo: s.status_tempo.load(SeqCst),
+            beat: s.status_beat.load(SeqCst),
+            clock_outputs: self.clock_outputs.clone(),
+        }
     }
 
     /// Session::controller: a MIDI control change from the built-in source, queued for the audio thread.
-    // shortcut: no named MIDI inputs yet (`input`); they come with controller input.
     pub fn controller(&mut self, controller: i32, value: i32, channel: i32) -> Result<bool, String> {
+        self.controller_from(controller, value, channel, "")
+    }
+    /// Session::controller with an optional named MIDI input (`notes.controller`).
+    pub fn controller_from(&mut self, controller: i32, value: i32, channel: i32, input: &str) -> Result<bool, String> {
         if !(0..=119).contains(&controller) || !(0..=127).contains(&value) || !(0..=15).contains(&channel) {
             return Err("invalid controller, value or channel".into());
         }
-        Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), BUILT_IN_SOURCE))
+        let source = if input.is_empty() {
+            BUILT_IN_SOURCE
+        } else {
+            self.midi_inputs.iter().find(|e| e.name == input).map(|e| e.source).ok_or_else(|| format!("no MIDI input named {input}"))?
+        };
+        Ok(self.enqueue(&Event::midi(0xb0 | channel as u8, controller as u8, value as u8, 0), source))
     }
 
     /// Session::pitchBend: a 14-bit pitch bend from the built-in source.
@@ -1514,11 +1728,24 @@ impl Session {
     /// is on its way.
     // shortcut: no named MIDI inputs yet (input); they come with controller input (PR 9).
     pub fn note(&mut self, on: bool, key: i32, velocity: f64, channel: i32) -> Result<bool, String> {
+        self.note_from(on, key, velocity, channel, "")
+    }
+    /// Session::note with an optional named MIDI input (session.cpp).
+    pub fn note_from(&mut self, on: bool, key: i32, velocity: f64, channel: i32, input: &str) -> Result<bool, String> {
         if !(0..=127).contains(&key) || !(0..=15).contains(&channel) || !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("invalid note key, channel or velocity".into());
         }
         let on = on && velocity > 0.0;
-        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), BUILT_IN_SOURCE))
+        let source = if input.is_empty() {
+            BUILT_IN_SOURCE
+        } else if let Some(ep) = self.midi_inputs.iter().find(|e| e.name == input) {
+            ep.source
+        } else if on {
+            return Err(format!("no MIDI input named {input}"));
+        } else {
+            UNTAGGED_SOURCE // gone since its note on: the release reaches every zone
+        };
+        Ok(self.enqueue(&Event::note(on, key as i16, velocity, 0, channel as i16, 0), source))
     }
     fn enqueue(&mut self, event: &Event, source: u8) -> bool {
         let s = &self.shared;
@@ -1537,6 +1764,139 @@ impl Session {
         }
         s.note_head.store(head + 1, Release);
         true
+    }
+
+    /// Session::remapPorts (`parts.cpp`): move audio wires on a replaced node to the matching port role.
+    fn remap_ports(&mut self, node: u32, old_inputs: &[u32], old_outputs: &[u32], old_main_in: Option<u32>, old_main_out: Option<u32>) -> Result<(), String> {
+        const UNMAPPED_MAIN_PORT: u32 = 0xFFFF_FFFE;
+        const UNMAPPED_PORT: u32 = 0xFFFF_FFFF;
+        let Some(hosted) = self.graph.node(node) else { return Ok(()) };
+        let new_inputs: Vec<u32> = hosted.host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
+        let new_outputs: Vec<u32> = hosted.host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
+        let new_main_in = graph::main_ports(&hosted.host, true);
+        let new_main_out = graph::main_ports(&hosted.host, false);
+        let counterpart = |port: u32, before: &[u32], after: &[u32], old_main: Option<u32>, new_main: Option<u32>| -> u32 {
+            if port == UNMAPPED_MAIN_PORT || old_main == Some(port) {
+                return new_main.unwrap_or(UNMAPPED_MAIN_PORT);
+            }
+            let others: Vec<u32> = before.iter().copied().filter(|&id| old_main != Some(id)).collect();
+            let new_others: Vec<u32> = after.iter().copied().filter(|&id| new_main != Some(id)).collect();
+            others.iter().position(|&id| id == port).and_then(|i| new_others.get(i).copied()).unwrap_or(UNMAPPED_PORT)
+        };
+        for w in &mut self.wires {
+            if w.kind != WireKind::Audio {
+                continue;
+            }
+            if w.from == node {
+                w.from_port = counterpart(w.from_port, old_outputs, &new_outputs, old_main_out, new_main_out);
+            }
+            if w.to == node {
+                w.to_port = counterpart(w.to_port, old_inputs, &new_inputs, old_main_in, new_main_in);
+            }
+        }
+        self.build_parts()
+    }
+
+    /// Session::replace (`graph.replace`): swap a node's plugin in place, remapping its wires and committing.
+    pub fn replace(&mut self, node: u32, path: &str, plugin_id: &str, preset: &str) -> Result<(), ReplaceError> {
+        if self.staged {
+            return Err(ReplaceError::Invalid("Finish pending graph edits before replacing a plugin".into()));
+        }
+        if !self.graph.contains(node) {
+            return Err(ReplaceError::Invalid("Unknown node".into()));
+        }
+        if path.is_empty() || plugin_id.is_empty() {
+            return Err(ReplaceError::Invalid("Plugin replacement requires an installation path and stable plugin ID".into()));
+        }
+        if self.graph.mappings().iter().any(|m| m.source == node || m.target == node) {
+            return Err(ReplaceError::Invalid("Remove parameter mappings on this node before replacing its plugin".into()));
+        }
+        self.added_build(path);
+        let Some(old_hosted) = self.graph.node(node) else {
+            return Err(ReplaceError::Invalid("Unknown node".into()));
+        };
+        let old_host = old_hosted.host.clone();
+        let old_inputs: Vec<u32> = old_host.ports(true, |ps| ps.iter().map(|p| p.id).collect());
+        let old_outputs: Vec<u32> = old_host.ports(false, |ps| ps.iter().map(|p| p.id).collect());
+        let old_main_in = graph::main_ports(&old_host, true);
+        let old_main_out = graph::main_ports(&old_host, false);
+
+        let instance = oscairn_clap_host::Instance::load(path, plugin_id, self.rate, self.frames, false, 0).map_err(|f| ReplaceError::Failed(f.message))?;
+        let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
+        if !preset.is_empty() {
+            next_host.load_preset(preset).map_err(|f| ReplaceError::Failed(f.message))?;
+        }
+
+        let old_routes = self.graph.audio_routes();
+        let old_notes: Vec<_> = self.graph.note_connections().into_iter().map(|(f, t)| (f, t, self.graph.note_zones(f, t))).collect();
+        let old_parts = self.parts.clone();
+        let old_wires = self.wires.clone();
+
+        for r in &old_routes {
+            if r.from.0 == node || r.to.0 == node {
+                let _ = self.graph.disconnect_route(r);
+            }
+        }
+        for (f, t, _) in &old_notes {
+            if *f == node || *t == node {
+                self.graph.disconnect_notes(*f, *t);
+            }
+        }
+        let restore_edges = |g: &mut Graph| {
+            for r in g.audio_routes() {
+                if r.from.0 == node || r.to.0 == node {
+                    let _ = g.disconnect_route(&r);
+                }
+            }
+            for (f, t) in g.note_connections() {
+                if f == node || t == node {
+                    g.disconnect_notes(f, t);
+                }
+            }
+            for r in &old_routes {
+                let _ = g.connect_audio(r);
+            }
+            for (f, t, zones) in &old_notes {
+                let _ = g.connect_notes(*f, *t, zones);
+            }
+        };
+        if let Err(e) = self.graph.set_host(node, next_host) {
+            restore_edges(&mut self.graph);
+            return Err(ReplaceError::Failed(e));
+        }
+        let apply = (|| -> Result<(), String> {
+            self.remap_ports(node, &old_inputs, &old_outputs, old_main_in, old_main_out)?;
+            self.compile_wires()?;
+            let harmonies = self.harmonies(&self.parts, self.key);
+            self.graph.set_harmonies(&harmonies).map_err(|r| r.0.to_owned())?;
+            self.graph.commit(false).map_err(|r| r.0.to_owned())?;
+            Ok(())
+        })();
+        if let Err(e) = apply {
+            let _ = self.graph.set_host(node, old_host);
+            restore_edges(&mut self.graph);
+            self.parts = old_parts;
+            self.wires = old_wires;
+            return Err(ReplaceError::Failed(e));
+        }
+        if self.disabled.contains(&node) {
+            self.graph.set_retiring(node, true);
+        }
+        self.pending.retain(|(n, _), q| {
+            if *n == node {
+                self.command_count = self.command_count.saturating_sub(q.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.observed.retain(|(n, _), _| *n != node);
+        self.output_drops.remove(&node);
+        self.parameter_revisions.remove(&node);
+        self.value_revisions.remove(&node);
+        self.revision += 1;
+        self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
+        Ok(())
     }
 }
 
@@ -1621,6 +1981,10 @@ impl SessionAudio {
             self.transport.rewind();
         }
         let s = &*self.shared;
+        let rate = s.rate.load(Acquire);
+        if rate != self.transport.sample_rate() {
+            self.transport.set_sample_rate(rate);
+        }
         let source = if s.clock_source.load(Relaxed) == 1 { ClockSource::MidiClock } else { ClockSource::Internal };
         if source != self.following {
             self.transport.set_clock_source(source);
@@ -1703,7 +2067,11 @@ impl SessionAudio {
         s.status_tempo.store(t.tempo, Relaxed);
         s.status_beat.store(t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64, Relaxed);
         let (events, tags) = (self.merged.get(..count).unwrap_or_default(), self.merged_sources.get(..count));
-        let ok = self.graph.process(outputs, frames, Some(&t), events, tags);
+        let frames_before = s.frames_processed.load(Relaxed);
+        self.recorder.begin(frames_before, &t);
+        self.recorder.graph_events(events);
+        let ok = self.graph.process_with_listener(outputs, frames, Some(&t), events, tags, Some(&mut self.recorder));
+        self.recorder.end(&self.graph, outputs, frames);
         self.transport.advance(frames);
         s.frames_processed.fetch_add(u64::from(frames), Relaxed);
         ok

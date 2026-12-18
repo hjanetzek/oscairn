@@ -79,29 +79,56 @@ pub(super) fn state(session: &Session) -> String {
     )
 }
 
-/// controllers.inputs, controllers.choose and controllers.ignore: their fields checked in the C++ order, then -32005.
-// shortcut: no host hands the Rust Session its controller ports yet (Session::setControllerHost in the C++), so each
-// answers as an engine without one does.
-pub(super) fn ports(method: &str, p: &Value) -> Result<String> {
-    if method == "controllers.choose" {
+/// controllers.inputs, controllers.choose and controllers.ignore: their fields checked in the C++ order, then delegated
+/// to `Session`'s installed `ControllerHost` (or `-32005` when unset).
+pub(super) fn ports(session: &mut Session, method: &str, p: &Value) -> Result<String> {
+    let ports = if method == "controllers.choose" {
         fields(p, &["input", "profiles", "automatic"])?;
-        string(p.member("input"))?;
+        let input = string(p.member("input"))?;
         let (list, automatic) = (p.member("profiles"), p.member("automatic"));
         let automatic = automatic.is_some() && boolean(automatic)?;
         if list.is_none() != automatic {
             return Err(invalid("Give the profiles, or automatic: true"));
         }
-        if list.is_some() {
+        let mut ids = Vec::new();
+        let profiles = if list.is_some() {
             for id in array(list, 16, 0)? {
-                string(Some(id))?;
+                ids.push(string(Some(id))?.to_owned());
             }
-        }
+            Some(ids.as_slice())
+        } else {
+            None
+        };
+        session.choose_midi_port(input, profiles)
     } else if method == "controllers.ignore" {
         fields(p, &["input", "ignored"])?;
-        string(p.member("input"))?;
-        boolean(p.member("ignored"))?;
+        let input = string(p.member("input"))?;
+        let ignored = boolean(p.member("ignored"))?;
+        session.ignore_midi_port(input, ignored)
     } else {
         fields(p, &[])?;
+        session.midi_ports()
     }
-    Err(Failure::new(-32005, "This engine has no MIDI controllers to choose"))
+    .map_err(|e| Failure::new(-32005, e))?;
+    let ids = |list: &[String]| {
+        let out: Vec<String> = list.iter().map(|id| quote(id)).collect();
+        join(&out)
+    };
+    let out: Vec<String> = ports
+        .iter()
+        .map(|port| {
+            let profiles: Vec<String> = port.profiles.iter().map(|f| format!(r#"{{"id":{},"name":{}}}"#, quote(&f.id), quote(&f.name))).collect();
+            format!(
+                r#"{{"name":{},"profiles":{},"automatic":{},"chosen":{},"playing":{},"use":{},"ignored":{}}}"#,
+                quote(&port.name),
+                join(&profiles),
+                if port.automatic { "true" } else { "false" },
+                ids(&port.chosen),
+                ids(&port.playing),
+                quote(&port.use_kind),
+                if port.ignored { "true" } else { "false" }
+            )
+        })
+        .collect();
+    Ok(format!(r#"{{"inputs":{}}}"#, join(&out)))
 }

@@ -205,7 +205,9 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
@@ -253,7 +255,31 @@ if(NOT CMAKE_CROSSCOMPILING)
         set(control_replay_transcripts ${control_rust_transcripts})
     endif()
 elseif(OSCAIRN_CONTROL STREQUAL "rust")
-    message(FATAL_ERROR "OSCAIRN_CONTROL=rust is not built in a cross build yet")
+    # Cross build: compile the oscairn-control staticlib for the target triple(s); host-executed replay and cargo tests stay skipped.
+    set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
+    if(WIN32)
+        set(control_lib_name oscairn_control.lib)
+    else()
+        set(control_lib_name liboscairn_control.a)
+    endif()
+    set(control_lib_cmds)
+    set(control_libs)
+    foreach(triple IN LISTS _sp_triples)
+        list(APPEND control_lib_cmds COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
+            --target ${triple} --target-dir "${control_cargo_dir}")
+        list(APPEND control_libs "${control_cargo_dir}/${triple}/release/${control_lib_name}")
+    endforeach()
+    list(GET control_libs 0 control_lib)
+    if(NOT control_libs STREQUAL control_lib)
+        set(control_lib "${control_cargo_dir}/liboscairn_control.a")
+        list(APPEND control_lib_cmds COMMAND lipo -create ${control_libs} -output "${control_lib}")
+        list(APPEND control_libs "${control_lib}")
+    endif()
+    add_custom_target(oscairn_control_rust ALL ${control_lib_cmds} BYPRODUCTS ${control_libs}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the Rust control layer (${_sp_triples})" VERBATIM)
+    add_library(oscairn_control_rust_lib STATIC IMPORTED GLOBAL)
+    set_target_properties(oscairn_control_rust_lib PROPERTIES IMPORTED_LOCATION "${control_lib}")
+    add_dependencies(oscairn_control_rust_lib oscairn_control_rust)
 endif()
 if(Python3_Interpreter_FOUND)
     # Each transcript replayed twice: the first run against its recorded answers, the second against the first, audio too.
@@ -268,9 +294,13 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
         # The same over sockets: each client a connection of its own to the server of each layer (replay.py run --socket).
+        # json_protocol.txt sends a 65,537-byte line on client 1 (closing the socket on both layers) and keeps sending on client 1,
+        # which cannot be replayed over a single socket without renumbering subsequent client lines.
+        set(control_rust_socket_transcripts ${control_rust_transcripts})
+        list(REMOVE_ITEM control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt")
         add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_socket_transcripts})
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)

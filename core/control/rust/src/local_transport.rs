@@ -7,8 +7,12 @@
 
 use crate::sys;
 pub use crate::sys::{Identity, PollFd, Raw, UnixListener, UnixStream, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, ErrorKind, Read};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::Instant;
 
@@ -155,15 +159,39 @@ pub struct Stream {
     pub input: Vec<u8>,
     pub output: Vec<u8>,
     pub sent: usize,
+    /// Bytes ever queued: `total - (output.len() - sent)` have been written.
+    pub total: u64,
     pub eof: bool,
+    takes_descriptors: bool,
+    #[cfg(unix)]
+    descriptors: VecDeque<(usize, UnixStream)>,
+    #[cfg(unix)]
+    received: VecDeque<UnixStream>,
 }
 
 impl Stream {
     /// Nonblocking, and on macOS no SIGPIPE (std's sockets are close-on-exec, and not inherited on Windows).
+    /// Server-side streams discard any descriptors sent to them; pass `with_descriptors(socket, true)` on clients.
     pub fn new(socket: UnixStream) -> io::Result<Stream> {
+        Self::with_descriptors(socket, false)
+    }
+
+    pub fn with_descriptors(socket: UnixStream, takes_descriptors: bool) -> io::Result<Stream> {
         socket.set_nonblocking(true)?;
         sys::no_sigpipe(&socket)?;
-        Ok(Stream { socket: Some(socket), input: Vec::new(), output: Vec::new(), sent: 0, eof: false })
+        Ok(Stream {
+            socket: Some(socket),
+            input: Vec::new(),
+            output: Vec::new(),
+            sent: 0,
+            total: 0,
+            eof: false,
+            takes_descriptors,
+            #[cfg(unix)]
+            descriptors: VecDeque::new(),
+            #[cfg(unix)]
+            received: VecDeque::new(),
+        })
     }
 
     pub fn is_open(&self) -> bool {
@@ -179,28 +207,85 @@ impl Stream {
         self.input.clear();
         self.output.clear();
         self.sent = 0;
+        #[cfg(unix)]
+        {
+            self.descriptors.clear();
+            self.received.clear();
+        }
     }
 
     pub fn queue(&mut self, line: &[u8]) -> io::Result<()> {
+        self.queue_at(line).map(|_| ())
+    }
+
+    /// Queues `line` with a trailing newline and returns the byte offset where `line` begins in `output`.
+    pub fn queue_at(&mut self, line: &[u8]) -> io::Result<usize> {
         if line.len() + 1 > MAX_QUEUED_BYTES - (self.output.len() - self.sent) {
             return Err(io::Error::other("Local RPC output queue full"));
         }
-        self.output.drain(..self.sent);
-        self.sent = 0;
+        if self.sent > 0 {
+            self.output.drain(..self.sent);
+            #[cfg(unix)]
+            for (offset, _) in &mut self.descriptors {
+                *offset = offset.saturating_sub(self.sent);
+            }
+            self.sent = 0;
+        }
+        let at = self.output.len();
         self.output.extend_from_slice(line);
         self.output.push(b'\n');
-        Ok(())
+        self.total = self.total.saturating_add((line.len() + 1) as u64);
+        Ok(at)
+    }
+
+    /// Attaches a descriptor to be sent via `SCM_RIGHTS` with the byte at `offset` in `output`.
+    #[cfg(unix)]
+    pub fn queue_descriptor(&mut self, offset: usize, descriptor: UnixStream) {
+        self.descriptors.push_back((offset, descriptor));
+    }
+
+    /// Takes the oldest descriptor received via `SCM_RIGHTS`, if any. Always `None` on non-Unix platforms.
+    pub fn take_descriptor(&mut self) -> Option<UnixStream> {
+        #[cfg(unix)]
+        return self.received.pop_front();
+        #[cfg(not(unix))]
+        None
     }
 
     /// Writes what the socket takes now, at most 64 KiB a call.
     pub fn flush(&mut self) -> io::Result<()> {
         let mut budget = 65536;
         while let Some(socket) = &self.socket {
+            if self.sent >= self.output.len() || budget == 0 {
+                break;
+            }
+            #[cfg(unix)]
+            let (n, send_front_fd) = match self.descriptors.front() {
+                Some(&(offset, _)) if offset == self.sent => (1, true),
+                Some(&(offset, _)) => (budget.min(self.output.len() - self.sent).min(offset - self.sent), false),
+                None => (budget.min(self.output.len() - self.sent), false),
+            };
+            #[cfg(not(unix))]
             let n = budget.min(self.output.len() - self.sent);
             let Some(chunk) = self.output.get(self.sent..self.sent + n).filter(|c| !c.is_empty()) else { break };
-            match sys::send(socket, chunk) {
+            #[cfg(unix)]
+            let attempt = if send_front_fd {
+                match (chunk.first(), self.descriptors.front()) {
+                    (Some(&byte), Some((_, fd))) => sys::send_fd(socket, byte, sys::raw(fd)),
+                    _ => sys::send(socket, chunk),
+                }
+            } else {
+                sys::send(socket, chunk)
+            };
+            #[cfg(not(unix))]
+            let attempt = sys::send(socket, chunk);
+            match attempt {
                 Ok(0) => return Err(io::Error::new(ErrorKind::BrokenPipe, "Local RPC write disconnected")),
                 Ok(written) => {
+                    #[cfg(unix)]
+                    if send_front_fd {
+                        let _ = self.descriptors.pop_front();
+                    }
                     self.sent += written;
                     budget -= written;
                 }
@@ -219,14 +304,22 @@ impl Stream {
     /// Reads at most one chunk; `limit` includes the newline delimiter. Callers consume complete lines before asking for
     /// more bytes. False when nothing was there (or the end came: `eof`).
     pub fn read(&mut self, limit: usize) -> io::Result<bool> {
-        let Some(mut socket) = self.socket.as_ref().filter(|_| !self.eof) else { return Ok(false) };
+        let Some(socket) = self.socket.as_ref().filter(|_| !self.eof) else { return Ok(false) };
         if self.input.len() >= limit {
             return Err(io::Error::new(ErrorKind::InvalidData, "Local RPC message too large"));
         }
         let mut buffer = [0u8; 4096];
         let want = buffer.len().min(limit - self.input.len());
         let n = loop {
-            match socket.read(buffer.get_mut(..want).unwrap_or_default()) {
+            #[cfg(unix)]
+            let attempt = sys::recv_with_fds(socket, buffer.get_mut(..want).unwrap_or_default(), &mut self.received, self.takes_descriptors);
+            #[cfg(not(unix))]
+            let attempt = {
+                let _ = self.takes_descriptors;
+                let mut s = socket;
+                s.read(buffer.get_mut(..want).unwrap_or_default())
+            };
+            match attempt {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e),

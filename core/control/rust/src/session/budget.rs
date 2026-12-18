@@ -245,6 +245,9 @@ pub(crate) struct SampleInput {
 /// Callback notified when an app is let go so its host can tell it to save before closing.
 pub type AppLetGoCallback = Box<dyn FnMut(&str) + Send>;
 
+/// Callback queried to check whether an app currently holds an open connection (`Control::onAppRunning`).
+pub type AppRunningCallback = Box<dyn Fn(&str) -> bool + Send>;
+
 /// Budget and app-memory state owned by `Session`.
 #[derive(Default)]
 pub(super) struct State {
@@ -263,6 +266,7 @@ pub(super) struct State {
     ending: Vec<AppMemory>,
     use_clock: u64,
     app_let_go: Option<AppLetGoCallback>,
+    pub(super) app_running: Option<AppRunningCallback>,
     residents_tended: Option<Instant>,
     #[cfg(test)]
     measurements_path: Option<PathBuf>,
@@ -553,7 +557,6 @@ fn format_g6(v: f64) -> String {
 
 /// Updates `m` and `learning` from one service tick's sample (`Session::measure` core).
 /// Returns whether the measurement changed enough to mark `measurements.json` dirty.
-#[allow(dead_code)]
 pub(crate) fn record_sample(m: &mut Measurement, learning: &mut Learning, sample: SampleInput, rate: f64, frames: u32, today: u32) -> bool {
     if frames == 0 || rate <= 0.0 {
         return false;
@@ -701,6 +704,11 @@ impl Session {
         }
     }
 
+    /// `budget_.cpu > 0 ? memoryCeiling() : 0` (used by `Session::admitRecording`).
+    pub(crate) fn recording_ceiling(&self) -> u64 {
+        if self.budget.budget.cpu > 0.0 { self.memory_ceiling() } else { 0 }
+    }
+
     /// `Session::warmMemory`.
     pub(crate) fn warm_memory(&self) -> u64 {
         // shortcut: in-process plugins report 0 resident bytes (as in C++ performance.cpp's warmMemory).
@@ -718,8 +726,13 @@ impl Session {
                 n = n.saturating_add(self.node_cost(node, "", 0).memory);
             }
         }
-        // shortcut: no prepared next Performance or recorder committed rings in Rust yet.
-        n
+        if let Some(p) = &self.performance.prepared {
+            if !self.performance.prepared_opportunistic {
+                n = n.saturating_add(p.estimated_memory);
+            }
+        }
+        // shortcut: in-process prepared hosts count estimated_memory, not worker RSS.
+        n.saturating_add(self.recording.recorder.committed_bytes())
     }
 
     /// `Session::evictOpportunistic`.
@@ -727,21 +740,60 @@ impl Session {
         if !self.memory_classes() {
             return;
         }
-        // shortcut: in-process warm instances report 0 resident bytes and prepared/preparedMore are not yet ported.
         let used = self.reserved_memory(false).saturating_add(self.budget.budget.margin).saturating_add(self.committed_memory());
         let room = self.budget.budget.device.saturating_sub(used);
-        if self.warm_memory() > room {
+        let opp = |s: &Self| {
+            let mut total = s.warm_memory();
+            if let Some(p) = &s.performance.prepared {
+                if s.performance.prepared_opportunistic {
+                    total = total.saturating_add(p.estimated_memory);
+                }
+            }
+            for p in &s.performance.prepared_more {
+                total = total.saturating_add(p.estimated_memory);
+            }
+            total
+        };
+        if opp(self) > room {
             self.performance.warm.clear();
+        }
+        while opp(self) > room {
+            if self.performance.prepared_more.pop().is_none() {
+                break;
+            }
+        }
+        if opp(self) > room && self.performance.prepared_opportunistic {
+            self.performance.prepared = None;
+            self.performance.prepared_opportunistic = false;
         }
     }
 
-    /// `Session::memoryPressure`: drops opportunistic data when the OS reports memory pressure.
+    /// `Session::memoryPressure`: one stage let go per report, as the C++: the instances kept warm, else the farthest
+    /// further entry prepared ahead, else the next entry prepared (opportunistic or committed; it loads when cued).
     pub fn memory_pressure(&mut self) -> bool {
         if !self.performance.warm.is_empty() {
+            eprintln!("oscairn: memory short: let go of {} plugin instances kept warm", self.performance.warm.len());
             self.performance.warm.clear();
             return true;
         }
-        false
+        if self.performance.prepared_more.pop().is_some() {
+            eprintln!("oscairn: memory short: let go of a further entry prepared ahead");
+            return true;
+        }
+        if self.performance.prepared.is_none() {
+            return false;
+        }
+        eprintln!(
+            "{}",
+            if self.performance.prepared_opportunistic {
+                "oscairn: memory short: let go of the next entry prepared to cut"
+            } else {
+                "oscairn: memory short, past the estimates: let go of the next entry prepared ahead; it loads when it is cued"
+            }
+        );
+        self.performance.prepared = None;
+        self.performance.prepared_opportunistic = false;
+        true
     }
 
     /// `Session::setAlwaysAvailable`.
@@ -929,6 +981,24 @@ impl Session {
         self.budget.app_let_go = notify;
     }
 
+    /// `Session::onAppRunning`.
+    pub fn on_app_running(&mut self, check: Option<AppRunningCallback>) {
+        self.budget.app_running = check;
+    }
+
+    /// Temporarily swaps the app lifecycle callbacks while `LocalServer::poll` runs, returning the previous ones.
+    pub(crate) fn swap_app_callbacks(
+        &mut self,
+        let_go: Option<AppLetGoCallback>,
+        running: Option<AppRunningCallback>,
+    ) -> (Option<AppLetGoCallback>, Option<AppRunningCallback>) {
+        (std::mem::replace(&mut self.budget.app_let_go, let_go), std::mem::replace(&mut self.budget.app_running, running))
+    }
+
+    pub(super) fn is_app_running(&self, app: &str) -> bool {
+        self.budget.app_running.as_ref().is_some_and(|check| check(app))
+    }
+
     /// `Session::memoryState`.
     pub fn memory_state(&self) -> MemoryState {
         let b = self.budget.budget;
@@ -939,14 +1009,17 @@ impl Session {
             floor: b.floor,
             margin: b.margin,
             committed: self.committed_memory(),
-            opportunistic: self.warm_memory(),
+            opportunistic: {
+                let next = self.performance.prepared.as_ref().filter(|_| self.performance.prepared_opportunistic).map_or(0, |p| p.estimated_memory);
+                self.performance.prepared_more.iter().fold(next.saturating_add(self.warm_memory()), |n, p| n.saturating_add(p.estimated_memory))
+            },
             available: b.available,
             system_available: Self::system_available(),
             shell: self.budget.shell,
             running: self.budget.running.clone(),
             always_available: self.budget.always_available.clone(),
-            next_prepared: false,
-            next_committed: false,
+            next_prepared: self.performance.prepared.is_some(),
+            next_committed: self.performance.prepared.is_some() && !self.performance.prepared_opportunistic,
         }
     }
 
@@ -1307,8 +1380,22 @@ impl Session {
         if host.note_input_ports() == 0 {
             return c;
         }
-        // shortcut: Rust Graph does not yet expose sounding(node) voice count, so keep nodeCost as upper bound.
-        let _ = &mut c;
+        let voices = self.graph.sounding(node);
+        if voices == u32::MAX {
+            return c;
+        }
+        if voices == 0 {
+            if c.rest > 0.0 {
+                c.cpu = c.rest.min(c.cpu);
+            }
+            return c;
+        }
+        if let Some(m) = self.plugin_key(node).and_then(|k| self.measurement_for(&k)) {
+            if m.voice > 0.0 {
+                let base = if c.rest > 0.0 { c.rest.min(c.cpu) } else { 0.0 };
+                c.cpu = c.cpu.min(base + m.voice * f64::from(voices));
+            }
+        }
         c
     }
 
@@ -1333,14 +1420,28 @@ impl Session {
         }
         self.budget.measure_ticks = self.budget.measure_ticks.saturating_add(1);
         let memory_now = self.budget.measure_ticks.is_multiple_of(200);
-        let _quiet_frames = (QUIET_SECONDS * self.rate) as u64;
+        let quiet_frames = (QUIET_SECONDS * self.rate) as u64;
+        let today = today_days();
+        let rate = self.rate;
         let nodes: Vec<u32> = self.nodes.keys().copied().collect();
         for node in nodes {
             let Some(host) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
             let Some(key) = self.plugin_key(node) else { continue };
-            let _stats = host.statistics();
-            // shortcut: oscairn-clap-host Statistics does not yet expose cpu_microseconds or restarts;
-            // record_sample() implements the full BusiestLoad / rest / voice math once available.
+            let stats = host.statistics();
+            let sample = SampleInput {
+                total_blocks: stats.blocks,
+                total_cpu_us: stats.cpu_microseconds,
+                restarts: stats.restarts,
+                deadline_misses: stats.deadline_misses,
+                voices: self.graph.sounding(node),
+                silent: self.graph.silent(node, quiet_frames),
+                sounds: host.sound_contexts().len() as u32,
+            };
+            let m = self.budget.measured.entry(key.clone()).or_default();
+            let learning = self.budget.learning.entry(node).or_default();
+            if record_sample(m, learning, sample, rate, frames, today) {
+                self.budget.measurements_changed = true;
+            }
             if memory_now {
                 if let Some(state) = self.budget.state_of.get(&node).filter(|s| !s.is_empty()).cloned() {
                     if self.budget.states.get(&state).map(String::as_str) != Some(key.as_str()) {
@@ -1599,6 +1700,8 @@ impl Session {
         }
         let dir = Path::new(directory);
         let file = dir.join(if dir.join("sound.json").exists() { "sound.json" } else { "performance.json" });
+        // state_files::read's fs::file_size throws first for a missing file, as the C++ library words it.
+        std::fs::metadata(&file).map_err(|e| oscairn_clap_host::state::std_fs_error("file_size", &e, &[&file]).message)?;
         let bytes = read_bounded(&file, MAX_DOCUMENT_BYTES).ok_or_else(|| format!("cannot read {}", file.display()))?;
         let doc = json::parse(&bytes).ok_or_else(|| format!("not a Performance or a Sound: {directory}"))?;
         let Some(Value::Array(nodes)) = doc.member("nodes") else {

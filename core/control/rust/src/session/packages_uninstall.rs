@@ -3,7 +3,7 @@
 //! packages.uninstall and packages.removePart (performance.cpp, package4.cpp, trust.cpp).
 
 use super::packages_read::{
-    app_folder, app_versions, asset_library_version, bad, forget_removed, make_tree_writable, open_library, present, read_recorded, remove_app,
+    app_folder, app_record, app_versions, asset_library_version, bad, forget_removed, make_tree_writable, open_library, present, read_recorded, remove_app,
     settle_apps, store_folder, stored_builds, stored_identity, write_recorded, InstalledPackage, PackagePart, PackagePartInfo, Recorded,
     RECORDED_MUTEX,
 };
@@ -406,7 +406,7 @@ impl Session {
     }
 
     /// `Session::removePlugin(..., evenIfUsed)` (`performance.cpp`).
-    fn remove_plugin_inner(&mut self, format: &str, id: &str, version: &str, for_platform: &str, even_if_used: bool) -> Result<(), String> {
+    pub(super) fn remove_plugin_inner(&mut self, format: &str, id: &str, version: &str, for_platform: &str, even_if_used: bool) -> Result<(), String> {
         if !for_platform.is_empty() && !known_platform(for_platform) {
             return Err(bad(format!("unknown platform {for_platform}")));
         }
@@ -595,8 +595,17 @@ impl Session {
         if !list.is_empty() && !even_if_used {
             return Err(bad(format!("{name} is used by {list}; nothing was removed")));
         }
-        // shortcut: Rust Session has no appRunning_ callback yet; the running-app check will be
-        // wired here when the app host moves to Rust.
+        if self.budget.app_running.is_some() {
+            for p in self.installed_packages()? {
+                if p.id == id && (version.is_empty() || p.version == version) {
+                    for q in &p.parts {
+                        if q.kind == "app" && self.is_app_running(&q.id) {
+                            return Err(bad(format!("{} is running; close it before removing {name}", q.name)));
+                        }
+                    }
+                }
+            }
+        }
         let records = {
             let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             read_recorded()?.0
@@ -611,5 +620,87 @@ impl Session {
             }
         }
         Ok(removed)
+    }
+
+    /// `Session::appStarted` (`performance.cpp`): an updated app started once, so earlier versions go.
+    pub fn app_started(&self, app: &str, version: &str) -> Result<String, String> {
+        settle_apps()?;
+        let versions = app_versions(app, false)?;
+        if versions.last().map(String::as_str) != Some(version) {
+            return Err(bad(format!("the app {app} {version} is not the newest installed")));
+        }
+        for v in app_versions(app, true)? {
+            if v != version {
+                remove_app(&app_folder(app, &v)?);
+            }
+        }
+        Ok(version.to_owned())
+    }
+
+    /// `Session::appFailed` (`performance.cpp`): roll back to the previous installed version.
+    pub fn app_failed(&self, app: &str, version: &str) -> Result<String, String> {
+        settle_apps()?;
+        let versions = app_versions(app, false)?;
+        if versions.last().map(String::as_str) != Some(version) {
+            return Err(bad(format!("the app {app} {version} is not the newest installed")));
+        }
+        let Some(back) = versions.len().checked_sub(2).and_then(|i| versions.get(i)) else {
+            return Err(bad(format!("the app {app} {version} has no earlier version here to go back to")));
+        };
+        let Some(kept) = app_record(app, back) else {
+            return Err(bad(format!("the record of the app {app} {back} here cannot be read, so it is not made the app again")));
+        };
+        {
+            let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (mut all, _) = read_recorded()?;
+            let plat = platform();
+            for r in &mut all {
+                for (i, q) in r.package.parts.iter_mut().enumerate() {
+                    if q.kind == "app" && q.id == app && q.platform == plat {
+                        q.version = back.clone();
+                        q.installed = kept.installed;
+                        if !kept.name.is_empty() {
+                            q.name = kept.name.clone();
+                        }
+                        if let Some(listing) = r.listings.get_mut(i) {
+                            *listing = kept.listing.clone();
+                        }
+                        if let Some(grants) = r.grants.get_mut(i) {
+                            *grants = kept.permissions.clone();
+                        }
+                    }
+                }
+            }
+            write_recorded(&all)?;
+        }
+        remove_app(&app_folder(app, version)?);
+        Ok(back.clone())
+    }
+
+    /// `Session::removeAppData` (`performance.cpp`): delete an uninstalled app's data folder by exact ID.
+    pub fn remove_app_data(&self, app: &str) -> Result<(), String> {
+        let lower = app.to_ascii_lowercase();
+        let home = data_home()?;
+        if let Ok(dir) = fs::read_dir(home.join("Apps")) {
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let base = name.rsplit_once('@').map_or(name.as_str(), |(b, _)| b);
+                if base.eq_ignore_ascii_case(&lower) {
+                    return Err(bad(format!("the app {base} is installed; remove its package with its data instead")));
+                }
+            }
+        }
+        if let Ok(dir) = fs::read_dir(home.join("AppData")) {
+            for entry in dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name != app && name.eq_ignore_ascii_case(&lower) {
+                    return Err(bad(format!("no data is kept under exactly the ID {app}; it is {name}'s")));
+                }
+            }
+        }
+        if self.is_app_running(app) {
+            return Err(bad(format!("the app {app} is running; close it first")));
+        }
+        delete_app_data(app)
     }
 }

@@ -6,29 +6,34 @@
 
 use crate::json::{self, Value};
 use crate::session::{
-    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, MusicalKey, NoteZone, OffMode, PadMap, Part, PartInput,
-    Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
+    PartInput, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
 use oscairn_engine_core::graph::Connection;
 use std::collections::BTreeMap;
 
+mod apps;
 mod assets;
 mod assignments;
 mod budget;
 mod controllers;
 mod controls;
+mod audition;
 mod export;
+mod performance;
 mod library;
 mod packages_install;
 mod packages_read;
 mod packages_uninstall;
+mod plugins;
 mod recording;
 mod repositories;
 mod scenes;
 mod trust;
 mod versions;
+pub use apps::AppRelay;
 pub(crate) use controls::curve_from;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
@@ -441,7 +446,7 @@ fn permitted(session: &Session, granted: u32, method: &str, p: &Value) -> Result
 
 const HELLO: &str = r#"{"protocolVersion":1,"server":"oscairn","capabilities":["performance.save","performance.load","performance.reload","performance.prepare","performance.warmth","performance.reopen","performance.export","budget.set","budget.forget","budget.estimate","performance.info","performance.setInfo","library.query","library.favorite","library.tag","library.edit","library.copy","library.export","library.exportLibrary","setlists.get","setlists.save","library.types","library.folders","library.addFolder","library.removeFolder","audition.start","audition.stop","audition.switch","audition.get","record.start","record.stop","record.get","record.takes","library.rescan","library.contents","library.install","library.libraries","library.uninstall","library.delete","library.save","library.load","parts.saveSound","parts.loadSound","parts.fromSound","performance.contents","performance.import","state.info","state.save","window.info","window.show","presets.list","properties.list","properties.get","properties.set","properties.request","sounds.get","sounds.prepare","sounds.select","sounds.discard","sounds.presets","assets.register","assets.import","assets.libraries","assets.uninstall","assets.collect","session.status","engine.attach","engine.release","engine.timing","params.list","params.get","params.set","params.text","params.gesture","graph.audio-routing","graph.get","graph.add","effects.create","effects.resources","instruments.share","graph.remove","graph.replace","graph.connect","graph.disconnect","graph.map","graph.unmap","graph.commit","graph.offMode","parts.add","parts.remove","parts.insert","parts.removeNode","parts.move","parts.addSplit","parts.removeSplit","parts.addLane","parts.removeLane","parts.lane","parts.input","parts.output","parts.send","parts.level","parts.name","parts.solo","parts.pan","master.set","graph.role","parts.meters","wires.meters","edit.undo","edit.redo","edit.history","wires.connect","wires.disconnect","wires.enable","graph.enable","wires.mix","wires.zones","scenes.add","scenes.store","scenes.select","scenes.remove","scenes.name","scenes.scope","scenes.transition","scenes.tempo","scenes.untouched","controls.add","controls.remove","controls.name","controls.targets","controls.source","controls.set","subscribe","unsubscribe","transport.get","transport.set","notes.send","notes.controller","notes.panic","midi.ignore","controllers.set","controllers.view","controllers.get","controllers.inputs","controllers.choose","controllers.ignore","pads.get","pads.set","pads.play","pads.pressure","assignments.get","assignments.set","assignments.link","assignments.latch","assignments.reset","assignments.takeUp","assignments.controls","input.get","input.set","parts.midiOut","trust.list","trust.set","trust.remove","packages.list","packages.install","packages.addPart","packages.removePart","packages.job","packages.installed","packages.removal","packages.uninstall","packages.preinstalled","packages.repositories","packages.addRepository","packages.removeRepository","packages.enableRepository","packages.setDeviceRepositories","keys.list","keys.make","memory.release","record.retro","record.delete","record.rename","record.play","record.storage","record.export","record.exportJob","record.exportCancel","harmony.get","harmony.set","hardware.capabilities","audio.devices","audio.set","panel.lamps","settings.keepTempo","system.rolandNextBoot"],"limits":{"messageBytes":65536,"depth":32,"batch":64,"parameterChanges":128}}"#;
 
-fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) -> Result<String> {
+fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, method: &str, p: &Value) -> Result<String> {
     if let Some(granted) = client.permissions {
         permitted(session, granted, method, p)?;
     }
@@ -470,16 +475,22 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             let controller = integer(p.member("controller"), 119)?;
             let value = integer(p.member("value"), 127)?;
             let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
-            if p.member("input").is_some() {
-                if string(p.member("input"))?.is_empty() {
-                    return Err(invalid("Empty input name"));
-                }
-                // shortcut: named MIDI inputs come with controller input; until then not found in the Rust (as notes.send).
-                return Err(Failure::new(-32601, "Method not found"));
+            let input = if p.member("input").is_some() { string(p.member("input"))? } else { "" };
+            if p.member("input").is_some() && input.is_empty() {
+                return Err(invalid("Empty input name"));
             }
-            if !session.controller(controller as i32, value as i32, channel as i32).map_err(|e| invalid(&e))? {
+            if !session.controller_from(controller as i32, value as i32, channel as i32, input).map_err(|e| invalid(&e))? {
                 return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
             }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "midi.ignore" => {
+            fields(p, &["inputs"])?;
+            let mut names = Vec::new();
+            for t in array(p.member("inputs"), 64, 0)? {
+                names.push(string(Some(t))?.to_owned());
+            }
+            session.ignore_midi_inputs(names);
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "subscribe" | "unsubscribe" => {
@@ -490,15 +501,6 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                 if !TOPICS.contains(&string(Some(topic))?) {
                     return Err(invalid("Unknown subscription topic"));
                 }
-            }
-            // shortcut: status comes with its section; not found until then.
-            if topics.iter().any(|t| {
-                !matches!(
-                    t,
-                    Value::String(s) if ["params.changed", "transport", "graph.changed", "controls.changed", "controllers", "record"].contains(&s.as_str())
-                )
-            }) {
-                return Err(Failure::new(-32601, "Method not found"));
             }
             for topic in topics {
                 client.subscription(session, string(Some(topic))?, method == "subscribe", all);
@@ -511,23 +513,49 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             Ok(r#"{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}"#.to_owned())
         }
         "audio.devices" | "audio.set" => {
+            let mut setting = crate::session::AudioSetting::default();
             if method == "audio.set" {
                 fields(p, &["output", "input", "sampleRate", "bufferSize"])?;
-                for f in ["output", "input"] {
-                    if p.member(f).is_some() {
-                        string(p.member(f))?;
-                    }
+                if p.member("output").is_some() {
+                    setting.output = Some(string(p.member("output"))?.to_owned());
                 }
-                for f in ["sampleRate", "bufferSize"] {
-                    if p.member(f).is_some() {
-                        integer(p.member(f), u32::MAX)?;
-                    }
+                if p.member("input").is_some() {
+                    setting.input = Some(string(p.member("input"))?.to_owned());
+                }
+                if p.member("sampleRate").is_some() {
+                    setting.sample_rate = Some(f64::from(integer(p.member("sampleRate"), u32::MAX)?));
+                }
+                if p.member("bufferSize").is_some() {
+                    setting.buffer_size = Some(integer(p.member("bufferSize"), u32::MAX)?);
                 }
             } else {
                 fields(p, &[])?;
             }
-            // shortcut: no host hands the Rust Session an audio device list yet (the C++ Session::setAudioHost); the standalone app's port brings one.
-            Err(Failure::new(-32005, "This engine has no audio device to choose"))
+            let d = (if method == "audio.set" { session.set_audio(&setting) } else { session.audio_devices() })
+                .map_err(|e| Failure::new(-32005, e))?;
+            let list = |devices: &[crate::session::AudioDevice]| {
+                let out: Vec<String> = devices
+                    .iter()
+                    .map(|a| {
+                        let rates: Vec<String> = a.sample_rates.iter().map(|&r| encode(r)).collect();
+                        let sizes: Vec<String> = a.buffer_sizes.iter().map(u32::to_string).collect();
+                        format!(r#"{{"name":{},"sampleRates":{},"bufferSizes":{}}}"#, json::quote(&a.name), join(&rates), join(&sizes))
+                    })
+                    .collect();
+                join(&out)
+            };
+            Ok(format!(
+                r#"{{"outputs":{},"inputs":{},"output":{},"input":{},"sampleRate":{},"bufferSize":{},"source":{},"fixed":{},"notice":{}}}"#,
+                list(&d.outputs),
+                list(&d.inputs),
+                json::quote(&d.output),
+                json::quote(&d.input),
+                encode(d.sample_rate),
+                d.buffer_size,
+                json::quote(&d.source),
+                if d.fixed { "true" } else { "false" },
+                json::quote(&d.notice)
+            ))
         }
         // Roland's own system at the next power-on, where the device's start names the file its boot script honors.
         "system.rolandNextBoot" => {
@@ -549,6 +577,27 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             fields(p, &[])?;
             Ok(graph_json(session))
         }
+        "effects.create" => {
+            fields(p, &["name", "source"])?;
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let source = node(session, p.member("source"))?;
+            if !name.is_empty() && session.node_id(name).is_some() {
+                return Err(invalid(&format!("duplicate node name: {name}")));
+            }
+            let id = session.add_effect_context(name, source).map_err(|e| Failure::new(-32004, &e))?;
+            Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "effects.resources" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            match session.effect_resources(n).map_err(|e| invalid(&e))? {
+                None => Ok("null".into()),
+                Some(r) => Ok(format!(
+                    r#"{{"sharedBytes":{},"contextBytes":{},"capacity":{},"prepared":{},"tailActive":{}}}"#,
+                    r.shared_bytes, r.context_bytes, r.capacity, r.prepared, r.tail_active
+                )),
+            }
+        }
         "graph.add" => {
             fields(p, &["name", "path", "pluginId"])?;
             let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
@@ -563,6 +612,30 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             }
             let id = session.add(name, path, plugin).map_err(|e| Failure::new(-32004, &e))?;
             Ok(format!(r#"{{"node":{id}}}"#))
+        }
+        "instruments.share" => {
+            fields(p, &["name", "source"])?;
+            if p.member("name").is_some() {
+                string(p.member("name"))?;
+            }
+            node(session, p.member("source"))?;
+            // shortcut: shared instances (Session::shareInstrument) are not in the Rust yet; not found until they are.
+            Err(Failure::new(-32601, "Method not found"))
+        }
+        "graph.replace" => {
+            fields(p, &["node", "path", "pluginId", "preset"])?;
+            let path = string(p.member("path"))?;
+            if path.is_empty() || path.contains('\0') {
+                return Err(invalid("Invalid plugin path"));
+            }
+            let n = node(session, p.member("node"))?;
+            let plugin_id = string(p.member("pluginId"))?;
+            let preset = if p.member("preset").is_some() { string(p.member("preset"))? } else { "" };
+            session.replace(n, path, plugin_id, preset).map_err(|e| match e {
+                ReplaceError::Invalid(m) => invalid(&m),
+                ReplaceError::Failed(m) => Failure::new(-32004, m),
+            })?;
+            Ok(format!(r#"{{"revision":{}}}"#, session.revision()))
         }
         "graph.remove" => {
             fields(p, &["node", "userWires"])?;
@@ -654,7 +727,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             fields(p, &[])?;
             Ok(controllers::state(session))
         }
-        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(method, p),
+        "controllers.inputs" | "controllers.choose" | "controllers.ignore" => controllers::ports(session, method, p),
         // A Settings-level option (issue #471): keep the current tempo when switching Performances. With `keep` it saves
         // the choice; without one it answers it.
         "settings.keepTempo" => {
@@ -713,6 +786,39 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.set_pad_map(pads_from(p.member("map"))?).map_err(|e| invalid(&e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "pads.play" => {
+            fields(p, &["pad", "on", "velocity", "channel"])?;
+            let pad = integer(p.member("pad"), (PADS - 1) as u32)?;
+            let on = boolean(p.member("on"))?;
+            let velocity = if p.member("velocity").is_some() {
+                number(p.member("velocity"))?
+            } else if on {
+                1.0
+            } else {
+                0.0
+            };
+            if !(0.0..=1.0).contains(&velocity) {
+                return Err(invalid("velocity is 0..1"));
+            }
+            let channel = if p.member("channel").is_some() { integer(p.member("channel"), 15)? } else { 0 };
+            if !session.pad(pad, on, velocity, channel as i32).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "pads.pressure" => {
+            fields(p, &["pad", "pressure"])?;
+            let pressure = number(p.member("pressure"))?;
+            if !(0.0..=1.0).contains(&pressure) {
+                return Err(invalid("pressure is 0..1"));
+            }
+            let pad = integer(p.member("pad"), (PADS - 1) as u32)?;
+            if !session.pad_pressure(pad, pressure).map_err(|e| invalid(&e))? {
+                return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
+            }
+            Ok(r#"{"accepted":true}"#.to_owned())
+        }
+        "panel.lamps" => panel_lamps(session, p),
         "params.gesture" => {
             fields(p, &["node", "param", "begin"])?;
             let n = node(session, p.member("node"))?;
@@ -754,6 +860,16 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
             session.reload_performance().map_err(|e| Failure::new(-32005, e))?;
             Ok(r#"{"reloaded":true}"#.to_owned())
         }
+        "performance.prepare" => performance::prepare(session, p),
+        "performance.warmth" => performance::warmth(session, p),
+        "performance.contents" => performance::contents(session, p),
+        "performance.import" => performance::import(session, p),
+        "performance.reopen" => performance::reopen(session, p),
+        "performance.export" => export::performance_export(session, p),
+        "audition.start" => audition::start(session, p),
+        "audition.stop" => audition::stop(session, p),
+        "audition.switch" => audition::switch(session, p),
+        "audition.get" => audition::get(session, p),
         "library.save" => packages_read::library_save(session, p),
         "library.load" => packages_read::library_load(session, p),
         "library.export" => export::library_export(session, p),
@@ -770,6 +886,11 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         "packages.job" => packages_install::packages_job(session, p),
         "packages.removePart" => packages_uninstall::remove_part(session, p),
         "packages.uninstall" => packages_uninstall::uninstall(session, p),
+        "plugins.list" => plugins::list(session, p),
+        "plugins.addBuild" => plugins::add_or_remove(session, p, true),
+        "plugins.remove" => plugins::add_or_remove(session, p, false),
+        "plugins.keep" => plugins::keep(session, p),
+        "plugins.removeUnused" => plugins::remove_unused(session, p),
         // RFC 0021: the open Performance's info.
         "performance.info" | "performance.setInfo" => {
             if method == "performance.setInfo" {
@@ -800,6 +921,71 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
                 json::quote(&i.color),
                 i.unsaved
             ))
+        }
+        "state.info" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let supported = session.supports_state(n).map_err(|e| invalid(&e))?;
+            Ok(format!(r#"{{"supported":{supported}}}"#))
+        }
+        "state.save" => {
+            fields(p, &["node", "directory"])?;
+            let n = node(session, p.member("node"))?;
+            let dir = string(p.member("directory"))?;
+            session.save_state(n, dir).map_err(|f| {
+                if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+                    invalid(&f.message)
+                } else {
+                    Failure::new(-32005, f.message)
+                }
+            })?;
+            Ok(r#"{"saved":true}"#.into())
+        }
+        "window.info" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let available = session.has_window(n).map_err(|e| invalid(&e))?;
+            Ok(format!(r#"{{"available":{available}}}"#))
+        }
+        "window.show" => {
+            fields(p, &["node", "show", "title"])?;
+            let n = node(session, p.member("node"))?;
+            let show = boolean(p.member("show"))?;
+            let title = if p.member("title").is_some() { string(p.member("title"))? } else { "" };
+            session.show_window(n, show, title).map_err(|f| {
+                if f.kind == oscairn_clap_host::INVALID_ARGUMENT {
+                    invalid(&f.message)
+                } else {
+                    Failure::new(-32005, f.message)
+                }
+            })?;
+            Ok(format!(r#"{{"shown":{show}}}"#))
+        }
+        "presets.list" => {
+            fields(p, &["node"])?;
+            let n = node(session, p.member("node"))?;
+            let values: Vec<String> = session
+                .presets(n)
+                .map_err(|e| invalid(&e))?
+                .into_iter()
+                .map(|(uri, name)| format!(r#"{{"uri":{},"name":{}}}"#, json::quote(&uri), json::quote(&name)))
+                .collect();
+            Ok(format!(r#"{{"presets":{}}}"#, join(&values)))
+        }
+        "properties.list" => {
+            fields(p, &["node"])?;
+            let _ = node(session, p.member("node"))?;
+            Ok(r#"{"properties":[]}"#.into())
+        }
+        "properties.get" | "properties.request" | "properties.set" => {
+            if method == "properties.set" {
+                fields(p, &["node", "uri", "value"])?;
+            } else {
+                fields(p, &["node", "uri"])?;
+            }
+            let _ = node(session, p.member("node"))?;
+            let _ = string(p.member("uri"))?;
+            Err(invalid("Unknown property URI"))
         }
         "sounds.get" => {
             fields(p, &["node"])?;
@@ -870,12 +1056,14 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "capture.policy"
         | "capture.buffer"
+        | "record.start"
         | "record.retro"
         | "record.stop"
         | "record.get"
         | "record.takes"
         | "record.delete"
         | "record.rename"
+        | "record.play"
         | "record.storage"
         | "record.export"
         | "record.exportJob"
@@ -897,8 +1085,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, method: &str, p: &Value) 
         }
         "budget.set" | "budget.forget" | "budget.estimate" | "memory.alwaysAvailable" | "memory.launch" | "memory.reserve" | "memory.unreserve"
         | "memory.lock" | "memory.unlock" | "memory.letGo" | "memory.shell" | "memory.closed" | "memory.state" | "memory.release" => {
-            budget::call(session, "", method, p)
+            let app = client.app.clone();
+            let out = budget::call(session, &app, method, p)?;
+            if method == "memory.launch" && out.contains(r#""admitted":true"#) {
+                if let Some(Value::String(named)) = p.member("app") {
+                    client.set_launched(named, true);
+                }
+            } else if method == "memory.closed" {
+                if let Some(Value::String(named)) = p.member("app") {
+                    client.set_launched(named, false);
+                }
+            }
+            Ok(out)
         }
+        "engine.attach" | "engine.release" | "engine.timing" | "apps.started" | "apps.failed" | "apps.removeData" | "apps.front" | "apps.connect"
+        | "apps.request" | "apps.answer" | "apps.pong" => apps::call(session, client, relay, method, p),
         _ => Err(Failure::new(-32601, "Method not found")),
     }
 }
@@ -1639,8 +1840,13 @@ fn encode(n: f64) -> String {
 fn transport(session: &Session) -> String {
     let s = session.transport_state();
     let source = if session.clock_source() == ClockSource::Internal { "internal" } else { "midi" };
-    // shortcut: clock outputs are not in the Rust layer yet (transport.set refuses them), so the list is empty.
-    format!(r#"{{"playing":{},"tempo":{},"beat":{},"clockSource":"{source}","clockOutputs":[]}}"#, s.playing, encode(s.tempo), encode(s.beat))
+    format!(
+        r#"{{"playing":{},"tempo":{},"beat":{},"clockSource":"{source}","clockOutputs":{}}}"#,
+        s.playing,
+        encode(s.tempo),
+        encode(s.beat),
+        devices_json(&s.clock_outputs)
+    )
 }
 
 fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
@@ -1649,10 +1855,7 @@ fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
     if play.is_none() && tempo.is_none() && source.is_none() && outputs.is_none() && ramp.is_none() {
         return Err(invalid("No transport fields supplied"));
     }
-    if outputs.is_some() {
-        // shortcut: MIDI clock outputs (device rules) come with the MIDI outputs section; until then not found in the Rust.
-        return Err(Failure::new(-32601, "Method not found"));
-    }
+    let clock_outputs = if outputs.is_some() { devices_from(outputs)? } else { Vec::new() };
     let playing = if play.is_some() { boolean(play)? } else { false };
     let bpm = if tempo.is_some() { number(tempo)? } else { 120.0 };
     if !(1.0..=1000.0).contains(&bpm) {
@@ -1703,7 +1906,54 @@ fn transport_set(session: &mut Session, p: &Value) -> Result<String> {
     if source.is_some() {
         session.set_clock_source(if clock == "internal" { ClockSource::Internal } else { ClockSource::MidiClock });
     }
+    if outputs.is_some() {
+        session.set_clock_outputs(clock_outputs).map_err(|e| invalid(&e))?;
+    }
     Ok(r#"{"accepted":true}"#.to_owned())
+}
+
+fn panel_lamps(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["set"])?;
+    let mut lamps = Vec::new();
+    for v in array(p.member("set"), 1024, 1)? {
+        fields(v, &["control", "lamp", "on", "level", "color"])?;
+        let mut l = Lamp::default();
+        if v.member("control").is_none() {
+            l.number = Some(integer(v.member("lamp"), 1023)? as u16);
+        } else {
+            if v.member("lamp").is_some() {
+                return Err(invalid("A lamp is a control or a lamp number, not both"));
+            }
+            l.control = string(v.member("control"))?.to_owned();
+        }
+        if v.member("on").is_some() {
+            if v.member("level").is_some() || v.member("color").is_some() {
+                return Err(invalid("A lamp is on/off, a level or a color, not both"));
+            }
+            l.on = boolean(v.member("on"))?;
+        } else if v.member("level").is_some() {
+            if v.member("color").is_some() {
+                return Err(invalid("A lamp is on/off, a level or a color, not both"));
+            }
+            l.level = Some(integer(v.member("level"), 255)? as u8);
+        } else {
+            if v.member("color").is_none() {
+                return Err(invalid("A lamp is on/off, a level or a color, not none"));
+            }
+            if l.control.is_empty() {
+                return Err(invalid("A color names a control's lamps; give its control, not a lamp number"));
+            }
+            let r = array(v.member("color"), 3, 3)?;
+            let [Some(c0), Some(c1), Some(c2)] = [r.first(), r.get(1), r.get(2)] else {
+                return Err(invalid("Array size outside permitted range"));
+            };
+            l.color = Some([integer(Some(c0), 255)? as u8, integer(Some(c1), 255)? as u8, integer(Some(c2), 255)? as u8]);
+        }
+        lamps.push(l);
+    }
+    let r = session.set_lamps(&lamps).map_err(|e| Failure::new(-32005, e))?;
+    let unknown: Vec<String> = r.unknown.iter().map(|u| json::quote(u)).collect();
+    Ok(format!(r#"{{"supported":{},"sent":{},"unknown":{}}}"#, r.supported, r.sent, join(&unknown)))
 }
 
 fn notes_send(session: &mut Session, p: &Value) -> Result<String> {
@@ -1721,14 +1971,16 @@ fn notes_send(session: &mut Session, p: &Value) -> Result<String> {
     if !(0.0..=1.0).contains(&velocity) {
         return Err(invalid("Velocity must be between 0 and 1"));
     }
-    if p.member("input").is_some() {
-        if string(p.member("input"))?.is_empty() {
+    let input = if p.member("input").is_some() {
+        let name = string(p.member("input"))?;
+        if name.is_empty() {
             return Err(invalid("Empty input name"));
         }
-        // shortcut: named MIDI inputs come with controller input (PR 9); until then not found in the Rust.
-        return Err(Failure::new(-32601, "Method not found"));
-    }
-    if !session.note(on, key as i32, velocity, channel as i32).map_err(|e| invalid(&e))? {
+        name
+    } else {
+        ""
+    };
+    if !session.note_from(on, key as i32, velocity, channel as i32, input).map_err(|e| invalid(&e))? {
         return Err(Failure::new(-32005, "UI note queue full; emergency release scheduled"));
     }
     Ok(r#"{"accepted":true}"#.to_owned())
@@ -1757,7 +2009,7 @@ fn integer_id(n: &str) -> bool {
 }
 
 /// One request of a message: its response, or none for a notification.
-fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<String> {
+fn request(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn AppRelay + '_)>, v: &Value) -> Option<String> {
     let Value::Object(_) = v else { return Some(error("null", &Failure::new(-32600, "Invalid Request"))) };
     if duplicated(v) {
         return Some(error("null", &Failure::new(-32600, "Duplicate request member")));
@@ -1780,8 +2032,48 @@ fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<Str
         _ => "null".to_owned(),
     };
     let empty = Value::Object(Vec::new());
-    let answer = invoke(session, client, method, params.unwrap_or(&empty));
+    let answer = invoke(session, client, relay, method, params.unwrap_or(&empty));
     // A request with an ID is answered; a notification is not, even when it fails.
+    id?;
+    Some(match answer {
+        Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{token},"result":{result}}}"#),
+        Err(f) => error(&token, &f),
+    })
+}
+
+/// One control-free request (`session.hello` or `apps.{connect,request,answer,pong}`), dispatched
+/// without touching `Session` (for `LocalServer`'s helper thread during long requests).
+fn request_control_free(relay: Option<&mut dyn AppRelay>, v: &Value) -> Option<String> {
+    let Value::Object(_) = v else { return Some(error("null", &Failure::new(-32600, "Invalid Request"))) };
+    if duplicated(v) {
+        return Some(error("null", &Failure::new(-32600, "Duplicate request member")));
+    }
+    let (version, method, id, params) = (v.member("jsonrpc"), v.member("method"), v.member("id"), v.member("params"));
+    let well_formed = matches!(version, Some(Value::String(s)) if s == "2.0")
+        && matches!(method, Some(Value::String(_)))
+        && match id {
+            None | Some(Value::String(_)) => true,
+            Some(Value::Number(n)) => integer_id(n),
+            _ => false,
+        }
+        && matches!(params, None | Some(Value::Object(_) | Value::Array(_)));
+    let (true, Some(Value::String(method))) = (well_formed, method) else {
+        return Some(error("null", &Failure::new(-32600, "Invalid Request")));
+    };
+    let token = match id {
+        Some(Value::String(s)) => json::quote(s),
+        Some(Value::Number(n)) => n.clone(),
+        _ => "null".to_owned(),
+    };
+    let empty = Value::Object(Vec::new());
+    let p = params.unwrap_or(&empty);
+    let answer = match method.as_str() {
+        "session.hello" => fields(p, &[]).map(|()| HELLO.to_owned()),
+        _ => match relay {
+            Some(r) => apps::call_control_free(r, method, p),
+            None => Err(Failure::new(-32601, "Method not found")),
+        },
+    };
     id?;
     Some(match answer {
         Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{token},"result":{result}}}"#),
@@ -1794,6 +2086,10 @@ fn request(session: &mut Session, client: &mut JsonRpc, v: &Value) -> Option<Str
 pub struct JsonRpc {
     client: u32,
     permissions: Option<u32>,
+    app: String,
+    attached: bool,
+    released: bool,
+    launched: Vec<String>,
     // Subscriptions: each topic's cursor or last value, and when it was last sent.
     params: bool,
     all_changes: bool,
@@ -1810,6 +2106,9 @@ pub struct JsonRpc {
     controllers: bool,
     last_controllers: Option<u64>,
     last_controllers_value: String,
+    status: bool,
+    last_status: Option<u64>,
+    last_status_value: String,
     record: bool,
     last_record: Option<u64>,
     last_record_value: String,
@@ -1823,16 +2122,23 @@ impl JsonRpc {
 
     /// The response to a message (a request or a batch), or none when it held only notifications.
     pub fn dispatch(&mut self, session: &mut Session, message: &[u8]) -> Option<String> {
+        self.dispatch_with_relay(session, message, None)
+    }
+
+    /// As `dispatch`, with an optional `AppRelay` for `apps.{front,connect,request,answer,pong}`.
+    pub fn dispatch_with_relay(&mut self, session: &mut Session, message: &[u8], relay: Option<&mut dyn AppRelay>) -> Option<String> {
         if !transcript::recording() {
-            return self.respond(session, message);
+            return self.respond(session, relay, message);
         }
         self.record(b'>', message);
-        let response = self.respond(session, message);
+        let response = self.respond(session, relay, message);
         self.record(b'<', response.as_deref().unwrap_or("").as_bytes());
         response
     }
 
-    fn respond(&mut self, session: &mut Session, message: &[u8]) -> Option<String> {
+    /// Dispatches a message without touching `Session`: malformed JSON/envelope errors, `session.hello`,
+    /// or `apps.{connect,request,answer,pong}`.
+    pub fn dispatch_control_free(&mut self, message: &[u8], relay: Option<&mut dyn AppRelay>) -> Option<String> {
         let top = |f: Failure| Some(error("null", &f));
         if message.len() > MAX_MESSAGE_BYTES {
             return top(Failure::new(-32006, "Message size limit exceeded"));
@@ -1841,15 +2147,73 @@ impl JsonRpc {
             return top(Failure::new(if e == "JSON nesting limit exceeded" { -32006 } else { -32700 }, e));
         }
         let Some(root) = json::parse(message) else { return top(Failure::new(-32700, "Parse error")) };
-        let Value::Array(batch) = &root else { return request(session, self, &root) };
+        request_control_free(relay, &root)
+    }
+
+    fn respond(&mut self, session: &mut Session, mut relay: Option<&mut (dyn AppRelay + '_)>, message: &[u8]) -> Option<String> {
+        let top = |f: Failure| Some(error("null", &f));
+        if message.len() > MAX_MESSAGE_BYTES {
+            return top(Failure::new(-32006, "Message size limit exceeded"));
+        }
+        if let Some(e) = json::preflight(message, MAX_DEPTH) {
+            return top(Failure::new(if e == "JSON nesting limit exceeded" { -32006 } else { -32700 }, e));
+        }
+        let Some(root) = json::parse(message) else { return top(Failure::new(-32700, "Parse error")) };
+        let Value::Array(batch) = &root else { return request(session, self, relay, &root) };
         if batch.is_empty() {
             return top(Failure::new(-32600, "Empty batch"));
         }
         if batch.len() > MAX_BATCH {
             return top(Failure::new(-32006, "Batch limit exceeded"));
         }
-        let responses: Vec<String> = batch.iter().filter_map(|v| request(session, self, v)).collect();
+        let mut responses = Vec::new();
+        for v in batch {
+            let r = relay.as_deref_mut().map(|r| r as &mut dyn AppRelay);
+            if let Some(reply) = request(session, self, r, v) {
+                responses.push(reply);
+            }
+        }
         (!responses.is_empty()).then(|| join(&responses))
+    }
+
+    pub fn attach(&mut self) {
+        self.attached = true;
+        self.released = false;
+    }
+
+    pub fn release(&mut self) {
+        self.released = true;
+    }
+
+    pub fn attached(&self) -> bool {
+        self.attached
+    }
+
+    pub fn released(&self) -> bool {
+        self.released
+    }
+
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+
+    pub fn set_app(&mut self, name: String) {
+        self.app = name;
+    }
+
+    pub fn permissions(&self) -> Option<u32> {
+        self.permissions
+    }
+
+    pub fn launched(&self) -> &[String] {
+        &self.launched
+    }
+
+    pub fn set_launched(&mut self, app: &str, running: bool) {
+        self.launched.retain(|a| a != app);
+        if running {
+            self.launched.push(app.to_owned());
+        }
     }
 
     /// An app's connection (RFC 0022): only the methods and topics its permissions give.
@@ -1897,6 +2261,13 @@ impl JsonRpc {
                     self.last_controllers_value.clear();
                 }
                 self.controllers = enabled;
+            }
+            "status" => {
+                if enabled && !self.status {
+                    self.last_status = None;
+                    self.last_status_value.clear();
+                }
+                self.status = enabled;
             }
             "record" => {
                 if enabled && !self.record {
@@ -2006,6 +2377,15 @@ impl JsonRpc {
                 self.last_controllers_value = state;
                 self.last_controllers = Some(now);
             }
+        }
+        // Status carries CPU and memory figures that change on every look: 4 times a second is enough.
+        if self.status && self.last_status.is_none_or(|last| now < last || now - last >= 250_000_000) {
+            let value = session_status_json(session);
+            if value != self.last_status_value {
+                send("status", &value);
+                self.last_status_value = value;
+            }
+            self.last_status = Some(now);
         }
         // Recording (RFC 0020): the takes being written and each whose state changed since, at most
         // 10 times a second.
@@ -2197,7 +2577,7 @@ mod tests {
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"topics":["record"]}}"#)
             .unwrap()
             .contains("record needs the library permission"));
-        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"presets.list"}"#).unwrap().contains("-32601"));
+        assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"presets.list"}"#).unwrap().contains("-32602"));
         rpc.restrict(1023);
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"path":"/x"}}"#).unwrap().contains("takes no file path"));
         for method in ["library.install", "packages.install", "packages.addPart"] {

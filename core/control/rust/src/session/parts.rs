@@ -1624,7 +1624,7 @@ impl Session {
 
     /// Session::buildPart: the part's own wires built again: its input into the first box, box to box, through each
     /// split's lanes and joining after them, the last boxes to its output or bus, and its sends.
-    fn build_part(&mut self, part: &Part) -> Result<(), String> {
+    pub(super) fn build_part(&mut self, part: &Part) -> Result<(), String> {
         let mut previous = Vec::new();
         self.wires.retain(|w| {
             let own = w.owner == WireOwner::Part && w.part == part.id;
