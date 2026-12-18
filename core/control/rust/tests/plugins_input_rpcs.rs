@@ -253,7 +253,7 @@ fn pads_panel_lamps_and_midi_ignore() -> Result<(), String> {
     // panel.lamps with host callback.
     let seen: Arc<Mutex<Vec<Lamp>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = seen.clone();
-    session.set_lamp_host(Some(Box::new(move |lamps| {
+    session.set_lamp_host(Some(Box::new(move |lamps: &[Lamp]| {
         if let Ok(mut g) = seen_cb.lock() {
             g.extend_from_slice(lamps);
         }

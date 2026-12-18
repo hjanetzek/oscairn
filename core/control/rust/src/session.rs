@@ -31,7 +31,7 @@ mod hosts;
 mod library;
 mod packages_install;
 pub use hosts::{
-    AppRunningCallback, AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
+    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
     PlacementMode, PlacementPolicy,
 };
 mod packages_read;
@@ -388,27 +388,6 @@ impl Default for HeldPad {
     }
 }
 
-/// One panel lamp update (`Control::Lamp`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Lamp {
-    pub control: String,
-    pub number: Option<u16>,
-    pub on: bool,
-    pub level: Option<u8>,
-    pub color: Option<[u8; 3]>,
-}
-
-/// Result of updating panel lamps (`Control::Lamps`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Lamps {
-    pub supported: bool,
-    pub sent: u32,
-    pub unknown: Vec<String>,
-}
-
-/// Host callback implementing panel lamp updates on the control thread (`Session::lampHost_`).
-pub type LampHost = Box<dyn FnMut(&[Lamp]) -> Result<Lamps, String> + Send>;
-
 /// Errors from `Session::replace` and `Session::share_instrument` distinguishing invalid arguments (`-32602`) from runtime failures (`-32004`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplaceError {
@@ -480,7 +459,6 @@ pub struct Session {
     info_reserved: u64,
     pads: PadMap,
     held_pads: [HeldPad; PADS],
-    lamp_host: Option<LampHost>,
     ignored_inputs: Vec<String>,
     host_ignored: Vec<String>,
     clock_outputs: Vec<DeviceRule>,
@@ -715,7 +693,6 @@ impl Session {
             info_reserved: 0,
             pads: PadMap::default(),
             held_pads: [HeldPad::default(); PADS],
-            lamp_host: None,
             ignored_inputs: Vec::new(),
             host_ignored: Vec::new(),
             clock_outputs: Vec::new(),
@@ -1647,17 +1624,6 @@ impl Session {
             Event::midi(0xd0 | held.channel as u8, value, 0, 0)
         };
         Ok(self.enqueue(&event, BUILT_IN_SOURCE))
-    }
-    /// Sets the device panel lamp host callback (`panel.lamps`).
-    pub fn set_lamp_host(&mut self, host: Option<LampHost>) {
-        self.lamp_host = host;
-    }
-    /// Session::setLamps (`panel.lamps`).
-    pub fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String> {
-        match self.lamp_host.as_mut() {
-            Some(host) => host(lamps),
-            None => Ok(Lamps::default()),
-        }
     }
     /// Session::ignoreMidiInputs (`midi.ignore`).
     pub fn ignore_midi_inputs(&mut self, names: Vec<String>) {

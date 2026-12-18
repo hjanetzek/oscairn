@@ -234,11 +234,11 @@ fn bundled_plugins_sounding_placement_and_callbacks() {
 
     let seen = Arc::new(AtomicBool::new(false));
     let flag = seen.clone();
-    session.set_app_running(Some(Box::new(move |id| {
+    session.on_app_running(Some(Box::new(move |id| {
         flag.store(id == "com.example.app", Ordering::SeqCst);
         false
     })));
-    session.set_app_running(None);
+    session.on_app_running(None);
     assert!(!seen.load(Ordering::SeqCst));
 
     // repository::set_transport is re-exported at crate root and accepts/clears a transport.

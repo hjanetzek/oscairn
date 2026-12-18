@@ -2,9 +2,9 @@
 //! Inspecting and importing parts and scenes from another Performance
 //! (`performanceContents` and `importPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: on this revision of the Rust `Session`, `Part` does not yet hold splits, buses,
-//! sends, MIDI out, or `from` (`PartSource`), matching `load.rs`; importing a part that uses
-//! any of those is refused via `unheld(...)`. Transitive bus/send closure is still computed
+//! shortcut: importing a part with splits, a bus, sends, MIDI out or `from` (`PartSource`) is
+//! refused via `unheld(...)`, though `load.rs` now reads splits, buses and sends; port them here
+//! from `importPerformance` before the flip. Transitive bus/send closure is still computed
 //! on the JSON before that check so error ordering stays close to C++.
 
 use super::load::{
@@ -612,11 +612,14 @@ impl Session {
                 name,
                 input,
                 chain,
+                splits: Vec::new(),
                 output,
+                bus: 0,
                 level,
                 pan,
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
+                sends: Vec::new(),
                 key,
             });
         }

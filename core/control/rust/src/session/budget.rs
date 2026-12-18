@@ -266,7 +266,7 @@ pub(super) struct State {
     ending: Vec<AppMemory>,
     use_clock: u64,
     app_let_go: Option<AppLetGoCallback>,
-    app_running: Option<AppRunningCallback>,
+    pub(super) app_running: Option<AppRunningCallback>,
     residents_tended: Option<Instant>,
     #[cfg(test)]
     measurements_path: Option<PathBuf>,

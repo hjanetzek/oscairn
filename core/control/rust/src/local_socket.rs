@@ -862,10 +862,13 @@ impl AppRelay for SharedRelay<'_> {
     }
 }
 
+#[cfg(test)]
+type DispatchHook = Box<dyn FnMut(&mut Session, &[u8])>;
+
 thread_local! {
     static ACTIVE_SERVER: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
     #[cfg(test)]
-    static DISPATCH_HOOK: RefCell<Option<Box<dyn FnMut(&mut Session, &[u8])>>> = const { RefCell::new(None) };
+    static DISPATCH_HOOK: RefCell<Option<DispatchHook>> = const { RefCell::new(None) };
 }
 
 struct ActiveServerGuard(Option<Arc<Shared>>);
