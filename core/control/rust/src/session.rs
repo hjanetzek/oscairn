@@ -644,7 +644,7 @@ pub struct SessionAudio {
     key_pressure: [[u8; 128]; 16],
     pressure_sent: [u8; 16],
     // MIDI for hardware outputs (midi_output): the block's taps' and clock's, in time order.
-    midi_out: [MidiMessage; MAX_MIDI_OUT],
+    midi_out: Box<[MidiMessage]>, // MAX_MIDI_OUT, made with the Session: off the stack of whoever builds or moves it
     midi_out_count: usize,
     // Clock out (Session::clock): the outputs running last block, whether it played, where it ended (beats), the next pulse.
     last_clock_ports: u64,
@@ -789,7 +789,7 @@ impl Session {
             merged_sources: vec![0; capacity].into_boxed_slice(),
             key_pressure: [[0; 128]; 16],
             pressure_sent: [0; 16],
-            midi_out: [MidiMessage { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
+            midi_out: vec![MidiMessage { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
             midi_out_count: 0,
             last_clock_ports: 0,
             clock_playing: false,

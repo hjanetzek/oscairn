@@ -332,9 +332,9 @@ pub struct GraphAudio {
     watch: TransportWatch,
     next_note_id: u32,
     drops: u64,
-    midi: [oscairn_midi; MAX_MIDI_OUT],
+    midi: Box<[oscairn_midi]>, // MAX_MIDI_OUT, made with the graph: off the stack of whoever builds or moves it
     midi_count: u32,
-    params: [oscairn_param; QUEUED_PARAMETERS], // this block's queued values and modulation (Graph::blockParameters_)
+    params: Box<[oscairn_param]>, // QUEUED_PARAMETERS: this block's queued values and modulation (Graph::blockParameters_)
     panic_input: bool,                          // the next block releases the graph input's notes (Graph::panicInput)
     panic_notes: bool,                          // the next block resets every plugin that takes notes (Graph::panicNotes)
     deadlines: bool,
@@ -417,9 +417,9 @@ impl Graph {
             watch: TransportWatch::default(),
             next_note_id: 0,
             drops: 0,
-            midi: [oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT],
+            midi: vec![oscairn_midi { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
             midi_count: 0,
-            params: std::array::from_fn(|_| oscairn_param { node: 0, event: Event([0; 64]) }),
+            params: (0..QUEUED_PARAMETERS).map(|_| oscairn_param { node: 0, event: Event([0; 64]) }).collect(),
             panic_input: false,
             panic_notes: false,
             deadlines: env("OSCAIRN_WORKER_DEADLINE").is_some_and(|v| v != "0"),
