@@ -517,10 +517,10 @@ can declare them correctly:
 The fields and rules in full:
 [ui](https://github.com/oscairn/oscairn-clap/blob/main/docs/ui.md#pages-and-tabs-tab_count-tab-param_tab-draft-6-each-may-be-null).
 
-Where the pages and tabs go is the host's: along the bottom in Part Edit's pane, strips or rails
-elsewhere by the room there is, and the person's Tab placement setting over both
-([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#the-hosts-placement-step-2)). A plugin says which
-pages and tabs it has, never where they go.
+By default, where the pages and tabs go is the host's: along the bottom in Part Edit's pane, strips or rails
+elsewhere by the room there is, with the person's Tab placement setting considered
+([RFC 0051](rfcs/0051-layout-widgets-and-tabs.md#the-hosts-placement-step-2)). A version 2 layout can instead declare each level's placement with `tabs.levels`
+([Tabs](#tabs)); the plugin still says which pages and tabs it has.
 
 ### The generated editor
 
@@ -567,9 +567,20 @@ generated editor alike, a parameter a physical slider, knob or wheel plays but h
 shows a hollow handle at the control's position beside its value, until the control is moved to the
 value and takes it over: nothing for a plugin to do.
 
-**Custom widgets.** A version 2 layout may draw a widget the plugin ships, a `.slint` file in `Layouts/widgets/`, with a
-fallback element drawn wherever the widget cannot be. Use one only when no element or view draws what the plugin is;
-the contract, the limits, testing and an example: [Writing a widget](layout-widgets.md).
+### Tabs
+
+The pages of a layout are tabs. By default the host places them: along the bottom in Part Edit's pane, and according to the
+person's Tab placement setting elsewhere. A version 2 layout can instead declare `tabs.levels` for its page levels, with
+`top`, `bottom`, `left`, `right` or `host` placement; nested `pages` add the next level. The host keeps the themed tab style
+and uses its own placement when a requested one does not fit. See [Tabs in the layout format](layout-file.md#tabs). Pages can
+also draw [custom widgets](layout-widgets.md), each with a fallback.
+
+### Custom widgets
+
+Use a vocabulary element or view first. When none draws what the plugin is, a version 2 layout may draw a widget the plugin
+ships, a `.slint` file in the layout folder's `widgets/`, with a fallback element drawn wherever the widget cannot be. For a whole custom
+editor, use [the plugin's window](#the-plugins-window), the escape hatch. The contract, library and `Theme`, data feeds,
+allow list and limits, testing, checklist, example and upstreaming: [Writing a widget](layout-widgets.md).
 
 ### Rich views for Oscairn's engines
 
