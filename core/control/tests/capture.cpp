@@ -57,6 +57,8 @@ namespace
     {
         const auto home = fs::temp_directory_path() / ("oscairn-capture-test-" + std::to_string(getpid()));
         fs::remove_all(home);
+        const char* was = std::getenv("OSCAIRN_DATA_HOME");
+        const std::string before = was ? was : "";
         setenv("OSCAIRN_DATA_HOME", home.c_str(), 1);
         {
             Session s(48000, 256);
@@ -123,6 +125,8 @@ namespace
     {
         const auto home = fs::temp_directory_path() / ("oscairn-capture-test-" + std::to_string(getpid()));
         fs::remove_all(home);
+        const char* was = std::getenv("OSCAIRN_DATA_HOME");
+        const std::string before = was ? was : "";
         setenv("OSCAIRN_DATA_HOME", home.c_str(), 1);
         fs::create_directories(home);
         for(const char* text : {"", "not a number\n"})
@@ -144,6 +148,7 @@ namespace
             check(s.captureBuffer() == choice, "a saved allowed choice is applied");
         }
         fs::remove_all(home);
+        if(was) setenv("OSCAIRN_DATA_HOME", before.c_str(), 1); else unsetenv("OSCAIRN_DATA_HOME");
     }
 
 }
