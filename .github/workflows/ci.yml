@@ -646,12 +646,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema
-      - name: ALSA sequencer (engine-midi and engine-midi-rust open ports through it)
-        run: |
-          sudo apt-get install -y "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-seq
-          sudo chmod a+rw /dev/snd/seq
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema  # no libasound2-dev, as build-and-test: a runner has no ALSA sequencer, so the MIDI tests run on the null backend
       - name: Install Rust 1.95.0 (samplepack's pinned release)
         run: tools/install-rust.sh
       - name: Build
