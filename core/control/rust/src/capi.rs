@@ -403,7 +403,8 @@ pub unsafe extern "C" fn oscairn_controller_midi_push(midi: *const ControllerMid
     })
 }
 
-/// `wake(context)` from a MIDI thread when it hands the controller input a message; null: none.
+/// `wake(context)` from a MIDI thread when it hands the controller input a message; null: none, and once this returns the
+/// last one is not called again.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_controller_wake(session: *mut Session, wake: Option<extern "C" fn(*mut c_void)>, context: *mut c_void) {
     guard((), None, || {
@@ -413,13 +414,14 @@ pub unsafe extern "C" fn oscairn_session_set_controller_wake(session: *mut Sessi
         unsafe impl Sync for Context {}
         let context = Context(context);
         // SAFETY: a live session, on the control thread.
-        if let Some(session) = unsafe { session.as_mut() } {
-            session.set_controller_wake(move || {
-                if let Some(wake) = wake {
-                    let c = &context;
-                    wake(c.0);
-                }
-            });
+        let Some(session) = (unsafe { session.as_mut() }) else { return };
+        match wake {
+            // Once cleared, no MIDI thread calls the last one: the host may then change or free what it calls.
+            None => session.clear_controller_wake(),
+            Some(wake) => session.set_controller_wake(move || {
+                let c = &context;
+                wake(c.0);
+            }),
         }
     })
 }
@@ -764,6 +766,35 @@ mod tests {
         // SAFETY: report NUL-ended it.
         assert_eq!(unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap(), "a panic in the Rust control layer");
         assert!(guard(std::ptr::null_mut::<u8>(), None, || panic!("inside")).is_null());
+    }
+
+    /// The controller wake the host sets is the one called, and once cleared none is (the host may then free it).
+    #[test]
+    fn the_controller_wake_changes_and_clears() -> Result<(), String> {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        extern "C" fn count(c: *mut c_void) {
+            // SAFETY: the test's counter, alive for the test.
+            unsafe { &*c.cast::<AtomicU32>() }.fetch_add(1, Relaxed);
+        }
+        let mut session = Session::new(48000.0, 256)?;
+        let midi = session.controller_midi_input();
+        let (first, second) = (AtomicU32::new(0), AtomicU32::new(0));
+        let push = |session: &mut Session| {
+            assert!(midi.push(1, &[0xB0, 1, 64]));
+            session.take_controller_midi();
+        };
+        let context = |c: &AtomicU32| std::ptr::from_ref(c).cast_mut().cast::<c_void>();
+        // SAFETY: a live session; the counters outlive it.
+        unsafe { oscairn_session_set_controller_wake(&mut session, Some(count), context(&first)) };
+        push(&mut session);
+        // SAFETY: as above.
+        unsafe { oscairn_session_set_controller_wake(&mut session, Some(count), context(&second)) };
+        push(&mut session);
+        // SAFETY: as above.
+        unsafe { oscairn_session_set_controller_wake(&mut session, None, std::ptr::null_mut()) };
+        push(&mut session);
+        assert_eq!((first.load(Relaxed), second.load(Relaxed)), (1, 1), "each wake while set, none once cleared");
+        Ok(())
     }
 
     /// A block that panics part-way leaves its outputs silent and sends no MIDI, not what was there before.

@@ -91,8 +91,14 @@ namespace oscairn::host
         // Control thread
         void setControllerWake( std::function<void()> wake )
         {
-            wake_ = std::move( wake );
-            oscairn_session_set_controller_wake( session_, wake_ ? +[]( void* self ) { static_cast<RustSession*>( self )->wake_(); } : nullptr, this );
+            // No MIDI or panel thread calls wake_ while it changes: the Rust side's cleared first (it waits for a call under
+            // way), the panels' under their lock.
+            oscairn_session_set_controller_wake( session_, nullptr, nullptr );
+            {
+                std::lock_guard lock( controlsLock_ );
+                wake_ = std::move( wake );
+            }
+            if( wake_ ) oscairn_session_set_controller_wake( session_, +[]( void* self ) { static_cast<RustSession*>( self )->wake_(); }, this );
         }
         void serviceControllers() { playControls(); oscairn_session_service_controllers( session_ ); }
         void service()
@@ -159,9 +165,9 @@ namespace oscairn::host
                 std::lock_guard lock( controlsLock_ );
                 if( controls_.size() >= 1024 ) return false; // the control thread is behind; a panel's next move says it again
                 controls_.push_back( std::move( played ) );
+                if( wake_ ) wake_();
             }
             catch( const std::exception& ) { return false; }
-            if( wake_ ) wake_();
             return true;
         }
         void playControls()
