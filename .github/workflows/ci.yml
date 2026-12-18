@@ -635,12 +635,35 @@ jobs:
           path: worker-host-check
           if-no-files-found: ignore
 
+  control-rust:
+    # RFC 0049 step 4: the engine on the Rust control layer (OSCAIRN_CONTROL=rust): its link (the control staticlib before the
+    # engine core's, one engine core), the engine's tests on the Rust Session, engine-midi-rust and engine-rust-session among
+    # them, and the control replay through the Rust. Linux only; the default (cpp) build runs everywhere above.
+    # engine-timing and engine-worker-given-up are left out until the Rust Session places plugins in workers and times its
+    # callbacks (RFC 0049 step 4's inventory); they still run, on the C++, in build-and-test.
+    name: control layer in Rust (ubuntu-24.04)
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list && sudo apt-get update && sudo apt-get install -y ninja-build libasound2-dev libcurl4-openssl-dev libsndfile1-dev libsamplerate0-dev python3-jsonschema
+      - name: Install Rust 1.95.0 (samplepack's pinned release)
+        run: tools/install-rust.sh
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOSCAIRN_CONTROL=rust -DOSCAIRN_ENGINE=ON
+          cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j3 -R '^(engine-|control-replay)' -E '^engine-(timing|worker-given-up)$'
+
   result:
     # Passes when every job above passed or was skipped for a change that cannot matter to it; fails if one failed,
     # was cancelled or never ran for another reason. The one name a branch rule requires.
     name: CI result
     if: always()
-    needs: [changes, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, thread-sanitizer-build, thread-sanitizer, clap-host-replay-arm, worker-replay]
+    needs: [changes, ui-rust, build, build-and-test, windows, standalone-launch, daw-formats, thread-sanitizer-build, thread-sanitizer, clap-host-replay-arm, worker-replay, control-rust]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed or was skipped
