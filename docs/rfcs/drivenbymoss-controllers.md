@@ -21,7 +21,7 @@ The first controller is the Native Instruments Maschine Mk2: its pads, patterns 
 ## Progress
 
 - [ ] 1. The library as a crate of the Rust workspace, behind the cargo feature `drivenbymoss` (the dependency and the feature built and tested, the catalog read; the CMake option and the offline vendoring open)
-- [ ] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the reporter and the replay open)
+- [ ] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the library's two recorded Mk2 sessions replay as recorded, LEDs as the Java version's; the model reporter open)
 - [ ] 3. Notes played into one part, in the Rust graph
 - [ ] 4. Maschine Mk2 pads, patterns and knobs on the Rust Session, checked on a simulated clock
 - [ ] 5. In the engine: MIDI in and out, ports bound by name, the in-process HID transport (after RFC 0049's switch and the engine shell's port)
