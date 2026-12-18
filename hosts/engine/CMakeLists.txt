@@ -13,6 +13,15 @@ target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
     OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
+# RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine plays the Rust Session and serves the Rust LocalServer
+# (RustEngine.h), its staticlib first on the link line so that it, not the engine core's, holds the Rust both carry.
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    if(WIN32)
+        message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
+    endif()
+    target_compile_definitions(oscairn_engine_host PRIVATE OSCAIRN_CONTROL_RUST)
+    target_link_libraries(oscairn_engine_host PRIVATE oscairn_control_rust_lib)
+endif()
 if(WIN32)
     # The lease (hosts/process) is flock's; the stop event and the socket pair are the transport's and the system's.
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_control_socket oscairn_local_transport)
@@ -43,6 +52,11 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(engine-worker-given-up PROPERTIES TIMEOUT 90)
     add_test(NAME engine-reopen-last COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_last.py" $<TARGET_FILE:oscairn_engine_host>)
     set_tests_properties(engine-reopen-last PROPERTIES TIMEOUT 120)
+    if(OSCAIRN_CONTROL STREQUAL "rust")
+        # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
+        add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
+        set_tests_properties(engine-rust-session PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 # The control socket served as the engine serves it, without an audio device.

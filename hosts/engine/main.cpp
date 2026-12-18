@@ -4,6 +4,9 @@
 #include "../common/SessionSetup.h"
 #include "oscairn/local_socket.h"
 #include "Pump.h"
+#ifdef OSCAIRN_CONTROL_RUST
+#include "RustEngine.h"
+#endif
 #include "oscairn/plugin_host.h"
 #include <csignal>
 #include <cstdlib>
@@ -103,6 +106,26 @@ int main(int argc,char** argv)
         std::unique_ptr<oscairn::host::EngineLease> lease;
         if(managed)lease=std::make_unique<oscairn::host::EngineLease>(socket);
 #endif
+#ifdef OSCAIRN_CONTROL_RUST
+        // RFC 0049 step 4: the Rust Session and LocalServer (RustEngine.h says what they do not do yet).
+        oscairn::host::RustEngine engine(plugins,std::move(audioConfig),policy.worker,policy.scan);
+        engine.listen(socket);
+        std::cout<<"oscairn-engine: listening on "<<socket<<std::endl;
+        if(!managed && !startup && !play)
+        {
+            int ends[2];
+            if(::socketpair(AF_UNIX,SOCK_STREAM,0,ends)!=0)std::cerr<<"oscairn-engine: the last Performance is not reopened: no socket pair\n";
+            else if(engine.adopt(ends[0]))
+            {
+                static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
+                if(::write(ends[1],request,sizeof request-1)!=ssize_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
+                ::shutdown(ends[1],SHUT_WR); // as below
+            }
+            else ::close(ends[1]);
+        }
+        if(play)engine.setPlaying(true);
+        return engine.run(stopping,managed);
+#else
         oscairn::host::AudioEngine audio(plugins,std::move(audioConfig));
         oscairn::LocalServer server(audio.control());server.listen(socket);
         oscairn::host::Pump pump(server,managed,stopping,[&audio]{audio.wake();});
@@ -140,6 +163,7 @@ int main(int argc,char** argv)
         audio.run(stopping); // sleeps until a request or the next 5 ms tick; a signal ends it
         audio.setServiced({});
         return pump.result;
+#endif
     }
     catch(const std::exception& e){std::cerr<<"oscairn-engine: "<<e.what()<<'\n';return 1;}
 }

@@ -232,11 +232,17 @@ if(NOT CMAKE_CROSSCOMPILING)
         OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} test --release --locked
         -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
+    set(control_built --bins)
+    set(control_lib "")
+    if(OSCAIRN_CONTROL STREQUAL "rust") # and the staticlib the engine host links (hosts/engine)
+        list(APPEND control_built --lib)
+        set(control_lib "${control_cargo_dir}/release/${CMAKE_STATIC_LIBRARY_PREFIX}oscairn_control${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
         COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
             OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} build --release --locked
-            -p oscairn-control --bins --target-dir "${control_cargo_dir}" ${core_cargo_source}
-        BYPRODUCTS "${oscairn_replay_rust}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+            -p oscairn-control ${control_built} --target-dir "${control_cargo_dir}" ${core_cargo_source}
+        BYPRODUCTS "${oscairn_replay_rust}" ${control_lib} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
     # A fixture plugin for tests/held_removed.rs; not under ThreadSanitizer, where the Rust cannot load it (above).
     set(control_rust_env "")
@@ -277,6 +283,9 @@ elseif(OSCAIRN_CONTROL STREQUAL "rust")
     endif()
     add_custom_target(oscairn_control_rust ALL ${control_lib_cmds} BYPRODUCTS ${control_libs}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the Rust control layer (${_sp_triples})" VERBATIM)
+endif()
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    # The engine host on the Rust Session (hosts/engine/RustEngine.h); its C seam is include/oscairn/control_rust.h.
     add_library(oscairn_control_rust_lib STATIC IMPORTED GLOBAL)
     set_target_properties(oscairn_control_rust_lib PROPERTIES IMPORTED_LOCATION "${control_lib}")
     add_dependencies(oscairn_control_rust_lib oscairn_control_rust)
