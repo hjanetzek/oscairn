@@ -672,7 +672,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send"
-        | "parts.addLane" | "parts.removeLane" | "parts.lane" => {
+        | "parts.level" | "parts.pan" | "parts.solo" | "parts.name" | "parts.input" | "parts.addLane" | "parts.removeLane" | "parts.lane" => {
             parts_edit(session, method, p)
         }
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
@@ -1709,6 +1709,29 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             session
                 .set_send(integer(p.member("part"), u32::MAX)?, integer(p.member("bus"), u32::MAX)?, level)
                 .map_err(refused)?;
+        }
+        "parts.level" => {
+            fields(p, &["part", "level", "mute"])?;
+            session
+                .set_part_level(integer(p.member("part"), u32::MAX)?, number(p.member("level"))?, boolean(p.member("mute"))?)
+                .map_err(refused)?;
+        }
+        "parts.pan" => {
+            fields(p, &["part", "pan"])?;
+            session.set_part_pan(integer(p.member("part"), u32::MAX)?, number(p.member("pan"))?).map_err(refused)?;
+        }
+        "parts.solo" => {
+            fields(p, &["part", "solo"])?;
+            session.set_part_solo(integer(p.member("part"), u32::MAX)?, boolean(p.member("solo"))?).map_err(refused)?;
+        }
+        "parts.name" => {
+            fields(p, &["part", "name"])?;
+            session.set_part_name(integer(p.member("part"), u32::MAX)?, string(p.member("name"))?).map_err(refused)?;
+        }
+        "parts.input" => {
+            fields(p, &["part", "input"])?;
+            let input = input_from(p.member("input").ok_or_else(|| invalid("Expected named parameters"))?)?;
+            session.set_part_input(integer(p.member("part"), u32::MAX)?, input).map_err(refused)?;
         }
         "parts.addSplit" => {
             fields(p, &["part", "index", "split", "lane", "kind", "splitter", "joiner"])?;
