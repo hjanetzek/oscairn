@@ -12,6 +12,44 @@ Checked when built and tested; the sections below say how.
 - [ ] 2. Files, readers and signing in Rust
 - [ ] 3. Transcript recorder, replay harness, and the C++ tests moved onto it (no port)
 - [ ] 4. The Session core in Rust, grown behind `OSCAIRN_CONTROL` and made the default
+
+  Inventory before the flip (2026-12-17, after the integration of the Rust json_protocol, recorder, host plumbing,
+  LocalServer, audition and Performance, and plugins and input branches):
+  - `OSCAIRN_CONTROL` picks only what `control-replay` replays. No host runs the Rust `Session`: `hosts/engine`,
+    `hosts/audio`, `hosts/common` and the DAW plugin core call the C++ (about 48 `Session` calls, 4 host callbacks,
+    `LocalServer` and `LocalClient`). The crate builds a staticlib, cross builds included, but nothing links it.
+  - Not answered in Rust (-32601): `parts.level`, `pan`, `solo`, `name`, `input`, `midiOut`, `addLane`,
+    `removeLane`, `lane`, `meters`, `fromSound`, `loadSound`, `saveSound` and `useVersion`; `wires.connect`,
+    `disconnect`, `mix`, `zones` and `meters`; `instruments.share`. All but `parts.useVersion`, `wires.connect`
+    and `instruments.share` are sent by the UI.
+  - Answered in part: `notes.controller` with `input`, `transport.set` with `clockOutputs` (-32601); `engine.timing`
+    (zeros); `audition.start` of a Sound or with `versions` (refused); `performance.import` of parts with splits,
+    buses, sends, MIDI out, a Sound, LV2 plugins, shared engines or audio inputs (refused); exports of waveform
+    content; `properties.*` (none: CLAP has no properties).
+  - Answered without a transcript: `apps.*` and `engine.attach`/`release` (need a socket with descriptors),
+    `memory.reserve` for a running app, and the successful `budget.estimate` and `record.storage` (machine numbers).
+    Every other method has a transcript, and all 50 transcripts replay 0-diff through the Rust.
+  - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
+  - `process()` and `service()`: no audio inputs, external events, MIDI clock in or out, MIDI outputs or held-key
+    ledger; no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger.
+  - Tests: about 140 ctest entries still drive only the C++ `Session`.
+
+  Slices left, one PR each, each with its transcripts 0-diff:
+  1. A C seam over the Rust `Session` and `LocalServer` (the calls above), and `oscairn-engine` built with
+     `OSCAIRN_CONTROL=rust` on desktop and device, still defaulting to cpp.
+  2. `process()` and `service()` complete: audio inputs, external events, MIDI clock, MIDI outputs, the held-key
+     ledger, then `notes.controller`'s `input` and `transport.set`'s `clockOutputs`.
+  3. Parts and lanes: the 10 `parts.*` mix and lane methods, `parts.meters` and `wires.meters`.
+  4. Wires: `wires.connect`, `disconnect`, `mix` and `zones`, and splits, sends and static faders in scenes,
+     controls, controller input and undo.
+  5. Sounds: `parts.saveSound`, `loadSound`, `fromSound` and `useVersion`, then the audition of a Sound and of
+     versions.
+  6. `performance.import` whole: splits, buses, sends, MIDI out, Sounds, LV2, shared engines, audio inputs.
+  7. Shared instances (`instruments.share`, `OSCAIRN_SHARING`) and the memory-pressure trigger.
+  8. `LocalServer`: the per-app rate limit, the load window wired into loads, `engine.timing`, and socket
+     transcripts for `apps.*` and `engine.*`.
+  9. The C++-only tests moved onto transcripts or the harness.
+  10. The DAW plugin core in Rust, the FANTOM timing gate, and the flip.
 - [ ] 5. The C++ control layer deleted; its behavior kept as recorded vectors
 
 ## Problem
