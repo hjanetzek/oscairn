@@ -11,13 +11,16 @@
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
 use crate::budget::Activity;
-use crate::edit::{self, Facts, Port, Route as AudioRoute, Routes};
+pub use crate::edit::Port; // kick::clap::Port's ID and channels: a port of the audio layout
+use crate::edit::{self, Facts, Route as AudioRoute, Routes};
 use crate::edit_notes::{self, Hold, Note, Notes as NoteTable};
 use crate::event::Event;
 use crate::math;
 use crate::notes::Notes;
 use crate::plan;
 pub use crate::pool::Host;
+/// Graph::MidiMessage: one message for hardware MIDI outputs, its ports the outputs' numbers, a bit each.
+pub use crate::bindings::oscairn_midi as MidiMessage;
 pub use crate::route::Zone;
 use crate::route::Zones;
 use crate::run::Run;
@@ -262,6 +265,8 @@ impl Drop for Exchange {
 pub struct Graph {
     rate: f64,
     max_frames: u32,
+    inputs: Vec<Port>,
+    input_channels: u32,
     outputs: Vec<Port>,
     output_channels: u32,
     routes: *mut Routes,
@@ -329,13 +334,21 @@ impl Graph {
     /// A graph at `rate` with blocks of at most `max_frames`, and its audio thread's half. The audio layout is
     /// AudioLayout's default: no inputs, one stereo main output.
     pub fn new(rate: f64, max_frames: u32) -> Result<(Graph, GraphAudio), Refused> {
+        Graph::with_layout(rate, max_frames, Vec::new(), vec![Port { id: 0, channels: 2 }])
+    }
+
+    /// Graph::Graph with an AudioLayout: the hardware's input ports, sent from GRAPH_INPUT, and output ports.
+    pub fn with_layout(rate: f64, max_frames: u32, inputs: Vec<Port>, outputs: Vec<Port>) -> Result<(Graph, GraphAudio), Refused> {
         if !rate.is_finite() || rate <= 0.0 || max_frames == 0 || max_frames > 1_048_576 {
             return Err(Refused("Invalid graph sample rate or block size"));
         }
+        let count = |ports: &[Port]| ports.iter().try_fold(0u32, |n, p| n.checked_add(p.channels).filter(|&n| p.channels > 0 && n <= MAX_AUDIO_CHANNELS));
+        let (Some(input_channels), Some(output_channels)) = (count(&inputs), count(&outputs)) else {
+            return Err(Refused("Invalid graph audio layout"));
+        };
         let _ = START_CLOCK.get_or_init(Instant::now);
-        let outputs = vec![Port { id: 0, channels: 2 }];
         // SAFETY: the layout's ports, read during the call.
-        let routes = unsafe { edit::create(std::ptr::null(), 0, outputs.as_ptr(), outputs.len() as u32) };
+        let routes = unsafe { edit::create(inputs.as_ptr(), inputs.len() as u32, outputs.as_ptr(), outputs.len() as u32) };
         // SAFETY: a new table.
         let notes = unsafe { edit_notes::create() };
         let exchange = Arc::new(Exchange {
@@ -362,7 +375,7 @@ impl Graph {
             current: null_mut(),
             rate,
             max_frames,
-            output_channels: 2,
+            output_channels,
             live_from: [1.0; LIVE_GAINS],
             live_to: [1.0; LIVE_GAINS],
             free_beats: 0.0,
@@ -382,8 +395,10 @@ impl Graph {
         let graph = Graph {
             rate,
             max_frames,
+            inputs,
+            input_channels,
             outputs,
-            output_channels: 2,
+            output_channels,
             routes,
             notes,
             hosts: BTreeMap::new(),
@@ -455,6 +470,10 @@ impl Graph {
     }
     pub fn output_ports(&self) -> &[Port] {
         &self.outputs
+    }
+    /// The audio layout's inputs, which GRAPH_INPUT sends.
+    pub fn input_ports(&self) -> &[Port] {
+        &self.inputs
     }
     pub fn output_channels(&self) -> u32 {
         self.output_channels
@@ -1040,7 +1059,7 @@ impl Graph {
             worker_groups: env("OSCAIRN_WORKER_GROUPS").is_none_or(|v| v != "0"),
             worker_rest: worker_rest(),
             max_frames: self.max_frames,
-            layout_inputs: Vec::new(),
+            layout_inputs: self.inputs.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect(),
             layout_outputs: self.outputs.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect(),
             ..Default::default()
         };
@@ -1183,7 +1202,7 @@ impl Graph {
         let outputs: Vec<oscairn_audio_route> = out.outputs.iter().map(audio_route).collect();
         // SAFETY: the arrays above, read during the call.
         plan.audio = unsafe {
-            crate::rust_core_audio_new(steps.as_ptr(), steps.len() as u32, outputs.as_ptr(), outputs.len() as u32, 0, self.output_channels, self.max_frames)
+            crate::rust_core_audio_new(steps.as_ptr(), steps.len() as u32, outputs.as_ptr(), outputs.len() as u32, self.input_channels, self.output_channels, self.max_frames)
         };
         for (i, step) in plan.steps.iter_mut().enumerate() {
             // SAFETY: the plan's audio, and one of its steps.
@@ -1640,12 +1659,39 @@ impl GraphAudio {
     /// Graph::process: `frames` of the plan playing into `outputs` (the graph's output channels, each `frames` long),
     /// `events` entering at the graph input, tagged with their sources. False: invalid arguments, outputs silenced.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32, transport: Option<&clap_event_transport>, events: &[Event], tags: Option<&[u8]>) -> bool {
-        self.process_with_listener(outputs, frames, transport, events, tags, None)
+        let ok = self.process_with_listener(&[], outputs, frames, transport, events, tags, None);
+        self.clear_midi_out(); // no one here takes the taps' MIDI
+        ok
     }
 
-    /// As `process`, forwarding per-node incoming and emitted note events to `listener` when present.
+    /// The layout's output channels, which process needs.
+    pub fn output_channels(&self) -> u32 {
+        self.output_channels
+    }
+    /// The non-null of `outputs` silenced for `frames` (a refused block's), each at least `frames` long; `frames` past
+    /// the largest block is taken as that.
+    pub fn silence(&self, outputs: &[*mut f32], frames: u32) {
+        for &o in outputs.iter().filter(|o| !o.is_null()) {
+            // SAFETY: the caller's channel, `frames` long.
+            unsafe { std::slice::from_raw_parts_mut(o, frames.min(self.max_frames) as usize) }.fill(0.0);
+        }
+    }
+
+    /// Graph::midiOut (audio thread): the taps' messages since clear_midi_out, each tap's in time order.
+    pub fn midi_out(&self) -> &[oscairn_midi] {
+        self.midi.get(..self.midi_count as usize).unwrap_or_default()
+    }
+    /// Graph::clearMidiOut (audio thread).
+    pub fn clear_midi_out(&mut self) {
+        self.midi_count = 0;
+    }
+
+    /// As `process`, with the layout's `inputs` (each `frames` long; fewer than the layout's: the rest silent), per-node
+    /// incoming and emitted note events forwarded to `listener` when present, and the taps' MIDI kept for midi_out.
+    #[allow(clippy::too_many_arguments)] // Graph::process's own
     pub fn process_with_listener(
         &mut self,
+        inputs: &[*const f32],
         outputs: &[*mut f32],
         frames: u32,
         transport: Option<&clap_event_transport>,
@@ -1662,6 +1708,7 @@ impl GraphAudio {
         if frames == 0
             || frames > self.max_frames
             || outputs.len() as u32 > MAX_AUDIO_CHANNELS
+            || inputs.len() as u32 > MAX_AUDIO_CHANNELS
             || (outputs.len() as u32) < self.output_channels
             || events.len() > 512
             || tags.is_some_and(|t| t.len() != events.len())
@@ -1735,8 +1782,8 @@ impl GraphAudio {
         let deadline = period * (1.0 - MIXING_RESERVE);
         let changed = self.watch.changed(transport, frames, self.rate);
         let block = oscairn_run_block {
-            inputs: std::ptr::null(),
-            ni: 0,
+            inputs: inputs.as_ptr(),
+            ni: inputs.len() as u32,
             outputs: outputs.as_ptr(),
             no: outputs.len() as u32,
             frames,
@@ -1778,8 +1825,6 @@ impl GraphAudio {
             midi_count: &mut self.midi_count,
         };
         // SAFETY: the plan playing, this thread's; the block's arrays and the calls' context alive for the call.
-        let ok = unsafe { crate::rust_core_run_block((*self.current).run, &block, &plugins) };
-        self.midi_count = 0; // shortcut: no MIDI outputs yet (Session::process copies them out here); with them, the Session takes these first
-        ok
+        unsafe { crate::rust_core_run_block((*self.current).run, &block, &plugins) }
     }
 }
