@@ -13,13 +13,17 @@ target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
     OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
-# RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine plays the Rust Session and serves the Rust LocalServer
-# (RustEngine.h), its staticlib first on the link line so that it, not the engine core's, holds the Rust both carry.
+# RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine's AudioEngine (compiled here, in a namespace of its own)
+# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h), the staticlib first on
+# the link line so that it, not the engine core's, holds the Rust both carry.
 if(OSCAIRN_CONTROL STREQUAL "rust")
     if(WIN32)
         message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
     endif()
-    target_compile_definitions(oscairn_engine_host PRIVATE OSCAIRN_CONTROL_RUST)
+    target_sources(oscairn_engine_host PRIVATE ../audio/AudioEngine.cpp)
+    target_include_directories(oscairn_engine_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../audio-device/include)
+    target_compile_definitions(oscairn_engine_host PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
+        OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_control_rust_lib)
 endif()
 if(WIN32)
@@ -33,6 +37,19 @@ add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth 
 install(TARGETS oscairn_engine_host RUNTIME DESTINATION bin)
 if(NOT OSCAIRN_POSIX_HOST) # RFC 0041: the timing tool, the Python tests and the pump test are POSIX's (sockets, unistd.h)
     return()
+endif()
+
+# RFC 0049 step 4: the engine's MIDI through a backend (hosts/audio's engine-midi) on the Rust Session: a note from an input
+# held on its source and heard, clock out to an output, ports coming and going.
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    add_executable(oscairn_midi_engine_rust_test ../audio/midi_engine_test.cpp ../audio/AudioEngine.cpp)
+    set_target_properties(oscairn_midi_engine_rust_test PROPERTIES OUTPUT_NAME "oscairn-midi-engine-rust-test")
+    target_include_directories(oscairn_midi_engine_rust_test PRIVATE ../audio ../audio-device/include)
+    target_compile_definitions(oscairn_midi_engine_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
+        OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
+    target_link_libraries(oscairn_midi_engine_rust_test PRIVATE oscairn_control_rust_lib oscairn_audio_host oscairn_control_json)
+    add_dependencies(oscairn_midi_engine_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    add_test(NAME engine-midi-rust COMMAND oscairn_midi_engine_rust_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
 endif()
 
 # The engine's audio timing over an interval, from its socket (tools/engine-timing): plain C++, no

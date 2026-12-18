@@ -110,29 +110,63 @@ pub struct SessionStatus {
     pub held_notes: Vec<(u8, Vec<u8>)>,
 }
 
+/// The host status's audio device (Control::SessionStatus's host fields): ready unless the host says otherwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostAudio {
+    pub ready: bool,
+    pub device: String,
+    pub sample_rate: f64, // 0: the session's
+    pub buffer_size: u32, // 0: the session's
+    pub cpu_load: f64,
+    pub underruns: u64,
+    pub device_list: u64,
+    pub port_list: u64,
+    pub midi_drops: u64,
+    pub notice: String, // empty: none
+}
+impl Default for HostAudio {
+    fn default() -> Self {
+        HostAudio {
+            ready: true,
+            device: String::new(),
+            sample_rate: 0.0,
+            buffer_size: 0,
+            cpu_load: 0.0,
+            underruns: 0,
+            device_list: 0,
+            port_list: 0,
+            midi_drops: 0,
+            notice: String::new(),
+        }
+    }
+}
+
 impl Session {
-    /// Session::sessionStatus: current status including controller MIDI drops (`midiEventDrops`).
+    /// Session::sessionStatus: the host's status, then the session's; controller MIDI drops added to the host's.
     pub fn session_status(&self) -> SessionStatus {
+        let h = &self.host_audio;
+        let mut notices: Vec<String> = (!h.notice.is_empty()).then(|| h.notice.clone()).into_iter().collect(); // the host's first
+        notices.extend(self.performance.notices.iter().cloned());
         SessionStatus {
-            audio_ready: true,
-            audio_device: String::new(),
+            audio_ready: h.ready,
+            audio_device: h.device.clone(),
             midi_inputs: self.midi_inputs.clone(),
             midi_outputs: self.midi_outputs.clone(),
-            sample_rate: self.rate,
-            buffer_size: self.frames,
-            cpu_load: 0.0,
+            sample_rate: if h.sample_rate == 0.0 { self.rate } else { h.sample_rate },
+            buffer_size: if h.buffer_size == 0 { self.frames } else { h.buffer_size },
+            cpu_load: h.cpu_load,
             deadline_misses: 0,
             late_blocks: 0,
             silent_blocks: 0,
             bad_output_blocks: 0,
-            audio_underruns: 0,
-            audio_device_list: 0,
-            midi_port_list: 0,
+            audio_underruns: h.underruns,
+            audio_device_list: h.device_list,
+            midi_port_list: h.port_list,
             refused_loads: self.performance.refused_loads,
             refusal: self.performance.refusal.clone(),
             graph_event_drops: 0,
-            midi_event_drops: self.midi_event_drops(),
-            notices: self.performance.notices.clone(),
+            midi_event_drops: h.midi_drops + self.midi_event_drops(),
+            notices,
             held_notes: self.held_notes(),
         }
     }
@@ -534,6 +568,8 @@ pub struct Session {
     midi_inputs: Vec<parts::MidiEndpoint>,
     // The host's MIDI outputs (the host status's midiOutputs), which clock outputs resolve against.
     midi_outputs: Vec<parts::MidiEndpoint>,
+    // The rest of the host status: its audio device's state.
+    host_audio: HostAudio,
     // RFC 0016's node roles.
     roles: BTreeMap<u32, String>,
     // RFC 0033's key, the Performance's.
@@ -603,6 +639,7 @@ pub struct SessionAudio {
 }
 
 /// Session::MidiClockEvent: a MIDI clock message from the preceding interval, at its absolute sample.
+#[repr(C)] // the C++'s, across the C seam
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MidiClockEvent {
     pub status: u8,
@@ -794,6 +831,7 @@ impl Session {
             controller: controller_input::ControllerInput::default(),
             midi_inputs: Vec::new(),
             midi_outputs: Vec::new(),
+            host_audio: HostAudio::default(),
             roles: BTreeMap::new(),
             key: parts::MusicalKey::default(),
             scenes: scenes::Scenes::default(),
@@ -828,6 +866,16 @@ impl Session {
             self.library = Some(crate::files::library::Library::new(std::path::Path::new(""), crate::files::item_types::built_in(), "")?);
         }
         self.library.as_mut().ok_or_else(|| "library not opened".to_owned())
+    }
+
+    /// Session::setHostStatus's audio device: what the host says of it, shown in session.status.
+    pub fn set_host_audio(&mut self, audio: HostAudio) {
+        self.host_audio = audio;
+    }
+    /// Session::setHostControllers' ignored inputs: a host profile's, beside midi.ignore's.
+    pub fn set_host_ignored(&mut self, names: Vec<String>) {
+        self.host_ignored = names;
+        self.apply_ignored();
     }
 
     /// The audio thread's half, once.
@@ -2257,6 +2305,11 @@ impl SessionAudio {
         self.transport.advance(frames);
         self.shared.frames_processed.fetch_add(u64::from(frames), Relaxed);
         ok
+    }
+
+    /// Session::panicInput (audio thread): the next block releases every note the graph input holds.
+    pub fn panic_input(&mut self) {
+        self.graph.panic_input();
     }
 
     /// Session::midiOutput (audio thread, after process): the block's MIDI for hardware outputs in time order; each

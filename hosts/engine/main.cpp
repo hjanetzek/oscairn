@@ -107,15 +107,17 @@ int main(int argc,char** argv)
         if(managed)lease=std::make_unique<oscairn::host::EngineLease>(socket);
 #endif
 #ifdef OSCAIRN_CONTROL_RUST
-        // RFC 0049 step 4: the Rust Session and LocalServer (RustEngine.h says what they do not do yet).
-        oscairn::host::RustEngine engine(plugins,std::move(audioConfig),policy.worker,policy.scan);
-        engine.listen(socket);
+        // RFC 0049 step 4: AudioEngine on the Rust Session, the Rust LocalServer on its socket (RustSession.h says what they do not do yet).
+        oscairn::host::AudioEngine audio(plugins,std::move(audioConfig));
+        oscairn::host::RustServer server(audio.session(),managed,stopping);
+        server.listen(socket,[&audio]{audio.wake();});
+        audio.setServiced([&server]{server.poll();}); // what changed goes out after each service tick
         std::cout<<"oscairn-engine: listening on "<<socket<<std::endl;
         if(!managed && !startup && !play)
         {
             int ends[2];
             if(::socketpair(AF_UNIX,SOCK_STREAM,0,ends)!=0)std::cerr<<"oscairn-engine: the last Performance is not reopened: no socket pair\n";
-            else if(engine.adopt(ends[0]))
+            else if(server.adopt(ends[0]))
             {
                 static constexpr char request[]="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"performance.reopen\",\"params\":{}}\n";
                 if(::write(ends[1],request,sizeof request-1)!=ssize_t(sizeof request-1))std::cerr<<"oscairn-engine: the last Performance is not reopened: the request was not sent\n";
@@ -123,8 +125,10 @@ int main(int argc,char** argv)
             }
             else ::close(ends[1]);
         }
-        if(play)engine.setPlaying(true);
-        return engine.run(stopping,managed);
+        if(play)audio.session().setPlaying(true);
+        audio.run(stopping);
+        audio.setServiced({});
+        return 0;
 #else
         oscairn::host::AudioEngine audio(plugins,std::move(audioConfig));
         oscairn::LocalServer server(audio.control());server.listen(socket);

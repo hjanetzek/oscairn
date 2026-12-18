@@ -3,6 +3,7 @@
 // The engine's MIDI through a backend (AudioBackend.h), on null devices: inputs and outputs listed with their numbers; a note
 // fed to an input sounding on the synth (the held key shown for that input's source); MIDI clock out to an output, Start
 // first, 24 a beat, at the time it is due; ports coming and going noticed and reopened, a unplugged input silent.
+// Built with OSCAIRN_CONTROL_RUST (engine-midi-rust), the same on the Rust Session (RustSession.h), asked through the C seam.
 //   oscairn-midi-engine-test PLUGIN-DIR
 #include "AudioEngine.h"
 #include "NullBackend.h"
@@ -40,10 +41,19 @@ int main( int argc, char** argv )
         auto* devices = backend.get();
         devices->setMidi( { { "in-1", "Keys" } }, { { "out-1", "Module" } } );
         oscairn::host::AudioEngine engine( argv[1], {}, std::move( backend ) );
+#ifdef OSCAIRN_CONTROL_RUST
+        auto dispatch = [&]( const std::string& request ) {
+            std::string reply( 1 << 16, '\0' );
+            oscairn_session_request( engine.session().handle(), request.c_str(), reply.data(), reply.size() );
+            return reply.substr( 0, reply.find( '\0' ) );
+        };
+#else
         oscairn::JsonRpc rpc( engine.control() );
+        auto dispatch = [&]( const std::string& request ) { return rpc.dispatch( request ).value_or( "" ); };
+#endif
         auto call = [&]( const std::string& method, const std::string& params = "{}" ) {
             Value v;
-            oscairn::standalone::json::parse( rpc.dispatch( R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}" ).value_or( "" ), v );
+            oscairn::standalone::json::parse( dispatch( R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params + "}" ), v );
             return v;
         };
         engine.pump( Ms( 20 ) );
