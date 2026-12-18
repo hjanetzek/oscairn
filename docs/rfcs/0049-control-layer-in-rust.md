@@ -39,7 +39,7 @@ Checked when built and tested; the sections below say how.
      `OSCAIRN_CONTROL=rust` on desktop and device, still defaulting to cpp.
   2. `process()` and `service()` complete: audio inputs, external events, MIDI clock, MIDI outputs, the held-key
      ledger, then `notes.controller`'s `input` and `transport.set`'s `clockOutputs`.
-  3. Parts and lanes: the 10 `parts.*` mix and lane methods, `parts.meters` and `wires.meters`.
+  3. Parts and lanes: the nine `parts.*` mix, input and lane methods, `parts.meters` and `wires.meters`.
   4. Wires: `wires.connect`, `disconnect`, `mix` and `zones`, and splits, sends and static faders in scenes,
      controls, controller input and undo.
   5. Sounds: `parts.saveSound`, `loadSound`, `fromSound` and `useVersion`, then the audition of a Sound and of
