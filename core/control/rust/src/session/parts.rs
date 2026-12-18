@@ -743,6 +743,117 @@ impl Session {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
+    fn live_fader(&self, id: u32) -> bool {
+        self.fader_slots.contains_key(&id)
+    }
+
+    fn live_pan(&self, id: u32) -> bool {
+        self.pan_slots.contains_key(&id)
+    }
+
+    /// Session::editFaders: levels and mutes only, without compiling a plan.
+    fn edit_faders(&mut self, edit: impl FnOnce(&mut Session)) -> Result<(), String> {
+        let (parts, wires) = (self.parts.clone(), self.wires.clone());
+        let result = (|| {
+            edit(self);
+            self.build_parts()
+        })();
+        match result {
+            Ok(()) => {
+                self.write_live_gains();
+                self.live_edit = true;
+                for (before, after) in parts.iter().zip(&self.parts) {
+                    self.live_mute = self.live_mute || before.mute != after.mute;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                (self.parts, self.wires) = (parts, wires);
+                Err(e)
+            }
+        }
+    }
+
+    /// Session::setPartLevel: the part's fader and mute, as live gains when its slot is live.
+    pub fn set_part_level(&mut self, id: u32, level: f64, mute: bool) -> Result<(), String> {
+        self.find_part(id)?;
+        if !level.is_finite() || level < 0.0 {
+            return Err("invalid part level".into());
+        }
+        let change = |s: &mut Session| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.level = level;
+                p.mute = mute;
+            }
+        };
+        if self.live_fader(id) {
+            self.edit_faders(change)
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })
+        }
+    }
+
+    /// Session::setPartPan: the part's pan, as live gains when its pan slots are live.
+    pub fn set_part_pan(&mut self, id: u32, pan: f64) -> Result<(), String> {
+        self.find_part(id)?;
+        if !pan.is_finite() || !(-1.0..=1.0).contains(&pan) {
+            return Err("pan is -1..1".into());
+        }
+        let change = |s: &mut Session| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.pan = pan;
+            }
+        };
+        if self.live_pan(id) {
+            self.edit_faders(change)
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })
+        }
+    }
+
+    /// Session::setPartSolo: whether only this part and the parts around it are heard.
+    pub fn set_part_solo(&mut self, id: u32, solo: bool) -> Result<(), String> {
+        self.find_part(id)?;
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.solo = solo;
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::setPartName: the name shown by the part and its clients.
+    pub fn set_part_name(&mut self, id: u32, name: &str) -> Result<(), String> {
+        self.find_part(id)?;
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.name = name.to_owned();
+            }
+            Ok(())
+        })
+    }
+
+    /// Session::setPartInput: the part's note, audio, bus or no input.
+    pub fn set_part_input(&mut self, id: u32, input: PartInput) -> Result<(), String> {
+        self.find_part(id)?;
+        check_input(&input)?;
+        if input.kind == InputKind::Audio && channels_of(&self.graph, GRAPH_INPUT, input.port, false).is_none() {
+            return Err("no such graph input port".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.input = input.clone();
+            }
+            s.build_parts()
+        })
+    }
+
     /// The Performance's key (RFC 0033).
     pub fn key(&self) -> MusicalKey {
         self.key
