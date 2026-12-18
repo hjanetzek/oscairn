@@ -8,7 +8,11 @@ use crate::json::{quote, Value};
 use crate::session::{KeptBy, Session};
 
 fn or_null(s: &str) -> String {
-    if s.is_empty() { "null".to_owned() } else { quote(s) }
+    if s.is_empty() {
+        "null".to_owned()
+    } else {
+        quote(s)
+    }
 }
 
 fn kept_by_json(list: &[KeptBy]) -> String {
@@ -91,11 +95,7 @@ pub(super) fn remove_unused(session: &mut Session, p: &Value) -> Result<String> 
     let done = session.remove_unused_plugins(&remove).map_err(|e| Failure::new(-32005, e))?;
     let mut out = Vec::new();
     for u in &done {
-        let tail = if remove.is_empty() {
-            String::new()
-        } else {
-            format!(r#","removed":{},"keptBy":{}"#, u.removed, kept_by_json(&u.kept_by))
-        };
+        let tail = if remove.is_empty() { String::new() } else { format!(r#","removed":{},"keptBy":{}"#, u.removed, kept_by_json(&u.kept_by)) };
         out.push(format!(
             r#"{{"format":{},"id":{},"version":{},"name":{},"bytes":{}{tail}}}"#,
             quote(&u.format),

@@ -29,15 +29,7 @@ pub(super) fn dispatch(session: &Session, method: &str, p: &Value) -> Result<Str
             let list = session.asset_libraries().map_err(failed)?;
             let libraries: Vec<String> = list
                 .iter()
-                .map(|l| {
-                    format!(
-                        r#"{{"id":{},"name":{},"path":{},"files":{}}}"#,
-                        json::quote(&l.id),
-                        json::quote(&l.name),
-                        json::quote(&l.path),
-                        l.files
-                    )
-                })
+                .map(|l| format!(r#"{{"id":{},"name":{},"path":{},"files":{}}}"#, json::quote(&l.id), json::quote(&l.name), json::quote(&l.path), l.files))
                 .collect();
             Ok(format!(r#"{{"libraries":{}}}"#, join(&libraries)))
         }

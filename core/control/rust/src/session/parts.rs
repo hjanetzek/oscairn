@@ -3,7 +3,9 @@
 //! keeps each part's own wires, built from its chain, and compiles them with the user's into the graph's routes and
 //! note connections, each part's fader and pan as live gains.
 
-use super::{channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, OffMode, RouteKey, Session, Wire, WireKind, WireOwner, WireVia};
+use super::{
+    channels_of, main_port, pairs, sends_audio, sends_notes, takes_audio, takes_notes, OffMode, RouteKey, Session, Wire, WireKind, WireOwner, WireVia,
+};
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, MASTER_SLOTS};
 use oscairn_engine_core::graph::{self, Connection, Zone};
 use std::collections::{BTreeMap, BTreeSet};
@@ -665,10 +667,18 @@ fn off_mode_of(node: u32, parts: &[Part], off_modes: &BTreeMap<u32, OffMode>) ->
 pub(super) fn split_paths(parts: &[Part], disabled: &BTreeSet<u32>, off_modes: &BTreeMap<u32, OffMode>) -> usize {
     const CAP: usize = SPLIT_VISITS + 1;
     fn add(a: usize, b: usize) -> usize {
-        if a >= CAP || b >= CAP || a > CAP - b { CAP } else { a + b }
+        if a >= CAP || b >= CAP || a > CAP - b {
+            CAP
+        } else {
+            a + b
+        }
     }
     fn mul(a: usize, b: usize) -> usize {
-        if a != 0 && b != 0 && (a >= CAP || b >= CAP || a > CAP / b) { CAP } else { a * b }
+        if a != 0 && b != 0 && (a >= CAP || b >= CAP || a > CAP / b) {
+            CAP
+        } else {
+            a * b
+        }
     }
     struct Walk<'a> {
         part: &'a Part,
@@ -704,11 +714,7 @@ pub(super) fn split_paths(parts: &[Part], disabled: &BTreeSet<u32>, off_modes: &
             for &entry in chain {
                 if entry & SPLIT_MARK == 0 {
                     visits = add(visits, ways);
-                    ways = if self.disabled.contains(&entry) && off_mode_of(entry, self.parts, self.off_modes) != OffMode::Silent {
-                        add(ways, 1)
-                    } else {
-                        1
-                    };
+                    ways = if self.disabled.contains(&entry) && off_mode_of(entry, self.parts, self.off_modes) != OffMode::Silent { add(ways, 1) } else { 1 };
                     continue;
                 }
                 let id = entry & !SPLIT_MARK;
@@ -938,7 +944,11 @@ impl Session {
             return Err("the node belongs to a split".into());
         }
         let part = self.find_part(id)?;
-        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
+        let size = if place.split == 0 {
+            part.chain.len()
+        } else {
+            split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")?
+        };
         let index = index as usize;
         if index > size {
             return Err("chain position out of range".into());
@@ -972,7 +982,11 @@ impl Session {
     /// Session::movePartNode: the chain's entry at `from` moved to `to`.
     pub fn move_part_node(&mut self, id: u32, from: u32, to: u32, place: ChainPlace) -> Result<(), String> {
         let part = self.find_part(id)?;
-        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
+        let size = if place.split == 0 {
+            part.chain.len()
+        } else {
+            split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")?
+        };
         let (from, to) = (from as usize, to as usize);
         if from >= size || to >= size {
             return Err("chain position out of range".into());
@@ -989,11 +1003,7 @@ impl Session {
 
     /// Session::splitNode: a split's Split or Join node, or a ports split's plugin; modes: only those its kind sets.
     pub(super) fn split_node(&self, node: u32, modes: bool) -> bool {
-        self.parts.iter().any(|p| {
-            p.splits
-                .iter()
-                .any(|s| node != 0 && (s.splitter == node || s.joiner == node) && !(modes && s.kind == SplitKind::Ports))
-        })
+        self.parts.iter().any(|p| p.splits.iter().any(|s| node != 0 && (s.splitter == node || s.joiner == node) && !(modes && s.kind == SplitKind::Ports)))
     }
 
     /// Session::hasOutput: whether a node has the audio output port.
@@ -1015,32 +1025,22 @@ impl Session {
     }
 
     /// Session::addSplit: a split into the part's chain at `index`.
-    pub fn add_split(
-        &mut self,
-        id: u32,
-        index: u32,
-        place: ChainPlace,
-        kind: SplitKind,
-        splitter: u32,
-        joiner: u32,
-    ) -> Result<u32, String> {
+    pub fn add_split(&mut self, id: u32, index: u32, place: ChainPlace, kind: SplitKind, splitter: u32, joiner: u32) -> Result<u32, String> {
         let part = self.find_part(id)?;
-        let size = if place.split == 0 { part.chain.len() } else { split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")? };
+        let size = if place.split == 0 {
+            part.chain.len()
+        } else {
+            split_of(part, place.split)?.lanes.get(place.lane as usize).map(|l| l.chain.len()).ok_or("unknown lane")?
+        };
         if index as usize > size {
             return Err("chain position out of range".into());
         }
-        let plugin_of = |node: u32| -> String {
-            self.graph.node(node).map(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned())).unwrap_or_default()
-        };
+        let plugin_of = |node: u32| -> String { self.graph.node(node).map(|n| n.host.descriptor(|d| d.id.to_string_lossy().into_owned())).unwrap_or_default() };
         let free = |node: u32| -> bool { !self.split_node(node, false) && !self.parts.iter().any(|p| holds(p, node)) };
         let joins = matches!(kind, SplitKind::LeftRight | SplitKind::MidSide);
         let mut lanes = vec![Lane::default(), Lane::default()];
         if kind == SplitKind::Ports {
-            let outputs = self
-                .graph
-                .node(splitter)
-                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
-                .unwrap_or_default();
+            let outputs = self.graph.node(splitter).map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default();
             if splitter == 0
                 || joiner != 0
                 || !self.graph.contains(splitter)
@@ -1077,7 +1077,17 @@ impl Session {
         })?;
         // The nodes' modes (plugins/splitters): Split 0 left/right, 1 mid/side, 2 bands, with the band count; Join likewise, 2 a sum.
         if splitter != 0 && kind != SplitKind::Ports {
-            let _ = self.apply_parameter(splitter, 1, if kind == SplitKind::LeftRight { 0.0 } else if kind == SplitKind::MidSide { 1.0 } else { 2.0 });
+            let _ = self.apply_parameter(
+                splitter,
+                1,
+                if kind == SplitKind::LeftRight {
+                    0.0
+                } else if kind == SplitKind::MidSide {
+                    1.0
+                } else {
+                    2.0
+                },
+            );
             let _ = self.apply_parameter(splitter, 2, 2.0);
         }
         if joiner != 0 {
@@ -1129,11 +1139,7 @@ impl Session {
         }
         let mut added = Lane::default();
         if s.kind == SplitKind::Ports {
-            let ports = self
-                .graph
-                .node(s.splitter)
-                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
-                .unwrap_or_default();
+            let ports = self.graph.node(s.splitter).map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default();
             let free = ports.iter().find(|&&port| !s.lanes.iter().any(|l| l.port == port)).copied();
             added.port = free.ok_or("every output port has its lane")?;
         }
@@ -1551,22 +1557,15 @@ impl Session {
                 self.enter_node(part.id, split.splitter, sound, previous)?;
             }
             let mut joined = Vec::new();
-            let outputs = self
-                .graph
-                .node(split.splitter)
-                .map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
-                .unwrap_or_default();
-            let inputs = self
-                .graph
-                .node(split.joiner)
-                .map(|n| n.host.ports(true, |p| p.iter().map(|p| p.id).collect::<Vec<_>>()))
-                .unwrap_or_default();
+            let outputs = self.graph.node(split.splitter).map(|n| n.host.ports(false, |p| p.iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default();
+            let inputs = self.graph.node(split.joiner).map(|n| n.host.ports(true, |p| p.iter().map(|p| p.id).collect::<Vec<_>>())).unwrap_or_default();
             for (i, lane) in split.lanes.iter().enumerate() {
                 let mut input = if split.kind == SplitKind::Ports { Vec::new() } else { ends.clone() };
                 for mut e in played.clone() {
                     if e.node == split.splitter {
                         e.port = lane.port;
-                        e.audio = e.audio && self.has_output(split.splitter, lane.port); // a port the plugin no longer has: silent
+                        e.audio = e.audio && self.has_output(split.splitter, lane.port);
+                    // a port the plugin no longer has: silent
                     } else if i != 0 {
                         continue;
                     }

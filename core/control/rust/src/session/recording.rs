@@ -8,10 +8,8 @@
 use super::{channels_of, main_port, pairs, sends_audio, Session, Wire, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
 use crate::files::{data_home, library::time_known, write_atomically};
 use crate::json::{self, Value};
-pub use oscairn_engine_core::recorder::{
-    From as RecordFrom, Overrun, Recorder, RecorderAudio, Start as RecordWhen, Take, Until as RecordUntil,
-};
 use oscairn_engine_core::recorder::{AudioTap, Error as EngineError, NoteTap, Source, Taps};
+pub use oscairn_engine_core::recorder::{From as RecordFrom, Overrun, Recorder, RecorderAudio, Start as RecordWhen, Take, Until as RecordUntil};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -129,7 +127,11 @@ fn choices_for(max_seconds: f64) -> Vec<f64> {
 pub(super) fn saved_capture_buffer() -> f64 {
     let text = data_home().ok().and_then(|h| fs::read_to_string(h.join("capture-buffer")).ok()).unwrap_or_default();
     let kept = parse_leading_f64(&text).unwrap_or(0.0);
-    if choices_for(120.0).contains(&kept) { kept } else { 30.0 }
+    if choices_for(120.0).contains(&kept) {
+        kept
+    } else {
+        30.0
+    }
 }
 
 fn parse_leading_f64(text: &str) -> Option<f64> {
@@ -394,7 +396,15 @@ impl Session {
                         let Some((at, _, _)) = self.port_offset(w.from, w.from_port, false) else { continue };
                         let centered = if pan.is_some() { Wire { pan: 0.0, ..w.clone() } } else { w.clone() };
                         let Some(compiled) = pairs(&self.graph, &centered) else { continue };
-                        let scale = if live { if w.send != 0 { w.unsent } else { w.fixed } } else { w.level };
+                        let scale = if live {
+                            if w.send != 0 {
+                                w.unsent
+                            } else {
+                                w.fixed
+                            }
+                        } else {
+                            w.level
+                        };
                         for (from_ch, to_ch, gain) in compiled {
                             let mut s = slots;
                             if let Some([left, right]) = pan {
@@ -406,10 +416,7 @@ impl Session {
                             *entry += gain * scale;
                         }
                     }
-                    let sources = gains
-                        .into_iter()
-                        .map(|((node, channel, to, live), gain)| Source { node, channel, to, gain: gain as f32, live })
-                        .collect();
+                    let sources = gains.into_iter().map(|((node, channel, to, live), gain)| Source { node, channel, to, gain: gain as f32, live }).collect();
                     if channels == 0 {
                         channels = 2;
                     }
@@ -472,9 +479,7 @@ impl Session {
         if committed.saturating_add(adding) > ceiling {
             let need_mib = adding >> 20;
             let left_mib = ceiling.saturating_sub(committed) >> 20;
-            return Err(RecordError::Memory(format!(
-                "recording needs {need_mib} MiB of memory; {left_mib} MiB is left beside the Performance"
-            )));
+            return Err(RecordError::Memory(format!("recording needs {need_mib} MiB of memory; {left_mib} MiB is left beside the Performance")));
         }
         Ok(())
     }
@@ -724,7 +729,11 @@ impl Session {
         let numbered = if let Some(rest) = old.strip_prefix("Take ") {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             let total = 5 + digits;
-            if total >= 9 && (total == old.len() || bytes.get(total) == Some(&b' ')) { total } else { 0 }
+            if total >= 9 && (total == old.len() || bytes.get(total) == Some(&b' ')) {
+                total
+            } else {
+                0
+            }
         } else {
             0
         };

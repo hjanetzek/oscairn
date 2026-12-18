@@ -7,15 +7,15 @@
 //! from `importPerformance` before the flip. Transitive bus/send closure is still computed
 //! on the JSON before that check so error ordering stays close to C++.
 
-use super::load::{
-    array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, number, parameter_refs,
-    read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, state_refusal, text, unheld, wire_ref, zones_from, Loaded,
-    MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
-};
 use super::super::controls::control_paths;
 use super::super::{
     InputKind, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT,
     GRAPH_OUTPUT,
+};
+use super::load::{
+    array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, number, parameter_refs,
+    read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, state_refusal, text, unheld, wire_ref, zones_from, Loaded, MAX_AUDIO_CHANNELS,
+    MAX_AUDIO_CONNECTIONS,
 };
 use super::{bad, lv2_path, validate_tree, LockEntry};
 use crate::json::{self, Value};
@@ -256,9 +256,8 @@ impl Session {
             self.build_parts()?;
             for w in &mut self.wires {
                 if w.owner == WireOwner::Part && parts.iter().any(|p| p.id == w.part) {
-                    if let Some(m) = mixes
-                        .iter()
-                        .find(|m| m.kind == w.kind && m.from == w.from && m.to == w.to && m.from_port == w.from_port && m.to_port == w.to_port)
+                    if let Some(m) =
+                        mixes.iter().find(|m| m.kind == w.kind && m.from == w.from && m.to == w.to && m.from_port == w.from_port && m.to_port == w.to_port)
                     {
                         (w.level, w.pan, w.mute, w.solo, w.enabled) = (m.level, m.pan, m.mute, m.solo, m.enabled);
                     }
@@ -356,13 +355,7 @@ impl Session {
         Ok(Imported { parts: result_parts, notes })
     }
 
-    fn add_imported_nodes(
-        &mut self,
-        d: &Value,
-        root: &Path,
-        added: &mut Vec<u32>,
-        only: Option<&BTreeSet<String>>,
-    ) -> Result<BTreeMap<String, u32>, String> {
+    fn add_imported_nodes(&mut self, d: &Value, root: &Path, added: &mut Vec<u32>, only: Option<&BTreeSet<String>>) -> Result<BTreeMap<String, u32>, String> {
         let refs = parameter_refs(d)?;
         let no_refs = BTreeSet::new();
         let stamped = format!("@{}", super::load::stamp(root).unwrap_or(0));
@@ -393,12 +386,8 @@ impl Session {
                 }
                 let plugin = field(node, "plugin")?;
                 fields(plugin, &["format", "id", "version", "pathHint"])?;
-                let (format, id, version, path) = (
-                    text(plugin.member("format"))?,
-                    text(plugin.member("id"))?,
-                    text(plugin.member("version"))?,
-                    text(plugin.member("pathHint"))?,
-                );
+                let (format, id, version, path) =
+                    (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("version"))?, text(plugin.member("pathHint"))?);
                 if (format != "clap" && format != "lv2") || id.is_empty() || path.is_empty() || lv2_path(path) != (format == "lv2") {
                     return Err(bad("invalid plugin identity or format"));
                 }
@@ -406,11 +395,7 @@ impl Session {
                     return Err(unheld("an LV2 plugin"));
                 }
                 let raw_name = text(node.member("name"))?;
-                let name = if raw_name.is_empty() {
-                    String::new()
-                } else {
-                    next_free(raw_name, |cand| self.nodes.values().any(|n| n == cand))
-                };
+                let name = if raw_name.is_empty() { String::new() } else { next_free(raw_name, |cand| self.nodes.values().any(|n| n == cand)) };
                 let snapshot = root.join("nodes").join(key);
                 let node_refs = refs.get(key).unwrap_or(&no_refs);
                 let mut reason = "not installed".to_owned();
@@ -425,11 +410,7 @@ impl Session {
                     let at = candidate.to_string_lossy().into_owned();
                     match self.graph.add(&at, id) {
                         Ok(n) => {
-                            let have = self
-                                .graph
-                                .node(n)
-                                .map(|x| x.host.descriptor(|desc| desc.version.to_string_lossy().into_owned()))
-                                .unwrap_or_default();
+                            let have = self.graph.node(n).map(|x| x.host.descriptor(|desc| desc.version.to_string_lossy().into_owned())).unwrap_or_default();
                             if have == version {
                                 let build = self.build_digest(&at, false);
                                 let restored = (|| -> Result<(), String> {
@@ -741,11 +722,7 @@ impl Session {
                 return Err(bad("invalid control value"));
             }
             let owner = integer(field(m, "part")?, u32::MAX)?;
-            let part = if owner == 0 {
-                0
-            } else {
-                *part_ids.get(&owner).ok_or_else(|| bad("a reference to something not in that Performance"))?
-            };
+            let part = if owner == 0 { 0 } else { *part_ids.get(&owner).ok_or_else(|| bad("a reference to something not in that Performance"))? };
             let (mut source_node, mut source_lane) = (0, 0);
             if let Some(source) = m.member("source") {
                 if has(field(source, "node")?)? {
@@ -770,11 +747,7 @@ impl Session {
                         check_param(target.node, target.param)?;
                     }
                     "partLevel" | "partMute" => {
-                        target.kind = if text(Some(field(t, "kind")?))? == "partLevel" {
-                            TargetKind::PartLevel
-                        } else {
-                            TargetKind::PartMute
-                        };
+                        target.kind = if text(Some(field(t, "kind")?))? == "partLevel" { TargetKind::PartLevel } else { TargetKind::PartMute };
                         let pid = integer(field(t, "part")?, u32::MAX)?;
                         target.part = *part_ids.get(&pid).ok_or_else(|| bad("a reference to something not in that Performance"))?;
                     }

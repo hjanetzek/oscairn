@@ -11,11 +11,22 @@ use crate::session::{
     AudioDevices, AudioHost, AudioSetting, ChainPlace, ControlInput, ControlInputKind, ControllerHost, ControllerMidi, EndpointKind, InputKind, Lamp, Lamps,
     MidiClockEvent, MidiEndpoint, MidiPort, Navigation, NavigationAction, PartInput, SessionAudio,
 };
+use crate::{LocalServer, Session};
 use oscairn_engine_core::graph::{MidiMessage, Port};
 use oscairn_engine_core::Event;
-use crate::{LocalServer, Session};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
+
+/// Runs one seam call, a panic in it caught there and turned into `fallback` (and, with `error`, a reason), so it never
+/// unwinds into the C++ caller (which would end the engine). The caller's state may be part-way through the call.
+fn guard<R>(fallback: R, error: Option<(*mut c_char, usize)>, call: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        if let Some((error, size)) = error {
+            report(error, size, "a panic in the Rust control layer");
+        }
+        fallback
+    })
+}
 
 /// `message` into the caller's buffer of `size` bytes, cut to fit and NUL-ended; none if `error` is null.
 fn report(error: *mut c_char, size: usize, message: &str) {
@@ -73,172 +84,199 @@ pub unsafe extern "C" fn oscairn_session_new(
     error: *mut c_char,
     size: usize,
 ) -> *mut Session {
-    let start = || -> Result<Session, String> {
-        let plugins = text(plugins).ok_or("no plugin folder")?;
-        // SAFETY: the caller's arrays of `input_count` and `output_count` ports.
-        let ports = |p: *const OscairnPort, n: u32| unsafe { slice(p, n as usize) }.iter().map(|p| Port { id: p.id, channels: p.channels }).collect::<Vec<_>>();
-        let mut outputs = ports(outputs, output_count);
-        if outputs.is_empty() {
-            outputs.push(Port { id: 0, channels: 2 });
+    guard(std::ptr::null_mut(), Some((error, size)), || {
+        let start = || -> Result<Session, String> {
+            let plugins = text(plugins).ok_or("no plugin folder")?;
+            // SAFETY: the caller's arrays of `input_count` and `output_count` ports.
+            let ports =
+                |p: *const OscairnPort, n: u32| unsafe { slice(p, n as usize) }.iter().map(|p| Port { id: p.id, channels: p.channels }).collect::<Vec<_>>();
+            let mut outputs = ports(outputs, output_count);
+            if outputs.is_empty() {
+                outputs.push(Port { id: 0, channels: 2 });
+            }
+            let mut session = Session::with_layout(rate, frames, ports(inputs, input_count), outputs)?;
+            let mut policy = session.placement_policy().clone();
+            if let Some(w) = text(worker).filter(|w| !w.is_empty()) {
+                policy.worker = w.to_owned();
+            }
+            if let Some(s) = text(scan).filter(|s| !s.is_empty()) {
+                policy.scan = s.to_owned();
+            }
+            session.set_placement_policy(policy);
+            session.set_bundled_plugins(vec![PathBuf::from(plugins)]);
+            let file = |name: &str| Path::new(plugins).join(name).to_string_lossy().into_owned();
+            let seq = session.add("sequencer", &file("oscairn-step-sequencer.clap"), "")?;
+            let synth = session.add("synth", &file("oscairn-basic-synth.clap"), "")?;
+            let delay = session.add("delay", &file("oscairn-delay.clap"), "")?;
+            let synth_part = session.add_part("Synth", PartInput::default(), None)?;
+            session.insert_into_part(synth_part, 0, synth, ChainPlace::default())?;
+            session.insert_into_part(synth_part, 1, delay, ChainPlace::default())?;
+            let groovebox = session.add_part("Sequencer", PartInput { kind: InputKind::None, ..PartInput::default() }, None)?;
+            session.insert_into_part(groovebox, 0, seq, ChainPlace::default())?;
+            session.connect_notes(seq, synth)?;
+            session.commit()?;
+            session.clear_history();
+            Ok(session)
+        };
+        match start() {
+            Ok(session) => Box::into_raw(Box::new(session)),
+            Err(e) => {
+                report(error, size, &e);
+                std::ptr::null_mut()
+            }
         }
-        let mut session = Session::with_layout(rate, frames, ports(inputs, input_count), outputs)?;
-        let mut policy = session.placement_policy().clone();
-        if let Some(w) = text(worker).filter(|w| !w.is_empty()) {
-            policy.worker = w.to_owned();
-        }
-        if let Some(s) = text(scan).filter(|s| !s.is_empty()) {
-            policy.scan = s.to_owned();
-        }
-        session.set_placement_policy(policy);
-        session.set_bundled_plugins(vec![PathBuf::from(plugins)]);
-        let file = |name: &str| Path::new(plugins).join(name).to_string_lossy().into_owned();
-        let seq = session.add("sequencer", &file("oscairn-step-sequencer.clap"), "")?;
-        let synth = session.add("synth", &file("oscairn-basic-synth.clap"), "")?;
-        let delay = session.add("delay", &file("oscairn-delay.clap"), "")?;
-        let synth_part = session.add_part("Synth", PartInput::default(), None)?;
-        session.insert_into_part(synth_part, 0, synth, ChainPlace::default())?;
-        session.insert_into_part(synth_part, 1, delay, ChainPlace::default())?;
-        let groovebox = session.add_part("Sequencer", PartInput { kind: InputKind::None, ..PartInput::default() }, None)?;
-        session.insert_into_part(groovebox, 0, seq, ChainPlace::default())?;
-        session.connect_notes(seq, synth)?;
-        session.commit()?;
-        session.clear_history();
-        Ok(session)
-    };
-    match start() {
-        Ok(session) => Box::into_raw(Box::new(session)),
-        Err(e) => {
-            report(error, size, &e);
-            std::ptr::null_mut()
-        }
-    }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_free(session: *mut Session) {
-    if !session.is_null() {
-        // SAFETY: made by oscairn_session_new, freed once.
-        drop(unsafe { Box::from_raw(session) });
-    }
+    guard((), None, || {
+        if !session.is_null() {
+            // SAFETY: made by oscairn_session_new, freed once.
+            drop(unsafe { Box::from_raw(session) });
+        }
+    })
 }
 
 /// The session's audio side, for the audio thread; once (null after).
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_take_audio(session: *mut Session) -> *mut SessionAudio {
-    // SAFETY: a live session, on the control thread.
-    match unsafe { session.as_mut() }.and_then(Session::take_audio) {
-        Some(audio) => Box::into_raw(Box::new(audio)),
-        None => std::ptr::null_mut(),
-    }
+    guard(std::ptr::null_mut(), None, || {
+        // SAFETY: a live session, on the control thread.
+        match unsafe { session.as_mut() }.and_then(Session::take_audio) {
+            Some(audio) => Box::into_raw(Box::new(audio)),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// After the audio thread's last process().
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_audio_free(audio: *mut SessionAudio) {
-    if !audio.is_null() {
-        // SAFETY: made by oscairn_session_take_audio, freed once.
-        drop(unsafe { Box::from_raw(audio) });
-    }
+    guard((), None, || {
+        if !audio.is_null() {
+            // SAFETY: made by oscairn_session_take_audio, freed once.
+            drop(unsafe { Box::from_raw(audio) });
+        }
+    })
 }
 
 /// One block into `channels` outputs of `frames` frames (the graph's first two). False: invalid arguments, outputs
 /// silenced. Allocates nothing, takes no lock.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_audio_process(audio: *mut SessionAudio, outputs: *const *mut f32, channels: u32, frames: u32) -> bool {
-    // SAFETY: a live audio side, on the audio thread alone.
-    let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
-    if outputs.is_null() {
-        return false;
-    }
-    // SAFETY: `channels` pointers at `outputs`, each to `frames` floats.
-    let outputs = unsafe { std::slice::from_raw_parts(outputs, channels as usize) };
-    audio.process(outputs, frames)
+    guard(false, None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
+        if outputs.is_null() {
+            return false;
+        }
+        // SAFETY: `channels` pointers at `outputs`, each to `frames` floats.
+        let outputs = unsafe { std::slice::from_raw_parts(outputs, channels as usize) };
+        audio.process(outputs, frames)
+    })
 }
 
 /// The control tick (Session::service). False with `error` set: what failed this tick; the next starts again.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_service(session: *mut Session, error: *mut c_char, size: usize) -> bool {
-    // SAFETY: a live session, on the control thread.
-    let Some(session) = (unsafe { session.as_mut() }) else { return false };
-    session.service().map_err(|e| report(error, size, &e)).is_ok()
+    guard(false, Some((error, size)), || {
+        // SAFETY: a live session, on the control thread.
+        let Some(session) = (unsafe { session.as_mut() }) else { return false };
+        session.service().map_err(|e| report(error, size, &e)).is_ok()
+    })
 }
 
 /// The transport's play state (Control::setPlaying).
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_playing(session: *mut Session, playing: bool) {
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.set_playing(playing);
-    }
+    guard((), None, || {
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_playing(playing);
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn oscairn_server_new() -> *mut LocalServer {
-    Box::into_raw(Box::new(LocalServer::new()))
+    guard(std::ptr::null_mut(), None, || Box::into_raw(Box::new(LocalServer::new())))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_free(server: *mut LocalServer) {
-    if !server.is_null() {
-        // SAFETY: made by oscairn_server_new, freed once.
-        drop(unsafe { Box::from_raw(server) });
-    }
+    guard((), None, || {
+        if !server.is_null() {
+            // SAFETY: made by oscairn_server_new, freed once.
+            drop(unsafe { Box::from_raw(server) });
+        }
+    })
 }
 
 /// Listens at `path`, whose folder must be this user's and private. False with `error` set if not.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_listen(server: *mut LocalServer, path: *const c_char, error: *mut c_char, size: usize) -> bool {
-    // SAFETY: a live server, on the control thread.
-    let (Some(server), Some(path)) = (unsafe { server.as_mut() }, text(path)) else {
-        report(error, size, "no server or path");
-        return false;
-    };
-    server.listen(Path::new(path)).map_err(|e| report(error, size, &e.to_string())).is_ok()
+    guard(false, Some((error, size)), || {
+        // SAFETY: a live server, on the control thread.
+        let (Some(server), Some(path)) = (unsafe { server.as_mut() }, text(path)) else {
+            report(error, size, "no server or path");
+            return false;
+        };
+        server.listen(Path::new(path)).map_err(|e| report(error, size, &e.to_string())).is_ok()
+    })
 }
 
 /// A connection made elsewhere (one end of a socket pair), the server's from now on, closed by it; false (and closed) if refused.
 #[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_adopt(server: *mut LocalServer, socket: i32) -> bool {
-    use std::os::fd::FromRawFd;
-    // SAFETY: the caller hands over an open socket it no longer uses.
-    let stream = unsafe { crate::local_transport::UnixStream::from_raw_fd(socket) };
-    // SAFETY: a live server, on the control thread.
-    unsafe { server.as_mut() }.is_some_and(|s| s.adopt(stream))
+    guard(false, None, || {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the caller hands over an open socket it no longer uses.
+        let stream = unsafe { crate::local_transport::UnixStream::from_raw_fd(socket) };
+        // SAFETY: a live server, on the control thread.
+        unsafe { server.as_mut() }.is_some_and(|s| s.adopt(stream))
+    })
 }
 
 /// `wake(context)` from the server's own thread when a request comes (LocalServer::watch). False if it cannot watch.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_watch(server: *mut LocalServer, wake: extern "C" fn(*mut c_void), context: *mut c_void) -> bool {
-    struct Context(*mut c_void);
-    // SAFETY: the caller's context is safe to use from the server's thread (it says so by passing it).
-    unsafe impl Send for Context {}
-    unsafe impl Sync for Context {}
-    let context = Context(context);
-    // SAFETY: a live server, on the control thread.
-    let Some(server) = (unsafe { server.as_mut() }) else { return false };
-    server
-        .watch(move || {
-            let c = &context;
-            wake(c.0)
-        })
-        .is_ok()
+    guard(false, None, || {
+        struct Context(*mut c_void);
+        // SAFETY: the caller's context is safe to use from the server's thread (it says so by passing it).
+        unsafe impl Send for Context {}
+        unsafe impl Sync for Context {}
+        let context = Context(context);
+        // SAFETY: a live server, on the control thread.
+        let Some(server) = (unsafe { server.as_mut() }) else { return false };
+        server
+            .watch(move || {
+                let c = &context;
+                wake(c.0)
+            })
+            .is_ok()
+    })
 }
 
 /// The requests answered and what changed sent (LocalServer::poll); `now` in steady nanoseconds.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_poll(server: *mut LocalServer, session: *mut Session, now: u64) {
-    // SAFETY: both live, on the control thread.
-    if let (Some(server), Some(session)) = unsafe { (server.as_mut(), session.as_mut()) } {
-        server.poll(session, now);
-    }
+    guard((), None, || {
+        // SAFETY: both live, on the control thread.
+        if let (Some(server), Some(session)) = unsafe { (server.as_mut(), session.as_mut()) } {
+            server.poll(session, now);
+        }
+    })
 }
 
 /// A managed engine may stop: its UIs attached and all released it.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_server_released(server: *const LocalServer) -> bool {
-    // SAFETY: a live server.
-    unsafe { server.as_ref() }.is_some_and(LocalServer::released)
+    guard(false, None, || {
+        // SAFETY: a live server.
+        unsafe { server.as_ref() }.is_some_and(LocalServer::released)
+    })
 }
 
 /// One block (Session::process): the layout's `inputs` (`input_count` channels), `outputs`, `count` events (kick::clap::Event,
@@ -259,87 +297,104 @@ pub unsafe extern "C" fn oscairn_session_audio_process_with(
     clocks: *const MidiClockEvent,
     clock_count: u32,
 ) -> bool {
-    // SAFETY: a live audio side, on the audio thread alone.
-    let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
-    // SAFETY: the caller's arrays of those counts.
-    let (inputs, outputs, events, clocks) =
-        unsafe { (slice(inputs, input_count as usize), slice(outputs, output_count as usize), slice(events, count as usize), slice(clocks, clock_count as usize)) };
-    // SAFETY: as above; `count` sources when not null.
-    let sources = unsafe { slice(sources, if sources.is_null() { 0 } else { count as usize }) };
-    audio.process_with(inputs, outputs, frames, events, clocks, sources)
+    guard(false, None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        let Some(audio) = (unsafe { audio.as_mut() }) else { return false };
+        // SAFETY: the caller's arrays of those counts.
+        let (inputs, outputs, events, clocks) = unsafe {
+            (slice(inputs, input_count as usize), slice(outputs, output_count as usize), slice(events, count as usize), slice(clocks, clock_count as usize))
+        };
+        // SAFETY: as above; `count` sources when not null.
+        let sources = unsafe { slice(sources, if sources.is_null() { 0 } else { count as usize }) };
+        audio.process_with(inputs, outputs, frames, events, clocks, sources)
+    })
 }
 
 /// The last block's MIDI for hardware outputs (Session::midiOutput), in time order, into `messages`; their count. Audio thread.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_audio_midi_output(audio: *const SessionAudio, messages: *mut *const MidiMessage) -> usize {
-    // SAFETY: a live audio side, on the audio thread alone.
-    let Some(audio) = (unsafe { audio.as_ref() }) else { return 0 };
-    let out = audio.midi_output();
-    if !messages.is_null() {
-        // SAFETY: the caller's pointer to write.
-        unsafe { *messages = out.as_ptr() };
-    }
-    out.len()
+    guard(0, None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        let Some(audio) = (unsafe { audio.as_ref() }) else { return 0 };
+        let out = audio.midi_output();
+        if !messages.is_null() {
+            // SAFETY: the caller's pointer to write.
+            unsafe { *messages = out.as_ptr() };
+        }
+        out.len()
+    })
 }
 
 /// Session::panicInput (audio thread): the next block releases every note the graph input holds.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_audio_panic_input(audio: *mut SessionAudio) {
-    // SAFETY: a live audio side, on the audio thread alone.
-    if let Some(audio) = unsafe { audio.as_mut() } {
-        audio.panic_input();
-    }
+    guard((), None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        if let Some(audio) = unsafe { audio.as_mut() } {
+            audio.panic_input();
+        }
+    })
 }
 
 /// What a MIDI input thread holds to hand the controller input its messages (Session::controllerMidi).
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_controller_midi(session: *const Session) -> *mut ControllerMidi {
-    // SAFETY: a live session, on the control thread.
-    unsafe { session.as_ref() }.map_or(std::ptr::null_mut(), |s| Box::into_raw(Box::new(s.controller_midi_input())))
+    guard(std::ptr::null_mut(), None, || {
+        // SAFETY: a live session, on the control thread.
+        unsafe { session.as_ref() }.map_or(std::ptr::null_mut(), |s| Box::into_raw(Box::new(s.controller_midi_input())))
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_controller_midi_free(midi: *mut ControllerMidi) {
-    if !midi.is_null() {
-        // SAFETY: made by oscairn_session_controller_midi, freed once.
-        drop(unsafe { Box::from_raw(midi) });
-    }
+    guard((), None, || {
+        if !midi.is_null() {
+            // SAFETY: made by oscairn_session_controller_midi, freed once.
+            drop(unsafe { Box::from_raw(midi) });
+        }
+    })
 }
 /// A message from the input numbered `source`; any thread but the audio thread's. Allocates nothing, takes no lock.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_controller_midi_push(midi: *const ControllerMidi, source: u8, bytes: *const u8, size: usize) -> bool {
-    // SAFETY: a live handle; `size` bytes at `bytes`.
-    match unsafe { (midi.as_ref(), slice(bytes, size)) } {
-        (Some(midi), bytes) if !bytes.is_empty() => midi.push(source, bytes),
-        _ => false,
-    }
+    guard(false, None, || {
+        // SAFETY: a live handle; `size` bytes at `bytes`.
+        match unsafe { (midi.as_ref(), slice(bytes, size)) } {
+            (Some(midi), bytes) if !bytes.is_empty() => midi.push(source, bytes),
+            _ => false,
+        }
+    })
 }
 
 /// `wake(context)` from a MIDI thread when it hands the controller input a message; null: none.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_controller_wake(session: *mut Session, wake: Option<extern "C" fn(*mut c_void)>, context: *mut c_void) {
-    struct Context(*mut c_void);
-    // SAFETY: the caller's context is safe to use from the MIDI threads (it says so by passing it).
-    unsafe impl Send for Context {}
-    unsafe impl Sync for Context {}
-    let context = Context(context);
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.set_controller_wake(move || {
-            if let Some(wake) = wake {
-                let c = &context;
-                wake(c.0);
-            }
-        });
-    }
+    guard((), None, || {
+        struct Context(*mut c_void);
+        // SAFETY: the caller's context is safe to use from the MIDI threads (it says so by passing it).
+        unsafe impl Send for Context {}
+        unsafe impl Sync for Context {}
+        let context = Context(context);
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_controller_wake(move || {
+                if let Some(wake) = wake {
+                    let c = &context;
+                    wake(c.0);
+                }
+            });
+        }
+    })
 }
 
 /// Session::serviceControllers: the controllers' moves to the model, at once.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_service_controllers(session: *mut Session) {
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.take_controller_midi();
-    }
+    guard((), None, || {
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.take_controller_midi();
+        }
+    })
 }
 
 /// Session::controllerControl: a panel's control by identity (kind 0 absolute, 1 relative, 2 switch), with its navigation
@@ -355,41 +410,47 @@ pub unsafe extern "C" fn oscairn_session_controller_control(
     pane: i32,
     steps: i32,
 ) -> bool {
-    // SAFETY: a live session, on the control thread.
-    let (Some(session), Some(control)) = (unsafe { session.as_mut() }, text(control)) else { return false };
-    let kind = match kind {
-        0 => ControlInputKind::Absolute,
-        1 => ControlInputKind::Relative,
-        2 => ControlInputKind::Switch,
-        _ => return false,
-    };
-    let input = ControlInput { kind, value };
-    if !navigation {
-        return session.controller_control(control, input);
-    }
-    let action = match action {
-        0 => NavigationAction::Move,
-        1 => NavigationAction::Confirm,
-        2 => NavigationAction::Cancel,
-        3 => NavigationAction::Step,
-        _ => return false,
-    };
-    session.controller_control_with_navigation(control, input, Navigation { action, pane, steps })
+    guard(false, None, || {
+        // SAFETY: a live session, on the control thread.
+        let (Some(session), Some(control)) = (unsafe { session.as_mut() }, text(control)) else { return false };
+        let kind = match kind {
+            0 => ControlInputKind::Absolute,
+            1 => ControlInputKind::Relative,
+            2 => ControlInputKind::Switch,
+            _ => return false,
+        };
+        let input = ControlInput { kind, value };
+        if !navigation {
+            return session.controller_control(control, input);
+        }
+        let action = match action {
+            0 => NavigationAction::Move,
+            1 => NavigationAction::Confirm,
+            2 => NavigationAction::Cancel,
+            3 => NavigationAction::Step,
+            _ => return false,
+        };
+        session.controller_control_with_navigation(control, input, Navigation { action, pane, steps })
+    })
 }
 
 /// Session::pad: a pad pressed or released.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_pad(session: *mut Session, index: u32, on: bool, velocity: f64) -> bool {
-    // SAFETY: a live session, on the control thread.
-    unsafe { session.as_mut() }.is_some_and(|s| s.pad(index, on, velocity, 0).unwrap_or(false))
+    guard(false, None, || {
+        // SAFETY: a live session, on the control thread.
+        unsafe { session.as_mut() }.is_some_and(|s| s.pad(index, on, velocity, 0).unwrap_or(false))
+    })
 }
 
 /// Session::setSampleRate. False with `error` set if a plugin did not follow.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_sample_rate(session: *mut Session, rate: f64, error: *mut c_char, size: usize) -> bool {
-    // SAFETY: a live session, on the control thread.
-    let Some(session) = (unsafe { session.as_mut() }) else { return false };
-    session.set_sample_rate(rate).map_err(|e| report(error, size, &e)).is_ok()
+    guard(false, Some((error, size)), || {
+        // SAFETY: a live session, on the control thread.
+        let Some(session) = (unsafe { session.as_mut() }) else { return false };
+        session.set_sample_rate(rate).map_err(|e| report(error, size, &e)).is_ok()
+    })
 }
 
 /// A MIDI input or output the host has (MidiEndpoint): kind 0 built in, 1 port, 2 USB, 3 network.
@@ -424,39 +485,41 @@ pub struct OscairnHostStatus {
 /// its audio device's state.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_host_status(session: *mut Session, status: *const OscairnHostStatus) {
-    // SAFETY: a live session, on the control thread; a status alive for the call.
-    let (Some(session), Some(st)) = (unsafe { session.as_mut() }, unsafe { status.as_ref() }) else { return };
-    let endpoints = |p: *const OscairnEndpoint, n: u32| -> Vec<MidiEndpoint> {
-        // SAFETY: the caller's array.
-        unsafe { slice(p, n as usize) }
-            .iter()
-            .map(|e| MidiEndpoint {
-                kind: match e.kind {
-                    0 => EndpointKind::BuiltIn,
-                    1 => EndpointKind::Port,
-                    3 => EndpointKind::Network,
-                    _ => EndpointKind::Usb,
-                },
-                source: e.source,
-                name: text(e.name).unwrap_or_default().to_owned(),
-                port: e.port,
-            })
-            .collect()
-    };
-    session.set_midi_inputs(endpoints(st.inputs, st.input_count));
-    session.set_midi_outputs(endpoints(st.outputs, st.output_count));
-    session.set_host_audio(crate::session::HostAudio {
-        ready: st.audio_ready,
-        device: text(st.audio_device).unwrap_or_default().to_owned(),
-        sample_rate: st.sample_rate,
-        buffer_size: st.buffer_size,
-        cpu_load: st.cpu_load,
-        underruns: st.audio_underruns,
-        device_list: st.audio_device_list,
-        port_list: st.midi_port_list,
-        midi_drops: st.midi_event_drops,
-        notice: text(st.notice).unwrap_or_default().to_owned(),
-    });
+    guard((), None, || {
+        // SAFETY: a live session, on the control thread; a status alive for the call.
+        let (Some(session), Some(st)) = (unsafe { session.as_mut() }, unsafe { status.as_ref() }) else { return };
+        let endpoints = |p: *const OscairnEndpoint, n: u32| -> Vec<MidiEndpoint> {
+            // SAFETY: the caller's array.
+            unsafe { slice(p, n as usize) }
+                .iter()
+                .map(|e| MidiEndpoint {
+                    kind: match e.kind {
+                        0 => EndpointKind::BuiltIn,
+                        1 => EndpointKind::Port,
+                        3 => EndpointKind::Network,
+                        _ => EndpointKind::Usb,
+                    },
+                    source: e.source,
+                    name: text(e.name).unwrap_or_default().to_owned(),
+                    port: e.port,
+                })
+                .collect()
+        };
+        session.set_midi_inputs(endpoints(st.inputs, st.input_count));
+        session.set_midi_outputs(endpoints(st.outputs, st.output_count));
+        session.set_host_audio(crate::session::HostAudio {
+            ready: st.audio_ready,
+            device: text(st.audio_device).unwrap_or_default().to_owned(),
+            sample_rate: st.sample_rate,
+            buffer_size: st.buffer_size,
+            cpu_load: st.cpu_load,
+            underruns: st.audio_underruns,
+            device_list: st.audio_device_list,
+            port_list: st.midi_port_list,
+            midi_drops: st.midi_event_drops,
+            notice: text(st.notice).unwrap_or_default().to_owned(),
+        });
+    })
 }
 
 /// Session::setControllers (`host` false: the device's own groups) or setHostControllers (`host` true: the controllers' profiles,
@@ -464,30 +527,34 @@ pub unsafe extern "C" fn oscairn_session_set_host_status(session: *mut Session, 
 /// a host's "jump", "follows" and "rest" (null: unsprung). False with `error` set if refused.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_controllers(session: *mut Session, json: *const c_char, host: bool, error: *mut c_char, size: usize) -> bool {
-    // SAFETY: a live session, on the control thread.
-    let (Some(session), Some(json)) = (unsafe { session.as_mut() }, text(json)) else { return false };
-    let mut set = || -> Result<(), String> {
-        let (groups, ports, ignored) = crate::rpc::host_controllers(json)?;
-        if host {
-            session.set_host_ignored(ignored);
-            session.set_host_controllers(groups, ports)
-        } else {
-            session.set_controllers(groups, ports)
-        }
-    };
-    set().map_err(|e| report(error, size, &e)).is_ok()
+    guard(false, Some((error, size)), || {
+        // SAFETY: a live session, on the control thread.
+        let (Some(session), Some(json)) = (unsafe { session.as_mut() }, text(json)) else { return false };
+        let mut set = || -> Result<(), String> {
+            let (groups, ports, ignored) = crate::rpc::host_controllers(json)?;
+            if host {
+                session.set_host_ignored(ignored);
+                session.set_host_controllers(groups, ports)
+            } else {
+                session.set_controllers(groups, ports)
+            }
+        };
+        set().map_err(|e| report(error, size, &e)).is_ok()
+    })
 }
 
 /// A request answered as an unrestricted client's (JsonRpc::dispatch), for what the host sets at its start (the budget,
 /// repositories, capture). The answer into `reply` (cut to fit); false if it was an error or none.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_request(session: *mut Session, request: *const c_char, reply: *mut c_char, size: usize) -> bool {
-    // SAFETY: a live session, on the control thread.
-    let (Some(session), Some(request)) = (unsafe { session.as_mut() }, text(request)) else { return false };
-    let mut client = crate::JsonRpc::default();
-    let answer = client.dispatch(session, request.as_bytes()).unwrap_or_default();
-    report(reply, size, &answer);
-    !answer.is_empty() && !answer.contains(r#""error":"#)
+    guard(false, None, || {
+        // SAFETY: a live session, on the control thread.
+        let (Some(session), Some(request)) = (unsafe { session.as_mut() }, text(request)) else { return false };
+        let mut client = crate::JsonRpc::default();
+        let answer = client.dispatch(session, request.as_bytes()).unwrap_or_default();
+        report(reply, size, &answer);
+        !answer.is_empty() && !answer.contains(r#""error":"#)
+    })
 }
 
 /// One panel lamp (Control::Lamp): `number` -1, `level` -1 and `has_color` false for none.
@@ -508,34 +575,36 @@ pub type LampCall = extern "C" fn(*mut c_void, *const OscairnLamp, usize, *mut u
 /// Session::setLampHost.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_lamp_host(session: *mut Session, set: Option<LampCall>, context: *mut c_void) {
-    struct Host(LampCall, *mut c_void);
-    // SAFETY: the caller's context is for the control thread, where the session calls it.
-    unsafe impl Send for Host {}
-    impl crate::session::LampHost for Host {
-        fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String> {
-            let names: Vec<std::ffi::CString> = lamps.iter().map(|l| std::ffi::CString::new(l.control.as_str()).unwrap_or_default()).collect();
-            let list: Vec<OscairnLamp> = lamps
-                .iter()
-                .zip(&names)
-                .map(|(l, n)| OscairnLamp {
-                    control: n.as_ptr(),
-                    number: l.number.map_or(-1, i32::from),
-                    on: l.on,
-                    level: l.level.map_or(-1, i32::from),
-                    has_color: l.color.is_some(),
-                    color: l.color.unwrap_or_default(),
-                })
-                .collect();
-            let (mut unknown, mut sent) = (vec![0u8; lamps.len()], 0u32);
-            let supported = (self.0)(self.1, list.as_ptr(), list.len(), unknown.as_mut_ptr(), &mut sent);
-            let unknown = lamps.iter().zip(&unknown).filter(|(_, &u)| u != 0).map(|(l, _)| l.control.clone()).collect();
-            Ok(Lamps { supported, sent, unknown })
+    guard((), None, || {
+        struct Host(LampCall, *mut c_void);
+        // SAFETY: the caller's context is for the control thread, where the session calls it.
+        unsafe impl Send for Host {}
+        impl crate::session::LampHost for Host {
+            fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String> {
+                let names: Vec<std::ffi::CString> = lamps.iter().map(|l| std::ffi::CString::new(l.control.as_str()).unwrap_or_default()).collect();
+                let list: Vec<OscairnLamp> = lamps
+                    .iter()
+                    .zip(&names)
+                    .map(|(l, n)| OscairnLamp {
+                        control: n.as_ptr(),
+                        number: l.number.map_or(-1, i32::from),
+                        on: l.on,
+                        level: l.level.map_or(-1, i32::from),
+                        has_color: l.color.is_some(),
+                        color: l.color.unwrap_or_default(),
+                    })
+                    .collect();
+                let (mut unknown, mut sent) = (vec![0u8; lamps.len()], 0u32);
+                let supported = (self.0)(self.1, list.as_ptr(), list.len(), unknown.as_mut_ptr(), &mut sent);
+                let unknown = lamps.iter().zip(&unknown).filter(|(_, &u)| u != 0).map(|(l, _)| l.control.clone()).collect();
+                Ok(Lamps { supported, sent, unknown })
+            }
         }
-    }
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.set_lamp_host(set.map(|f| Box::new(Host(f, context)) as Box<dyn crate::session::LampHost>));
-    }
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_lamp_host(set.map(|f| Box::new(Host(f, context)) as Box<dyn crate::session::LampHost>));
+        }
+    })
 }
 
 /// A host callback answering in JSON: `call(context, request, reply, size)` writes the answer's JSON (cut to `size`) and
@@ -560,34 +629,36 @@ fn host_call(call: JsonCall, context: *mut c_void, request: &str) -> Result<crat
 /// ({"output","input","sampleRate","bufferSize"}, each optional) and answering as audio.devices does. Null: none.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_audio_host(session: *mut Session, call: Option<JsonCall>, context: *mut c_void) {
-    struct Host(JsonCall, *mut c_void);
-    // SAFETY: the caller's context is for the control thread, where the session calls it.
-    unsafe impl Send for Host {}
-    impl AudioHost for Host {
-        fn devices(&mut self) -> Result<AudioDevices, String> {
-            crate::rpc::audio_devices_from(&host_call(self.0, self.1, "{}")?)
+    guard((), None, || {
+        struct Host(JsonCall, *mut c_void);
+        // SAFETY: the caller's context is for the control thread, where the session calls it.
+        unsafe impl Send for Host {}
+        impl AudioHost for Host {
+            fn devices(&mut self) -> Result<AudioDevices, String> {
+                crate::rpc::audio_devices_from(&host_call(self.0, self.1, "{}")?)
+            }
+            fn set(&mut self, s: &AudioSetting) -> Result<AudioDevices, String> {
+                let mut fields = Vec::new();
+                if let Some(o) = &s.output {
+                    fields.push(format!(r#""output":{}"#, crate::json::quote(o)));
+                }
+                if let Some(i) = &s.input {
+                    fields.push(format!(r#""input":{}"#, crate::json::quote(i)));
+                }
+                if let Some(r) = s.sample_rate {
+                    fields.push(format!(r#""sampleRate":{r}"#));
+                }
+                if let Some(b) = s.buffer_size {
+                    fields.push(format!(r#""bufferSize":{b}"#));
+                }
+                crate::rpc::audio_devices_from(&host_call(self.0, self.1, &format!("{{{}}}", fields.join(",")))?)
+            }
         }
-        fn set(&mut self, s: &AudioSetting) -> Result<AudioDevices, String> {
-            let mut fields = Vec::new();
-            if let Some(o) = &s.output {
-                fields.push(format!(r#""output":{}"#, crate::json::quote(o)));
-            }
-            if let Some(i) = &s.input {
-                fields.push(format!(r#""input":{}"#, crate::json::quote(i)));
-            }
-            if let Some(r) = s.sample_rate {
-                fields.push(format!(r#""sampleRate":{r}"#));
-            }
-            if let Some(b) = s.buffer_size {
-                fields.push(format!(r#""bufferSize":{b}"#));
-            }
-            crate::rpc::audio_devices_from(&host_call(self.0, self.1, &format!("{{{}}}", fields.join(",")))?)
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_audio_host(call.map(|f| Box::new(Host(f, context)) as Box<dyn AudioHost>));
         }
-    }
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.set_audio_host(call.map(|f| Box::new(Host(f, context)) as Box<dyn AudioHost>));
-    }
+    })
 }
 
 /// Session::setControllerHost: controllers.inputs, choose and ignore answered by the host, `call` taking
@@ -595,28 +666,47 @@ pub unsafe extern "C" fn oscairn_session_set_audio_host(session: *mut Session, c
 /// controllers.inputs lists them ({"inputs":[...]}). Null: none.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_set_controller_host(session: *mut Session, call: Option<JsonCall>, context: *mut c_void) {
-    struct Host(JsonCall, *mut c_void);
-    // SAFETY: the caller's context is for the control thread, where the session calls it.
-    unsafe impl Send for Host {}
-    impl Host {
-        fn ports(&self, request: &str) -> Result<Vec<MidiPort>, String> {
-            crate::rpc::midi_ports_from(&host_call(self.0, self.1, request)?)
+    guard((), None, || {
+        struct Host(JsonCall, *mut c_void);
+        // SAFETY: the caller's context is for the control thread, where the session calls it.
+        unsafe impl Send for Host {}
+        impl Host {
+            fn ports(&self, request: &str) -> Result<Vec<MidiPort>, String> {
+                crate::rpc::midi_ports_from(&host_call(self.0, self.1, request)?)
+            }
         }
-    }
-    impl ControllerHost for Host {
-        fn list(&mut self) -> Result<Vec<MidiPort>, String> {
-            self.ports(r#"{"list":true}"#)
+        impl ControllerHost for Host {
+            fn list(&mut self) -> Result<Vec<MidiPort>, String> {
+                self.ports(r#"{"list":true}"#)
+            }
+            fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
+                let profiles =
+                    profiles.map_or_else(|| "null".to_owned(), |p| format!("[{}]", p.iter().map(|x| crate::json::quote(x)).collect::<Vec<_>>().join(",")));
+                self.ports(&format!(r#"{{"choose":{},"profiles":{profiles}}}"#, crate::json::quote(input)))
+            }
+            fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
+                self.ports(&format!(r#"{{"ignore":{},"ignored":{ignored}}}"#, crate::json::quote(input)))
+            }
         }
-        fn choose(&mut self, input: &str, profiles: Option<&[String]>) -> Result<Vec<MidiPort>, String> {
-            let profiles = profiles.map_or_else(|| "null".to_owned(), |p| format!("[{}]", p.iter().map(|x| crate::json::quote(x)).collect::<Vec<_>>().join(",")));
-            self.ports(&format!(r#"{{"choose":{},"profiles":{profiles}}}"#, crate::json::quote(input)))
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_controller_host(call.map(|f| Box::new(Host(f, context)) as Box<dyn ControllerHost>));
         }
-        fn ignore(&mut self, input: &str, ignored: bool) -> Result<Vec<MidiPort>, String> {
-            self.ports(&format!(r#"{{"ignore":{},"ignored":{ignored}}}"#, crate::json::quote(input)))
-        }
-    }
-    // SAFETY: a live session, on the control thread.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.set_controller_host(call.map(|f| Box::new(Host(f, context)) as Box<dyn ControllerHost>));
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A panic inside a seam call comes back as the call's failure, with a reason, not unwinding into C.
+    #[test]
+    fn a_panic_is_the_calls_failure() {
+        let mut why = [0 as c_char; 64];
+        assert!(!guard(false, Some((why.as_mut_ptr(), why.len())), || panic!("inside")));
+        // SAFETY: report NUL-ended it.
+        assert_eq!(unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap(), "a panic in the Rust control layer");
+        assert!(guard(std::ptr::null_mut::<u8>(), None, || panic!("inside")).is_null());
     }
 }

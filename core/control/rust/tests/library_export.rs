@@ -89,7 +89,15 @@ fn err_code_msg(reply: &Value) -> Result<(i64, &str), String> {
     Ok((as_i64(err.member("code"))?, as_str(err.member("message"))?))
 }
 
-fn write_stored_performance(home: &Path, folder_name: &str, id: &str, name: &str, plugin_id: &str, license: Option<&str>, with_layout: bool) -> Result<(), String> {
+fn write_stored_performance(
+    home: &Path,
+    folder_name: &str,
+    id: &str,
+    name: &str,
+    plugin_id: &str,
+    license: Option<&str>,
+    with_layout: bool,
+) -> Result<(), String> {
     let plat = platform();
     let mut nodes_json = String::new();
     let mut lock_json = String::new();
@@ -111,12 +119,7 @@ fn write_stored_performance(home: &Path, folder_name: &str, id: &str, name: &str
             quote(plugin_id),
             quote("/abs/local/path/test_synth.clap")
         );
-        lock_json = format!(
-            r#"{{"format":"clap","id":{},"version":"1.0.0","platform":{},"sha256":{}}}"#,
-            quote(plugin_id),
-            quote(&plat),
-            quote(&digest)
-        );
+        lock_json = format!(r#"{{"format":"clap","id":{},"version":"1.0.0","platform":{},"sha256":{}}}"#, quote(plugin_id), quote(&plat), quote(&digest));
     }
     let perf_dir = home.join("Performances").join(folder_name);
     let doc = format!(
@@ -196,12 +199,7 @@ fn export_item_round_trip_signed_and_preserves_layouts() -> Result<(), String> {
     assert!(unpacked_build.join("Layouts/main.json").is_file(), "Layouts/ must be preserved in build part (#753)");
 
     // Exporting again to the same path must fail.
-    let dup = call(
-        &mut rpc,
-        &mut session,
-        "library.export",
-        &format!(r#"{{"id":"1111111111111111","file":{}}}"#, quote(&out.to_string_lossy())),
-    )?;
+    let dup = call(&mut rpc, &mut session, "library.export", &format!(r#"{{"id":"1111111111111111","file":{}}}"#, quote(&out.to_string_lossy())))?;
     let (code, msg) = err_code_msg(&dup)?;
     assert_eq!(code, -32005);
     assert_eq!(msg, "Performance: the export file has no name or exists already");
@@ -219,12 +217,7 @@ fn export_refuses_copyleft_build_without_source() -> Result<(), String> {
     let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
 
     let out = home.path.join("gpl.olib");
-    let res = call(
-        &mut rpc,
-        &mut session,
-        "library.export",
-        &format!(r#"{{"id":"2222222222222222","file":{}}}"#, quote(&out.to_string_lossy())),
-    )?;
+    let res = call(&mut rpc, &mut session, "library.export", &format!(r#"{{"id":"2222222222222222","file":{}}}"#, quote(&out.to_string_lossy())))?;
     let (code, msg) = err_code_msg(&res)?;
     assert_eq!(code, -32005);
     assert!(msg.contains("is under GPL-3.0-only and has no source"), "unexpected message: {msg}");
@@ -245,8 +238,18 @@ fn export_library_includes_own_items_and_setlists_with_placeholders() -> Result<
     sl.pages.push(oscairn_control::files::setlist::Page {
         name: "Main".to_owned(),
         slots: vec![
-            Some(oscairn_control::files::setlist::Slot { id: "3333333333333333".to_owned(), name: "Song One".to_owned(), color: String::new(), label: String::new() }),
-            Some(oscairn_control::files::setlist::Slot { id: "9999999999999999".to_owned(), name: "Missing Song".to_owned(), color: String::new(), label: String::new() }),
+            Some(oscairn_control::files::setlist::Slot {
+                id: "3333333333333333".to_owned(),
+                name: "Song One".to_owned(),
+                color: String::new(),
+                label: String::new(),
+            }),
+            Some(oscairn_control::files::setlist::Slot {
+                id: "9999999999999999".to_owned(),
+                name: "Missing Song".to_owned(),
+                color: String::new(),
+                label: String::new(),
+            }),
         ],
     });
     let setlist_doc = oscairn_control::files::setlist::setlist_json(&sl);
@@ -351,10 +354,7 @@ fn export_enforces_app_connection_permissions() -> Result<(), String> {
     // Play-only app (bit 1): needs library permission.
     let mut play_only = JsonRpc::new();
     play_only.restrict(1);
-    for (method, params) in [
-        ("library.export", format!(r#"{{"id":"x","file":{file}}}"#)),
-        ("library.exportLibrary", format!(r#"{{"file":{file}}}"#)),
-    ] {
+    for (method, params) in [("library.export", format!(r#"{{"id":"x","file":{file}}}"#)), ("library.exportLibrary", format!(r#"{{"file":{file}}}"#))] {
         let res = call(&mut play_only, &mut session, method, &params)?;
         let (code, msg) = err_code_msg(&res)?;
         assert_eq!(code, -32008);
@@ -364,10 +364,7 @@ fn export_enforces_app_connection_permissions() -> Result<(), String> {
     // Library-granted app (bit 4): still refused because `file` is a host filesystem path.
     let mut lib_only = JsonRpc::new();
     lib_only.restrict(4);
-    for (method, params) in [
-        ("library.export", format!(r#"{{"id":"x","file":{file}}}"#)),
-        ("library.exportLibrary", format!(r#"{{"file":{file}}}"#)),
-    ] {
+    for (method, params) in [("library.export", format!(r#"{{"id":"x","file":{file}}}"#)), ("library.exportLibrary", format!(r#"{{"file":{file}}}"#))] {
         let res = call(&mut lib_only, &mut session, method, &params)?;
         let (code, _) = err_code_msg(&res)?;
         assert_eq!(code, -32008, "{method} must reject host filesystem paths for apps");

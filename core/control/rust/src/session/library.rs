@@ -145,13 +145,15 @@ impl Session {
     /// `Session::removeLibraryFolder`.
     pub fn remove_library_folder(&mut self, folder: &str) -> Result<(), LibraryError> {
         let lib = self.library().map_err(LibraryError::Failed)?;
-        lib.remove_folder(folder).map_err(|e| {
-            if e.starts_with("not a folder the library indexes: ") {
-                LibraryError::Invalid(e)
-            } else {
-                LibraryError::Failed(e)
-            }
-        })
+        lib.remove_folder(folder).map_err(
+            |e| {
+                if e.starts_with("not a folder the library indexes: ") {
+                    LibraryError::Invalid(e)
+                } else {
+                    LibraryError::Failed(e)
+                }
+            },
+        )
     }
 
     /// `Session::libraryRescan`.

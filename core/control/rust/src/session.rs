@@ -31,8 +31,7 @@ mod hosts;
 mod library;
 mod packages_install;
 pub use hosts::{
-    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort,
-    PlacementMode, PlacementPolicy,
+    AudioDevice, AudioDevices, AudioHost, AudioSetting, ControllerHost, ControllerProfile, Lamp, LampHost, Lamps, MidiPort, PlacementMode, PlacementPolicy,
 };
 mod packages_read;
 mod packages_uninstall;
@@ -66,16 +65,14 @@ pub use controller_input::{
 };
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
-pub use packages_install::{
-    AppConsent, CodeRefused, InstallError, Installed, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
-};
+pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
+pub use packages_install::{AppConsent, CodeRefused, InstallError, Installed, PackageJob, PackageJobError, PackageVersion, RepositoryPackage};
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
     functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, Send,
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
-pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
@@ -723,7 +720,12 @@ impl Session {
     }
 
     /// Session::Session with an AudioLayout: the hardware's input ports (sent from GRAPH_INPUT) and output ports.
-    pub fn with_layout(rate: f64, frames: u32, inputs: Vec<oscairn_engine_core::graph::Port>, outputs: Vec<oscairn_engine_core::graph::Port>) -> Result<Session, String> {
+    pub fn with_layout(
+        rate: f64,
+        frames: u32,
+        inputs: Vec<oscairn_engine_core::graph::Port>,
+        outputs: Vec<oscairn_engine_core::graph::Port>,
+    ) -> Result<Session, String> {
         if !rate.is_finite() || rate <= 0.0 || frames == 0 {
             return Err("session needs a positive sample rate and block size".into());
         }
@@ -2151,7 +2153,15 @@ impl SessionAudio {
     /// source is ignored. `clocks` (at most MAX_CLOCK_EVENTS) describe the preceding interval, for MIDI clock in. Then
     /// the block's MIDI for hardware outputs (midi_output). False: invalid arguments, outputs silenced. Allocates
     /// nothing, takes no lock.
-    pub fn process_with(&mut self, inputs: &[*const f32], outputs: &[*mut f32], frames: u32, events: &[Event], clocks: &[MidiClockEvent], sources: &[u8]) -> bool {
+    pub fn process_with(
+        &mut self,
+        inputs: &[*const f32],
+        outputs: &[*mut f32],
+        frames: u32,
+        events: &[Event],
+        clocks: &[MidiClockEvent],
+        sources: &[u8],
+    ) -> bool {
         let needed = self.graph.output_channels() as usize;
         if frames == 0
             || frames > self.max_frames

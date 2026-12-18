@@ -102,11 +102,7 @@ fn write_identity(folder: &Path, p: &InstalledPlugin) -> Result<(), String> {
     let claim = if p.opens_state_from.is_empty() {
         String::new()
     } else {
-        let changes = if p.sound_changes.is_empty() {
-            String::new()
-        } else {
-            format!(r#","soundChanges":{}"#, quote(&p.sound_changes))
-        };
+        let changes = if p.sound_changes.is_empty() { String::new() } else { format!(r#","soundChanges":{}"#, quote(&p.sound_changes)) };
         format!(r#","opensStateFrom":{}{changes},"claimKey":{}"#, quote(&p.opens_state_from), quote(&p.claim_key))
     };
     let kept = if p.kept { r#","kept":true"# } else { "" };
@@ -186,20 +182,10 @@ fn build_signatures(build: &Path, format: &str, id: &str, version: &str, for_pla
     let message = signing::build_message(format, id, version, for_platform, digest);
     let mut sig = build.as_os_str().to_owned();
     sig.push(".sig");
-    signing::read_signatures(Path::new(&sig))
-        .map(|list| list.into_iter().filter(|s| signing::verify(s, &message)).collect())
-        .unwrap_or_default()
+    signing::read_signatures(Path::new(&sig)).map(|list| list.into_iter().filter(|s| signing::verify(s, &message)).collect()).unwrap_or_default()
 }
 
-fn store_build(
-    format: &str,
-    id: &str,
-    version: &str,
-    name: &str,
-    for_platform: &str,
-    build: &Path,
-    signatures: &[signing::Signature],
-) -> Result<(), String> {
+fn store_build(format: &str, id: &str, version: &str, name: &str, for_platform: &str, build: &Path, signatures: &[signing::Signature]) -> Result<(), String> {
     let folder = store_folder(format, id, version)?;
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let mut identity = stored_identity_full(&folder);
@@ -275,9 +261,7 @@ impl Session {
                 }
                 let label = if item.name.is_empty() { "Untitled".to_owned() } else { item.name.clone() };
                 let doc_path = Path::new(&item.path).join(&t.document);
-                let parsed = read_bounded(&doc_path, 4 * 1024 * 1024)
-                    .and_then(|b| json::parse(&b).ok_or_else(|| bad("not JSON")))
-                    .and_then(|d| pins_of(&d));
+                let parsed = read_bounded(&doc_path, 4 * 1024 * 1024).and_then(|b| json::parse(&b).ok_or_else(|| bad("not JSON"))).and_then(|d| pins_of(&d));
                 match parsed {
                     Ok(plugins) => uses.push((label, plugins)),
                     Err(_) => unreadable.push(label),
@@ -309,20 +293,14 @@ impl Session {
                 if !entry.file_type().is_ok_and(|t| t.is_dir()) || leaf.starts_with('.') {
                     continue;
                 }
-                let parsed = read_bounded(&path.join("move.json"), 1024 * 1024)
-                    .and_then(|b| json::parse(&b).ok_or_else(|| bad("not JSON")))
-                    .and_then(|d| {
-                        let date = text(Some(field(Some(&d), "date")?))?;
-                        let plugin = field(Some(&d), "plugin")?;
-                        Ok((
-                            date,
-                            (
-                                text(Some(field(Some(plugin), "format")?))?,
-                                text(Some(field(Some(plugin), "id")?))?,
-                                text(Some(field(Some(plugin), "version")?))?,
-                            ),
-                        ))
-                    });
+                let parsed = read_bounded(&path.join("move.json"), 1024 * 1024).and_then(|b| json::parse(&b).ok_or_else(|| bad("not JSON"))).and_then(|d| {
+                    let date = text(Some(field(Some(&d), "date")?))?;
+                    let plugin = field(Some(&d), "plugin")?;
+                    Ok((
+                        date,
+                        (text(Some(field(Some(plugin), "format")?))?, text(Some(field(Some(plugin), "id")?))?, text(Some(field(Some(plugin), "version")?))?),
+                    ))
+                });
                 match parsed {
                     Ok(item) => moved.push(item),
                     Err(_) => unreadable.push(format!("kept move {leaf}")),
