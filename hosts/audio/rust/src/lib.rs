@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The engine shell's pure audio, MIDI and FIFO utilities, ported from `hosts/audio/` in #23 stage 7:
+//!
+//! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
+//! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and the `AudioConfiguration` channel rules it uses;
+//! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
+//! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
+//! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
+//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation.
+//!
+//! The audio, MIDI and FIFO paths allocate nothing, take no locks and do not panic on hostile input. The C++
+//! headers stay in the engine and are the reference: `tests/` runs the same inputs through both and compares
+//! every output.
+
+pub mod buffer_sizes;
+pub mod channel_map;
+pub mod fifo;
+pub mod midi_block;
+pub mod midi_stream;
+pub mod raw_midi;
