@@ -74,12 +74,29 @@ pub struct WorkerTimingReport {
     pub cpu: Snapshot,
     pub involuntary_switches: u64,
     pub parts: Vec<String>,
+    pub guard: Guard,
     pub called: u64,
     pub rested: u64,
     pub events: u64,
     pub most_events: u64,
     pub asleep: bool,
     pub control_silences: u64,
+}
+/// engine.timing's worker's load guard (Control::Timing::Worker::guard): over the nodes it renders, the largest voice
+/// limit and what took it, and the sums of the rest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Guard {
+    pub limit: f32,
+    pub took: f32,
+    pub faded: u64,
+    pub faded_for_total: u64,
+    pub choked: u64,
+    pub faded_for_loss: u64,
+    pub lost: u64,
+    pub faded_for_deadline: u64,
+    pub unfit: u64,
+    pub importance_mismatch: u64,
+    pub held_off: u64,
 }
 /// engine.timing's instance (Control::Timing::Instance): each plugin instance loaded, once.
 #[derive(Clone, Debug, Default)]
@@ -93,8 +110,7 @@ pub struct InstanceTiming {
     pub worker: String,
 }
 /// engine.timing (Control::Timing).
-// shortcut: no load guard figures per worker (the Rust graph keeps no note costs yet: they read 0) and no last open's
-// timings (no open records its phases yet); each comes with the graph's note costs and the open's clocks.
+// shortcut: no last open's timings (no open records its phases yet); they come with the open's clocks.
 #[derive(Clone, Debug, Default)]
 pub struct EngineTiming {
     pub callback: Snapshot,
@@ -232,6 +248,7 @@ impl Session {
                 cpu: r.cpu.read(),
                 involuntary_switches: since(st.involuntarySwitches, base.involuntarySwitches),
                 parts: Vec::new(),
+                guard: Guard::default(),
                 called: since(st.calledBlocks, base.calledBlocks),
                 rested: since(st.restedBlocks, base.restedBlocks),
                 events: since(total, self.workers.events_base.get(&k).copied().unwrap_or(0)),
@@ -243,6 +260,21 @@ impl Session {
                 if p.chain.iter().any(|n| served.contains(n)) {
                     report.parts.push(p.name.clone());
                 }
+            }
+            // Each node its own instance (no shared instances yet, whose guard the C++ counts once for all their parts).
+            let g = &mut report.guard;
+            for c in served.iter().filter_map(|&n| self.graph.note_cost(n)) {
+                g.limit = g.limit.max(c.lane_limit);
+                g.took = g.took.max(c.lane_took);
+                g.faded += c.stolen;
+                g.faded_for_total += c.stolen_for_device;
+                g.choked += c.hard_chokes;
+                g.faded_for_loss += c.stolen_for_loss;
+                g.lost += c.lost_blocks;
+                g.faded_for_deadline += c.stolen_for_deadline;
+                g.unfit += c.unfit_blocks;
+                g.importance_mismatch += c.importance_mismatch;
+                g.held_off += c.held_off;
             }
             if reset {
                 self.workers.events_base.insert(k, total);

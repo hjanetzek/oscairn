@@ -302,6 +302,23 @@ pub struct Graph {
 // that made its plugins (the CLAP main thread) by the Session's convention, as the C++ Graph does.
 unsafe impl Send for Graph {}
 
+/// Graph::NoteCost's load guard counts (engine.timing's guard): the lane's voice limit and what it took, and the notes
+/// faded, choked and held off and the blocks lost or unfit, since the node was placed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NoteCost {
+    pub lane_limit: f32,
+    pub lane_took: f32,
+    pub stolen: u64,
+    pub stolen_for_device: u64,
+    pub hard_chokes: u64,
+    pub stolen_for_loss: u64,
+    pub lost_blocks: u64,
+    pub stolen_for_deadline: u64,
+    pub unfit_blocks: u64,
+    pub importance_mismatch: u64,
+    pub held_off: u64,
+}
+
 /// The audio thread's graph: the plan playing and the block's own state.
 pub struct GraphAudio {
     exchange: Arc<Exchange>,
@@ -1085,6 +1102,25 @@ impl Graph {
             drop(unsafe { Box::from_raw(old) });
         }
         Ok(())
+    }
+
+    /// Graph::noteCost(node, true)'s load guard half, as the audio thread keeps it (none if not here). Each node is an
+    /// instance of its own: the Rust graph shares none yet.
+    pub fn note_cost(&self, node: u32) -> Option<NoteCost> {
+        let a = &*self.hosts.get(&node)?.activity;
+        Some(NoteCost {
+            lane_limit: a.lane_limit.get(),
+            lane_took: a.lane_took.get(),
+            stolen: a.stolen.load(Relaxed),
+            stolen_for_device: a.stolen_for_device.load(Relaxed),
+            hard_chokes: a.hard_chokes.load(Relaxed),
+            stolen_for_loss: a.faded_for_loss.load(Relaxed),
+            lost_blocks: a.lost.load(Relaxed),
+            stolen_for_deadline: a.faded_for_deadline.load(Relaxed),
+            unfit_blocks: a.unfit.load(Relaxed),
+            importance_mismatch: a.importance_mismatch.load(Relaxed),
+            held_off: a.held_off.load(Relaxed),
+        })
     }
 
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
