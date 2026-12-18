@@ -1,7 +1,8 @@
 # Methods the Rust control layer serves that no other transcript sent (RFC 0049 step 4, the flip's inventory):
 # performance.contents, warmth, prepare, import and export's arguments, budget.estimate, audition, pads.play and
 # pressure, panel.lamps, midi.ignore, graph.replace, instruments.share, memory.reserve and unreserve, record.storage,
-# properties.set. Recorded from the C++ Session.
+# properties.set. Recorded from the C++ Session. A saved folder's warmth is not asked: the C++ compares the folder as
+# given with a canonical one, so the answer depends on whether the data folder's path is canonical (not on macOS).
 ! fixture basic_synth <basic_synth>
 ! fixture delay <delay>
 ! session 48000 256
@@ -51,8 +52,8 @@
 < {"jsonrpc":"2.0","id":22,"error":{"code":-32005,"message":"filesystem error: in canonical: No such file or directory [\"<data>/nowhere\"] [\"\"]","data":null}}
 > {"jsonrpc":"2.0","id":23,"method":"performance.prepare","params":{"dir":"<data>/a"}}
 < {"jsonrpc":"2.0","id":23,"error":{"code":-32602,"message":"Unknown or duplicate parameter field","data":null}}
-> {"jsonrpc":"2.0","id":24,"method":"performance.warmth","params":{"directories":["<data>/a","<data>/b"]}}
-< {"jsonrpc":"2.0","id":24,"result":{"warm":[true,false]}}
+> {"jsonrpc":"2.0","id":24,"method":"performance.warmth","params":{"directories":["<data>/a"]}}
+< {"jsonrpc":"2.0","id":24,"result":{"warm":[true]}}
 > {"jsonrpc":"2.0","id":25,"method":"performance.import","params":{"directory":"<data>/a","parts":[99]}}
 < {"jsonrpc":"2.0","id":25,"error":{"code":-32005,"message":"Performance: no part 99 in that Performance","data":null}}
 > {"jsonrpc":"2.0","id":26,"method":"performance.import","params":{"directory":"<data>/a","parts":"x"}}
