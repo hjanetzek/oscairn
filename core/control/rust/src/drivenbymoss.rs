@@ -15,11 +15,16 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use drivenbymoss::app::App;
 use drivenbymoss::backend::{Backend, BackendCall, RecordingBackend};
 
 use crate::json::{self, Value};
+
+/// The commit of drivenbymoss-rust this crate is pinned to (`Cargo.toml`'s `rev`): its recorded
+/// sessions are the ones the replay test plays (tests/drivenbymoss_replay.rs).
+pub const LIBRARY_COMMIT: &str = "418a57cb6af59c7a320e5d7d77ee96dbbeb7c1ef";
 
 /// How often an instance is ticked, in milliseconds: the library's device update rate, as the
 /// Bitwig host ticks it.
@@ -97,6 +102,8 @@ pub struct Instance {
     app: Option<App>,
     backend: Rc<RecordingBackend>,
     failed: Option<String>,
+    /// The time 0 of [`Instance::set_time`]: when the instance was made.
+    epoch: Instant,
 }
 
 impl Instance {
@@ -109,7 +116,7 @@ impl Instance {
         let config = config_dir.to_string_lossy().into_owned();
         let created = catch_unwind(AssertUnwindSafe(|| App::new_single(shared, &config, uuid, host_version)));
         match created {
-            Ok(Some(app)) => Ok(Instance { app: Some(app), backend, failed: None }),
+            Ok(Some(app)) => Ok(Instance { app: Some(app), backend, failed: None, epoch: Instant::now() }),
             Ok(None) => Err(format!("DrivenByMoss supports no controller {uuid}")),
             Err(_) => Err(format!("DrivenByMoss failed creating the controller {uuid}")),
         }
@@ -135,10 +142,34 @@ impl Instance {
         self.call("start", |app| app.start_infrastructure());
     }
 
-    /// Runs the library on the host's clock: milliseconds since the instance was made, never going
-    /// back (tests, and a host that ticks on its own clock).
+    /// Runs the library on the host's clock from now on, not on the system's: `time` since the
+    /// instance was made (tests, a replay, and a host that ticks on its own clock).
+    pub fn set_time(&mut self, time: Duration) {
+        let at = self.epoch + time;
+        self.call("set_time", |app| app.set_time(at));
+    }
+
+    /// [`Instance::set_time`] in whole milliseconds.
     pub fn set_time_ms(&mut self, time_ms: u64) {
-        self.call("set_time", |app| app.set_time_ms(time_ms));
+        self.set_time(Duration::from_millis(time_ms));
+    }
+
+    /// Sets one of the controller's settings by the library's ID (`App::settings` lists them),
+    /// as the host's settings page would.
+    pub fn set_setting(&mut self, id: i32, value: &str) {
+        self.call("set_setting", |app| app.set_setting(id, value));
+    }
+
+    /// The controller's settings kept with a document (a Performance), in the library's format.
+    pub fn set_document_settings(&mut self, settings: &str) {
+        self.call("set_formatted_document_settings", |app| app.set_formatted_document_settings(settings));
+    }
+
+    /// The commands this host handles, for a host on the binary command form (word i bit j: the
+    /// command ID 0x8000 + 64 i + j; empty: all). None: a host on the text form, whose features
+    /// come from the model's `/host/features`.
+    pub fn set_handled_commands(&mut self, words: Option<Vec<u64>>) {
+        *self.backend.handled.borrow_mut() = words;
     }
 
     /// A MIDI message from the controller's input.
