@@ -421,6 +421,24 @@ pub unsafe extern "C" fn oscairn_session_set_controller_wake(session: *mut Sessi
     })
 }
 
+/// The host's sound asset store for the session's plugins (Session's graph_.setAssets): `table` (an oscairn_clap_assets,
+/// copied) what a plugin in this process calls, `answer` what answers a worker's asset request from the table's
+/// context. Null `table`: none. The store outlives the session.
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_session_set_assets(session: *mut Session, table: *const oscairn_clap_host::oscairn_clap_assets, answer: Option<oscairn_engine_core::Answer>) {
+    guard((), None, || {
+        if let Some(answer) = answer {
+            oscairn_engine_core::set_answer(answer);
+        }
+        // SAFETY: the caller's table or null, read once.
+        let table = unsafe { table.as_ref() }.copied();
+        // SAFETY: a live session, on the control thread.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.set_assets(table);
+        }
+    })
+}
+
 /// Session::serviceControllers: the controllers' moves to the model, at once.
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_session_service_controllers(session: *mut Session) {
