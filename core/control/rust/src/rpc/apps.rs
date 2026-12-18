@@ -179,7 +179,7 @@ fn timing_json(t: &crate::session::EngineTiming) -> String {
         .iter()
         .map(|w| {
             format!(
-                r#"{{"node":{},"name":{},"roundTrip":{},"allowance":{},"late":{},"silent":{},"collect":{},"wake":{},"run":{},"busy":{},"missPanics":{},"minorFaults":{},"majorFaults":{},"cpu":{},"involuntarySwitches":{},"parts":{},"guard":{{"limit":0,"took":0,"faded":0,"fadedForTotal":0,"choked":0,"fadedForLoss":0,"lost":0,"fadedForDeadline":0,"unfit":0,"importanceMismatch":0,"heldOff":0}},"called":{},"rested":{},"events":{},"mostEvents":{},"asleep":{},"controlSilences":{}}}"#,
+                r#"{{"node":{},"name":{},"roundTrip":{},"allowance":{},"late":{},"silent":{},"collect":{},"wake":{},"run":{},"busy":{},"missPanics":{},"minorFaults":{},"majorFaults":{},"cpu":{},"involuntarySwitches":{},"parts":{},"guard":{{"limit":{},"took":{},"faded":{},"fadedForTotal":{},"choked":{},"fadedForLoss":{},"lost":{},"fadedForDeadline":{},"unfit":{},"importanceMismatch":{},"heldOff":{}}},"called":{},"rested":{},"events":{},"mostEvents":{},"asleep":{},"controlSilences":{}}}"#,
                 w.node,
                 quote(&w.name),
                 snapshot(&w.round_trip),
@@ -196,6 +196,17 @@ fn timing_json(t: &crate::session::EngineTiming) -> String {
                 snapshot(&w.cpu),
                 w.involuntary_switches,
                 texts(&w.parts),
+                encode(f64::from(w.guard.limit)),
+                encode(f64::from(w.guard.took)),
+                w.guard.faded,
+                w.guard.faded_for_total,
+                w.guard.choked,
+                w.guard.faded_for_loss,
+                w.guard.lost,
+                w.guard.faded_for_deadline,
+                w.guard.unfit,
+                w.guard.importance_mismatch,
+                w.guard.held_off,
                 w.called,
                 w.rested,
                 w.events,
