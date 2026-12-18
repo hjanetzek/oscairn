@@ -61,10 +61,11 @@ void oscairn_session_audio_block_times( OscairnSessionAudio* audio, int64_t star
 void oscairn_session_audio_set_deadline( OscairnSessionAudio* audio, int64_t at );
 /// Session::audioStarted: the device (re)started; any thread.
 void oscairn_session_audio_started( const OscairnSession* session );
-/// The controller input's MIDI handle, for the MIDI threads (Session::controllerMidi): push allocates nothing, takes no lock.
+/// The controller input's MIDI handle, for the MIDI threads (Session::controllerMidi): push allocates nothing, never waits on a lock.
 OscairnControllerMidi* oscairn_session_controller_midi( const OscairnSession* session );
 void oscairn_controller_midi_free( OscairnControllerMidi* midi );
 bool oscairn_controller_midi_push( const OscairnControllerMidi* midi, uint8_t source, const uint8_t* bytes, size_t size );
+/// Null `wake`: none, and once this returns the last one is not called again.
 void oscairn_session_set_controller_wake( OscairnSession* session, void ( *wake )( void* ), void* context );
 /// The host's sound asset store for the session's plugins: `table` an oscairn_clap_assets (clap_host.h; copied) a plugin in
 /// this process calls, `answer` what answers a worker's asset request from the table's context (plugin_host.h's
