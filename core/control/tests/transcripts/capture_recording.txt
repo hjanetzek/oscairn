@@ -4,7 +4,7 @@
 # `record` subscription topic, and app permission checks. Clients: 1 trusted, 2 play (1), 3 library (4).
 ! session 48000 256
 > {"jsonrpc":"2.0","id":1,"method":"capture.buffer","params":{}}
-< {"jsonrpc":"2.0","id":1,"result":{"seconds":0,"default":30,"max":120,"choices":[{"seconds":0,"memory":0},{"seconds":10,"memory":4890624},{"seconds":15,"memory":6810624},{"seconds":30,"memory":12570624},{"seconds":60,"memory":24090624},{"seconds":120,"memory":47130624}],"memory":{"0":0,"10":4890624,"15":6810624,"30":12570624,"60":24090624,"120":47130624}}}
+< {"jsonrpc":"2.0","id":1,"result":{"seconds":30,"default":30,"max":120,"choices":[{"seconds":0,"memory":0},{"seconds":10,"memory":4890624},{"seconds":15,"memory":6810624},{"seconds":30,"memory":12570624},{"seconds":60,"memory":24090624},{"seconds":120,"memory":47130624}],"memory":{"0":0,"10":4890624,"15":6810624,"30":12570624,"60":24090624,"120":47130624}}}
 2! restrict 1
 3! restrict 4
 > {"jsonrpc":"2.0","id":2,"method":"capture.buffer","params":[]}
