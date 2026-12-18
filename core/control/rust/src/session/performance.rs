@@ -1045,13 +1045,51 @@ fn asset_libraries() -> Result<BTreeMap<String, (String, String)>, String> {
 
 /// A part's entry (writeDocument's), its chain by node key.
 fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
-    let mut chain = Vec::new();
-    for &n in &p.chain {
-        chain.push(if n & SPLIT_MARK != 0 {
-            format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK)
-        } else {
-            quote(keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned())?)?
-        });
+    let chain_text = |entries: &[u32]| -> Result<String, String> {
+        let mut chain = Vec::new();
+        for &n in entries {
+            chain.push(if n & SPLIT_MARK != 0 {
+                format!(r#"{{"split":{}}}"#, n & !SPLIT_MARK)
+            } else {
+                quote(keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned())?)?
+            });
+        }
+        Ok(join(&chain))
+    };
+    let mut splits = Vec::new();
+    for sp in &p.splits {
+        let mut lanes = Vec::new();
+        for l in &sp.lanes {
+            let port = if sp.kind == super::SplitKind::Ports { format!(r#","port":{}"#, l.port) } else { String::new() };
+            lanes.push(format!(
+                r#"{{"chain":{},"zones":{},"level":{},"pan":{},"mute":{},"solo":{}{port}}}"#,
+                chain_text(&l.chain)?,
+                zones_text(&l.zones)?,
+                numeric(l.level)?,
+                numeric(l.pan)?,
+                l.mute,
+                l.solo
+            ));
+        }
+        let key = |n: u32| -> Result<String, String> {
+            if n == 0 {
+                Ok("null".to_owned())
+            } else {
+                quote(keys.get(&n).ok_or_else(|| "map::at:  key not found".to_owned())?)
+            }
+        };
+        splits.push(format!(
+            r#"{{"id":{},"kind":"{}","splitter":{},"joiner":{},"lanes":{}}}"#,
+            sp.id,
+            sp.kind.name(),
+            key(sp.splitter)?,
+            key(sp.joiner)?,
+            join(&lanes)
+        ));
+    }
+    let mut sends = Vec::new();
+    for s in &p.sends {
+        sends.push(format!(r#"{{"bus":{},"level":{}}}"#, s.bus, numeric(s.level)?));
     }
     let i = &p.input;
     let kind = match i.kind {
@@ -1071,9 +1109,8 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
             name(&super::DEVICE_MATCHES, r.matching)
         ));
     }
-    // shortcut: no splits, buses, sends, MIDI out or Sounds yet: written as the C++ writes them unset.
     Ok(format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":[],"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":0,"sends":[],"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
         p.id,
         quote(&p.name)?,
         i.port,
@@ -1083,12 +1120,15 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         i.reserve,
         i.priority,
         super::pedals_json(i.pedals, i.functions),
-        join(&chain),
+        chain_text(&p.chain)?,
+        join(&splits),
         p.output,
         numeric(p.level)?,
         numeric(p.pan)?,
         p.mute,
         p.solo,
+        p.bus,
+        join(&sends),
         p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text)
     ))
 }

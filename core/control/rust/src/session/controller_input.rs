@@ -1993,7 +1993,7 @@ mod tests {
         let (mut left, mut right) = (vec![0f32; 256], vec![0f32; 256]);
         let node = session.add("synth", &synth, "")?;
         let part = session.add_part("Keys", PartInput::default(), None)?;
-        session.insert_into_part(part, 0, node, 0)?;
+        session.insert_into_part(part, 0, node, Default::default())?;
         session.commit()?;
         let midi = GroupMidi { device: "smk".into(), numbers: vec![21], ..GroupMidi::default() };
         let knobs = ControlGroup { kind: "knobs".into(), count: 1, midi, ..ControlGroup::default() };

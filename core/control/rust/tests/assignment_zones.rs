@@ -30,7 +30,7 @@ fn a_sound_s_assignment_turns_its_function_off_in_the_part() -> Result<(), Strin
     let mut session = Session::new(48000.0, 64)?;
     let node = session.add("synth", &path, "")?;
     let part = session.add_part("", PartInput::default(), None)?;
-    session.insert_into_part(part, 0, node, 0)?;
+    session.insert_into_part(part, 0, node, Default::default())?;
     session.set_controllers(vec![group("wheels", &["pitchBend", "modulation"]), group("footswitches", &["sustain"])], Vec::new())?;
     assert_eq!(receive(&session, node), [], "every controller passes: no zone");
     let level = Assignment { kind: AssignmentKind::Parameter, node, param: 2, id: 0 };
