@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 
@@ -34,11 +35,12 @@ namespace
     void getSet(const char* synth)
     {
         Session s(48000, 256);
+        check(s.captureBuffer() == 30, "a fresh session's capture buffer is the default 30 seconds");
         playable(s, synth);
         JsonRpc rpc(s);
         auto call = [&](const std::string& body) { return rpc.dispatch(R"({"jsonrpc":"2.0","id":1,)" + body + "}").value_or(""); };
         const auto got = call(R"("method":"capture.buffer","params":{})");
-        check(got.find(R"("seconds":30)") != std::string::npos, "the answer starts at the default 30: " + got);
+        check(got.find(R"("result":{"seconds":30,"default":30)") != std::string::npos, "the answer's seconds starts at the default 30: " + got);
         check(got.find(R"("default":30)") != std::string::npos && got.find(R"("max":120)") != std::string::npos, "the answer names the default and maximum");
         check(got.find(R"({"seconds":0,"memory":0})") != std::string::npos, "Off costs no memory");
         // Each choice carries what its rings cost at this sample rate.
@@ -116,6 +118,34 @@ namespace
         check(big.find(R"("code":-32007)") != std::string::npos && big.find(R"("reason":"memory")") != std::string::npos, "a buffer past the budget is -32007 memory: " + big);
         check(call(R"("method":"record.get")").find(R"("retro":{"seconds":10})") != std::string::npos, "the buffer that fits is kept");
     }
+    // Missing and malformed files, and parsed values outside the choices, keep the default.
+    void savedFallback()
+    {
+        const auto home = fs::temp_directory_path() / ("oscairn-capture-test-" + std::to_string(getpid()));
+        fs::remove_all(home);
+        setenv("OSCAIRN_DATA_HOME", home.c_str(), 1);
+        fs::create_directories(home);
+        for(const char* text : {"", "not a number\n"})
+        {
+            std::ofstream(home / "capture-buffer") << text;
+            for(const double rate : {44100., 48000., 96000.})
+            {
+                Session s(rate, 256);
+                check(s.captureBuffer() == 30, "an unreadable saved choice keeps the default 30 seconds");
+            }
+        }
+        std::ofstream(home / "capture-buffer") << "7\n";
+        Session invalid(48000, 256);
+        check(invalid.captureBuffer() == 30, "a saved value outside the choices keeps the default 30 seconds");
+        for(const double choice : {0., 10., 15., 30., 60., 120.})
+        {
+            std::ofstream(home / "capture-buffer") << choice << '\n';
+            Session s(48000, 256);
+            check(s.captureBuffer() == choice, "a saved allowed choice is applied");
+        }
+        fs::remove_all(home);
+    }
+
 }
 
 int main(int argc, char** argv)
@@ -128,6 +158,7 @@ int main(int argc, char** argv)
     {
         getSet(argv[1]);
         persisted(argv[1]);
+        savedFallback();
         offRefuses(argv[1]);
         policyDefaults(argv[1]);
         fitRefuses(argv[1]);
