@@ -382,6 +382,17 @@ pub enum Kind {
     SwitchOff,
 }
 
+/// The kind's name in the unknown log line (panel_reader.cpp's `kindName`).
+pub fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Encoder => "encoder",
+        Kind::Analog => "analog",
+        Kind::SwitchOn => "switchOn",
+        Kind::SwitchOff => "switchOff",
+        Kind::Unknown => "unknown",
+    }
+}
+
 /// One part of a field (panel_reader.h's `PanelMap::Part`): `bits` of a byte from bit `shift` up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Part {
@@ -1298,6 +1309,9 @@ pub use link_reader::{LinkReader, LinkReaderStats};
 
 mod panel_stream;
 pub use panel_stream::{PanelStream, StreamStats};
+
+mod panel_reader;
+pub use panel_reader::{connect_panel_holder, hold_panel, processes_holding, PanelDevice, PanelReader, PANEL_HOLDER_SOCKET};
 
 // The gpio keys' reader (InputKeys.h's `InputKeys`), ported from devices/roland-fantom0/src/
 // InputKeys.cpp. The C++ stays in the engine (DeviceReaders.cpp calls it); tests/input_keys.rs feeds
