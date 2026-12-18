@@ -95,7 +95,7 @@ pub unsafe extern "C" fn oscairn_session_new(
                 outputs.push(Port { id: 0, channels: 2 });
             }
             let mut session = Session::with_layout(rate, frames, ports(inputs, input_count), outputs)?;
-            let mut policy = session.placement_policy().clone();
+            let mut policy = session.placement_policy();
             if let Some(w) = text(worker).filter(|w| !w.is_empty()) {
                 policy.worker = w.to_owned();
             }
@@ -332,6 +332,41 @@ pub unsafe extern "C" fn oscairn_session_audio_panic_input(audio: *mut SessionAu
         // SAFETY: a live audio side, on the audio thread alone.
         if let Some(audio) = unsafe { audio.as_mut() } {
             audio.panic_input();
+        }
+    })
+}
+
+/// Session::blockTimes (audio thread): the device callback's start and end and its period, steady_clock nanoseconds,
+/// for engine.timing.
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_session_audio_block_times(audio: *mut SessionAudio, start: i64, end: i64, period: i64) {
+    guard((), None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        if let Some(audio) = unsafe { audio.as_mut() } {
+            audio.block_times(start, end, period);
+        }
+    })
+}
+
+/// realtime.h's callbackDeadline for the blocks the next process calls render (audio thread): steady_clock nanoseconds,
+/// 0 none. No wait on a plugin worker goes past it.
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_session_audio_set_deadline(audio: *mut SessionAudio, at: i64) {
+    guard((), None, || {
+        // SAFETY: a live audio side, on the audio thread alone.
+        if let Some(audio) = unsafe { audio.as_mut() } {
+            audio.set_callback_deadline(at);
+        }
+    })
+}
+
+/// Session::audioStarted: the device (re)started; engine.timing's callback blocks count as startup again. Any thread.
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_session_audio_started(session: *const Session) {
+    guard((), None, || {
+        // SAFETY: a live session; audio_started touches only atomics.
+        if let Some(session) = unsafe { session.as_ref() } {
+            session.audio_started();
         }
     })
 }

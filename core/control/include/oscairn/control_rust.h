@@ -55,6 +55,12 @@ bool oscairn_session_audio_process_with( OscairnSessionAudio* audio, const float
 /// The last block's MIDI for hardware outputs, in time order (Session::midiOutput); audio thread.
 size_t oscairn_session_audio_midi_output( const OscairnSessionAudio* audio, const OscairnMidi** messages );
 void oscairn_session_audio_panic_input( OscairnSessionAudio* audio );
+/// engine.timing's callback times (Session::blockTimes): its start and end and its period, steady_clock nanoseconds; audio thread.
+void oscairn_session_audio_block_times( OscairnSessionAudio* audio, int64_t start, int64_t end, int64_t period );
+/// realtime.h's callbackDeadline for the next process calls (steady_clock nanoseconds, 0 none); audio thread.
+void oscairn_session_audio_set_deadline( OscairnSessionAudio* audio, int64_t at );
+/// Session::audioStarted: the device (re)started; any thread.
+void oscairn_session_audio_started( const OscairnSession* session );
 /// The controller input's MIDI handle, for the MIDI threads (Session::controllerMidi): push allocates nothing, takes no lock.
 OscairnControllerMidi* oscairn_session_controller_midi( const OscairnSession* session );
 void oscairn_controller_midi_free( OscairnControllerMidi* midi );

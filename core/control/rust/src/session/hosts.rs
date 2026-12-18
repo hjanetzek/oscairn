@@ -107,19 +107,14 @@ impl<F: FnMut(&[Lamp]) -> Result<Lamps, String> + Send> LampHost for F {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Hosts {
     pub audio: Option<Box<dyn AudioHost>>,
     pub controller: Option<Box<dyn ControllerHost>>,
     pub lamp: Option<Box<dyn LampHost>>,
     pub bundled_plugins: Vec<PathBuf>,
-    pub placement: PlacementPolicy,
 }
 
-impl Default for Hosts {
-    fn default() -> Self {
-        Self { audio: None, controller: None, lamp: None, bundled_plugins: Vec::new(), placement: PlacementPolicy::from_env() }
-    }
-}
 
 /// Finds a bundled plugin binary matching `format` and `id` under `roots` (`bundledPlugin` in `performance.cpp`).
 pub(in crate::session) fn bundled_plugin_in(roots: &[PathBuf], format: &str, id: &str) -> Option<PathBuf> {
@@ -246,13 +241,13 @@ impl Session {
         }
     }
 
-    /// Current worker placement policy (`placementPolicy()`).
-    pub fn placement_policy(&self) -> &PlacementPolicy {
-        &self.hosts.placement
+    /// The process's worker placement policy (`placementPolicy()`), every load's: the graph's, a pool's further instances'.
+    pub fn placement_policy(&self) -> PlacementPolicy {
+        oscairn_engine_core::placement_policy()
     }
 
-    /// Updates the worker placement policy (`setPlacementPolicy()`).
+    /// Updates the process's worker placement policy (`setPlacementPolicy()`).
     pub fn set_placement_policy(&mut self, policy: PlacementPolicy) {
-        self.hosts.placement = policy;
+        oscairn_engine_core::set_placement_policy(policy);
     }
 }

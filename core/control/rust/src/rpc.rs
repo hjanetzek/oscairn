@@ -2505,13 +2505,33 @@ fn session_status_json(session: &Session) -> String {
         format!("[{}]", items.join(","))
     };
     let notices: Vec<String> = s.notices.iter().map(|n| json::quote(n)).collect();
+    let failures: Vec<String> =
+        s.failures.iter().map(|f| format!(r#"{{"node":{},"name":{},"reason":{}}}"#, f.node, json::quote(&f.name), json::quote(&f.reason))).collect();
+    let workers: Vec<String> = s
+        .workers
+        .iter()
+        .map(|w| {
+            format!(
+                r#"{{"node":{},"name":{},"cpu":{},"memory":{},"block":{},"blockMax":{},"allowance":{},"late":{},"silent":{}}}"#,
+                w.node,
+                json::quote(&w.name),
+                encode(w.cpu),
+                w.memory,
+                encode(w.block),
+                encode(w.block_max),
+                encode(w.allowance),
+                w.late,
+                w.silent
+            )
+        })
+        .collect();
     let held: Vec<String> = s
         .held_notes
         .iter()
         .map(|(source, keys)| format!(r#"{{"source":{source},"keys":[{}]}}"#, keys.iter().map(u8::to_string).collect::<Vec<_>>().join(",")))
         .collect();
     format!(
-        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[],"notices":[{}],"workers":[],"heldNotes":[{}]}}"#,
+        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
         s.audio_ready,
         json::quote(&s.audio_device),
         endpoints(&s.midi_inputs),
@@ -2530,7 +2550,9 @@ fn session_status_json(session: &Session) -> String {
         json::quote(&s.refusal),
         s.graph_event_drops,
         s.midi_event_drops,
+        failures.join(","),
         notices.join(","),
+        workers.join(","),
         held.join(","),
     )
 }

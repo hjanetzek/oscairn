@@ -5,11 +5,13 @@
 // step 4). Threads as Session's: process, midiOutput, panicInput and blockTimes the audio thread's; controllerMidi any
 // thread's but that; controllerControl a panel thread's (queued here for the control thread, which the Rust Session's
 // controller input is); the rest the control thread's.
-// shortcut: no engine.timing (blockTimes and audioStarted record nothing), no profile session setup (budget, memory
-// classes, repositories, capture policy), no preinstalled packages and no Mackie surfaces; each comes with its slice.
+// shortcut: no profile session setup (budget, memory classes, repositories, capture policy), no preinstalled packages
+// and no Mackie surfaces; each comes with its slice.
 #include "oscairn/control_rust.h"
+#include "oscairn/realtime.h"
 #include "oscairn/session.h"
 
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -60,6 +62,10 @@ namespace oscairn::host
         bool process( const float* const* inputs, uint32_t ni, float* const* outputs, uint32_t no, uint32_t frames, std::span<const kick::clap::Event> events,
                       std::span<const Session::MidiClockEvent> clocks, std::span<const uint8_t> sources ) noexcept
         {
+            // RFC 0045: no wait on a worker past the callback's deadline (realtime.h), as AudioEngine sets it.
+            const auto deadline = worker::callbackDeadline;
+            oscairn_session_audio_set_deadline( audio_, deadline == std::chrono::steady_clock::time_point{} ? 0
+                                                                                                            : int64_t( std::chrono::duration_cast<std::chrono::nanoseconds>( deadline.time_since_epoch() ).count() ) );
             return oscairn_session_audio_process_with( audio_, inputs, ni, outputs, no, frames, events.data(), uint32_t( events.size() ), sources.empty() ? nullptr : sources.data(),
                                                        reinterpret_cast<const OscairnClock*>( clocks.data() ), uint32_t( clocks.size() ) );
         }
@@ -70,8 +76,8 @@ namespace oscairn::host
             return { reinterpret_cast<const Graph::MidiMessage*>( messages ), n };
         }
         void panicInput() noexcept { oscairn_session_audio_panic_input( audio_ ); }
-        void blockTimes( int64_t, int64_t, int64_t ) noexcept {} // shortcut: engine.timing (above)
-        void audioStarted() noexcept {}
+        void blockTimes( int64_t start, int64_t end, int64_t period ) noexcept { oscairn_session_audio_block_times( audio_, start, end, period ); }
+        void audioStarted() noexcept { oscairn_session_audio_started( session_ ); }
 
         // MIDI threads
         void controllerMidi( uint8_t source, const uint8_t* bytes, size_t size ) noexcept { oscairn_controller_midi_push( midi_, source, bytes, size ); }

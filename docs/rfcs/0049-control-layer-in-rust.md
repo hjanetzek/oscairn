@@ -32,11 +32,11 @@ Checked when built and tested; the sections below say how.
   - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
   - `process()` and `service()`: no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger. (Audio
     inputs, external events, MIDI clock in and out, MIDI outputs and the held-key ledger came with slice 2.)
-  - Plugins in workers: the Rust graph loads every plugin in the engine's process (`pool::Host` has no worker variant),
-    whatever the placement policy, so no worker is timed, restarted or given up; `engine-timing` and
-    `engine-worker-given-up` fail on rust for that, and for `engine.timing` (slice 8) and `session.status` `failures`.
-  - The engine host on rust (slice 2): no `engine.timing` callback times, no session setup from a device profile
-    (budget, memory classes, repositories, capture policy), no preinstalled packages, no Mackie surfaces.
+  - Plugins in workers came with slice 2b. Still without: answers to a worker's asset requests (the Rust `Session` gives
+    plugins no asset resolver yet), `engine.timing`'s load guard figures (the Rust graph keeps no note costs) and its
+    last open's times, and an instance kept warm's idle time.
+  - The engine host on rust (slice 2): no session setup from a device profile (budget, memory classes, repositories,
+    capture policy), no preinstalled packages, no Mackie surfaces.
   - Tests: about 140 ctest entries still drive only the C++ `Session`.
 
   Slices left, one PR each, each with its transcripts 0-diff:
@@ -47,6 +47,12 @@ Checked when built and tested; the sections below say how.
      Done (#23): the Rust `SessionAudio::process_with`, `tests/transcripts/process_io.txt` 0-diff against the C++, and
      `AudioEngine` built on the Rust `Session` (`hosts/engine/RustSession.h`) for the device, MIDI, keyboard, panel and
      lamps, with `engine-midi-rust`.
+  2b. Plugins in worker processes, as the C++ `Session` runs them: the placement policy (per plugin, `chain` groups,
+     the pool's hosts, own hosts) and each document's placement groups at its loads, workers started ahead of an open,
+     the load guard, restarts and a worker given up (`session.status` `failures` and `workers`, and an open that reads
+     again when a worker failed during it), and `engine.timing` with the callback's and each worker's times.
+     Done (#23): `plugin::Plugin` (an instance here or a `WorkerPlugin`, the Rust worker host's face), the graph's
+     worker calls (start and finish, groups, rest, deadlines), and `engine-timing` and `engine-worker-given-up` on rust.
   3. Parts and lanes: the nine `parts.*` mix, input and lane methods, `parts.meters` and `wires.meters`.
   4. Wires: `wires.connect`, `disconnect`, `mix` and `zones`, and splits, sends and static faders in scenes,
      controls, controller input and undo.
@@ -54,7 +60,7 @@ Checked when built and tested; the sections below say how.
      versions.
   6. `performance.import` whole: splits, buses, sends, MIDI out, Sounds, LV2, shared engines, audio inputs.
   7. Shared instances (`instruments.share`, `OSCAIRN_SHARING`) and the memory-pressure trigger.
-  8. `LocalServer`: the per-app rate limit, the load window wired into loads, `engine.timing`, and socket
+  8. `LocalServer`: the per-app rate limit, the load window wired into loads, `engine.timing`'s load guard figures and last open, and socket
      transcripts for `apps.*` and `engine.*`.
   9. The C++-only tests moved onto transcripts or the harness.
   10. The DAW plugin core in Rust, the FANTOM timing gate, and the flip.
