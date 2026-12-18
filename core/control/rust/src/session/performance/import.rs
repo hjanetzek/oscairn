@@ -2,10 +2,10 @@
 //! Inspecting and importing parts and scenes from another Performance
 //! (`performanceContents` and `importPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: importing a part with splits, a bus, sends, MIDI out or `from` (`PartSource`) is
-//! refused via `unheld(...)`, though `load.rs` now reads splits, buses and sends; port them here
-//! from `importPerformance` before the flip. Transitive bus/send closure is still computed
-//! on the JSON before that check so error ordering stays close to C++.
+//! shortcut: importing a part with MIDI out or `from` (`PartSource`) is refused via `unheld(...)`,
+//! though `load.rs` now reads splits, buses and sends; port those here from `importPerformance` before
+//! the flip. Transitive bus/send closure is still computed on the JSON before that check so error
+//! ordering stays close to C++.
 
 use super::load::{
     array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, number, parameter_refs,
@@ -13,9 +13,10 @@ use super::load::{
     MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
 use super::super::controls::control_paths;
+use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
 use super::super::{
-    InputKind, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT,
-    GRAPH_OUTPUT,
+    InputKind, Lane, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Send, Session, Split, SplitKind, TargetKind, Wire, WireKind, WireMix,
+    WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK,
 };
 use super::{bad, lv2_path, validate_tree, LockEntry};
 use crate::json::{self, Value};
@@ -563,6 +564,25 @@ impl Session {
         }
 
         let empty_midi_out = json::parse(br#"{"devices":[],"channel":0}"#);
+        let parse_chain = |list: &Value| -> Result<Vec<u32>, String> {
+            let mut out = Vec::new();
+            for n in array(list, 256)? {
+                if matches!(n, Value::Object(_)) {
+                    fields(n, &["split"])?;
+                    let split = integer(field(n, "split")?, u32::MAX)?;
+                    if split == 0 || split >= SPLIT_MARK {
+                        return Err(bad("invalid split entry"));
+                    }
+                    out.push(SPLIT_MARK | split);
+                } else {
+                    out.push(node_of(n)?);
+                }
+            }
+            Ok(out)
+        };
+        let node_or_zero = |v: &Value| -> Result<u32, String> {
+            if matches!(v, Value::Null) { Ok(0) } else { node_of(v) }
+        };
         let mut parts = Vec::new();
         for p in part_list {
             let file_id = integer(field(p, "id")?, u32::MAX)?;
@@ -570,10 +590,8 @@ impl Session {
                 continue;
             }
             fields(p, &["id", "name", "input", "chain", "splits", "output", "bus", "sends", "level", "pan", "mute", "solo", "midiOut", "key", "from"])?;
-            for (section, what) in [("splits", "a split"), ("bus", "a bus"), ("sends", "a send"), ("from", "a part's Sound")] {
-                if !empty(p.member(section)) {
-                    return Err(unheld(what));
-                }
+            if !empty(p.member("from")) {
+                return Err(unheld("a part's Sound"));
             }
             if empty_midi_out.as_ref() != p.member("midiOut") {
                 return Err(unheld("a part's MIDI out"));
@@ -590,12 +608,70 @@ impl Session {
                     output = first_out;
                 }
             }
-            let mut chain = Vec::new();
-            for n in array(field(p, "chain")?, 256)? {
-                if matches!(n, Value::Object(_)) {
-                    return Err(unheld("a split"));
+            let chain = parse_chain(field(p, "chain")?)?;
+            let mut splits = Vec::new();
+            for sp in array(field(p, "splits")?, 256)? {
+                fields(sp, &["id", "kind", "splitter", "joiner", "lanes"])?;
+                let id = integer(field(sp, "id")?, u32::MAX)?;
+                let kind_name = text(Some(field(sp, "kind")?))?;
+                let kind = SplitKind::named(kind_name).ok_or_else(|| bad("invalid split kind"))?;
+                let splitter = node_or_zero(field(sp, "splitter")?)?;
+                let joiner = node_or_zero(field(sp, "joiner")?)?;
+                let mut lanes = Vec::new();
+                for l in array(field(sp, "lanes")?, 16)? {
+                    fields(l, &["chain", "zones", "level", "pan", "mute", "solo", "port"])?;
+                    let has_port = l.member("port").is_some();
+                    if has_port != (kind == SplitKind::Ports) {
+                        return Err(bad("a ports split's lanes, and only they, name a port"));
+                    }
+                    let port = if has_port { integer(field(l, "port")?, u32::MAX)? } else { 0 };
+                    let level = number(field(l, "level")?)?;
+                    let pan = number(field(l, "pan")?)?;
+                    if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
+                        return Err(bad("invalid lane level or pan"));
+                    }
+                    lanes.push(Lane {
+                        chain: parse_chain(field(l, "chain")?)?,
+                        zones: zones_from(field(l, "zones")?)?,
+                        port,
+                        level,
+                        pan,
+                        mute: boolean(field(l, "mute")?)?,
+                        solo: boolean(field(l, "solo")?)?,
+                    });
                 }
-                chain.push(node_of(n)?);
+                if kind == SplitKind::Ports {
+                    if splitter == 0 {
+                        return Err(bad("a split is missing its nodes"));
+                    }
+                    let outputs = self
+                        .graph
+                        .node(splitter)
+                        .map(|n| n.host.ports(false, |ports| ports.iter().map(|p| p.id).collect::<Vec<_>>()))
+                        .unwrap_or_default();
+                    let mut used = BTreeSet::new();
+                    for lane in &lanes {
+                        if !used.insert(lane.port) || !outputs.contains(&lane.port) {
+                            return Err(bad("a ports split's lane on an unknown or repeated port"));
+                        }
+                    }
+                }
+                splits.push(Split { id, kind, splitter, joiner, lanes });
+            }
+            let bus = integer(field(p, "bus")?, u32::MAX)?;
+            let bus = if bus == 0 { 0 } else { *part_ids.get(&bus).ok_or_else(|| bad("a reference to something not in that Performance"))? };
+            let mut sends = Vec::new();
+            for s in array(field(p, "sends")?, 256)? {
+                fields(s, &["bus", "level"])?;
+                let bus = integer(field(s, "bus")?, u32::MAX)?;
+                let send = Send {
+                    bus: *part_ids.get(&bus).ok_or_else(|| bad("a reference to something not in that Performance"))?,
+                    level: number(field(s, "level")?)?,
+                };
+                if send.level < 0.0 {
+                    return Err(bad("invalid send level"));
+                }
+                sends.push(send);
             }
             let level = number(field(p, "level")?)?;
             let pan = number(field(p, "pan")?)?;
@@ -612,16 +688,22 @@ impl Session {
                 name,
                 input,
                 chain,
-                splits: Vec::new(),
+                splits,
                 output,
-                bus: 0,
+                bus,
                 level,
                 pan,
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
-                sends: Vec::new(),
+                sends,
                 key,
             });
+        }
+        if bus_ways(&parts) > BUS_VISITS {
+            return Err(bad("a bus reaches other buses by more than 256 ways"));
+        }
+        if split_paths(&parts, &self.disabled, &self.off_modes) > SPLIT_VISITS {
+            return Err(bad("a part's splits make more than 4096 paths"));
         }
 
         let mut users = Vec::new();
