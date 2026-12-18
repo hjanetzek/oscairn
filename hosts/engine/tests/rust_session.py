@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The engine built with OSCAIRN_CONTROL=rust (RFC 0049 step 4) runs the Rust Session: oscairn-engine on the null device in
 fresh data and home folders saves its startup Performance, loads it, and plays a note into a take; the take's Main.wav holds
-the note and Notes.mid its events.
+the note and Notes.mid its events, and engine.timing the synth's worker's load guard.
 
     rust_session.py ENGINE
 """
@@ -68,6 +68,9 @@ with tempfile.TemporaryDirectory() as home:
         take = rpc(path, 'record.start')['take']
         rpc(path, 'notes.send', {'on': True, 'key': 60, 'velocity': 1.0})
         time.sleep(0.5)
+        # The load guard on the synth's worker's lane, as engine.timing reads the graph's note costs (worker_timing.cpp's check).
+        guard = [w['guard'] for w in rpc(path, 'engine.timing')['workers'] if w['name'] == 'synth']
+        assert guard and guard[0]['limit'] > 0 and guard[0]['took'] > 0, guard
         rpc(path, 'notes.send', {'on': False, 'key': 60})
         time.sleep(0.2)
         rpc(path, 'record.stop', {'take': take})
