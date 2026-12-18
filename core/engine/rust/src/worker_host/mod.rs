@@ -50,6 +50,100 @@ macro_rules! record {
 }
 pub(crate) use record;
 
+/// Where a CLAP plugin runs (`plugin_host.h`'s `Placement`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlacementMode {
+    Engine,
+    #[default]
+    Worker,
+}
+
+/// Worker placement policy (`plugin_host.h`'s `PlacementPolicy`, RFC 0010 / RFC 0045).
+/// When `worker` is empty, every plugin stays in the engine process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementPolicy {
+    pub worker: String,
+    pub standard: PlacementMode,
+    pub plugins: BTreeMap<String, PlacementMode>,
+    pub memory_limit: u64,
+    pub scan: String,
+    pub hosts: u32,
+    pub chain: bool,
+    pub own_host: std::collections::BTreeSet<String>,
+}
+
+impl Default for PlacementPolicy {
+    fn default() -> Self {
+        Self {
+            worker: String::new(),
+            standard: PlacementMode::Worker,
+            plugins: BTreeMap::new(),
+            memory_limit: 4u64 << 30,
+            scan: String::new(),
+            hosts: 0,
+            chain: false,
+            own_host: std::collections::BTreeSet::new(),
+        }
+    }
+}
+
+impl PlacementPolicy {
+    /// Reads the same defaults as C++ `placementPolicy()` (`OSCAIRN_PLUGIN_WORKER`, `OSCAIRN_WORKER_MEMORY_MB`,
+    /// `OSCAIRN_PLUGIN_SCAN`, `OSCAIRN_PLUGIN_HOSTS`, `OSCAIRN_OWN_HOST`, `OSCAIRN_WORKERS`).
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(v) = std::env::var("OSCAIRN_PLUGIN_WORKER") {
+            p.worker = v;
+        }
+        if let Ok(v) = std::env::var("OSCAIRN_WORKER_MEMORY_MB") {
+            // plugin_host.cpp's: digits only, else a note and the limit kept.
+            match v.parse::<u64>() {
+                Ok(mb) if v.starts_with(|c: char| c.is_ascii_digit()) => p.memory_limit = mb << 20,
+                _ => eprintln!("oscairn: OSCAIRN_WORKER_MEMORY_MB={v} is not a whole number of megabytes, ignored (the limit stays {})", p.memory_limit >> 20),
+            }
+        }
+        if let Ok(v) = std::env::var("OSCAIRN_PLUGIN_SCAN") {
+            p.scan = v;
+        }
+        if let Some(n) = std::env::var("OSCAIRN_PLUGIN_HOSTS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n <= 64) {
+            p.hosts = n;
+        }
+        match std::env::var("OSCAIRN_WORKERS").as_deref() {
+            Ok("") | Err(_) => {}
+            Ok("plugin") => p.hosts = 0,
+            Ok("chain") => {
+                p.hosts = 0;
+                p.chain = true;
+            }
+            Ok("pool") => {
+                if p.hosts == 0 {
+                    p.hosts = 3;
+                }
+            }
+            Ok(other) => eprintln!("oscairn: OSCAIRN_WORKERS={other} is not plugin, chain or pool, ignored"),
+        }
+        if let Ok(v) = std::env::var("OSCAIRN_OWN_HOST") {
+            for entry in v.split(',').filter(|s| !s.is_empty()) {
+                p.own_host.insert(entry.to_owned());
+            }
+        }
+        p
+    }
+
+    /// Whether a CLAP plugin with `plugin_id` is placed in a worker under this policy.
+    pub fn uses_worker(&self, format: &str, plugin_id: &str) -> bool {
+        if format != "clap" || self.worker.is_empty() {
+            return false;
+        }
+        self.plugins.get(plugin_id).copied().unwrap_or(self.standard) == PlacementMode::Worker
+    }
+
+    /// Whether `plugin_id` matches an entry (exact ID or `"prefix.*"`) in `own_host`.
+    pub fn is_own_host(&self, plugin_id: &str) -> bool {
+        self.own_host.iter().any(|pat| pat.strip_suffix('*').map_or_else(|| pat == plugin_id, |prefix| plugin_id.starts_with(prefix)))
+    }
+}
+
 /// A failure, as the C++ threw it: std::invalid_argument, or std::runtime_error.
 #[derive(Debug, Clone)]
 pub enum Error {

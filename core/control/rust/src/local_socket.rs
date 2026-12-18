@@ -1,29 +1,944 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! JSON-RPC over the local transport (core/control/src/local_socket.cpp): `LocalServer`, which answers each connection
-//! through a `JsonRpc` of its own on the control thread, and `LocalClient`.
-//! Not yet here, landing with the Session state they reach: the apps relay (apps.connect handing a connection over,
-//! apps.request, answer and pong, pings, apps.status, app memory let go when its connections close), the load window (a
-//! helper thread answering the other clients while a request runs long, -32009 busy refusals, engine.busy), and
-//! `released()` (engine.attach and engine.release).
+//! through a `JsonRpc` of its own on the control thread, and `LocalClient`. Includes the apps relay (`apps.connect`
+//! handing a connection over via `SCM_RIGHTS` on Unix, `apps.request`/`answer`/`pong`, pings, `apps.status`, and freeing
+//! app memory after disconnect), the load window (`load_window`, helper thread, `-32009` busy refusals, `engine.busy`),
+//! and `released()` (`engine.attach` and `engine.release`).
+//!
+//! shortcut: per-app token-bucket rate limiting (`overBudget`, `-32010`, `yieldAppCostlyUntil`) is not ported yet.
 
 use crate::json::{self, Value};
 use crate::local_transport::{self as local, ListenError, PollFd, Stream, UnixListener, UnixStream, POLLIN, POLLOUT};
-use crate::rpc::{MAX_DEPTH, MAX_MESSAGE_BYTES};
+use crate::rpc::{AppRelay, MAX_DEPTH, MAX_MESSAGE_BYTES};
 use crate::{sys, JsonRpc, Session};
-use std::collections::{BTreeSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_CLIENTS: usize = 8;
+pub const MAX_APP_CLIENTS: usize = 16; // apps' connections (RFC 0022), counted apart
+pub const MAX_CONNECTIONS_PER_APP: usize = 4; // of those, one app's
+pub const MAX_REQUESTS_PER_APP: usize = 16; // an app's apps.request waiting for an answer
 pub const MAX_QUEUED_BYTES: usize = local::MAX_QUEUED_BYTES;
 pub const MAX_REQUESTS_PER_TICK: usize = 16; // per client
 
+const TAKEOVER: Duration = Duration::from_millis(25);
+const HEARTBEAT_INTERVAL_NS: u64 = 1_000_000_000;
+const APP_GRACE_NS: u64 = 3_000_000_000;
+#[cfg(unix)]
+const KEPT_FD_GRACE_NS: u64 = 5_000_000_000;
+const SAVE_WAIT: Duration = Duration::from_millis(2000);
+const CLOSE_WAIT: Duration = Duration::from_millis(3000);
+const KILL_WAIT: Duration = Duration::from_millis(2000);
+
+const CONTROL_FREE: &[&str] = &["session.hello", "apps.connect", "apps.request", "apps.answer", "apps.pong"];
+const DURING_LOAD: &[&str] = &["session.status", "parts.meters", "wires.meters", "notes.send", "notes.panic", "subscribe", "unsubscribe"];
+
+struct Relayed {
+    end: u64,
+    app: String,
+    bytes: usize,
+}
+
 struct Peer {
+    id: u64,
     stream: Stream,
-    rpc: JsonRpc,
+    /// Temporarily `None` while this peer's request is running on the control thread with `state` unlocked.
+    rpc: Option<JsonRpc>,
+    app: String,
+    main: bool,
+    host: u64,
+    pings: u32,
+    answered: u32,
+    silent_since: u64,
+    notices: Vec<(String, String)>, // (JSON line, source app or empty)
+    relayed: VecDeque<Relayed>,
+    /// A copy of the other end handed to `apps.connect`, held until this connection speaks or 5 s pass.
+    #[cfg(unix)]
+    kept: Option<UnixStream>,
+    #[cfg(unix)]
+    kept_since: u64,
+    spoke: bool,
+    held: bool,
+}
+
+impl Peer {
+    fn new(id: u64, stream: Stream) -> Self {
+        Peer {
+            id,
+            stream,
+            rpc: Some(JsonRpc::new()),
+            app: String::new(),
+            main: false,
+            host: 0,
+            pings: 0,
+            answered: 0,
+            silent_since: 0,
+            notices: Vec::new(),
+            relayed: VecDeque::new(),
+            #[cfg(unix)]
+            kept: None,
+            #[cfg(unix)]
+            kept_since: 0,
+            spoke: false,
+            held: false,
+        }
+    }
+
+    fn notice(&mut self, method: &str, params: &str, from: &str) {
+        let line = format!(r#"{{"jsonrpc":"2.0","method":{},"params":{params}}}"#, json::quote(method));
+        self.notices.push((line, from.to_owned()));
+    }
+
+    fn queue_notices(&mut self) -> io::Result<()> {
+        if !self.stream.eof {
+            for (line, from) in &self.notices {
+                self.stream.queue(line.as_bytes())?;
+                if !from.is_empty() {
+                    self.relayed.push_back(Relayed { end: self.stream.total, app: from.clone(), bytes: line.len() + 1 });
+                }
+            }
+        }
+        self.notices.clear();
+        Ok(())
+    }
+
+    fn relayed_for(&mut self, app: &str) -> usize {
+        let pending = (self.stream.output.len() - self.stream.sent) as u64;
+        let written = self.stream.total.saturating_sub(pending);
+        while self.relayed.front().is_some_and(|r| r.end <= written) {
+            let _ = self.relayed.pop_front();
+        }
+        let in_stream: usize = self.relayed.iter().filter(|r| r.app == app).map(|r| r.bytes).sum();
+        let in_notices: usize = self.notices.iter().filter(|(_, from)| from == app).map(|(text, _)| text.len() + 1).sum();
+        in_stream.saturating_add(in_notices)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    asker: u64,
+    answerer: u64,
+}
+
+struct Ending {
+    app: String,
+    app_peer: u64,
+    host: u64,
+    peers: Vec<u64>,
+    stage: u8,
+    request: u32,
+    until: Instant,
+}
+
+struct ServerState {
+    listener: Option<UnixListener>,
+    path: Option<PathBuf>,
+    endpoint: local::Identity,
+    peers: Vec<Peer>,
+    joining: Vec<Peer>,
+    next_peer: u64,
+    last_ping: u64,
+    apps_gone: BTreeMap<String, u64>,
+    launches_gone: BTreeMap<String, u64>,
+    next_request: u32,
+    #[cfg(unix)]
+    passing: Option<UnixStream>,
+    requests: BTreeMap<u32, Pending>,
+    endings: Vec<Ending>,
+    ended: Vec<String>,
+    ever_attached: bool,
+    abandoned: bool,
+    runner_id: Option<u64>,
+    run_line: Vec<u8>,
+    run_since: Instant,
+    run_method: String,
+    served: bool,
+    refused: BTreeSet<u64>,
+    host_now: u64,
+    host_at: Instant,
+    window_active: bool,
+}
+
+impl Default for ServerState {
+    fn default() -> Self {
+        let now = Instant::now();
+        ServerState {
+            listener: None,
+            path: None,
+            endpoint: local::Identity::default(),
+            peers: Vec::new(),
+            joining: Vec::new(),
+            next_peer: 1,
+            last_ping: 0,
+            apps_gone: BTreeMap::new(),
+            launches_gone: BTreeMap::new(),
+            next_request: 1,
+            #[cfg(unix)]
+            passing: None,
+            requests: BTreeMap::new(),
+            endings: Vec::new(),
+            ended: Vec::new(),
+            ever_attached: false,
+            abandoned: false,
+            runner_id: None,
+            run_line: Vec::new(),
+            run_since: now,
+            run_method: String::new(),
+            served: false,
+            refused: BTreeSet::new(),
+            host_now: 0,
+            host_at: now,
+            window_active: false,
+        }
+    }
+}
+
+struct RunSignal {
+    started: u64,
+    running: bool,
+    stopping: bool,
+}
+
+struct Shared {
+    state: Mutex<ServerState>,
+    run: (Mutex<RunSignal>, Condvar),
+}
+
+fn lock_state(m: &Mutex<ServerState>) -> MutexGuard<'_, ServerState> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_run(m: &Mutex<RunSignal>) -> MutexGuard<'_, RunSignal> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn id_token(id: &Value) -> String {
+    match id {
+        Value::String(s) => json::quote(s),
+        Value::Number(n) => n.clone(),
+        _ => "null".to_owned(),
+    }
+}
+
+fn method_of(request: &Value) -> Option<&str> {
+    match request.member("method") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn poll_or_sleep(fds: &mut [PollFd], timeout_ms: i32) {
+    if fds.is_empty() {
+        if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+    } else {
+        let _ = sys::poll(fds, timeout_ms);
+    }
+}
+
+impl ServerState {
+    fn clock(&self) -> u64 {
+        let elapsed = u64::try_from(self.host_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.host_now.saturating_add(elapsed)
+    }
+
+    fn all_peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers.iter().chain(self.joining.iter())
+    }
+
+    fn peer_by_id(&self, id: u64) -> Option<&Peer> {
+        self.peers.iter().chain(self.joining.iter()).find(|p| p.id == id)
+    }
+
+    fn peer_by_id_mut(&mut self, id: u64) -> Option<&mut Peer> {
+        self.peers.iter_mut().chain(self.joining.iter_mut()).find(|p| p.id == id)
+    }
+
+    fn find_newest_open(&self, pred: impl Fn(&Peer) -> bool) -> Option<u64> {
+        let mut found = None;
+        for p in self.all_peers() {
+            if p.stream.is_open() && pred(p) {
+                found = Some(p.id);
+            }
+        }
+        found
+    }
+
+    fn trusted_count(&self) -> usize {
+        self.all_peers().filter(|p| p.app.is_empty() && p.stream.is_open()).count()
+    }
+
+    fn check_room(&mut self, to_id: u64, app: &str, bytes: usize) -> Result<(), String> {
+        let mut apps = BTreeSet::new();
+        apps.insert(app.to_owned());
+        for p in self.all_peers() {
+            if p.main && p.host == to_id && p.stream.is_open() {
+                apps.insert(p.app.clone());
+            }
+        }
+        let app_count = apps.len().max(1);
+        let Some(to) = self.peer_by_id_mut(to_id) else {
+            return Err("The app's host is gone".to_owned());
+        };
+        let mut queued = (to.stream.output.len() - to.stream.sent).saturating_add(bytes);
+        for (n, _) in &to.notices {
+            queued = queued.saturating_add(n.len() + 1);
+        }
+        let held = to.relayed_for(app);
+        if (held > 0 && held.saturating_add(bytes) > MAX_QUEUED_BYTES / 2 / app_count) || queued > MAX_QUEUED_BYTES / 4 * 3 {
+            return Err("The app's host is not reading; this did not run".to_owned());
+        }
+        Ok(())
+    }
+
+    fn relay_connect(&mut self, from_id: u64, from_perms: Option<u32>, named: &str, permissions: Option<u32>) -> Result<String, String> {
+        #[cfg(not(unix))]
+        {
+            // shortcut: no SCM_RIGHTS on Windows, so apps.connect is refused there; handing the connection over
+            // comes with app hosting on Windows (RFC 0041, #167).
+            let _ = (from_id, from_perms, named, permissions);
+            Err("apps.connect: handing a connection over is not on Windows yet".to_owned())
+        }
+        #[cfg(unix)]
+        {
+            let Some((from_app, from_host, from_peer_id)) = self.peer_by_id(from_id).map(|p| (p.app.clone(), p.host, p.id)) else {
+                return Err("apps: an adapter without its connection".to_owned());
+            };
+            let app = if named.is_empty() { from_app.as_str() } else { named };
+            if app.is_empty() {
+                return Err("apps.connect names the app".to_owned());
+            }
+            if !from_app.is_empty() && app != from_app {
+                return Err("An app asks for connections for itself only".to_owned());
+            }
+            if !from_app.is_empty() && permissions.is_some() {
+                return Err("An app's connections keep its own permissions".to_owned());
+            }
+            if self.passing.is_some() {
+                return Err("One connection per request".to_owned());
+            }
+            let (mut apps, mut its) = (0usize, 0usize);
+            for p in self.all_peers() {
+                if !p.app.is_empty() {
+                    apps += 1;
+                }
+                if p.app == app && p.stream.is_open() && !p.stream.eof {
+                    its += 1;
+                }
+            }
+            if apps >= MAX_APP_CLIENTS {
+                return Err("Too many app connections".to_owned());
+            }
+            if its >= MAX_CONNECTIONS_PER_APP {
+                return Err("Too many connections for this app".to_owned());
+            }
+            let (server_end, client_end) = UnixStream::pair().map_err(|e| format!("Cannot make a connection: {e}"))?;
+            let kept = client_end.try_clone().ok();
+            let stream = Stream::new(server_end).map_err(|e| format!("Cannot make a connection: {e}"))?;
+            let connection = self.next_peer;
+            self.next_peer = self.next_peer.saturating_add(1);
+            let mut peer = Peer::new(connection, stream);
+            peer.app = app.to_owned();
+            peer.main = from_app.is_empty();
+            peer.host = if from_app.is_empty() { from_peer_id } else { from_host };
+            peer.kept = kept;
+            if let Some(rpc) = peer.rpc.as_mut() {
+                rpc.set_app(app.to_owned());
+                let grant = if from_app.is_empty() { permissions.unwrap_or(0) } else { from_perms.unwrap_or(0) };
+                rpc.restrict(grant);
+            }
+            let reply = format!(r#"{{"app":{},"connection":{connection}}}"#, json::quote(app));
+            self.joining.push(peer);
+            self.passing = Some(client_end);
+            Ok(reply)
+        }
+    }
+
+    fn relay_request(&mut self, from_id: u64, app: &str, action: &str, argument: &str) -> Result<String, String> {
+        let Some((from_app, from_host)) = self.peer_by_id(from_id).map(|p| (p.app.clone(), p.host)) else {
+            return Err("apps: an adapter without its connection".to_owned());
+        };
+        let to_id = if !from_app.is_empty() {
+            if !app.is_empty() {
+                return Err("An app's requests go to its host, which decides who answers".to_owned());
+            }
+            self.find_newest_open(|p| p.id == from_host).ok_or_else(|| "The app's host is gone".to_owned())?
+        } else {
+            if app.is_empty() {
+                return Err("A request names the app it is for".to_owned());
+            }
+            self.find_newest_open(|p| p.main && p.app == app && p.host == from_id)
+                .ok_or_else(|| format!("{app} is not connected"))?
+        };
+        if !from_app.is_empty() {
+            let waiting = self
+                .requests
+                .values()
+                .filter(|r| self.peer_by_id(r.asker).is_some_and(|p| p.stream.is_open() && p.app == from_app))
+                .count();
+            if waiting >= MAX_REQUESTS_PER_APP {
+                return Err(format!("This app has {MAX_REQUESTS_PER_APP} requests waiting for an answer"));
+            }
+        }
+        let n = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        let params = format!(
+            r#"{{"request":{n},"app":{},"action":{},"argument":{}}}"#,
+            json::quote(&from_app),
+            json::quote(action),
+            json::quote(argument)
+        );
+        if !from_app.is_empty() {
+            self.check_room(to_id, &from_app, params.len() + 64)?;
+        }
+        self.requests.insert(n, Pending { asker: from_id, answerer: to_id });
+        if let Some(to) = self.peer_by_id_mut(to_id) {
+            to.notice("apps.requested", &params, &from_app);
+        }
+        Ok(format!(r#"{{"request":{n}}}"#))
+    }
+
+    fn relay_answer(&mut self, from_id: u64, request: u64, result: &str) -> Result<String, String> {
+        let Some(from_app) = self.peer_by_id(from_id).map(|p| p.app.clone()) else {
+            return Err("apps: an adapter without its connection".to_owned());
+        };
+        let key = u32::try_from(request).map_err(|_| "No such request for this connection".to_owned())?;
+        let Some(&pending) = self.requests.get(&key) else {
+            return Err("No such request for this connection".to_owned());
+        };
+        if pending.answerer != from_id {
+            return Err("No such request for this connection".to_owned());
+        }
+        let params = format!(r#"{{"request":{request},"result":{}}}"#, json::quote(result));
+        let to_id = self.find_newest_open(|p| p.id == pending.asker);
+        if let Some(to_id) = to_id {
+            let to_is_host = self.peer_by_id(to_id).is_some_and(|p| p.app.is_empty());
+            if !from_app.is_empty() && to_is_host {
+                self.check_room(to_id, &from_app, params.len() + 64)?;
+            }
+        }
+        self.requests.remove(&key);
+        if let Some(to_id) = to_id {
+            if let Some(to) = self.peer_by_id_mut(to_id) {
+                to.notice("apps.answered", &params, &from_app);
+            }
+        }
+        Ok(r#"{"answered":true}"#.to_owned())
+    }
+
+    fn relay_pong(&mut self, from_id: u64, ping: u64) -> Result<String, String> {
+        let Some(from) = self.peer_by_id_mut(from_id) else {
+            return Err("apps: an adapter without its connection".to_owned());
+        };
+        if from.main && ping <= u64::from(from.pings) && ping > u64::from(from.answered) {
+            from.answered = ping as u32;
+            if from.answered == from.pings {
+                from.silent_since = 0;
+            }
+        }
+        Ok(r#"{"accepted":true}"#.to_owned())
+    }
+
+    fn answer_peer(&mut self, peer_id: u64, reply: Option<&str>) -> io::Result<()> {
+        #[cfg(unix)]
+        let passed = self.passing.take();
+        let Some(reply) = reply else {
+            return Ok(());
+        };
+        let Some(peer) = self.peer_by_id_mut(peer_id) else {
+            return Ok(());
+        };
+        let at = peer.stream.queue_at(reply.as_bytes())?;
+        #[cfg(unix)]
+        if let Some(fd) = passed {
+            peer.stream.queue_descriptor(at, fd);
+        }
+        #[cfg(not(unix))]
+        let _ = at;
+        Ok(())
+    }
+
+    fn accept(&mut self, into_joining: bool) {
+        let Some(listener) = self.listener.take() else { return };
+        for _ in 0..MAX_CLIENTS {
+            match listener.accept() {
+                Ok((socket, _)) if self.trusted_count() < MAX_CLIENTS => match Stream::new(socket) {
+                    Ok(stream) => {
+                        let id = self.next_peer;
+                        self.next_peer = self.next_peer.saturating_add(1);
+                        let peer = Peer::new(id, stream);
+                        if into_joining {
+                            self.joining.push(peer);
+                        } else {
+                            self.peers.push(peer);
+                        }
+                    }
+                    Err(e) => eprintln!("oscairn: a new control client: {e}"),
+                },
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                // ECONNABORTED, EMFILE and the like belong to that connection: never stop the engine.
+                Err(e) => {
+                    eprintln!("oscairn: accept: {e}");
+                    break;
+                }
+            }
+        }
+        self.listener = Some(listener);
+    }
+
+    fn heartbeat(&mut self, now: u64) {
+        if self.last_ping != 0 && now >= self.last_ping && now - self.last_ping < HEARTBEAT_INTERVAL_NS {
+            return;
+        }
+        self.last_ping = now;
+        let mut status: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let served = self.served;
+        for p in self.all_peers() {
+            if p.main && p.stream.is_open() {
+                let silent = if p.silent_since != 0 && !served && now > p.silent_since { (now - p.silent_since) / 1_000_000 } else { 0 };
+                status
+                    .entry(p.host)
+                    .or_default()
+                    .push(format!(r#"{{"app":{},"connection":{},"silent":{silent}}}"#, json::quote(&p.app), p.id));
+            }
+        }
+        for p in self.peers.iter_mut().chain(self.joining.iter_mut()) {
+            if let Some(entries) = status.get(&p.id) {
+                p.notice("apps.status", &format!(r#"{{"apps":[{}]}}"#, entries.join(",")), "");
+            }
+        }
+        for p in self.peers.iter_mut().chain(self.joining.iter_mut()) {
+            if p.main {
+                p.pings = p.pings.wrapping_add(1);
+                if p.silent_since == 0 {
+                    p.silent_since = now;
+                }
+                let ping = p.pings;
+                p.notice("apps.ping", &format!(r#"{{"ping":{ping}}}"#), "");
+            }
+        }
+    }
+
+    fn is_app_running(&self, app: &str) -> bool {
+        self.all_peers().any(|p| p.app == app && p.stream.is_open() && !p.stream.eof)
+    }
+
+    fn let_go(&mut self, app: &str) {
+        let Some((main_id, host)) = self.find_newest_open(|p| p.main && p.app == app).and_then(|id| self.peer_by_id(id).map(|p| (p.id, p.host))) else {
+            self.ended.push(app.to_owned());
+            return;
+        };
+        let had: Vec<u64> = self.all_peers().filter(|p| p.app == app && p.stream.is_open()).map(|p| p.id).collect();
+        self.endings.push(Ending { app: app.to_owned(), app_peer: main_id, host, peers: had, stage: 0, request: 0, until: Instant::now() });
+        self.advance_endings();
+    }
+
+    fn advance_endings(&mut self) {
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.endings.len() {
+            let (app_peer, host, stage, req, until, gone, app_name) = match self.endings.get(i) {
+                Some(e) => {
+                    let gone = self.find_newest_open(|p| e.peers.contains(&p.id)).is_none();
+                    (e.app_peer, e.host, e.stage, e.request, e.until, gone, e.app.clone())
+                }
+                None => break,
+            };
+            let answered = req != 0 && !self.requests.contains_key(&req);
+            let mut send_stage: Option<(u64, &str, String, Duration)> = None;
+            let mut done = false;
+            if gone {
+                done = true;
+            } else if stage == 0 {
+                send_stage = Some((app_peer, "app.save", "letGo".to_owned(), SAVE_WAIT));
+            } else if stage == 1 {
+                if answered || req == 0 || now >= until {
+                    send_stage = Some((host, "app.close", app_name.clone(), CLOSE_WAIT));
+                }
+            } else if stage == 2 {
+                if answered {
+                    done = true;
+                } else if now >= until {
+                    send_stage = Some((host, "app.kill", app_name.clone(), KILL_WAIT));
+                }
+            } else {
+                done = answered || now >= until;
+            }
+            if let Some((who, action, argument, wait)) = send_stage {
+                self.requests.remove(&req);
+                let mut new_req = 0;
+                if let Some(target_id) = self.find_newest_open(|p| p.id == who) {
+                    new_req = self.next_request;
+                    self.next_request = self.next_request.wrapping_add(1);
+                    self.requests.insert(new_req, Pending { asker: 0, answerer: target_id });
+                    if let Some(peer) = self.peer_by_id_mut(target_id) {
+                        let params = format!(r#"{{"request":{new_req},"app":"","action":{},"argument":{}}}"#, json::quote(action), json::quote(&argument));
+                        peer.notice("apps.requested", &params, "");
+                    }
+                }
+                if let Some(e) = self.endings.get_mut(i) {
+                    e.request = new_req;
+                    e.until = now + wait;
+                    e.stage += 1;
+                }
+            }
+            if done {
+                self.requests.remove(&req);
+                let removed = self.endings.remove(i);
+                self.ended.push(removed.app);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn helper_poll_fds(&self) -> Vec<PollFd> {
+        let mut fds = Vec::new();
+        if let Some(listener) = &self.listener {
+            fds.push(PollFd::new(sys::raw(listener), POLLIN));
+        }
+        for p in self.all_peers() {
+            if p.stream.is_open() && Some(p.id) != self.runner_id {
+                let events = if p.stream.eof || p.held { 0 } else { POLLIN } | if p.stream.output.is_empty() { 0 } else { POLLOUT };
+                if let (true, Some(raw)) = (events != 0, p.stream.raw()) {
+                    fds.push(PollFd::new(raw, events));
+                }
+            }
+        }
+        fds
+    }
+
+    /// Helper pass while a request runs long on the control thread. `session` is `Some` only inside `load_window`.
+    fn serve_helper(&mut self, mut session: Option<&mut Session>) {
+        let now = self.clock();
+        if !self.served {
+            self.served = true;
+            self.run_method = json::parse(&self.run_line)
+                .filter(|d| matches!(d, Value::Object(_)))
+                .and_then(|d| method_of(&d).map(str::to_owned))
+                .unwrap_or_else(|| "a batch".to_owned());
+        }
+        self.accept(true);
+        let ids: Vec<u64> = self
+            .all_peers()
+            .filter(|p| Some(p.id) != self.runner_id && p.stream.is_open())
+            .map(|p| p.id)
+            .collect();
+        for id in ids {
+            let mut requests = 0usize;
+            let mut reads = 0usize;
+            loop {
+                if requests >= MAX_REQUESTS_PER_TICK {
+                    break;
+                }
+                let next = {
+                    let Some(peer) = self.peer_by_id_mut(id) else { break };
+                    if peer.held || !peer.stream.is_open() {
+                        break;
+                    }
+                    if let Some(line) = peer.stream.line() {
+                        Ok(Some(line))
+                    } else if reads >= 16 {
+                        Ok(None)
+                    } else {
+                        reads += 1;
+                        match peer.stream.read(MAX_MESSAGE_BYTES + 1) {
+                            Ok(true) => continue,
+                            Ok(false) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                let line = match next {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if let Some(peer) = self.peer_by_id_mut(id) {
+                            peer.stream.close();
+                        }
+                        break;
+                    }
+                };
+                if line.len() > MAX_MESSAGE_BYTES {
+                    if let Some(peer) = self.peer_by_id_mut(id) {
+                        peer.stream.close();
+                    }
+                    break;
+                }
+                let (reply, held) = self.refuse_or_serve(id, &line, session.as_deref_mut());
+                if held {
+                    if let Some(peer) = self.peer_by_id_mut(id) {
+                        peer.held = true;
+                        let mut restored = Vec::with_capacity(line.len() + 1 + peer.stream.input.len());
+                        restored.extend_from_slice(&line);
+                        restored.push(b'\n');
+                        restored.extend_from_slice(&peer.stream.input);
+                        peer.stream.input = restored;
+                    }
+                    break;
+                }
+                if self.answer_peer(id, reply.as_deref()).is_err() {
+                    if let Some(peer) = self.peer_by_id_mut(id) {
+                        peer.stream.close();
+                    }
+                    break;
+                }
+                if let Some(peer) = self.peer_by_id_mut(id) {
+                    peer.spoke = true;
+                }
+                requests += 1;
+            }
+        }
+        self.advance_endings();
+        self.heartbeat(now);
+        let runner_id = self.runner_id;
+        for peer in self.peers.iter_mut().chain(self.joining.iter_mut()) {
+            if !peer.stream.is_open() || Some(peer.id) == runner_id {
+                continue;
+            }
+            let ok = (|| -> io::Result<()> {
+                peer.queue_notices()?;
+                peer.stream.flush()?;
+                if peer.stream.eof && !peer.stream.has_line() && peer.stream.output.is_empty() {
+                    peer.stream.close();
+                }
+                Ok(())
+            })();
+            if ok.is_err() {
+                peer.stream.close();
+            }
+        }
+    }
+
+    fn refuse_or_serve(&mut self, peer_id: u64, line: &[u8], session: Option<&mut Session>) -> (Option<String>, bool) {
+        let parsed = if json::preflight(line, MAX_DEPTH).is_some() { None } else { json::parse(line) };
+        let Some(doc) = parsed.filter(|d| matches!(d, Value::Object(_) | Value::Array(_))) else {
+            let reply = self.peer_by_id_mut(peer_id).and_then(|p| p.rpc.as_mut()).and_then(|r| r.dispatch_control_free(line, None));
+            return (reply, false);
+        };
+        if matches!(doc, Value::Object(_)) {
+            if let Some(method) = method_of(&doc) {
+                if CONTROL_FREE.contains(&method) {
+                    let Some(mut rpc) = self.peer_by_id_mut(peer_id).and_then(|p| p.rpc.take()) else {
+                        return (None, false);
+                    };
+                    let perms = rpc.permissions();
+                    let mut relay = LockedRelay { state: self, peer_id, perms };
+                    let reply = rpc.dispatch_control_free(line, Some(&mut relay));
+                    if let Some(p) = self.peer_by_id_mut(peer_id) {
+                        p.rpc = Some(rpc);
+                    }
+                    return (reply, false);
+                }
+                if DURING_LOAD.contains(&method) {
+                    if let Some(session) = session {
+                        let Some(mut rpc) = self.peer_by_id_mut(peer_id).and_then(|p| p.rpc.take()) else {
+                            return (None, false);
+                        };
+                        let perms = rpc.permissions();
+                        let mut relay = LockedRelay { state: self, peer_id, perms };
+                        let reply = rpc.dispatch_with_relay(session, line, Some(&mut relay));
+                        if let Some(p) = self.peer_by_id_mut(peer_id) {
+                            p.rpc = Some(rpc);
+                        }
+                        return (reply, false);
+                    }
+                }
+            }
+        }
+        let ms = self.run_since.elapsed().as_millis();
+        let method = &self.run_method;
+        let msg = json::quote(&format!("The engine is busy ({method}); this did not run. Ask again when it is done."));
+        let busy_method = json::quote(method);
+        let format_busy = |req: &Value| -> Option<String> {
+            let Value::Object(_) = req else { return None };
+            let id = req.member("id")?;
+            Some(format!(
+                r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32009,"message":{msg},"data":{{"busy":{busy_method},"ms":{ms}}}}}}}"#,
+                id_token(id)
+            ))
+        };
+        let mut out = Vec::new();
+        let is_object = matches!(doc, Value::Object(_));
+        let all = match &doc {
+            Value::Object(_) => match format_busy(&doc) {
+                Some(r) => {
+                    out.push(r);
+                    true
+                }
+                None => false,
+            },
+            Value::Array(items) => {
+                let mut ok = !items.is_empty();
+                for item in items {
+                    if let Some(r) = format_busy(item) {
+                        out.push(r);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            }
+            _ => false,
+        };
+        if !all {
+            return (None, true);
+        }
+        self.refused.insert(peer_id);
+        let reply = if is_object { out.into_iter().next() } else { Some(format!("[{}]", out.join(","))) };
+        (reply, false)
+    }
+
+    fn collect_expired(map: &mut BTreeMap<String, u64>, peers: &[Peer], joining: &[Peer], launches: bool, gone: u64, out: &mut Vec<String>) {
+        let mut keep = BTreeMap::new();
+        let entries = std::mem::take(map);
+        for (app, since) in entries {
+            let back = peers.iter().chain(joining.iter()).any(|p| {
+                p.stream.is_open() && (p.app == app || (launches && p.rpc.as_ref().is_some_and(|r| r.launched().iter().any(|l| l == &app))))
+            });
+            if !back && gone >= since && gone - since < APP_GRACE_NS {
+                keep.insert(app, since);
+            } else if !back {
+                out.push(app);
+            }
+        }
+        *map = keep;
+    }
+}
+
+struct LockedRelay<'a> {
+    state: &'a mut ServerState,
+    peer_id: u64,
+    perms: Option<u32>,
+}
+
+impl AppRelay for LockedRelay<'_> {
+    fn connect(&mut self, app: &str, permissions: Option<u32>) -> Result<String, String> {
+        self.state.relay_connect(self.peer_id, self.perms, app, permissions)
+    }
+    fn request(&mut self, app: &str, action: &str, argument: &str) -> Result<String, String> {
+        self.state.relay_request(self.peer_id, app, action, argument)
+    }
+    fn answer(&mut self, request: u64, result: &str) -> Result<String, String> {
+        self.state.relay_answer(self.peer_id, request, result)
+    }
+    fn pong(&mut self, ping: u64) -> Result<String, String> {
+        self.state.relay_pong(self.peer_id, ping)
+    }
+}
+
+struct SharedRelay<'a> {
+    shared: &'a Shared,
+    peer_id: u64,
+    perms: Option<u32>,
+}
+
+impl AppRelay for SharedRelay<'_> {
+    fn connect(&mut self, app: &str, permissions: Option<u32>) -> Result<String, String> {
+        lock_state(&self.shared.state).relay_connect(self.peer_id, self.perms, app, permissions)
+    }
+    fn request(&mut self, app: &str, action: &str, argument: &str) -> Result<String, String> {
+        lock_state(&self.shared.state).relay_request(self.peer_id, app, action, argument)
+    }
+    fn answer(&mut self, request: u64, result: &str) -> Result<String, String> {
+        lock_state(&self.shared.state).relay_answer(self.peer_id, request, result)
+    }
+    fn pong(&mut self, ping: u64) -> Result<String, String> {
+        lock_state(&self.shared.state).relay_pong(self.peer_id, ping)
+    }
+}
+
+#[cfg(test)]
+type DispatchHook = Box<dyn FnMut(&mut Session, &[u8])>;
+
+thread_local! {
+    static ACTIVE_SERVER: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static DISPATCH_HOOK: RefCell<Option<DispatchHook>> = const { RefCell::new(None) };
+}
+
+struct ActiveServerGuard(Option<Arc<Shared>>);
+impl Drop for ActiveServerGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_SERVER.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// Runs `work` on the current (control) thread while temporarily lending `session` to a scoped helper
+/// thread so safe requests (`session.status`, `parts.meters`, `wires.meters`, `notes.send`, `notes.panic`,
+/// `subscribe`, `unsubscribe`) can be answered during a long load (`control.h`'s `LoadWindow`).
+/// Outside `LocalServer::poll`, or when nested inside an outer `load_window`, runs `work` directly.
+pub fn load_window<R>(session: &mut Session, work: impl FnOnce() -> R) -> R {
+    let shared = ACTIVE_SERVER.with(|cell| cell.borrow().clone());
+    let Some(shared) = shared else { return work() };
+    let (run_since, served) = {
+        let mut s = lock_state(&shared.state);
+        if s.window_active || s.runner_id.is_none() {
+            return work();
+        }
+        s.window_active = true;
+        (s.run_since, s.served)
+    };
+    struct WindowReset<'a>(&'a Shared);
+    impl Drop for WindowReset<'_> {
+        fn drop(&mut self) {
+            lock_state(&self.0.state).window_active = false;
+        }
+    }
+    let _reset = WindowReset(&shared);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let done_ref = &done;
+        let shared_ref = &shared;
+        scope.spawn(move || {
+            let deadline = run_since + TAKEOVER;
+            if !served {
+                while !done_ref.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
+                }
+            }
+            while !done_ref.load(Ordering::Acquire) {
+                let mut fds = {
+                    let mut s = lock_state(&shared_ref.state);
+                    if s.runner_id.is_none() {
+                        break;
+                    }
+                    s.serve_helper(Some(session));
+                    s.helper_poll_fds()
+                };
+                if !done_ref.load(Ordering::Acquire) {
+                    poll_or_sleep(&mut fds, 2);
+                }
+            }
+        });
+        struct DoneGuard<'a>(&'a AtomicBool);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _done_guard = DoneGuard(&done);
+        work()
+    })
 }
 
 /// What the watcher looks at next, and whether `poll` ran since its last wake.
@@ -42,10 +957,6 @@ struct Watch {
     signal: UnixStream,
     wake: Wake,
     thread: Option<JoinHandle<()>>,
-}
-
-fn lock(m: &Mutex<Watched>) -> MutexGuard<'_, Watched> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Watch {
@@ -92,43 +1003,91 @@ impl Drop for Watch {
     }
 }
 
+fn help(shared: &Shared) {
+    loop {
+        let seen = {
+            let mut g = lock_run(&shared.run.0);
+            while !g.stopping && !g.running {
+                g = shared.run.1.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+            if g.stopping {
+                return;
+            }
+            g.started
+        };
+        std::thread::sleep(TAKEOVER);
+        loop {
+            {
+                let g = lock_run(&shared.run.0);
+                if g.stopping || !g.running || g.started != seen {
+                    break;
+                }
+            }
+            let mut fds = {
+                let mut s = lock_state(&shared.state);
+                if s.runner_id.is_none() {
+                    break;
+                }
+                if !s.window_active {
+                    s.serve_helper(None);
+                }
+                s.helper_poll_fds()
+            };
+            poll_or_sleep(&mut fds, 5);
+        }
+    }
+}
+
 /// Unix-domain stream transport for JSON-RPC (Winsock's AF_UNIX on Windows). It belongs to the control thread: `poll`
 /// never waits, and neither audio nor MIDI callbacks call it.
-#[derive(Default)]
 pub struct LocalServer {
-    listener: Option<UnixListener>,
-    path: Option<PathBuf>,
-    endpoint: local::Identity,
-    peers: Vec<Peer>,
+    shared: Arc<Shared>,
+    helper: Option<JoinHandle<()>>,
     watch: Option<Watch>,
+}
+
+impl Default for LocalServer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LocalServer {
     pub fn new() -> Self {
-        Self::default()
+        let shared = Arc::new(Shared {
+            state: Mutex::new(ServerState::default()),
+            run: (Mutex::new(RunSignal { started: 0, running: false, stopping: false }), Condvar::new()),
+        });
+        let helper_shared = shared.clone();
+        let helper = std::thread::Builder::new().name("oscairn-helper".into()).spawn(move || help(&helper_shared)).ok();
+        LocalServer { shared, helper, watch: None }
     }
 
     /// The parent folder must be owned by this user and private (0700; on Windows a DACL that allows only this user and
     /// SYSTEM). Never replaces an existing endpoint. The socket is 0600 (the same DACL); no TCP listener exists.
     pub fn listen(&mut self, path: &Path) -> Result<(), ListenError> {
-        if self.listener.is_some() || self.path.is_some() {
+        let mut s = lock_state(&self.shared.state);
+        if s.listener.is_some() || s.path.is_some() {
             return Err(ListenError::Failed(io::Error::other("Local server already bound")));
         }
         let (listener, identity) = local::listen(path)?;
-        self.listener = Some(listener);
-        self.endpoint = identity;
-        self.path = Some(path.to_owned());
+        s.listener = Some(listener);
+        s.endpoint = identity;
+        s.path = Some(path.to_owned());
         Ok(())
     }
 
     /// A connection made elsewhere (socket activation, a test's pair); refused past the client limit.
     pub fn adopt(&mut self, socket: UnixStream) -> bool {
-        if self.peers.len() >= MAX_CLIENTS {
+        let mut s = lock_state(&self.shared.state);
+        if s.trusted_count() >= MAX_CLIENTS {
             return false;
         }
         match Stream::new(socket) {
             Ok(stream) => {
-                self.peers.push(Peer { stream, rpc: JsonRpc::new() });
+                let id = s.next_peer;
+                s.next_peer = s.next_peer.saturating_add(1);
+                s.peers.push(Peer::new(id, stream));
                 true
             }
             Err(_) => false,
@@ -136,7 +1095,17 @@ impl LocalServer {
     }
 
     pub fn clients(&self) -> usize {
-        self.peers.len()
+        lock_state(&self.shared.state).peers.len()
+    }
+
+    /// A managed engine may stop: a UI attached and every attached UI has released it (quit normally).
+    /// One that left without releasing (a crash) keeps the engine until a UI attaches again or the last
+    /// window still open quits normally.
+    pub fn released(&self) -> bool {
+        let s = lock_state(&self.shared.state);
+        s.ever_attached
+            && !s.abandoned
+            && !s.peers.iter().any(|p| p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released()))
     }
 
     /// Answer as soon as a request arrives: a thread of the server's own waits on the sockets and calls `wake` (on that
@@ -151,8 +1120,12 @@ impl LocalServer {
         let (signaled, signal) = local::socket_pair()?;
         signaled.set_nonblocking(true)?;
         signal.set_nonblocking(true)?;
-        let fds = self.listener.iter().map(|l| PollFd::new(sys::raw(l), POLLIN)).collect();
-        let shared = Arc::new((Mutex::new(Watched { fds, armed: self.listener.is_some(), stopping: false }), Condvar::new()));
+        let (fds, armed) = {
+            let s = lock_state(&self.shared.state);
+            let fds = s.listener.iter().map(|l| PollFd::new(sys::raw(l), POLLIN)).collect();
+            (fds, s.listener.is_some())
+        };
+        let shared = Arc::new((Mutex::new(Watched { fds, armed, stopping: false }), Condvar::new()));
         let wake: Wake = Arc::new(wake);
         let (s, w) = (shared.clone(), wake.clone());
         let thread = std::thread::Builder::new().name("oscairn-watch".into()).spawn(move || Watch::run(&s, &signaled, &w))?;
@@ -160,73 +1133,284 @@ impl LocalServer {
         Ok(())
     }
 
-    fn accept(&mut self) {
-        let Some(listener) = &self.listener else { return };
-        for _ in 0..MAX_CLIENTS {
-            match listener.accept() {
-                // Past the limit a connection is closed at once.
-                Ok((socket, _)) if self.peers.iter().filter(|p| p.stream.is_open()).count() < MAX_CLIENTS => match Stream::new(socket) {
-                    Ok(stream) => self.peers.push(Peer { stream, rpc: JsonRpc::new() }),
-                    Err(e) => eprintln!("oscairn: a new control client: {e}"),
-                },
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                // ECONNABORTED, EMFILE and the like belong to that connection: never stop the engine.
-                Err(e) => {
-                    eprintln!("oscairn: accept: {e}");
-                    break;
-                }
+    fn run_one(&self, session: &mut Session, peer_id: u64, line: &[u8]) -> Option<String> {
+        let mut rpc = {
+            let mut s = lock_state(&self.shared.state);
+            let rpc = s.peer_by_id_mut(peer_id).and_then(|p| p.rpc.take())?;
+            s.runner_id = Some(peer_id);
+            s.run_line.clear();
+            s.run_line.extend_from_slice(line);
+            s.run_since = Instant::now();
+            s.served = false;
+            {
+                let mut g = lock_run(&self.shared.run.0);
+                g.started = g.started.wrapping_add(1);
+                g.running = true;
+            }
+            self.shared.run.1.notify_one();
+            rpc
+        };
+        let perms = rpc.permissions();
+        struct RunEnd<'a>(&'a Shared);
+        impl Drop for RunEnd<'_> {
+            fn drop(&mut self) {
+                lock_run(&self.0.run.0).running = false;
             }
         }
+        let prev_active = ACTIVE_SERVER.with(|cell| cell.borrow_mut().replace(self.shared.clone()));
+        let _active_guard = ActiveServerGuard(prev_active);
+        let reply = {
+            let _end = RunEnd(&self.shared);
+            #[cfg(test)]
+            DISPATCH_HOOK.with(|cell| {
+                if let Some(hook) = cell.borrow_mut().as_mut() {
+                    hook(session, line);
+                }
+            });
+            let mut relay = SharedRelay { shared: &self.shared, peer_id, perms };
+            rpc.dispatch_with_relay(session, line, Some(&mut relay))
+        };
+        let mut s = lock_state(&self.shared.state);
+        s.runner_id = None;
+        s.run_line.clear();
+        if let Some(peer) = s.peer_by_id_mut(peer_id) {
+            peer.rpc = Some(rpc);
+        }
+        if s.served {
+            let ms = s.run_since.elapsed().as_millis();
+            let method = s.run_method.clone();
+            let refused = std::mem::take(&mut s.refused);
+            let now = s.clock();
+            let params = format!(r#"{{"busy":false,"method":{},"ms":{ms}}}"#, json::quote(&method));
+            let state = &mut *s;
+            for p in state.peers.iter_mut().chain(state.joining.iter_mut()) {
+                if refused.contains(&p.id) {
+                    p.notice("engine.busy", &params, "");
+                }
+                if p.silent_since != 0 {
+                    p.silent_since = now;
+                }
+                p.held = false;
+            }
+            s.served = false;
+        }
+        reply
     }
 
     /// The connections' requests answered, at most MAX_REQUESTS_PER_TICK each, then what changed sent to every client: a
     /// request one client made reaches the others in this poll. A client that fails (an oversized line, a full queue, a
     /// write to a closed socket) is closed alone.
     pub fn poll(&mut self, session: &mut Session, now: u64) {
-        self.accept();
-        for peer in &mut self.peers {
-            if serve(peer, session).is_err() {
-                peer.stream.close(); // failure isolates this client
+        let let_go_shared = self.shared.clone();
+        let running_shared = self.shared.clone();
+        let (prev_let_go, prev_running) = session.swap_app_callbacks(
+            Some(Box::new(move |app: &str| lock_state(&let_go_shared.state).let_go(app))),
+            Some(Box::new(move |app: &str| lock_state(&running_shared.state).is_app_running(app))),
+        );
+        self.poll_inner(session, now);
+        session.on_app_let_go(prev_let_go);
+        session.on_app_running(prev_running);
+    }
+
+    fn poll_inner(&mut self, session: &mut Session, now: u64) {
+        let (trusted_ids, app_ids) = {
+            let mut s = lock_state(&self.shared.state);
+            s.host_now = now;
+            s.host_at = Instant::now();
+            s.accept(false);
+            let trusted: Vec<u64> = s.peers.iter().filter(|p| p.app.is_empty()).map(|p| p.id).collect();
+            let apps: Vec<u64> = s.peers.iter().filter(|p| !p.app.is_empty()).map(|p| p.id).collect();
+            (trusted, apps)
+        };
+        // Trusted clients run before apps, matching C++.
+        for peer_id in trusted_ids.into_iter().chain(app_ids) {
+            let mut requests = 0usize;
+            let mut reads = 0usize;
+            while requests < MAX_REQUESTS_PER_TICK {
+                let next = {
+                    let mut s = lock_state(&self.shared.state);
+                    let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) else { break };
+                    if !peer.stream.is_open() {
+                        break;
+                    }
+                    if let Some(line) = peer.stream.line() {
+                        Ok(Some(line))
+                    } else if reads >= 16 {
+                        Ok(None)
+                    } else {
+                        reads += 1;
+                        match peer.stream.read(MAX_MESSAGE_BYTES + 1) {
+                            Ok(true) => continue,
+                            Ok(false) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                let line = match next {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if let Some(peer) = lock_state(&self.shared.state).peers.iter_mut().find(|p| p.id == peer_id) {
+                            peer.stream.close();
+                        }
+                        break;
+                    }
+                };
+                if line.len() > MAX_MESSAGE_BYTES {
+                    if let Some(peer) = lock_state(&self.shared.state).peers.iter_mut().find(|p| p.id == peer_id) {
+                        peer.stream.close();
+                    }
+                    break;
+                }
+                let (was_attached, was_released) = {
+                    let s = lock_state(&self.shared.state);
+                    s.peers
+                        .iter()
+                        .find(|p| p.id == peer_id)
+                        .and_then(|p| p.rpc.as_ref())
+                        .map_or((false, false), |r| (r.attached(), r.released()))
+                };
+                let reply = self.run_one(session, peer_id, &line);
+                let mut s = lock_state(&self.shared.state);
+                if s.answer_peer(peer_id, reply.as_deref()).is_err() {
+                    if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                        peer.stream.close();
+                    }
+                    break;
+                }
+                let (now_attached, now_released) = s
+                    .peers
+                    .iter()
+                    .find(|p| p.id == peer_id)
+                    .and_then(|p| p.rpc.as_ref())
+                    .map_or((false, false), |r| (r.attached(), r.released()));
+                if !was_attached && now_attached {
+                    s.ever_attached = true;
+                    s.abandoned = false;
+                }
+                if !was_released
+                    && now_released
+                    && !s.peers.iter().any(|p| p.id != peer_id && p.rpc.as_ref().is_some_and(|r| r.attached() && !r.released()))
+                {
+                    s.abandoned = false;
+                }
+                if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                    peer.spoke = true;
+                }
+                requests += 1;
             }
         }
-        let mut more = false;
-        for peer in &mut self.peers {
-            let stream = &mut peer.stream;
-            if !stream.is_open() {
-                continue;
-            }
-            let mut send = || -> io::Result<bool> {
-                // End of a write-half: finish queued complete requests and responses first.
-                if !stream.eof {
-                    for notice in peer.rpc.notifications(session, now) {
-                        stream.queue(notice.as_bytes())?;
+        let (closed_apps, ended_apps, watch_update) = {
+            let mut s = lock_state(&self.shared.state);
+            let joining = std::mem::take(&mut s.joining);
+            s.peers.extend(joining);
+            #[cfg(unix)]
+            for peer in &mut s.peers {
+                if peer.kept.is_some() {
+                    if peer.kept_since == 0 {
+                        peer.kept_since = now;
+                    } else if peer.spoke || now < peer.kept_since || now - peer.kept_since >= KEPT_FD_GRACE_NS {
+                        peer.kept = None;
                     }
                 }
-                stream.flush()?;
-                let lines = stream.has_line();
-                if stream.eof && !lines && stream.output.is_empty() {
-                    stream.close();
+            }
+            s.advance_endings();
+            let clock_now = s.clock();
+            s.heartbeat(clock_now);
+            let mut more = false;
+            for peer in &mut s.peers {
+                if !peer.stream.is_open() {
+                    continue;
                 }
-                Ok(lines)
+                let mut send = || -> io::Result<bool> {
+                    peer.queue_notices()?;
+                    if !peer.stream.eof {
+                        if let Some(rpc) = peer.rpc.as_mut() {
+                            for notice in rpc.notifications(session, now) {
+                                peer.stream.queue(notice.as_bytes())?;
+                            }
+                        }
+                    }
+                    peer.stream.flush()?;
+                    let lines = peer.stream.has_line();
+                    if peer.stream.eof && !lines && peer.stream.output.is_empty() {
+                        peer.stream.close();
+                    }
+                    Ok(lines)
+                };
+                match send() {
+                    Ok(lines) => more |= lines,
+                    Err(_) => peer.stream.close(),
+                }
+            }
+            let closed_ids: Vec<u64> = s.peers.iter().filter(|p| !p.stream.is_open()).map(|p| p.id).collect();
+            if s.peers.iter().any(|peer| !peer.stream.is_open() && peer.rpc.as_ref().is_some_and(|r| r.attached() && !r.released())) {
+                s.abandoned = true;
+            }
+            if !closed_ids.is_empty() {
+                let mut cancel_notices = Vec::new();
+                s.requests.retain(|&req_id, pending| {
+                    if closed_ids.contains(&pending.answerer) {
+                        cancel_notices.push((pending.asker, req_id));
+                        false
+                    } else {
+                        !closed_ids.contains(&pending.asker)
+                    }
+                });
+                for (asker_id, req_id) in cancel_notices {
+                    if let Some(asker) = s.peer_by_id_mut(asker_id).filter(|p| p.stream.is_open()) {
+                        asker.notice("apps.answered", &format!(r#"{{"request":{req_id},"result":""}}"#), "");
+                    }
+                }
+                let gone = s.clock();
+                let mut new_apps_gone = Vec::new();
+                let mut new_launches_gone = Vec::new();
+                for peer in &s.peers {
+                    if !peer.stream.is_open() {
+                        if !peer.app.is_empty() {
+                            new_apps_gone.push(peer.app.clone());
+                        }
+                        if let Some(rpc) = peer.rpc.as_ref() {
+                            new_launches_gone.extend(rpc.launched().iter().cloned());
+                        }
+                    }
+                }
+                for app in new_apps_gone {
+                    s.apps_gone.entry(app).or_insert(gone);
+                }
+                for app in new_launches_gone {
+                    s.launches_gone.entry(app).or_insert(gone);
+                }
+                s.peers.retain(|p| p.stream.is_open());
+            }
+            let gone = s.clock();
+            let mut closed_apps = Vec::new();
+            let ServerState { apps_gone, launches_gone, peers, joining, .. } = &mut *s;
+            ServerState::collect_expired(apps_gone, peers, joining, false, gone, &mut closed_apps);
+            ServerState::collect_expired(launches_gone, peers, joining, true, gone, &mut closed_apps);
+            let ended_apps = std::mem::take(&mut s.ended);
+            let watch_update = if self.watch.is_some() {
+                let mut fds: Vec<PollFd> = s.listener.iter().map(|l| PollFd::new(sys::raw(l), POLLIN)).collect();
+                for peer in &s.peers {
+                    let st = &peer.stream;
+                    let events = if st.eof { 0 } else { POLLIN } | if st.output.is_empty() { 0 } else { POLLOUT };
+                    if let (true, Some(raw)) = (events != 0, st.raw()) {
+                        fds.push(PollFd::new(raw, events));
+                    }
+                }
+                Some((fds, more))
+            } else {
+                None
             };
-            match send() {
-                Ok(lines) => more |= lines, // over this poll's share: the rest at once, not at the next timer
-                Err(_) => stream.close(),
-            }
+            (closed_apps, ended_apps, watch_update)
+        };
+        for app in closed_apps {
+            session.app_closed(&app);
         }
-        self.peers.retain(|p| p.stream.is_open());
-        if let Some(w) = &self.watch {
-            // What the watcher looks at next: new requests, and room for replies held back.
-            let mut fds: Vec<PollFd> = self.listener.iter().map(|l| PollFd::new(sys::raw(l), POLLIN)).collect();
-            for peer in &self.peers {
-                let s = &peer.stream;
-                let events = if s.eof { 0 } else { POLLIN } | if s.output.is_empty() { 0 } else { POLLOUT };
-                if let (true, Some(raw)) = (events != 0, s.raw()) {
-                    fds.push(PollFd::new(raw, events));
-                }
-            }
+        for app in ended_apps {
+            session.app_ended(&app);
+        }
+        if let (Some(w), Some((fds, more))) = (&self.watch, watch_update) {
             let changed = {
                 let mut watched = lock(&w.shared.0);
                 let changed = watched.fds != fds;
@@ -245,34 +1429,21 @@ impl LocalServer {
     }
 }
 
-/// One connection's share of a poll: its lines read and answered.
-fn serve(peer: &mut Peer, session: &mut Session) -> io::Result<()> {
-    let (mut requests, mut reads) = (0, 0);
-    while requests < MAX_REQUESTS_PER_TICK {
-        if let Some(line) = peer.stream.line() {
-            if line.len() > MAX_MESSAGE_BYTES {
-                return Err(io::Error::new(ErrorKind::InvalidData, "Request too large"));
-            }
-            if let Some(reply) = peer.rpc.dispatch(session, &line) {
-                peer.stream.queue(reply.as_bytes())?;
-            }
-            requests += 1;
-        } else {
-            if reads >= 16 || !peer.stream.read(MAX_MESSAGE_BYTES + 1)? {
-                break;
-            }
-            reads += 1;
-        }
-    }
-    Ok(())
-}
-
 impl Drop for LocalServer {
     fn drop(&mut self) {
+        {
+            let mut g = lock_run(&self.shared.run.0);
+            g.stopping = true;
+        }
+        self.shared.run.1.notify_one();
+        if let Some(helper) = self.helper.take() {
+            let _ = helper.join();
+        }
         self.watch = None; // before the sockets it watches close
-        self.listener = None;
-        if let Some(path) = &self.path {
-            local::remove_endpoint(path, &self.endpoint);
+        let mut s = lock_state(&self.shared.state);
+        s.listener = None;
+        if let Some(path) = &s.path {
+            local::remove_endpoint(path, &s.endpoint);
         }
     }
 }
@@ -391,8 +1562,14 @@ impl LocalClient {
     /// Takes the connection; drops the one before.
     pub fn adopt(&mut self, socket: UnixStream) -> io::Result<()> {
         self.disconnect();
-        self.stream = Some(Stream::new(socket)?);
+        self.stream = Some(Stream::with_descriptors(socket, true)?);
         Ok(())
+    }
+
+    /// A descriptor that arrived with what was read (`apps.connect`'s connection), if any.
+    /// Always `None` on non-Unix platforms (`apps.connect` is refused there).
+    pub fn take_descriptor(&mut self) -> Option<UnixStream> {
+        self.stream.as_mut().and_then(Stream::take_descriptor)
     }
 
     pub fn disconnect(&mut self) {
@@ -967,5 +2144,335 @@ mod tests {
         assert!(wakes() > woken_by_request, "lines left over wake at once");
         drop(client);
         drop(server); // stops the watcher
+    }
+
+    fn connected_client(server: &mut LocalServer) -> LocalClient {
+        let (server_end, client_end) = local::socket_pair().unwrap();
+        assert!(server.adopt(server_end));
+        let mut client = LocalClient::new();
+        client.adopt(client_end).unwrap();
+        client
+    }
+
+    fn call_now(server: &mut LocalServer, session: &mut Session, client: &mut LocalClient, method: &str, params: &str, now: u64) -> String {
+        client_while_polling_at(server, session, now, || client.call(method, params, SECOND).unwrap())
+    }
+
+    fn client_while_polling_at<R: Send>(server: &mut LocalServer, session: &mut Session, now: u64, action: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|scope| {
+            let client = scope.spawn(action);
+            while !client.is_finished() {
+                server.poll(session, now);
+                std::thread::yield_now();
+            }
+            client.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn engine_lifetime_and_timing() {
+        let (mut server, mut s) = (LocalServer::new(), session());
+        assert!(!server.released(), "nothing attached: not released");
+        let (mut desktop, mut kick, mut job) = (connected_client(&mut server), connected_client(&mut server), connected_client(&mut server));
+        client_while_polling(&mut server, &mut s, || {
+            assert!(desktop.call("engine.attach", "{}", SECOND).unwrap().contains(r#""accepted":true"#));
+            assert!(kick.call("engine.attach", "{}", SECOND).unwrap().contains(r#""accepted":true"#));
+            assert!(job.call("transport.get", "{}", SECOND).unwrap().contains(r#""result""#));
+        });
+        assert!(!server.released(), "attached windows keep it");
+        let _ = call_now(&mut server, &mut s, &mut desktop, "engine.release", "{}", 0);
+        assert!(!server.released(), "another window still keeps it");
+        drop(job);
+        server.poll(&mut s, 0);
+        assert!(!server.released(), "a background job is not a window");
+        drop(kick);
+        server.poll(&mut s, 0);
+        assert!(!server.released(), "a crash keeps the engine for the UI to come back to");
+        let mut back = connected_client(&mut server);
+        client_while_polling(&mut server, &mut s, || {
+            back.call("engine.attach", "{}", SECOND).unwrap();
+            back.call("engine.release", "{}", SECOND).unwrap();
+        });
+        assert!(server.released(), "the last window quit normally: released");
+
+        // One window crashes, another still open quits normally -> released.
+        let mut g = LocalServer::new();
+        let (mut first, mut second) = (connected_client(&mut g), connected_client(&mut g));
+        client_while_polling(&mut g, &mut s, || {
+            first.call("engine.attach", "{}", SECOND).unwrap();
+            second.call("engine.attach", "{}", SECOND).unwrap();
+        });
+        drop(first);
+        g.poll(&mut s, 0);
+        assert!(!g.released(), "one window crashed, the other still open");
+        let _ = call_now(&mut g, &mut s, &mut second, "engine.release", "{}", 0);
+        assert!(g.released(), "and the last one open quits normally: released");
+
+        // engine.timing schema and parameter checks.
+        let timing = call_now(&mut server, &mut s, &mut back, "engine.timing", "{}", 0);
+        assert!(timing.contains(r#""warmupBlocks":512"#), "{timing}");
+        assert!(timing.contains(r#""bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536]"#), "{timing}");
+        assert!(timing.contains(r#""workers":[]"#) && timing.contains(r#""instances":[]"#) && timing.contains(r#""callbackMax""#), "{timing}");
+        let reset = call_now(&mut server, &mut s, &mut back, "engine.timing", r#"{"reset":true}"#, 0);
+        assert!(reset.contains(r#""warmupBlocks":512"#), "{reset}");
+        let bad = call_now(&mut server, &mut s, &mut back, "engine.timing", r#"{"bogus":1}"#, 0);
+        assert!(bad.contains(r#""code":-32602"#), "{bad}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apps_relay_and_disconnect_cleanup() {
+        let (mut server, mut s) = (LocalServer::new(), session());
+        // Direct JsonRpc without a relay returns -32601 for apps.front and apps.connect.
+        let mut bare = JsonRpc::new();
+        assert!(bare.dispatch(&mut s, br#"{"jsonrpc":"2.0","id":1,"method":"apps.front","params":{"app":"a"}}"#).unwrap().contains("-32601"));
+        assert!(bare.dispatch(&mut s, br#"{"jsonrpc":"2.0","id":2,"method":"apps.connect","params":{"app":"a"}}"#).unwrap().contains("-32601"));
+
+        let mut host = connected_client(&mut server);
+        let t0 = 10_000_000_000u64;
+        // Budget for disconnect cleanup check later.
+        let _ = call_now(&mut server, &mut s, &mut host, "budget.set", r#"{"cpu":0.8,"device":8589934592}"#, t0);
+
+        let connected = call_now(&mut server, &mut s, &mut host, "apps.connect", r#"{"app":"com.example.setlist","permissions":["play"]}"#, t0);
+        assert!(connected.contains(r#""app":"com.example.setlist""#) && connected.contains(r#""connection":"#), "{connected}");
+        let fd = host.take_descriptor().expect("apps.connect hands over a socket descriptor");
+        let mut app = LocalClient::new();
+        app.adopt(fd).unwrap();
+
+        // App -> host request and answer.
+        let asked = call_now(&mut server, &mut s, &mut app, "apps.request", r#"{"action":"oscairn.pick.performance"}"#, t0);
+        assert!(asked.contains(r#""request":"#), "{asked}");
+        let req_id: u64 = asked.split(r#""request":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
+        server.poll(&mut s, t0);
+        host.poll().unwrap();
+        let host_notices = host.take_notifications();
+        assert!(
+            host_notices.iter().any(|n| n.contains("apps.requested") && n.contains("com.example.setlist") && n.contains("oscairn.pick.performance")),
+            "host hears app's request: {host_notices:?}"
+        );
+        let answered = call_now(&mut server, &mut s, &mut host, "apps.answer", &format!(r#"{{"request":{req_id},"result":"lib-7"}}"#), t0);
+        assert!(answered.contains(r#""answered":true"#), "{answered}");
+        server.poll(&mut s, t0);
+        app.poll().unwrap();
+        let app_notices = app.take_notifications();
+        assert!(app_notices.iter().any(|n| n.contains("apps.answered") && n.contains("lib-7")), "app hears answer: {app_notices:?}");
+        let dup = call_now(&mut server, &mut s, &mut app, "apps.answer", &format!(r#"{{"request":{req_id},"result":"again"}}"#), t0);
+        assert!(dup.contains("No such request"), "{dup}");
+
+        // Validation & isolation rules.
+        assert!(call_now(&mut server, &mut s, &mut host, "apps.request", r#"{"app":"com.example.other","action":"x"}"#, t0).contains("not connected"));
+        assert!(call_now(&mut server, &mut s, &mut app, "apps.request", r#"{"app":"com.example.other","action":"x"}"#, t0).contains("host"));
+        for bad in ["bad name", ".hidden", "trailing."] {
+            let r = call_now(&mut server, &mut s, &mut host, "apps.connect", &format!(r#"{{"app":"{bad}"}}"#), t0);
+            assert!(r.contains("-32602"), "bad app id {bad}: {r}");
+        }
+        assert!(call_now(&mut server, &mut s, &mut app, "apps.connect", r#"{"app":"com.example.other"}"#, t0).contains("itself"));
+        assert!(call_now(&mut server, &mut s, &mut app, "apps.connect", r#"{"permissions":["system"]}"#, t0).contains("keep its own"));
+        assert!(call_now(&mut server, &mut s, &mut app, "apps.front", r#"{"app":"com.example.setlist"}"#, t0).contains("system"));
+        assert!(call_now(&mut server, &mut s, &mut host, "apps.front", r#"{"app":"com.example.setlist"}"#, t0).contains(r#""front":true"#));
+
+        // Heartbeat: apps.ping + apps.status + apps.pong.
+        let t1 = t0 + 2_000_000_000;
+        server.poll(&mut s, t1);
+        app.poll().unwrap();
+        let ping_notices = app.take_notifications();
+        let ping_line = ping_notices.iter().find(|n| n.contains("apps.ping")).expect("app receives apps.ping");
+        let ping_num: u64 = ping_line.split(r#""ping":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
+        let pong = call_now(&mut server, &mut s, &mut app, "apps.pong", &format!(r#"{{"ping":{ping_num}}}"#), t1);
+        assert!(pong.contains(r#""accepted":true"#), "{pong}");
+        let t2 = t1 + 2_000_000_000;
+        server.poll(&mut s, t2);
+        host.poll().unwrap();
+        let status_notices = host.take_notifications();
+        assert!(
+            status_notices.iter().any(|n| n.contains("apps.status") && n.contains("com.example.setlist") && n.contains(r#""silent":0"#)),
+            "host receives apps.status with silent:0 after pong: {status_notices:?}"
+        );
+
+        // Per-app connection limit (4 total: 1 existing + 3 new). Each speaks once so the server drops its `kept` FD copy.
+        let mut extras = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS_PER_APP - 1) {
+            let r = call_now(&mut server, &mut s, &mut app, "apps.connect", "{}", t2);
+            assert!(r.contains(r#""connection":"#), "{r}");
+            let mut c = LocalClient::new();
+            c.adopt(app.take_descriptor().unwrap()).unwrap();
+            assert!(call_now(&mut server, &mut s, &mut c, "session.hello", "{}", t2).contains("protocolVersion"));
+            extras.push(c);
+        }
+        let over = call_now(&mut server, &mut s, &mut app, "apps.connect", "{}", t2);
+        assert!(over.contains("Too many connections for this app"), "{over}");
+        drop(extras);
+        server.poll(&mut s, t2);
+        assert_eq!(server.clients(), 2, "only host and main app remain");
+
+        // Pending request cancellation + memory reservation freed after grace on disconnect.
+        let launched = call_now(&mut server, &mut s, &mut host, "memory.launch", r#"{"app":"com.example.setlist","reserve":67108864}"#, t2);
+        assert!(launched.contains(r#""admitted":true"#), "{launched}");
+        let pending = call_now(&mut server, &mut s, &mut host, "apps.request", r#"{"app":"com.example.setlist","action":"save"}"#, t2);
+        let pending_id: u64 = pending.split(r#""request":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
+        drop(app);
+        server.poll(&mut s, t2 + 100_000_000);
+        server.poll(&mut s, t2 + 200_000_000);
+        host.poll().unwrap();
+        let cancel_notices = host.take_notifications();
+        assert!(
+            cancel_notices.iter().any(|n| n.contains("apps.answered") && n.contains(&format!(r#""request":{pending_id},"result":"""#))),
+            "pending request canceled on disconnect: {cancel_notices:?}"
+        );
+        // Before 3s grace: still running.
+        let mid = call_now(&mut server, &mut s, &mut host, "memory.state", "{}", t2 + 1_000_000_000);
+        assert!(mid.contains("com.example.setlist"), "kept during grace: {mid}");
+        // After 3s grace: freed.
+        let after = call_now(&mut server, &mut s, &mut host, "memory.state", "{}", t2 + 5_000_000_000);
+        assert!(!after.contains("com.example.setlist"), "freed after grace: {after}");
+    }
+
+    #[test]
+    fn apps_lifecycle_rpc() {
+        let folder = Folder::new();
+        let prev = std::env::var_os("OSCAIRN_DATA_HOME");
+        std::env::set_var("OSCAIRN_DATA_HOME", &folder.0);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
+                    None => std::env::remove_var("OSCAIRN_DATA_HOME"),
+                }
+            }
+        }
+        let _restore = Restore(prev);
+
+        let apps_dir = folder.0.join("Apps");
+        let app_data = folder.0.join("AppData").join("com.example.demo");
+        let v1 = apps_dir.join("com.example.demo@1.0.0");
+        let v2 = apps_dir.join("com.example.demo@2.0.0");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        std::fs::write(app_data.join("state.json"), "{}").unwrap();
+        let rec = r#"{"listing":"com.example.demo","name":"Demo","installed":100,"key":"k","status":"trusted","permissions":["play"]}"#;
+        std::fs::write(v1.join("installed.json"), rec).unwrap();
+        std::fs::write(v2.join("installed.json"), rec).unwrap();
+
+        let (mut server, mut s) = (LocalServer::new(), session());
+        let mut client = connected_client(&mut server);
+
+        // apps.failed rolls back 2.0.0 -> 1.0.0.
+        let rolled = call_now(&mut server, &mut s, &mut client, "apps.failed", r#"{"app":"com.example.demo","version":"2.0.0"}"#, 0);
+        assert_eq!(rolled, r#"{"jsonrpc":"2.0","id":1,"result":{"version":"1.0.0"}}"#);
+        assert!(!v2.exists() && v1.exists());
+
+        // apps.started with a new 3.0.0 removes 1.0.0.
+        let v3 = apps_dir.join("com.example.demo@3.0.0");
+        std::fs::create_dir_all(&v3).unwrap();
+        std::fs::write(v3.join("installed.json"), rec).unwrap();
+        let started = call_now(&mut server, &mut s, &mut client, "apps.started", r#"{"app":"com.example.demo","version":"3.0.0"}"#, 0);
+        assert_eq!(started, r#"{"jsonrpc":"2.0","id":2,"result":{"version":"3.0.0"}}"#);
+        assert!(!v1.exists() && v3.exists());
+
+        // apps.removeData refuses while installed.
+        let blocked = call_now(&mut server, &mut s, &mut client, "apps.removeData", r#"{"app":"com.example.demo"}"#, 0);
+        assert!(blocked.contains("-32005") && blocked.contains("installed"), "{blocked}");
+
+        // Uninstall manually and remove data.
+        std::fs::remove_dir_all(&v3).unwrap();
+        let removed = call_now(&mut server, &mut s, &mut client, "apps.removeData", r#"{"app":"com.example.demo"}"#, 0);
+        assert_eq!(removed, r#"{"jsonrpc":"2.0","id":4,"result":{"removed":true}}"#);
+        assert!(!app_data.exists());
+    }
+
+    #[test]
+    fn load_window_serves_safe_and_refuses_mutating() {
+        let (mut server, mut s) = (LocalServer::new(), session());
+        let (mut loader, mut watcher) = (connected_client(&mut server), connected_client(&mut server));
+
+        // 1. Inside load_window: session.hello and session.status succeed; transport.set gets -32009 and engine.busy follows.
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (e1, r1) = (entered.clone(), release.clone());
+        DISPATCH_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |sess, line| {
+                if std::str::from_utf8(line).is_ok_and(|t| t.contains("transport.get")) {
+                    load_window(sess, || {
+                        e1.store(true, Ordering::Release);
+                        while !r1.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    });
+                }
+            }));
+        });
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                DISPATCH_HOOK.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        let _clear = ClearHook;
+
+        let load_id = loader.send("transport.get", "{}", SECOND).unwrap();
+        std::thread::scope(|scope| {
+            let e2 = entered.clone();
+            let r2 = release.clone();
+            let w_handle = scope.spawn(move || {
+                while !e2.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                // Wait past TAKEOVER (25 ms) so the scoped helper thread is serving.
+                std::thread::sleep(Duration::from_millis(45));
+                let hello = watcher.call("session.hello", "{}", SECOND).unwrap();
+                let status = watcher.call("session.status", "{}", SECOND).unwrap();
+                let mutate = watcher.call("transport.set", r#"{"tempo":130}"#, SECOND).unwrap();
+                r2.store(true, Ordering::Release);
+                (watcher, hello, status, mutate)
+            });
+            server.poll(&mut s, 0);
+            let (mut watcher, hello, status, mutate) = w_handle.join().unwrap();
+            assert!(hello.contains("protocolVersion"), "hello runs during load: {hello}");
+            assert!(status.contains("sampleRate"), "safe read runs inside load_window: {status}");
+            assert!(mutate.contains("-32009") && mutate.contains(r#""busy":"transport.get""#), "mutation refused during load: {mutate}");
+            watcher.poll().unwrap();
+            let notices = watcher.take_notifications();
+            assert!(notices.iter().any(|n| n.contains("engine.busy") && n.contains(r#""busy":false"#)), "engine.busy clears after load: {notices:?}");
+        });
+        assert!(loader.wait(load_id, SECOND).unwrap().contains(r#""tempo""#));
+
+        // 2. Outside load_window: session.hello still succeeds, while session.status is refused with -32009.
+        let (mut server, mut s) = (LocalServer::new(), session());
+        let (mut loader, mut watcher) = (connected_client(&mut server), connected_client(&mut server));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (e1, r1) = (entered.clone(), release.clone());
+        DISPATCH_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |_sess, line| {
+                if std::str::from_utf8(line).is_ok_and(|t| t.contains("transport.get")) {
+                    e1.store(true, Ordering::Release);
+                    while !r1.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }));
+        });
+        let load_id = loader.send("transport.get", "{}", SECOND).unwrap();
+        std::thread::scope(|scope| {
+            let e2 = entered.clone();
+            let r2 = release.clone();
+            let w_handle = scope.spawn(move || {
+                while !e2.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(45));
+                let hello = watcher.call("session.hello", "{}", SECOND).unwrap();
+                let status = watcher.call("session.status", "{}", SECOND).unwrap();
+                r2.store(true, Ordering::Release);
+                (hello, status)
+            });
+            server.poll(&mut s, 0);
+            let (hello, status) = w_handle.join().unwrap();
+            assert!(hello.contains("protocolVersion"), "hello runs outside load_window: {hello}");
+            assert!(status.contains("-32009"), "session.status refused outside load_window: {status}");
+        });
+        assert!(loader.wait(load_id, SECOND).unwrap().contains(r#""tempo""#));
     }
 }

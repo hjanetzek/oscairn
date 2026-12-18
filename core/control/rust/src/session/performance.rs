@@ -65,8 +65,12 @@ struct Digest {
     checked: Option<Instant>,
 }
 
+mod import;
 mod load;
 mod pool;
+mod prepare;
+
+pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 
 /// The Session's Performance state so far.
 #[derive(Default)]
@@ -90,9 +94,24 @@ pub(super) struct State {
     /// The folder the open Performance's saved files are in (openRoot_), as given.
     pub(super) open_root: Option<String>,
     /// Whether this engine has opened or saved one (opened_), which reopenPerformance reads.
-    opened: bool,
+    pub(super) opened: bool,
+    /// Path to `last.json` once `reopenPerformance` has been called (last_).
+    pub(super) last: Option<PathBuf>,
+    /// The exact bytes last written to or read from `last.json` (remembered_).
+    pub(super) remembered: String,
+    /// Next Performance prepared ahead (prepared_) and whether it is opportunistic (preparedOpportunistic_).
+    pub(in crate::session) prepared: Option<Box<load::Prepared>>,
+    pub(in crate::session) prepared_opportunistic: bool,
+    /// Further neighbor Performances prepared ahead as opportunistic data (preparedMore_).
+    pub(in crate::session) prepared_more: Vec<load::Prepared>,
+    /// While auditioning a Performance: take over none of the set-aside instances and do not remember/update open_root (keepInstances_).
+    pub(in crate::session) keep_instances: bool,
+    /// Refused loads count, latest refusal message, and notices recorded by reopenPerformance (Session::refusedLoads_, refusal_, notices_).
+    pub(in crate::session) refused_loads: u64,
+    pub(in crate::session) refusal: String,
+    pub(in crate::session) notices: Vec<String>,
     /// What the documents loaded said of the builds of their plugins (lock_).
-    lock: Vec<LockEntry>,
+    pub(super) lock: Vec<LockEntry>,
     digests: BTreeMap<String, Digest>,
     /// Keep the tempo playing when switching Performances (keepTempo_, issue #471).
     pub(in crate::session) keep_tempo: bool,
@@ -105,6 +124,23 @@ pub(super) fn saved_keep_tempo() -> bool {
     let t = text.trim_start();
     let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
     digits.bytes().take_while(u8::is_ascii_digit).any(|c| c != b'0')
+}
+
+pub(in crate::session) fn weakly_canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+    let mut out = std::fs::canonicalize(cur).ok()?;
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    Some(out)
 }
 
 pub(super) fn bad(why: impl std::fmt::Display) -> String {
@@ -499,15 +535,29 @@ impl Session {
         self.mark_saved();
         // A root for garbage collection (RFC 0009 step 4): what it uses stays installed.
         add_root(Path::new(directory), &assets)?;
-        self.remember();
+        self.remember(Path::new(directory));
         self.performance.open_root = Some(directory.to_owned()); // the open Performance's saved files are now here
         Ok(())
     }
 
-    /// Session::remember: this engine has opened or saved one. shortcut: no last.json yet (reopenPerformance names it),
-    /// so nothing is written, as in a C++ engine that has not reopened one.
-    pub(super) fn remember(&mut self) {
+    /// Session::remember: records this Performance in `last.json` once `reopenPerformance` has named it.
+    pub(in crate::session) fn remember(&mut self, folder: &Path) {
         self.performance.opened = true;
+        let Some(last) = self.performance.last.clone() else { return };
+        let canonical = weakly_canonical(folder).unwrap_or_else(|| folder.to_path_buf());
+        let id_part = if self.performance.info.id.is_empty() {
+            String::new()
+        } else {
+            format!(r#","id":{}"#, json::quote(&self.performance.info.id))
+        };
+        let text = format!(r#"{{"performance":{}{id_part}}}"#, json::quote(&canonical.to_string_lossy())) + "\n";
+        if text == self.performance.remembered {
+            return; // written only when it changes: the same one opened again writes nothing
+        }
+        match crate::files::write_atomically(&last, &text) {
+            Ok(()) => self.performance.remembered = text,
+            Err(e) => eprintln!("oscairn: the open Performance is not remembered: {e}"),
+        }
     }
 
     /// Session::lockPlugin: a plugin into a lock being written: this platform's build by its digest (once per build)
@@ -552,7 +602,7 @@ impl Session {
 
     /// Session::writeDocument for a Performance: performance.json and its plugins' saved state, in a new folder
     /// published whole; the info it was saved with, and the sound assets it names.
-    pub(super) fn write_document(&mut self, directory: &str, mut info: PerformanceInfo) -> Result<(PerformanceInfo, Vec<AssetRef>), String> {
+    pub(in crate::session) fn write_document(&mut self, directory: &str, mut info: PerformanceInfo) -> Result<(PerformanceInfo, Vec<AssetRef>), String> {
         if self.staged {
             return Err(bad("commit staged graph edits before saving"));
         }

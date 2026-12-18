@@ -82,6 +82,24 @@ impl Transport {
         }
     }
 
+    pub fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+
+    /// Transport::setSampleRate: scales sample positions to keep the beat position, resets clock intervals, and ends any ramp.
+    pub fn set_sample_rate(&mut self, rate: f64) {
+        if !rate.is_finite() || rate <= 0.0 || rate == self.rate {
+            return;
+        }
+        let scale = rate / self.rate;
+        self.position = (self.position as f64 * scale).round() as i64;
+        self.anchor_sample = (self.anchor_sample as f64 * scale).round() as i64;
+        self.rate = rate;
+        self.interval_count = 0;
+        self.interval_next = 0;
+        self.ramping = false;
+    }
+
     fn beats_now(&self) -> f64 {
         self.anchor_beats + (self.position - self.anchor_sample) as f64 / self.rate * self.tempo / 60.0
     }

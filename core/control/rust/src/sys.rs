@@ -127,6 +127,120 @@ mod unix {
         usize::try_from(n).map_err(|_| io::Error::last_os_error())
     }
 
+    fn close_on_exec(fd: Raw) {
+        // SAFETY: fd is an open descriptor just received via SCM_RIGHTS.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            // SAFETY: setting FD_CLOEXEC on an open descriptor.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+
+    /// Sends one byte accompanied by a single file descriptor via `SCM_RIGHTS` (local_transport.cpp's `sendDescriptor`).
+    pub fn send_fd(socket: &UnixStream, byte: u8, passed: Raw) -> io::Result<usize> {
+        use std::mem::{size_of, zeroed};
+        #[repr(C)]
+        union Control {
+            // SAFETY: CMSG_SPACE(size_of::<Raw>()) is at most 64 bytes on all supported Unix targets.
+            buf: [u8; 64],
+            _align: libc::cmsghdr,
+        }
+        // SAFETY: CMSG_SPACE is a pure alignment calculation.
+        let space = unsafe { libc::CMSG_SPACE(size_of::<Raw>() as u32) } as usize;
+        if space > 64 {
+            return Err(io::Error::other("SCM_RIGHTS control buffer too small"));
+        }
+        let mut data = byte;
+        let mut io = libc::iovec { iov_base: (&mut data as *mut u8).cast(), iov_len: 1 };
+        // SAFETY: zero-initialized control buffer and msghdr are valid; all active fields are set below.
+        let mut control: Control = unsafe { zeroed() };
+        // SAFETY: msghdr is a plain C struct; zeroing handles platform-specific padding.
+        let mut msg: libc::msghdr = unsafe { zeroed() };
+        msg.msg_iov = &mut io;
+        msg.msg_iovlen = 1;
+        // SAFETY: reading the byte-array view of a zero-initialized union.
+        msg.msg_control = unsafe { control.buf.as_mut_ptr() }.cast();
+        msg.msg_controllen = space as _;
+        // SAFETY: msg_control points to `space` bytes aligned for cmsghdr.
+        let header = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+        if header.is_null() {
+            return Err(io::Error::other("SCM_RIGHTS header missing"));
+        }
+        // SAFETY: header points inside `control.buf` with room for `Raw`.
+        unsafe {
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(size_of::<Raw>() as u32) as _;
+            std::ptr::copy_nonoverlapping((&passed as *const Raw).cast::<u8>(), libc::CMSG_DATA(header), size_of::<Raw>());
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0;
+        // SAFETY: `socket` is open and `msg` points to valid stack buffers for the call's duration.
+        let n = unsafe { libc::sendmsg(raw(socket), &msg, flags) };
+        usize::try_from(n).map_err(|_| io::Error::last_os_error())
+    }
+
+    /// Reads bytes and any accompanying `SCM_RIGHTS` descriptors (local_transport.cpp's `Stream::read`).
+    /// Sets `FD_CLOEXEC` on every received descriptor; keeps up to 8 when `take` is true, and closes the rest.
+    pub fn recv_with_fds(socket: &UnixStream, buf: &mut [u8], received: &mut std::collections::VecDeque<UnixStream>, take: bool) -> io::Result<usize> {
+        use std::mem::{size_of, zeroed};
+        use std::os::fd::FromRawFd;
+        #[repr(C)]
+        union Control {
+            buf: [u8; 128],
+            _align: libc::cmsghdr,
+        }
+        // SAFETY: CMSG_SPACE is a pure alignment calculation.
+        let space = (unsafe { libc::CMSG_SPACE((4 * size_of::<Raw>()) as u32) } as usize).min(128);
+        let mut io = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        // SAFETY: zero-initialized control buffer and msghdr.
+        let mut control: Control = unsafe { zeroed() };
+        // SAFETY: zero-initialized msghdr.
+        let mut msg: libc::msghdr = unsafe { zeroed() };
+        msg.msg_iov = &mut io;
+        msg.msg_iovlen = 1;
+        // SAFETY: byte-array view of zero-initialized union.
+        msg.msg_control = unsafe { control.buf.as_mut_ptr() }.cast();
+        msg.msg_controllen = space as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0;
+        // SAFETY: `socket` is open and `msg` points to valid writable buffers.
+        let n = unsafe { libc::recvmsg(raw(socket), &mut msg, flags) };
+        let count = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        #[allow(clippy::useless_conversion)]
+        let control_len = usize::try_from(msg.msg_controllen).unwrap_or(0);
+        if control_len > 0 {
+            // SAFETY: recvmsg populated `msg_controllen` bytes in `msg_control`.
+            let base_len = unsafe { libc::CMSG_LEN(0) } as usize;
+            // SAFETY: `msg` holds valid control messages returned by the kernel.
+            let mut header = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+            while !header.is_null() {
+                // SAFETY: `header` was returned by CMSG_FIRSTHDR / CMSG_NXTHDR for `msg`.
+                let (level, kind, len, data) = unsafe { ((*header).cmsg_level, (*header).cmsg_type, (*header).cmsg_len as usize, libc::CMSG_DATA(header)) };
+                if level == libc::SOL_SOCKET && kind == libc::SCM_RIGHTS && len >= base_len {
+                    let fds = (len - base_len) / size_of::<Raw>();
+                    for i in 0..fds {
+                        // SAFETY: `data` has at least `fds` `Raw` descriptors.
+                        let fd = unsafe { std::ptr::read_unaligned(data.add(i * size_of::<Raw>()).cast::<Raw>()) };
+                        close_on_exec(fd);
+                        // SAFETY: `fd` is a newly received, uniquely owned file descriptor from SCM_RIGHTS.
+                        let owned = unsafe { UnixStream::from_raw_fd(fd) };
+                        if take && received.len() < 8 {
+                            received.push_back(owned);
+                        }
+                    }
+                }
+                // SAFETY: advancing to the next control message within `msg`.
+                header = unsafe { libc::CMSG_NXTHDR(&msg, header) };
+            }
+        }
+        Ok(count)
+    }
+
     /// kill(pid, 0) failing with ESRCH: no process has that ID (removeStaleStaging's check).
     /// Ends the process at once, as C's _Exit: no atexit handlers, no static destructors.
     pub fn exit_now(code: i32) -> ! {
@@ -187,6 +301,27 @@ mod unix {
     pub fn hard_link_count(path: &Path) -> io::Result<(bool, u64, u64)> {
         let meta = std::fs::symlink_metadata(path)?;
         Ok((meta.is_file(), meta.nlink(), meta.len()))
+    }
+
+    /// Current local time formatted as `YYYY-MM-DD HH-MM-SS` (RFC 0020 take folder stamp).
+    pub fn local_timestamp() -> String {
+        // SAFETY: `libc::time` accepts null and returns the current Unix timestamp.
+        let now = unsafe { libc::time(std::ptr::null_mut()) };
+        // SAFETY: `libc::tm` is a plain-data struct.
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: `now` and `local` are valid pointers; `localtime_r` is thread-safe.
+        if unsafe { libc::localtime_r(&now, &mut local) }.is_null() {
+            return "1970-01-01 00-00-00".to_owned();
+        }
+        format!(
+            "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            local.tm_year + 1900,
+            local.tm_mon + 1,
+            local.tm_mday,
+            local.tm_hour,
+            local.tm_min,
+            local.tm_sec
+        )
     }
 }
 
@@ -613,5 +748,27 @@ mod windows {
         let plain = info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0;
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         Ok((plain, u64::from(info.nNumberOfLinks), size))
+    }
+
+    /// Current local time formatted as `YYYY-MM-DD HH-MM-SS` (RFC 0020 take folder stamp).
+    pub fn local_timestamp() -> String {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut st = SystemTime { w_year: 1970, w_month: 1, w_day_of_week: 0, w_day: 1, w_hour: 0, w_minute: 0, w_second: 0, w_milliseconds: 0 };
+        // SAFETY: `st` is a valid writable `SYSTEMTIME` struct.
+        unsafe { GetLocalTime(&mut st) };
+        format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
     }
 }

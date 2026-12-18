@@ -1342,6 +1342,7 @@ impl Session {
             return;
         }
         self.midi_inputs = inputs;
+        self.apply_ignored();
         if !self.parts.iter().any(|p| !p.input.devices.is_empty()) {
             return;
         }

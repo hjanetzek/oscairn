@@ -73,6 +73,16 @@ impl Host {
         matches!(self, Host::Pool(_))
     }
 
+    /// Whether this host runs the plugin out-of-process in a worker (always `false` until `Host::Worker` lands).
+    pub fn in_worker(&self) -> bool {
+        false
+    }
+
+    /// Resident memory reported by a worker process (0 for in-process plugins, matching C++ `PluginHost::residentBytes`).
+    pub fn resident_bytes(&self) -> u64 {
+        0
+    }
+
     pub fn failure(&self) -> String {
         match self {
             Host::Direct(h) => h.failure().to_owned(),
@@ -258,6 +268,20 @@ impl Host {
         match self {
             Host::Direct(h) => h.declared_memory(),
             Host::Pool(p) => p.declared_memory(),
+        }
+    }
+
+    pub fn effect_context(&self) -> Result<Instance, Failure> {
+        match self {
+            Host::Direct(h) => h.effect_context(),
+            Host::Pool(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
+        }
+    }
+
+    pub fn presets(&self) -> Vec<(String, String)> {
+        match self {
+            Host::Direct(h) => h.presets(),
+            Host::Pool(p) => p.base().presets(),
         }
     }
 
@@ -922,6 +946,8 @@ impl PreparedInstrument {
             r.deadline_misses += v.deadline_misses;
             r.control_silences += v.control_silences;
             r.idle_blocks += v.idle_blocks;
+            r.restarts += v.restarts;
+            r.cpu_microseconds += v.cpu_microseconds;
         }
         r.dropped_events += self.drops.load(Relaxed);
         r.process_errors += self.errors.load(Relaxed);

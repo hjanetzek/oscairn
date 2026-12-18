@@ -3,6 +3,7 @@
 //! plugin_host.cpp's ClapHost does over clap_host.h's rust_clap_* calls, as direct calls into the host, its C++
 //! exceptions as Failures of the same kind and message.
 use crate::bindings::oscairn_clap_assets;
+use crate::discovery;
 use crate::event::Event;
 use crate::host::{self, *};
 use crate::more;
@@ -55,6 +56,8 @@ pub struct Statistics {
     pub deadline_misses: u64,
     pub control_silences: u64,
     pub idle_blocks: u64,
+    pub restarts: u64,
+    pub cpu_microseconds: f64,
 }
 
 impl Drop for Instance {
@@ -329,6 +332,27 @@ impl Instance {
     pub fn load_state(&self, directory: &str) -> Result<(), Failure> {
         more::load_state_files(self.0, directory)
     }
+    /// The plugin's CLAP presets as `(uri, name)` pairs, as ClapHost::presets (plugin_host.cpp).
+    pub fn presets(&self) -> Vec<(String, String)> {
+        if self.1.is_some() {
+            return Vec::new();
+        }
+        let h = self.h();
+        let Some(library) = h.library.with(|l| l.clone()) else { return Vec::new() };
+        if !main(&h) || library.entry.is_null() {
+            return Vec::new();
+        }
+        let id = h.info.with(|i| i.id.to_string_lossy().into_owned());
+        // SAFETY: the library's initialized entry, alive as long as it.
+        let index = discovery::index_presets(unsafe { &*library.entry }, std::slice::from_ref(&id), std::time::Duration::from_secs(10), h.assets.get().as_ref());
+        index
+            .presets
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|p| (preset_uri(p.kind, &p.location, &p.load_key), p.name.clone()))
+            .collect()
+    }
     /// A CLAP preset by its URI (clap-preset:KIND:LOCATION#LOAD_KEY), as ClapHost::loadPreset.
     pub fn load_preset(&self, uri: &str) -> Result<(), Failure> {
         let (kind, location, key) = preset_from(uri)?;
@@ -549,6 +573,8 @@ impl Instance {
             deadline_misses: h.deadline_misses.load(SeqCst),
             control_silences: h.control_silences.load(SeqCst),
             idle_blocks: h.idle_blocks.load(SeqCst),
+            restarts: 0,
+            cpu_microseconds: f(&h.total_us),
         }
     }
     pub fn asleep(&self) -> bool {
@@ -592,6 +618,21 @@ fn cstr_text(s: &str) -> &str {
 }
 
 /// A preset URI's parts (plugin_host.cpp's presetFrom): clap-preset:KIND:LOCATION#LOAD_KEY, percent-decoded.
+fn encode_part(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.bytes() {
+        if c < 0x20 || matches!(c, b'%' | b':' | b'#' | 0x7f) {
+            out.extend_from_slice(&[b'%', HEX[(c >> 4) as usize], HEX[(c & 15) as usize]]);
+        } else {
+            out.push(c);
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+fn preset_uri(kind: u32, location: &str, load_key: &str) -> String {
+    format!("clap-preset:{kind}:{}#{}", encode_part(location), encode_part(load_key))
+}
 fn preset_from(uri: &str) -> Result<(u32, String, String), Failure> {
     const SCHEME: &str = "clap-preset:";
     let not_one = || Failure::invalid("Not a CLAP preset URI");
