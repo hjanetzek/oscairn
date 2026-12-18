@@ -671,7 +671,8 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
-        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send" => {
+        "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send"
+        | "parts.addLane" | "parts.removeLane" | "parts.lane" => {
             parts_edit(session, method, p)
         }
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
@@ -1728,6 +1729,42 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
         "parts.removeSplit" => {
             fields(p, &["part", "split"])?;
             session.remove_split(integer(p.member("part"), u32::MAX)?, integer(p.member("split"), u32::MAX)?).map_err(refused)?;
+        }
+        "parts.addLane" => {
+            fields(p, &["part", "split"])?;
+            let lane = session.add_lane(integer(p.member("part"), u32::MAX)?, integer(p.member("split"), u32::MAX)?).map_err(refused)?;
+            return Ok(format!(r#"{{"lane":{lane}}}"#));
+        }
+        "parts.removeLane" => {
+            fields(p, &["part", "split", "lane"])?;
+            session
+                .remove_lane(integer(p.member("part"), u32::MAX)?, integer(p.member("split"), u32::MAX)?, integer(p.member("lane"), u32::MAX)?)
+                .map_err(refused)?;
+        }
+        "parts.lane" => {
+            fields(p, &["part", "split", "lane", "zones", "level", "pan", "mute", "solo"])?;
+            let (part, split, lane) = (
+                integer(p.member("part"), u32::MAX)?,
+                integer(p.member("split"), u32::MAX)?,
+                integer(p.member("lane"), u32::MAX)?,
+            );
+            let mut settings = session.lane_settings(part, split, lane).unwrap_or_default();
+            if p.member("zones").is_some() {
+                settings.zones = zones_from(p.member("zones"))?;
+            }
+            if p.member("level").is_some() {
+                settings.level = number(p.member("level"))?;
+            }
+            if p.member("pan").is_some() {
+                settings.pan = number(p.member("pan"))?;
+            }
+            if p.member("mute").is_some() {
+                settings.mute = boolean(p.member("mute"))?;
+            }
+            if p.member("solo").is_some() {
+                settings.solo = boolean(p.member("solo"))?;
+            }
+            session.set_lane(part, split, lane, &settings).map_err(refused)?;
         }
         _ => {
             fields(p, &["part", "index", "node", "split", "lane"])?;
