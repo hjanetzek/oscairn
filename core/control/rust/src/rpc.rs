@@ -35,6 +35,7 @@ mod trust;
 mod versions;
 pub use apps::AppRelay;
 pub(crate) use controls::curve_from;
+pub(crate) use assignments::host_controllers;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -2427,6 +2428,63 @@ impl JsonRpc {
     fn record(&mut self, tag: u8, text: &[u8]) {
         transcript::record(&mut self.client, tag, text);
     }
+}
+
+/// The host's answer to audio.devices or audio.set (capi's audio host), in audio.devices' own JSON.
+pub(crate) fn audio_devices_from(v: &Value) -> std::result::Result<crate::session::AudioDevices, String> {
+    let read = || -> Result<crate::session::AudioDevices> {
+        let list = |l: Option<&Value>| -> Result<Vec<crate::session::AudioDevice>> {
+            let mut out = Vec::new();
+            for d in array(l, 1024, 0)? {
+                let mut a = crate::session::AudioDevice { name: string(d.member("name"))?.to_owned(), ..Default::default() };
+                for r in array(d.member("sampleRates"), 64, 0)? {
+                    a.sample_rates.push(number(Some(r))?);
+                }
+                for b in array(d.member("bufferSizes"), 64, 0)? {
+                    a.buffer_sizes.push(integer(Some(b), u32::MAX)?);
+                }
+                out.push(a);
+            }
+            Ok(out)
+        };
+        Ok(crate::session::AudioDevices {
+            outputs: list(v.member("outputs"))?,
+            inputs: list(v.member("inputs"))?,
+            output: string(v.member("output"))?.to_owned(),
+            input: string(v.member("input"))?.to_owned(),
+            sample_rate: number(v.member("sampleRate"))?,
+            buffer_size: integer(v.member("bufferSize"), u32::MAX)?,
+            source: string(v.member("source"))?.to_owned(),
+            notice: string(v.member("notice"))?.to_owned(),
+            fixed: boolean(v.member("fixed"))?,
+        })
+    };
+    read().map_err(|f| format!("the host's audio devices: {}", f.message))
+}
+
+/// The host's MIDI ports as controllers.inputs lists them ({"inputs":[...]}), for capi's controller host.
+pub(crate) fn midi_ports_from(v: &Value) -> std::result::Result<Vec<crate::session::MidiPort>, String> {
+    let read = || -> Result<Vec<crate::session::MidiPort>> {
+        let names = |l: Option<&Value>| -> Result<Vec<String>> { array(l, 1024, 0)?.iter().map(|x| string(Some(x)).map(str::to_owned)).collect() };
+        let mut out = Vec::new();
+        for p in array(v.member("inputs"), 1024, 0)? {
+            let mut profiles = Vec::new();
+            for f in array(p.member("profiles"), 1024, 0)? {
+                profiles.push(crate::session::ControllerProfile { id: string(f.member("id"))?.to_owned(), name: string(f.member("name"))?.to_owned() });
+            }
+            out.push(crate::session::MidiPort {
+                name: string(p.member("name"))?.to_owned(),
+                profiles,
+                automatic: boolean(p.member("automatic"))?,
+                chosen: names(p.member("chosen"))?,
+                playing: names(p.member("playing"))?,
+                use_kind: string(p.member("use"))?.to_owned(),
+                ignored: boolean(p.member("ignored"))?,
+            });
+        }
+        Ok(out)
+    };
+    read().map_err(|f| format!("the host's MIDI ports: {}", f.message))
 }
 
 fn session_status_json(session: &Session) -> String {

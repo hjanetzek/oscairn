@@ -12,10 +12,36 @@ extern "C" {
 typedef struct OscairnSession OscairnSession;
 typedef struct OscairnSessionAudio OscairnSessionAudio;
 typedef struct OscairnServer OscairnServer;
+typedef struct OscairnControllerMidi OscairnControllerMidi;
 
-/// The session with the startup Performance from the plugins in `plugins`; `worker` and `scan` the plugins' helpers
-/// (empty: the environment's). Null if it fails.
-OscairnSession* oscairn_session_new( double rate, uint32_t frames, const char* plugins, const char* worker, const char* scan, char* error, size_t size );
+/// An audio layout's port: kick::clap::Port's ID and channels.
+typedef struct OscairnPort { uint32_t id, channels; } OscairnPort;
+/// Session::MidiClockEvent's layout.
+typedef struct OscairnClock { uint8_t status; int64_t sampleTime; uint16_t songPosition; } OscairnClock;
+/// Graph::MidiMessage's layout: a message for the hardware MIDI outputs whose numbers are bits of `ports`.
+typedef struct OscairnMidi { uint32_t time; uint64_t ports; uint8_t size; uint8_t bytes[3]; } OscairnMidi;
+/// A MIDI input or output the host has (MidiEndpoint): kind 0 built in, 1 port, 2 USB, 3 network.
+typedef struct OscairnEndpoint { uint32_t kind; uint8_t source; const char* name; uint32_t port; } OscairnEndpoint;
+/// What the host says of itself (Session::setHostStatus); `notice` empty or null for none.
+typedef struct OscairnHostStatus
+{
+    const OscairnEndpoint* inputs; uint32_t inputCount;
+    const OscairnEndpoint* outputs; uint32_t outputCount;
+    bool audioReady; const char* audioDevice; double sampleRate; uint32_t bufferSize; double cpuLoad;
+    uint64_t audioUnderruns, audioDeviceList, midiPortList, midiEventDrops;
+    const char* notice;
+} OscairnHostStatus;
+/// A panel lamp (Control::Lamp): `number` and `level` -1 and `hasColor` false for none.
+typedef struct OscairnLamp { const char* control; int32_t number; bool on; int32_t level; bool hasColor; uint8_t color[3]; } OscairnLamp;
+/// The panel's lamps: 1 into `unknown` for each lamp the panel has not, the count sent into `sent`; whether supported.
+typedef bool ( *OscairnLampCall )( void* context, const OscairnLamp* lamps, size_t count, uint8_t* unknown, uint32_t* sent );
+/// A host call answering in JSON: the answer (cut to `size`) into `reply`, its length returned; {"error":TEXT} to refuse.
+typedef size_t ( *OscairnJsonCall )( void* context, const char* request, char* reply, size_t size );
+
+/// The session with the audio layout (no outputs: a stereo main) and the startup Performance from the plugins in `plugins`;
+/// `worker` and `scan` the plugins' helpers (empty: the environment's). Null if it fails.
+OscairnSession* oscairn_session_new( double rate, uint32_t frames, const OscairnPort* inputs, uint32_t inputCount, const OscairnPort* outputs, uint32_t outputCount,
+                                     const char* plugins, const char* worker, const char* scan, char* error, size_t size );
 void oscairn_session_free( OscairnSession* session );
 /// The audio side, once; freed after the audio thread's last process().
 OscairnSessionAudio* oscairn_session_take_audio( OscairnSession* session );
@@ -23,6 +49,33 @@ void oscairn_session_audio_free( OscairnSessionAudio* audio );
 bool oscairn_session_audio_process( OscairnSessionAudio* audio, float* const* outputs, uint32_t channels, uint32_t frames );
 bool oscairn_session_service( OscairnSession* session, char* error, size_t size );
 void oscairn_session_set_playing( OscairnSession* session, bool playing );
+/// Session::process, the audio thread's: `events` are kick::clap::Event (64 bytes each), `sources` one each or null.
+bool oscairn_session_audio_process_with( OscairnSessionAudio* audio, const float* const* inputs, uint32_t inputCount, float* const* outputs, uint32_t outputCount,
+                                         uint32_t frames, const void* events, uint32_t count, const uint8_t* sources, const OscairnClock* clocks, uint32_t clockCount );
+/// The last block's MIDI for hardware outputs, in time order (Session::midiOutput); audio thread.
+size_t oscairn_session_audio_midi_output( const OscairnSessionAudio* audio, const OscairnMidi** messages );
+void oscairn_session_audio_panic_input( OscairnSessionAudio* audio );
+/// The controller input's MIDI handle, for the MIDI threads (Session::controllerMidi): push allocates nothing, takes no lock.
+OscairnControllerMidi* oscairn_session_controller_midi( const OscairnSession* session );
+void oscairn_controller_midi_free( OscairnControllerMidi* midi );
+bool oscairn_controller_midi_push( const OscairnControllerMidi* midi, uint8_t source, const uint8_t* bytes, size_t size );
+void oscairn_session_set_controller_wake( OscairnSession* session, void ( *wake )( void* ), void* context );
+void oscairn_session_service_controllers( OscairnSession* session );
+/// Session::controllerControl: kind 0 absolute, 1 relative, 2 switch; with `navigation`, action 0 move, 1 confirm, 2 cancel, 3 step.
+bool oscairn_session_controller_control( OscairnSession* session, const char* control, uint32_t kind, double value, bool navigation, uint32_t action, int32_t pane, int32_t steps );
+bool oscairn_session_pad( OscairnSession* session, uint32_t index, bool on, double velocity );
+bool oscairn_session_set_sample_rate( OscairnSession* session, double rate, char* error, size_t size );
+void oscairn_session_set_host_status( OscairnSession* session, const OscairnHostStatus* status );
+/// setControllers (`host` false) or setHostControllers (true) as JSON {"groups","ports","ignored"}; groups as controllers.set
+/// takes them with "jump", "follows" and "rest" (null: unsprung).
+bool oscairn_session_set_controllers( OscairnSession* session, const char* json, bool host, char* error, size_t size );
+/// A JSON-RPC request answered as an unrestricted client's; false if it was an error.
+bool oscairn_session_request( OscairnSession* session, const char* request, char* reply, size_t size );
+void oscairn_session_set_lamp_host( OscairnSession* session, OscairnLampCall set, void* context );
+/// audio.devices ({} to list) and audio.set (the setting) answered as audio.devices answers.
+void oscairn_session_set_audio_host( OscairnSession* session, OscairnJsonCall call, void* context );
+/// controllers.inputs ({"list":true}), choose ({"choose","profiles"}) and ignore ({"ignore","ignored"}), answered {"inputs":[...]}.
+void oscairn_session_set_controller_host( OscairnSession* session, OscairnJsonCall call, void* context );
 
 OscairnServer* oscairn_server_new( void );
 void oscairn_server_free( OscairnServer* server );
