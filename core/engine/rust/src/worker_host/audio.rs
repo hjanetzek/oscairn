@@ -53,6 +53,20 @@ pub struct GroupRoute {
     pub live: bool,
     pub first: bool,
 }
+impl GroupRoute {
+    pub(crate) const EMPTY: GroupRoute = GroupRoute {
+        source: std::ptr::null(),
+        source_outputs: std::ptr::null(),
+        source_channels: 0,
+        from: 0,
+        to: 0,
+        gain: 0.0,
+        start: 0.0,
+        end: 0.0,
+        live: false,
+        first: false,
+    };
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Previous {

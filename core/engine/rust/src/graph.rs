@@ -4,9 +4,11 @@
 //! Split by thread: `Graph` is the control thread's (nodes, edits, commit), `GraphAudio` the audio thread's (the plan
 //! playing, the block); they share only `Exchange`, through atomics.
 //!
-//! shortcut: in-process CLAP plugins only, with notes, audio routes, parameter lanes (mappings and controls) and a
-//! listener; no worker placement, shared engines or effect contexts, MIDI taps or audio helpers yet. Each comes with
-//! the Session section that first needs it (the #23 plan for step 4).
+//! CLAP plugins in this process or in workers, where the placement policy puts them (plugin.rs's Plugin::load).
+//!
+//! shortcut: notes, audio routes, parameter lanes (mappings and controls) and a listener; no shared engines or effect
+//! contexts, MIDI taps or audio helpers yet. Each comes with the Session section that first needs it (the #23 plan for
+//! step 4).
 
 use crate::audio::{Audio, Peaks};
 use crate::bindings::*;
@@ -25,7 +27,9 @@ pub use crate::route::Zone;
 use crate::route::Zones;
 use crate::run::Run;
 use clap_sys::events::clap_event_transport;
-use oscairn_clap_host::{Instance, TransportWatch};
+use crate::plugin::Plugin;
+use crate::worker_host::GroupRoute;
+use oscairn_clap_host::TransportWatch;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -185,6 +189,15 @@ struct Plan {
     replacement: u64, // Graph::Plan::replacementSerial: a plan from publish_replacement differs from the one before
     ramp_gains: bool, // a played change: the gains of routes in both plans, and those ending, ramp over 5 ms
 }
+/// Plan::Step::Fused: a route from a step whose worker renders this one's block in its round trip.
+struct Fuse {
+    source: usize,
+    from: u32,
+    to: u32,
+    gain: f32,
+    live: [u8; 4],
+    first: bool,
+}
 /// Graph::Listener: receives note events entering or emitted by each node during a block.
 /// Called on the audio thread; implementations must not allocate, take locks, or perform I/O.
 pub trait Listener {
@@ -194,6 +207,7 @@ pub trait Listener {
 struct Step {
     node: u32,
     host: Arc<Host>,
+    fused: Vec<Fuse>, // RFC 0045's plugin groups: the routes from its sources rendered in its round trip
     _activity: Arc<Activity>,
     _peaks: Arc<Peaks>,
     inputs: u32,
@@ -237,6 +251,7 @@ struct Exchange {
     rate: AtomicU64,   // sample rate bits (Graph::set_sample_rate), written by control thread, read by audio thread
     pause_held: AtomicBool,   // Graph::pause_ (AudioPause): control thread wants audio blocks paused
     pause_inside: AtomicBool, // audio thread is currently inside GraphAudio::process
+    voice_budget: AtomicU32,  // Graph::setVoiceBudget's microseconds (f32 bits): RFC 0018's budget, -1 RFC 0045's load guard
 }
 impl Exchange {
     fn pop(&self) -> Option<Box<Plan>> {
@@ -308,6 +323,8 @@ pub struct GraphAudio {
     low_slack: f32,
     worker_budget_us: f32,
     audio_cores: f32,
+    parallel: bool,          // RFC 0034: a wave's workers started together (OSCAIRN_GRAPH_SERIAL measures without)
+    callback_deadline: i64, // realtime.h's callbackDeadline: steady_clock ns no wait on a worker goes past; 0 none
 }
 // SAFETY: the plan it plays is its own (Exchange's contract); the rest is plain data.
 unsafe impl Send for GraphAudio {}
@@ -324,10 +341,9 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// steady_clock's nanoseconds for the core (its own origin: it only measures between two reads).
+/// steady_clock's nanoseconds, the clock a worker's deadline and the callback's are on.
 fn now() -> i64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get().map_or(0, |s| i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX)) + 1
+    crate::worker::sys::steady_ns()
 }
 
 impl Graph {
@@ -365,6 +381,7 @@ impl Graph {
             rate: AtomicU64::new(rate.to_bits()),
             pause_held: AtomicBool::new(false),
             pause_inside: AtomicBool::new(false),
+            voice_budget: AtomicU32::new(0f32.to_bits()),
         });
         let worker_budget_us =
             env("OSCAIRN_WORKER_BUDGET_US").and_then(|us| us.parse::<i64>().ok()).filter(|&us| us > 0 && us <= 60_000_000).map_or(0.0, |us| us as f32); // workerAllowance at 1 frame and 1 MHz: 0.5 us unless overridden, which is under 1
@@ -391,6 +408,8 @@ impl Graph {
             low_slack: env("OSCAIRN_DEADLINE_SLACK_US").map_or(0.0, |us| us.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1e6)),
             worker_budget_us,
             audio_cores: audio_cores as f32,
+            parallel: env("OSCAIRN_GRAPH_SERIAL").is_none_or(|v| v.starts_with('0')),
+            callback_deadline: 0,
         };
         let graph = Graph {
             rate,
@@ -416,6 +435,17 @@ impl Graph {
 
     pub fn rate(&self) -> f64 {
         self.rate
+    }
+
+    /// Graph::setVoiceBudget: RFC 0018's shared budget in microseconds a block, or -1 (RFC 0045's load guard: notes give way
+    /// before a block is missed), or 0 none. Any thread; the next block takes it.
+    pub fn set_voice_budget(&self, microseconds: f64) {
+        let us = if microseconds.is_finite() { microseconds as f32 } else { 0.0 };
+        self.exchange.voice_budget.store(us.to_bits(), Relaxed);
+    }
+    /// As last set.
+    pub fn voice_budget(&self) -> f64 {
+        f64::from(f32::from_bits(self.exchange.voice_budget.load(Relaxed)))
     }
 
     /// Graph::setSampleRate: pauses the audio thread while reconfiguring every live and retired plugin host at `rate`
@@ -493,7 +523,7 @@ impl Graph {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let instance = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
         let id = self.next_id;
@@ -532,7 +562,7 @@ impl Graph {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let instance = Instance::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
         self.set_host(id, Arc::new(Host::wrap(instance, self.rate, self.max_frames)))
     }
 
@@ -1063,8 +1093,10 @@ impl Graph {
             layout_outputs: self.outputs.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect(),
             ..Default::default()
         };
-        // Hosts and note routes numbered by first appearance; every node here is its own group (none) and lane (none).
+        // Hosts and note routes numbered by first appearance; every node here is its own group (none). Lanes: the worker
+        // audio threads the nodes render on, 0 the engine's own.
         let mut host_ids: Vec<*const Host> = Vec::new();
+        let mut lane_ids: Vec<*const c_void> = vec![std::ptr::null()];
         let number = |ids: &mut Vec<*const Host>, p: *const Host| match ids.iter().position(|&q| q == p) {
             Some(i) => i as u32,
             None => {
@@ -1103,6 +1135,20 @@ impl Graph {
                 outputs: ports(&node.host, false),
                 rings_out: node.host.rings_out(),
                 params: params(id, &node.host),
+                lane: {
+                    let lane = node.host.lane();
+                    match lane_ids.iter().position(|&l| l == lane) {
+                        Some(i) => i as u32,
+                        None => {
+                            lane_ids.push(lane);
+                            lane_ids.len() as u32 - 1
+                        }
+                    }
+                },
+                // A played change's ramp keeps only the nodes it reaches out of plugin groups (graph_edit.h's ramping).
+                // SAFETY: this graph's table.
+                groupable: node.host.groupable() && !unsafe { edit::ramping(self.routes, id) },
+                late: node.host.one_block_late(),
                 ..Default::default()
             });
         }
@@ -1174,6 +1220,11 @@ impl Graph {
             plan.steps.push(Step {
                 node: s.node,
                 host: n.host.clone(),
+                fused: s
+                    .fused
+                    .iter()
+                    .map(|f| Fuse { source: usize::try_from(f.source).unwrap_or(usize::MAX), from: f.from, to: f.to, gain: f.gain, live: f.live, first: f.first })
+                    .collect(),
                 _activity: n.activity.clone(),
                 _peaks: n.peaks.clone(),
                 inputs: s.audio_inputs,
@@ -1417,12 +1468,16 @@ unsafe extern "C" fn fact_note_ports(c: *mut c_void, id: u32, outputs: bool) -> 
     graph_of(c).hosts.get(&id).map_or(0, |n| if outputs { n.host.note_output_ports() } else { n.host.note_input_ports() })
 }
 
+/// PluginHost::maxGroupRoutes: a node's routes at most, its channels' (OSCAIRN_WORKER_MAX_FUSED).
+const MAX_GROUP_ROUTES: usize = OSCAIRN_WORKER_MAX_FUSED as usize;
 /// One block's plugin calls (graph.cpp's Calls): the plan playing, the block's frames, transport and optional listener.
 struct Calls<'a> {
     plan: *const Plan,
     frames: u32,
     transport: *const clap_event_transport,
     listener: Option<&'a mut dyn Listener>,
+    live_from: *const f32,
+    live_to: *const f32,
 }
 fn step<'a>(c: *mut c_void, s: u32) -> Option<&'a Step> {
     // SAFETY: the Calls of the block running, its plan alive for the block.
@@ -1441,17 +1496,52 @@ unsafe extern "C" fn p_sent(c: *mut c_void, s: u32, n: *mut u32) -> *const oscai
     unsafe { *n = events.len() as u32 };
     events.as_ptr().cast()
 }
-unsafe extern "C" fn p_start(_: *mut c_void, _: u32, _: *const oscairn_event, _: u32) -> bool {
-    false // renders in render, on this thread
+/// A step's block handed to its worker, to be taken by p_finish; false where it renders in p_render, on this thread.
+/// RFC 0045's plugin groups: a step rendered in its sources' round trip, handed its routes with the block's live gain
+/// products, as the core's mix takes them.
+unsafe extern "C" fn p_start(c: *mut c_void, s: u32, e: *const oscairn_event, n: u32) -> bool {
+    let (Some(st), cx) = (step(c, s), calls(c)) else { return false };
+    if st.fused.is_empty() {
+        // SAFETY: the step's buffers in the plan's audio, kept until p_finish; the core's events and the block's transport.
+        return unsafe { st.host.start_process(st.buffers_in.cast(), st.inputs, st.buffers_out, st.outputs, cx.frames, e.cast(), n, cx.transport) };
+    }
+    // SAFETY: the block's plan.
+    let plan = unsafe { &*cx.plan };
+    let mut routes = [GroupRoute::EMPTY; MAX_GROUP_ROUTES];
+    let mut count = 0;
+    for f in st.fused.iter().take(MAX_GROUP_ROUTES) {
+        let Some(source) = plan.steps.get(f.source) else { continue };
+        let Some(w) = source.host.as_worker() else { continue };
+        let (mut start, mut end) = (1f32, 1f32);
+        for &slot in f.live.iter().filter(|&&slot| slot != 0) {
+            // SAFETY: the graph's live gains, LIVE_GAINS each; a slot is below that (the plan's).
+            unsafe {
+                start *= *cx.live_from.add(usize::from(slot));
+                end *= *cx.live_to.add(usize::from(slot));
+            }
+        }
+        if let Some(r) = routes.get_mut(count) {
+            *r = w.route(source.buffers_out.cast(), source.outputs, f.from, f.to, f.gain, start, end, f.live[0] != 0, f.first);
+            count += 1;
+        }
+    }
+    // SAFETY: as above; each route's source a worker the plan holds.
+    unsafe { st.host.start_grouped(routes.get(..count).unwrap_or_default(), st.buffers_in.cast(), st.inputs, st.buffers_out, st.outputs, cx.frames, e.cast(), n, cx.transport) }
+}
+unsafe extern "C" fn p_finish(c: *mut c_void, s: u32) -> bool {
+    step(c, s).is_some_and(|st| st.host.finish_process())
+}
+unsafe extern "C" fn p_late(c: *mut c_void, s: u32) -> bool {
+    step(c, s).is_some_and(|st| st.host.one_block_late())
+}
+unsafe extern "C" fn p_kept(c: *mut c_void, s: u32) -> bool {
+    step(c, s).is_some_and(|st| st.host.events_kept())
 }
 unsafe extern "C" fn p_render(c: *mut c_void, s: u32, e: *const oscairn_event, n: u32) -> bool {
     let (Some(st), cx) = (step(c, s), calls(c)) else { return false };
     // SAFETY: the step's buffers in the plan's audio, the core's events for the call, the block's transport; this thread
     // is the plugin's audio thread.
     unsafe { st.host.process(st.buffers_in.cast(), st.inputs, st.buffers_out, st.outputs, cx.frames, e.cast(), n, cx.transport) }
-}
-unsafe extern "C" fn p_false(_: *mut c_void, _: u32) -> bool {
-    false
 }
 unsafe extern "C" fn p_panic(c: *mut c_void, s: u32) {
     if let Some(st) = step(c, s) {
@@ -1470,8 +1560,8 @@ unsafe extern "C" fn p_own_voices(c: *mut c_void, s: u32) -> bool {
 unsafe extern "C" fn p_honors_volume(c: *mut c_void, s: u32) -> bool {
     step(c, s).is_some_and(|st| st.host.honors_volume())
 }
-unsafe extern "C" fn p_missed(_: *mut c_void, _: u32) -> u64 {
-    0
+unsafe extern "C" fn p_missed(c: *mut c_void, s: u32) -> u64 {
+    step(c, s).map_or(0, |st| st.host.missed_blocks())
 }
 unsafe extern "C" fn p_took(c: *mut c_void, s: u32) -> f64 {
     step(c, s).map_or(0.0, |st| st.host.block_microseconds())
@@ -1520,7 +1610,10 @@ unsafe extern "C" fn p_listen(c: *mut c_void, node: u32, events: *const oscairn_
 unsafe extern "C" fn p_now(_: *mut c_void) -> i64 {
     now()
 }
-unsafe extern "C" fn p_deadline(_: *mut c_void, _: i64, _: bool) {} // a worker's; none here
+/// realtime.h's workerDeadline for this wave's workers, on the calling audio thread.
+unsafe extern "C" fn p_deadline(_: *mut c_void, at: i64, only: bool) {
+    crate::worker_host::face::set_worker_deadline(at, only);
+}
 unsafe extern "C" fn p_helpers(_: *mut c_void, count: u32, job: oscairn_job, context: *mut c_void) {
     if let Some(job) = job {
         for k in 0..count {
@@ -1529,13 +1622,20 @@ unsafe extern "C" fn p_helpers(_: *mut c_void, count: u32, job: oscairn_job, con
         }
     }
 }
-unsafe extern "C" fn p_rest(_: *mut c_void, _: u32, _: u32) -> bool {
-    false // PluginHost::rest: an in-process plugin is never rested
+/// PluginHost::rest (an in-process plugin is never rested); never while a source was handed this block: its input in
+/// the engine is not that block's yet.
+unsafe extern "C" fn p_rest(c: *mut c_void, s: u32, frames: u32) -> bool {
+    let Some(st) = step(c, s) else { return false };
+    // SAFETY: the block's plan.
+    let plan = unsafe { &*calls(c).plan };
+    let handed = st.fused.iter().any(|f| plan.steps.get(f.source).is_some_and(|x| x.host.handed()));
+    !handed && st.host.rest(frames)
 }
-unsafe extern "C" fn p_waited(_: *mut c_void, _: u32, cpu: *mut f32) -> f32 {
+unsafe extern "C" fn p_waited(c: *mut c_void, s: u32, cpu: *mut f32) -> f32 {
+    let (c_, wait) = step(c, s).map_or((-1.0, -1.0), |st| st.host.block_times());
     // SAFETY: the core's out-parameter.
-    unsafe { *cpu = -1.0 };
-    -1.0
+    unsafe { *cpu = c_ };
+    wait
 }
 /// The table for one block's calls.
 fn plugins(context: *mut c_void) -> oscairn_plugins {
@@ -1544,10 +1644,10 @@ fn plugins(context: *mut c_void) -> oscairn_plugins {
         sent: Some(p_sent),
         start: Some(p_start),
         render: Some(p_render),
-        finish: Some(p_false),
-        late: Some(p_false),
+        finish: Some(p_finish),
+        late: Some(p_late),
         panic: Some(p_panic),
-        kept: Some(p_false),
+        kept: Some(p_kept),
         was_reset: Some(p_was_reset),
         asleep: Some(p_asleep),
         own_voices: Some(p_own_voices),
@@ -1569,6 +1669,11 @@ fn plugins(context: *mut c_void) -> oscairn_plugins {
 }
 
 impl GraphAudio {
+    /// realtime.h's callbackDeadline for the blocks of this callback: steady_clock nanoseconds (0: none, as a host without a
+    /// device leaves it), its start plus the period less the engine's own reserve. The host's device callback.
+    pub fn set_callback_deadline(&mut self, at: i64) {
+        self.callback_deadline = at;
+    }
     /// Graph::beginBlock: the newest plan adopted, if there is room to hand the playing one back. True: it is a
     /// replacement (publish_replacement's, a new Performance; the transport starts again).
     pub fn begin_block(&mut self) -> bool {
@@ -1776,7 +1881,14 @@ impl GraphAudio {
         beat.set_f64(24, tempo);
         self.free_beats += f64::from(frames) / self.rate * tempo / 60.0;
         let listening = listener.is_some();
-        let mut calls = Calls { plan: self.current, frames, transport: transport.map_or(std::ptr::null(), std::ptr::from_ref), listener };
+        let mut calls = Calls {
+            plan: self.current,
+            frames,
+            transport: transport.map_or(std::ptr::null(), std::ptr::from_ref),
+            listener,
+            live_from: self.live_from.as_ptr(),
+            live_to: self.live_to.as_ptr(),
+        };
         let plugins = plugins(std::ptr::from_mut(&mut calls).cast());
         let period = (f64::from(frames) / self.rate * 1e6) as f32;
         let deadline = period * (1.0 - MIXING_RESERVE);
@@ -1797,11 +1909,13 @@ impl GraphAudio {
             panic_input,
             panic_notes,
             listening,
-            parallel: false, // shortcut: no audio helpers yet; a wave's steps render here in turn, which sounds the same
+            // shortcut: no audio helpers yet: a wave's in-process steps render here in turn (p_helpers), which sounds the
+            // same; its workers start together and are finished after, as the C++ graph's.
+            parallel: self.parallel,
             deadlines: self.deadlines,
             transport_wake: changed,
             timing: crate::notes::Timing {
-                budget: 0.0,
+                budget: f32::from_bits(self.exchange.voice_budget.load(Relaxed)),
                 period,
                 deadline,
                 allowance: if self.deadlines {
@@ -1815,7 +1929,7 @@ impl GraphAudio {
                 quiet_after: (NOTE_END_QUIET * self.rate) as u64,
                 low_slack: self.low_slack,
             },
-            deadline: 0,
+            deadline: self.callback_deadline,
             worth: 30.0,
             live_from: self.live_from.as_ptr(),
             live_to: self.live_to.as_ptr(),

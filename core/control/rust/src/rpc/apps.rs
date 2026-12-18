@@ -123,17 +123,8 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
         }
         "engine.timing" => {
             fields(p, &["reset"])?;
-            let _reset = p.member("reset").is_some() && boolean(p.member("reset"))?;
-            // shortcut: Rust Session does not yet track audio callback/lateness histograms, worker
-            // snapshots, resident instances, or open-phase timings; return the exact C++ JSON schema
-            // with BlockTiming::warmupBlocks (512), 14-bucket power-of-two bounds, and zeroed counters.
-            let cores = std::env::var("OSCAIRN_AUDIO_THREAD_CORES").unwrap_or_default();
-            let empty_hist = r#"{"count":0,"max":0,"maxAt":0,"maxCpu":0,"buckets":[0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#;
-            let empty_snap = format!(r#"{{"seconds":0,"steady":{empty_hist},"startup":{empty_hist}}}"#);
-            Ok(format!(
-                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{empty_snap},"lateness":{empty_snap},"workers":[],"instances":[],"cores":{},"open":{{"name":"","reused":0,"loaded":0,"kept":0,"total":0,"read":0,"load":0,"restore":0,"reset":0,"save":0,"beside":0,"publish":0,"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
-                quote(&cores)
-            ))
+            let reset = p.member("reset").is_some() && boolean(p.member("reset"))?;
+            Ok(timing_json(&session.engine_timing(reset)))
         }
         "apps.removeData" => {
             fields(p, &["app"])?;
@@ -163,4 +154,80 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
+}
+
+/// engine.timing's result, as json_rpc.cpp writes Control::Timing.
+fn timing_json(t: &crate::session::EngineTiming) -> String {
+    use oscairn_engine_core::timing::{Histogram, Snapshot, BUCKETS, WARMUP_BLOCKS};
+    let encode = super::encode;
+    let histogram = |h: &Histogram| {
+        let b: Vec<String> = h.counts.iter().map(u64::to_string).collect();
+        format!(
+            r#"{{"count":{},"max":{},"maxAt":{},"maxCpu":{},"buckets":[{}]}}"#,
+            h.count(),
+            encode(h.max_ns as f64 / 1e3),
+            encode(h.max_at as f64 / 1e9),
+            encode(h.max_cpu_ns as f64 / 1e3),
+            b.join(",")
+        )
+    };
+    let snapshot = |s: &Snapshot| format!(r#"{{"seconds":{},"steady":{},"startup":{}}}"#, encode(s.seconds), histogram(&s.steady), histogram(&s.startup));
+    let texts = |v: &[String]| format!("[{}]", v.iter().map(|x| quote(x)).collect::<Vec<_>>().join(","));
+    let bounds: Vec<String> = (0..BUCKETS - 1).map(|i| Histogram::upper_microseconds(i).to_string()).collect();
+    let workers: Vec<String> = t
+        .workers
+        .iter()
+        .map(|w| {
+            format!(
+                r#"{{"node":{},"name":{},"roundTrip":{},"allowance":{},"late":{},"silent":{},"collect":{},"wake":{},"run":{},"busy":{},"missPanics":{},"minorFaults":{},"majorFaults":{},"cpu":{},"involuntarySwitches":{},"parts":{},"guard":{{"limit":0,"took":0,"faded":0,"fadedForTotal":0,"choked":0,"fadedForLoss":0,"lost":0,"fadedForDeadline":0,"unfit":0,"importanceMismatch":0,"heldOff":0}},"called":{},"rested":{},"events":{},"mostEvents":{},"asleep":{},"controlSilences":{}}}"#,
+                w.node,
+                quote(&w.name),
+                snapshot(&w.round_trip),
+                encode(w.allowance),
+                w.late,
+                w.silent,
+                snapshot(&w.collect),
+                snapshot(&w.wake),
+                snapshot(&w.run),
+                w.busy,
+                w.miss_panics,
+                w.minor_faults,
+                w.major_faults,
+                snapshot(&w.cpu),
+                w.involuntary_switches,
+                texts(&w.parts),
+                w.called,
+                w.rested,
+                w.events,
+                w.most_events,
+                w.asleep,
+                w.control_silences
+            )
+        })
+        .collect();
+    let instances: Vec<String> = t
+        .instances
+        .iter()
+        .map(|i| {
+            format!(
+                r#"{{"plugin":{},"memory":{},"inUse":{},"idle":{},"nodes":{},"parts":{},"worker":{}}}"#,
+                quote(&i.plugin),
+                i.memory,
+                i.in_use,
+                encode(i.idle),
+                texts(&i.nodes),
+                texts(&i.parts),
+                quote(&i.worker)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"warmupBlocks":{WARMUP_BLOCKS},"bucketBounds":[{}],"callback":{},"lateness":{},"workers":[{}],"instances":[{}],"cores":{},"open":{{"name":"","reused":0,"loaded":0,"kept":0,"total":0,"read":0,"load":0,"restore":0,"reset":0,"save":0,"beside":0,"publish":0,"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
+        bounds.join(","),
+        snapshot(&t.callback),
+        snapshot(&t.lateness),
+        workers.join(","),
+        instances.join(","),
+        quote(&t.cores)
+    )
 }

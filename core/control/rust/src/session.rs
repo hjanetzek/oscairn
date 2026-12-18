@@ -46,6 +46,8 @@ mod setlists;
 mod trust;
 mod undo;
 mod versions;
+mod workers;
+pub use workers::{EngineTiming, InstanceTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 
 /// Native effect-context resource counters (oscairn_effect_resources_t).
@@ -108,6 +110,10 @@ pub struct SessionStatus {
     pub notices: Vec<String>,
     /// Each source's keys held (source, keys).
     pub held_notes: Vec<(u8, Vec<u8>)>,
+    /// Plugins that failed: a worker given up, a stand-in's reason (node, name, why).
+    pub failures: Vec<WorkerFailure>,
+    /// Each plugin in a worker, by its node.
+    pub workers: Vec<WorkerStatus>,
 }
 
 /// The host status's audio device (Control::SessionStatus's host fields): ready unless the host says otherwise.
@@ -168,7 +174,10 @@ impl Session {
             midi_event_drops: h.midi_drops + self.midi_event_drops(),
             notices,
             held_notes: self.held_notes(),
+            failures: Vec::new(),
+            workers: Vec::new(),
         }
+        .with_plugins(self)
     }
 
     /// Session::sessionStatus's heldNotes: each source's keys held now, by the notes that entered the graph.
@@ -308,6 +317,8 @@ struct Shared {
     ignored_sources: AtomicU64,
     // The keys held on each source (Session::heldKeys_), two words a source: the audio thread's holdKeys writes them.
     held_keys: [AtomicU64; MAX_SOURCES * 2],
+    // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
+    timing: workers::CallbackTiming,
 }
 
 fn all_notes_off(s: &Shared) {
@@ -590,6 +601,7 @@ pub struct Session {
     budget: budget::State,
     versions: versions::State,
     hosts: hosts::Hosts,
+    workers: workers::State, // plugins in workers: the load guard, engine.timing's counts at its last reset
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -755,6 +767,7 @@ impl Session {
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
             held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
+            timing: workers::CallbackTiming::default(),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -852,6 +865,7 @@ impl Session {
             budget: budget::State::default(),
             versions: versions::State::default(),
             hosts: hosts::Hosts::default(),
+            workers: workers::State::new(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
@@ -1340,8 +1354,8 @@ impl Session {
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
     /// once and goes on (AudioEngine::contained), and the next tick starts again.
-    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters, measurements or worker failures
-    // yet; each comes with its section.
+    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters or measurements yet; each comes with
+    // its section.
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
@@ -1351,6 +1365,7 @@ impl Session {
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         self.tend_residents();
+        self.guard_load();
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
