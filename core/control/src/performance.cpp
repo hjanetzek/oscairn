@@ -1460,8 +1460,9 @@ void Session::fadeOut(const std::set<NodeId>& nodes) {
     const uint64_t fadeFrames=uint64_t(fadeSeconds*sampleRate_);
     // Ramp releaseSlot 1 -> 0 on the audio thread over fadeFrames so neither a slowed audio thread nor a preempted
     // control thread shortens or cuts the fade (issue 350). Wait until those frames plus two safety blocks have
-    // rendered. Audio that never moves in fadeSeconds has stopped: no wait. Audio that crawls has 10 x fadeSeconds
-    // for the fade; then what is left of it ramps out in one block, waited for up to 3 x fadeSeconds more.
+    // rendered. If audio never moves for fadeSeconds, publish the final one-block ramp and wait for it if audio resumes
+    // before the total cap: a preempted callback is not stopped audio, and taking the instance now would cut it. A crawling
+    // callback gets the same one-block ending at 10 x fadeSeconds.
     graph_.rampLiveGain(releaseSlot,1.f,0.f,uint32_t(std::min<uint64_t>(fadeFrames,Graph::liveRampJump-1)));
     const uint64_t start=framesProcessed_.load(std::memory_order_relaxed);
     uint64_t heard=start+fadeFrames+2*uint64_t(maxFrames_);
@@ -1469,8 +1470,8 @@ void Session::fadeOut(const std::set<NodeId>& nodes) {
     bool shortened=false;
     for(uint64_t now;(now=framesProcessed_.load(std::memory_order_relaxed))<heard;std::this_thread::sleep_for(std::chrono::milliseconds(1))){
         const double waited=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
-        if((now==start && waited>=fadeSeconds) || waited>=13*fadeSeconds)break;
-        if(!shortened && waited>=10*fadeSeconds){graph_.setLiveGain(releaseSlot,0);heard=now+2*uint64_t(maxFrames_);shortened=true;}
+        if(waited>=13*fadeSeconds)break;
+        if(!shortened && ((now==start && waited>=fadeSeconds) || waited>=10*fadeSeconds)){graph_.setLiveGain(releaseSlot,0);heard=now+2*uint64_t(maxFrames_);shortened=true;}
     }
     graph_.setLiveGain(releaseSlot,0); // a no-op after the whole fade; else a one-block ramp, never a jump
 }
