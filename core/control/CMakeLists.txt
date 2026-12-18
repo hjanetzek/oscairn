@@ -235,12 +235,14 @@ if(NOT CMAKE_CROSSCOMPILING)
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
     set(control_built --bins)
     set(control_lib "")
-    if(OSCAIRN_CONTROL STREQUAL "rust") # and the staticlib the engine host links (hosts/engine)
-        list(APPEND control_built --lib)
+    set(control_env "")
+    if(OSCAIRN_CONTROL STREQUAL "rust") # and the staticlib the engine host links (hosts/engine), with the engine core's features and flags (Cargo.toml)
+        list(APPEND control_built --lib ${engine_core_features})
+        set(control_env ${engine_core_env})
         set(control_lib "${control_cargo_dir}/release/${CMAKE_STATIC_LIBRARY_PREFIX}oscairn_control${CMAKE_STATIC_LIBRARY_SUFFIX}")
     endif()
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
+        COMMAND ${CMAKE_COMMAND} -E env ${control_env} RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
             OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} build --release --locked
             -p oscairn-control ${control_built} --target-dir "${control_cargo_dir}" ${core_cargo_source}
         BYPRODUCTS "${oscairn_replay_rust}" ${control_lib} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
@@ -272,8 +274,8 @@ elseif(OSCAIRN_CONTROL STREQUAL "rust")
     set(control_lib_cmds)
     set(control_libs)
     foreach(triple IN LISTS _sp_triples)
-        list(APPEND control_lib_cmds COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
-            --target ${triple} --target-dir "${control_cargo_dir}")
+        list(APPEND control_lib_cmds COMMAND ${CMAKE_COMMAND} -E env ${engine_core_env} RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
+            --target ${triple} --target-dir "${control_cargo_dir}" ${engine_core_features}) # the engine core's features and flags (rust/Cargo.toml)
         list(APPEND control_libs "${control_cargo_dir}/${triple}/release/${control_lib_name}")
     endforeach()
     list(GET control_libs 0 control_lib)
