@@ -145,8 +145,9 @@ impl Session {
         self.rate
     }
 
-    /// Changes the session sample rate (`Session::setSampleRate`): pauses the audio thread while reconfiguring every
-    /// loaded plugin host, and updates the transport's rate while preserving beat position.
+    /// Changes the session sample rate (`Session::setSampleRate`): lets go of what was prepared or kept warm at the old
+    /// rate, moves the recorder and transport to the new one, and reconfigures every loaded plugin host while the graph
+    /// holds the audio thread.
     pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
         if !rate.is_finite() || rate <= 0.0 {
             return Err("A sample rate must be positive".into());
@@ -154,6 +155,12 @@ impl Session {
         if rate == self.rate {
             return Ok(());
         }
+        // Loaded at the old rate and not playing: let go, loaded again when asked for.
+        self.performance.prepared = None;
+        self.performance.prepared_opportunistic = false;
+        self.performance.prepared_more.clear();
+        self.performance.warm.clear();
+        self.recording.recorder.set_sample_rate(rate);
         self.rate = rate;
         self.shared.rate.store(rate, Release);
         if let Some(audio) = self.audio.as_mut() {

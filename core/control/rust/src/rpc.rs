@@ -615,13 +615,12 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         }
         "instruments.share" => {
             fields(p, &["name", "source"])?;
-            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
-            let source = node(session, p.member("source"))?;
-            let id = session.share_instrument(name, source).map_err(|e| match e {
-                ReplaceError::Invalid(m) => invalid(&m),
-                ReplaceError::Failed(m) => Failure::new(-32004, m),
-            })?;
-            Ok(format!(r#"{{"node":{id}}}"#))
+            if p.member("name").is_some() {
+                string(p.member("name"))?;
+            }
+            node(session, p.member("source"))?;
+            // shortcut: shared instances (Session::shareInstrument) are not in the Rust yet; not found until they are.
+            Err(Failure::new(-32601, "Method not found"))
         }
         "graph.replace" => {
             fields(p, &["node", "path", "pluginId", "preset"])?;

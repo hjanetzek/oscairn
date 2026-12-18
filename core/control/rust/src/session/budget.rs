@@ -768,23 +768,32 @@ impl Session {
         }
     }
 
-    /// `Session::memoryPressure`: drops opportunistic data when the OS reports memory pressure.
+    /// `Session::memoryPressure`: one stage let go per report, as the C++: the instances kept warm, else the farthest
+    /// further entry prepared ahead, else the next entry prepared (opportunistic or committed; it loads when cued).
     pub fn memory_pressure(&mut self) -> bool {
-        let mut dropped = false;
         if !self.performance.warm.is_empty() {
+            eprintln!("oscairn: memory short: let go of {} plugin instances kept warm", self.performance.warm.len());
             self.performance.warm.clear();
-            dropped = true;
+            return true;
         }
-        if !self.performance.prepared_more.is_empty() {
-            self.performance.prepared_more.clear();
-            dropped = true;
+        if self.performance.prepared_more.pop().is_some() {
+            eprintln!("oscairn: memory short: let go of a further entry prepared ahead");
+            return true;
         }
-        if self.performance.prepared_opportunistic && self.performance.prepared.is_some() {
-            self.performance.prepared = None;
-            self.performance.prepared_opportunistic = false;
-            dropped = true;
+        if self.performance.prepared.is_none() {
+            return false;
         }
-        dropped
+        eprintln!(
+            "{}",
+            if self.performance.prepared_opportunistic {
+                "oscairn: memory short: let go of the next entry prepared to cut"
+            } else {
+                "oscairn: memory short, past the estimates: let go of the next entry prepared ahead; it loads when it is cued"
+            }
+        );
+        self.performance.prepared = None;
+        self.performance.prepared_opportunistic = false;
+        true
     }
 
     /// `Session::setAlwaysAvailable`.
@@ -1000,7 +1009,10 @@ impl Session {
             floor: b.floor,
             margin: b.margin,
             committed: self.committed_memory(),
-            opportunistic: self.warm_memory(),
+            opportunistic: {
+                let next = self.performance.prepared.as_ref().filter(|_| self.performance.prepared_opportunistic).map_or(0, |p| p.estimated_memory);
+                self.performance.prepared_more.iter().fold(next.saturating_add(self.warm_memory()), |n, p| n.saturating_add(p.estimated_memory))
+            },
             available: b.available,
             system_available: Self::system_available(),
             shell: self.budget.shell,
@@ -1688,6 +1700,8 @@ impl Session {
         }
         let dir = Path::new(directory);
         let file = dir.join(if dir.join("sound.json").exists() { "sound.json" } else { "performance.json" });
+        // state_files::read's fs::file_size throws first for a missing file, as the C++ library words it.
+        std::fs::metadata(&file).map_err(|e| oscairn_clap_host::state::std_fs_error("file_size", &e, &[&file]).message)?;
         let bytes = read_bounded(&file, MAX_DOCUMENT_BYTES).ok_or_else(|| format!("cannot read {}", file.display()))?;
         let doc = json::parse(&bytes).ok_or_else(|| format!("not a Performance or a Sound: {directory}"))?;
         let Some(Value::Array(nodes)) = doc.member("nodes") else {

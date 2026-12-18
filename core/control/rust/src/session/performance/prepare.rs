@@ -16,7 +16,7 @@ use crate::files::data_home;
 use crate::json;
 use oscairn_clap_host::state;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_LAST_BYTES: u64 = 64 * 1024;
 
@@ -203,11 +203,8 @@ impl Session {
     /// `Session::performanceWarmth`: whether each directory is warm (currently open or held unchanged
     /// in `prepared` / `prepared_more`).
     pub fn performance_warmth(&self, directories: &[String]) -> Vec<bool> {
-        let open_canonical = self
-            .performance
-            .open_root
-            .as_deref()
-            .and_then(|r| std::fs::canonicalize(r).ok());
+        // openRoot_ as the C++ keeps it: canonical after a load, the folder as given after a save, compared as it is.
+        let open_root = self.performance.open_root.as_deref().map(std::path::Path::new);
         directories
             .iter()
             .map(|d| {
@@ -215,7 +212,7 @@ impl Session {
                     return false;
                 }
                 let Ok(root) = std::fs::canonicalize(d) else { return false };
-                if self.performance.opened && open_canonical.as_ref().is_some_and(|o| o == &root) {
+                if self.performance.opened && open_root == Some(root.as_path()) {
                     return true;
                 }
                 let now = stamp(&root);
@@ -233,22 +230,20 @@ impl Session {
     /// `Session::reopenPerformance`: called once at startup to reopen the last remembered Performance
     /// from `<dataHome>/library/last.json`. Returns an empty string on success or when nothing was
     /// reopened, or a user-facing notice when the remembered Performance failed to open.
-    pub fn reopen_performance(&mut self) -> String {
+    /// Err: no data folder (dataHome throws in the C++, an internal error there), and nothing remembered.
+    pub fn reopen_performance(&mut self) -> Result<String, String> {
         let first = self.performance.last.is_none();
-        let last_path = match data_home() {
-            Ok(home) => home.join("library").join("last.json"),
-            Err(_) => PathBuf::from("last.json"),
-        };
+        let last_path = data_home()?.join("library").join("last.json");
         self.performance.last = Some(last_path.clone());
         if !first {
-            return String::new();
+            return Ok(String::new());
         }
         if self.performance.opened || !self.undo.is_empty() {
             eprintln!(
                 "oscairn: the last Performance is not reopened: this engine has {} already",
                 if self.performance.opened { "opened or saved one" } else { "been edited (a control moved counts)" }
             );
-            return String::new();
+            return Ok(String::new());
         }
         let read_last = (|| -> Result<String, String> {
             let bytes = state::read(&last_path, MAX_LAST_BYTES).map_err(|f| f.message)?;
@@ -266,7 +261,7 @@ impl Session {
             Ok(folder)
         })();
         let Ok(folder) = read_last else {
-            return String::new(); // none remembered, missing, or unreadable/corrupt last.json
+            return Ok(String::new()); // none remembered, missing, or unreadable/corrupt last.json
         };
         let refused_before = self.performance.refused_loads;
         let attempt = (|| -> Result<(), String> {
@@ -291,7 +286,7 @@ impl Session {
             self.clear_history();
             Ok(())
         })();
-        match attempt {
+        Ok(match attempt {
             Ok(()) => String::new(),
             Err(x) => {
                 self.performance.prepared = None;
@@ -307,6 +302,6 @@ impl Session {
                 self.performance.refusal.clone_from(&notice);
                 notice
             }
-        }
+        })
     }
 }
