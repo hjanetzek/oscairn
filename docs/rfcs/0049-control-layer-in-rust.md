@@ -30,8 +30,13 @@ Checked when built and tested; the sections below say how.
     `memory.reserve` for a running app, and the successful `budget.estimate` and `record.storage` (machine numbers).
     Every other method has a transcript, and all 50 transcripts replay 0-diff through the Rust.
   - `LocalServer`: no per-app rate limit (`overBudget`); the load window exists but no load calls it.
-  - `process()` and `service()`: no audio inputs, external events, MIDI clock in or out, MIDI outputs or held-key
-    ledger; no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger.
+  - `process()` and `service()`: no shared instances (`OSCAIRN_SHARING=memory`); no OS memory-pressure trigger. (Audio
+    inputs, external events, MIDI clock in and out, MIDI outputs and the held-key ledger came with slice 2.)
+  - Plugins in workers: the Rust graph loads every plugin in the engine's process (`pool::Host` has no worker variant),
+    whatever the placement policy, so no worker is timed, restarted or given up; `engine-timing` and
+    `engine-worker-given-up` fail on rust for that, and for `engine.timing` (slice 8) and `session.status` `failures`.
+  - The engine host on rust (slice 2): no `engine.timing` callback times, no session setup from a device profile
+    (budget, memory classes, repositories, capture policy), no preinstalled packages, no Mackie surfaces.
   - Tests: about 140 ctest entries still drive only the C++ `Session`.
 
   Slices left, one PR each, each with its transcripts 0-diff:
@@ -39,6 +44,9 @@ Checked when built and tested; the sections below say how.
      `OSCAIRN_CONTROL=rust` on desktop and device, still defaulting to cpp.
   2. `process()` and `service()` complete: audio inputs, external events, MIDI clock, MIDI outputs, the held-key
      ledger, then `notes.controller`'s `input` and `transport.set`'s `clockOutputs`.
+     Done (#23): the Rust `SessionAudio::process_with`, `tests/transcripts/process_io.txt` 0-diff against the C++, and
+     `AudioEngine` built on the Rust `Session` (`hosts/engine/RustSession.h`) for the device, MIDI, keyboard, panel and
+     lamps, with `engine-midi-rust`.
   3. Parts and lanes: the nine `parts.*` mix, input and lane methods, `parts.meters` and `wires.meters`.
   4. Wires: `wires.connect`, `disconnect`, `mix` and `zones`, and splits, sends and static faders in scenes,
      controls, controller input and undo.
