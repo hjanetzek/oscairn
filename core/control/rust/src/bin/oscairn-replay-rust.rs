@@ -145,7 +145,7 @@ impl Replay {
                 body.push(text.to_vec());
                 return Ok(());
             }
-            let (times, body) = self.repeat.take().unwrap();
+            let Some((times, body)) = self.repeat.take() else { return Ok(()) };
             for _ in 0..times {
                 for line in &body {
                     self.line(line)?;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Host callbacks and environment configuration registered on `Session` (`core/control/include/oscairn/session.h`):
 //! audio device selection (`AudioHost`), MIDI controller port selection (`ControllerHost`), panel lamps (`LampHost`),
-//! running-app guard (`set_app_running`), bundled plugin search paths (`set_bundled_plugins`), worker placement policy
+//! bundled plugin search paths (`set_bundled_plugins`), worker placement policy
 //! (`set_placement_policy`), and sample rate changes (`sample_rate` / `set_sample_rate`).
 
 use super::Session;
@@ -101,21 +101,23 @@ pub trait LampHost: Send {
     fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String>;
 }
 
-/// Predicate reporting whether an app ID is currently running (`Session::onAppRunning`).
-pub type AppRunningCallback = Box<dyn FnMut(&str) -> bool + Send>;
+impl<F: FnMut(&[Lamp]) -> Result<Lamps, String> + Send> LampHost for F {
+    fn set_lamps(&mut self, lamps: &[Lamp]) -> Result<Lamps, String> {
+        self(lamps)
+    }
+}
 
 pub(super) struct Hosts {
     pub audio: Option<Box<dyn AudioHost>>,
     pub controller: Option<Box<dyn ControllerHost>>,
     pub lamp: Option<Box<dyn LampHost>>,
-    pub app_running: Option<AppRunningCallback>,
     pub bundled_plugins: Vec<PathBuf>,
     pub placement: PlacementPolicy,
 }
 
 impl Default for Hosts {
     fn default() -> Self {
-        Self { audio: None, controller: None, lamp: None, app_running: None, bundled_plugins: Vec::new(), placement: PlacementPolicy::from_env() }
+        Self { audio: None, controller: None, lamp: None, bundled_plugins: Vec::new(), placement: PlacementPolicy::from_env() }
     }
 }
 
@@ -235,15 +237,6 @@ impl Session {
             Some(host) => host.set_lamps(lamps),
             None => Ok(Lamps::default()),
         }
-    }
-
-    /// Installs or clears the callback that checks whether an app is running (`Session::onAppRunning`).
-    pub fn set_app_running(&mut self, callback: Option<AppRunningCallback>) {
-        self.hosts.app_running = callback;
-    }
-
-    pub(in crate::session) fn is_app_running(&mut self, app_id: &str) -> bool {
-        self.hosts.app_running.as_mut().is_some_and(|f| f(app_id))
     }
 
     /// Current worker placement policy (`placementPolicy()`).

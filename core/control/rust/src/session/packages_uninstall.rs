@@ -595,7 +595,7 @@ impl Session {
         if !list.is_empty() && !even_if_used {
             return Err(bad(format!("{name} is used by {list}; nothing was removed")));
         }
-        if self.hosts.app_running.is_some() {
+        if self.budget.app_running.is_some() {
             for p in self.installed_packages()? {
                 if p.id == id && (version.is_empty() || p.version == version) {
                     for q in &p.parts {
