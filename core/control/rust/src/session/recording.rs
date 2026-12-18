@@ -191,7 +191,8 @@ fn read_take(folder: &Path) -> Option<Take> {
     if let Some(Value::Array(items)) = doc.member("files") {
         for item in items {
             let f = json_string(item.member("file"));
-            if !f.is_empty() {
+            // A file of the take's own folder, by name: take.json is read from disk, so no path leads out of it.
+            if !f.is_empty() && Path::new(&f).file_name().is_some_and(|n| n == f.as_str()) {
                 files.push(f);
             }
         }
@@ -763,7 +764,11 @@ impl Session {
         let t = self.closed_take(take)?;
         let wav = t.files.iter().find(|f| f.len() > 4 && f.ends_with(".wav")).ok_or_else(|| RecordError::Invalid("that take has no audio to play".into()))?;
         let file = PathBuf::from(&t.folder).join(wav);
-        let bytes = fs::metadata(&file).map_or(0, |m| m.len());
+        // A FIFO or device named *.wav would block the control thread on open.
+        let bytes = match fs::metadata(&file) {
+            Ok(m) if !m.is_file() => return Err(RecordError::Invalid("that take has no audio to play".into())),
+            m => m.map_or(0, |m| m.len()),
+        };
         self.admit_recording(bytes, 0)?;
         self.recording.recorder.play(take, Some(&file))?;
         Ok(())

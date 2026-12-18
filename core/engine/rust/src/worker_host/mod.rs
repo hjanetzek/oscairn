@@ -96,35 +96,34 @@ impl PlacementPolicy {
             p.worker = v;
         }
         if let Ok(v) = std::env::var("OSCAIRN_WORKER_MEMORY_MB") {
-            if let Ok(mb) = v.trim().parse::<u64>() {
-                p.memory_limit = mb.saturating_mul(1024 * 1024);
+            // plugin_host.cpp's: digits only, else a note and the limit kept.
+            match v.parse::<u64>() {
+                Ok(mb) if v.starts_with(|c: char| c.is_ascii_digit()) => p.memory_limit = mb << 20,
+                _ => eprintln!("oscairn: OSCAIRN_WORKER_MEMORY_MB={v} is not a whole number of megabytes, ignored (the limit stays {})", p.memory_limit >> 20),
             }
         }
         if let Ok(v) = std::env::var("OSCAIRN_PLUGIN_SCAN") {
             p.scan = v;
         }
-        let env_hosts = std::env::var("OSCAIRN_PLUGIN_HOSTS").ok().and_then(|v| v.trim().parse::<u32>().ok()).map(|n| n.min(64));
+        if let Some(n) = std::env::var("OSCAIRN_PLUGIN_HOSTS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n <= 64) {
+            p.hosts = n;
+        }
         match std::env::var("OSCAIRN_WORKERS").as_deref() {
-            Ok("plugin") => {
-                p.hosts = 0;
-                p.chain = false;
-            }
+            Ok("") | Err(_) => {}
+            Ok("plugin") => p.hosts = 0,
             Ok("chain") => {
                 p.hosts = 0;
                 p.chain = true;
             }
             Ok("pool") => {
-                p.hosts = env_hosts.unwrap_or(3);
-                p.chain = false;
-            }
-            _ => {
-                if let Some(h) = env_hosts {
-                    p.hosts = h;
+                if p.hosts == 0 {
+                    p.hosts = 3;
                 }
             }
+            Ok(other) => eprintln!("oscairn: OSCAIRN_WORKERS={other} is not plugin, chain or pool, ignored"),
         }
         if let Ok(v) = std::env::var("OSCAIRN_OWN_HOST") {
-            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for entry in v.split(',').filter(|s| !s.is_empty()) {
                 p.own_host.insert(entry.to_owned());
             }
         }

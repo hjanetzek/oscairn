@@ -388,7 +388,7 @@ impl Default for HeldPad {
     }
 }
 
-/// Errors from `Session::replace` and `Session::share_instrument` distinguishing invalid arguments (`-32602`) from runtime failures (`-32004`).
+/// Errors from `Session::replace` distinguishing invalid arguments (`-32602`) from runtime failures (`-32004`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplaceError {
     Invalid(String),
@@ -1897,22 +1897,6 @@ impl Session {
         self.revision += 1;
         self.publish(ChangeKind::Graph, 0, 0, 0.0, false);
         Ok(())
-    }
-
-    /// Session::shareInstrument (`instruments.share`).
-    // shortcut: SoundContext (native shared-instance refcounting across channels/buses) is not ported to Rust yet;
-    // validates name and source, then returns the same runtime error C++ returns for plugins without native sound contexts.
-    pub fn share_instrument(&mut self, name: &str, source: u32) -> Result<u32, ReplaceError> {
-        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
-            return Err(ReplaceError::Invalid(format!("duplicate node name: {name}")));
-        }
-        if !self.nodes.contains_key(&source) {
-            return Err(ReplaceError::Invalid(format!("no node {source}")));
-        }
-        let plugin_name = self.graph.node(source).map(|n| n.host.descriptor(|d| d.name.to_string_lossy().into_owned())).unwrap_or_default();
-        Err(ReplaceError::Failed(format!(
-            "{plugin_name} cannot share its instance: it needs native sound contexts, an output bus parameter, sounds saved on their own and one sound on every channel"
-        )))
     }
 }
 

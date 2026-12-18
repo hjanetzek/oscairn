@@ -70,6 +70,6 @@ pub(super) fn import(session: &mut Session, p: &Value) -> Result<String> {
 
 pub(super) fn reopen(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &[])?;
-    let notice = session.reopen_performance();
+    let notice = session.reopen_performance().map_err(|_| Failure::new(-32603, "Internal error"))?;
     Ok(format!(r#"{{"notice":{}}}"#, quote(&notice)))
 }

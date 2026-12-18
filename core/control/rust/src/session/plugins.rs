@@ -337,7 +337,10 @@ impl Session {
         for step in &self.redo {
             step.held_paths(&mut undoing);
         }
-        // shortcut: audition (set-aside Performance) is not ported to Rust Session yet.
+        let mut set_aside = BTreeSet::new();
+        if let Some(a) = &self.audition {
+            a.held_paths(&mut set_aside);
+        }
 
         let this_platform = platform();
         let mut out: Vec<InstalledPlugin> = Vec::new();
@@ -389,6 +392,9 @@ impl Session {
                 }
                 if undoing.iter().any(|x| x.starts_with(&here)) {
                     p.kept_by.push(KeptBy { kind: "undo".into(), name: "the open Performance's undo history".into() });
+                }
+                if set_aside.iter().any(|x| x.starts_with(&here)) {
+                    p.kept_by.push(KeptBy { kind: "audition".into(), name: "the Performance set aside for an audition".into() });
                 }
                 for (folder, plugins) in &outside {
                     if plugins.contains(&key) {

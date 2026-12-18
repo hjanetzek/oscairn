@@ -65,6 +65,21 @@ pub(super) struct Auditioning {
 }
 
 impl Auditioning {
+    /// The builds the set-aside Performance holds, its undo and redo steps' too (installedPlugins' setAside): audition.stop
+    /// puts them back, so they are kept.
+    pub(super) fn held_paths(&self, into: &mut std::collections::BTreeSet<String>) {
+        for (_, hosted) in self.before.nodes.values() {
+            if hosted.host.failure().is_empty() {
+                into.insert(hosted.host.descriptor(|d| d.path.to_string_lossy().into_owned()));
+            }
+        }
+        for step in self.undo.iter().chain(&self.redo) {
+            step.held_paths(into);
+        }
+    }
+}
+
+impl Auditioning {
     pub(super) fn unsaved(&self) -> bool {
         self.undo.last().map_or(self.floor, |s| s.serial) != self.saved
     }
@@ -112,6 +127,14 @@ impl Session {
                 return Err(AuditionError::Failed(format!("comparing {} with {pair} needs both loaded at once, {detail}", found.name)));
             }
         }
+        // shortcut: loadSoundInto (parts.loadSound) and parts.useVersion are not in the Rust control layer yet; refused
+        // here, before anything is recorded or loaded.
+        if found.kind == "sound" {
+            return Err(AuditionError::Failed("auditioning a Sound is not yet supported in the Rust control layer".to_owned()));
+        }
+        if !versions.is_empty() {
+            return Err(AuditionError::Failed("comparing plugin versions is not yet supported in the Rust control layer".to_owned()));
+        }
         self.record();
         let snapshot = Auditioning {
             what: Audition { id: found.id.clone(), kind: found.kind.clone(), part: if found.kind == "sound" { part } else { 0 } },
@@ -128,10 +151,6 @@ impl Session {
             scene: self.scenes.selected,
             mapping_scene: self.scenes.mapping,
         };
-        if found.kind == "sound" {
-            // shortcut: loadSoundInto (parts.loadSound) is not yet ported in the Rust control layer.
-            return Err(AuditionError::Failed("auditioning a Sound is not yet supported in the Rust control layer".to_owned()));
-        }
         if self.budget().cpu > 0.0 {
             let e = self.estimate(&found.path).map_err(AuditionError::Failed)?;
             if e.fits && !e.seamless {
@@ -146,11 +165,6 @@ impl Session {
         self.performance.keep_instances = false;
         loaded.map_err(AuditionError::Failed)?;
         self.audition = Some(snapshot);
-        if !versions.is_empty() {
-            // shortcut: parts.useVersion is not yet ported in the Rust control layer; roll back cleanly.
-            let _ = self.audition_stop(false);
-            return Err(AuditionError::Failed("comparing plugin versions is not yet supported in the Rust control layer".to_owned()));
-        }
         Ok(())
     }
 
