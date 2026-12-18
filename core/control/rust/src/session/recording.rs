@@ -122,14 +122,13 @@ fn choices_for(max_seconds: f64) -> Vec<f64> {
 }
 
 /// Reads the persisted `capture-buffer` choice as `Session::Session` does (`session.cpp:56-59`).
-/// Note: C++ initializes `double kept = 0` and writes `std::ifstream(saved) >> kept;` without
-/// checking stream success, so an absent or unparseable file leaves `kept = 0` (which is in
-/// `choices`) and sets `captureBuffer_` to `0`, whereas a parsed number outside `choices` (e.g.
-/// `7`) leaves the default `30.0`. Kept identical here so transcripts match C++ bit for bit.
+/// Missing or malformed input and values outside the allowed choices keep the default `30.0`.
 pub(super) fn saved_capture_buffer() -> f64 {
     let text = data_home().ok().and_then(|h| fs::read_to_string(h.join("capture-buffer")).ok()).unwrap_or_default();
-    let kept = parse_leading_f64(&text).unwrap_or(0.0);
-    if choices_for(120.0).contains(&kept) { kept } else { 30.0 }
+    if let Some(kept) = parse_leading_f64(&text) {
+        if choices_for(120.0).contains(&kept) { return kept; }
+    }
+    30.0
 }
 
 fn parse_leading_f64(text: &str) -> Option<f64> {
