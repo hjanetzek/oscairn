@@ -82,8 +82,8 @@ MASKED = set()
 RENAMED = {'parameterRevision'}
 # Fields of a render or files answer that depend on the machine (its samples, its builds' bytes and platform).
 MACHINE = {'hash', 'sha256', 'platform'}
-# Fields holding an ID made at random (a Performance's or a revision's, 16 hex digits): renamed as RENAMED's are.
-FRESH = {'id', 'revision', 'parent'}
+# Fields holding an ID made at random (a Performance's, revision's, or Sound's, 16 hex digits): renamed as RENAMED's are.
+FRESH = {'id', 'revision', 'parent', 'sound'}
 # The longest message the control layer takes (JsonRpc::maxMessageBytes); a socket closes on a longer line.
 MESSAGE_BYTES = 65536
 
