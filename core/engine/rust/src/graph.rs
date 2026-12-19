@@ -149,6 +149,7 @@ pub struct Hosted {
     pub audio_outputs: u32,
 }
 
+
 /// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
 pub struct Harmony {
     pub key: u32,
@@ -557,6 +558,13 @@ impl Graph {
     pub fn node(&self, id: u32) -> Option<&Hosted> {
         self.hosts.get(&id)
     }
+    /// Graph::takePeaks: read a node's sixteen peak floats and reset them for the next control tick.
+    pub fn take_peaks(&self, id: u32) -> [f32; 16] {
+        let Some(hosted) = self.hosts.get(&id) else { return [0.0; 16] };
+        hosted.peaks.each_ref().map(|peak| f32::from_bits(peak.swap(0, Relaxed)))
+    }
+
+
     pub fn nodes(&self) -> impl Iterator<Item = (u32, &Hosted)> {
         self.hosts.iter().map(|(id, h)| (*id, h))
     }
@@ -1174,11 +1182,6 @@ impl Graph {
     }
 
 
-    /// Graph::takePeaks: each output channel's peak since the last call, reset as it is read.
-    pub fn take_peaks(&self, node: u32) -> [f32; 16] {
-        let Some(n) = self.hosts.get(&node) else { return [0.0; 16] };
-        std::array::from_fn(|c| f32::from_bits(n.peaks[c].swap(0, Relaxed)))
-    }
 
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
     /// C++ throws; its callers ask only of nodes there).
