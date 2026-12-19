@@ -28,6 +28,7 @@ use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{self, fs_error};
 use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
 use oscairn_engine_core::graph::{Graph, Host};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,7 @@ pub(in crate::session) struct Free {
     pub(in crate::session) host: Option<Arc<Host>>,
     loaded: Loaded,
     keep: bool,
+    pub(in crate::session) idle: Instant, // session.h Free::idle: when this instance was kept warm
 }
 
 /// Outgoing sounds of an instance taken over with sounds beside (Session::Retiring), going once idle.
@@ -89,6 +91,38 @@ struct Saved {
     folder: TemporaryDirectory,
 }
 
+/// The read's engine.timing counters and stopwatch cells (performance.cpp:1589, 1696, 1785-1830, 2201-2203).
+/// Control-thread only: the audio thread never touches these cells.
+#[derive(Default)]
+struct ReadStats {
+    reused: Cell<u64>,
+    kept: Cell<u64>,
+    loaded: Cell<u64>,
+    load: Cell<f64>,
+    restore: Cell<f64>,
+    reset: Cell<f64>,
+    save: Cell<f64>,
+    beside: Cell<f64>,
+}
+
+impl ReadStats {
+    fn time(cell: &Cell<f64>, began: Instant) {
+        cell.set(cell.get() + began.elapsed().as_secs_f64() * 1000.0);
+    }
+    fn add_reused(&self) {
+        self.reused.set(self.reused.get() + 1);
+    }
+    fn add_kept(&self) {
+        self.kept.set(self.kept.get() + 1);
+    }
+    fn add_loaded(&self) {
+        self.loaded.set(self.loaded.get() + 1);
+    }
+    fn reload_taken(&self) {
+        self.reused.set(self.reused.get().saturating_sub(1));
+    }
+}
+
 /// A Performance read, ready to publish (Session::Prepared).
 pub(in crate::session) struct Prepared {
     pub(super) root: PathBuf,
@@ -114,6 +148,7 @@ pub(in crate::session) struct Prepared {
     key: MusicalKey,
     master: (f64, f64),
     roles: BTreeMap<u32, String>,
+    stats: super::super::timing::Open,
     sections: Sections,
     notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
 }
@@ -238,7 +273,7 @@ pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
     Ok(zones)
 }
 /// devicesFrom: RFC 0012 device selectors on a part's input, every field there.
-fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
+pub(super) fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
     let named = |names: &[&str], v: &Value, error: &str| -> Result<usize, String> {
         let name = text(Some(v))?;
         names.iter().position(|n| *n == name).ok_or_else(|| bad(error))
@@ -257,6 +292,23 @@ fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
         rules.push(rule);
     }
     Ok(rules)
+}
+/// midiOutFrom (performance.cpp's midiOutFrom): hardware-output selectors and a channel from 0 to 16.
+pub(super) fn midi_out_from(v: &Value) -> Result<super::super::PartMidiOut, String> {
+    fields(v, &["devices", "channel"])?;
+    Ok(super::super::PartMidiOut {
+        devices: devices_from(field(v, "devices")?)?,
+        channel: integer(field(v, "channel")?, 16)? as u8,
+    })
+}
+/// A part's Sound provenance, as importPerformance reads it.
+pub(super) fn part_source_from(v: &Value) -> Result<super::super::PartSource, String> {
+    fields(v, &["sound", "revision", "name", "modified"])?;
+    let sound = text(Some(field(v, "sound")?))?.to_owned();
+    let revision = text(Some(field(v, "revision")?))?.to_owned();
+    let name = text(Some(field(v, "name")?))?.to_owned();
+    let modified = boolean(field(v, "modified")?)?;
+    Ok(super::super::PartSource { sound, revision, name, modified })
 }
 /// A part's input as read reads it: every field there but `receive` (pedalsIn, functionsIn: absent, every device's).
 pub(super) fn input_from(v: &Value) -> Result<PartInput, String> {
@@ -714,12 +766,12 @@ pub(super) fn document_placement(nodes: &[Value], wires: &[Value]) -> Result<BTr
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
-pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
+pub(super) fn stand_in_with_path(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool, path: String) -> Result<Host, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
     let descriptor =
-        Descriptor { path: c(text(plugin.member("pathHint"))?), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
+        Descriptor { path: c(&path), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
     let ports = |list: &Value| -> Result<Vec<Port>, String> {
         array(list, MAX_AUDIO_CHANNELS)?
             .iter()
@@ -775,6 +827,11 @@ pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reas
     let reason = format!("{id} {version}{how}{reason}); its place and saved state are kept");
     Ok(Host::direct(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason })))
 }
+/// The existing load stand-in keeps the document's path; import supplies its own C++ path rule.
+pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
+    let hint = text(Some(field(field(node, "plugin")?, "pathHint")?))?;
+    stand_in_with_path(node, snapshot, refs, reason, refused, hint.to_owned())
+}
 /// within: `at` is inside `root` (both canonical).
 fn within(at: &Path, root: &Path) -> bool {
     std::fs::canonicalize(root).is_ok_and(|r| at.strip_prefix(&r).is_ok_and(|rel| rel.components().next().is_some()))
@@ -827,6 +884,8 @@ impl Session {
 
     /// Session::openPerformance, with no budget: seamless, nothing let go for it.
     fn open_performance(&mut self, directory: &str) -> Result<(), String> {
+        let began = Instant::now();
+        let _open_phase = self.shared.timing.begin_open(); // session.cpp:682-695; the guard stops a failed read at phase 1
         let root = performance_root(directory)?;
         // Opening a Performance keeps what an audition tried; auditionStart sets its own after (performance.cpp:1139).
         self.audition = None;
@@ -854,11 +913,20 @@ impl Session {
             Some(p) => p,
             None => self.read_taking(&root, !fresh && !keep, !fresh && !keep)?,
         };
+        let mut stats = std::mem::take(&mut prepared.stats);
+        let publish_began = Instant::now();
+        self.shared.timing.open_publishing();
         self.open(&mut prepared)?;
+        self.shared.timing.open_published();
+        stats.publish = publish_began.elapsed().as_secs_f64() * 1000.0;
+        self.shared.timing.callback.warm_up();
+        self.shared.timing.lateness.warm_up();
         if !keep {
             self.remember(&root);
             self.performance.open_root = Some(root.to_string_lossy().into_owned());
         }
+        stats.total = began.elapsed().as_secs_f64() * 1000.0;
+        self.performance.last_open = stats; // performance.cpp:1232
         Ok(())
     }
 
@@ -976,7 +1044,7 @@ impl Session {
             if busy.contains(&n) || node.host.effect_resources().is_some() {
                 continue;
             }
-            out.push(Free { node: n, host: Some(node.host.clone()), loaded: loaded.clone(), keep: false });
+            out.push(Free { node: n, host: Some(node.host.clone()), loaded: loaded.clone(), keep: false, idle: Instant::now() });
         }
         out
     }
@@ -1035,6 +1103,8 @@ impl Session {
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
     fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
+        let began = Instant::now();
+        let stats = ReadStats::default();
         validate_tree(root)?;
         let doc = read_document(root)?;
         let d = &doc;
@@ -1223,6 +1293,8 @@ impl Session {
                             }
                             taken.push(n);
                             held.push((n, runtime));
+                            stats.add_reused();
+                            stats.add_kept();
                             return Ok(runtime);
                         }
                         holders.remove(&n);
@@ -1249,7 +1321,10 @@ impl Session {
                                 continue;
                             }
                             let old: Vec<u32> = host.sound_contexts().iter().map(|c| c.id).filter(|&id| id != 0).collect();
-                            let selected = match host.prepare_snapshot(&snapshot.to_string_lossy()) {
+                            let began = Instant::now();
+                            let prepared = host.prepare_snapshot(&snapshot.to_string_lossy());
+                            ReadStats::time(&stats.beside, began);
+                            let selected = match prepared {
                                 Ok(s) => s,
                                 Err(e) => {
                                     let was = self.nodes.get(&n).cloned().unwrap_or_default();
@@ -1267,6 +1342,7 @@ impl Session {
                             }
                             taken.push(n);
                             beside.push(Beside { was: n, now, host, old, fresh: fresh_ids, selected, chokes: false });
+                            stats.add_reused();
                             return Ok(now);
                         }
                     }
@@ -1282,6 +1358,7 @@ impl Session {
                             if let Some(f) = at {
                                 let host = free.get_mut(f).and_then(|x| x.host.take()).ok_or("no free instance")?;
                                 let mut runtime = next.add_host(host)?;
+                                stats.add_reused();
                                 let entry = free.get(f).ok_or("no free instance")?;
                                 origins.insert(runtime, Loaded { build: entry.loaded.build.clone(), source: source(&key) });
                                 if entry.node != 0 {
@@ -1290,9 +1367,9 @@ impl Session {
                                 } else {
                                     let from = source(&key);
                                     let restoring = |s: &mut Session, next: &mut Graph, n| {
-                                        s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved)
+                                        s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, &stats)
                                     };
-                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, refs_of(&key), false, restoring)? {
+                                    if self.restore_or_stand_in(&mut next, &mut runtime, node, root, refs_of(&key), false, restoring, &stats)? {
                                         origins.remove(&runtime);
                                     }
                                 }
@@ -1310,7 +1387,13 @@ impl Session {
                     }
                     for candidate in candidates.into_iter().flatten() {
                         let at = candidate.to_string_lossy().into_owned();
-                        match next.add(&at, id) {
+                        let began = Instant::now();
+                        let added = crate::local_socket::load_window(self, || {
+                            stats.add_loaded();
+                            next.add(&at, id)
+                        });
+                        ReadStats::time(&stats.load, began);
+                        match added {
                             Ok(n) => {
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
@@ -1318,7 +1401,7 @@ impl Session {
                                     origins.insert(n, Loaded { build, source: source(&key) });
                                     let mut n = n;
                                     if self
-                                        .restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root))?
+                                        .restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root, &stats), &stats)?
                                     {
                                         origins.remove(&n);
                                     }
@@ -1332,7 +1415,7 @@ impl Session {
                     }
                     // Not here: it stands in its place (RFC 0006), silent, its saved state kept.
                     let mut n = next.add_host(Arc::new(stand_in(node, &snapshot, refs_of(&key), &reason, false)?))?;
-                    self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root))?;
+                    self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), false, |s, next, n| s.restore(next, n, node, root, &stats), &stats)?;
                     Ok(n)
                 })();
                 // Its stored mode when off (issue 477), read as part of the node.
@@ -1493,6 +1576,7 @@ impl Session {
                 mute,
                 solo,
                 sends,
+                from: Default::default(),
                 midi_out: Default::default(),
                 key,
             });
@@ -1618,9 +1702,9 @@ impl Session {
                 let plugin = field(node, "plugin")?;
                 let from = source(&key);
                 let restoring =
-                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved);
+                    |s: &mut Session, next: &mut Graph, n| s.restore_taken(next, n, node, root, free, f, &from, &mut origins, &mut taken, &mut saved, &stats);
                 let mut n = runtime;
-                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), true, restoring).map_err(|e| {
+                let stood = self.restore_or_stand_in(&mut next, &mut n, node, root, refs_of(&key), true, restoring, &stats).map_err(|e| {
                     bad(format!("cannot restore {} ({}): {e}", text(node.member("name")).unwrap_or_default(), text(plugin.member("id")).unwrap_or_default()))
                 })?;
                 if stood {
@@ -1638,6 +1722,20 @@ impl Session {
         for s in saved.iter().filter(|s| !taken.contains(&s.node)) {
             put_back(s); // let go for a fresh one: it plays on
         }
+        let open = super::super::timing::Open {
+            name: info.name.clone(),
+            reused: stats.reused.get(),
+            kept: stats.kept.get(),
+            loaded: stats.loaded.get(),
+            read: began.elapsed().as_secs_f64() * 1000.0,
+            load: stats.load.get(),
+            restore: stats.restore.get(),
+            reset: stats.reset.get(),
+            save: stats.save.get(),
+            beside: stats.beside.get(),
+            ..Default::default()
+        };
+
         Ok(Prepared {
             root: root.to_path_buf(),
             stamp: stamp(root),
@@ -1662,6 +1760,7 @@ impl Session {
             key,
             master,
             roles,
+            stats: open,
             sections,
             notices: Vec::new(),
         })
@@ -2050,10 +2149,14 @@ impl Session {
     }
 
     /// read's restore: a node's saved state into its instance, its ports then as saved.
-    fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
+    fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path, stats: &ReadStats) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
+        let snapshot = root.join("nodes").join(key).to_string_lossy().into_owned();
+        let began = Instant::now();
+        let loaded = crate::local_socket::load_window(self, || super::pool::load(&h, &snapshot));
+        ReadStats::time(&stats.restore, began); // performance.cpp:1785, 1878, 1893, 1912
+        loaded.map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
@@ -2077,6 +2180,7 @@ impl Session {
         refs: &BTreeSet<u32>,
         inplace: bool,
         restoring: impl FnOnce(&mut Session, &mut Graph, u32) -> Result<(), String>,
+        stats: &ReadStats,
     ) -> Result<bool, String> {
         let failed = oscairn_engine_core::worker_failures();
         let Err(e) = restoring(self, next, *runtime) else { return Ok(false) };
@@ -2091,7 +2195,7 @@ impl Session {
             next.remove(*runtime);
             *runtime = next.add_host(host)?;
         }
-        self.restore(next, *runtime, node, root)?;
+        self.restore(next, *runtime, node, root, stats)?;
         Ok(true)
     }
 
@@ -2110,6 +2214,7 @@ impl Session {
         origins: &mut BTreeMap<u32, Loaded>,
         taken: &mut Vec<u32>,
         saved: &mut Vec<Saved>,
+        stats: &ReadStats,
     ) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
@@ -2118,11 +2223,19 @@ impl Session {
         if entry.loaded.source == source {
             if let Ok(now) = TemporaryDirectory::new() {
                 let at = now.path.join("now");
-                if super::pool::save(&h, &at.to_string_lossy()).is_ok()
+                let began = Instant::now();
+                let saved_now = super::pool::save(&h, &at.to_string_lossy());
+                ReadStats::time(&stats.save, began);
+                let reset = saved_now.is_ok()
                     && same_tree(&at, &root.join("nodes").join(key))
-                    && h.reset()
-                    && check_host_ports(node, &h).is_ok()
-                {
+                    && {
+                        let began = Instant::now();
+                        let reset = h.reset();
+                        ReadStats::time(&stats.reset, began);
+                        reset
+                    };
+                if reset && check_host_ports(node, &h).is_ok() {
+                    stats.add_kept();
                     return Ok(());
                 }
             }
@@ -2131,7 +2244,10 @@ impl Session {
         if entry.node != 0 {
             savable = false;
             if let (Some(host), Ok(folder)) = (self.graph.node(entry.node).map(|x| x.host.clone()), TemporaryDirectory::new()) {
-                if super::pool::save(&h, &folder.path.join("was").to_string_lossy()).is_ok() {
+                let began = Instant::now();
+                let saved_now = super::pool::save(&h, &folder.path.join("was").to_string_lossy());
+                ReadStats::time(&stats.save, began);
+                if saved_now.is_ok() {
                     saved.push(Saved { node: entry.node, host, folder });
                     savable = true;
                 }
@@ -2139,18 +2255,25 @@ impl Session {
         }
         // Cleared first, as a fresh instance starts, which a state load alone need not do.
         if savable {
-            h.reset();
-            if self.restore(next, runtime, node, root).is_ok() {
+            let began = Instant::now();
+            let _ = h.reset();
+            ReadStats::time(&stats.reset, began);
+            if self.restore(next, runtime, node, root, stats).is_ok() {
                 return Ok(());
             }
         }
         let (path, id) = h.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
-        next.reload(runtime, &path, &id)?;
+        let began = Instant::now();
+        stats.add_loaded();
+        let reloaded = next.reload(runtime, &path, &id);
+        ReadStats::time(&stats.load, began);
+        reloaded?;
+        stats.reload_taken();
         origins.insert(runtime, Loaded { build: self.build_digest(&path, false), source: source.to_owned() });
         if entry.node != 0 {
             taken.retain(|&n| n != entry.node);
         }
-        self.restore(next, runtime, node, root)
+        self.restore(next, runtime, node, root, stats)
     }
 
     /// Session::open: a read Performance published in place of the open one, seamless (RFC 0021).
@@ -2421,7 +2544,7 @@ impl Session {
             return;
         }
         if let Some(host) = self.graph.release(n) {
-            self.performance.warm.push(Free { node: 0, host: Some(host), loaded, keep: false });
+            self.performance.warm.push(Free { node: 0, host: Some(host), loaded, keep: false, idle: Instant::now() });
         }
         if self.performance.warm.len() > WARM_LIMIT {
             self.performance.warm.remove(0); // letGo: the oldest, in this process, at once
@@ -2682,5 +2805,58 @@ mod tests {
         let mut session = Session::new(48000.0, 256).unwrap();
         let err = session.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
         assert_eq!(err, "Performance: a split is not in the part's chain");
+    }
+
+    // engine.timing's last-open report (performance.cpp:1211-1232): a real read must not leave it at its default.
+    #[test]
+    fn engine_timing_reports_the_last_open() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let empty = EMPTY.replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads());
+        std::fs::write(folder.path.join("performance.json"), empty).unwrap();
+        let mut session = Session::new(48000.0, 256).unwrap();
+        session.load_performance(&folder.path.to_string_lossy(), false).unwrap();
+        let report = session.engine_timing(false);
+        assert_eq!(report.open.name, "e");
+        assert!(report.open.total >= report.open.read);
+    }
+
+    // performance.cpp:1589,2201: loaded counts plugin loads, not nodes taken over from warm.
+    #[test]
+    fn last_open_loaded_excludes_a_warm_takeover() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let folder = TemporaryDirectory::new().unwrap();
+        let saved = folder.path.join("saved");
+        let mut session = Session::new(48000.0, 256)?;
+        session.add("memory", &plugin, "org.kick.test.memory")?;
+        session.commit()?;
+        session.save_performance(&saved.to_string_lossy())?;
+        session.load_performance(&saved.to_string_lossy(), true)?;
+        let loaded = session.node_id("memory").ok_or("no loaded node")?;
+        session.nodes.remove(&loaded);
+        session.keep_warm(loaded);
+        session.load_performance(&saved.to_string_lossy(), false)?;
+        let report = session.engine_timing(false);
+        assert_eq!(report.open.reused, 1, "the read took over the warm instance");
+        assert_eq!(report.open.loaded, 0, "a takeover loads no plugin");
+        Ok(())
+    }
+
+    // session.cpp:675: a warm instance reports the time since it was kept warm, not zero.
+    #[test]
+    fn warm_instance_reports_idle_time() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add("memory", &plugin, "org.kick.test.memory")?;
+        session.performance.loaded.insert(node, Loaded::default());
+        session.keep_warm(node);
+        std::thread::sleep(Duration::from_millis(20));
+        let report = session.engine_timing(false);
+        let warm = report.instances.iter().find(|instance| !instance.in_use).ok_or("no warm instance")?;
+        assert!(warm.idle > 0.0);
+        Ok(())
     }
 }

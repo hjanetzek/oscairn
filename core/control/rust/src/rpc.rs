@@ -1640,8 +1640,20 @@ fn part_json(p: &Part) -> String {
     };
     let i = &p.input;
     let sends = join(&p.sends.iter().map(|s| format!(r#"{{"bus":{},"level":{}}}"#, s.bus, encode(s.level))).collect::<Vec<_>>());
+    let midi_devices = devices_json(&p.midi_out.devices);
+    let from = if p.from.sound.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(
+            r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#,
+            json::quote(&p.from.sound),
+            json::quote(&p.from.revision),
+            json::quote(&p.from.name),
+            p.from.modified
+        )
+    };
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":{}}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1660,9 +1672,10 @@ fn part_json(p: &Part) -> String {
         p.solo,
         p.bus,
         sends,
-        devices_json(&p.midi_out.devices),
+        midi_devices,
         p.midi_out.channel,
-        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
+        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k)),
+        from
     )
 }
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).
@@ -2600,6 +2613,9 @@ impl JsonRpc {
     fn record(&mut self, tag: u8, text: &[u8]) {
         transcript::record(&mut self.client, tag, text);
     }
+    pub fn record_transport(&mut self, tag: u8, text: &[u8]) {
+        self.record(tag, text);
+    }
 }
 
 /// The host's answer to audio.devices or audio.set (capi's audio host), in audio.devices' own JSON.
@@ -2843,6 +2859,17 @@ mod tests {
             assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
         }
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x","extra":1}}"#).unwrap().contains("-32602"));
+    }
+
+    // json_rpc.cpp:2230-2240 serves both meter methods without a fields(p, ...) check.
+    #[test]
+    fn meters_accept_extra_params_like_the_cpp() {
+        let mut rpc = JsonRpc::new();
+        for method in ["parts.meters", "wires.meters"] {
+            let message = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"extra":1}}}}"#);
+            let answer = call(&mut rpc, &message).unwrap();
+            assert!(answer.contains(r#""result":{"meters":[]}"#), "{method}: {answer}");
+        }
     }
 
     #[test]

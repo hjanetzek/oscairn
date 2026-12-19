@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <unistd.h>
 #include <vector>
@@ -58,6 +59,7 @@ namespace
         std::string endpoint; // --socket's
         std::unique_ptr<oscairn::LocalServer> server;
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
+        std::set<uint32_t> app_clients; // descriptor-created apps: their server-written restrict lines are recorder-only
         std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
         std::vector<oscairn::ControlGroup> panel; // the host profile's groups, as "! panel" lines gave them
         std::vector<oscairn::MidiEndpoint> outputs; // the host's MIDI outputs, as "! output" lines gave them
@@ -77,7 +79,7 @@ namespace
         // A message to client n over its connection, made at its first line; what the server answered.
         std::vector<std::string> send( uint32_t n, const std::string& message )
         {
-            if( !streams.contains(n) ) streams[n] = std::make_unique<oscairn::local::Stream>(oscairn::local::connect(endpoint,1000));
+            if( !streams.contains(n) ) streams[n] = std::make_unique<oscairn::local::Stream>(oscairn::local::connect(endpoint,1000),true);
             auto& stream = streams[n];
             if( !stream ) throw std::runtime_error("client " + std::to_string(n) + "'s connection was closed by the server");
             stream->queue(message);
@@ -102,6 +104,16 @@ namespace
             if( replies.empty() ) replies.emplace_back();
             return replies;
         }
+        void app( uint32_t host, uint32_t client )
+        {
+            if( !server ) throw std::runtime_error("! app needs --socket");
+            auto& from=streams.at(host);
+            if( from->received.empty() ) throw std::runtime_error("apps.connect did not hand over a descriptor");
+            if( streams.contains(client) ) throw std::runtime_error("app client already exists");
+            const auto fd=from->received.front();from->received.pop_front();
+            streams[client]=std::make_unique<oscairn::local::Stream>(fd,true);
+            app_clients.insert(client);
+        }
 
         void answer( const std::string& line ) { if( live ) std::cout << line << '\n' << std::flush; }
         std::string expand( std::string line, bool json ) const
@@ -111,6 +123,19 @@ namespace
                     line.replace(at,key.size() + 2,json ? escaped(path) : path);
             return line;
         }
+#ifdef _WIN32
+        // <KEY> as a saved file on Windows holds a fixture's path: backslashed inside a JSON string, extended (\\?\) or not.
+        std::string windowsWritten( std::string line, bool extended ) const
+        {
+            for( const auto& [key, path] : fixtures )
+            {
+                auto native = ( extended ? std::string("\\\\?\\") : std::string() ) + path;
+                std::replace(native.begin(),native.end(),'/','\\');
+                for( size_t at; ( at = line.find('<' + key + '>') ) != std::string::npos; ) line.replace(at,key.size() + 2,escaped(native));
+            }
+            return line;
+        }
+#endif
         oscairn::Session& control()
         {
             if( !session ) throw std::runtime_error("no '! session' line before this one");
@@ -206,8 +231,17 @@ namespace
             }
             else if( word == "restrict" )
             {
-                if( streams.contains(n) ) throw std::runtime_error("over a socket, restrict is a client's first line");
-                uint32_t bits = 0; words >> bits; client(n).restrict(bits);
+                if( streams.contains(n) ) {
+                    if(!app_clients.contains(n)) throw std::runtime_error("over a socket, restrict is a client's first line");
+                } else {
+                    uint32_t bits = 0; words >> bits; client(n).restrict(bits);
+                }
+            }
+            else if( word == "app" )
+            {
+                uint32_t host = 0, client = 0;words >> host >> client;
+                if(!host || !client || host == client) throw std::runtime_error("app HOST CLIENT");
+                app(host,client);mark(text);
             }
             else if( word == "fixture" )
             {
@@ -412,17 +446,25 @@ namespace
             else if( word == "replace" || word == "remove" ) // a saved file damaged, or gone
             {
                 const auto line = expand(rest,false);
-                std::istringstream parts(line);
+                std::istringstream parts(rest); // split before the fixtures' paths go in, so FROM keeps its <KEY>s
                 std::string verb, file, from, to, more;
                 parts >> verb >> file;
                 if( word == "replace" ) parts >> from >> to;
                 if( file.empty() || ( word == "replace" && ( from.empty() || to.empty() ) ) || ( parts >> more ) )
                     throw std::runtime_error("replace FILE FROM TO, remove FILE");
+                file = expand(file,false);
                 if( word == "remove" ) { if( !fs::remove(file) ) throw std::runtime_error("no " + file + " to remove"); }
                 else
                 {
                     std::ifstream in(file,std::ios::binary);
                     std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    const auto pattern = from;
+                    from = expand(pattern,false);
+                    to = expand(to,false);
+#ifdef _WIN32
+                    for( const bool extended : {true,false} )
+                        if( text.find(from) == std::string::npos && text.find(windowsWritten(pattern,extended)) != std::string::npos ) from = windowsWritten(pattern,extended);
+#endif
                     if( !in || text.find(from) == std::string::npos ) throw std::runtime_error("no " + from + " in " + file);
                     for( size_t at = 0; ( at = text.find(from,at) ) != std::string::npos; at += to.size() ) text.replace(at,from.size(),to);
                     std::ofstream(file,std::ios::binary | std::ios::trunc) << text;
