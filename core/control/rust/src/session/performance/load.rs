@@ -1052,6 +1052,7 @@ impl Session {
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
     fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
+        let loads = oscairn_clap_host::plugin_instances_loaded();
         let began = Instant::now();
         self.performance.reading = Default::default();
         validate_tree(root)?;
@@ -1377,13 +1378,15 @@ impl Session {
                             _ => self.bundled_plugin(format, id),
                         };
                         let Some(candidate) = candidate else { continue };
+                        if !candidate.exists() {
+                            continue;
+                        }
                         let at = candidate.to_string_lossy().into_owned();
                         let began = Instant::now();
                         let added = next.add(&at, id);
                         self.performance.reading.load += ms(began);
                         match added {
                             Ok(n) => {
-                                self.performance.reading.loaded += 1;
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
                                     let build = self.build_digest(&at, false);
@@ -1720,6 +1723,7 @@ impl Session {
             put_back(s); // let go for a fresh one: it plays on
         }
         let mut stats = std::mem::take(&mut self.performance.reading);
+        stats.loaded = oscairn_clap_host::plugin_instances_loaded().wrapping_sub(loads);
         stats.name.clone_from(&info.name);
         stats.read = ms(began);
         Ok(Prepared {
@@ -2216,6 +2220,7 @@ impl Session {
                     reset
                 } && check_host_ports(node, &h).is_ok()
                 {
+                    self.performance.reading.kept += 1;
                     return Ok(());
                 }
             }
@@ -2247,7 +2252,6 @@ impl Session {
         let reloaded = next.reload(runtime, &path, &id);
         self.performance.reading.load += ms(began);
         reloaded?;
-        self.performance.reading.loaded += 1;
         self.performance.reading.reused = self.performance.reading.reused.saturating_sub(1); // loaded afresh after all
         origins.insert(runtime, Loaded { build: self.build_digest(&path, false), source: source.to_owned() });
         if entry.node != 0 {
