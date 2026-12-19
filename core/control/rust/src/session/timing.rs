@@ -35,6 +35,49 @@ pub struct Snapshot {
     pub seconds: f64,
 }
 
+#[derive(Default)]
+pub struct Instance {
+    pub plugin: String,
+    pub memory: u64,
+    pub in_use: bool,
+    pub idle: f64,
+    pub nodes: Vec<String>,
+    pub parts: Vec<String>,
+    pub worker: String,
+}
+
+#[derive(Default)]
+pub struct CallbackMax {
+    pub read: f64,
+    pub publish: f64,
+    pub after: f64,
+}
+
+#[derive(Default)]
+pub struct Open {
+    pub name: String,
+    pub reused: u64,
+    pub loaded: u64,
+    pub kept: u64,
+    pub total: f64,
+    pub read: f64,
+    pub load: f64,
+    pub restore: f64,
+    pub reset: f64,
+    pub save: f64,
+    pub beside: f64,
+    pub publish: f64,
+    pub callback_max: CallbackMax,
+}
+
+#[derive(Default)]
+pub struct TimingReport {
+    pub callback: Snapshot,
+    pub lateness: Snapshot,
+    pub instances: Vec<Instance>,
+    pub open: Open,
+}
+
 struct Live {
     counts: [AtomicU64; BUCKETS],
     max_ns: AtomicI64,

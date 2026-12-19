@@ -143,13 +143,53 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
                     histogram(&s.startup)
                 )
             };
-            let (callback, lateness) = session.engine_timing(reset);
+            let report = session.engine_timing(reset);
+            let instances = report
+                .instances
+                .iter()
+                .map(|i| {
+                    let nodes = i.nodes.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+                    let parts = i.parts.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+                    format!(
+                        r#"{{"plugin":{},"memory":{},"inUse":{},"idle":{},"nodes":[{}],"parts":[{}],"worker":{}}}"#,
+                        quote(&i.plugin),
+                        i.memory,
+                        i.in_use,
+                        encode(i.idle),
+                        nodes,
+                        parts,
+                        quote(&i.worker)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let o = &report.open;
+            let open = format!(
+                r#"{{"name":{},"reused":{},"loaded":{},"kept":{},"total":{},"read":{},"load":{},"restore":{},"reset":{},"save":{},"beside":{},"publish":{},"callbackMax":{{"read":{},"publish":{},"after":{}}}}}"#,
+                quote(&o.name),
+                o.reused,
+                o.loaded,
+                o.kept,
+                encode(o.total),
+                encode(o.read),
+                encode(o.load),
+                encode(o.restore),
+                encode(o.reset),
+                encode(o.save),
+                encode(o.beside),
+                encode(o.publish),
+                encode(o.callback_max.read),
+                encode(o.callback_max.publish),
+                encode(o.callback_max.after)
+            );
             let cores = std::env::var("OSCAIRN_AUDIO_THREAD_CORES").unwrap_or_default();
             Ok(format!(
-                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{},"lateness":{},"workers":[],"instances":[],"cores":{},"open":{{"name":"","reused":0,"loaded":0,"kept":0,"total":0,"read":0,"load":0,"restore":0,"reset":0,"save":0,"beside":0,"publish":0,"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
-                snapshot(&callback),
-                snapshot(&lateness),
-                quote(&cores)
+                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{},"lateness":{},"workers":[],"instances":[{}],"cores":{},"open":{}}}"#,
+                snapshot(&report.callback),
+                snapshot(&report.lateness),
+                instances,
+                quote(&cores),
+                open
             ))
         }
         "apps.removeData" => {

@@ -761,8 +761,67 @@ impl Session {
     pub fn take_audio(&mut self) -> Option<SessionAudio> {
         self.audio.take()
     }
-    pub(crate) fn engine_timing(&self, reset: bool) -> (timing::Snapshot, timing::Snapshot) {
-        self.shared.timing.read(reset)
+    pub(crate) fn engine_timing(&self, reset: bool) -> timing::TimingReport {
+        let (callback, lateness) = self.shared.timing.read(reset);
+        let mut report = timing::TimingReport { callback, lateness, ..Default::default() };
+        let mut seen = BTreeMap::<usize, usize>::new();
+        let mut playing = self.performance.leaving.clone();
+        playing.extend(self.nodes.keys().copied());
+        for node in playing {
+            if !self.graph.contains(node) {
+                continue;
+            }
+            let Some(hosted) = self.graph.node(node) else { continue };
+            let host = hosted.host.clone();
+            let key = Arc::as_ptr(&host) as usize;
+            let index = if let Some(&index) = seen.get(&key) {
+                index
+            } else {
+                let index = report.instances.len();
+                report.instances.push(timing::Instance {
+                    plugin: host.descriptor(|d| d.id.to_string_lossy().into_owned()),
+                    memory: host.resident_bytes(),
+                    in_use: true,
+                    idle: 0.0,
+                    nodes: Vec::new(),
+                    parts: Vec::new(),
+                    worker: if host.in_worker() { "w1".to_owned() } else { "engine".to_owned() },
+                });
+                seen.insert(key, index);
+                index
+            };
+            let instance = &mut report.instances[index];
+            let name = self
+                .nodes
+                .get(&node)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| host.descriptor(|d| d.name.to_string_lossy().into_owned()));
+            instance.nodes.push(name);
+            for part in &self.parts {
+                if self.nodes_of(part.id).is_ok_and(|nodes| nodes.contains(&node)) && !instance.parts.contains(&part.name) {
+                    instance.parts.push(part.name.clone());
+                }
+            }
+        }
+        for free in &self.performance.warm {
+            let Some(host) = &free.host else { continue };
+            let key = Arc::as_ptr(host) as usize;
+            if seen.contains_key(&key) {
+                continue;
+            }
+            seen.insert(key, report.instances.len());
+            report.instances.push(timing::Instance {
+                plugin: host.descriptor(|d| d.id.to_string_lossy().into_owned()),
+                memory: host.resident_bytes(),
+                in_use: false,
+                idle: 0.0,
+                nodes: Vec::new(),
+                parts: Vec::new(),
+                worker: if host.in_worker() { "w1".to_owned() } else { "engine".to_owned() },
+            });
+        }
+        report
     }
 
 
