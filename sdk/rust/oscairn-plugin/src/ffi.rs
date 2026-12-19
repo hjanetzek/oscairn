@@ -364,19 +364,31 @@ unsafe fn channel(b: &clap_audio_buffer, c: usize) -> Option<*mut f32> {
     (!p.is_null()).then_some(p)
 }
 
+#[cfg(test)]
+static PREFILL_SCAN_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Before the first run: whether every input sample is zero; then each input port copied into the output port of the
 /// same index, and every output channel without an input zeroed.
 ///
 /// # Safety
 /// The buffers are the host's for this block, each channel `frames` long.
 unsafe fn prefill(inputs: &[clap_audio_buffer], outputs: &[clap_audio_buffer], frames: usize) -> bool {
+    if frames == 0 {
+        return true;
+    }
     let mut silent = true;
     for b in inputs {
         for c in 0..b.channel_count as usize {
             // SAFETY: the caller's.
             if let Some(p) = unsafe { channel(b, c) } {
-                // SAFETY: the caller's: a channel of `frames` samples.
-                silent &= unsafe { std::slice::from_raw_parts(p, frames) }.iter().all(|&x| x == 0.0);
+                // Fold within a channel so a silent channel vectorizes; skip later channels once one sounds.
+                if silent {
+                    #[cfg(test)]
+                    PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
+                    // SAFETY: the caller's: a channel of `frames` samples.
+                    let sound = unsafe { std::slice::from_raw_parts(p, frames) }.iter().fold(false, |any, &x| any | (x != 0.0));
+                    silent = !sound;
+                }
             }
         }
     }
@@ -1073,4 +1085,24 @@ unsafe extern "C" fn budget_importance<P: Plugin>(p: *const clap_plugin, out: *m
     // SAFETY: the host's array of `capacity` contexts, ours to write during this call.
     let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
     s.guarded(0, || s.try_lock().and_then(|g| g.plugin.as_ref().map(|p| p.voice_importance(out))).unwrap_or(0)).min(capacity as usize) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_skips_a_zero_frame_block() {
+        let mut sample = 1.0f32;
+        let mut channels = [&mut sample as *mut f32];
+        let input = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        // SAFETY: `sample` is live for the requested frames; there are no output buffers.
+        assert!(unsafe { prefill(inputs, &[], 0) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 0, "an empty block must not scan");
+        // SAFETY: `sample` is live for one frame; there are no output buffers.
+        assert!(!unsafe { prefill(inputs, &[], 1) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 1, "a real sample is scanned");
+    }
 }
