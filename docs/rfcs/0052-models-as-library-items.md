@@ -25,7 +25,9 @@ a local model can take with this text as its brief; **judgment** marks one that 
       and its content hash (as `info.hash` is computed), for every type. `assets.items`
       ([below](#the-assetsitems-request)) in both layers, its order, filter and caps. A transcript,
       `core/control/tests/transcripts/items.txt`, over a test type: no items, one, two with the same id
-      and other hashes, a version above `maxVersion`, more than the cap, a type not known. Docs:
+      and other hashes, a version above `maxVersion`, more than the cap, a type not known. A package
+      whose required `library` part holds only `Types/` installs and its type is known (a corpus case;
+      whether today's readers accept such a part is not checked, and they change if they refuse it). Docs:
       `docs/control-protocol.md`.
 - [ ] 2. **`oscairn.assets/draft-5`** (judgment: ABI and threads). The header's struct and two members
       ([below](#the-list-call-in-oscairnassets)), `tools/check-clap-ext.py`, the vendored
@@ -93,19 +95,34 @@ packages still declare none; models never ship in `assets` parts.
 (`org.oscairn.sample-types.sample`, `.waveform`). For a version 4 package that is the package's `id`.
 A model type's ID is `<package ID>.<kind>`, where `<kind>` is one lowercase word (letters, digits and
 `-`) naming one model in the singular; for an effect's models it is `<effect>-model`. Its document
-`format` is the type ID, its folder suffix `.o` plus the last word (at most 16 characters), its folder
-the plural in capitals. The first two:
+`format` is the type ID, its folder suffix `.o` plus the kind, its folder the plural in capitals.
+The suffix is a dot and a lowercase word of at most 16 characters, dot included: both readers refuse
+any other (`t.suffix.len() < 2 || t.suffix.len() > 16` in `core/control/rust/src/files/item_types.rs`,
+`t.suffix.size() < 2 || t.suffix.size() > 16` in `core/control/src/item_types.cpp`), so a kind is at
+most 14 characters. The first two:
 
 | Type ID | Declared by | `recognize` | `folder` |
 | --- | --- | --- | --- |
 | `org.oscairn.organ.voicing` | `org.oscairn.organ` | folder `.ovoicing`, document `voicing.json`, format `org.oscairn.organ.voicing` | `Voicings` |
 | `org.oscairn.effects.rotary-model` | `org.oscairn.effects` | folder `.orotary-model`, document `model.json`, format `org.oscairn.effects.rotary-model` | `RotaryModels` |
 
-If the rotary is published in a package of its own, its type moves under that package's ID with it.
+The rotary ships in `org.oscairn.effects`. The effects' other kinds, with their suffixes and lengths:
+`reverb-model` (`.oreverb-model`, 14), `delay-model` (`.odelay-model`, 13), `eq-model` (`.oeq-model`,
+10), `dynamics-model` (`.odynamics-model`, 16), `chorus-model` (`.ochorus-model`, 14), `tremolo-model`
+(`.otremolo-model`, 15), `amp-model` (`.oamp-model`, 11) and `rotary-model` (`.orotary-model`, 14),
+each type `org.oscairn.effects.<kind>`.
+
+**Items are folders.** A model is a managed item: a folder holding its document with an info block,
+`Voicings/<name>.ovoicing/voicing.json`, never a flat `.json` file. The plugin's own models folder beside
+the plugin file, which it reads on a host without draft 5, holds items in the same layout. There is no
+reading of flat files: formats break freely before the first public release, and today's `Voicings/*.json`
+move into folders with this change.
 A model type never uses the `oscairn.` prefix, so its kind is its whole ID and never one of Oscairn's.
 
-**The type lives in a required part.** The plugin's package declares the type in its required init
-library (`Types/org.oscairn.organ/voicing.json`), so the type is known with every model part off. The
+**The type lives in a required part.** The plugin's package declares the type in a required `library`
+part (`Types/org.oscairn.organ/voicing.json`), so the type is known with every model part off. That part
+may hold only `Types/`, with no items: a plugin with no init Sounds need not invent any, and neither the
+organ nor the effects has an init library part today. It may also be the init library, when there is one. The
 models themselves ship in `library` parts (`org.oscairn.organ.voicings-hammond`), required or optional
 as the publisher chooses under RFC 0050's part roles, which this RFC does not change. A model package
 from another publisher names the plugin's package in `dependencies.packages` and declares no type; an
@@ -158,7 +175,7 @@ the plugin file, as today.
  * thread only. item_count takes a snapshot of the items of `type` (an item type's ID, at most 128
  * bytes) whose document version is at most max_version (0: any), ordered by name, then id, then
  * sha256, then library, bytewise; it returns how many it holds, at most OSCAIRN_ITEMS_MAX, and
- * replaces this plugin instance's earlier snapshot. item_get copies entry `index` of the latest
+ * replaces this instance's (this clap_host_t's) earlier snapshot. item_get copies entry `index` of the latest
  * snapshot into item and returns true; false when index is past its end or there is none. Called on
  * any other thread, item_count returns 0 and item_get false, doing nothing. An unknown or malformed
  * type gives 0. Paths are read-only and stay valid while the item is installed. From an indexer,
@@ -188,6 +205,9 @@ typedef struct oscairn_host_assets {
 - **Limits.** At most 1024 items per snapshot (the first 1024 in order; a count of exactly
   `OSCAIRN_ITEMS_MAX` may mean more), strings as the struct bounds them, documents within the library's
   4 MiB bound. An item whose name, id or path does not fit is left out, never cut short.
+- **One snapshot per instance.** The snapshot belongs to the `clap_host_t` the call is given, so each
+  plugin instance has its own: two instances listing on the main thread, interleaved, never overwrite
+  each other's. It is freed when the instance is destroyed.
 - **A snapshot, not a live list.** An install between two lists changes the next snapshot, never the one
   the plugin is reading. The host pushes nothing; the plugin lists again when it opens its chooser.
 - **Workers.** A plugin in a worker process gets the same answers: each call is one exchange with the
