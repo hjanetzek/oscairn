@@ -49,7 +49,7 @@
 < {"jsonrpc":"2.0","id":25,"error":{"code":-32005,"message":"no key <data>/Keys/nobody.key","data":null}}
 # Save a Performance so the library is non-empty, export the library, then refuse overwriting it.
 > {"jsonrpc":"2.0","id":29,"method":"library.save","params":{"name":"Starter"}}
-< {"jsonrpc":"2.0","id":29,"result":{"id":"1492a29b7624b4d0"}}
+< {"jsonrpc":"2.0","id":29,"result":{"id":"82fbc18d436c37bb"}}
 > {"jsonrpc":"2.0","id":30,"method":"library.exportLibrary","params":{"file":"<data>/pack.olib","name":"My Pack"}}
 < {"jsonrpc":"2.0","id":30,"result":{"exported":true,"notes":[]}}
 > {"jsonrpc":"2.0","id":31,"method":"library.exportLibrary","params":{"file":"<data>/pack.olib","name":"My Pack"}}
