@@ -107,7 +107,7 @@ pub(super) fn call(session: &mut Session, client_app: &str, method: &str, p: &Va
         "memory.alwaysAvailable" => {
             fields(p, &["apps"])?;
             let mut apps = Vec::new();
-            for a in array(p.member("apps"), 64, 0)? {
+            for a in array(p.member("apps"), 64, 1)? {
                 apps.push(app_memory(Some(a))?);
             }
             session.set_always_available(apps).map_err(|e| Failure::new(-32005, e))?;
@@ -231,6 +231,10 @@ mod tests {
             req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":5,"method":"memory.alwaysAvailable","params":{"apps":[{"app":"sys","reserve":67108864}]}}"#)
                 .contains(r#""accepted":true"#)
         );
+        let empty = req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":17,"method":"memory.alwaysAvailable","params":{"apps":[]}}"#);
+        assert!(empty.contains(r#""code":-32602"#), "{empty}");
+        let state = req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":18,"method":"memory.state","params":{}}"#);
+        assert!(state.contains(r#""app":"sys""#), "an empty apps array cleared the reservations: {state}");
         let launched = req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":6,"method":"memory.launch","params":{"app":"looper","reserve":268435456}}"#);
         assert_eq!(launched, r#"{"jsonrpc":"2.0","id":6,"result":{"admitted":true,"offerNext":false,"reason":""}}"#);
         assert!(req(&mut rpc, &mut s, r#"{"jsonrpc":"2.0","id":7,"method":"memory.reserve","params":{"app":"looper","reason":"recording"}}"#)
