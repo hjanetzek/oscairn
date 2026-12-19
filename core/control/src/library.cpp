@@ -538,7 +538,6 @@ namespace oscairn
         const V version = detail::member(d, "version");
         if(!version || version->type != json_type_number || (type->version && std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size) != std::to_string(type->version)))
             throw std::runtime_error("unsupported version");
-        if(format=="oscairn.performance" || format=="oscairn.sound") detail::checkDocumentDependencies(d);
         const V info = detail::member(d, "info");
         if(!info || info->type != json_type_object) throw std::runtime_error("no info block");
         Control::PerformanceInfo out;
@@ -551,6 +550,7 @@ namespace oscairn
         if((needId && out.id.empty()) || out.id.size() > 64 || !validColor(out.color) || out.name.size() > 256 || out.description.size() > 4096 || out.tags.size() > maxTags ||
            std::any_of(out.tags.begin(), out.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }))
             throw std::runtime_error("invalid info");
+        if(format=="oscairn.performance" || format=="oscairn.sound") detail::checkDocumentDependencies(d);
         return out;
     }
 

@@ -209,9 +209,6 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
         Some(Value::Number(n)) if t.version == 0 || *n == t.version.to_string() => {}
         _ => return Err("unsupported version".to_owned()),
     }
-    if matches!(format, "oscairn.performance" | "oscairn.sound") {
-        crate::session::performance::check_item_dependencies(&d)?;
-    }
     let info = match d.member("info") {
         Some(i @ Value::Object(_)) => i,
         _ => return Err("no info block".to_owned()),
@@ -244,6 +241,9 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
         || out.tags.iter().any(|t| t.is_empty() || t.len() > MAX_TAG)
     {
         return Err("invalid info".to_owned());
+    }
+    if matches!(format, "oscairn.performance" | "oscairn.sound") {
+        crate::session::performance::check_item_dependencies(&d)?;
     }
     Ok(out)
 }

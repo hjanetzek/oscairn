@@ -62,11 +62,11 @@ namespace
     std::string performanceDocument()
     {
         return R"({"format":"oscairn.performance","version":14,"info":{"id":"5f2b9c0d1e3a4b67","name":"Bass Split","description":"Left hand bass, right hand piano","tags":["split","Live"],"color":"#E5484D","revision":"3","parent":"2","hash":"","origin":null},)"
-               R"("tempo":120,"nodes":[{"id":1,"plugin":"org.oscairn.sampler","name":"Piano"}],"parts":[{"name":"Bass","zone":{"low":0,"high":59}}]})";
+               R"("dependencies":{"items":[]},"tempo":120,"nodes":[{"id":1,"plugin":"org.oscairn.sampler","name":"Piano"}],"parts":[{"name":"Bass","zone":{"low":0,"high":59}}]})";
     }
     std::string soundDocument()
     {
-        return R"({"format":"oscairn.sound","version":9,"info":{"id":"0123456789abcdef","name":"Warm Pad","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":{"library":"org.example.pads","item":"fedcba9876543210","hash":"00ff"}},"plugin":"org.oscairn.va","state":"AAEC"})";
+        return R"({"format":"oscairn.sound","version":9,"info":{"id":"0123456789abcdef","name":"Warm Pad","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":{"library":"org.example.pads","item":"fedcba9876543210","hash":"00ff"}},"dependencies":{"items":[]},"nodes":[],"plugin":"org.oscairn.va","state":"AAEC"})";
     }
     std::string setlistDocument()
     {
@@ -1643,7 +1643,7 @@ namespace
     std::string performance(const std::string& id, const std::string& name, const std::string& tags = "[]", const std::string& color = "")
     {
         return R"({"format":"oscairn.performance","version":14,"info":{"id":)" + q(id) + R"(,"name":)" + q(name) + R"(,"description":)" + q("About " + name) + R"(,"tags":)" + tags +
-               R"(,"color":)" + q(color) + R"(,"revision":"1","parent":"","hash":"","origin":null},"tempo":120})";
+               R"(,"color":)" + q(color) + R"(,"revision":"1","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[],"tempo":120})";
     }
     std::string file(const std::string& rel, const std::string& text, size_t pad = 0) { return "[" + q(rel) + "," + q(text) + (pad ? "," + std::to_string(pad) : "") + "]"; }
     std::string list(const std::vector<std::string>& v)
