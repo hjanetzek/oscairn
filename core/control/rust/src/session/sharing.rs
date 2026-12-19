@@ -95,6 +95,7 @@ impl Session {
         let Some(engine) = SharedSoundContext::lead(&host) else { return Ok(None) };
         let context = SharedSoundContext::new(engine, 0, 0, None, false)?;
         self.graph.share(node, Arc::new(Host::Context(context)))?;
+        self.staged = true; // session.cpp:112
         Ok(self.graph.node(node).and_then(|n| n.host.context()))
     }
 
@@ -201,6 +202,24 @@ mod tests {
         let before = host.sound_contexts().len();
         assert!(session.share_instrument("shared", source).is_err(), "selection is full");
         assert_eq!(host.sound_contexts().len(), before, "the prepared sound was discarded");
+        Ok(())
+    }
+
+    #[test]
+    fn lead_marks_the_graph_staged_before_a_later_failure() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let source = session.add_instance("source", &path, "")?;
+        session.commit()?;
+        assert!(!session.staged());
+        // more.rs:297 rejects a sound name longer than 63 bytes, after lead has changed the graph.
+        let name = "x".repeat(64);
+        assert!(session.share_instrument(&name, source).is_err(), "the long sound name is refused");
+        assert!(session.graph.node(source).and_then(|n| n.host.context()).is_some(), "lead ran");
+        assert!(session.staged(), "the lead graph change remains staged");
         Ok(())
     }
 }
