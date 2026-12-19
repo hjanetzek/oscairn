@@ -985,7 +985,7 @@ namespace
             l.hold.store(true, std::memory_order_release);
             while(!l.held.load(std::memory_order_acquire)) std::this_thread::yield();
             const auto from = l.block.load();
-            std::jthread resume([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); l.hold.store(false, std::memory_order_release); });
+            std::thread resume([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); l.hold.store(false, std::memory_order_release); });
             const auto w = load(l.s, incoming);
             resume.join();
             l.paceUs.store(1000, std::memory_order_relaxed);
