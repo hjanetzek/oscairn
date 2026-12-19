@@ -2727,6 +2727,7 @@ namespace oscairn
     void JsonRpc::record( char tag, std::string_view text )
     {
         auto& t = recorder();
+        if( !t.file ) return; // not recording (the transports call this unguarded)
         std::lock_guard hold(t.lock);
         if( !client_ ) client_ = ++t.clients;
         t.write((client_ > 1 ? std::to_string(client_) : std::string()) + tag + (text.empty() ? "" : " "),text);

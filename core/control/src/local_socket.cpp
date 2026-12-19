@@ -423,6 +423,8 @@ namespace oscairn
                 if(const auto* id=r->type==json_type_object?member(r,"id"):nullptr)
                     out+=(n++?",":"")+std::string("{\"jsonrpc\":\"2.0\",\"id\":")+idToken(id)+",\"error\":{\"code\":-32010,\"message\":"+quote("This app is sending too much; this did not run.")+retry+"}}";
             if(!n)reply.reset();else reply=doc->type==json_type_array?"["+out+"]":out;
+            peer.rpc.record_transport('>',line);
+            peer.rpc.record_transport('<',reply.value_or(""));
             return true;
         }
         // The helper's answer to a line it reads while a request runs; nullopt sets held: a
