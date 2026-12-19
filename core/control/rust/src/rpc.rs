@@ -672,7 +672,6 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             Ok(r#"{"accepted":true}"#.to_owned())
         }
         "parts.meters" | "wires.meters" => {
-            fields(p, &[])?;
             let meters = if method == "parts.meters" {
                 session.part_meters().into_iter().map(|m| {
                     let channels = m.channels.iter().map(|v| encode(*v)).collect::<Vec<_>>().join(",");
@@ -2603,6 +2602,17 @@ mod tests {
             assert!(call(&mut rpc, &asked).unwrap().contains("takes no grant from an app"), "{method}");
         }
         assert!(call(&mut rpc, r#"{"jsonrpc":"2.0","id":1,"method":"packages.list","params":{"source":"https://x","extra":1}}"#).unwrap().contains("-32602"));
+    }
+
+    // json_rpc.cpp:2230-2240 serves both meter methods without a fields(p, ...) check.
+    #[test]
+    fn meters_accept_extra_params_like_the_cpp() {
+        let mut rpc = JsonRpc::new();
+        for method in ["parts.meters", "wires.meters"] {
+            let message = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"extra":1}}}}"#);
+            let answer = call(&mut rpc, &message).unwrap();
+            assert!(answer.contains(r#""result":{"meters":[]}"#), "{method}: {answer}");
+        }
     }
 
     #[test]
