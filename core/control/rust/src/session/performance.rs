@@ -243,7 +243,7 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
 }
 
 /// The saved list is exactly the nodes' normalized item references, including its order and lack of repeats.
-pub(super) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
+pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
     let dependencies = load::field(document, "dependencies")?;
     load::fields(dependencies, &["items"])?;
     let saved = load::array(load::field(dependencies, "items")?, 4096)?;

@@ -39,7 +39,7 @@ pub use hosts::{
 mod packages_read;
 mod packages_uninstall;
 mod parts;
-mod performance;
+pub(crate) mod performance;
 mod plugins;
 mod recording;
 mod repositories;

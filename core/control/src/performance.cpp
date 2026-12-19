@@ -3,6 +3,7 @@
 #include "../../plugin-host/src/StateFiles.h"
 #include "sheredom/json.h"
 #include "JsonInput.h"
+#include "dependencies.h"
 #include "CurveJson.h"
 #include "oscairn/discovery.h"
 #include "oscairn/item_types.h"
@@ -615,6 +616,8 @@ void checkItemDependencies(V document){
     }
 }
 }
+
+void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
 
 void Session::savePerformance(const std::string& directory) {
     info_=writeDocument(directory,info_,nullptr,nullptr);
