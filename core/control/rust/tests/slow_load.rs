@@ -37,6 +37,7 @@ impl Drop for Folder {
 /// The fixture reads the C runtime's environment (getenv), which on Windows std::env (SetEnvironmentVariableW) does not reach.
 fn set_slow(value: Option<&str>) {
     #[cfg(windows)]
+    #[allow(unsafe_code)] // the C runtime's _putenv_s; the crate denies unsafe elsewhere
     {
         extern "C" {
             fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
