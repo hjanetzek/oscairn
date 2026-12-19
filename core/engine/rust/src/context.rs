@@ -324,6 +324,7 @@ impl SoundContext {
             return Ok(false);
         }
         self.control_mut().mine.remove(&id);
+        self.control_mut().left.remove(&id);
         Ok(true)
     }
 
@@ -389,9 +390,4 @@ impl Drop for SoundContext {
         self.engine.channels.fetch_and(!(1u32 << self.channel), Relaxed);
         self.engine.buses.fetch_and(!(1u32 << self.bus), Relaxed);
     }
-}
-
-/// `SoundContext::sharesOnItsOwn`: only the explicit `cpu` bias keeps parts apart.
-pub fn shares_on_its_own() -> bool {
-    std::env::var_os("OSCAIRN_SHARING").is_none_or(|v| v != "cpu")
 }
