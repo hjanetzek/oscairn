@@ -78,7 +78,7 @@ pub use parts::{
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
+pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
@@ -524,6 +524,8 @@ pub struct Session {
     wires: Vec<Wire>,
     next_wire: u32,
     parts: Vec<Part>,
+    // A part being loaded from a Sound: its own load is not an edit to mark it modified.
+    loading: BTreeSet<u32>,
     next_part: u32,
     // Live gain slots: each part's fader, its pan's left and right, and each send's level.
     fader_slots: BTreeMap<u32, u8>,
@@ -564,6 +566,9 @@ pub struct Session {
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
     baseline: Option<Arc<undo::Model>>,
+    together: u32,
+    together_start: Option<Arc<undo::Model>>,
+    together_label: String,
     quiet: u32,
     mergeable: bool,
     grouping: u32,
@@ -812,6 +817,7 @@ impl Session {
             wires: Vec::new(),
             next_wire: 1,
             parts: Vec::new(),
+            loading: BTreeSet::new(),
             next_part: 1,
             fader_slots: BTreeMap::new(),
             pan_slots: BTreeMap::new(),
@@ -844,6 +850,9 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
+            together: 0,
+            together_start: None,
+            together_label: String::new(),
             quiet: 0,
             mergeable: false,
             grouping: 0,

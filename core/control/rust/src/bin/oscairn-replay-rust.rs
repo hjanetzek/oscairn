@@ -32,6 +32,15 @@ fn generic(path: &Path) -> String {
     }
 }
 
+fn sound_id(file: &Path, id: &str) -> Result<(), String> {
+    let types = oscairn_control::files::item_types::built_in();
+    let mut info = oscairn_control::files::info::read_info_file(file, "oscairn.sound", &types)?;
+    info.id = id.to_owned();
+    oscairn_control::files::info::write_info(file, &info)?;
+    info.hash = oscairn_control::files::info::content_hash_file(file)?;
+    oscairn_control::files::info::write_info(file, &info)
+}
+
 /// A client in --socket mode: its connection (none once the server closed it), or an app's, restricted, in process.
 enum Connection {
     Socket(Option<Stream>),
@@ -409,6 +418,16 @@ impl Replay {
                 let reply = format!(r#"{{"played":{played}}}"#);
                 mark(format!("< {reply}").as_bytes());
                 self.answer(&reply);
+            }
+            "sound-id" => {
+                let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
+                let words: Vec<&str> = line.split_ascii_whitespace().collect();
+                if let ["sound-id", file, id] = words[..] {
+                    sound_id(Path::new(file), id)?;
+                } else {
+                    return Err("sound-id FILE ID".into());
+                }
+                mark(format!("! {line}").as_bytes());
             }
             "files" => {
                 // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.

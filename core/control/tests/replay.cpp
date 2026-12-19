@@ -16,6 +16,7 @@
 #include "oscairn/json_rpc.h"
 #include "oscairn/local_socket.h"
 #include "oscairn/session.h"
+#include "oscairn/library.h"
 #include "AllocationGuard.h"
 #include "local_transport.h"
 
@@ -46,6 +47,15 @@ namespace
         std::string out;
         for( const char c : s ) { if( c == '"' || c == '\\' ) out += '\\'; out += c; }
         return out;
+    }
+
+    void soundId( const fs::path& file, const std::string& id )
+    {
+        auto info = oscairn::readInfo(file,"oscairn.sound");
+        info.id = id;
+        oscairn::writeInfo(file,info);
+        info.hash = oscairn::contentHash(file);
+        oscairn::writeInfo(file,info);
     }
 
     struct Replay
@@ -350,6 +360,16 @@ namespace
                 const std::string reply = std::string("{\"played\":") + ( played ? "true" : "false" ) + '}';
                 mark("< " + reply);
                 answer(reply);
+            }
+            else if( word == "sound-id" ) // give a saved Sound a deterministic ID and a matching content hash
+            {
+                const auto line = expand(rest,false);
+                std::istringstream parts(line);
+                std::string verb, file, id, more;
+                parts >> verb >> file >> id;
+                if( file.empty() || id.empty() || ( parts >> more ) ) throw std::runtime_error("sound-id FILE ID");
+                soundId(file,id);
+                mark("! " + line);
             }
             else if( word == "files" ) // FOLDER's files: each one's SHA-256, a JSON file's without its info block, and parsed
             {
