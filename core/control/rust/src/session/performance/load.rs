@@ -97,6 +97,7 @@ struct Saved {
 struct ReadStats {
     reused: Cell<u64>,
     kept: Cell<u64>,
+    loaded: Cell<u64>,
     load: Cell<f64>,
     restore: Cell<f64>,
     reset: Cell<f64>,
@@ -113,6 +114,9 @@ impl ReadStats {
     }
     fn add_kept(&self) {
         self.kept.set(self.kept.get() + 1);
+    }
+    fn add_loaded(&self) {
+        self.loaded.set(self.loaded.get() + 1);
     }
     fn reload_taken(&self) {
         self.reused.set(self.reused.get().saturating_sub(1));
@@ -1266,7 +1270,10 @@ impl Session {
                     for candidate in candidates.into_iter().flatten() {
                         let at = candidate.to_string_lossy().into_owned();
                         let began = Instant::now();
-                        let added = crate::local_socket::load_window(self, || next.add(&at, id));
+                        let added = crate::local_socket::load_window(self, || {
+                            stats.add_loaded();
+                            next.add(&at, id)
+                        });
                         ReadStats::time(&stats.load, began);
                         match added {
                             Ok(n) => {
@@ -1599,7 +1606,7 @@ impl Session {
             name: info.name.clone(),
             reused: stats.reused.get(),
             kept: stats.kept.get(),
-            loaded: next.nodes().count() as u64,
+            loaded: stats.loaded.get(),
             read: began.elapsed().as_secs_f64() * 1000.0,
             load: stats.load.get(),
             restore: stats.restore.get(),
@@ -2134,6 +2141,7 @@ impl Session {
         }
         let (path, id) = h.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
         let began = Instant::now();
+        stats.add_loaded();
         let reloaded = next.reload(runtime, &path, &id);
         ReadStats::time(&stats.load, began);
         reloaded?;
@@ -2684,6 +2692,29 @@ mod tests {
         let report = session.engine_timing(false);
         assert_eq!(report.open.name, "e");
         assert!(report.open.total >= report.open.read);
+    }
+
+    // performance.cpp:1589,2201: loaded counts plugin loads, not nodes taken over from warm.
+    #[test]
+    fn last_open_loaded_excludes_a_warm_takeover() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let folder = TemporaryDirectory::new().unwrap();
+        let saved = folder.path.join("saved");
+        let mut session = Session::new(48000.0, 256)?;
+        session.add("memory", &plugin, "org.kick.test.memory")?;
+        session.commit()?;
+        session.save_performance(&saved.to_string_lossy())?;
+        session.load_performance(&saved.to_string_lossy(), true)?;
+        let loaded = session.node_id("memory").ok_or("no loaded node")?;
+        session.nodes.remove(&loaded);
+        session.keep_warm(loaded);
+        session.load_performance(&saved.to_string_lossy(), false)?;
+        let report = session.engine_timing(false);
+        assert_eq!(report.open.reused, 1, "the read took over the warm instance");
+        assert_eq!(report.open.loaded, 0, "a takeover loads no plugin");
+        Ok(())
     }
 
     // session.cpp:675: a warm instance reports the time since it was kept warm, not zero.
