@@ -48,15 +48,15 @@
 > {"jsonrpc":"2.0","id":32,"method":"graph.commit"}
 < {"jsonrpc":"2.0","id":32,"result":{"revision":1}}
 > {"jsonrpc":"2.0","id":33,"method":"library.save"}
-< {"jsonrpc":"2.0","id":33,"result":{"id":"f3f24d44c7a0a733"}}
+< {"jsonrpc":"2.0","id":33,"result":{"id":"ec93261fd0b793e1"}}
 > {"jsonrpc":"2.0","id":34,"method":"library.save","params":{"name":"Warm Pad"}}
-< {"jsonrpc":"2.0","id":34,"result":{"id":"f3f24d44c7a0a733"}}
+< {"jsonrpc":"2.0","id":34,"result":{"id":"ec93261fd0b793e1"}}
 > {"jsonrpc":"2.0","id":35,"method":"performance.info"}
-< {"jsonrpc":"2.0","id":35,"result":{"id":"f3f24d44c7a0a733","name":"Warm Pad","description":"","tags":[],"color":"","unsaved":false}}
+< {"jsonrpc":"2.0","id":35,"result":{"id":"ec93261fd0b793e1","name":"Warm Pad","description":"","tags":[],"color":"","unsaved":false}}
 > {"jsonrpc":"2.0","id":36,"method":"library.save","params":{"name":"Warm Pad 2","new":true}}
-< {"jsonrpc":"2.0","id":36,"result":{"id":"bf19d0361ac85d87"}}
+< {"jsonrpc":"2.0","id":36,"result":{"id":"992188c09cc3a8fa"}}
 > {"jsonrpc":"2.0","id":37,"method":"performance.info"}
-< {"jsonrpc":"2.0","id":37,"result":{"id":"bf19d0361ac85d87","name":"Warm Pad 2","description":"","tags":[],"color":"","unsaved":false}}
+< {"jsonrpc":"2.0","id":37,"result":{"id":"992188c09cc3a8fa","name":"Warm Pad 2","description":"","tags":[],"color":"","unsaved":false}}
 # App-connection grants (-32008): client 2 has only play (1).
 2! restrict 1
 2> {"jsonrpc":"2.0","id":40,"method":"library.save"}
