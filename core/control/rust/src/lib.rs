@@ -2,6 +2,7 @@
 //! The control layer in Rust (RFC 0049 step 4), grown beside the C++ one in core/control/src and
 //! checked against it on the control transcripts (core/control/tests/replay.py).
 
+pub mod capi;
 pub mod files;
 /// JSON as the C++ reads it, shared with the layout reader (core/layout/rust).
 pub use oscairn_layout::json;

@@ -13,6 +13,21 @@ target_compile_definitions(oscairn_engine_host PRIVATE
     OSCAIRN_PLUGIN_DIR="$<TARGET_FILE_DIR:oscairn_step_sequencer>"
     OSCAIRN_PLUGIN_WORKER_PATH="$<TARGET_FILE:oscairn-plugin-worker>"
     OSCAIRN_PLUGIN_SCAN_PATH="${engine_scan}")
+# RFC 0049 step 4: built with OSCAIRN_CONTROL=rust, the engine's AudioEngine (compiled here, in a namespace of its own)
+# plays the Rust Session (RustSession.h) and the Rust LocalServer serves its socket (RustEngine.h). Its staticlib comes first on
+# the link line and is built with the engine core's features and flags (core/control/rust/Cargo.toml), so it holds every
+# symbol of the engine core's staticlib, which the C++ libraries bring after it: the linker resolves them all from it and
+# pulls no object of the other, so the binary has one engine core whatever the linker (GNU ld stops on a duplicate).
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    if(WIN32)
+        message(FATAL_ERROR "OSCAIRN_CONTROL=rust builds no engine on Windows yet (RustEngine.h adopts a POSIX socket)")
+    endif()
+    target_sources(oscairn_engine_host PRIVATE ../audio/AudioEngine.cpp)
+    target_include_directories(oscairn_engine_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../audio-device/include)
+    target_compile_definitions(oscairn_engine_host PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
+        OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
+    target_link_libraries(oscairn_engine_host PRIVATE oscairn_control_rust_lib)
+endif()
 if(WIN32)
     # The lease (hosts/process) is flock's; the stop event and the socket pair are the transport's and the system's.
     target_link_libraries(oscairn_engine_host PRIVATE oscairn_audio_host oscairn_control_socket oscairn_local_transport)
@@ -24,6 +39,19 @@ add_dependencies(oscairn_engine_host oscairn_step_sequencer oscairn_basic_synth 
 install(TARGETS oscairn_engine_host RUNTIME DESTINATION bin)
 if(NOT OSCAIRN_POSIX_HOST) # RFC 0041: the timing tool, the Python tests and the pump test are POSIX's (sockets, unistd.h)
     return()
+endif()
+
+# RFC 0049 step 4: the engine's MIDI through a backend (hosts/audio's engine-midi) on the Rust Session: a note from an input
+# held on its source and heard, clock out to an output, ports coming and going.
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    add_executable(oscairn_midi_engine_rust_test ../audio/midi_engine_test.cpp ../audio/AudioEngine.cpp)
+    set_target_properties(oscairn_midi_engine_rust_test PROPERTIES OUTPUT_NAME "oscairn-midi-engine-rust-test")
+    target_include_directories(oscairn_midi_engine_rust_test PRIVATE ../audio ../audio-device/include)
+    target_compile_definitions(oscairn_midi_engine_rust_test PRIVATE OSCAIRN_CONTROL_RUST OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES}
+        OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
+    target_link_libraries(oscairn_midi_engine_rust_test PRIVATE oscairn_control_rust_lib oscairn_audio_host oscairn_control_json)
+    add_dependencies(oscairn_midi_engine_rust_test oscairn_step_sequencer oscairn_basic_synth oscairn_delay oscairn-plugin-worker)
+    add_test(NAME engine-midi-rust COMMAND oscairn_midi_engine_rust_test $<TARGET_FILE_DIR:oscairn_step_sequencer>)
 endif()
 
 # The engine's audio timing over an interval, from its socket (tools/engine-timing): plain C++, no
@@ -43,6 +71,17 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(engine-worker-given-up PROPERTIES TIMEOUT 90)
     add_test(NAME engine-reopen-last COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/reopen_last.py" $<TARGET_FILE:oscairn_engine_host>)
     set_tests_properties(engine-reopen-last PROPERTIES TIMEOUT 120)
+    if(OSCAIRN_CONTROL STREQUAL "rust")
+        # The engine on the Rust Session: a Performance saved, loaded and played over its socket, the note heard in a take.
+        add_test(NAME engine-rust-session COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_session.py" $<TARGET_FILE:oscairn_engine_host>)
+        set_tests_properties(engine-rust-session PROPERTIES TIMEOUT 120)
+        # Its plugins' sound assets resolved, in a worker and in the engine: a plugin heard only once its asset resolved.
+        add_library(oscairn-asset-synth MODULE tests/asset_synth.cpp)
+        target_link_libraries(oscairn-asset-synth PRIVATE oscairn_clap_headers)
+        set_target_properties(oscairn-asset-synth PROPERTIES PREFIX "" SUFFIX ".clap" CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+        add_test(NAME engine-rust-assets COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust_assets.py" $<TARGET_FILE:oscairn_engine_host> $<TARGET_FILE:oscairn-asset-synth>)
+        set_tests_properties(engine-rust-assets PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 # The control socket served as the engine serves it, without an audio device.

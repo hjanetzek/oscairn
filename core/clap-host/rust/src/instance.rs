@@ -630,7 +630,7 @@ fn encode_part(s: &str) -> String {
     }
     String::from_utf8(out).unwrap_or_default()
 }
-fn preset_uri(kind: u32, location: &str, load_key: &str) -> String {
+pub fn preset_uri(kind: u32, location: &str, load_key: &str) -> String {
     format!("clap-preset:{kind}:{}#{}", encode_part(location), encode_part(load_key))
 }
 fn preset_from(uri: &str) -> Result<(u32, String, String), Failure> {

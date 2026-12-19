@@ -12,6 +12,9 @@
 #include "RawMidi.h"
 #endif
 #include "DeviceReaders.h"
+#ifdef OSCAIRN_CONTROL_RUST
+#include "../engine/RustSession.h"
+#endif
 
 #include "Fifo.h"
 
@@ -30,6 +33,15 @@
 
 namespace oscairn::host
 {
+#ifdef OSCAIRN_CONTROL_RUST
+    // RFC 0049 step 4: built into the engine with OSCAIRN_CONTROL=rust, the engine plays the Rust Session (RustSession.h),
+    // a class of its own beside the C++ build's in the audio host library.
+    inline namespace rust
+    {
+    using EngineSession = RustSession;
+#else
+    using EngineSession = Session;
+#endif
     /// The demo instrument: the step sequencer and pads playing the basic synth, through
     /// the delay, on the default audio device, with every MIDI input as a source of notes,
     /// aftertouch and clock.
@@ -47,7 +59,11 @@ namespace oscairn::host
         explicit AudioEngine( const std::string& pluginDir, AudioConfiguration audio = {}, std::unique_ptr<AudioBackend> devices = {} );
         ~AudioEngine();
 
+#ifndef OSCAIRN_CONTROL_RUST
         Control& control() noexcept { return session_->control(); }
+#else
+        RustSession& session() noexcept { return *session_; }
+#endif
 
         /// Main-loop work: plugin callbacks, freeing retired graph plans, reopening MIDI
         /// inputs after devices change. Run every 5 ms by run() and pump(), on the thread that calls them.
@@ -116,7 +132,7 @@ namespace oscairn::host
         std::atomic<double>      pendingRate_{ 0 };      // the device restarted at it: service() moves the graph to it
         static constexpr uint32_t maxFrames  = 512;
 
-        std::unique_ptr<Session> session_;
+        std::unique_ptr<EngineSession> session_;
         std::unique_ptr<DeviceReader> panel_; // the profile's panel, on its own thread, into the session's controls
         std::unique_ptr<DeviceReader> inputKeys_; // the profile's inputKeys, likewise
         std::unique_ptr<DeviceReader> keyboard_; // the profile's keys, on their own thread, as MIDI inputs
@@ -233,4 +249,7 @@ namespace oscairn::host
         } sender_{ *this };
         std::atomic<bool>                             midiDevicesDirty_{ false };
     };
+#ifdef OSCAIRN_CONTROL_RUST
+    }
+#endif
 }
