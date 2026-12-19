@@ -138,3 +138,7 @@
 < {"jsonrpc":"2.0","id":65,"error":{"code":-32602,"message":"Expected a number","data":null}}
 > {"jsonrpc":"2.0","id":66,"method":"properties.set","params":{"node":"synth","uri":"urn:x","value":{"type":"int","value":1}}}
 < {"jsonrpc":"2.0","id":66,"error":{"code":-32602,"message":"Unknown property URI","data":null}}
+# A partial import follows a send to bus zero and asks for that missing part.
+! replace <data>/a/performance.json "sends":[] "sends":[{"bus":0,"level":0.5}]
+> {"jsonrpc":"2.0","id":67,"method":"performance.import","params":{"directory":"<data>/a","parts":[1]}}
+< {"jsonrpc":"2.0","id":67,"error":{"code":-32005,"message":"Performance: no part 0 in that Performance","data":null}}

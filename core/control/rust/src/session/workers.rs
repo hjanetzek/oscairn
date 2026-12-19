@@ -6,19 +6,129 @@
 use super::{Session, SessionAudio, SessionStatus};
 use oscairn_clap_host::oscairn_clap_statistics;
 use oscairn_engine_core::pool::Host;
-use oscairn_engine_core::timing::{BlockTiming, Snapshot};
+use oscairn_engine_core::timing::{BlockTiming, Snapshot, WARMUP_BLOCKS};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::*};
 use std::sync::Arc;
 
-/// engine.timing's callback histograms: the device callback's duration and its lateness (its start minus the last one's
-/// plus a period; early counts as 0), recorded by the audio thread (block_times).
+/// engine.timing's callback histograms and the current Performance's callback phases.
 #[derive(Default)]
-pub(super) struct CallbackTiming {
-    callback: BlockTiming,
-    lateness: BlockTiming,
-    started: AtomicBool,  // the device (re)started since the last block: no lateness against a block before it
-    last_start: AtomicI64, // the audio thread's own
+pub(crate) struct CallbackTiming {
+    pub(super) callback: BlockTiming,
+    pub(super) lateness: BlockTiming,
+    started: AtomicBool,
+    last_start: AtomicI64,
+    pub(super) open_phase: AtomicU32,
+    phase_max_ns: [AtomicI64; 3],
+    pub(super) after_blocks: AtomicU32,
+}
+
+/// A load's callback-phase guard: a failed read stops at phase 1 (performance.cpp:1137-1138).
+pub(crate) struct OpenPhase {
+    shared: Arc<CallbackTiming>,
+}
+impl Drop for OpenPhase {
+    fn drop(&mut self) {
+        let _ = self.shared.open_phase.compare_exchange(1, 0, AcqRel, Relaxed);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CallbackMax {
+    pub read: f64,
+    pub publish: f64,
+    pub after: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Open {
+    pub name: String,
+    pub reused: u64,
+    pub loaded: u64,
+    pub kept: u64,
+    pub total: f64,
+    pub read: f64,
+    pub load: f64,
+    pub restore: f64,
+    pub reset: f64,
+    pub save: f64,
+    pub beside: f64,
+    pub publish: f64,
+    pub callback_max: CallbackMax,
+}
+
+impl CallbackTiming {
+    pub(crate) fn audio_started(&self) {
+        if !self.started.swap(true, AcqRel) {
+            self.callback.warm_up();
+            self.lateness.warm_up();
+        }
+    }
+
+    /// Session::openPerformance's phase 1, resetting only the three maxima (performance.cpp:1133-1138).
+    pub(crate) fn begin_open(self: &Arc<Self>) -> OpenPhase {
+        self.open_phase.store(1, Release);
+        for most in &self.phase_max_ns {
+            most.store(0, Relaxed);
+        }
+        OpenPhase { shared: self.clone() }
+    }
+
+    pub(crate) fn open_publishing(&self) {
+        self.open_phase.store(2, Release);
+    }
+
+    pub(crate) fn open_published(&self) {
+        self.open_phase.store(3, Release);
+    }
+
+    pub(crate) fn open_callback_max(&self) -> CallbackMax {
+        CallbackMax {
+            read: self.phase_max_ns[0].load(Relaxed) as f64 / 1e3,
+            publish: self.phase_max_ns[1].load(Relaxed) as f64 / 1e3,
+            after: self.phase_max_ns[2].load(Relaxed) as f64 / 1e3,
+        }
+    }
+
+    /// session.cpp:682-695: callback duration, open-phase maxima, and lateness, with atomics only.
+    pub(crate) fn block_times(&self, start: i64, end: i64, period: i64) {
+        let ns = end - start;
+        self.callback.record(ns, start, 0);
+        let phase = self.open_phase.load(Acquire);
+        if (1..=3).contains(&phase) {
+            if let Some(most) = self.phase_max_ns.get((phase - 1) as usize) {
+                if ns > most.load(Relaxed) {
+                    most.store(ns, Relaxed);
+                }
+            }
+            if phase == 3 {
+                if self.after_blocks.fetch_add(1, Relaxed) + 1 >= WARMUP_BLOCKS {
+                    let _ = self.open_phase.compare_exchange(3, 0, AcqRel, Relaxed);
+                }
+            } else {
+                self.after_blocks.store(0, Relaxed);
+            }
+        }
+        if self.started.swap(false, Acquire) {
+            self.last_start.store(0, Relaxed);
+        }
+        let previous = self.last_start.load(Relaxed);
+        if previous != 0 {
+            self.lateness.record(start - (previous + period), start, 0);
+        }
+        self.last_start.store(start, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read(&self, reset: bool) -> (Snapshot, Snapshot) {
+        let callback = self.callback.read();
+        let lateness = self.lateness.read();
+        if reset {
+            self.callback.reset();
+            self.lateness.reset();
+        }
+        (callback, lateness)
+    }
 }
 
 /// The Session's: RFC 0045's load guard, and engine.timing's counts at its last reset, by worker.
@@ -109,27 +219,7 @@ pub struct InstanceTiming {
     pub parts: Vec<String>,
     pub worker: String,
 }
-/// engine.timing's open (Control::Timing::Open): the last Performance opened, its instances taken over (reused), kept as
-/// they were (kept) and loaded, and milliseconds: the whole open, its read, and within the read the plugin loads, state
-/// loads, resets, state saves and sounds prepared beside, then the publish.
-// shortcut: no callbackMax (the audio callback's longest block in each phase): the Rust Session has no open phases for
-// the audio thread to read yet.
-#[derive(Clone, Debug, Default)]
-pub struct OpenTiming {
-    pub name: String,
-    pub reused: u64,
-    pub loaded: u64,
-    pub kept: u64,
-    pub total: f64,
-    pub read: f64,
-    pub load: f64,
-    pub restore: f64,
-    pub reset: f64,
-    pub save: f64,
-    pub beside: f64,
-    pub publish: f64,
-}
-/// engine.timing (Control::Timing).
+/// engine.timing (Control::Timing), including the last Performance's open statistics.
 #[derive(Clone, Debug, Default)]
 pub struct EngineTiming {
     pub callback: Snapshot,
@@ -137,7 +227,7 @@ pub struct EngineTiming {
     pub workers: Vec<WorkerTimingReport>,
     pub instances: Vec<InstanceTiming>,
     pub cores: String,
-    pub open: OpenTiming,
+    pub open: Open,
 }
 
 /// An instance's identity: the plugin in a worker it is, else the host itself.
@@ -207,10 +297,7 @@ impl Session {
 
     /// Session::audioStarted: the device (re)started; the callback's first blocks count as startup. Any thread.
     pub fn audio_started(&self) {
-        let t = &self.shared.timing;
-        t.started.store(true, Release);
-        t.callback.warm_up();
-        t.lateness.warm_up();
+        self.shared.timing.audio_started();
     }
 
     /// A Performance's change: its first blocks count as startup, the callback's and each worker's (engine.timing).
@@ -230,7 +317,13 @@ impl Session {
     /// window starts with the next block.
     pub fn engine_timing(&mut self, reset: bool) -> EngineTiming {
         let c = &self.shared.timing;
-        let mut t = EngineTiming { callback: c.callback.read(), lateness: c.lateness.read(), ..EngineTiming::default() };
+        let mut t = EngineTiming {
+            callback: c.callback.read(),
+            lateness: c.lateness.read(),
+            open: self.performance.last_open.clone(),
+            ..EngineTiming::default()
+        };
+        t.open.callback_max = c.open_callback_max();
         let hosts: Vec<(u32, Arc<Host>)> = self.nodes.keys().filter_map(|&n| self.graph.node(n).map(|x| (n, x.host.clone()))).collect();
         // Each worker once, under the first node rendering through it, with the parts of every node that does.
         let mut workers: Vec<(&oscairn_engine_core::WorkerPlugin, Vec<u32>)> = Vec::new();
@@ -315,7 +408,7 @@ impl Session {
         // in the engine's process, else w1, w2 and so on as they first appear, the instances of one process alike.
         let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
         let mut lanes: Vec<*const std::ffi::c_void> = Vec::new();
-        let mut instance = |t: &mut EngineTiming, k: usize, plugin: String, memory: u64, lane: Option<*const std::ffi::c_void>, in_use: bool| -> usize {
+        let mut instance = |t: &mut EngineTiming, k: usize, plugin: String, memory: u64, lane: Option<*const std::ffi::c_void>, in_use: bool, idle: f64| -> usize {
             *seen.entry(k).or_insert_with(|| {
                 let worker = match lane {
                     None => "engine".to_owned(),
@@ -327,7 +420,7 @@ impl Session {
                         format!("w{}", at + 1)
                     }
                 };
-                t.instances.push(InstanceTiming { plugin, memory, in_use, idle: 0.0, nodes: Vec::new(), parts: Vec::new(), worker });
+                t.instances.push(InstanceTiming { plugin, memory, in_use, idle, nodes: Vec::new(), parts: Vec::new(), worker });
                 t.instances.len() - 1
             })
         };
@@ -337,10 +430,10 @@ impl Session {
             let Some(h) = self.graph.node(node).map(|n| n.host.clone()) else { continue };
             let ws = h.workers();
             let at: Vec<usize> = if ws.is_empty() {
-                vec![instance(&mut t, key(&h), id(&h), h.resident_bytes(), h.in_worker().then(|| h.lane()), true)]
+                vec![instance(&mut t, key(&h), id(&h), h.resident_bytes(), h.in_worker().then(|| h.lane()), true, 0.0)]
             } else {
                 ws.iter()
-                    .map(|w| instance(&mut t, std::ptr::from_ref(*w) as usize, w.descriptor(|d| d.id.to_string_lossy().into_owned()), w.resident_bytes(), Some(w.lane()), true))
+                    .map(|w| instance(&mut t, std::ptr::from_ref(*w) as usize, w.descriptor(|d| d.id.to_string_lossy().into_owned()), w.resident_bytes(), Some(w.lane()), true, 0.0))
                     .collect()
             };
             let Some(name) = self.nodes.get(&node) else { continue }; // ringing out: not the open Performance's
@@ -354,33 +447,23 @@ impl Session {
                 }
             }
         }
-        // shortcut: an instance kept warm reads idle 0 s: the Rust Session keeps no time an instance went idle yet.
+        // session.cpp:674-675: a warm instance reports the time since it was kept warm.
+        let now = std::time::Instant::now();
         for w in &self.performance.warm {
             if let Some(h) = &w.host {
-                instance(&mut t, key(h), id(h), h.resident_bytes(), h.in_worker().then(|| h.lane()), false);
+                let idle = now.duration_since(w.idle).as_secs_f64();
+                instance(&mut t, key(h), id(h), h.resident_bytes(), h.in_worker().then(|| h.lane()), false, idle);
             }
         }
         t.cores = std::env::var("OSCAIRN_AUDIO_THREAD_CORES").unwrap_or_default();
-        t.open.clone_from(&self.performance.last_open);
         t
     }
 }
 
 impl SessionAudio {
     /// Session::blockTimes: the device callback's start and end and its period, steady nanoseconds. Audio thread.
-    // shortcut: no open phases (engine.timing's open callbackMax) recorded here yet.
     pub fn block_times(&mut self, start: i64, end: i64, period: i64) {
-        let t = &self.shared.timing;
-        t.callback.record(end - start, start, 0);
-        if t.started.load(Acquire) {
-            t.started.store(false, Relaxed);
-            t.last_start.store(0, Relaxed);
-        }
-        let last = t.last_start.load(Relaxed);
-        if last != 0 {
-            t.lateness.record(start - (last + period), start, 0);
-        }
-        t.last_start.store(start, Relaxed);
+        self.shared.timing.block_times(start, end, period);
     }
     /// realtime.h's callbackDeadline for this callback's blocks (steady nanoseconds; 0 none). Audio thread.
     pub fn set_callback_deadline(&mut self, at: i64) {
