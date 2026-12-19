@@ -302,10 +302,12 @@ pub struct Graph {
 // that made its plugins (the CLAP main thread) by the Session's convention, as the C++ Graph does.
 unsafe impl Send for Graph {}
 
-/// Graph::NoteCost's load guard counts (engine.timing's guard): the lane's voice limit and what it took, and the notes
-/// faded, choked and held off and the blocks lost or unfit, since the node was placed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Graph::NoteCost (graph.h): the activity the voice budget keeps for a node.
+/// Its load guard counts the lane's voice limit and what it took, and the notes faded, choked and held off and the blocks lost or unfit.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteCost {
+    pub rest: f64,
+    pub per_note: f64,
     pub lane_limit: f32,
     pub lane_took: f32,
     pub stolen: u64,
@@ -317,6 +319,16 @@ pub struct NoteCost {
     pub unfit_blocks: u64,
     pub importance_mismatch: u64,
     pub held_off: u64,
+}
+impl Default for NoteCost {
+    fn default() -> Self {
+        // graph.h's NoteCost defaults: unmeasured rest and per-note costs are -1.
+        Self {
+            rest: -1.0, per_note: -1.0, stolen: 0, hard_chokes: 0, stolen_for_device: 0,
+            lane_limit: 0.0, lane_took: 0.0, stolen_for_loss: 0, lost_blocks: 0,
+            stolen_for_deadline: 0, unfit_blocks: 0, importance_mismatch: 0, held_off: 0,
+        }
+    }
 }
 
 /// The audio thread's graph: the plan playing and the block's own state.
@@ -1109,6 +1121,8 @@ impl Graph {
     pub fn note_cost(&self, node: u32) -> Option<NoteCost> {
         let a = &*self.hosts.get(&node)?.activity;
         Some(NoteCost {
+            rest: f64::from(a.rest.get()),
+            per_note: f64::from(a.per_note.get()),
             lane_limit: a.lane_limit.get(),
             lane_took: a.lane_took.get(),
             stolen: a.stolen.load(Relaxed),
@@ -1126,6 +1140,13 @@ impl Graph {
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
     pub fn sounding(&self, node: u32) -> u32 {
         self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
+    }
+
+
+    /// Graph::takePeaks: each output channel's peak since the last call, reset as it is read.
+    pub fn take_peaks(&self, node: u32) -> [f32; 16] {
+        let Some(n) = self.hosts.get(&node) else { return [0.0; 16] };
+        std::array::from_fn(|c| f32::from_bits(n.peaks[c].swap(0, Relaxed)))
     }
 
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
