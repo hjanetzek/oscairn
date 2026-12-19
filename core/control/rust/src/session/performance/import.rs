@@ -17,7 +17,7 @@ use super::super::{
     InputKind, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT,
     GRAPH_OUTPUT,
 };
-use super::{bad, lv2_path, validate_tree, LockEntry};
+use super::{bad, check_item_dependencies, lv2_path, validate_tree, LockEntry};
 use crate::json::{self, Value};
 use crate::rpc;
 use oscairn_clap_host::state;
@@ -97,9 +97,10 @@ impl Session {
         let at = Path::new(directory);
         let root = std::fs::canonicalize(at).map_err(|e| state::std_fs_error("canonical", &e, &[at, Path::new("")]).message)?;
         let doc = read_document(&root)?;
-        if text(doc.member("format"))? != "oscairn.performance" || integer(field(&doc, "version")?, u32::MAX)? != 13 {
+        if text(doc.member("format"))? != "oscairn.performance" || integer(field(&doc, "version")?, u32::MAX)? != 14 {
             return Err(bad("unsupported format version"));
         }
+        check_item_dependencies(&doc)?;
         let mut out = PerformanceContents::default();
         for p in array(field(&doc, "parts")?, 256)? {
             let id = integer(field(p, "id")?, u32::MAX)?;
@@ -137,6 +138,7 @@ impl Session {
                 "version",
                 "info",
                 "libraries",
+                "dependencies",
                 "transport",
                 "audioInputs",
                 "audioOutputs",
@@ -159,9 +161,10 @@ impl Session {
             ],
         )?;
         merge_lock(&mut self.performance.lock, read_lock(d)?);
-        if text(d.member("format"))? != "oscairn.performance" || integer(field(d, "version")?, u32::MAX)? != 13 {
+        if text(d.member("format"))? != "oscairn.performance" || integer(field(d, "version")?, u32::MAX)? != 14 {
             return Err(bad("unsupported format version"));
         }
+        check_item_dependencies(d)?;
         fields(field(d, "info")?, &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"])?;
 
         let part_list = array(field(d, "parts")?, 256)?;

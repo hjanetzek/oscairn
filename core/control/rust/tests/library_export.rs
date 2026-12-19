@@ -120,7 +120,7 @@ fn write_stored_performance(home: &Path, folder_name: &str, id: &str, name: &str
     }
     let perf_dir = home.join("Performances").join(folder_name);
     let doc = format!(
-        r#"{{"format":"oscairn.performance","version":13,"info":{{"id":{},"name":{},"description":"","tags":[],"color":"","revision":"aaaaaaaaaaaaaaaa","parent":"","hash":"{}","origin":null}},"nodes":[{nodes_json}],"parts":[],"lock":{{"plugins":[{lock_json}]}}}}"#,
+        r#"{{"format":"oscairn.performance","version":14,"info":{{"id":{},"name":{},"description":"","tags":[],"color":"","revision":"aaaaaaaaaaaaaaaa","parent":"","hash":"{}","origin":null}},"dependencies":{{"items":[]}},"nodes":[{nodes_json}],"parts":[],"lock":{{"plugins":[{lock_json}]}}}}"#,
         quote(id),
         quote(name),
         "0".repeat(64)

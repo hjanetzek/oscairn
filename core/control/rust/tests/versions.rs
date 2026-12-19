@@ -116,7 +116,7 @@ fn write_perf(folder: &Path, id: &str, name: &str, revision: &str, version: &str
     std::fs::create_dir_all(folder).unwrap();
     let extra = if shared_follower { r#","sound":"s1","engine":"other""# } else { "" };
     let doc = format!(
-        r#"{{"format":"oscairn.performance","version":13,"info":{{"id":"{id}","name":"{name}","description":"","tags":[],"color":"","revision":"{revision}","parent":"","hash":"","origin":null}},"nodes":[{{"key":"n1","name":"Synth","plugin":{{"format":"clap","id":"org.test.synth","version":"{version}"}}{extra}}}],"lock":{{"plugins":[{{"format":"clap","id":"org.test.synth","version":"{version}","platform":"{}","sha256":"old"}}]}}}}"#,
+        r#"{{"format":"oscairn.performance","version":14,"info":{{"id":"{id}","name":"{name}","description":"","tags":[],"color":"","revision":"{revision}","parent":"","hash":"","origin":null}},"dependencies":{{"items":[]}},"nodes":[{{"key":"n1","name":"Synth","plugin":{{"format":"clap","id":"org.test.synth","version":"{version}"}}{extra}}}],"lock":{{"plugins":[{{"format":"clap","id":"org.test.synth","version":"{version}","platform":"{}","sha256":"old"}}]}}}}"#,
         platform()
     );
     std::fs::write(folder.join("performance.json"), doc).unwrap();

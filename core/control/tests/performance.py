@@ -43,7 +43,8 @@ try:
             rpc('sounds.select', {'node': 'synth', 'context': context, 'channel': i})
         rpc('performance.save', {'directory': str(saved)})
         manifest = json.loads((saved / 'performance.json').read_text())
-        assert manifest['format'] == 'oscairn.performance' and manifest['version'] == 13
+        assert manifest['format'] == 'oscairn.performance' and manifest['version'] == 14
+        assert manifest['dependencies'] == {'items': []}
         assert manifest['nodes'][0]['key'] == 'node-1'
         assert manifest['nodes'][0]['plugin']['id'] == 'org.oscairn.basic-synth'
         # A deliberate fresh reload of the open Performance (issue 333): it rebuilds from the saved
