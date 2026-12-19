@@ -1640,8 +1640,20 @@ fn part_json(p: &Part) -> String {
     };
     let i = &p.input;
     let sends = join(&p.sends.iter().map(|s| format!(r#"{{"bus":{},"level":{}}}"#, s.bus, encode(s.level))).collect::<Vec<_>>());
+    let midi_devices = devices_json(&p.midi_out.devices);
+    let from = if p.from.sound.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(
+            r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#,
+            json::quote(&p.from.sound),
+            json::quote(&p.from.revision),
+            json::quote(&p.from.name),
+            p.from.modified
+        )
+    };
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":{}}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1660,9 +1672,10 @@ fn part_json(p: &Part) -> String {
         p.solo,
         p.bus,
         sends,
-        devices_json(&p.midi_out.devices),
+        midi_devices,
         p.midi_out.channel,
-        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
+        p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k)),
+        from
     )
 }
 /// placeFrom: the split a chain edit applies in (0: the part's own chain).

@@ -238,7 +238,7 @@ pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
     Ok(zones)
 }
 /// devicesFrom: RFC 0012 device selectors on a part's input, every field there.
-fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
+pub(super) fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
     let named = |names: &[&str], v: &Value, error: &str| -> Result<usize, String> {
         let name = text(Some(v))?;
         names.iter().position(|n| *n == name).ok_or_else(|| bad(error))
@@ -257,6 +257,23 @@ fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
         rules.push(rule);
     }
     Ok(rules)
+}
+/// midiOutFrom (performance.cpp's midiOutFrom): hardware-output selectors and a channel from 0 to 16.
+pub(super) fn midi_out_from(v: &Value) -> Result<super::super::PartMidiOut, String> {
+    fields(v, &["devices", "channel"])?;
+    Ok(super::super::PartMidiOut {
+        devices: devices_from(field(v, "devices")?)?,
+        channel: integer(field(v, "channel")?, 16)? as u8,
+    })
+}
+/// A part's Sound provenance, as importPerformance reads it.
+pub(super) fn part_source_from(v: &Value) -> Result<super::super::PartSource, String> {
+    fields(v, &["sound", "revision", "name", "modified"])?;
+    let sound = text(Some(field(v, "sound")?))?.to_owned();
+    let revision = text(Some(field(v, "revision")?))?.to_owned();
+    let name = text(Some(field(v, "name")?))?.to_owned();
+    let modified = boolean(field(v, "modified")?)?;
+    Ok(super::super::PartSource { sound, revision, name, modified })
 }
 /// A part's input as read reads it: every field there but `receive` (pedalsIn, functionsIn: absent, every device's).
 pub(super) fn input_from(v: &Value) -> Result<PartInput, String> {
@@ -714,12 +731,12 @@ pub(super) fn document_placement(nodes: &[Value], wires: &[Value]) -> Result<BTr
 }
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
-pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
+pub(super) fn stand_in_with_path(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool, path: String) -> Result<Host, String> {
     let plugin = field(node, "plugin")?;
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let (id, version) = (text(plugin.member("id"))?, text(plugin.member("version"))?);
     let descriptor =
-        Descriptor { path: c(text(plugin.member("pathHint"))?), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
+        Descriptor { path: c(&path), id: c(id), version: c(version), name: c(text(node.member("name"))?), ..Default::default() };
     let ports = |list: &Value| -> Result<Vec<Port>, String> {
         array(list, MAX_AUDIO_CHANNELS)?
             .iter()
@@ -774,6 +791,11 @@ pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reas
     let how = if refused { " refused its saved state (" } else { " is not here (" };
     let reason = format!("{id} {version}{how}{reason}); its place and saved state are kept");
     Ok(Host::direct(Instance::stand_in(StandInPlugin { descriptor, inputs, outputs, note_inputs, note_outputs, parameters, reason })))
+}
+/// The existing load stand-in keeps the document's path; import supplies its own C++ path rule.
+pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
+    let hint = text(Some(field(field(node, "plugin")?, "pathHint")?))?;
+    stand_in_with_path(node, snapshot, refs, reason, refused, hint.to_owned())
 }
 /// within: `at` is inside `root` (both canonical).
 fn within(at: &Path, root: &Path) -> bool {
@@ -1491,6 +1513,7 @@ impl Session {
                 mute,
                 solo,
                 sends,
+                from: Default::default(),
                 midi_out: Default::default(),
                 key,
             });
