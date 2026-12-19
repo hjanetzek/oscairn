@@ -9,7 +9,7 @@
 
 use super::load::{
     array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
-    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, state_refusal, text, unheld, wire_ref, zones_from,
+    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in_with_path, state_refusal, text, unheld, wire_ref, zones_from,
     Loaded, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
 use super::super::controls::control_paths;
@@ -357,6 +357,14 @@ impl Session {
         Ok(Imported { parts: result_parts, notes })
     }
 
+    /// C++ standIn keeps an installed build's hint, but only the bundle name for an unavailable path.
+    fn import_stand_in_path(&self, hint: &str) -> String {
+        if Path::new(hint).is_absolute() && self.saved_build(hint).is_some() {
+            hint.to_owned()
+        } else {
+            super::super::export::bundle_name(hint)
+        }
+    }
     fn add_imported_nodes(
         &mut self,
         d: &Value,
@@ -370,131 +378,164 @@ impl Session {
         let mut ids = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let nodes = array(field(d, "nodes")?, 256)?;
-        let result = (|| -> Result<(), String> {
+        let mut keep = only.cloned().unwrap_or_default();
+        if only.is_some() {
             for node in nodes {
-                fields(
-                    node,
-                    &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
-                )?;
-                let key = text(node.member("key"))?;
-                let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
-                if key.len() < 6 || key.len() > 12 || !key.starts_with("node-") || !digits || !seen.insert(key.to_owned()) {
-                    return Err(bad("invalid or duplicate node key"));
+                let key = text(Some(field(node, "key")?))?;
+                if keep.contains(key) {
+                    keep.insert(text(Some(field(node, "engine")?))?.to_owned());
                 }
-                if let Some(filter) = only {
-                    if !filter.contains(key) {
+            }
+        }
+        let result = (|| -> Result<(), String> {
+            for siblings in [false, true] {
+                for node in nodes {
+                    fields(
+                        node,
+                        &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+                    )?;
+                    let key = text(node.member("key"))?;
+                    let engine = text(node.member("engine"))?;
+                    if (key != engine) != siblings {
                         continue;
                     }
-                }
-                if text(node.member("engine"))? != key || !matches!(field(node, "sound")?, Value::Null) {
-                    return Err(unheld("a shared engine"));
-                }
-                if !empty(node.member("assets")) {
-                    return Err(unheld("sound assets"));
-                }
-                let plugin = field(node, "plugin")?;
-                fields(plugin, &["format", "id", "version", "pathHint"])?;
-                let (format, id, version, path) = (
-                    text(plugin.member("format"))?,
-                    text(plugin.member("id"))?,
-                    text(plugin.member("version"))?,
-                    text(plugin.member("pathHint"))?,
-                );
-                if (format != "clap" && format != "lv2") || id.is_empty() || path.is_empty() || lv2_path(path) != (format == "lv2") {
-                    return Err(bad("invalid plugin identity or format"));
-                }
-                if format == "lv2" {
-                    return Err(unheld("an LV2 plugin"));
-                }
-                let raw_name = text(node.member("name"))?;
-                let name = if raw_name.is_empty() {
-                    String::new()
-                } else {
-                    next_free(raw_name, |cand| self.nodes.values().any(|n| n == cand))
-                };
-                let snapshot = root.join("nodes").join(key);
-                let node_refs = refs.get(key).unwrap_or(&no_refs);
-                let mut reason = "not installed".to_owned();
-                let saved_candidate = self.saved_build(path);
-                let stored_candidate = Session::stored_plugin(format, id, version);
-                if saved_candidate.is_none() && Path::new(path).exists() {
-                    reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".to_owned();
-                }
-                let mut runtime: Option<u32> = None;
-                let mut loaded_origin: Option<Loaded> = None;
-                for candidate in [saved_candidate, stored_candidate].into_iter().flatten() {
-                    let at = candidate.to_string_lossy().into_owned();
-                    match self.graph.add(&at, id) {
-                        Ok(n) => {
-                            let have = self
-                                .graph
-                                .node(n)
-                                .map(|x| x.host.descriptor(|desc| desc.version.to_string_lossy().into_owned()))
-                                .unwrap_or_default();
-                            if have == version {
-                                let build = self.build_digest(&at, false);
-                                let restored = (|| -> Result<(), String> {
-                                    let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
-                                    super::pool::load(&h, &snapshot.to_string_lossy()).map_err(|f| f.message)?;
-                                    check_host_ports(node, &h)?;
-                                    if !check_note_ports(node, &h)? {
-                                        return Err(bad("note port layout changed"));
-                                    }
-                                    Ok(())
-                                })();
-                                match restored {
-                                    Ok(()) => {
-                                        loaded_origin = Some(Loaded { build, source: format!("{}{stamped}", snapshot.display()) });
-                                        runtime = Some(n);
-                                    }
-                                    Err(e) if state_refusal(&e) => {
-                                        self.graph.remove(n);
-                                        let host = Arc::new(stand_in(node, &snapshot, node_refs, &e, true)?);
-                                        runtime = Some(self.graph.add_host(host)?);
-                                    }
-                                    Err(e) => {
-                                        self.graph.remove(n);
-                                        return Err(bad(format!("cannot restore {raw_name} ({id}): {e}")));
-                                    }
-                                }
-                                break;
+                    if only.is_some() && !keep.contains(key) {
+                        continue;
+                    }
+                    let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
+                    if key.len() < 6 || key.len() > 12 || !key.starts_with("node-") || !digits || !seen.insert(key.to_owned()) {
+                        return Err(bad("invalid or duplicate node key"));
+                    }
+                    if !matches!(field(node, "sound")?, Value::Null) {
+                        return Err(unheld("a shared engine"));
+                    }
+                    if !empty(node.member("assets")) {
+                        return Err(unheld("sound assets"));
+                    }
+                    let plugin = field(node, "plugin")?;
+                    fields(plugin, &["format", "id", "version", "pathHint"])?;
+                    let (format, id, version, path) = (
+                        text(plugin.member("format"))?,
+                        text(plugin.member("id"))?,
+                        text(plugin.member("version"))?,
+                        text(plugin.member("pathHint"))?,
+                    );
+                    if (format != "clap" && format != "lv2") || id.is_empty() || path.is_empty() || lv2_path(path) != (format == "lv2") {
+                        return Err(bad("invalid plugin identity or format"));
+                    }
+                    let raw_name = text(node.member("name"))?;
+                    let name = if raw_name.is_empty() {
+                        String::new()
+                    } else {
+                        next_free(raw_name, |cand| self.nodes.values().any(|n| n == cand))
+                    };
+                    let snapshot = root.join("nodes").join(key);
+                    let node_refs = refs.get(key).unwrap_or(&no_refs);
+                    let mut reason = "not installed".to_owned();
+                    let saved_candidate = self.saved_build(path);
+                    let stored_candidate = Session::stored_plugin(format, id, version);
+                    if saved_candidate.is_none() && Path::new(path).exists() {
+                        reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".to_owned();
+                    }
+                    let mut runtime: Option<u32> = None;
+                    let mut loaded_origin: Option<Loaded> = None;
+                    if engine != key {
+                        let Some(&engine_root) = ids.get(engine) else { return Err(bad("missing shared engine root")) };
+                        match self.graph.add_effect_context(engine_root) {
+                            Ok(n) => runtime = Some(n),
+                            Err(e) => {
+                                let shared_reason = format!("its shared engine is not here: {e}");
+                                let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &shared_reason, false, self.import_stand_in_path(path))?);
+                                runtime = Some(self.graph.add_host(host)?);
                             }
-                            self.graph.remove(n);
-                            reason = format!("version {have} installed");
                         }
-                        Err(e) => reason = e,
+                    } else {
+                        for candidate in [saved_candidate, stored_candidate].into_iter().flatten() {
+                            let at = candidate.to_string_lossy().into_owned();
+                            if format == "lv2" && Path::new(&at).exists() {
+                                return Err(unheld("an LV2 plugin"));
+                            }
+                            match self.graph.add(&at, id) {
+                                Ok(n) => {
+                                    let have = self
+                                        .graph
+                                        .node(n)
+                                        .map(|x| x.host.descriptor(|desc| desc.version.to_string_lossy().into_owned()))
+                                        .unwrap_or_default();
+                                    if have == version {
+                                        let build = self.build_digest(&at, false);
+                                        let restored = (|| -> Result<(), String> {
+                                            let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
+                                            super::pool::load(&h, &snapshot.to_string_lossy()).map_err(|f| f.message)?;
+                                            check_host_ports(node, &h)?;
+                                            if !check_note_ports(node, &h)? {
+                                                return Err(bad("note port layout changed"));
+                                            }
+                                            Ok(())
+                                        })();
+                                        match restored {
+                                            Ok(()) => {
+                                                loaded_origin = Some(Loaded { build, source: format!("{}{stamped}", snapshot.display()) });
+                                                runtime = Some(n);
+                                            }
+                                            Err(e) if state_refusal(&e) => {
+                                                self.graph.remove(n);
+                                                let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &e, true, self.import_stand_in_path(path))?);
+                                                runtime = Some(self.graph.add_host(host)?);
+                                            }
+                                            Err(e) => {
+                                                self.graph.remove(n);
+                                                return Err(bad(format!("cannot restore {raw_name} ({id}): {e}")));
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    self.graph.remove(n);
+                                    reason = format!("version {have} installed");
+                                }
+                                Err(e) => reason = e,
+                            }
+                        }
                     }
-                }
-                let n = match runtime {
-                    Some(n) => n,
-                    None => {
-                        let host = Arc::new(stand_in(node, &snapshot, node_refs, &reason, false)?);
-                        self.graph.add_host(host)?
+                    let n = match runtime {
+                        Some(n) => n,
+                        None => {
+                            let host = Arc::new(stand_in_with_path(node, &snapshot, node_refs, &reason, false, self.import_stand_in_path(path))?);
+                            self.graph.add_host(host)?
+                        }
+                    };
+                    if engine != key {
+                        let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
+                        super::pool::load(&h, &snapshot.to_string_lossy()).map_err(|f| bad(format!("cannot restore {raw_name} ({id}): {}", f.message)))?;
+                        check_host_ports(node, &h)?;
+                        if !check_note_ports(node, &h)? {
+                            return Err(bad("note port layout changed"));
+                        }
                     }
-                };
-                added.push(n);
-                self.nodes.insert(n, name);
-                if let Some(origin) = loaded_origin {
-                    self.performance.loaded.insert(n, origin);
-                }
-                if !boolean(field(node, "enabled")?)? {
-                    self.disabled.insert(n);
-                }
-                if let Some(m) = node.member("offMode") {
-                    self.off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
-                }
-                if let Some(r) = node.member("role") {
-                    let role = text(Some(r))?;
-                    if !Session::NODE_ROLES.contains(&role) {
-                        return Err(bad("invalid node role"));
+                    added.push(n);
+                    self.nodes.insert(n, name);
+                    if let Some(origin) = loaded_origin {
+                        self.performance.loaded.insert(n, origin);
                     }
-                    self.roles.insert(n, role.to_owned());
+                    if !boolean(field(node, "enabled")?)? {
+                        self.disabled.insert(n);
+                    }
+                    if let Some(m) = node.member("offMode") {
+                        self.off_modes.insert(n, OffMode::named(text(Some(m))?).ok_or_else(|| bad("invalid off mode"))?);
+                    }
+                    if let Some(r) = node.member("role") {
+                        let role = text(Some(r))?;
+                        if !Session::NODE_ROLES.contains(&role) {
+                            return Err(bad("invalid node role"));
+                        }
+                        self.roles.insert(n, role.to_owned());
+                    }
+                    if let Some(hosted) = self.graph.node(n) {
+                        let values: Vec<_> = hosted.host.parameters(|ps| ps.iter().map(|p| ((n, p.id), hosted.host.parameter_value(p.id))).collect());
+                        self.observed.extend(values);
+                    }
+                    ids.insert(key.to_owned(), n);
                 }
-                if let Some(hosted) = self.graph.node(n) {
-                    let values: Vec<_> = hosted.host.parameters(|ps| ps.iter().map(|p| ((n, p.id), hosted.host.parameter_value(p.id))).collect());
-                    self.observed.extend(values);
-                }
-                ids.insert(key.to_owned(), n);
             }
             Ok(())
         })();
