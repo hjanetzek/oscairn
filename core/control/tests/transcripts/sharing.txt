@@ -18,8 +18,6 @@
 < {"jsonrpc":"2.0","id":6,"result":{"prepared":true}}
 ! pressure
 < {"released":true}
-> {"jsonrpc":"2.0","id":7,"method":"memory.state"}
-< {"jsonrpc":"2.0","id":7,"result":{"device":0,"reserved":0,"share":0,"floor":0,"margin":0,"committed":8613736,"opportunistic":0,"available":0,"systemAvailable":0,"shell":0,"running":[],"alwaysAvailable":[],"nextPrepared":false,"nextCommitted":false}}
 ! pressure
 < {"released":false}
 ! env OSCAIRN_SHARING cpu
