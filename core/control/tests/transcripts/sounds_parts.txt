@@ -1,5 +1,6 @@
 # Sound methods: save, load, fromSound, undo and refusals.
 ! fixture basic_synth <basic_synth>
+! fixture delay <delay>
 ! session 48000 512
 > {"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"name":"synth","path":"<basic_synth>"}}
 < {"jsonrpc":"2.0","id":1,"result":{"node":1}}
@@ -122,3 +123,19 @@
 < {"jsonrpc":"2.0","id":134,"result":{"revision":35,"changes":[]}}
 > {"jsonrpc":"2.0","id":135,"method":"parts.saveSound","params":{"part":999,"name":"No such part","new":true}}
 < {"jsonrpc":"2.0","id":135,"error":{"code":-32005,"message":"unknown part","data":null}}
+> {"jsonrpc":"2.0","id":136,"method":"audition.stop","params":{"keep":false}}
+< {"jsonrpc":"2.0","id":136,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":137,"method":"graph.add","params":{"name":"left outside","path":"<delay>"}}
+< {"jsonrpc":"2.0","id":137,"result":{"node":12}}
+> {"jsonrpc":"2.0","id":138,"method":"graph.add","params":{"name":"left inside","path":"<delay>"}}
+< {"jsonrpc":"2.0","id":138,"result":{"node":13}}
+> {"jsonrpc":"2.0","id":139,"method":"parts.add","params":{"name":"Left notice"}}
+< {"jsonrpc":"2.0","id":139,"result":{"part":4}}
+> {"jsonrpc":"2.0","id":140,"method":"parts.insert","params":{"part":4,"index":0,"node":"left inside"}}
+< {"jsonrpc":"2.0","id":140,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":141,"method":"graph.connect","params":{"kind":"audio","from":"left outside","to":"left inside"}}
+< {"jsonrpc":"2.0","id":141,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":142,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":142,"result":{"revision":36}}
+> {"jsonrpc":"2.0","id":143,"method":"parts.saveSound","params":{"part":4,"name":"Left notice","new":true}}
+< {"jsonrpc":"2.0","id":143,"result":{"id":"cd6005dbe0b9e29c","revision":"a664dc3d1e720813","left":["the output to left inside"]}}

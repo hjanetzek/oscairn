@@ -708,18 +708,25 @@ impl Session {
                 }
                 if from != to {
                     if w.owner == WireOwner::User {
-                        let name = |node: u32, inside: bool| {
+                        let from_name = |node: u32, inside: bool| {
                             if inside {
                                 self.nodes.get(&node).cloned().unwrap_or_default()
                             } else if node == GRAPH_INPUT {
                                 "the input".to_owned()
+                            } else {
+                                "the output".to_owned()
+                            }
+                        };
+                        let to_name = |node: u32, inside: bool| {
+                            if inside {
+                                self.nodes.get(&node).cloned().unwrap_or_default()
                             } else if node == GRAPH_OUTPUT {
                                 "the output".to_owned()
                             } else {
                                 self.nodes.get(&node).cloned().unwrap_or_else(|| "elsewhere".to_owned())
                             }
                         };
-                        left.push(format!("{} to {}", name(w.from, from), name(w.to, to)));
+                        left.push(format!("{} to {}", from_name(w.from, from), to_name(w.to, to)));
                     }
                     continue;
                 }
