@@ -61,7 +61,7 @@ pub(super) struct Step {
     key: String, // the one thing it changed, for merging; empty when several
     when: Instant,
     before: Option<Arc<Model>>,
-    after: Option<Arc<Model>>,
+    pub(super) after: Option<Arc<Model>>,
     node: u32,
     param: u32,
     from: f64,
@@ -162,7 +162,7 @@ impl Session {
 
     /// Session::record: a step for what changed since the baseline.
     pub(super) fn record(&mut self) {
-        if self.quiet > 0 {
+        if self.quiet > 0 || self.together > 0 {
             return;
         }
         if let Some(b) = self.baseline.clone() {
@@ -197,11 +197,11 @@ impl Session {
     /// Session::markEdited (RFC 0021): a part loaded from a Sound shows when it has been edited since. A step that changes
     /// its chain, splits, plugins, the wires and mappings inside it or its own controls marks it, within that step, so
     /// undoing the edit unmarks it. Its seat (input, output, sends, fader) is not the Sound's.
-    // shortcut: no parts.loadSound here yet, so no part is loading (loading_); it comes with that RPC.
+    // A Sound load marks its source only after the load's own undo step is complete.
     fn mark_edited(&mut self, b: &Model) {
         let mut marked = Vec::new();
         for p in &self.parts {
-            if p.from.sound.is_empty() || p.from.modified {
+            if p.from.sound.is_empty() || p.from.modified || self.loading.contains(&p.id) {
                 continue;
             }
             let Some(bp) = b.parts.iter().find(|x| x.id == p.id) else { continue };
@@ -362,6 +362,35 @@ impl Session {
         Ok(ok)
     }
 
+    /// `Session::Together`: join the edits in one operation into one undo step.
+    pub fn begin_together(&mut self, label: &str) {
+        self.record();
+        if self.together == 0 {
+            self.together_start = self.baseline.clone();
+            self.together_label = label.to_owned();
+        }
+        self.together += 1;
+    }
+
+    pub fn end_together(&mut self) {
+        if self.together == 0 {
+            return;
+        }
+        self.together -= 1;
+        if self.together > 0 || self.quiet > 0 {
+            return;
+        }
+        let Some(start) = self.together_start.take() else { return };
+        self.baseline = Some(start);
+        let steps = self.undo.len();
+        self.record();
+        if self.undo.len() > steps && !self.together_label.is_empty() {
+            if let Some(step) = self.undo.last_mut() {
+                step.label = self.together_label.clone();
+            }
+        }
+        self.together_label.clear();
+    }
     /// Session::beginStep: the values one request sets are one step, a drag of two parameters undone with one undo.
     pub fn begin_step(&mut self) {
         self.grouping += 1;
