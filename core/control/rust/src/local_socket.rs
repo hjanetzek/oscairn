@@ -2362,6 +2362,7 @@ mod tests {
 
     #[test]
     fn apps_lifecycle_rpc() {
+        let _env_guard = crate::files::DATA_HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = Folder::new();
         let prev = std::env::var_os("OSCAIRN_DATA_HOME");
         std::env::set_var("OSCAIRN_DATA_HOME", &folder.0);
