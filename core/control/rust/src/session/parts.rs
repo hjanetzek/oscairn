@@ -808,8 +808,8 @@ impl Session {
                 if let Some(compiled) = pairs(&self.graph, w, w.level) {
                     for (from, _, gain) in compiled {
                         let channel = offset + from;
-                        if (from as usize) < bars.len() && channel < 16 {
-                            bars[from as usize] = max(bars[from as usize], f64::from(source[channel as usize]) * gain);
+                        if let (Some(bar), Some(&peak)) = (bars.get_mut(from as usize), source.get(channel as usize)) {
+                            *bar = max(*bar, f64::from(peak) * gain);
                         }
                     }
                 }
@@ -817,7 +817,7 @@ impl Session {
             if w.fader && w.owner == WireOwner::Part && w.via.is_empty() {
                 let part = parts.entry(w.part).or_default();
                 if part.len() < bars.len() { part.resize(bars.len(), 0.0); }
-                for (c, value) in bars.iter().enumerate() { part[c] = max(part[c], *value); }
+                for (slot, value) in part.iter_mut().zip(&bars) { *slot = max(*slot, *value); }
             }
             if w.owner == WireOwner::Part && w.enabled {
                 for v in &w.via {
@@ -829,8 +829,8 @@ impl Session {
                     if let Some(compiled) = pairs(&self.graph, &at, v.level) {
                         for (from, _, gain) in compiled {
                             let channel = offset + from;
-                            if (from as usize) < bus.len() && channel < 16 {
-                                bus[from as usize] = max(bus[from as usize], f64::from(source[channel as usize]) * gain);
+                            if let (Some(bar), Some(&peak)) = (bus.get_mut(from as usize), source.get(channel as usize)) {
+                                *bar = max(*bar, f64::from(peak) * gain);
                             }
                         }
                     }
@@ -841,12 +841,12 @@ impl Session {
         for p in &self.parts { parts.entry(p.id).or_default(); }
         for (id, bars) in &mut parts {
             if let Some(old) = self.meters.get(id) {
-                for c in 0..bars.len().min(old.len()) { bars[c] = max(bars[c], old[c] * 0.99); }
+                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
             }
         }
         for (id, bars) in &mut wires {
             if let Some(old) = self.wire_meters.get(id) {
-                for c in 0..bars.len().min(old.len()) { bars[c] = max(bars[c], old[c] * 0.99); }
+                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
             }
         }
         self.meters = parts;

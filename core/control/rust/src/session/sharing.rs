@@ -54,7 +54,7 @@ impl Session {
         if !Self::shares_parts() {
             return None;
         }
-        for (&node, _) in &self.nodes {
+        for &node in self.nodes.keys() {
             let host = &self.graph.node(node)?.host;
             let (other, id, _) = descriptor(host);
             if (!plugin_id.is_empty() && id != plugin_id) || !same_path(&other, path) {
@@ -350,7 +350,7 @@ mod tests {
         let (mut left, mut right) = ([0f32; 256], [0f32; 256]);
         // Apply the queued selection through the safe graph/audio path before constructing the context.
         assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256));
-        let later = SharedSoundContext::new(context.engine.clone(), 1, 1, None, true).map_err(|e| e)?;
+        let later = SharedSoundContext::new(context.engine.clone(), 1, 1, None, true)?;
         later.service();
         assert_ne!(later.sound(), 0, "later && sound is false when no sound was supplied");
         Ok(())
