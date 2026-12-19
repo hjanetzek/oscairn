@@ -346,6 +346,27 @@ fn hostile_inputs_and_permissions() {
     }
     // App WITH library permission (4) may browse, but addFolder/removeFolder refuse file paths.
     app.restrict(4);
+    let inside = call(&mut app, &mut session, "performance.prepare", &format!(r#"{{"directory":{}}}"#, json::quote(&perf.display().to_string())));
+    if inside.member("error").is_some() {
+        assert_ne!(err_code_msg(&inside).0, -32008, "a library path was refused: {inside:?}");
+    }
+    let outside = call(&mut app, &mut session, "performance.prepare", r#"{"directory":"/tmp"}"#);
+    assert_eq!(err_code_msg(&outside).0, -32008, "an outside path was allowed: {outside:?}");
+    let traversal = call(&mut app, &mut session, "performance.prepare", &format!(r#"{{"directory":{}}}"#, json::quote(&perf.join("../..").display().to_string())));
+    assert_eq!(err_code_msg(&traversal).0, -32008, "a path outside the library was allowed: {traversal:?}");
+    assert!(!session.in_library(""));
+    assert!(!session.in_library(&home.path.join("Performances").display().to_string()));
+    assert!(session.in_library(&perf.display().to_string()));
+    assert!(!session.in_library(&home.path.display().to_string()));
+    #[cfg(unix)]
+    {
+        let escape = home.path.join("Performances/escape");
+        std::os::unix::fs::symlink("/tmp", &escape).unwrap();
+        assert!(!session.in_library(&escape.display().to_string()));
+        let inside_link = home.path.join("inside-link");
+        std::os::unix::fs::symlink(&perf, &inside_link).unwrap();
+        assert!(session.in_library(&inside_link.display().to_string()));
+    }
     assert!(call(&mut app, &mut session, "library.types", "{}").member("result").is_some());
     let (code, msg) = err_code_msg(&call(&mut app, &mut session, "library.addFolder", r#"{"folder":"/tmp"}"#));
     assert_eq!((code, msg.as_str()), (-32008, "library.addFolder takes no file path from an app"));
