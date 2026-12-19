@@ -257,7 +257,7 @@ pub(super) fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
     }
     Ok(rules)
 }
-/// midiOutFrom: a part's hardware-output selectors and channel.
+/// midiOutFrom (performance.cpp's midiOutFrom): hardware-output selectors and a channel from 0 to 16.
 pub(super) fn midi_out_from(v: &Value) -> Result<super::super::PartMidiOut, String> {
     fields(v, &["devices", "channel"])?;
     Ok(super::super::PartMidiOut {

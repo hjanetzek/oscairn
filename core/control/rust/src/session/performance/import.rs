@@ -2,10 +2,8 @@
 //! Inspecting and importing parts and scenes from another Performance
 //! (`performanceContents` and `importPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: importing a part with MIDI out or `from` (`PartSource`) is refused via `unheld(...)`,
-//! though `load.rs` now reads splits, buses and sends; port those here from `importPerformance` before
-//! the flip. Transitive bus/send closure is still computed on the JSON before that check so error
-//! ordering stays close to C++.
+//! shortcut: non-null shared sounds, sound assets, installed LV2 plugins and audio inputs are
+//! refused; port them from `importPerformance` when the corresponding host support lands.
 
 use super::load::{
     array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
