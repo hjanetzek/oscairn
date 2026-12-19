@@ -568,8 +568,8 @@ struct ItemDependency {
 };
 // An item reference is an asset dependency with no library and `<type ID>:<id>` as its path
 // (RFC 0052). Draft 4's sample: and waveform: paths have no dotted type and stay ordinary assets.
-std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256){
-    if(!library.empty())return std::nullopt;
+std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256,bool optional){
+    if(!optional || !library.empty())return std::nullopt;
     const auto colon=path.find(':');if(colon==std::string::npos)return std::nullopt;
     const auto type=path.substr(0,colon),id=path.substr(colon+1);
     if(type.empty() || id.empty() || type.find('.')==std::string::npos)return std::nullopt;
@@ -593,8 +593,8 @@ std::vector<ItemDependency> itemDependenciesOf(V document){
     std::vector<ItemDependency> out;
     for(auto node:nodeList(document))if(member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
         fields(a,{"library","path","sha256","optional"});
-        if(member(a,"optional"))boolean(field(a,"optional"));
-        if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))))out.push_back(*item);
+        const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+        if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
     }
     return normalizedItemDependencies(std::move(out));
 }
@@ -1029,7 +1029,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
         std::vector<std::string> assets;
         for(const auto& a:h.assetDependencies()){
             libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');
-            if(const auto item=itemDependency(a.library,a.path,a.sha256))itemDependencies.push_back(*item);
+            if(const auto item=itemDependency(a.library,a.path,a.sha256,a.optional))itemDependencies.push_back(*item);
         }
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());

@@ -38,7 +38,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       gains a call from the main thread and one from `process()`, and a test compares every field the
       fixture reads with `assets.items`, in process and in a worker; the call from `process()` returns
       0. Docs: `docs/plugin-porting.md`.
-- [ ] 3. **`dependencies.items`** (bounded). Performance version 14 and Sound version 9
+- [x] 3. **`dependencies.items`** (bounded). Performance version 14 and Sound version 9
       ([below](#dependenciesitems-in-performance-and-sound-files)): written at every save from the
       nodes' item references, refused when it differs from them on read, in both layers' readers and
       writers, `docs/performance.schema.json`, `docs/performance-format.md`, recorded vectors made again.

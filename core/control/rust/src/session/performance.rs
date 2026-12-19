@@ -179,9 +179,9 @@ pub(super) struct ItemDependency {
     sha256: String,
 }
 
-/// RFC 0052's item reference: no library, and a dotted type ID before the first colon.
-fn item_dependency(library: &str, path: &str, sha256: &str) -> Option<ItemDependency> {
-    if !library.is_empty() {
+/// RFC 0052's item reference: optional, with no library and a dotted type ID before the first colon.
+fn item_dependency(library: &str, path: &str, sha256: &str, optional: bool) -> Option<ItemDependency> {
+    if !optional || !library.is_empty() {
         return None;
     }
     let (kind, id) = path.split_once(':')?;
@@ -219,13 +219,12 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
         let Some(assets) = node.member("assets") else { continue };
         for asset in load::array(assets, 65536)? {
             load::fields(asset, &["library", "path", "sha256", "optional"])?;
-            if let Some(optional) = asset.member("optional") {
-                load::boolean(optional)?;
-            }
+            let optional = asset.member("optional").map(load::boolean).transpose()?.unwrap_or(false);
             if let Some(item) = item_dependency(
                 load::text(Some(load::field(asset, "library")?))?,
                 load::text(Some(load::field(asset, "path")?))?,
                 load::text(Some(load::field(asset, "sha256")?))?,
+                optional,
             ) {
                 out.push(item);
             }
@@ -734,7 +733,7 @@ impl Session {
                     quote(&sha256)?,
                     if optional { r#","optional":true"# } else { "" }
                 ));
-                if let Some(item) = item_dependency(&library, &path, &sha256) {
+                if let Some(item) = item_dependency(&library, &path, &sha256, optional) {
                     item_dependencies.push(item);
                 }
                 libraries.insert(library.clone());
@@ -1385,9 +1384,9 @@ mod tests {
         let document = json::parse(br#"{
             "nodes":[{"assets":[
                 {"library":"","path":"org.z.model:z","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true},
-                {"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
-                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
-                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+                {"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111","optional":true},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},
                 {"library":"samples","path":"sample:3333333333333333333333333333333333333333333333333333333333333333","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}
             ]}],
             "dependencies":{"items":[
@@ -1397,8 +1396,10 @@ mod tests {
             ]}
         }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
         check_item_dependencies(&document)?;
+        assert!(item_dependency("", "org.example.model:id", "0", false).is_none());
+        assert!(item_dependency("", "sample:id", "0", true).is_none());
         let wrong = json::parse(br#"{
-            "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]}],
+            "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}],
             "dependencies":{"items":[]}
         }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
         assert!(check_item_dependencies(&wrong).is_err());
