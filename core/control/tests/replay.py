@@ -12,6 +12,7 @@ a request may hold any byte but LF (the transports' framing).
   ! fixture KEY PATH    a file or folder used, written <KEY> in every other line (<data>: the data folder)
   ! session RATE BLOCK  the control layer, empty, at that sample rate and largest block
   ! app HOST CLIENT     adopt the descriptor from HOST's apps.connect as CLIENT's socket (socket mode only)
+  ! startup NAME PATH   a node from PATH, notes in, audio out, committed, the undo history cleared
   ! render BLOCKS FRAMES  each block a control tick, FRAMES of audio and a tick, then
   < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text

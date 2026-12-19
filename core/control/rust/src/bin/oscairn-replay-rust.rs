@@ -80,7 +80,7 @@ struct Replay {
     clients: BTreeMap<u32, JsonRpc>,
     sockets: Option<Sockets>,
     live: bool,
-    repeat: Option<(u32, Vec<Vec<u8>>)>,
+    repeat: Option<(u32, Vec<Vec<u8>>)>, // "! repeat N" until "! end"
     app_clients: std::collections::BTreeSet<u32>,
     inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
     panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
