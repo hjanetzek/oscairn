@@ -669,8 +669,10 @@ into the device image only if the device installs packages itself.
 ### The item picker element
 
 Added 2026-12-19 by [RFC 0052](0052-models-as-library-items.md#the-hosts-model-picker) (#775): a vocabulary
-element bound to an item type, not a parameter, that the host draws as one focus stop and opens as the Library's
-pick view for that type, the plugin's built-in model first.
+element bound to an item type, not a parameter, that the host draws as one focus stop, in the Library's item row style so it
+reads as something that opens a list, and opens as the Library's pick view for that type, the built-in choice first.
+The type may be one the plugin's package declares or one a package it depends on declares (waveforms, samples,
+impulse responses).
 
 ```json
 { "element": "item-picker", "id": "voicing", "type": "org.oscairn.organ.voicing", "label": "Voicing",
@@ -678,9 +680,9 @@ pick view for that type, the plugin's built-in model first.
 ```
 
 It takes a required `id` (unique among the plugin's pickers, so one plugin may have several of one type), `type`,
-optional `maxVersion` and `filter` (`{field, param}`: models shown only for the modes they fit), and the fields
-every element takes; no `parameter` and no `fallback`. The layout check refuses a `type` the plugin's own package
-does not declare in a required `library` part, and a picker `id` used twice; the rest of its rules, the plugin's
+optional `none` (the built-in choice's name, default `Oscairn`; `None` for a waveform), optional `maxVersion` and `filter` (`{field, param}`: models shown only for the modes they fit), and the fields
+every element takes; no `parameter` and no `fallback`. The layout check refuses a `type` neither the plugin's own package
+(in a required `library` part) nor a package it depends on declares, and a picker `id` used twice; the rest of its rules, the plugin's
 `oscairn.item-choice` callbacks and the control requests are RFC 0052's.
 
 ### Upstreaming a widget
