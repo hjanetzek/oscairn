@@ -794,12 +794,12 @@ impl Session {
                 index
             };
             let instance = &mut report.instances[index];
-            let name = self
-                .nodes
-                .get(&node)
-                .filter(|name| !name.is_empty())
-                .cloned()
-                .unwrap_or_else(|| host.descriptor(|d| d.name.to_string_lossy().into_owned()));
+            let Some(name) = self.nodes.get(&node) else { continue; };
+            let name = if name.is_empty() {
+                host.descriptor(|d| d.name.to_string_lossy().into_owned())
+            } else {
+                name.clone()
+            };
             instance.nodes.push(name);
             for part in &self.parts {
                 if self.nodes_of(part.id).is_ok_and(|nodes| nodes.contains(&node)) && !instance.parts.contains(&part.name) {
@@ -2299,5 +2299,22 @@ mod tests {
         block(&mut audio);
         let (_, lateness) = session.shared.timing.read(false);
         assert_eq!(lateness.steady.count() + lateness.startup.count(), 0, "the handoff gap is not a late callback");
+    }
+
+    // session.cpp:667-670: a node still ringing out gets an instance, but no open-Performance node name.
+    #[test]
+    fn ringing_out_node_has_no_descriptor_name() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_MEMORY not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add("old", &plugin, "org.kick.test.memory")?;
+        session.nodes.remove(&node);
+        session.performance.leaving.insert(node);
+        let report = session.engine_timing(false);
+        let instance = report.instances.iter().find(|instance| instance.in_use).ok_or("no ringing-out instance")?;
+        assert!(instance.nodes.is_empty());
+        Ok(())
     }
 }
