@@ -959,8 +959,18 @@ impl Session {
     }
 
     /// Whether a path is in the library's own storage (`Session::inLibrary`).
-    // shortcut: no library yet, so every path is outside it; the library section (step 4.6) answers it.
-    pub fn in_library(&self, _path: &str) -> bool {
+    pub fn in_library(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let Some(at) = performance::weakly_canonical(std::path::Path::new(path)) else { return false; };
+        let Some(home) = self.library.as_ref().map(|l| l.home().to_path_buf()).or_else(|| crate::files::data_home().ok()) else { return false; };
+        for root in [home.join("Performances"), home.join("Libraries")] {
+            let Some(root) = performance::weakly_canonical(&root) else { continue; };
+            if at != root && at.strip_prefix(&root).is_ok() {
+                return true;
+            }
+        }
         false
     }
 
