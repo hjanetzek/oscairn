@@ -198,9 +198,7 @@ impl Session {
                 }
                 for s in array(field(p, "sends")?, 256)? {
                     let sb = integer(field(s, "bus")?, u32::MAX)?;
-                    if sb != 0 {
-                        stack.push(sb);
-                    }
+                    stack.push(sb);
                 }
             }
         }
