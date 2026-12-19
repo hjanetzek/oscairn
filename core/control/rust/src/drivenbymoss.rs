@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
 
 use drivenbymoss::app::App;
 use drivenbymoss::backend::{Backend, BackendCall, RecordingBackend};
+use drivenbymoss::protocol::Cmd;
 
 use crate::json::{self, Value};
+
+pub mod report;
 
 /// The commit of drivenbymoss-rust this crate is pinned to (`Cargo.toml`'s `rev`): its recorded
 /// sessions are the ones the replay test plays (tests/drivenbymoss_replay.rs).
@@ -92,7 +95,8 @@ pub fn controllers() -> Vec<Controller> {
 pub fn controller_for_input(name: &str) -> Option<(Controller, String)> {
     let name = name.trim_end();
     controllers().into_iter().filter(|c| c.midi_inputs == 1).find_map(|c| {
-        let output = c.linux_ports.iter().find(|(inputs, _)| inputs.first().is_some_and(|i| i.trim_end() == name)).and_then(|(_, outputs)| outputs.first().cloned());
+        let output =
+            c.linux_ports.iter().find(|(inputs, _)| inputs.first().is_some_and(|i| i.trim_end() == name)).and_then(|(_, outputs)| outputs.first().cloned());
         output.map(|o| (c, o))
     })
 }
@@ -104,6 +108,9 @@ pub struct Instance {
     failed: Option<String>,
     /// The time 0 of [`Instance::set_time`]: when the instance was made.
     epoch: Instant,
+    /// The host's clock, as last set ([`Instance::set_time`]).
+    now: Duration,
+    reporter: report::ModelReporter,
 }
 
 impl Instance {
@@ -116,7 +123,9 @@ impl Instance {
         let config = config_dir.to_string_lossy().into_owned();
         let created = catch_unwind(AssertUnwindSafe(|| App::new_single(shared, &config, uuid, host_version)));
         match created {
-            Ok(Some(app)) => Ok(Instance { app: Some(app), backend, failed: None, epoch: Instant::now() }),
+            Ok(Some(app)) => {
+                Ok(Instance { app: Some(app), backend, failed: None, epoch: Instant::now(), now: Duration::ZERO, reporter: report::ModelReporter::default() })
+            }
             Ok(None) => Err(format!("DrivenByMoss supports no controller {uuid}")),
             Err(_) => Err(format!("DrivenByMoss failed creating the controller {uuid}")),
         }
@@ -146,6 +155,7 @@ impl Instance {
     /// instance was made (tests, a replay, and a host that ticks on its own clock).
     pub fn set_time(&mut self, time: Duration) {
         let at = self.epoch + time;
+        self.now = time;
         self.call("set_time", |app| app.set_time(at));
     }
 
@@ -183,6 +193,23 @@ impl Instance {
         self.call("update_model", |app| app.update_model(lines));
     }
 
+    /// Reports the model's changes since the last report (everything after the library asked
+    /// for it with `refresh`, seen by [`Instance::take_calls`]). Before [`Instance::tick`], as the
+    /// Bitwig host's tick reports first.
+    pub fn report(&mut self, model: &report::Model) {
+        let lines = self.reporter.report(model, self.now);
+        if !lines.is_empty() {
+            self.update_model(&lines);
+        }
+    }
+
+    /// The addresses starting with `prefix` are reported again in a moment
+    /// ([`report::REPORT_AGAIN`]): after the host carried out a command that set a value, so the
+    /// controller learns where the value ended up.
+    pub fn report_again(&mut self, prefix: &str) {
+        self.reporter.reporter.forget_later(prefix, self.now + report::REPORT_AGAIN);
+    }
+
     /// The library's periodic work: every [`TICK_MS`].
     pub fn tick(&mut self) {
         self.call("tick", |app| app.tick());
@@ -190,8 +217,13 @@ impl Instance {
 
     /// What the controller asked since the last time, in order: commands, MIDI out, notes to play,
     /// the note input's filters and tables, ports opened and closed.
+    /// A `refresh` among them makes the next report a whole one.
     pub fn take_calls(&mut self) -> Vec<BackendCall> {
-        self.backend.take_calls()
+        let calls = self.backend.take_calls();
+        if calls.iter().any(|c| matches!(c.cmd(), Some(Cmd::Refresh {}))) {
+            self.reporter.reporter.dump();
+        }
+        calls
     }
 
     /// The notifications to show since the last time, one per entry.
@@ -223,7 +255,11 @@ mod tests {
         let mk2 = mk2();
         assert!(!mk2.uuid.is_empty());
         assert_eq!((mk2.midi_inputs, mk2.midi_outputs), (1, 1));
-        assert!(mk2.linux_ports.iter().any(|(inputs, outputs)| inputs.iter().any(|i| i.contains("Maschine MK2")) && !outputs.is_empty()), "{:?}", mk2.linux_ports);
+        assert!(
+            mk2.linux_ports.iter().any(|(inputs, outputs)| inputs.iter().any(|i| i.contains("Maschine MK2")) && !outputs.is_empty()),
+            "{:?}",
+            mk2.linux_ports
+        );
     }
 
     #[test]
@@ -262,10 +298,13 @@ mod tests {
         });
         assert_eq!(filters, Some(vec!["80".to_owned(), "90".to_owned()]), "notes off and on as its note input");
         assert!(calls.iter().any(|c| matches!(c, BackendCall::KeyTranslation(0, 0, t) if t.len() == 128)), "a key table");
-        let commands: Vec<String> = calls.iter().filter_map(|c| match c {
-            BackendCall::Command(cmd) => Some(cmd.legacy_line()),
-            _ => None,
-        }).collect();
+        let commands: Vec<String> = calls
+            .iter()
+            .filter_map(|c| match c {
+                BackendCall::Command(cmd) => Some(cmd.legacy_line()),
+                _ => None,
+            })
+            .collect();
         assert!(commands.iter().any(|c| c.contains("refresh")), "asks for the model: {commands:?}");
         assert!(calls.as_slice().has_cmd(|_| true));
         let _ = std::fs::remove_dir_all(&dir);
@@ -276,5 +315,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a test folder");
         dir
+    }
+
+    #[test]
+    fn the_model_is_reported_whole_after_refresh_and_then_only_its_changes() {
+        let dir = std::env::temp_dir().join(format!("oscairn-dbm-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("config dir");
+        let mut mk2 = Instance::new(&mk2().uuid, &dir, "Oscairn").expect("an instance");
+        let model = report::Model {
+            tracks: vec![report::Track { name: "Drums".into(), kind: report::TrackKind::Instrument, level: 1.0, pan: 0.0, mute: false, solo: false }],
+            ..report::Model::default()
+        };
+        mk2.report(&model);
+        mk2.start();
+        let (mut refreshed, mut whole_again) = (false, false);
+        for t in (0..2000).step_by(TICK_MS as usize) {
+            mk2.set_time_ms(t);
+            let lines = mk2.reporter.report(&model, mk2.now);
+            whole_again |= refreshed && lines.contains("/track/0/name Drums\n");
+            mk2.update_model(&lines);
+            mk2.tick();
+            refreshed |= mk2.take_calls().iter().any(|c| matches!(c.cmd(), Some(Cmd::Refresh {})));
+        }
+        assert!(mk2.failed().is_none());
+        assert!(refreshed && whole_again, "the library's refresh reports everything again");
+        assert_eq!(mk2.reporter.report(&model, mk2.now), "", "then nothing until a change");
+        mk2.report_again("/track/0/");
+        mk2.set_time_ms(2000 + report::REPORT_AGAIN.as_millis() as u64);
+        assert!(mk2.reporter.report(&model, mk2.now).contains("/track/0/name Drums\n"), "a value a command set, reported again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
