@@ -7,3 +7,9 @@
 < {"jsonrpc":"2.0","id":2,"result":{"items":0}}
 > {"jsonrpc":"2.0","id":3,"method":"library.query","params":{}}
 < {"jsonrpc":"2.0","id":3,"result":{"items":[],"tags":[],"total":0,"tagColors":[],"hiddenTags":[]}}
+! replace <data>/Performances/Bad.oscairn/performance.json "dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]} "dependencies":{"items":[]}
+! replace <data>/Performances/Bad.oscairn/performance.json ,"dependencies":{"items":[]} ,"dependencies2":{"items":[]}
+> {"jsonrpc":"2.0","id":4,"method":"library.rescan","params":{}}
+< {"jsonrpc":"2.0","id":4,"result":{"items":0}}
+> {"jsonrpc":"2.0","id":5,"method":"library.query","params":{}}
+< {"jsonrpc":"2.0","id":5,"result":{"items":[],"tags":[],"total":0,"tagColors":[],"hiddenTags":[]}}
