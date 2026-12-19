@@ -205,6 +205,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_sounds.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sounds_parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_whole.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
@@ -231,7 +232,9 @@ if(OSCAIRN_POSIX_HOST)
     endif()
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
-set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts" ${control_posix_transcripts})
+file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
+list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
+list(APPEND control_replay_transcripts ${control_posix_transcripts})
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
@@ -262,6 +265,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         if(OSCAIRN_POSIX_HOST)
             list(APPEND control_rust_env OSCAIRN_TEST_INSTRUMENT=$<TARGET_FILE:oscairn-sample-fixture>) # a plain instrument, for pool.rs
         endif()
+        list(APPEND control_rust_env OSCAIRN_TEST_MEMORY=$<TARGET_FILE:kick-clap-fixture-normal>)
     endif()
     add_test(NAME control-rust COMMAND ${control_rust_env} ${control_cargo} --offline WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
     # When tree-handoff unpacks build/control-cargo on a test shard after actions/checkout, Cargo recompiles the
@@ -318,6 +322,9 @@ if(Python3_Interpreter_FOUND)
         # which cannot be replayed over a single socket without renumbering subsequent client lines.
         set(control_rust_socket_transcripts ${control_rust_transcripts})
         list(REMOVE_ITEM control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt")
+        if(NOT WIN32) # apps.connect hands its connection over with SCM_RIGHTS, which both layers have only on POSIX so far
+            list(APPEND control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt")
+        endif()
         add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
             --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_rust_socket_transcripts})

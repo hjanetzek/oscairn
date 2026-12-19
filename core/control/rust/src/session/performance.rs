@@ -5,9 +5,8 @@
 //!
 //! shortcut: the document holds the sections the Rust Session has so far (nodes and their roles, wires, parts with
 //! chains and keys, mappings, pads, the transport, the key, the master, scenes, the untouched list, controls,
-//! assignments, unlinked and momentary controls and the input settings). Its other sections are written as the C++
-//! writes them empty or at their defaults (splits, buses, sends, MIDI out and a part's Sound); each section writes its
-//! own when it is ported.
+//! assignments, unlinked and momentary controls and the input settings). MIDI out and a part's Sound are
+//! written from the part. Other unported sections are written as the C++ writes them empty or at their defaults.
 
 use super::{AssignmentKind, Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
 use super::{CURVE_KINDS, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
@@ -86,6 +85,8 @@ pub use import::{Imported, PartEntry, PerformanceContents, SceneEntry};
 pub(super) struct State {
     /// Where each node's instance opened from (loaded_): what another Performance may take over.
     loaded: BTreeMap<u32, load::Loaded>,
+    /// engine.timing's last Performance open (session.h:844).
+    pub(in crate::session) last_open: super::timing::Open,
     /// The last Performance's nodes ringing out (leaving_), in the graph beside this one's.
     pub(in crate::session) leaving: std::collections::BTreeSet<u32>,
     /// Nodes edited in their plugin's own editor since they opened (edited_).
@@ -124,9 +125,6 @@ pub(super) struct State {
     digests: BTreeMap<String, Digest>,
     /// Keep the tempo playing when switching Performances (keepTempo_, issue #471).
     pub(in crate::session) keep_tempo: bool,
-    /// engine.timing's open: the last Performance opened (lastOpen_), and the one being read (read's stats).
-    pub(in crate::session) last_open: super::workers::OpenTiming,
-    pub(in crate::session) reading: super::workers::OpenTiming,
 }
 
 /// The keep-tempo setting the last engine saved (issue #471), beside the other persistent settings: an integer read as
@@ -1247,12 +1245,6 @@ fn chain_splits_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<(String, 
 
 /// A part's entry (writeDocument's), its chain by node key.
 fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
-    let f = &p.from;
-    let from = if f.sound.is_empty() {
-        "null".to_owned()
-    } else {
-        format!(r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#, quote(&f.sound)?, quote(&f.revision)?, quote(&f.name)?, f.modified)
-    };
     let (chain_text, splits_text) = chain_splits_text(p, keys)?;
     let mut sends = Vec::new();
     for s in &p.sends {
@@ -1276,8 +1268,30 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
             name(&super::DEVICE_MATCHES, r.matching)
         ));
     }
+    let mut midi_devices = Vec::new();
+    for r in &p.midi_out.devices {
+        let name = |names: &[&'static str], n: usize| names.get(n).copied().unwrap_or_default();
+        midi_devices.push(format!(
+            r#"{{"kind":"{}","port":{},"pattern":{},"match":"{}"}}"#,
+            name(&super::DEVICE_RULE_KINDS, r.kind),
+            r.port,
+            quote(&r.pattern)?,
+            name(&super::DEVICE_MATCHES, r.matching)
+        ));
+    }
+    let from = if p.from.sound.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(
+            r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#,
+            quote(&p.from.sound)?,
+            quote(&p.from.revision)?,
+            quote(&p.from.name)?,
+            p.from.modified
+        )
+    };
     Ok(format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":{}}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":{}}}"#,
         p.id,
         quote(&p.name)?,
         i.port,
@@ -1296,6 +1310,8 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         p.solo,
         p.bus,
         join(&sends),
+        join(&midi_devices),
+        p.midi_out.channel,
         p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text),
         from
     ))

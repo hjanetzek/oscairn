@@ -160,7 +160,6 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
 fn timing_json(t: &crate::session::EngineTiming) -> String {
     use oscairn_engine_core::timing::{Histogram, Snapshot, BUCKETS, WARMUP_BLOCKS};
     let encode = super::encode;
-    let o = &t.open;
     let histogram = |h: &Histogram| {
         let b: Vec<String> = h.counts.iter().map(u64::to_string).collect();
         format!(
@@ -233,14 +232,9 @@ fn timing_json(t: &crate::session::EngineTiming) -> String {
             )
         })
         .collect();
-    format!(
-        r#"{{"warmupBlocks":{WARMUP_BLOCKS},"bucketBounds":[{}],"callback":{},"lateness":{},"workers":[{}],"instances":[{}],"cores":{},"open":{{"name":{},"reused":{},"loaded":{},"kept":{},"total":{},"read":{},"load":{},"restore":{},"reset":{},"save":{},"beside":{},"publish":{},"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
-        bounds.join(","),
-        snapshot(&t.callback),
-        snapshot(&t.lateness),
-        workers.join(","),
-        instances.join(","),
-        quote(&t.cores),
+    let o = &t.open;
+    let open = format!(
+        r#"{{"name":{},"reused":{},"loaded":{},"kept":{},"total":{},"read":{},"load":{},"restore":{},"reset":{},"save":{},"beside":{},"publish":{},"callbackMax":{{"read":{},"publish":{},"after":{}}}}}"#,
         quote(&o.name),
         o.reused,
         o.loaded,
@@ -252,6 +246,19 @@ fn timing_json(t: &crate::session::EngineTiming) -> String {
         encode(o.reset),
         encode(o.save),
         encode(o.beside),
-        encode(o.publish)
+        encode(o.publish),
+        encode(o.callback_max.read),
+        encode(o.callback_max.publish),
+        encode(o.callback_max.after)
+    );
+    format!(
+        r#"{{"warmupBlocks":{WARMUP_BLOCKS},"bucketBounds":[{}],"callback":{},"lateness":{},"workers":[{}],"instances":[{}],"cores":{},"open":{}}}"#,
+        bounds.join(","),
+        snapshot(&t.callback),
+        snapshot(&t.lateness),
+        workers.join(","),
+        instances.join(","),
+        quote(&t.cores),
+        open
     )
 }
