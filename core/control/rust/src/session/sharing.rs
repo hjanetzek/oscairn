@@ -142,7 +142,13 @@ impl Session {
             .host
             .prepare_sound(if name.is_empty() { &plugin_name } else { name }, &patch, "", "", "", "", "")
             .map_err(|f| f.message)?;
-        let context = SharedSoundContext::new(engine, channel, bus, Some(sound), false)?;
+        let context = match SharedSoundContext::new(engine.clone(), channel, bus, Some(sound), false) {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = engine.host.discard_sound(sound, false); // session.cpp:197
+                return Err(error);
+            }
+        };
         let id = self.graph.add_host(Arc::new(Host::Context(context)))?;
         self.nodes.insert(id, name.to_owned());
         self.observe(id);
@@ -165,5 +171,36 @@ impl Session {
     pub(crate) fn shared_info(&self, node: u32) -> Option<(u32, u16, u32)> {
         let context = self.graph.node(node)?.host.context()?;
         Some((self.effect_source(node), context.channel, context.bus))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+
+    #[test]
+    fn failed_share_discards_its_prepared_sound() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let source = session.add_instance("source", &path, "")?;
+        let host = session.graph.node(source).ok_or("source node")?.host.clone();
+        let sound = host.prepare_sound("fill", &[], "", "", "", "", "").map_err(|f| f.message)?;
+        let mut refused = false;
+        for _ in 0..1024 {
+            if !host.select_sound(sound, -1).map_err(|f| f.message)? {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "the plugin's selection queue was filled");
+        let before = host.sound_contexts().len();
+        assert!(session.share_instrument("shared", source).is_err(), "selection is full");
+        assert_eq!(host.sound_contexts().len(), before, "the prepared sound was discarded");
+        Ok(())
     }
 }
