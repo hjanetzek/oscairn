@@ -821,7 +821,7 @@ impl Session {
     }
 
     /// `Session::launchApp`.
-    pub fn launch_app(&mut self, app: AppMemory, _drop_next: bool) -> Result<AppLaunch, String> {
+    pub fn launch_app(&mut self, app: AppMemory, drop_next: bool) -> Result<AppLaunch, String> {
         if app.app.is_empty() {
             return Err("an app launch names the app".into());
         }
@@ -840,36 +840,56 @@ impl Session {
         let b = self.budget.budget;
         let reserved = self.reserved_memory(true);
         let committed = self.committed_memory();
-        let fits = reserved.saturating_add(app.reserve).saturating_add(committed.max(b.floor)).saturating_add(b.margin) <= b.device;
-        if !fits {
-            let held = reserved.saturating_add(committed.max(b.floor)).saturating_add(b.margin);
-            let free = b.device.saturating_sub(held);
-            let short = app.reserve.saturating_sub(free);
-            let mut closable = self.evictable();
-            closable.sort_by_key(|a| a.reserve);
-            let mut names = String::new();
-            for a in &closable {
-                if a.reserve >= short {
-                    if !names.is_empty() {
-                        names.push_str(" or ");
-                    }
-                    names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
+        let fits = |committed: u64| reserved.saturating_add(app.reserve).saturating_add(committed.max(b.floor)).saturating_add(b.margin) <= b.device;
+        if !fits(committed) {
+            let next = if self.performance.prepared.is_some() && !self.performance.prepared_opportunistic {
+                self.performance.prepared.as_ref().map_or(0, |p| p.estimated_memory)
+            } else {
+                0
+            };
+            if next != 0 && fits(committed.saturating_sub(next)) {
+                if !drop_next {
+                    return Ok(AppLaunch {
+                        admitted: false,
+                        offer_next: true,
+                        reason: format!(
+                            "needs {} MiB; letting the next entry, prepared ahead, go would make room (it then loads when you go to it)",
+                            app.reserve >> 20
+                        ),
+                    });
                 }
-            }
-            if names.is_empty() {
+                self.performance.prepared = None;
+                self.performance.prepared_opportunistic = false;
+            } else {
+                let held = reserved.saturating_add(committed.max(b.floor)).saturating_add(b.margin);
+                let free = b.device.saturating_sub(held);
+                let short = app.reserve.saturating_sub(free);
+                let mut closable = self.evictable();
+                closable.sort_by_key(|a| a.reserve);
+                let mut names = String::new();
                 for a in &closable {
-                    if !names.is_empty() {
-                        names.push_str(" and ");
+                    if a.reserve >= short {
+                        if !names.is_empty() {
+                            names.push_str(" or ");
+                        }
+                        names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
                     }
-                    names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
                 }
+                if names.is_empty() {
+                    for a in &closable {
+                        if !names.is_empty() {
+                            names.push_str(" and ");
+                        }
+                        names.push_str(&format!("{} ({})", a.app, a.reserve >> 20));
+                    }
+                }
+                let suffix = if names.is_empty() { String::new() } else { format!("; close {names}") };
+                return Ok(AppLaunch {
+                    admitted: false,
+                    offer_next: false,
+                    reason: format!("needs {} MiB, {} free for apps{suffix}", app.reserve >> 20, free >> 20),
+                });
             }
-            let suffix = if names.is_empty() { String::new() } else { format!("; close {names}") };
-            return Ok(AppLaunch {
-                admitted: false,
-                offer_next: false,
-                reason: format!("needs {} MiB, {} free for apps{suffix}", app.reserve >> 20, free >> 20),
-            });
         }
         let mut entry = app;
         self.budget.use_clock = self.budget.use_clock.saturating_add(1);
@@ -2076,6 +2096,34 @@ mod tests {
         assert_eq!(after.memory, 32 * MIB);
         assert_eq!(after.declared, 200);
         let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn launch_app_offers_and_drops_prepared_next() -> Result<(), String> {
+        let mut s = test_session()?;
+        let dir = std::env::temp_dir().join(format!("oscairn-budget-prepared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let doc = r#"{"format":"oscairn.performance","version":13,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
+        let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
+        let bank = format!("[{}]", vec![pad; 16].join(","));
+        let banks = format!("[{}]", vec![bank; 8].join(","));
+        let doc = doc.replace("\"banks\":[[],[],[],[],[],[],[],[]]", &format!("\"banks\":{banks}"));
+        fs::write(dir.join("performance.json"), doc).map_err(|e| e.to_string())?;
+        s.prepare_performance(&dir.to_string_lossy())?;
+        s.performance.prepared.as_mut().ok_or("no prepared entry")?.estimated_memory = 512 * MIB;
+        s.performance.prepared_opportunistic = false;
+        s.set_budget(Budget { cpu: 0.8, device: 1024 * MIB, system: 256 * MIB, floor: 256 * MIB, margin: 128 * MIB, ..Budget::default() })?;
+        let app = AppMemory { app: "editor".into(), reserve: 256 * MIB, ..AppMemory::default() };
+        let offered = s.launch_app(app.clone(), false)?;
+        assert!(!offered.admitted && offered.offer_next, "{offered:?}");
+        assert_eq!(offered.reason, "needs 256 MiB; letting the next entry, prepared ahead, go would make room (it then loads when you go to it)");
+        assert!(s.performance.prepared.is_some());
+        let dropped = s.launch_app(app, true)?;
+        assert!(dropped.admitted && !dropped.offer_next, "{dropped:?}");
+        assert!(s.performance.prepared.is_none());
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
