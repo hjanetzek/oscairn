@@ -666,6 +666,23 @@ its `FAIL:` lines under the layout file's name and JSON path, as it does now. Th
 components are), lives in `ui/` beside the runtime that shares its loader, allow list and limits, and is built
 into the device image only if the device installs packages itself.
 
+### The item picker element
+
+Added 2026-12-19 by [RFC 0052](0052-models-as-library-items.md#the-hosts-model-picker) (#775): a vocabulary
+element bound to an item type, not a parameter, that the host draws as one focus stop and opens as the Library's
+pick view for that type, the plugin's built-in model first.
+
+```json
+{ "element": "item-picker", "id": "voicing", "type": "org.oscairn.organ.voicing", "label": "Voicing",
+  "maxVersion": 1 }
+```
+
+It takes a required `id` (unique among the plugin's pickers, so one plugin may have several of one type), `type`,
+optional `maxVersion` and `filter` (`{field, param}`: models shown only for the modes they fit), and the fields
+every element takes; no `parameter` and no `fallback`. The layout check refuses a `type` the plugin's own package
+does not declare in a required `library` part, and a picker `id` used twice; the rest of its rules, the plugin's
+`oscairn.item-choice` callbacks and the control requests are RFC 0052's.
+
 ### Upstreaming a widget
 
 A widget that several plugins want becomes vocabulary:
