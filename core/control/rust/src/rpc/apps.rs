@@ -2,7 +2,7 @@
 //! App relay, app lifecycle, and engine lifetime/timing JSON-RPC handlers (`apps.*`,
 //! `engine.{attach,release,timing}`), matching `core/control/src/json_rpc.cpp`.
 
-use super::{array, boolean, fields, integer, invalid, string, Failure, JsonRpc, Result, PERMISSION_NAMES};
+use super::{array, boolean, encode, fields, integer, invalid, string, Failure, JsonRpc, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
 use crate::session::Session;
 
@@ -123,15 +123,32 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
         }
         "engine.timing" => {
             fields(p, &["reset"])?;
-            let _reset = p.member("reset").is_some() && boolean(p.member("reset"))?;
-            // shortcut: Rust Session does not yet track audio callback/lateness histograms, worker
-            // snapshots, resident instances, or open-phase timings; return the exact C++ JSON schema
-            // with BlockTiming::warmupBlocks (512), 14-bucket power-of-two bounds, and zeroed counters.
+            let reset = p.member("reset").is_some() && boolean(p.member("reset"))?;
+            let histogram = |h: &crate::session::timing::Histogram| {
+                let buckets = h.counts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+                format!(
+                    r#"{{"count":{},"max":{},"maxAt":{},"maxCpu":{},"buckets":[{}]}}"#,
+                    h.count(),
+                    encode(h.max_ns as f64 / 1e3),
+                    encode(h.max_at as f64 / 1e9),
+                    encode(h.max_cpu_ns as f64 / 1e3),
+                    buckets
+                )
+            };
+            let snapshot = |s: &crate::session::timing::Snapshot| {
+                format!(
+                    r#"{{"seconds":{},"steady":{},"startup":{}}}"#,
+                    encode(s.seconds),
+                    histogram(&s.steady),
+                    histogram(&s.startup)
+                )
+            };
+            let (callback, lateness) = session.engine_timing(reset);
             let cores = std::env::var("OSCAIRN_AUDIO_THREAD_CORES").unwrap_or_default();
-            let empty_hist = r#"{"count":0,"max":0,"maxAt":0,"maxCpu":0,"buckets":[0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#;
-            let empty_snap = format!(r#"{{"seconds":0,"steady":{empty_hist},"startup":{empty_hist}}}"#);
             Ok(format!(
-                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{empty_snap},"lateness":{empty_snap},"workers":[],"instances":[],"cores":{},"open":{{"name":"","reused":0,"loaded":0,"kept":0,"total":0,"read":0,"load":0,"restore":0,"reset":0,"save":0,"beside":0,"publish":0,"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
+                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{},"lateness":{},"workers":[],"instances":[],"cores":{},"open":{{"name":"","reused":0,"loaded":0,"kept":0,"total":0,"read":0,"load":0,"restore":0,"reset":0,"save":0,"beside":0,"publish":0,"callbackMax":{{"read":0,"publish":0,"after":0}}}}}}"#,
+                snapshot(&callback),
+                snapshot(&lateness),
                 quote(&cores)
             ))
         }

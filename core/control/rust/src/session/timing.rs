@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `core/plugin-host/include/oscairn/timing.h`: lock-free histograms and block windows.
+//! The audio thread is the only writer; control-thread reads and resets use atomics.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use std::time::Instant;
+
+pub const WARMUP_BLOCKS: u32 = 512; // timing.h:55-57
+pub const BUCKETS: usize = 14; // timing.h:22
+
+#[derive(Clone, Default)]
+pub struct Histogram {
+    pub counts: [u64; BUCKETS],
+    pub max_ns: i64,
+    pub max_at: i64,
+    pub max_cpu_ns: i64,
+}
+
+impl Histogram {
+    pub fn count(&self) -> u64 {
+        self.counts.iter().sum()
+    }
+
+    fn bucket(ns: i64) -> usize {
+        let value = if ns <= 0 { 0 } else { (ns as u64) / 16_000 };
+        let width = if value == 0 { 0 } else { u64::BITS - value.leading_zeros() };
+        (width as usize).min(BUCKETS - 1)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub steady: Histogram,
+    pub startup: Histogram,
+    pub seconds: f64,
+}
+
+struct Live {
+    counts: [AtomicU64; BUCKETS],
+    max_ns: AtomicI64,
+    max_at: AtomicI64,
+    max_cpu_ns: AtomicI64,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            max_ns: AtomicI64::new(0),
+            max_at: AtomicI64::new(0),
+            max_cpu_ns: AtomicI64::new(0),
+        }
+    }
+
+    fn add(&self, ns: i64, at: i64, cpu_ns: i64) {
+        let at_bucket = Histogram::bucket(ns);
+        let count = self.counts[at_bucket].load(Relaxed);
+        self.counts[at_bucket].store(count + 1, Relaxed);
+        if ns > self.max_ns.load(Relaxed) {
+            self.max_ns.store(ns, Relaxed);
+            self.max_at.store(at, Relaxed);
+            self.max_cpu_ns.store(cpu_ns, Relaxed);
+        }
+    }
+
+    fn clear(&self) {
+        for count in &self.counts {
+            count.store(0, Relaxed);
+        }
+        self.max_ns.store(0, Relaxed);
+        self.max_at.store(0, Relaxed);
+        self.max_cpu_ns.store(0, Relaxed);
+    }
+
+    fn read(&self) -> Histogram {
+        Histogram {
+            counts: self.counts.each_ref().map(|count| count.load(Relaxed)),
+            max_ns: self.max_ns.load(Relaxed),
+            max_at: self.max_at.load(Relaxed),
+            max_cpu_ns: self.max_cpu_ns.load(Relaxed),
+        }
+    }
+}
+
+pub struct BlockTiming {
+    steady: Live,
+    startup: Live,
+    resets: AtomicU32,
+    reset_done: AtomicU32,
+    warmups: AtomicU32,
+    last: AtomicI64,
+    warmup_seen: AtomicU32,
+    warmup_left: AtomicU32,
+    origin: AtomicI64,
+    started: AtomicBool,
+}
+
+impl Default for BlockTiming {
+    fn default() -> Self {
+        Self {
+            steady: Live::new(),
+            startup: Live::new(),
+            resets: AtomicU32::new(0),
+            reset_done: AtomicU32::new(0),
+            warmups: AtomicU32::new(0),
+            last: AtomicI64::new(0),
+            warmup_seen: AtomicU32::new(0),
+            warmup_left: AtomicU32::new(WARMUP_BLOCKS),
+            origin: AtomicI64::new(0),
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl BlockTiming {
+    pub fn record(&self, ns: i64, at: i64, cpu_ns: i64) {
+        let resets = self.resets.load(Acquire);
+        if resets != self.reset_done.load(Relaxed) {
+            self.steady.clear();
+            self.startup.clear();
+            self.origin.store(at, Relaxed);
+            self.started.store(true, Relaxed);
+            self.reset_done.store(resets, Release);
+        }
+        let warmups = self.warmups.load(Relaxed);
+        if warmups != self.warmup_seen.load(Relaxed) {
+            self.warmup_seen.store(warmups, Relaxed);
+            self.warmup_left.store(WARMUP_BLOCKS, Relaxed);
+        }
+        if !self.started.load(Relaxed) {
+            self.origin.store(at, Relaxed);
+            self.started.store(true, Relaxed);
+        }
+        let origin = self.origin.load(Relaxed);
+        let left = self.warmup_left.load(Relaxed);
+        if left != 0 {
+            self.warmup_left.store(left - 1, Relaxed);
+            self.startup.add(ns, at - origin, cpu_ns);
+        } else {
+            self.steady.add(ns, at - origin, cpu_ns);
+        }
+        self.last.store(at - origin, Relaxed);
+    }
+
+    pub fn read(&self) -> Snapshot {
+        if self.resets.load(Acquire) != self.reset_done.load(Acquire) {
+            return Snapshot::default();
+        }
+        Snapshot {
+            steady: self.steady.read(),
+            startup: self.startup.read(),
+            seconds: self.last.load(Relaxed) as f64 / 1e9,
+        }
+    }
+
+    pub fn reset(&self) {
+        self.resets.fetch_add(1, Release);
+    }
+
+    pub fn warm_up(&self) {
+        self.warmups.fetch_add(1, Relaxed);
+    }
+}
+
+pub struct TimingShared {
+    pub callback: BlockTiming,
+    pub lateness: BlockTiming,
+    last_start: AtomicI64,
+    audio_started: AtomicBool,
+}
+
+impl Default for TimingShared {
+    fn default() -> Self {
+        Self {
+            callback: BlockTiming::default(),
+            lateness: BlockTiming::default(),
+            last_start: AtomicI64::new(0),
+            audio_started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TimingShared {
+    pub fn audio_started(&self) {
+        self.audio_started.store(true, Release);
+        self.callback.warm_up();
+        self.lateness.warm_up();
+    }
+
+    pub fn block_times(&self, start: i64, end: i64, period: i64) {
+        self.callback.record(end - start, start, 0);
+        if self.audio_started.swap(false, Acquire) {
+            self.last_start.store(0, Relaxed);
+        }
+        let previous = self.last_start.load(Relaxed);
+        if previous != 0 {
+            self.lateness.record(start - (previous + period), start, 0);
+        }
+        self.last_start.store(start, Relaxed);
+    }
+
+    pub fn read(&self, reset: bool) -> (Snapshot, Snapshot) {
+        let callback = self.callback.read();
+        let lateness = self.lateness.read();
+        if reset {
+            self.callback.reset();
+            self.lateness.reset();
+        }
+        (callback, lateness)
+    }
+}
+
+pub fn now() -> i64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    i64::try_from(START.elapsed().as_nanos()).unwrap_or(i64::MAX) + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_and_reset_match_the_cpp() {
+        assert_eq!(Histogram::bucket(-5), 0);
+        assert_eq!(Histogram::bucket(15_999), 0);
+        assert_eq!(Histogram::bucket(16_000), 1);
+        assert_eq!(Histogram::bucket(31_999), 1);
+        assert_eq!(Histogram::bucket(32_000), 2);
+        assert_eq!(Histogram::bucket(65_536_000), 13);
+        let timing = BlockTiming::default();
+        timing.record(300_000, 1_000, 0);
+        assert_eq!(timing.read().startup.count(), 1);
+        timing.reset();
+        assert_eq!(timing.read().startup.count(), 0);
+        timing.record(50_000, 2_000, 0);
+        assert_eq!(timing.read().startup.count(), 1);
+    }
+}

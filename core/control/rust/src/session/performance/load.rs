@@ -1214,7 +1214,7 @@ impl Session {
                     }
                     for candidate in candidates.into_iter().flatten() {
                         let at = candidate.to_string_lossy().into_owned();
-                        match next.add(&at, id) {
+                        match crate::local_socket::load_window(self, || next.add(&at, id)) {
                             Ok(n) => {
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
@@ -1955,7 +1955,8 @@ impl Session {
     fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
+        let snapshot = root.join("nodes").join(key).to_string_lossy().into_owned();
+        crate::local_socket::load_window(self, || super::pool::load(&h, &snapshot)).map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));

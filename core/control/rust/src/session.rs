@@ -28,6 +28,9 @@ mod controller_input;
 mod controls;
 mod export;
 mod hosts;
+mod meters;
+pub use meters::{PartMeter, WireMeter};
+pub mod timing;
 mod library;
 mod packages_install;
 pub use hosts::{
@@ -235,6 +238,7 @@ struct Shared {
     input_controls: AtomicBool,
     clock_ports: AtomicU64,
     ignored_sources: AtomicU64,
+    timing: timing::TimingShared,
 }
 
 fn all_notes_off(s: &Shared) {
@@ -435,6 +439,8 @@ pub struct Session {
     // Edits since the last commit (Session::staged_).
     staged: bool,
     wires: Vec<Wire>,
+    meters: BTreeMap<u32, Vec<f64>>,
+    wire_meters: BTreeMap<u32, Vec<f64>>,
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
@@ -617,6 +623,7 @@ impl Session {
         if !rate.is_finite() || rate <= 0.0 || frames == 0 {
             return Err("session needs a positive sample rate and block size".into());
         }
+        let _ = timing::now(); // initialize the monotonic origin before the audio thread starts
         let (graph, graph_audio) = Graph::new(rate, frames).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
             rate: AtomicF64::new(rate),
@@ -644,6 +651,7 @@ impl Session {
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
+            timing: timing::TimingShared::default(),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -672,6 +680,8 @@ impl Session {
             nodes: BTreeMap::new(),
             staged: false,
             wires: Vec::new(),
+            meters: BTreeMap::new(),
+            wire_meters: BTreeMap::new(),
             next_wire: 1,
             parts: Vec::new(),
             next_part: 1,
@@ -753,6 +763,10 @@ impl Session {
     pub fn take_audio(&mut self) -> Option<SessionAudio> {
         self.audio.take()
     }
+    pub(crate) fn engine_timing(&self, reset: bool) -> (timing::Snapshot, timing::Snapshot) {
+        self.shared.timing.read(reset)
+    }
+
 
     /// Whether a path is in the library's own storage (`Session::inLibrary`).
     // shortcut: no library yet, so every path is outside it; the library section (step 4.6) answers it.
@@ -1278,6 +1292,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        self.meter();
         self.measure();
         Ok(())
     }
@@ -1972,6 +1987,16 @@ impl SessionAudio {
     }
 
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
+        let start = timing::now();
+        let rate = self.shared.rate.load(Acquire);
+        let period = if rate > 0.0 { (frames as f64 / rate * 1e9) as i64 } else { 0 };
+        let ok = self.process_inner(outputs, frames);
+        let end = timing::now();
+        self.shared.timing.block_times(start, end, period);
+        ok
+    }
+
+    fn process_inner(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
         if frames == 0 || frames > self.max_frames || (outputs.len() as u32) < 2 || outputs.len() > 256 || outputs.iter().take(2).any(|o| o.is_null()) {
             let _ = self.graph.process(outputs, frames, None, &[], None); // refuses these too, silencing what it can
             return false;
