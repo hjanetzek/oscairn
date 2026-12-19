@@ -373,3 +373,56 @@ fn hostile_inputs_and_permissions() {
     let (code, msg) = err_code_msg(&call(&mut app, &mut session, "library.removeFolder", r#"{"folder":"/tmp"}"#));
     assert_eq!((code, msg.as_str()), (-32008, "library.removeFolder takes no file path from an app"));
 }
+
+fn write_model(home: &Path, folder: &str, id: &str, name: &str, version: u32, payload: &str) {
+    let dir = home.join("Models").join(format!("{folder}.omodel"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = format!(
+        r#"{{"format":"org.example.model","version":{version},"info":{{"id":"{id}","name":"{name}","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null}},"payload":"{payload}"}}"#
+    );
+    std::fs::write(dir.join("model.json"), doc).unwrap();
+}
+
+#[test]
+fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
+    let home = TempHome::new("assets-items");
+    let types = home.path.join("Types/org.example");
+    std::fs::create_dir_all(&types).unwrap();
+    std::fs::create_dir_all(home.path.join("Libraries/org.example")).unwrap();
+    std::fs::write(home.path.join("Libraries/org.example/library.json"), r#"{"id":"org.example","name":"Example"}"#).unwrap();
+    std::fs::write(
+        types.join("model.json"),
+        r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )
+    .unwrap();
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+    let known = call(&mut rpc, &mut session, "library.types", "{}");
+    assert!(array_field(known.member("result").unwrap(), "types").iter().any(|t| str_field(t, "id") == "org.example.model"), "{known:?}");
+    let empty = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
+    assert!(empty.member("result").is_some(), "{empty:?}");
+    assert!(array_field(empty.member("result").unwrap(), "items").is_empty(), "{empty:?}");
+
+    write_model(&home.path, "One", "same-id", "Alpha", 1, "one");
+    call(&mut rpc, &mut session, "library.rescan", "{}");
+    let one = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
+    let one_items = array_field(one.member("result").unwrap(), "items");
+    assert_eq!(one_items.len(), 1);
+    assert_eq!(one_items[0].member("version"), Some(&Value::Number("1".into())));
+    assert_ne!(str_field(&one_items[0], "sha256"), "claimed");
+
+    write_model(&home.path, "Two", "same-id", "Beta", 2, "two");
+    call(&mut rpc, &mut session, "library.rescan", "{}");
+    let two = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
+    let two_items = array_field(two.member("result").unwrap(), "items");
+    assert_eq!(two_items.len(), 2);
+    assert_eq!(str_field(&two_items[0], "id"), str_field(&two_items[1], "id"));
+    assert_ne!(str_field(&two_items[0], "sha256"), str_field(&two_items[1], "sha256"));
+    let filtered = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":1}"#);
+    let filtered_items = array_field(filtered.member("result").unwrap(), "items");
+    assert_eq!(filtered_items.len(), 1);
+    assert_eq!(filtered_items[0].member("version"), Some(&Value::Number("1".into())));
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"no.such.type"}"#)).0, -32602);
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":-1}"#)).0, -32602);
+    assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":1.5}"#)).0, -32602);
+}

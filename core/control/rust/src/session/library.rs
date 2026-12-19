@@ -48,6 +48,13 @@ pub struct LibraryQueryResult {
     pub hidden_tags: Vec<String>,
 }
 
+/// The result of `assets.items` (RFC 0052).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AssetItems {
+    pub items: Vec<library::LibraryItem>,
+    pub truncated: bool,
+}
+
 fn type_of<'a>(types: &'a [item_types::ItemType], kind: &str) -> Result<&'a item_types::ItemType, String> {
     item_types::item_type(types, kind).filter(|t| t.indexed()).ok_or_else(|| bad(format!("no item type {kind} in the library")))
 }
@@ -157,6 +164,45 @@ impl Session {
     /// `Session::libraryRescan`.
     pub fn library_rescan(&mut self) -> Result<u32, String> {
         Ok(self.library()?.rescan())
+    }
+
+    /// `Session::assetItems` (`assets.items`, RFC 0052).
+    pub fn asset_items(&mut self, type_id: &str, max_version: u32) -> Result<AssetItems, String> {
+        let t = {
+            let lib = self.library()?;
+            item_types::item_type(&lib.types, type_id).filter(|t| t.id == type_id).cloned().ok_or_else(|| "unknown item type".to_owned())?
+        };
+        if !t.indexed() {
+            return Ok(AssetItems::default());
+        }
+        let lib = self.library()?;
+        lib.collect();
+        const MAX_ITEMS: usize = 1024; // RFC 0052's OSCAIRN_ITEMS_MAX
+        let mut items: Vec<library::LibraryItem> = lib
+            .all_items()
+            .iter()
+            .filter(|item| {
+                item.kind == t.kind()
+                    && (max_version == 0 || item.version <= max_version)
+                    && !item.id.is_empty()
+                    && item.id.len() <= 64
+                    && item.name.len() <= 256
+                    && !item.name.bytes().any(|c| c < 32 || c == 127)
+                    && item.hash.len() == 64
+                    && item.hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                    && item.library.len() <= 64
+                    && !item.path.is_empty()
+            })
+            .filter_map(|item| {
+                let mut item = item.clone();
+                item.path = Path::new(&item.path).join(&t.document).to_string_lossy().into_owned();
+                (item.path.len() <= 1024).then_some(item)
+            })
+            .collect();
+        items.sort_by(|a, b| (&a.name, &a.id, &a.hash, &a.library, &a.path).cmp(&(&b.name, &b.id, &b.hash, &b.library, &b.path)));
+        let truncated = items.len() > MAX_ITEMS;
+        items.truncate(MAX_ITEMS);
+        Ok(AssetItems { items, truncated })
     }
 
     /// `Session::libraryQuery`.

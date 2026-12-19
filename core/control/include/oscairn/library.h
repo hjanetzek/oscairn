@@ -39,6 +39,8 @@ namespace oscairn
         Control::LibraryResult query(const Control::LibraryQuery&) const;
         const Control::LibraryItem* find(const std::string& id) const;
         const std::vector<Control::LibraryItem>& items() const { return items_; }
+        // Every indexed item, including copies that library.query lists once by ID (RFC 0052).
+        const std::vector<Control::LibraryItem>& allItems() const { return allItems_; }
         void setFavorite(const std::string& id, bool favorite);
         void used(const std::string& id); // most recent first; at most 50 kept
         void setTag(const std::string& tag, bool hidden, const std::string& color);
@@ -64,6 +66,7 @@ namespace oscairn
         std::filesystem::path home_, libraries_, cache_;
         std::vector<Control::InstalledLibrary> installed_;
         std::vector<Control::LibraryItem> items_;
+        std::vector<Control::LibraryItem> allItems_;
         std::vector<std::string> favorites_, recent_, hiddenTags_, folders_;
         std::map<std::string, std::string> tagColors_;
         struct Index; // RFC 0023 step 5: the SQLite cache of what was read
@@ -103,6 +106,9 @@ namespace oscairn
     std::string contentHash(std::string_view documentWithoutInfo, const std::filesystem::path& nodes);
     // The file's as if its document were text, info block and all (an item compared as another writer would write it).
     std::string contentHashOf(const std::string& text, const std::filesystem::path& file);
+    // RFC 0052's managed-item hash: the document without its info, then every other file in the
+    // item's folder by path and its own SHA-256, in path order.
+    std::string managedContentHash(const std::filesystem::path& file);
     // The info block of an item's document (format names which, and the type reading that format
     // the document version it takes, RFC 0023); throws on a bad one.
     Control::PerformanceInfo readInfo(const std::filesystem::path& file, const std::string& format);

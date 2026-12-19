@@ -748,6 +748,7 @@ struct StagedLibrary {
     root: PathBuf,
     files: BTreeMap<String, String>,
     types: Vec<ItemType>,
+    type_manifests: BTreeMap<String, Vec<u8>>,
 }
 
 struct StagedAsset {
@@ -793,6 +794,7 @@ struct StagedParts {
 
 fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files: &[(String, String)], known_types: &[ItemType]) -> Result<StagedLibrary, String> {
     let mut declared = Vec::new();
+    let mut declared_manifests = BTreeMap::new();
     for (path, _sha) in listing_files {
         let Some(rest) = path.strip_prefix("Types/") else { continue };
         let Some((owner, tail)) = rest.split_once('/') else {
@@ -811,7 +813,9 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
                 return Err(pkg_bad(format!("the item type {} is another package's here, or takes another type's folder ({})", t.id, known.id)));
             }
         }
+        let id = t.id.clone();
         declared.push(t);
+        declared_manifests.insert(id, bytes);
     }
     let mut all_types: Vec<ItemType> = known_types.to_vec();
     all_types.extend(declared.iter().cloned());
@@ -887,12 +891,12 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
             }
         }
     }
-    Ok(StagedLibrary { part_idx: 0, root: root.to_path_buf(), files, types: declared })
+    Ok(StagedLibrary { part_idx: 0, root: root.to_path_buf(), files, types: declared, type_manifests: declared_manifests })
 }
 
 fn stage_parts(p: &Package4, into: &Path, this_platform_only: bool) -> Result<StagedParts, String> {
     let mut out = StagedParts::default();
-    let known_types = item_types::built_in();
+    let known_types = open_library().map(|l| l.types).map_err(pkg_bad)?;
     let licenses = p
         .manifest
         .parts
@@ -1967,8 +1971,12 @@ impl Session {
     ) -> Result<Installed, String> {
         let mut lib = open_library()?;
         let mut out = Installed::default();
-        let mut all_types = item_types::built_in();
-        all_types.extend(unit.types.iter().cloned());
+        for t in &unit.types {
+            if let Some(manifest) = unit.type_manifests.get(&t.id) {
+                lib.install_type(t.clone(), manifest)?;
+            }
+        }
+        let all_types = lib.types.clone();
         let mut items: Vec<&Item> = Vec::new();
         for id in chosen {
             if !part.items.iter().any(|i| &i.id == id) {
@@ -2053,6 +2061,20 @@ impl Session {
                     }
                 }
                 write_atomically(&root.join("library.json"), &manifest_json_v3_for_library(p4, part, &unit.files))?;
+                let library_names: BTreeMap<String, String> = lib.installed().into_iter().map(|l| (l.id, l.name)).collect();
+                for i in &items {
+                    for x in lib.items() {
+                        if x.id == i.id && !x.library.is_empty() && x.library != part.id {
+                            let other = library_names
+                                .get(&x.library)
+                                .filter(|name| !name.is_empty() && **name != x.library)
+                                .map(|name| format!("{name} ({})", x.library))
+                                .unwrap_or_else(|| x.library.clone());
+                            out.notes.push(format!("{} (ID {}) is also in the library {}; the newest, {} ({}), is the one used", i.name, i.id, other, part.name, part.id));
+                            break;
+                        }
+                    }
+                }
                 Ok(())
             })();
             if let Err(e) = step {
@@ -2627,6 +2649,7 @@ impl Session {
             inject_fault("record")?;
             Ok(())
         })();
+        self.library = None; // package installs can declare types; reopen the cached library next time
 
         if let Err(err) = apply {
             for f in undo_files.into_iter().rev() {

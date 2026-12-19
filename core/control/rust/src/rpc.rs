@@ -269,6 +269,7 @@ const GRANTS: &[(&str, u32)] = &[
     ("assets.libraries", LIBRARY),
     ("assets.uninstall", LIBRARY),
     ("assets.collect", LIBRARY),
+    ("assets.items", LIBRARY),
     ("record.start", LIBRARY),
     ("record.stop", LIBRARY),
     ("record.retro", LIBRARY),
@@ -1084,7 +1085,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" => {
             versions::dispatch(session, method, p)
         }
-        "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" => assets::dispatch(session, method, p),
+        "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" | "assets.items" => assets::dispatch(session, method, p),
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
             repositories::mutate(session, method, p)

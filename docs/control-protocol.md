@@ -956,6 +956,9 @@ Sound assets are files that sounds use without copying them into a Performance
 | `assets.libraries` | none | `libraries: [{id, name, path, files}]` |
 | `assets.uninstall` | `library`: an asset library installed from an [asset package](library-archive.md#asset-packages) | `{"accepted":true}`; refused while anything uses it, naming what |
 | `assets.collect` | optional `remove` (default `false`: only say) | `libraries` (IDs), `files`, `bytes`: the asset libraries a plugin package brought that nothing uses now, and the stored files no library links, removed when `remove` |
+| `assets.items` | `type`: an item type's ID; optional `maxVersion` (`0` or absent: any) | `items: [{type, id, name, sha256, library, path, version}]`, and `truncated`: managed items of that type, ordered by name, id, sha256 and library bytewise, at most 1024; `truncated` says more matched. `path` is the item document's absolute path. An unknown or malformed type is `-32602` |
+
+`assets.items` uses the library index's computed content hash, not the document's claimed `info.hash`, and keeps its document `version`. Items with the same ID remain separate entries. The request needs the `library` permission, like the other `assets.*` requests.
 
 What uses an asset library, for `assets.uninstall` and `assets.collect`, is reckoned from
 explicit roots ([removal](library-archive.md#asset-packages)): library items, the open
