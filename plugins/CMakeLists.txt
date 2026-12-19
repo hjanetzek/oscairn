@@ -27,6 +27,21 @@ oscairn_add_plugin(oscairn_lfo oscairn-lfo lfo/lfo.cpp)
 target_compile_options(oscairn_lfo PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
 # Split and Join, the nodes at either end of a part's left/right, mid/side and band lanes.
 oscairn_add_plugin(oscairn_splitters oscairn-splitters splitters/splitters.cpp)
+# GCC 13.3 miscompiles lround inside a conditional array's subscript at -O2.
+# Build the production source at that level for the focused Join text test.
+add_library(oscairn_splitters_o2 MODULE splitters/splitters.cpp)
+target_link_libraries(oscairn_splitters_o2 PRIVATE oscairn_clap_headers)
+target_compile_options(oscairn_splitters_o2 PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>")
+set_target_properties(oscairn_splitters_o2 PROPERTIES
+    PREFIX "" SUFFIX ".clap" OUTPUT_NAME "oscairn-splitters-o2"
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gcc-round-test"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gcc-round-test")
+add_executable(oscairn-splitters-value-text-test splitters/value_text_test.cpp)
+target_link_libraries(oscairn-splitters-value-text-test PRIVATE oscairn_clap_headers ${CMAKE_DL_LIBS})
+target_compile_options(oscairn-splitters-value-text-test PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
+add_dependencies(oscairn-splitters-value-text-test oscairn_splitters_o2)
+add_test(NAME splitters-value-text COMMAND oscairn-splitters-value-text-test $<TARGET_FILE:oscairn_splitters_o2>)
 
 oscairn_add_plugin(oscairn_transpose oscairn-transpose midi-effects/midi_effect.cpp)
 oscairn_add_plugin(oscairn_midi_delay oscairn-midi-delay midi-effects/midi_effect.cpp)
