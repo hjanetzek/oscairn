@@ -184,7 +184,6 @@ mod tests {
     #[test]
     fn failed_share_discards_its_prepared_sound() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
@@ -208,7 +207,6 @@ mod tests {
     #[test]
     fn lead_marks_the_graph_staged_before_a_later_failure() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
@@ -226,7 +224,6 @@ mod tests {
     #[test]
     fn shared_node_snapshots_use_its_values() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
@@ -262,7 +259,6 @@ mod tests {
     #[test]
     fn shared_snapshot_refusals_and_bus_match_the_cpp() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
@@ -305,7 +301,6 @@ mod tests {
     #[test]
     fn parameter_queue_drains_even_when_emit_refuses() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
@@ -339,7 +334,6 @@ mod tests {
     #[test]
     fn later_without_a_sound_is_not_deferred() -> Result<(), String> {
         let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
-            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
