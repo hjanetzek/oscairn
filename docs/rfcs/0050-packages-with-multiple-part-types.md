@@ -686,6 +686,10 @@ release in which the build parts are unchanged, so a device fetches a few kiloby
 nothing else. A package's `release` moves without its plugin's version for this
 ([decision 1](#decided-by-the-owner-2026-12-06)).
 
+Since 2026-12-19 the voicings are to move from this `assets` part into `library` parts of items of the
+type `org.oscairn.organ.voicing`, which the organ lists by type ([RFC 0052](0052-models-as-library-items.md));
+the part roles above apply to them unchanged.
+
 ### Security and resource limits
 
 A device enforces these, refusing the package with a reason:
