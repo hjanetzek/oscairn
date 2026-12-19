@@ -625,6 +625,7 @@ impl Session {
                 solo: boolean(field(p, "solo")?)?,
                 sends: Vec::new(),
                 from: Default::default(),
+                midi_out: Default::default(),
                 key,
             });
         }
