@@ -1,6 +1,6 @@
 # RFC drivenbymoss (draft): Controllers with modes, through DrivenByMoss, in Rust
 
-Status: draft, 2026-12-17. Steps 1 and 2 under way; nothing upstream.
+Status: draft, 2026-12-17. Steps 1 and 2 done on branch `drivenbymoss` (2026-12-19); nothing upstream.
 
 This is the second version of this draft. The first one hosted the library through its C
 interface in the C++ Session. It was built and played on a Maschine Mk2 (pads, patterns, knobs;
@@ -21,7 +21,7 @@ The first controller is the Native Instruments Maschine Mk2: its pads, patterns 
 ## Progress
 
 - [ ] 1. The library as a crate of the Rust workspace, behind the cargo feature `drivenbymoss` (the dependency and the feature built and tested, the catalog read; the CMake option and the offline vendoring open)
-- [ ] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the library's two recorded Mk2 sessions replay as recorded, LEDs as the Java version's; the model reporter open)
+- [x] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the library's two recorded Mk2 sessions replay as recorded, LEDs as the Java version's; the reporter sends the Session's parts, master, transport, undo, drum pads and playing notes change-only, everything again after `refresh` or a Performance load, and a value a command set again after 300 ms). The cursor device, clip and launcher are reported with steps 4 and 5; the configuration folder comes with the wiring.
 - [ ] 3. Notes played into one part, in the Rust graph
 - [ ] 4. Maschine Mk2 pads, patterns and knobs on the Rust Session, checked on a simulated clock
 - [ ] 5. In the engine: MIDI in and out, ports bound by name, the in-process HID transport (after RFC 0049's switch and the engine shell's port)
