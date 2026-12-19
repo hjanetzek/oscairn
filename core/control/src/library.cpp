@@ -4,6 +4,7 @@
 #include "sheredom/json.h"
 #include "sqlite/sqlite3.h"
 #include "JsonInput.h"
+#include "dependencies.h"
 #include "oscairn/assets.h"
 #include "oscairn/item_types.h"
 #include "oscairn/setlist.h"
@@ -537,6 +538,7 @@ namespace oscairn
         const V version = detail::member(d, "version");
         if(!version || version->type != json_type_number || (type->version && std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size) != std::to_string(type->version)))
             throw std::runtime_error("unsupported version");
+        if(format=="oscairn.performance" || format=="oscairn.sound") detail::checkDocumentDependencies(d);
         const V info = detail::member(d, "info");
         if(!info || info->type != json_type_object) throw std::runtime_error("no info block");
         Control::PerformanceInfo out;

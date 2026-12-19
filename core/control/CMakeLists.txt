@@ -224,6 +224,7 @@ if(OSCAIRN_POSIX_HOST)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_invalid.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_missing_nodes.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_library.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/instrument_pool.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/key_harmony.txt")
     set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture> --fixture follower=$<TARGET_FILE:oscairn-follower-fixture>)
