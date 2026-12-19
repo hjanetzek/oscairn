@@ -25,6 +25,7 @@ a request may hold any byte but LF (the transports' framing).
                         before (no arguments: none): each list comma-separated or "-", REST's "x" for unsprung, JUMP 0 or 1
   ! control NAME KIND VALUE  a panel's control by identity (knob:1, wheel:1...) moved: KIND absolute, relative or
   < {"played":B}        switch; whether it played something
+  ! pressure            call Session::memoryPressure once; < {"released":B}
   ! asset-library ID FINGERPRINT NAME  a library in the data folder's sound asset store registry
                         (assets/libraries.tsv), as assets.register leaves one
   ! repeat N            the lines up to "! end", answers included, happen N times in a row; their

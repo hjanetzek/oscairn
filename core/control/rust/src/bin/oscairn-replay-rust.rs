@@ -337,6 +337,14 @@ impl Replay {
                 mark(format!("< {reply}").as_bytes());
                 self.answer(&reply);
             }
+            "pressure" => {
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let released = session.memory_pressure();
+                mark(text);
+                let reply = format!(r#"{{"released":{released}}}"#);
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
+            }
             "files" => {
                 // FOLDER's files (replay.cpp's files): each one's SHA-256, a JSON file's without its info block, and parsed.
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
