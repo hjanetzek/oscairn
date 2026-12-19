@@ -160,7 +160,7 @@ fn make_signed_pack(home: &Path, plugin_key: &Key, app_key: &Key, pkg_key: &Key)
     let src_lib = home.join("src-lib");
     write_file(
         &src_lib.join("Sounds/Lead/sound.json"),
-        br#"{"format":"oscairn.sound","version":1,"info":{"id":"s1","name":"Lead"}}"#,
+        br#"{"format":"oscairn.sound","version":9,"info":{"id":"s1","name":"Lead"},"dependencies":{"items":[]}}"#,
     )?;
 
     let b_digest = bundle_digest(&src_build.join("demo.clap")).map_err(|e| e.to_string())?;
@@ -575,7 +575,7 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let dep_lib = home.path.join("src-dep-lib");
     write_file(
         &dep_lib.join("Sounds/Base/sound.json"),
-        br#"{"format":"oscairn.sound","version":1,"info":{"id":"dep-s1","name":"Base"}}"#,
+        br#"{"format":"oscairn.sound","version":9,"info":{"id":"dep-s1","name":"Base"},"dependencies":{"items":[]}}"#,
     )?;
     let z = "a".repeat(64);
     let dep_manifest_json = format!(
@@ -611,12 +611,12 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     let req_lib = home.path.join("src-main-req");
     write_file(
         &req_lib.join("Sounds/Main/sound.json"),
-        br#"{"format":"oscairn.sound","version":1,"info":{"id":"main-s1","name":"Main"}}"#,
+        br#"{"format":"oscairn.sound","version":9,"info":{"id":"main-s1","name":"Main"},"dependencies":{"items":[]}}"#,
     )?;
     let opt_lib = home.path.join("src-main-opt");
     write_file(
         &opt_lib.join("Sounds/Extra/sound.json"),
-        br#"{"format":"oscairn.sound","version":1,"info":{"id":"opt-s1","name":"Extra"}}"#,
+        br#"{"format":"oscairn.sound","version":9,"info":{"id":"opt-s1","name":"Extra"},"dependencies":{"items":[]}}"#,
     )?;
 
     let b1_digest = bundle_digest(&build_v1.join("synth.clap")).map_err(|e| e.to_string())?;
@@ -768,7 +768,7 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
         z = "b".repeat(64),
     );
     let file_src = home.path.join("src-fileonly");
-    write_file(&file_src.join("Sounds/F/sound.json"), br#"{"format":"oscairn.sound","version":1,"info":{"id":"f-s1","name":"F"}}"#)?;
+    write_file(&file_src.join("Sounds/F/sound.json"), br#"{"format":"oscairn.sound","version":9,"info":{"id":"f-s1","name":"F"},"dependencies":{"items":[]}}"#)?;
     let file_olib = home.path.join("fileonly.olib");
     let _ = oscairn_package::write::write(
         &file_olib,

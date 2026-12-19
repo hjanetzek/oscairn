@@ -82,9 +82,9 @@ with tempfile.TemporaryDirectory(prefix='oscairn-apps-') as temporary:
         extra = []
         if examples:  # an optional library part, which packages.addPart adds later
             info = {'id': 'demo', 'name': 'Demo', 'description': '', 'tags': [], 'color': '', 'revision': 'demo', 'parent': '', 'hash': '', 'origin': None}
-            put(temp / 'src' / name / 'examples' / 'Sounds' / 'Demo' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': info}))
+            put(temp / 'src' / name / 'examples' / 'Sounds' / 'Demo' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 9, 'info': info, 'dependencies': {'items': []}}))
             info = {**info, 'id': 'init', 'name': 'Init', 'revision': 'init'}
-            put(temp / 'src' / name / 'init' / 'Sounds' / 'Init' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': info}))
+            put(temp / 'src' / name / 'init' / 'Sounds' / 'Init' / 'sound.json', json.dumps({'format': 'oscairn.sound', 'version': 9, 'info': info, 'dependencies': {'items': []}}))
             extra = ['--library', f'{package_id}.init', version, 'Init', temp / 'src' / name / 'init',  # required: the package stays while its app is gone
                      '--library', f'{package_id}.examples', version, 'Examples', temp / 'src' / name / 'examples', '--optional']
         run(tool, 'package', '--key', temp / f'{key}.key', '--id', package_id, '--name', 'Gig', '--release', version, '--license', 'MIT',
