@@ -655,6 +655,8 @@ impl Session {
                 let mut lanes = Vec::new();
                 for l in array(field(sp, "lanes")?, 16)? {
                     fields(l, &["chain", "zones", "level", "pan", "mute", "solo", "port"])?;
+                    let chain = parse_chain(field(l, "chain")?)?;
+                    let zones = zones_from(field(l, "zones")?)?;
                     let has_port = l.member("port").is_some();
                     if has_port != (kind == SplitKind::Ports) {
                         return Err(bad("a ports split's lanes, and only they, name a port"));
@@ -662,18 +664,12 @@ impl Session {
                     let port = if has_port { integer(field(l, "port")?, u32::MAX)? } else { 0 };
                     let level = number(field(l, "level")?)?;
                     let pan = number(field(l, "pan")?)?;
+                    let mute = boolean(field(l, "mute")?)?;
+                    let solo = boolean(field(l, "solo")?)?;
                     if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
                         return Err(bad("invalid lane level or pan"));
                     }
-                    lanes.push(Lane {
-                        chain: parse_chain(field(l, "chain")?)?,
-                        zones: zones_from(field(l, "zones")?)?,
-                        port,
-                        level,
-                        pan,
-                        mute: boolean(field(l, "mute")?)?,
-                        solo: boolean(field(l, "solo")?)?,
-                    });
+                    lanes.push(Lane { chain, zones, port, level, pan, mute, solo });
                 }
                 if kind == SplitKind::Ports {
                     if splitter == 0 {
