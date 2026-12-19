@@ -1468,10 +1468,21 @@ void Session::fadeOut(const std::set<NodeId>& nodes) {
     uint64_t heard=start+fadeFrames+2*uint64_t(maxFrames_);
     const auto began=std::chrono::steady_clock::now();
     bool shortened=false;
+    uint64_t last=start;
+    auto lastMoved=began;
+    // After the one-block ending, keep the existing 10 x to 13 x fadeSeconds crawling grace. If no new frame arrives
+    // in that further window, the callback is still stopped: do not hold the switch until the 13 x cap.
+    const double stoppedWait=3*fadeSeconds;
     for(uint64_t now;(now=framesProcessed_.load(std::memory_order_relaxed))<heard;std::this_thread::sleep_for(std::chrono::milliseconds(1))){
-        const double waited=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
+        const auto tick=std::chrono::steady_clock::now();
+        const double waited=std::chrono::duration<double>(tick-began).count();
         if(waited>=13*fadeSeconds)break;
-        if(!shortened && ((now==start && waited>=fadeSeconds) || waited>=10*fadeSeconds)){graph_.setLiveGain(releaseSlot,0);heard=framesProcessed_.load(std::memory_order_relaxed)+2*uint64_t(maxFrames_);shortened=true;}
+        if(now!=last){last=now;lastMoved=tick;}
+        if(!shortened && ((now==start && waited>=fadeSeconds) || waited>=10*fadeSeconds)){
+            graph_.setLiveGain(releaseSlot,0);
+            last=framesProcessed_.load(std::memory_order_relaxed);heard=last+2*uint64_t(maxFrames_);shortened=true;lastMoved=tick;
+        }
+        if(shortened && now==last && std::chrono::duration<double>(tick-lastMoved).count()>=stoppedWait)break;
     }
     graph_.setLiveGain(releaseSlot,0); // a no-op after the whole fade; else a one-block ramp, never a jump
 }
