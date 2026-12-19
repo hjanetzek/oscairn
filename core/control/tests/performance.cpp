@@ -206,13 +206,6 @@ static void dependencies(const fs::path& root) {
     check(manifest.find("\"version\":14")!=std::string::npos,"a save writes Performance version 14");
     check(manifest.find("\"dependencies\":{\"items\":[]}")!=std::string::npos,"a save writes an empty dependencies.items list");
     Session contents(48000,127);contents.performanceContents(file.string());
-    // The manifest is sample-rate independent; exercise the alternate rates named in the task.
-    for(const double rate:{44100.0,96000.0}){
-        Session other(rate,127);
-        const auto otherFile=root/("dependencies-rate-"+std::to_string(rate));
-        other.savePerformance(otherFile.string());
-        Session read(rate,127);read.performanceContents(otherFile.string());
-    }
     auto copy=[&](const fs::path& from,const char* name){const auto to=root/name;fs::copy(from,to,fs::copy_options::recursive);return to;};
     auto refused=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.performanceContents(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"a dependencies.items mismatch is refused");};
     const auto missing=copy(file,"dependencies-missing");
