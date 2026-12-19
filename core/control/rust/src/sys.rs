@@ -783,8 +783,11 @@ pub struct MemoryPressure {
 }
 
 impl MemoryPressure {
-    /// `Session::armPressure(true)`. `None` means no trigger could be armed.
-    pub fn arm(_on: bool) -> Option<Self> {
+    /// `Session::armPressure`: `None` means no trigger is armed.
+    pub fn arm(on: bool) -> Option<Self> {
+        if !on {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

@@ -437,7 +437,8 @@ impl Graph {
         let mut done = std::collections::BTreeSet::new();
         let mut failed = String::new();
         let mut follow = |host: &Arc<Host>| {
-            if !done.insert(Arc::as_ptr(host) as usize) {
+            let host = host.context().map_or_else(|| host.clone(), |c| c.engine.host.clone());
+            if !done.insert(Arc::as_ptr(&host) as usize) {
                 return;
             }
             if let Err(e) = host.reconfigure(rate, self.max_frames) {
@@ -1593,13 +1594,13 @@ unsafe extern "C" fn p_set_limits(c: *mut c_void, s: u32, limit: u32, contexts: 
 unsafe extern "C" fn p_sound(c: *mut c_void, s: u32, k: u32) -> u32 {
     step(c, s)
         .and_then(|st| st.contexts.get(k as usize))
-        .and_then(|cx| cx.host.context())
+        .and_then(|cx| cx.host.context_ref())
         .map_or(0, |context| context.sound())
 }
 unsafe extern "C" fn p_parameters(c: *mut c_void, s: u32, k: u32, emit: oscairn_emit, event_context: *mut c_void) {
     let (Some(st), Some(emit)) = (step(c, s), emit) else { return };
     let Some(cx) = st.contexts.get(k as usize) else { return };
-    let Some(context) = cx.host.context() else { return };
+    let Some(context) = cx.host.context_ref() else { return };
     context.take_parameters(|event| {
         // SAFETY: `event` is one of the context queue's events and `event_context` is the core's callback context.
         unsafe { emit(event_context, event as *const Event as *const oscairn_event) }

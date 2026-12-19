@@ -82,6 +82,14 @@ impl Host {
         }
     }
 
+    /// Borrowed form for the audio thread: no `Arc` clone or refcount operation.
+    pub fn context_ref(&self) -> Option<&SoundContext> {
+        match self {
+            Host::Context(c) => Some(c),
+            _ => None,
+        }
+    }
+
     /// Whether this host runs the plugin out-of-process in a worker (always `false` until `Host::Worker` lands).
     pub fn in_worker(&self) -> bool {
         false
