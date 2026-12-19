@@ -123,6 +123,10 @@ Where this RFC left a choice, the smaller reading was taken:
   waveform to its samples through its file; exports and installs follow those references
   ([library archive](../library-archive.md#samples-and-waveforms)). Not built: a build without
   the handlers (it would refuse the types), and library index entries for these items.
+- **Models** (2026-12-19): plugins' models (the organ's voicings, the rotary's models) are managed
+  items of types their packages declare, listed by type through `oscairn.assets`, named by Performances and
+  Sounds in `dependencies.items`, and carried by exports ([RFC 0052](0052-models-as-library-items.md)). The
+  rules above are unchanged.
 
 ## Problem
 
