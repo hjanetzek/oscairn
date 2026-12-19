@@ -90,3 +90,15 @@
 > {"jsonrpc":"2.0","id":33,"method":"performance.import","params":{"directory":"<data>/source"}}
 < {"jsonrpc":"2.0","id":33,"error":{"code":-32005,"message":"Performance: invalid split entry","data":null}}
 ! replace <data>/source/performance.json "chain":[{"split":0}],"zones":[],"level":-1 "chain":["node-1"],"zones":[],"level":0.5
+# Part mute is read before the level/pan range check.
+! replace <data>/shared-source/performance.json "level":1,"pan":0,"mute":false,"solo":false "level":-1,"pan":0,"mute":"yes","solo":false
+> {"jsonrpc":"2.0","id":34,"method":"performance.import","params":{"directory":"<data>/shared-source"}}
+< {"jsonrpc":"2.0","id":34,"error":{"code":-32005,"message":"Performance: expected boolean","data":null}}
+! replace <data>/shared-source/performance.json "level":-1,"pan":0,"mute":"yes","solo":false "level":1,"pan":0,"mute":false,"solo":false
+# Part mute is read before the Sound provenance.
+! replace <data>/shared-source/performance.json "from":null "from":1
+! replace <data>/shared-source/performance.json "level":1,"pan":0,"mute":false,"solo":false "level":1,"pan":0,"mute":"yes","solo":false
+> {"jsonrpc":"2.0","id":35,"method":"performance.import","params":{"directory":"<data>/shared-source"}}
+< {"jsonrpc":"2.0","id":35,"error":{"code":-32005,"message":"Performance: expected boolean","data":null}}
+! replace <data>/shared-source/performance.json "level":1,"pan":0,"mute":"yes","solo":false "level":1,"pan":0,"mute":false,"solo":false
+! replace <data>/shared-source/performance.json "from":1 "from":null
