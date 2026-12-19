@@ -1430,8 +1430,8 @@ mod tests {
             ]}
         }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
         check_item_dependencies(&document)?;
-        assert!(item_dependency("", "org.example.model:id", "0", false).unwrap().is_none());
-        assert!(item_dependency("", "sample:id", "0", true).unwrap().is_none());
+        assert!(item_dependency("", "org.example.model:id", "0", false)?.is_none());
+        assert!(item_dependency("", "sample:id", "0", true)?.is_none());
         let wrong = json::parse(br#"{
             "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}],
             "dependencies":{"items":[]}
@@ -1448,13 +1448,14 @@ mod tests {
     }
 
     #[test]
-    fn item_dependency_limit_is_enforced() {
+    fn item_dependency_limit_is_enforced() -> Result<(), String> {
         let item = |i: usize| ItemDependency { kind: "org.example.model".into(), id: i.to_string(), sha256: "0".repeat(64) };
-        let at_limit = item_dependencies_json((0..4096).map(item).collect()).unwrap();
+        let at_limit = item_dependencies_json((0..4096).map(item).collect())?;
         assert_eq!(at_limit.matches("\"type\"").count(), 4096);
         let past_limit = item_dependencies_json((0..4097).map(item).collect());
         assert!(past_limit.is_err());
-        let duplicates = item_dependencies_json((0..4097).map(|_| item(0)).collect()).unwrap();
+        let duplicates = item_dependencies_json((0..4097).map(|_| item(0)).collect())?;
         assert_eq!(duplicates.matches("\"type\"").count(), 1);
+        Ok(())
     }
 }
