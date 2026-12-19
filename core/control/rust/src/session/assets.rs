@@ -220,18 +220,21 @@ fn hash_of(root: &Path, id: &str, base: &Path, relative: &str) -> Result<String,
 }
 
 /// assets::Store::resolve (assets.cpp): a library's file by its path, or with a known hash identical bytes in any library.
-// shortcut: a content reference (sample:, waveform:) needs the installed sample packs, which have no Rust reader yet, so it
-// resolves only through a store the host lends; read them here once the sample packs have one.
+/// Content references resolve through the installed sample packs and waveforms (assets.cpp:593-609).
 fn resolve_here(library: &str, path: &str, sha256: &str) -> Result<String, String> {
+    let root = assets_root()?;
+    resolve_here_at(&root, library, path, sha256)
+}
+
+pub(super) fn resolve_here_at(root: &Path, library: &str, path: &str, sha256: &str) -> Result<String, String> {
     if let Some((handler, id)) = path.split_once(':').filter(|(h, id)| matches!(*h, "sample" | "waveform") && id.len() == 64 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))) {
         if !sha256.is_empty() && sha256 != id {
             return Err(format!("{path}: its digest is not its id"));
         }
-        return Err(format!("{handler} {id} is not installed"));
+        return super::samples::resolve(root, handler, id);
     }
-    let root = assets_root()?;
     super::export::check_relative_asset_path(path)?;
-    let libraries = load_libraries(&root);
+    let libraries = load_libraries(root);
     let found = libraries.get(library);
     if let Some(l) = found {
         let base = weakly_canonical(Path::new(&l.path)); // compared with a canonical file
@@ -242,7 +245,7 @@ fn resolve_here(library: &str, path: &str, sha256: &str) -> Result<String, Strin
             if !file.is_file() {
                 return Err(format!("{path} is not a file"));
             }
-            let hash = hash_of(&root, library, &base, path)?;
+            let hash = hash_of(root, library, &base, path)?;
             if sha256.is_empty() || sha256 == hash {
                 return Ok(file.to_string_lossy().into_owned());
             }
@@ -251,9 +254,9 @@ fn resolve_here(library: &str, path: &str, sha256: &str) -> Result<String, Strin
     // Identical bytes anywhere satisfy a reference with a known hash (RFC 0009 decisions).
     if !sha256.is_empty() {
         for (id, l) in &libraries {
-            for (relative, e) in load_index(&root, id) {
+            for (relative, e) in load_index(root, id) {
                 let file = Path::new(&l.path).join(&relative);
-                if e.sha256 == sha256 && file.is_file() && hash_of(&root, id, Path::new(&l.path), &relative).is_ok_and(|h| h == sha256) {
+                if e.sha256 == sha256 && file.is_file() && hash_of(root, id, Path::new(&l.path), &relative).is_ok_and(|h| h == sha256) {
                     return Ok(file.to_string_lossy().into_owned());
                 }
             }

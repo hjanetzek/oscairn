@@ -21,6 +21,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Order
 use std::sync::Arc;
 
 mod assets;
+mod samples;
 mod assignments;
 mod audition;
 mod budget;
