@@ -11,7 +11,8 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 # The Session plays the graph of the engine core (RFC 0049: Rust components call each other directly, not through C seams).
-oscairn-engine-core = { path = "../../engine/rust" }
+# With the package reader's C call (engine/rust/src/package.rs): the engine host links this staticlib in place of the engine core's (hosts/engine).
+oscairn-engine-core = { path = "../../engine/rust", features = ["package"] }
 oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
 # DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
@@ -26,6 +27,15 @@ sha2 = { version = "0.10", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 # The library's index, index.sqlite (src/files/library.rs): SQLite built inside the crate (RFC 0049, "Replacements").
 rusqlite = { version = "0.38", features = ["bundled"] }
+
+# The engine core's features, as core/CMakeLists.txt builds its staticlib (engine_core_features): with OSCAIRN_CONTROL=rust the
+# engine host links this staticlib first and the engine core's after it, so this one must hold every engine core symbol the
+# other does; the linker then takes the engine core from here alone, and never an object of the other's (hosts/engine).
+[features]
+package = []
+sanitized = ["oscairn-engine-core/sanitized"]
+lv2 = ["oscairn-engine-core/lv2"]
+transcript = ["oscairn-engine-core/transcript"]
 
 # The transport's system calls std does not make (poll, the user's ID, Windows' DACLs): src/sys.rs, the one module allowed unsafe code.
 [target.'cfg(unix)'.dependencies]
