@@ -7,6 +7,7 @@
 mod audio;
 #[rustfmt::skip]
 mod bindings;
+pub mod context;
 mod budget;
 pub mod bench;
 mod edit;
@@ -62,6 +63,12 @@ impl<T> Clone for Shared<T> {
     }
 }
 impl<T> Copy for Shared<T> {}
+
+impl<T> Shared<T> {
+    pub(crate) fn new(value: &T) -> Self {
+        Self(NonNull::from(value))
+    }
+}
 impl<T> Deref for Shared<T> {
     type Target = T;
     fn deref(&self) -> &T {

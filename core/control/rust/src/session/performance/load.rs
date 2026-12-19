@@ -1549,6 +1549,7 @@ impl Session {
                 solo,
                 sends,
                 from,
+                midi_out: Default::default(),
                 key,
             });
             next_part = next_part.max(id + 1);

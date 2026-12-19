@@ -397,7 +397,7 @@ impl Session {
                         }
                         let Some((at, _, _)) = self.port_offset(w.from, w.from_port, false) else { continue };
                         let centered = if pan.is_some() { Wire { pan: 0.0, ..w.clone() } } else { w.clone() };
-                        let Some(compiled) = pairs(&self.graph, &centered) else { continue };
+                        let Some(compiled) = pairs(&self.graph, &centered, 1.0) else { continue };
                         let scale = if live { if send != 0 { w.unsent } else { w.fixed } } else { w.level };
                         for (from_ch, to_ch, gain) in compiled {
                             let mut s = slots;
