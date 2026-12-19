@@ -372,3 +372,20 @@ fn performance_prepare_and_warmth() -> Result<(), String> {
     assert_eq!(bool_list(result_of(&call(&mut rpc, &mut s2, "performance.warmth", &format!(r#"{{"directories":[{qa}]}}"#))?)?.member("warm"))?, vec![true]);
     Ok(())
 }
+
+#[test]
+fn import_rejects_a_self_parameter_mapping() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().map_err(|_| "lock poisoned")?;
+    let home = TempHome::new("self-map")?;
+    let dir = home.path.join("SelfMap.operf");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let doc = r#"{"format":"oscairn.performance","version":13,"info":{"id":"0123456789abcdef","name":"SelfMap","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[{"key":"node-000001","name":"Synth","plugin":{"format":"clap","id":"org.test.missing","version":"1","pathHint":"/nonexistent/org.test.missing.clap"},"engine":"node-000001","inputs":[],"outputs":[{"id":0,"channels":2,"flags":0}],"noteInputs":0,"noteOutputs":0,"assets":[],"enabled":true,"sound":null}],"wires":[],"parts":[],"mappings":[{"from":"node-000001","lane":0,"to":"node-000001","param":0}],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
+    fs::write(dir.join("performance.json"), doc).map_err(|e| e.to_string())?;
+    let mut session = Session::new(48_000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let reply = call(&mut rpc, &mut session, "performance.import", &format!(r#"{{"directory":{}}}"#, quote(&dir.to_string_lossy())))?;
+    assert_eq!(error_code(&reply)?, -32005);
+    let message = as_str(reply.member("error").and_then(|e| e.member("message")))?;
+    assert!(message.contains("two different nodes"), "{message}");
+    Ok(())
+}
