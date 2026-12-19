@@ -190,7 +190,7 @@ impl SoundContext {
             queue: UnsafeCell::new(vec![Event::default(); QUEUE_CAPACITY].into_boxed_slice()),
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
-            control: UnsafeCell::new(Control { values, left: BTreeMap::new(), mine: BTreeSet::new(), own: sound.unwrap_or(0), later, shown: 0 }),
+            control: UnsafeCell::new(Control { values, left: BTreeMap::new(), mine: BTreeSet::new(), own: sound.unwrap_or(0), later: later && sound.is_some(), shown: 0 }),
         };
         engine.channels.fetch_or(1u32 << channel, Relaxed);
         engine.buses.fetch_or(1u32 << bus, Relaxed);
