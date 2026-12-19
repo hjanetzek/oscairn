@@ -1132,32 +1132,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::MutexGuard;
 
     struct TempHome {
-        _guard: MutexGuard<'static, ()>,
         path: PathBuf,
-        prev: Option<std::ffi::OsString>,
     }
 
     impl TempHome {
         fn new() -> Result<Self, String> {
-            let guard = crate::files::DATA_HOME_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let path = std::env::temp_dir().join(format!("oscairn-version-guard-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-            let prev = std::env::var_os("OSCAIRN_DATA_HOME");
-            std::env::set_var("OSCAIRN_DATA_HOME", &path);
-            Ok(Self { _guard: guard, path, prev })
+            crate::files::TEST_DATA_HOME.set(Some(path.clone()));
+            Ok(Self { path })
         }
     }
 
     impl Drop for TempHome {
         fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
-                None => std::env::remove_var("OSCAIRN_DATA_HOME"),
-            }
+            crate::files::TEST_DATA_HOME.set(None);
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
