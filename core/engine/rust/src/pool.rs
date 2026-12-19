@@ -490,7 +490,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.save_snapshot(directory),
             Host::Pool(p) => p.save_snapshot(directory),
-            Host::Context(c) => c.engine.host.save_snapshot(directory),
+            Host::Context(c) => c.save_snapshot(directory),
         }
     }
 
@@ -498,7 +498,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.load_snapshot(directory),
             Host::Pool(p) => p.load_snapshot(directory),
-            Host::Context(c) => c.engine.host.load_snapshot(directory),
+            Host::Context(c) => c.load_snapshot(directory),
         }
     }
 

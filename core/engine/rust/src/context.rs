@@ -6,10 +6,12 @@ use crate::budget::Activity;
 use crate::event::{Event, CORE_SPACE, PARAM_NOTE, PARAM_SIZE, PARAM_VALUE};
 use crate::pool::Host;
 use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
-use oscairn_clap_host::{Failure, Port};
+use oscairn_clap_host::state::{self, Bundle};
+use oscairn_clap_host::{precise, Failure, Port};
 use oscairn_clap_sys::{oscairn_role::OSCAIRN_ROLE_OUTPUT_BUS, oscairn_sound_context_info_t, oscairn_sound_parameter_t};
 use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::Arc;
 
@@ -17,6 +19,29 @@ const AUDIO_PORT_IS_MAIN: u32 = 1; // sound_context.cpp:62
 const QUEUE_CAPACITY: usize = 256; // sound_context.h:162
 const MAX_CHANNELS: u32 = 16; // sound_context.cpp:37
 const MAX_BUSES: u32 = 32; // sound_context.cpp:60
+
+/// The unsigned extraction in sound_context.cpp:209: a numeric prefix and any suffix left for the next extraction.
+fn snapshot_version(token: &str) -> Option<(u32, bool)> {
+    let bytes = token.as_bytes();
+    let mut at = 0;
+    let negative = bytes.first() == Some(&b'-');
+    if negative || bytes.first() == Some(&b'+') {
+        at += 1;
+    }
+    let first = at;
+    let mut value = 0u32;
+    while at < bytes.len() && bytes[at].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add(u32::from(bytes[at] - b'0'))?;
+        at += 1;
+    }
+    if at == first {
+        return None;
+    }
+    if negative {
+        value = 0u32.wrapping_sub(value);
+    }
+    Some((value, at != bytes.len()))
+}
 
 /// What several contexts share: the instance, its free channels and buses, and its graph identity.
 pub struct Engine {
@@ -347,6 +372,58 @@ impl SoundContext {
 
     pub fn sound_values(&self, id: u32) -> Vec<oscairn_sound_parameter_t> {
         self.engine.host.sound_values(id)
+    }
+
+    /// SoundContext::setValues: change only this node's shown values, never its bus.
+    fn set_values(&self, values: &BTreeMap<u32, f64>) {
+        let control = self.control_mut();
+        for (&id, &value) in values {
+            if id != self.engine.bus_parameter {
+                if let Some(shown) = control.values.get_mut(&id) {
+                    *shown = value;
+                }
+            }
+        }
+        control.shown += 1;
+    }
+
+    /// SoundContext::saveSnapshot: this node's values, in the parameter-snapshot layout.
+    pub fn save_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        let bundle = Bundle::new(directory)?; // sound_context.cpp:194-201
+        let mut text = String::from("parameters 1\n");
+        for (&id, &value) in &self.control().values {
+            text.push_str(&format!("{id} {}\n", precise(value)));
+        }
+        state::write(&bundle.temporary.join("snapshot"), text.as_bytes())?;
+        bundle.publish()
+    }
+
+    /// SoundContext::loadSnapshot: read and validate this node's parameter snapshot.
+    pub fn load_snapshot(&self, directory: &str) -> Result<(), Failure> {
+        let data = state::read(&Path::new(directory).join("snapshot"), 2 * 1024 * 1024)?; // sound_context.cpp:204-216
+        let text = String::from_utf8_lossy(&data);
+        let mut words = text.split_ascii_whitespace();
+        let kind = words.next().unwrap_or_default();
+        let version = words.next().unwrap_or_default();
+        let header = snapshot_version(version);
+        if kind != "parameters" || header.is_none_or(|(version, _)| version != 1) {
+            return Err(Failure::runtime("Invalid shared sound snapshot"));
+        }
+        let mismatch = || Failure::runtime("Shared sound snapshot does not match the plugin");
+        if header.is_some_and(|(_, suffix)| suffix) {
+            return Err(mismatch());
+        }
+        let mut values = BTreeMap::new();
+        while let Some(id) = words.next() {
+            let id = id.parse::<u32>().map_err(|_| mismatch())?;
+            let value = words.next().and_then(|v| v.parse::<f64>().ok()).ok_or_else(mismatch)?;
+            if !value.is_finite() || !self.control().values.contains_key(&id) || values.contains_key(&id) {
+                return Err(mismatch());
+            }
+            values.insert(id, value);
+        }
+        self.set_values(&values);
+        Ok(())
     }
 
     fn queue(&self, id: u32, value: f64) -> bool {
