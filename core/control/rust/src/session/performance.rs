@@ -172,6 +172,89 @@ fn join(values: &[String]) -> String {
     format!("[{}]", values.join(","))
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ItemDependency {
+    kind: String,
+    id: String,
+    sha256: String,
+}
+
+/// RFC 0052's item reference: no library, and a dotted type ID before the first colon.
+fn item_dependency(library: &str, path: &str, sha256: &str) -> Option<ItemDependency> {
+    if !library.is_empty() {
+        return None;
+    }
+    let (kind, id) = path.split_once(':')?;
+    if kind.is_empty() || id.is_empty() || !kind.contains('.') {
+        return None;
+    }
+    Some(ItemDependency { kind: kind.to_owned(), id: id.to_owned(), sha256: sha256.to_owned() })
+}
+
+fn normalized_item_dependencies(mut items: Vec<ItemDependency>) -> Result<Vec<ItemDependency>, String> {
+    items.sort();
+    items.dedup();
+    if items.len() > 4096 {
+        return Err(bad("too many model item dependencies"));
+    }
+    Ok(items)
+}
+
+fn item_dependencies_json(items: Vec<ItemDependency>) -> Result<String, String> {
+    let mut out = Vec::new();
+    for item in normalized_item_dependencies(items)? {
+        out.push(format!(
+            r#"{{"type":{},"id":{},"sha256":{}}}"#,
+            quote(&item.kind)?,
+            quote(&item.id)?,
+            quote(&item.sha256)?
+        ));
+    }
+    Ok(format!(r#"{{"items":{}}}"#, join(&out)))
+}
+
+fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, String> {
+    let mut out = Vec::new();
+    for node in load::array(load::field(document, "nodes")?, 256)? {
+        let Some(assets) = node.member("assets") else { continue };
+        for asset in load::array(assets, 65536)? {
+            load::fields(asset, &["library", "path", "sha256", "optional"])?;
+            if let Some(optional) = asset.member("optional") {
+                load::boolean(optional)?;
+            }
+            if let Some(item) = item_dependency(
+                load::text(Some(load::field(asset, "library")?))?,
+                load::text(Some(load::field(asset, "path")?))?,
+                load::text(Some(load::field(asset, "sha256")?))?,
+            ) {
+                out.push(item);
+            }
+        }
+    }
+    normalized_item_dependencies(out)
+}
+
+/// The saved list is exactly the nodes' normalized item references, including its order and lack of repeats.
+pub(super) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
+    let dependencies = load::field(document, "dependencies")?;
+    load::fields(dependencies, &["items"])?;
+    let saved = load::array(load::field(dependencies, "items")?, 4096)?;
+    let expected = item_dependencies_of(document)?;
+    if saved.len() != expected.len() {
+        return Err(bad("dependencies.items does not match the nodes' item references"));
+    }
+    for (actual, want) in saved.iter().zip(expected.iter()) {
+        load::fields(actual, &["type", "id", "sha256"])?;
+        let kind = load::text(Some(load::field(actual, "type")?))?;
+        let id = load::text(Some(load::field(actual, "id")?))?;
+        let sha256 = load::text(Some(load::field(actual, "sha256")?))?;
+        if kind != want.kind || id != want.id || sha256 != want.sha256 {
+            return Err(bad("dependencies.items does not match the nodes' item references"));
+        }
+    }
+    Ok(())
+}
+
 /// A fresh ID: 16 hex digits, at random.
 fn fresh() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -628,6 +711,7 @@ impl Session {
         }
         let key = |keys: &BTreeMap<u32, String>, n: u32| keys.get(&n).cloned().ok_or_else(|| "map::at:  key not found".to_owned());
         let (mut nodes, mut lock, mut assets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut item_dependencies = Vec::new();
         let mut libraries = std::collections::BTreeSet::new();
         for &id in &ids {
             let Some(host) = self.graph.node(id).map(|n| n.host.clone()) else { continue };
@@ -650,6 +734,9 @@ impl Session {
                     quote(&sha256)?,
                     if optional { r#","optional":true"# } else { "" }
                 ));
+                if let Some(item) = item_dependency(&library, &path, &sha256) {
+                    item_dependencies.push(item);
+                }
                 libraries.insert(library.clone());
                 assets.push(AssetRef { library, path, sha256 });
             }
@@ -827,11 +914,12 @@ impl Session {
         }
         let input = if input.is_empty() { String::new() } else { format!(r#","input":{{{}}}"#, input.join(",")) };
         let (master_level, master_pan) = self.master();
-        let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
+        let head = r#"{"format":"oscairn.performance","version":14,"info":"#;
         // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
         let tail = format!(
-            r#","libraries":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
+            r#","libraries":{},"dependencies":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
             join(&named),
+            item_dependencies_json(item_dependencies)?,
             numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
             json::quote(source),
             join(&outputs),
@@ -1291,5 +1379,42 @@ mod tests {
         let folder = "a%b\tc\nd\re";
         assert_eq!(escape(folder), "a%25b%09c%0Ad%0De");
         assert_eq!(unescape(&escape(folder)), folder);
+    }
+    #[test]
+    fn item_dependencies_are_normalized_and_checked() -> Result<(), String> {
+        let document = json::parse(br#"{
+            "nodes":[{"assets":[
+                {"library":"","path":"org.z.model:z","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true},
+                {"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+                {"library":"samples","path":"sample:3333333333333333333333333333333333333333333333333333333333333333","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}
+            ]}],
+            "dependencies":{"items":[
+                {"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+                {"type":"org.a.model","id":"b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+                {"type":"org.z.model","id":"z","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+            ]}
+        }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        check_item_dependencies(&document)?;
+        let wrong = json::parse(br#"{
+            "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]}],
+            "dependencies":{"items":[]}
+        }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        assert!(check_item_dependencies(&wrong).is_err());
+        let empty = json::parse(br#"{"nodes":[],"dependencies":{"items":[]}}"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        check_item_dependencies(&empty)?;
+        Ok(())
+    }
+
+    #[test]
+    fn item_dependency_limit_is_enforced() {
+        let item = |i: usize| ItemDependency { kind: "org.example.model".into(), id: i.to_string(), sha256: "0".repeat(64) };
+        let at_limit = normalized_item_dependencies((0..4096).map(item).collect()).map(|items| items.len());
+        assert_eq!(at_limit, Ok(4096));
+        let past_limit = normalized_item_dependencies((0..4097).map(item).collect());
+        assert!(past_limit.is_err());
+        let duplicates = normalized_item_dependencies((0..4097).map(|_| item(0)).collect()).map(|items| items.len());
+        assert_eq!(duplicates, Ok(1));
     }
 }

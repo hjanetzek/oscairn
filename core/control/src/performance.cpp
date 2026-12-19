@@ -563,6 +563,54 @@ ItemType typeOf(const std::string& kind){auto t=itemType(kind);if(!t || !t->inde
 std::string documentOf(const std::string& kind){return typeOf(kind).document;}
 std::string formatOf(const std::string& kind){return typeOf(kind).format;}
 std::unique_ptr<json_value_s,decltype(&std::free)> document(const fs::path& root){const auto bytes=state_files::read(root/"performance.json",4*1024*1024);const auto error=detail::jsonPreflight({reinterpret_cast<const char*>(bytes.data()),bytes.size()},32);if(!error.empty())bad(std::string(error));auto* doc=json_parse(bytes.data(),bytes.size());if(!doc)bad("invalid JSON");return {doc,&std::free};}
+struct ItemDependency {
+    std::string type,id,sha256;
+};
+// An item reference is an asset dependency with no library and `<type ID>:<id>` as its path
+// (RFC 0052). Draft 4's sample: and waveform: paths have no dotted type and stay ordinary assets.
+std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256){
+    if(!library.empty())return std::nullopt;
+    const auto colon=path.find(':');if(colon==std::string::npos)return std::nullopt;
+    const auto type=path.substr(0,colon),id=path.substr(colon+1);
+    if(type.empty() || id.empty() || type.find('.')==std::string::npos)return std::nullopt;
+    return ItemDependency{type,id,sha256};
+}
+std::vector<ItemDependency> normalizedItemDependencies(std::vector<ItemDependency> items){
+    const auto less=[](const ItemDependency& a,const ItemDependency& b){return std::tie(a.type,a.id,a.sha256)<std::tie(b.type,b.id,b.sha256);};
+    std::sort(items.begin(),items.end(),less);
+    items.erase(std::unique(items.begin(),items.end(),[](const ItemDependency& a,const ItemDependency& b){
+        return a.type==b.type && a.id==b.id && a.sha256==b.sha256;
+    }),items.end());
+    if(items.size()>4096)bad("too many model item dependencies");
+    return items;
+}
+std::string itemDependenciesJson(std::vector<ItemDependency> items){
+    std::vector<std::string> out;for(const auto& i:normalizedItemDependencies(std::move(items)))
+        out.push_back("{\"type\":"+quote(i.type)+",\"id\":"+quote(i.id)+",\"sha256\":"+quote(i.sha256)+'}');
+    return "{\"items\":"+join(out)+"}";
+}
+std::vector<ItemDependency> itemDependenciesOf(V document){
+    std::vector<ItemDependency> out;
+    for(auto node:nodeList(document))if(member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
+        fields(a,{"library","path","sha256","optional"});
+        if(member(a,"optional"))boolean(field(a,"optional"));
+        if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))))out.push_back(*item);
+    }
+    return normalizedItemDependencies(std::move(out));
+}
+void checkItemDependencies(V document){
+    const auto dependencies=field(document,"dependencies");fields(dependencies,{"items"});
+    const auto saved=array(field(dependencies,"items"),4096);
+    const auto expected=itemDependenciesOf(document);
+    if(saved.size()!=expected.size())bad("dependencies.items does not match the nodes' item references");
+    auto actual=saved.begin();
+    for(const auto& want:expected){
+        fields(*actual,{"type","id","sha256"});
+        if(text(field(*actual,"type"))!=want.type || text(field(*actual,"id"))!=want.id || text(field(*actual,"sha256"))!=want.sha256)
+            bad("dependencies.items does not match the nodes' item references");
+        ++actual;
+    }
+}
 }
 
 void Session::savePerformance(const std::string& directory) {
@@ -963,6 +1011,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
     std::map<NodeId,std::string> keys{{graphInput,"input"},{graphOutput,"output"}};
     {size_t i=0;for(const auto& n:graph.nodes)if(kept(n.id))keys[n.id]="node-"+std::to_string(++i);}
     std::vector<std::string> nodes,wires,parts,mappings;std::set<std::string> libraries;
+    std::vector<ItemDependency> itemDependencies;
     std::vector<LockEntry> lock; // RFC 0006: each plugin build it uses, by its digest, per platform
     for(const auto& n:graph.nodes){if(!kept(n.id))continue;const auto& key=keys.at(n.id);auto& h=graph_.host(n.id);
         // RFC 0021 slice 3: a node sharing an engine saves its values, and the engine's first node the
@@ -978,7 +1027,10 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
         // Sound assets are dependencies (RFC 0009): record references, never the files. Asked after
         // saving, as an LV2 plugin's are the files its saved state names.
         std::vector<std::string> assets;
-        for(const auto& a:h.assetDependencies()){libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');}
+        for(const auto& a:h.assetDependencies()){
+            libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');
+            if(const auto item=itemDependency(a.library,a.path,a.sha256))itemDependencies.push_back(*item);
+        }
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());
         nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(offModes_.count(n.id)?",\"offMode\":"+quote(offModeNames[size_t(offModes_.at(n.id))]):std::string())+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
@@ -1056,7 +1108,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
     if(sound)for(const auto& o:assignments_)if(o.part==sound->id){const auto& t=o.target;
         if(t.kind==Assignment::Kind::Parameter && keys.count(t.node))own.push_back("{\"control\":"+quote(o.control)+",\"kind\":\"parameter\",\"node\":"+quote(keys.at(t.node))+",\"param\":"+std::to_string(t.param)+(o.passes?",\"passes\":true":"")+'}');
         else if(t.kind==Assignment::Kind::Control && std::any_of(macros_.begin(),macros_.end(),[&](const Macro& m){return m.id==t.id && m.part==sound->id;}))own.push_back("{\"control\":"+quote(o.control)+",\"kind\":\"control\",\"id\":"+std::to_string(t.id)+(o.passes?",\"passes\":true":"")+'}');}
-    if(sound){head="{\"format\":\"oscairn.sound\",\"version\":8,\"info\":";tail=",\"libraries\":"+join(named)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"part\":{\"chain\":"+chainText(sound->chain)+",\"splits\":"+splitsText(*sound)+"},\"mappings\":"+join(mappings)+",\"controls\":"+join(controls)+",\"assignments\":"+join(own)+",\"lock\":"+lockText+"}\n";}
+    if(sound){head="{\"format\":\"oscairn.sound\",\"version\":9,\"info\":";tail=",\"libraries\":"+join(named)+",\"dependencies\":"+itemDependenciesJson(itemDependencies)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"part\":{\"chain\":"+chainText(sound->chain)+",\"splits\":"+splitsText(*sound)+"},\"mappings\":"+join(mappings)+",\"controls\":"+join(controls)+",\"assignments\":"+join(own)+",\"lock\":"+lockText+"}\n";}
     else{
         // Scenes: all each holds (parts.h), its scope; the parameters scenes leave alone; and the scene last selected.
         auto ref=[&](const WireRef& r){return "\"kind\":"+std::string(r.kind==WireKind::Audio?"\"audio\"":"\"notes\"")+",\"part\":"+std::to_string(r.part)+",\"from\":"+quote(keys.at(r.from))+",\"to\":"+quote(keys.at(r.to))
@@ -1091,7 +1143,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
                            :std::any_of(parts_.begin(),parts_.end(),[&](const Part& p){return p.id==t.id;});
             if(here)assigned.push_back("{\"control\":"+quote(o.control)+",\"kind\":"+quote(assignmentKinds[size_t(t.kind)])+",\"id\":"+std::to_string(t.id)+part+(o.passes?",\"passes\":true":"")+'}');}
         for(const auto& at:untouched_)if(keys.count(at.node))parameters.push_back("{\"node\":"+quote(keys.at(at.node))+",\"param\":"+std::to_string(at.param)+'}');
-        head="{\"format\":\"oscairn.performance\",\"version\":13,\"info\":";tail=",\"libraries\":"+join(named)+",\"transport\":{\"tempo\":"+numeric(tempo_.load())+",\"clockSource\":"+quote(clockSource_.load()==Transport::ClockSource::Internal?"internal":"midi")+"},\"audioInputs\":"+ports(graph.audioLayout.inputs)+",\"audioOutputs\":"+ports(graph.audioLayout.outputs)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"parts\":"+join(parts)+",\"mappings\":"+join(mappings)+",\"pads\":"+padsText(padMap_)+",\"key\":"+keyText(key_)+",\"master\":"+masterText(masterLevel_,masterPan_)+",\"scenes\":"+join(scenes)+",\"sceneUntouched\":"+join(parameters)+",\"scene\":"+std::to_string(scene_)+",\"controls\":"+join(controls)+",\"assignments\":"+join(assigned)+(unlinked_.empty()?std::string():",\"unlinked\":"+join([&]{std::vector<std::string> u;for(const auto& c:unlinked_)u.push_back(quote(c));return u;}()))
+        head="{\"format\":\"oscairn.performance\",\"version\":14,\"info\":";tail=",\"libraries\":"+join(named)+",\"dependencies\":"+itemDependenciesJson(itemDependencies)+",\"transport\":{\"tempo\":"+numeric(tempo_.load())+",\"clockSource\":"+quote(clockSource_.load()==Transport::ClockSource::Internal?"internal":"midi")+"},\"audioInputs\":"+ports(graph.audioLayout.inputs)+",\"audioOutputs\":"+ports(graph.audioLayout.outputs)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"parts\":"+join(parts)+",\"mappings\":"+join(mappings)+",\"pads\":"+padsText(padMap_)+",\"key\":"+keyText(key_)+",\"master\":"+masterText(masterLevel_,masterPan_)+",\"scenes\":"+join(scenes)+",\"sceneUntouched\":"+join(parameters)+",\"scene\":"+std::to_string(scene_)+",\"controls\":"+join(controls)+",\"assignments\":"+join(assigned)+(unlinked_.empty()?std::string():",\"unlinked\":"+join([&]{std::vector<std::string> u;for(const auto& c:unlinked_)u.push_back(quote(c));return u;}()))
             +(momentary_.empty()?std::string():",\"physicalControls\":{"+[&]{std::string o;for(const auto& c:momentary_)o+=(o.empty()?"":",")+quote(c)+":{\"latch\":false}";return o;}()+'}')
             +[&]{std::string fields;if(!polyAftertouch_.load())fields+="\"aftertouch\":\"channel\"";if(!controls_.load()){if(!fields.empty())fields+=',';fields+="\"controls\":false";}return fields.empty()?std::string():",\"input\":{"+fields+"}";}()+",\"lock\":"+lockText+"}\n";
     }
@@ -1600,9 +1652,10 @@ std::vector<bool> Session::performanceWarmth(const std::vector<std::string>& dir
 std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vector<Free> free,const Sharing& sharing) {
     Timing::Open stats;const auto loads=pluginInstancesLoaded();const auto began=std::chrono::steady_clock::now();
     validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
     const auto pads=padsFrom(field(d,"pads"));const auto key=keyFrom(field(d,"key"));const auto master=masterFrom(field(d,"master"));
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});const auto info=readInfo(root/"performance.json","oscairn.performance");
     auto lock=readLock(d);
     const auto transport=field(d,"transport");fields(transport,{"tempo","clockSource"});const double tempo=number(field(transport,"tempo"));
@@ -2491,9 +2544,10 @@ std::vector<std::string> Session::loadSoundInto(uint32_t partId,const fs::path& 
     if(const auto error=detail::jsonPreflight({reinterpret_cast<const char*>(bytes.data()),bytes.size()},32);!error.empty())bad(std::string(error));
     const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
     V d=doc.get();if(!d)bad("invalid JSON");
-    fields(d,{"format","version","info","libraries","nodes","wires","part","mappings","controls","assignments","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","nodes","wires","part","mappings","controls","assignments","lock"});
     mergeLock(readLock(d)); // its plugins' builds, for saving the Performance it joins
-    if(text(field(d,"format"))!="oscairn.sound" || integer(field(d,"version"))!=8)bad("not a version 8 Sound");
+    if(text(field(d,"format"))!="oscairn.sound" || integer(field(d,"version"))!=9)bad("not a version 9 Sound");
+    checkItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});
     const auto info=readInfo(root/"sound.json","oscairn.sound");
     std::vector<NodeId> added;
@@ -2697,7 +2751,8 @@ uint32_t Session::partFromSound(const std::string& id) {
 Control::PerformanceContents Session::performanceContents(const std::string& directory) {
     if(directory.empty() || directory.find('\0')!=std::string::npos)bad("invalid directory");
     const auto doc=document(fs::canonical(directory));V d=doc.get();
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
     PerformanceContents out;
     for(auto p:array(field(d,"parts"),256))out.parts.push_back({integer(field(p,"id")),text(field(p,"name")),text(field(field(p,"input"),"kind"))=="bus"});
     for(auto s:array(field(d,"scenes"),256))out.scenes.push_back({integer(field(s,"id")),text(field(s,"name"))});
@@ -2717,9 +2772,10 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     record(); // an edit waiting for its step comes first: the import is a step of its own
     if(directory.empty() || directory.find('\0')!=std::string::npos)bad("invalid directory");
     const auto root=fs::canonical(directory);validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
     mergeLock(readLock(d));
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});
     // The parts that come: those chosen, and the buses they play through or send to, and theirs.
     const auto partList=array(field(d,"parts"),256);

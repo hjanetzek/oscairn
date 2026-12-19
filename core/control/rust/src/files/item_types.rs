@@ -114,10 +114,10 @@ fn number_text(v: &Value) -> Option<&str> {
 /// Oscairn's own types (RFC 0023 step 1), as manifests like any other.
 const BUILT_IN: [&str; 4] = [
     r#"{"format":"oscairn.type","version":1,"id":"oscairn.performance","name":"Performance","plural":"Performances",
-                "recognize":{"folder":".oscairn","document":"performance.json","format":"oscairn.performance","version":13},
+                "recognize":{"folder":".oscairn","document":"performance.json","format":"oscairn.performance","version":14},
                 "storage":"managed","folder":"Performances","identity":"id","fields":[]}"#,
     r#"{"format":"oscairn.type","version":1,"id":"oscairn.sound","name":"Sound","plural":"Sounds",
-                "recognize":{"folder":".osound","document":"sound.json","format":"oscairn.sound","version":8},
+                "recognize":{"folder":".osound","document":"sound.json","format":"oscairn.sound","version":9},
                 "storage":"managed","folder":"Sounds","identity":"id","fields":[]}"#,
     r#"{"format":"oscairn.type","version":1,"id":"oscairn.setlist","name":"Setlist","plural":"Setlists",
                 "recognize":{"folder":".osetlist","document":"setlist.json","format":"oscairn.setlist","version":2},
@@ -311,6 +311,6 @@ mod tests {
     fn the_built_in_types_read() {
         let types = built_in();
         assert_eq!(types.iter().map(ItemType::kind).collect::<Vec<_>>(), ["performance", "sound", "setlist", "sample"]);
-        assert_eq!(item_type(&types, "oscairn.sound").map(|t| t.version), Some(8));
+        assert_eq!(item_type(&types, "oscairn.sound").map(|t| t.version), Some(9));
     }
 }
