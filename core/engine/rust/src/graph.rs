@@ -204,12 +204,23 @@ pub trait Listener {
     fn events(&mut self, node: u32, events: &[Event], emitted: bool);
 }
 
+struct ContextStep {
+    host: Arc<Host>,
+    activity: Arc<Activity>,
+    peaks: Arc<Peaks>,
+    channel: i16,
+    offset: u32,
+    channels: u32,
+    id: u32,
+}
+
 struct Step {
     node: u32,
     host: Arc<Host>,
     fused: Vec<Fuse>, // RFC 0045's plugin groups: the routes from its sources rendered in its round trip
     _activity: Arc<Activity>,
-    _peaks: Arc<Peaks>,
+    _peaks: Option<Arc<Peaks>>,
+    contexts: Vec<ContextStep>,
     inputs: u32,
     outputs: u32,
     buffers_in: *const *mut f32,
@@ -302,10 +313,12 @@ pub struct Graph {
 // that made its plugins (the CLAP main thread) by the Session's convention, as the C++ Graph does.
 unsafe impl Send for Graph {}
 
-/// Graph::NoteCost's load guard counts (engine.timing's guard): the lane's voice limit and what it took, and the notes
-/// faded, choked and held off and the blocks lost or unfit, since the node was placed.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Graph::NoteCost (graph.h): the activity the voice budget keeps for a node.
+/// Its load guard counts the lane's voice limit and what it took, and the notes faded, choked and held off and the blocks lost or unfit.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteCost {
+    pub rest: f64,
+    pub per_note: f64,
     pub lane_limit: f32,
     pub lane_took: f32,
     pub stolen: u64,
@@ -317,6 +330,16 @@ pub struct NoteCost {
     pub unfit_blocks: u64,
     pub importance_mismatch: u64,
     pub held_off: u64,
+}
+impl Default for NoteCost {
+    fn default() -> Self {
+        // graph.h's NoteCost defaults: unmeasured rest and per-note costs are -1.
+        Self {
+            rest: -1.0, per_note: -1.0, stolen: 0, hard_chokes: 0, stolen_for_device: 0,
+            lane_limit: 0.0, lane_took: 0.0, stolen_for_loss: 0, lost_blocks: 0,
+            stolen_for_deadline: 0, unfit_blocks: 0, importance_mismatch: 0, held_off: 0,
+        }
+    }
 }
 
 /// The audio thread's graph: the plan playing and the block's own state.
@@ -490,7 +513,8 @@ impl Graph {
         let mut done = std::collections::BTreeSet::new();
         let mut failed = String::new();
         let mut follow = |host: &Arc<Host>| {
-            if !done.insert(Arc::as_ptr(host) as usize) {
+            let host = host.context().map_or_else(|| host.clone(), |c| c.engine.host.clone());
+            if !done.insert(Arc::as_ptr(&host) as usize) {
                 return;
             }
             if let Err(e) = host.reconfigure(rate, self.max_frames) {
@@ -596,6 +620,25 @@ impl Graph {
         if let Some(old) = self.hosts.insert(id, node) {
             self.removed.push(old.host);
         }
+        Ok(())
+    }
+
+    /// Graph::share: turn `id` into a context of the engine it already plays, pruning routes that no longer fit.
+    pub fn share(&mut self, id: u32, host: Arc<Host>) -> Result<(), String> {
+        let Some(node) = self.hosts.get(&id).cloned() else { return Err("no such graph node".into()) };
+        let Some(context) = host.context() else { return Err("not a sound context of the node's own instance".into()) };
+        if !Arc::ptr_eq(&context.engine.host, &node.host) {
+            return Err("not a sound context of the node's own instance".into());
+        }
+        let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
+        let mut node = node;
+        node.host = host;
+        node.audio_inputs = audio_inputs;
+        node.audio_outputs = audio_outputs;
+        self.hosts.insert(id, node);
+        let facts = self.facts();
+        // SAFETY: this graph's route table and facts, used for this edit only.
+        unsafe { edit::share(self.routes, &facts, id) };
         Ok(())
     }
 
@@ -1109,6 +1152,8 @@ impl Graph {
     pub fn note_cost(&self, node: u32) -> Option<NoteCost> {
         let a = &*self.hosts.get(&node)?.activity;
         Some(NoteCost {
+            rest: f64::from(a.rest.get()),
+            per_note: f64::from(a.per_note.get()),
             lane_limit: a.lane_limit.get(),
             lane_took: a.lane_took.get(),
             stolen: a.stolen.load(Relaxed),
@@ -1126,6 +1171,13 @@ impl Graph {
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
     pub fn sounding(&self, node: u32) -> u32 {
         self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
+    }
+
+
+    /// Graph::takePeaks: each output channel's peak since the last call, reset as it is read.
+    pub fn take_peaks(&self, node: u32) -> [f32; 16] {
+        let Some(n) = self.hosts.get(&node) else { return [0.0; 16] };
+        std::array::from_fn(|c| f32::from_bits(n.peaks[c].swap(0, Relaxed)))
     }
 
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the
@@ -1159,6 +1211,14 @@ impl Graph {
                 ids.len() as u32 - 1
             }
         };
+        let mut group_ids: Vec<*const ()> = vec![std::ptr::null()];
+        let number_group = |ids: &mut Vec<*const ()>, p: *const ()| match ids.iter().position(|&q| q == p) {
+            Some(i) => i as u32,
+            None => {
+                ids.push(p);
+                ids.len() as u32 - 1
+            }
+        };
         let ports = |h: &Host, input: bool| h.ports(input, |p| p.iter().map(|p| plan::Port { id: p.id, channels: p.channels }).collect());
         // The parameters lanes target, sorted: a node's are listed in its plugin's order.
         let mut targets: Vec<(u32, u32)> = self.param_targets.values().copied().collect();
@@ -1179,16 +1239,35 @@ impl Graph {
             })
         };
         for (&id, node) in &self.hosts {
+            let context = node.host.context();
+            let engine = context.as_ref().map(|c| number(&mut host_ids, Arc::as_ptr(&c.engine.host))).unwrap_or(0);
+            let group = context.as_ref().map(|c| number_group(&mut group_ids, Arc::as_ptr(&c.engine.group))).unwrap_or(0);
+            let (engine_inputs, engine_outputs, engine_buses) = if let Some(c) = context.as_ref() {
+                (
+                    count_channels(&c.engine.host, true)?,
+                    count_channels(&c.engine.host, false)?,
+                    c.engine.host.ports(false, |ps| ps.iter().map(|p| p.channels).collect()),
+                )
+            } else {
+                (0, 0, Vec::new())
+            };
             input.nodes.push(plan::Node {
                 id,
                 host: number(&mut host_ids, Arc::as_ptr(&node.host)),
-                group: 0,
+                group,
                 retiring: node.retiring,
                 audio_inputs: node.audio_inputs,
                 audio_outputs: node.audio_outputs,
                 inputs: ports(&node.host, true),
                 outputs: ports(&node.host, false),
                 rings_out: node.host.rings_out(),
+                context: context.is_some(),
+                engine,
+                bus: context.as_ref().map_or(0, |c| c.bus),
+                channel: context.as_ref().map_or(0, |c| c.channel),
+                engine_inputs,
+                engine_outputs,
+                engine_buses,
                 params: params(id, &node.host),
                 lane: {
                     let lane = node.host.lane();
@@ -1269,30 +1348,82 @@ impl Graph {
         let held = unsafe { edit_notes::hold(self.notes) };
         let mut plan =
             Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement, ramp_gains: false });
-        let mut audio_steps = Vec::new();
+        let mut audio_steps: Vec<(
+            *const c_void,
+            &plan::Step,
+            *mut oscairn_peaks,
+            *mut oscairn_activity,
+            Vec<oscairn_audio_route>,
+            Vec<oscairn_bus>,
+            Vec<oscairn_context>,
+        )> = Vec::new();
         for s in &out.steps {
             let n = hosted(s.node)?;
+            let (host, activity, peaks, contexts) = if s.shared {
+                let c = n.host.context().ok_or(Refused(plan::Fail::Range.message()))?;
+                let mut contexts = Vec::new();
+                for x in &s.contexts {
+                    let cn = hosted(x.node)?;
+                    if cn.host.context().is_none() {
+                        return Err(Refused(plan::Fail::Range.message()));
+                    }
+                    contexts.push(ContextStep {
+                        host: cn.host.clone(),
+                        activity: cn.activity.clone(),
+                        peaks: cn.peaks.clone(),
+                        channel: x.channel,
+                        offset: x.offset,
+                        channels: x.channels,
+                        id: x.node,
+                    });
+                }
+                (c.engine.host.clone(), c.engine.activity.clone(), None, contexts)
+            } else {
+                (n.host.clone(), n.activity.clone(), Some(n.peaks.clone()), Vec::new())
+            };
+            let buses: Vec<oscairn_bus> = contexts
+                .iter()
+                .map(|c| oscairn_bus {
+                    offset: c.offset,
+                    channels: c.channels,
+                    peaks: Some(crate::Shared::new(&*c.peaks)),
+                    activity: Some(crate::Shared::new(&*c.activity)),
+                })
+                .collect();
+            let core_contexts: Vec<oscairn_context> = contexts
+                .iter()
+                .map(|c| oscairn_context {
+                    channel: c.channel,
+                    activity: Arc::as_ptr(&c.activity).cast_mut().cast(),
+                    id: c.id,
+                })
+                .collect();
+            let host_ptr: *const c_void = Arc::as_ptr(&host).cast();
+            let peaks_ptr: *mut oscairn_peaks =
+                peaks.as_ref().map_or(std::ptr::null_mut(), |p| Arc::as_ptr(p).cast_mut().cast());
+            let activity_ptr: *mut oscairn_activity = Arc::as_ptr(&activity).cast_mut().cast();
+            let routes = s.sources.iter().map(audio_route).collect::<Vec<_>>();
             plan.steps.push(Step {
                 node: s.node,
-                host: n.host.clone(),
+                host,
                 fused: s
                     .fused
                     .iter()
                     .map(|f| Fuse { source: usize::try_from(f.source).unwrap_or(usize::MAX), from: f.from, to: f.to, gain: f.gain, live: f.live, first: f.first })
                     .collect(),
-                _activity: n.activity.clone(),
-                _peaks: n.peaks.clone(),
+                _activity: activity,
+                _peaks: peaks,
+                contexts,
                 inputs: s.audio_inputs,
                 outputs: s.audio_outputs,
                 buffers_in: std::ptr::null(),
                 buffers_out: std::ptr::null(),
             });
-            let routes = s.sources.iter().map(audio_route).collect::<Vec<_>>();
-            audio_steps.push((Arc::as_ptr(&n.host).cast::<c_void>(), s, Arc::as_ptr(&n.peaks).cast_mut(), Arc::as_ptr(&n.activity).cast_mut(), routes));
+            audio_steps.push((host_ptr, s, peaks_ptr, activity_ptr, routes, buses, core_contexts));
         }
         let steps: Vec<oscairn_audio_step> = audio_steps
             .iter()
-            .map(|(host, s, peaks, activity, routes)| oscairn_audio_step {
+            .map(|(host, s, peaks, activity, routes, buses, _)| oscairn_audio_step {
                 host: *host,
                 inputs: s.audio_inputs,
                 outputs: s.audio_outputs,
@@ -1301,8 +1432,8 @@ impl Graph {
                 activity: *activity,
                 routes: routes.as_ptr(),
                 route_count: routes.len() as u32,
-                buses: std::ptr::null(),
-                bus_count: 0,
+                buses: buses.as_ptr(),
+                bus_count: buses.len() as u32,
             })
             .collect();
         let outputs: Vec<oscairn_audio_route> = out.outputs.iter().map(audio_route).collect();
@@ -1383,7 +1514,7 @@ impl Graph {
             .collect();
         let mut core_steps = Vec::new();
         for (i, s) in out.steps.iter().enumerate() {
-            let (Some((host, _, _, activity, _)), Some(src), Some(next), Some(routes)) = (audio_steps.get(i), sources.get(i), links.get(i), lane_routes.get(i))
+            let (Some((host, _, _, activity, _, _, contexts)), Some(src), Some(next), Some(routes)) = (audio_steps.get(i), sources.get(i), links.get(i), lane_routes.get(i))
             else {
                 return Err(Refused(plan::Fail::Range.message()));
             };
@@ -1391,8 +1522,8 @@ impl Graph {
                 activity: *activity,
                 sources: src.as_ptr(),
                 source_count: src.len() as u32,
-                contexts: std::ptr::null(),
-                context_count: 0,
+                contexts: contexts.as_ptr(),
+                context_count: contexts.len() as u32,
                 lane: s.lane,
                 in_process: s.in_process,
                 late_lane: s.late,
@@ -1645,10 +1776,21 @@ unsafe extern "C" fn p_set_limits(c: *mut c_void, s: u32, limit: u32, contexts: 
         st.host.set_voice_limits(limit, unsafe { edit::slice(contexts.cast(), n) });
     }
 }
-unsafe extern "C" fn p_sound(_: *mut c_void, _: u32, _: u32) -> u32 {
-    0 // no sound contexts yet
+unsafe extern "C" fn p_sound(c: *mut c_void, s: u32, k: u32) -> u32 {
+    step(c, s)
+        .and_then(|st| st.contexts.get(k as usize))
+        .and_then(|cx| cx.host.context_ref())
+        .map_or(0, |context| context.sound())
 }
-unsafe extern "C" fn p_parameters(_: *mut c_void, _: u32, _: u32, _: oscairn_emit, _: *mut c_void) {}
+unsafe extern "C" fn p_parameters(c: *mut c_void, s: u32, k: u32, emit: oscairn_emit, event_context: *mut c_void) {
+    let (Some(st), Some(emit)) = (step(c, s), emit) else { return };
+    let Some(cx) = st.contexts.get(k as usize) else { return };
+    let Some(context) = cx.host.context_ref() else { return };
+    context.take_parameters(|event| {
+        // SAFETY: `event` is one of the context queue's events and `event_context` is the core's callback context.
+        unsafe { emit(event_context, event as *const Event as *const oscairn_event) }
+    });
+}
 unsafe extern "C" fn p_listen(c: *mut c_void, node: u32, events: *const oscairn_event, count: u32, sent: bool) {
     if count == 0 || events.is_null() {
         return;
@@ -1793,8 +1935,17 @@ impl GraphAudio {
         // SAFETY: `self.current` is owned by `GraphAudio` for the current block; its output buffers
         // stay alive until the next `begin_block` retires the plan.
         let plan = unsafe { &*self.current };
-        let step = plan.steps.iter().find(|s| s.node == node)?;
-        if channel >= step.outputs || step.buffers_out.is_null() {
+        let (step, channel) = plan.steps.iter().find_map(|s| {
+            if let Some(c) = s.contexts.iter().find(|c| c.id == node) {
+                let channel = c.offset + channel;
+                (channel < s.outputs).then_some((s, channel))
+            } else if s.node == node && s.contexts.is_empty() {
+                (channel < s.outputs).then_some((s, channel))
+            } else {
+                None
+            }
+        })?;
+        if step.buffers_out.is_null() {
             return None;
         }
         // SAFETY: `channel < step.outputs` and `buffers_out` has `step.outputs` channel pointers.
