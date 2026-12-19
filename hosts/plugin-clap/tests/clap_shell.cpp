@@ -373,7 +373,7 @@ int main(int argc, char** argv)
     // A state that is ours but whose Performance does not open: the one before plays on and the project's state
     // comes back as it came, so saving the project loses nothing.
     auto broken = state;
-    const std::string from = "\"version\":13", to = "\"version\":99";
+    const std::string from = "\"version\":14", to = "\"version\":99";
     const auto at = std::search(broken.begin(), broken.end(), from.begin(), from.end());
     check(at != broken.end(), "the state holds the Performance's document");
     if(at != broken.end()) std::copy(to.begin(), to.end(), at);
