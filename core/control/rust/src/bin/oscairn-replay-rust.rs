@@ -82,6 +82,7 @@ struct Replay {
     sockets: Option<Sockets>,
     live: bool,
     repeat: Option<(u32, Vec<Vec<u8>>)>, // "! repeat N" until "! end"
+    app_clients: std::collections::BTreeSet<u32>,
     inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
     panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
     outputs: Vec<MidiEndpoint>, // the host's MIDI outputs, as "! output" lines gave them
@@ -215,13 +216,19 @@ impl Replay {
             "poll" if self.socket_client(n) => {} // the server polls each connection at its own ticks; replay.py leaves these out
             "restrict" if self.sockets.is_some() => {
                 let bits = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let app_client = self.app_clients.contains(&n);
                 let sockets = self.sockets.as_mut().ok_or("no sockets")?;
-                if sockets.clients.contains_key(&n) {
-                    return Err("over a socket, restrict is a client's first line".into());
+                match sockets.clients.entry(n) {
+                    std::collections::btree_map::Entry::Occupied(_) if !app_client => {
+                        return Err("over a socket, restrict is a client's first line".into());
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => {}
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        let mut rpc = JsonRpc::new();
+                        rpc.restrict(bits);
+                        slot.insert(Connection::Local(Box::new(rpc)));
+                    }
                 }
-                let mut rpc = JsonRpc::new();
-                rpc.restrict(bits);
-                sockets.clients.insert(n, Connection::Local(Box::new(rpc)));
             }
             "poll" if self.sockets.is_some() => {
                 let now = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
@@ -239,6 +246,12 @@ impl Replay {
             "restrict" => {
                 let bits = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
                 self.client(n)?.1.restrict(bits);
+            }
+            "app" => {
+                let host = words.next().and_then(|w| w.parse().ok()).ok_or("app HOST CLIENT")?;
+                let client = words.next().and_then(|w| w.parse().ok()).ok_or("app HOST CLIENT")?;
+                self.app(host, client)?;
+                mark(text);
             }
             "fixture" => {
                 let key = words.next().unwrap_or_default();
@@ -533,6 +546,22 @@ impl Replay {
 }
 
 impl Replay {
+    fn app(&mut self, host: u32, client: u32) -> Result<(), String> {
+        let sockets = self.sockets.as_mut().ok_or("! app needs --socket")?;
+        if host == client || sockets.clients.contains_key(&client) {
+            return Err("app client already exists".into());
+        }
+        let fd = {
+            let from = sockets.clients.get_mut(&host).ok_or("no such host client")?;
+            let Connection::Socket(Some(stream)) = from else { return Err("host is not a socket client".into()) };
+            stream.take_descriptor().ok_or("apps.connect did not hand over a descriptor")?
+        };
+        let stream = Stream::with_descriptors(fd, true).map_err(|e| e.to_string())?;
+        sockets.clients.insert(client, Connection::Socket(Some(stream)));
+        self.app_clients.insert(client);
+        Ok(())
+    }
+
     /// Whether client `n` is (or will be, at its first line) a connection of its own.
     fn socket_client(&self, n: u32) -> bool {
         self.sockets.as_ref().is_some_and(|s| !matches!(s.clients.get(&n), Some(Connection::Local(_))))
@@ -548,7 +577,7 @@ impl Replay {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
                 let socket = local_transport::connect(&path).map_err(|e| format!("connect: {e}"))?;
-                e.insert(Connection::Socket(Some(Stream::new(socket).map_err(|e| e.to_string())?)))
+                e.insert(Connection::Socket(Some(Stream::with_descriptors(socket, true).map_err(|e| e.to_string())?)))
             }
         };
         match connection {

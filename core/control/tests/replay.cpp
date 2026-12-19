@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <unistd.h>
 #include <vector>
@@ -58,6 +59,7 @@ namespace
         std::string endpoint; // --socket's
         std::unique_ptr<oscairn::LocalServer> server;
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
+        std::set<uint32_t> app_clients; // descriptor-created apps: their server-written restrict lines are recorder-only
         std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
         std::vector<oscairn::ControlGroup> panel; // the host profile's groups, as "! panel" lines gave them
         std::vector<oscairn::MidiEndpoint> outputs; // the host's MIDI outputs, as "! output" lines gave them
@@ -77,7 +79,7 @@ namespace
         // A message to client n over its connection, made at its first line; what the server answered.
         std::vector<std::string> send( uint32_t n, const std::string& message )
         {
-            if( !streams.contains(n) ) streams[n] = std::make_unique<oscairn::local::Stream>(oscairn::local::connect(endpoint,1000));
+            if( !streams.contains(n) ) streams[n] = std::make_unique<oscairn::local::Stream>(oscairn::local::connect(endpoint,1000),true);
             auto& stream = streams[n];
             if( !stream ) throw std::runtime_error("client " + std::to_string(n) + "'s connection was closed by the server");
             stream->queue(message);
@@ -101,6 +103,16 @@ namespace
             if( !over && closed ) throw std::runtime_error("the server closed client " + std::to_string(n) + "'s connection");
             if( replies.empty() ) replies.emplace_back();
             return replies;
+        }
+        void app( uint32_t host, uint32_t client )
+        {
+            if( !server ) throw std::runtime_error("! app needs --socket");
+            auto& from=streams.at(host);
+            if( from->received.empty() ) throw std::runtime_error("apps.connect did not hand over a descriptor");
+            if( streams.contains(client) ) throw std::runtime_error("app client already exists");
+            const auto fd=from->received.front();from->received.pop_front();
+            streams[client]=std::make_unique<oscairn::local::Stream>(fd,true);
+            app_clients.insert(client);
         }
 
         void answer( const std::string& line ) { if( live ) std::cout << line << '\n' << std::flush; }
@@ -206,8 +218,17 @@ namespace
             }
             else if( word == "restrict" )
             {
-                if( streams.contains(n) ) throw std::runtime_error("over a socket, restrict is a client's first line");
-                uint32_t bits = 0; words >> bits; client(n).restrict(bits);
+                if( streams.contains(n) ) {
+                    if(!app_clients.contains(n)) throw std::runtime_error("over a socket, restrict is a client's first line");
+                } else {
+                    uint32_t bits = 0; words >> bits; client(n).restrict(bits);
+                }
+            }
+            else if( word == "app" )
+            {
+                uint32_t host = 0, client = 0;words >> host >> client;
+                if(!host || !client || host == client) throw std::runtime_error("app HOST CLIENT");
+                app(host,client);mark(text);
             }
             else if( word == "fixture" )
             {
