@@ -23,7 +23,7 @@ use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_engine_core::graph::Graph;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// BankKind: a part's Assign banks, the role banks, and its effects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,7 +235,7 @@ pub struct MidiQueue {
     epoch: AtomicU64,                   // the table the MIDI threads write: tables[epoch % 2]
     writers: [AtomicU64; 2],            // the MIDI threads writing each table now
     dropped: AtomicU64,
-    wake: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    wake: Mutex<Option<Box<dyn Fn() + Send + Sync>>>, // a MIDI thread only tries it, so never waits on it
     woken: AtomicBool,
 }
 pub const MIDI_QUEUE: usize = 1024;
@@ -264,18 +264,22 @@ impl MidiQueue {
             epoch: AtomicU64::new(0),
             writers: [AtomicU64::new(0), AtomicU64::new(0)],
             dropped: AtomicU64::new(0),
-            wake: OnceLock::new(),
+            wake: Mutex::new(None),
             woken: AtomicBool::new(false),
         }
     }
-    /// Sets the lock-free wake callback called once per drain when a MIDI thread pushes a message.
-    fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        let _ = self.wake.set(wake);
+    /// Sets the wake callback called once per drain when a MIDI thread pushes a message (none: no wake). A call of the
+    /// one it replaces ends first, so that one is never called after this returns.
+    fn set_wake(&self, wake: Option<Box<dyn Fn() + Send + Sync>>) {
+        *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = wake;
     }
     fn notify(&self) {
         if self.woken.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
-            if let Some(w) = self.wake.get() {
-                w();
+            // Held only by set_wake, which is changing it: this drain's wake is skipped, the control thread's tick takes it.
+            if let Ok(w) = self.wake.try_lock() {
+                if let Some(w) = w.as_ref() {
+                    w();
+                }
             }
         }
     }
@@ -1381,7 +1385,11 @@ impl Session {
     /// Registers a callback invoked once per drain when a MIDI input thread pushes a controller message,
     /// so the host can wake the control thread immediately instead of waiting for the next 5 ms tick.
     pub fn set_controller_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
-        self.controller.midi.set_wake(Arc::new(wake));
+        self.controller.midi.set_wake(Some(Box::new(wake)));
+    }
+    /// No wake from now on: once this returns the last one set is not called again (Session::setControllerWake({})).
+    pub fn clear_controller_wake(&mut self) {
+        self.controller.midi.set_wake(None);
     }
     /// The controllers' MIDI messages dropped: neither the queue nor its table of each control's latest could hold
     /// them. The host adds them to the session status's midiEventDrops.

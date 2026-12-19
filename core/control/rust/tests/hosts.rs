@@ -230,7 +230,7 @@ fn bundled_plugins_sounding_placement_and_callbacks() {
     assert!(policy.is_own_host("com.vendor.piano"));
     assert!(!policy.is_own_host("org.other.piano"));
     session.set_placement_policy(policy.clone());
-    assert_eq!(session.placement_policy(), &policy);
+    assert_eq!(session.placement_policy(), policy);
 
     let seen = Arc::new(AtomicBool::new(false));
     let flag = seen.clone();
