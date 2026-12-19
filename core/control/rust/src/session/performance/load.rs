@@ -1365,11 +1365,18 @@ impl Session {
                     let version = text(plugin.member("version"))?;
                     let mut reason = "not installed".to_owned();
                     let saved_path = self.saved_build(path);
-                    let candidates = [saved_path.clone(), Session::stored_plugin(format, id, version), self.bundled_plugin(format, id)];
                     if saved_path.is_none() && Path::new(path).exists() {
                         reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".into();
                     }
-                    for candidate in candidates.into_iter().flatten() {
+                    for i in 0..3 {
+                        // Each candidate read only when the one before did not load: the bundled folder's plugins are each
+                        // opened to read their IDs (resolvePlugin's "the folder read only when needed").
+                        let candidate = match i {
+                            0 => saved_path.clone(),
+                            1 => Session::stored_plugin(format, id, version),
+                            _ => self.bundled_plugin(format, id),
+                        };
+                        let Some(candidate) = candidate else { continue };
                         let at = candidate.to_string_lossy().into_owned();
                         let began = Instant::now();
                         let added = next.add(&at, id);
@@ -2594,6 +2601,31 @@ mod tests {
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
         format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank; 8].join(","))
+    }
+
+    // resolvePlugin's "the folder read only when needed": a node whose saved build loads never reads the bundled folder,
+    // which opens every plugin in it to read its IDs (on the FANTOM, most of a Performance switch's time).
+    #[test]
+    fn a_saved_build_that_loads_reads_no_bundled_folder() -> Result<(), String> {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let folder = Path::new(&synth).parent().ok_or("no folder")?.to_path_buf();
+        session.set_bundled_plugins(vec![folder]);
+        let a = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
+        session.insert_into_part(part, 0, a, Default::default())?;
+        session.commit()?;
+        let saved = TemporaryDirectory::new()?;
+        let at = saved.path.join("p").to_string_lossy().into_owned();
+        session.save_performance(&at)?;
+        let before = crate::session::hosts::BUNDLED_READS.with(std::cell::Cell::get);
+        session.load_performance(&at, true)?;
+        assert!(session.nodes.values().any(|n| n == "synth"), "the synth opened");
+        assert_eq!(crate::session::hosts::BUNDLED_READS.with(std::cell::Cell::get), before, "the bundled folder was read for a saved build that loads");
+        Ok(())
     }
 
     // unfed (performance.cpp): a node kept as it is loses its place when a node that is not kept, and sounds, plays into
