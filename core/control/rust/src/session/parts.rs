@@ -445,6 +445,12 @@ struct BusEntry {
     faders: Vec<u32>,
 }
 
+/// parts.h's PartMidiOut: the MIDI outputs a part selects and its channel (0 keeps each message's own).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartMidiOut {
+    pub devices: Vec<DeviceRule>,
+    pub channel: u8,
+}
 /// parts.h's Part: an input, the chain of nodes it reaches in order, its splits, and where it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -460,6 +466,7 @@ pub struct Part {
     pub solo: bool,
     pub bus: u32,
     pub sends: Vec<Send>,
+    pub midi_out: PartMidiOut,
     pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
 }
 
@@ -743,6 +750,106 @@ impl Session {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
+
+
+    /// Session::setPartLevel: the part's fader and mute, as live gains when its slot is live.
+    pub fn set_part_level(&mut self, id: u32, level: f64, mute: bool) -> Result<(), String> {
+        self.find_part(id)?;
+        if !level.is_finite() || level < 0.0 {
+            return Err("invalid part level".into());
+        }
+        let change = |s: &mut Session| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.level = level;
+                p.mute = mute;
+            }
+        };
+        if self.live_fader(id) {
+            self.edit_faders(|s| { change(s); Ok(()) }, true)
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })
+        }
+    }
+
+    /// Session::setPartPan: the part's pan, as live gains when its pan slots are live.
+    pub fn set_part_pan(&mut self, id: u32, pan: f64) -> Result<(), String> {
+        self.find_part(id)?;
+        if !pan.is_finite() || !(-1.0..=1.0).contains(&pan) {
+            return Err("pan is -1..1".into());
+        }
+        let change = |s: &mut Session| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.pan = pan;
+            }
+        };
+        if self.live_pan(id) {
+            self.edit_faders(|s| { change(s); Ok(()) }, true)
+        } else {
+            self.edit_wires(|s| {
+                change(s);
+                s.build_parts()
+            })
+        }
+    }
+
+    /// Session::setPartSolo: whether only this part and the parts around it are heard.
+    pub fn set_part_solo(&mut self, id: u32, solo: bool) -> Result<(), String> {
+        self.find_part(id)?;
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.solo = solo;
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::setPartName: the name shown by the part and its clients.
+    pub fn set_part_name(&mut self, id: u32, name: &str) -> Result<(), String> {
+        self.find_part(id)?;
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.name = name.to_owned();
+            }
+            Ok(())
+        })
+    }
+
+    /// Session::setPartInput: the part's note, audio, bus or no input.
+    pub fn set_part_input(&mut self, id: u32, input: PartInput) -> Result<(), String> {
+        self.find_part(id)?;
+        check_input(&input)?;
+        if input.kind == InputKind::Audio && channels_of(&self.graph, GRAPH_INPUT, input.port, false).is_none() {
+            return Err("no such graph input port".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.input = input.clone();
+            }
+            s.build_parts()
+        })
+    }
+
+    /// Session::setPartMidiOut: the part's MIDI output selector and channel.
+    pub fn set_part_midi_out(&mut self, id: u32, midi_out: PartMidiOut) -> Result<(), String> {
+        self.find_part(id)?;
+        // parts.cpp:1128-1130: at most 16 valid device rules; channel 0 keeps each message's own, 1 to 16 selects one.
+        if midi_out.devices.len() > 16 || midi_out.devices.iter().any(|r| !r.valid()) {
+            return Err("invalid or too many device rules".into());
+        }
+        if midi_out.channel > 16 {
+            return Err("a MIDI channel is 1 to 16, or 0 to keep each message's own".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.midi_out = midi_out;
+            }
+            Ok(())
+        })
+    }
+
     /// The Performance's key (RFC 0033).
     pub fn key(&self) -> MusicalKey {
         self.key
@@ -817,6 +924,7 @@ impl Session {
             solo: false,
             bus: 0,
             sends: Vec::new(),
+            midi_out: PartMidiOut::default(),
             key: None,
         };
         if channels_of(&self.graph, GRAPH_OUTPUT, part.output, true).is_none() {
@@ -1941,8 +2049,8 @@ impl Session {
                 static_sends.insert((w.part, w.send));
             }
             let silent = structural || unsent_send || if live_wire { w.fixed_mute } else { w.mute };
-            let compiled = pairs(&self.graph, w);
-            let unpanned = if pan_slots.is_some() { pairs(&self.graph, &Wire { pan: 0.0, ..w.clone() }) } else { compiled.clone() };
+            let compiled = pairs(&self.graph, w, 1.0);
+            let unpanned = if pan_slots.is_some() { pairs(&self.graph, &Wire { pan: 0.0, ..w.clone() }, 1.0) } else { compiled.clone() };
             w.connected = compiled.is_some();
             if live && compiled.is_some() && !live_wire {
                 static_faders.extend(w.faders.iter().copied());
@@ -2122,6 +2230,22 @@ mod tests {
         assert_eq!(resolve_devices(&[rule(USB_NAMED, EQUALS, "keystep")], &endpoints), 1 << 3);
         assert_eq!(resolve_devices(&[DeviceRule { port: 1, ..rule(PORT, CONTAINS, "") }, rule(EXTERNAL, CONTAINS, "")], &endpoints), 1 << 3 | 1 << 5);
         assert_eq!(resolve_devices(&[rule(NETWORK, CONTAINS, "")], &endpoints), 0);
+    }
+
+    #[test]
+    fn midi_out_checks_match_parts_cpp() {
+        let mut session = Session::new(48000.0, 512).unwrap();
+        let id = session.add_part("MIDI", PartInput::default(), None).unwrap();
+        let invalid = PartMidiOut { devices: vec![rule(ALL, REGEX, "(")], channel: 0 };
+        assert_eq!(session.set_part_midi_out(id, invalid).unwrap_err(), "invalid or too many device rules");
+        let too_many = PartMidiOut { devices: vec![rule(ALL, CONTAINS, ""); 17], channel: 0 };
+        assert_eq!(session.set_part_midi_out(id, too_many).unwrap_err(), "invalid or too many device rules");
+        let bad_channel = PartMidiOut { devices: Vec::new(), channel: 17 };
+        assert_eq!(session.set_part_midi_out(id, bad_channel).unwrap_err(), "a MIDI channel is 1 to 16, or 0 to keep each message's own");
+        let good = PartMidiOut { devices: vec![rule(USB_NAMED, REGEX, "^Key")], channel: 16 };
+        session.set_part_midi_out(id, good.clone()).unwrap();
+        assert_eq!(session.find_part(id).unwrap().midi_out, good);
+        assert_eq!(session.set_part_midi_out(99, PartMidiOut::default()).unwrap_err(), "unknown part");
     }
 
     #[test]

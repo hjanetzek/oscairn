@@ -24,123 +24,120 @@ pub struct WireMeter {
     pub channels: Vec<f64>,
 }
 
+/// The C++ max_element peak: empty is zero, and comparisons keep the first value on ties and NaN.
+fn meter_peak(channels: &[f64]) -> f64 {
+    let Some((&first, rest)) = channels.split_first() else { return 0.0 };
+    rest.iter().fold(first, |largest, &value| if largest < value { value } else { largest })
+}
+
 impl Session {
-    /// Take each source's peaks once, then apply the wires' gains and the part faders.
-    pub(crate) fn meter(&mut self) {
-        let mut peaks = BTreeMap::new();
-        for wire in &self.wires {
-            if wire.kind == WireKind::Audio && !peaks.contains_key(&wire.from) {
-                peaks.insert(wire.from, self.graph.take_peaks(wire.from));
+    /// Session::meter (parts.cpp:1254-1301): take each source's peaks once, then hold this tick's meters.
+    /// Session::service is the control thread, not the audio thread; like the C++ meter, this tick may allocate.
+    // The 0.99 hold is the C++ tick decay, and 16 is Graph::meterChannels (graph.h).
+    pub(super) fn meter(&mut self) {
+        // std::max returns its first argument unless the second is greater, including for NaN and signed zero.
+        let max = |a: f64, b: f64| if a < b { b } else { a };
+        let mut peaks: BTreeMap<u32, [f32; 16]> = BTreeMap::new();
+        for w in &self.wires {
+            if w.kind == WireKind::Audio && !peaks.contains_key(&w.from) {
+                peaks.insert(w.from, self.graph.take_peaks(w.from));
             }
         }
         let mut wires: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
         let mut parts: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-        for wire in &self.wires {
-            if wire.kind != WireKind::Audio {
+        for w in &self.wires {
+            if w.kind != WireKind::Audio {
                 continue;
             }
-            let Some(channels) = channels_of(&self.graph, wire.from, wire.from_port, false) else { continue };
-            let mut bars = vec![0.0f64; (channels as usize).min(16)];
+            let Some(channels) = channels_of(&self.graph, w.from, w.from_port, false) else { continue };
+            let mut bars: Vec<f64> = vec![0.0; channels.min(16) as usize];
             let mut offset = 0u32;
-            if wire.from != GRAPH_INPUT && wire.from != GRAPH_OUTPUT {
-                if let Some(hosted) = self.graph.node(wire.from) {
-                    hosted.host.ports(false, |ports| {
-                        for port in ports {
-                            if port.id == wire.from_port {
-                                break;
-                            }
-                            offset += port.channels;
+            if w.from != GRAPH_INPUT && w.from != GRAPH_OUTPUT {
+                if let Some(n) = self.graph.node(w.from) {
+                    n.host.ports(false, |ports| {
+                        for p in ports {
+                            if p.id == w.from_port { break; }
+                            offset += p.channels;
                         }
                     });
                 }
             }
-            let source = peaks.get(&wire.from).copied().unwrap_or([0.0; 16]);
-            if !wire.mute {
-                if let Some(compiled) = pairs(&self.graph, wire) {
+            let source = peaks.get(&w.from).copied().unwrap_or([0.0; 16]);
+            if !w.mute {
+                if let Some(compiled) = pairs(&self.graph, w, w.level) {
                     for (from, _, gain) in compiled {
-                        let at = from as usize;
-                        if at < bars.len() && offset + from < 16 {
-                            bars[at] = bars[at].max(f64::from(source[(offset + from) as usize]) * gain * wire.level);
+                        let channel = offset + from;
+                        if let (Some(bar), Some(&peak)) = (bars.get_mut(from as usize), source.get(channel as usize)) {
+                            *bar = max(*bar, f64::from(peak) * gain);
                         }
                     }
                 }
             }
-            if wire.fader && wire.owner == WireOwner::Part && wire.via.is_empty() {
-                let part = parts.entry(wire.part).or_default();
-                part.resize(part.len().max(bars.len()), 0.0);
-                for (channel, value) in bars.iter().enumerate() {
-                    part[channel] = part[channel].max(*value);
-                }
+            if w.fader && w.owner == WireOwner::Part && w.via.is_empty() {
+                let part = parts.entry(w.part).or_default();
+                if part.len() < bars.len() { part.resize(bars.len(), 0.0); }
+                for (slot, value) in part.iter_mut().zip(&bars) { *slot = max(*slot, *value); }
             }
-            if wire.owner == WireOwner::Part && wire.enabled {
-                for via in &wire.via {
-                    let bus = parts.entry(via.bus).or_default();
-                    bus.resize(bus.len().max(bars.len()), 0.0);
-                    if via.mute {
-                        continue;
-                    }
-                    let mut at = wire.clone();
-                    at.pan = via.pan;
-                    if let Some(compiled) = pairs(&self.graph, &at) {
+            if w.owner == WireOwner::Part && w.enabled {
+                for v in &w.via {
+                    let bus = parts.entry(v.bus).or_default();
+                    if bus.len() < bars.len() { bus.resize(bars.len(), 0.0); }
+                    if v.mute { continue; }
+                    let mut at = w.clone();
+                    at.pan = v.pan;
+                    if let Some(compiled) = pairs(&self.graph, &at, v.level) {
                         for (from, _, gain) in compiled {
-                            let channel = from as usize;
-                            if channel < bus.len() && offset + from < 16 {
-                                bus[channel] = bus[channel].max(f64::from(source[(offset + from) as usize]) * gain * via.level);
+                            let channel = offset + from;
+                            if let (Some(bar), Some(&peak)) = (bus.get_mut(from as usize), source.get(channel as usize)) {
+                                *bar = max(*bar, f64::from(peak) * gain);
                             }
                         }
                     }
                 }
             }
+            wires.insert(w.id, bars);
         }
-        for part in &self.parts {
-            parts.entry(part.id).or_default();
-        }
-        let hold = |held: &mut BTreeMap<u32, Vec<f64>>, now: &mut BTreeMap<u32, Vec<f64>>| {
-            for (id, bars) in now.iter_mut() {
-                if let Some(previous) = held.get(id) {
-                    for (channel, value) in bars.iter_mut().enumerate() {
-                        if let Some(old) = previous.get(channel) {
-                            *value = value.max(old * 0.99);
-                        }
-                    }
-                }
-            }
-            std::mem::swap(held, now);
-        };
+        for p in &self.parts { parts.entry(p.id).or_default(); }
         let mut meters = self.shared.meter_state.meters.lock().unwrap_or_else(PoisonError::into_inner);
         let mut wire_meters = self.shared.meter_state.wire_meters.lock().unwrap_or_else(PoisonError::into_inner);
-        hold(&mut meters, &mut parts);
-        hold(&mut wire_meters, &mut wires);
+        for (id, bars) in &mut parts {
+            if let Some(old) = meters.get(id) {
+                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
+            }
+        }
+        for (id, bars) in &mut wires {
+            if let Some(old) = wire_meters.get(id) {
+                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
+            }
+        }
+        *meters = parts;
+        *wire_meters = wires;
     }
 
+    /// Session::partMeters: the held part peaks, with the note costs of all the part's plugins.
     pub fn part_meters(&self) -> Vec<PartMeter> {
         let mut out = Vec::new();
         let meters = self.shared.meter_state.meters.lock().unwrap_or_else(PoisonError::into_inner);
-        for (part, channels) in meters.iter() {
-            let peak = channels.iter().copied().fold(0.0, f64::max);
+        for (&part, channels) in meters.iter() {
+            let peak = meter_peak(channels);
             let (mut stolen, mut hard_chokes) = (0, 0);
-            if let Ok(nodes) = self.nodes_of(*part) {
-                for node in nodes {
-                    if let Some(cost) = self.graph.note_cost(node) {
+            if let Ok(p) = self.find_part(part) {
+                if let Ok(nodes) = self.nodes_of(p.id) {
+                    for node in nodes {
+                        let cost = self.graph.note_cost(node).unwrap_or_default();
                         stolen += cost.stolen + cost.stolen_for_device;
                         hard_chokes += cost.hard_chokes;
                     }
                 }
             }
-            out.push(PartMeter { part: *part, peak, channels: channels.clone(), stolen, hard_chokes });
+            out.push(PartMeter { part, peak, channels: channels.clone(), stolen, hard_chokes });
         }
         out
     }
 
+    /// Session::wireMeters: the held audio-wire peaks.
     pub fn wire_meters(&self) -> Vec<WireMeter> {
         let meters = self.shared.meter_state.wire_meters.lock().unwrap_or_else(PoisonError::into_inner);
-        meters
-            .iter()
-            .map(|(wire, channels)| WireMeter {
-                wire: *wire,
-                peak: channels.iter().copied().fold(0.0, f64::max),
-                channels: channels.clone(),
-            })
-            .collect()
+        meters.iter().map(|(&wire, channels)| WireMeter { wire, peak: meter_peak(channels), channels: channels.clone() }).collect()
     }
 }
