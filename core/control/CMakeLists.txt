@@ -175,6 +175,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/pads.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/wires_edit.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_sends.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts_chain.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/undo.txt"
@@ -207,7 +209,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
@@ -234,11 +237,19 @@ if(NOT CMAKE_CROSSCOMPILING)
         OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} test --release --locked
         -p oscairn-control -p oscairn-layout --target-dir "${control_cargo_dir}")
     set(oscairn_replay_rust "${control_cargo_dir}/release/oscairn-replay-rust${CMAKE_EXECUTABLE_SUFFIX}")
+    set(control_built --bins)
+    set(control_lib "")
+    set(control_env "")
+    if(OSCAIRN_CONTROL STREQUAL "rust") # and the staticlib the engine host links (hosts/engine), with the engine core's features and flags (Cargo.toml)
+        list(APPEND control_built --lib ${engine_core_features})
+        set(control_env ${engine_core_env})
+        set(control_lib "${control_cargo_dir}/release/${CMAKE_STATIC_LIBRARY_PREFIX}oscairn_control${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    endif()
     add_custom_target(oscairn_control_rust ALL COMMAND ${control_cargo} ${core_cargo_source} --no-run
-        COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
+        COMMAND ${CMAKE_COMMAND} -E env ${control_env} RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} OSCAIRN_VERSION=${PROJECT_VERSION}
             OSCAIRN_VERSIONS_WORKER=${control_versions_worker} ${SAMPLEPACK_CARGO} build --release --locked
-            -p oscairn-control --bins --target-dir "${control_cargo_dir}" ${core_cargo_source}
-        BYPRODUCTS "${oscairn_replay_rust}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
+            -p oscairn-control ${control_built} --target-dir "${control_cargo_dir}" ${core_cargo_source}
+        BYPRODUCTS "${oscairn_replay_rust}" ${control_lib} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
     # A fixture plugin for tests/held_removed.rs; not under ThreadSanitizer, where the Rust cannot load it (above).
     set(control_rust_env "")
@@ -268,8 +279,8 @@ elseif(OSCAIRN_CONTROL STREQUAL "rust")
     set(control_lib_cmds)
     set(control_libs)
     foreach(triple IN LISTS _sp_triples)
-        list(APPEND control_lib_cmds COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
-            --target ${triple} --target-dir "${control_cargo_dir}")
+        list(APPEND control_lib_cmds COMMAND ${CMAKE_COMMAND} -E env ${engine_core_env} RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION} OSCAIRN_RELEASE=${OSCAIRN_RELEASE} ${SAMPLEPACK_CARGO} build --lib --release --locked ${core_cargo_source}
+            --target ${triple} --target-dir "${control_cargo_dir}" ${engine_core_features}) # the engine core's features and flags (rust/Cargo.toml)
         list(APPEND control_libs "${control_cargo_dir}/${triple}/release/${control_lib_name}")
     endforeach()
     list(GET control_libs 0 control_lib)
@@ -280,6 +291,9 @@ elseif(OSCAIRN_CONTROL STREQUAL "rust")
     endif()
     add_custom_target(oscairn_control_rust ALL ${control_lib_cmds} BYPRODUCTS ${control_libs}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust" COMMENT "cargo build the Rust control layer (${_sp_triples})" VERBATIM)
+endif()
+if(OSCAIRN_CONTROL STREQUAL "rust")
+    # The engine host on the Rust Session (hosts/engine/RustEngine.h); its C seam is include/oscairn/control_rust.h.
     add_library(oscairn_control_rust_lib STATIC IMPORTED GLOBAL)
     set_target_properties(oscairn_control_rust_lib PROPERTIES IMPORTED_LOCATION "${control_lib}")
     add_dependencies(oscairn_control_rust_lib oscairn_control_rust)

@@ -465,6 +465,7 @@ namespace
             Session s;
             std::vector<float> left = std::vector<float>(size_t(frames) * 30000); // every block's left channel, in order
             std::vector<char> lost = std::vector<char>(30000); // per block: process() said it lost one
+            std::atomic<bool> hold{false}, held{false}; // test-only: hold the callback to reproduce a preempted audio thread
             std::atomic<size_t> block{0}; std::atomic<bool> done{false};
             std::atomic<int> paceUs{1000};
             std::thread audio;
@@ -475,6 +476,8 @@ namespace
                     auto next = std::chrono::steady_clock::now();
                     while(!done)
                     {
+                        while(hold.load(std::memory_order_acquire) && !done) { held.store(true, std::memory_order_release); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+                        held.store(false, std::memory_order_release);
                         const bool whole = s.process(out, frames);
                         const auto b = block.load(std::memory_order_relaxed);
                         if(b < lost.size()) lost[b] = !whole;
@@ -966,6 +969,56 @@ namespace
             check(!whole(t.between, 48000), "steps, crawling audio: the fade cut short by its cap: " + std::to_string(t.between) + " samples between");
             if(l.intact(from, l.block.load() - 1, "steps, crawling audio: cut short as a ramp, not a step"))
                 check(t.reached && t.step <= .05f * .2f, "steps, crawling audio: cut short as a ramp, not a step: a step of " + std::to_string(t.step));
+            l.s.note(false, 1, 0); l.s.setBudget({});
+        }
+        // Issue 760: a callback preempted at the start of the fade is not stopped audio. Hold it past the initial
+        // fadeSeconds, then let it render: the final one-block ramp must be heard before the old node goes.
+        // The 300 ms hold is two of the 150 ms fadeSeconds in session.h; the step bound is the existing issue-350 ramp bound.
+        {
+            const auto lone = tempPath / "steps-lone-preempted"; many(lone, 0, argv[4], 1);
+            Live l; l.serve(4);
+            load(l.s, lone); l.serve(20);
+            l.s.note(true, 1, .8); l.serve(10);
+            l.s.setBudget({64}); l.s.forgetMeasurements();
+            const auto one = l.memoryOf(0), next = l.s.estimate(incoming.string()).memory;
+            allow(l.s, next + one / 2); l.s.forgetMeasurements();
+            l.hold.store(true, std::memory_order_release);
+            while(!l.held.load(std::memory_order_acquire)) std::this_thread::yield();
+            const auto from = l.block.load();
+            std::thread resume([&] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); l.hold.store(false, std::memory_order_release); });
+            const auto w = load(l.s, incoming);
+            resume.join();
+            l.paceUs.store(1000, std::memory_order_relaxed);
+            l.serve(20);
+            const auto endBlock = l.block.load() - 1;
+            const auto t = transition(l, from - 1, endBlock, .2f, 0);
+            bool lost = false; for(size_t b = from; b < endBlock; ++b) lost = lost || l.lost[b];
+            ++sampleChecks;
+            if(lost) { ++sampleChecksSkipped; std::printf("steps, preempted audio: the machine lost a block: not checked\n"); }
+            else check(t.reached && t.step <= .05f * .2f, "steps, preempted audio: the final ramp is heard, not a cut: a step of " + std::to_string(t.step));
+            std::printf("steps, preempted audio: the load took %.0f ms, %zu samples between, the largest step %.5f\n", w.ms, t.between, t.step);
+            l.s.note(false, 1, 0); l.s.setBudget({});
+        }
+        // Issue 760: a callback stopped for good must not hold a Performance switch until the 13 x fadeSeconds cap.
+        // Keep it held throughout open(); the final ramp gets one fadeSeconds, then the existing 10 x -> 13 x crawling
+        // grace. Exclude read and publish from open()'s time; one more fadeSeconds allows control-thread scheduling around fadeOut.
+        {
+            const auto lone = tempPath / "steps-lone-stopped"; many(lone, 0, argv[4], 1);
+            Live l; l.serve(4);
+            load(l.s, lone); l.serve(20);
+            l.s.note(true, 1, .8); l.serve(10);
+            l.s.setBudget({64}); l.s.forgetMeasurements();
+            const auto one = l.memoryOf(0), next = l.s.estimate(incoming.string()).memory;
+            allow(l.s, next + one / 2); l.s.forgetMeasurements();
+            l.hold.store(true, std::memory_order_release);
+            while(!l.held.load(std::memory_order_acquire)) std::this_thread::yield();
+            const auto w = load(l.s, incoming);
+            const double fadeSeconds = .15; // Session::fadeSeconds, session.h
+            const double bound = (1 + (13 - 10)) * fadeSeconds * 1000;
+            const double fadeAndOther = w.open.total - w.open.read - w.open.publish;
+            std::printf("steps, stopped audio: the load took %.0f ms, open %.0f ms, fade and other %.0f ms\n", w.ms, w.open.total, fadeAndOther);
+            check(fadeAndOther < bound + fadeSeconds * 1000, "steps, stopped audio: the switch returned within the stopped-callback bound: " + std::to_string(fadeAndOther) + " ms");
+            l.hold.store(false, std::memory_order_release);
             l.s.note(false, 1, 0); l.s.setBudget({});
         }
         // Issue 350: a node ringing out still renders, so its missed deadlines are the session's. The slow fixture takes 2 ms a

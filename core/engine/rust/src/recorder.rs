@@ -188,11 +188,17 @@ impl Ring {
         let block_len = (max_frames as usize)
             .checked_mul(channels as usize)
             .ok_or_else(|| Error::Invalid("block buffer size overflow".into()))?;
-        let mut data = Vec::with_capacity(data_len);
+        // Memory that is not there refuses the take, as the C++'s std::bad_alloc does, rather than ending the engine.
+        let refused = |_| Error::Io("std::bad_alloc".into());
+        let mut data = Vec::new();
+        data.try_reserve_exact(data_len).map_err(refused)?;
         data.resize_with(data_len, || AtomicU32::new(0));
         let data = data.into_boxed_slice();
         mlock_slice(&data);
-        let block = UnsafeCell::new(vec![0.0_f32; block_len].into_boxed_slice());
+        let mut block = Vec::new();
+        block.try_reserve_exact(block_len).map_err(refused)?;
+        block.resize(block_len, 0.0_f32);
+        let block = UnsafeCell::new(block.into_boxed_slice());
         Ok(Arc::new(Self { data, block, block_len, channels, capacity, written: AtomicU64::new(0), first: AtomicU64::new(UNSET) }))
     }
 
@@ -1844,6 +1850,13 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// A ring too large for memory refuses the take (the C++'s bad_alloc, record.start's "drive"), no panic or abort.
+    #[test]
+    fn a_ring_past_memory_is_refused() {
+        let huge = (isize::MAX as u64) / 2;
+        assert!(matches!(Ring::new(2, huge, 512), Err(Error::Io(m)) if m == "std::bad_alloc"));
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

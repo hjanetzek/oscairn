@@ -6,11 +6,9 @@
 //! may drive a control: the tree under it is flattened into the graph, so the lane's events reach every parameter at
 //! their sample.
 //!
-//! shortcut: no sends yet, so a send target is refused (no such send) and nothing drops them (dropSendTargets); no
-//! splits, so a part's plugins are its chain (nodesOf). noteBases and settleLanes come with the Performance section that
-//! loads controls.
+//! noteBases and settleLanes come with the Performance section that loads controls.
 
-use super::Session;
+use super::{Session, SPLIT_MARK};
 use clap_sys::ext::params::{CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_engine_core::graph::{ControlCurve, ControlTarget, ControlTargets, Graph, Host, GRAPH_INPUT, GRAPH_OUTPUT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -484,7 +482,14 @@ impl Drive for SessionDrive<'_> {
                     self.faders = true;
                 }
             }
-            TargetKind::SendLevel => {} // shortcut: no sends yet
+            TargetKind::SendLevel => {
+                for p in s.parts.iter_mut().filter(|p| p.id == t.part) {
+                    for send in p.sends.iter_mut().filter(|send| send.bus == t.bus) {
+                        send.level = v;
+                        self.faders = true;
+                    }
+                }
+            }
             TargetKind::Morph => s.morph_scenes(t.scene_from, t.scene_to, v)?,
             TargetKind::Macro => {} // drive's own
         }
@@ -502,9 +507,24 @@ impl Session {
     fn find_macro_mut(&mut self, id: u32) -> Result<&mut Macro, String> {
         self.controls.list.iter_mut().find(|m| m.id == id).ok_or_else(|| "unknown control".to_owned())
     }
-    /// Session::nodesOf: a part's plugins.
+    /// Session::nodesOf: a part's chains' and lanes' boxes, and its splits' Split and Join nodes.
     pub(super) fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
-        let mut out: BTreeSet<u32> = self.find_part(part)?.chain.iter().copied().collect();
+        let part = self.find_part(part)?;
+        let mut out = BTreeSet::new();
+        let mut add = |chain: &[u32]| {
+            for &node in chain {
+                if node & SPLIT_MARK == 0 {
+                    out.insert(node);
+                }
+            }
+        };
+        add(&part.chain);
+        for split in &part.splits {
+            add(&[split.splitter, split.joiner]);
+            for lane in &split.lanes {
+                add(&lane.chain);
+            }
+        }
         out.remove(&0);
         Ok(out)
     }
@@ -522,7 +542,15 @@ impl Session {
             }
             TargetKind::PartLevel => self.parts.iter().find(|p| p.id == t.part).map_or(1.0, |p| p.level.clamp(0.0, 1.0)),
             TargetKind::PartMute => self.parts.iter().find(|p| p.id == t.part).map_or(0.0, |p| if p.mute { 1.0 } else { 0.0 }),
-            TargetKind::SendLevel => return Err("no such send".into()), // shortcut: no sends yet
+            TargetKind::SendLevel => {
+                let send = self
+                    .parts
+                    .iter()
+                    .find(|p| p.id == t.part)
+                    .and_then(|p| p.sends.iter().find(|s| s.bus == t.bus))
+                    .ok_or_else(|| "no such send".to_owned())?;
+                send.level.clamp(0.0, 1.0)
+            }
             TargetKind::Macro => self.controls.list.iter().find(|m| m.id == t.macro_id).map_or(0.0, |m| m.value),
             TargetKind::Morph => 0.0,
         })
@@ -601,8 +629,10 @@ impl Session {
                     if owner != 0 && t.part != owner {
                         return Err("a part's control targets only the part's own sends".into());
                     }
-                    self.find_part(t.part)?;
-                    return Err("no such send".into()); // shortcut: no sends yet
+                    let part = self.find_part(t.part)?;
+                    if !part.sends.iter().any(|s| s.bus == t.bus) {
+                        return Err("no such send".into());
+                    }
                 }
                 TargetKind::Morph => {
                     if owner != 0 {
@@ -872,6 +902,7 @@ impl Session {
         self.quietly(|s| {
             let mut faders = false;
             let before = s.fader_levels();
+            let sends_before = s.parts.clone(); // for the send levels its targets move
             s.drive_macro(id, value, &mut faders)?;
             // The lanes' controls start from the values the controls have now (nothing else waiting to commit).
             if !s.staged && s.stage_controls() {
@@ -881,8 +912,20 @@ impl Session {
                 return Ok(());
             }
             let after = s.fader_levels();
-            // shortcut: no sends or static faders yet, so a part with a fader slot is live (liveFader, liveSend).
-            let live = s.parts.iter().zip(&before).zip(&after).all(|((p, b), a)| b == a || s.fader_slots.contains_key(&p.id));
+            // Faders and sends with live gains move without a plan; any other compiles one, its gains ramping.
+            let mut live = true;
+            for ((part, was), now) in s.parts.iter().zip(&before).zip(&after) {
+                if was != now && !s.live_fader(part.id) {
+                    live = false;
+                }
+            }
+            for (part, old) in s.parts.iter().zip(&sends_before) {
+                for (send, was) in part.sends.iter().zip(&old.sends) {
+                    if send != was && !s.live_send(part.id, send.bus) {
+                        live = false;
+                    }
+                }
+            }
             let muted = before.iter().zip(&after).any(|(b, a)| b.1 != a.1);
             if live {
                 s.build_parts()?;

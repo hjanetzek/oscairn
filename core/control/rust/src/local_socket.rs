@@ -2500,7 +2500,8 @@ mod tests {
         server.poll(&mut s, t1);
         app.poll().unwrap();
         let ping_notices = app.take_notifications();
-        let ping_line = ping_notices.iter().find(|n| n.contains("apps.ping")).expect("app receives apps.ping");
+        // The newest ping: an older one may still be queued from before t1, and answering it leaves the newer unanswered (silent grows).
+        let ping_line = ping_notices.iter().rev().find(|n| n.contains("apps.ping")).expect("app receives apps.ping");
         let ping_num: u64 = ping_line.split(r#""ping":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
         let pong = call_now(&mut server, &mut s, &mut app, "apps.pong", &format!(r#"{{"ping":{ping_num}}}"#), t1);
         assert!(pong.contains(r#""accepted":true"#), "{pong}");

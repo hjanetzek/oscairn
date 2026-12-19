@@ -10,7 +10,8 @@
 
 use oscairn_control::local_transport::{self, Stream};
 use oscairn_control::rpc::MAX_MESSAGE_BYTES;
-use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, EndpointKind, MidiEndpoint, SessionAudio, GROUP_ROLES};
+use oscairn_control::session::{ControlGroup, ControlInput, ControlInputKind, EndpointKind, MidiClockEvent, MidiEndpoint, SessionAudio, GROUP_ROLES};
+use oscairn_engine_core::Event;
 use oscairn_control::{transcript::mark, JsonRpc, LocalServer, Session};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -84,6 +85,16 @@ struct Replay {
     app_clients: std::collections::BTreeSet<u32>,
     inputs: Vec<MidiEndpoint>, // the host's MIDI inputs, as "! input" lines gave them
     panel: Vec<ControlGroup>,  // the host profile's groups, as "! panel" lines gave them
+    outputs: Vec<MidiEndpoint>, // the host's MIDI outputs, as "! output" lines gave them
+    input_channels: u32,        // the session's audio inputs ("! session RATE FRAMES INPUTS")
+    events: Vec<(Event, u8)>,   // "! event" lines', for the next render's first block
+    clocks: Vec<MidiClockEvent>, // "! clock" lines', likewise
+}
+
+/// "HEX": 1 to 3 bytes in lowercase hex.
+fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    (hex.len().is_multiple_of(2) && (2..=6).contains(&hex.len()) && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| (0..hex.len() / 2).filter_map(|i| hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect())
 }
 
 impl Replay {
@@ -119,10 +130,27 @@ impl Replay {
         let (mut left, mut right) = (vec![0f32; length as usize], vec![0f32; length as usize]);
         let mut hash: u64 = 1_469_598_103_934_665_603; // as the C++ driver starts it (FNV-1a's basis, its last digit left out)
         let mut silent = true;
-        for _ in 0..blocks {
+        // The audio inputs, as replay.cpp's: each channel a ramp, (frame + 7 * channel) % 64 / 64 - 0.5, over the whole render.
+        let mut inputs = vec![vec![0f32; length as usize]; self.input_channels as usize];
+        let (events, sources): (Vec<Event>, Vec<u8>) = std::mem::take(&mut self.events).into_iter().unzip();
+        let clocks = std::mem::take(&mut self.clocks);
+        let mut midi = Vec::new();
+        for block in 0..blocks {
+            for (c, channel) in inputs.iter_mut().enumerate() {
+                for (i, x) in channel.iter_mut().enumerate() {
+                    *x = ((block as usize * length as usize + i + 7 * c) % 64) as f32 / 64.0 - 0.5;
+                }
+            }
+            let ins: Vec<*const f32> = inputs.iter().map(|c| c.as_ptr()).collect();
             session.service()?;
-            if !audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], length) {
+            let first = block == 0;
+            let (e, c, t) = if first { (&events[..], &clocks[..], &sources[..]) } else { (&[][..], &[][..], &[][..]) };
+            if !audio.process_with(&ins, &[left.as_mut_ptr(), right.as_mut_ptr()], length, e, c, t) {
                 return Err("render failed".into());
+            }
+            for m in audio.midi_output() {
+                let bytes: String = m.bytes.iter().take(m.size as usize).map(|b| format!("{b:02x}")).collect();
+                midi.push(format!(r#""{block}/{} {} {bytes}""#, m.time, m.ports));
             }
             session.service()?;
             for x in left.iter().chain(&right) {
@@ -132,7 +160,8 @@ impl Replay {
                 }
             }
         }
-        let reply = format!(r#"{{"silent":{silent},"hash":"{hash:016x}"}}"#);
+        let midi = if midi.is_empty() { String::new() } else { format!(r#","midi":[{}]"#, midi.join(",")) };
+        let reply = format!(r#"{{"silent":{silent},"hash":"{hash:016x}"{midi}}}"#);
         mark(format!("< {reply}").as_bytes());
         self.answer(&reply);
         Ok(())
@@ -233,10 +262,18 @@ impl Replay {
             "session" => {
                 let rate: f64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0.0);
                 let frames: u32 = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                // INPUTS: an audio input port of that many channels, sent from the graph input (none: no inputs).
+                let inputs: u32 = match words.next() {
+                    Some(w) => w.parse().ok().filter(|&n| (1..=8).contains(&n)).ok_or("session RATE FRAMES [INPUTS], INPUTS 1 to 8")?,
+                    None => 0,
+                };
                 if self.session.is_some() || rate <= 0.0 || frames == 0 {
                     return Err("one session, with a rate and a block size".into());
                 }
-                let mut session = Session::new(rate, frames)?;
+                use oscairn_engine_core::graph::Port;
+                let layout = if inputs > 0 { vec![Port { id: 0, channels: inputs }] } else { Vec::new() };
+                let mut session = Session::with_layout(rate, frames, layout, vec![Port { id: 0, channels: 2 }])?;
+                self.input_channels = inputs;
                 self.audio = session.take_audio();
                 self.session = Some(session);
                 mark(text);
@@ -273,6 +310,42 @@ impl Replay {
                 self.inputs.push(MidiEndpoint { kind: EndpointKind::Usb, source, name: name.to_owned(), port: 0 });
                 let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
                 session.set_midi_inputs(self.inputs.clone());
+                mark(text);
+            }
+            "output" => {
+                // A MIDI output the host has (a USB one), numbered SOURCE, its name to the end of the line (replay.cpp's output).
+                let number: u8 = words.next().and_then(|w| w.parse().ok()).filter(|s| (1..=63).contains(s)).ok_or("output NUMBER NAME, NUMBER 1 to 63")?;
+                let name = rest.split_once(' ').and_then(|(_, r)| r.trim_start().split_once(' ')).map_or("", |(_, n)| n.trim_start());
+                if name.is_empty() {
+                    return Err("output NUMBER NAME, NUMBER 1 to 63".into());
+                }
+                self.outputs.retain(|e| e.source != number);
+                self.outputs.push(MidiEndpoint { kind: EndpointKind::Usb, source: number, name: name.to_owned(), port: 0 });
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                session.set_midi_outputs(self.outputs.clone());
+                mark(text);
+            }
+            "event" => {
+                // "event SOURCE HEX": a MIDI message from that input (255: untagged) into the graph at the next render's
+                // first block, at frame 0, as the audio thread hands the host's MIDI to process (replay.cpp's event).
+                let source: Option<u8> = words.next().and_then(|w| w.parse().ok());
+                let (Some(source), Some(bytes)) = (source, words.next().and_then(hex_bytes)) else {
+                    return Err("event SOURCE HEX, 1 to 3 bytes in lowercase hex".into());
+                };
+                let at = |i: usize| bytes.get(i).copied().unwrap_or(0);
+                self.events.push((Event::midi(at(0), at(1), at(2), 0), source));
+                mark(text);
+            }
+            "clock" => {
+                // "clock STATUS SAMPLE POSITION": a MIDI clock message (hex status) at an absolute sample, into the next
+                // render's first block (replay.cpp's clock).
+                let status = words.next().and_then(|w| u8::from_str_radix(w, 16).ok());
+                let sample: Option<i64> = words.next().and_then(|w| w.parse().ok());
+                let position: Option<u16> = words.next().and_then(|w| w.parse().ok());
+                let (Some(status), Some(sample_time), Some(song_position)) = (status, sample, position) else {
+                    return Err("clock STATUS SAMPLE POSITION".into());
+                };
+                self.clocks.push(MidiClockEvent { status, sample_time, song_position });
                 mark(text);
             }
             "midi" => {
