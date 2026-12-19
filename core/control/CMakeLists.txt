@@ -222,7 +222,9 @@ if(OSCAIRN_POSIX_HOST)
     endif()
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
-set(control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts" ${control_posix_transcripts})
+file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
+list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
+list(APPEND control_replay_transcripts ${control_posix_transcripts})
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
