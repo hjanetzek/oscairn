@@ -17,7 +17,7 @@
 use super::assignments::{resolve_controls, Assignment, AssignmentKind, AssignmentSource, ResolvedControl, ScreenPage};
 use super::controls::{drive, Destination, Drive, LiveValues, Macro, MacroTarget, TargetKind};
 use super::parts::MidiEndpoint;
-use super::scenes::{Launch, Scene, SceneCurve, WireMix, WireRef, ENABLED, MAPPINGS, MIX, MUTES, PARAMETERS};
+use super::scenes::{Launch, LaneState, Scene, SceneCurve, WireMix, WireRef, ENABLED, MAPPINGS, MIX, MUTES, PARAMETERS};
 use super::{Session, WireOwner, MASTER_SLOTS};
 use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_engine_core::graph::Graph;
@@ -834,6 +834,10 @@ impl ControllerMapping {
 
 /// An assignment's kind, node, param and id: a value's place in the snapshot.
 type Key = (i32, u32, u32, u32);
+
+/// A send's level among the values, beside the assignments' kinds: {SEND_KEY, 0, bus, part}.
+const SEND_KEY: i32 = 100;
+
 fn key(a: &Assignment) -> Key {
     (a.kind as i32, a.node, a.param, a.id)
 }
@@ -869,6 +873,7 @@ pub(super) struct ControllerInput {
     scene: u32,
     slots: BTreeMap<u32, u8>,     // each live part's gain slot
     pans: BTreeMap<u32, [u8; 2]>, // each live pan's slots
+    sends: BTreeMap<(u32, u32), u8>, // each live send's slot, by (part, bus)
     master: bool,                 // whether the master is live
     stereo: bool,                 // and its pan a balance
     scenes: Vec<Scene>,           // for morphs and scene buttons
@@ -917,6 +922,7 @@ impl Default for ControllerInput {
             scene: 0,
             slots: BTreeMap::new(),
             pans: BTreeMap::new(),
+            sends: BTreeMap::new(),
             master: false,
             stereo: false,
             scenes: Vec::new(),
@@ -1178,6 +1184,19 @@ impl ControllerInput {
                 self.write(reach.graph, l, (1.0 - pan).min(1.0));
                 self.write(reach.graph, r, (1.0 + pan).min(1.0));
             }
+            for x in &p.sends {
+                if let Some(&slot) = self.sends.get(&(p.part, x.0)) {
+                    let mut v = x.1;
+                    if let Some(f) = f {
+                        for was in &f.sends {
+                            if was.0 == x.0 {
+                                v = gain(was.1, x.1);
+                            }
+                        }
+                    }
+                    self.write(reach.graph, slot, v);
+                }
+            }
         }
         if scope & MIX != 0 && self.master {
             let (level, pan) = match end {
@@ -1276,7 +1295,7 @@ impl Drive for SnapshotDrive<'_, '_> {
             TargetKind::Parameter => values.get(&kind_key(AssignmentKind::Parameter, m.node, m.param, 0)).copied(),
             TargetKind::PartLevel => Some(values.get(&kind_key(AssignmentKind::PartLevel, 0, 0, m.part)).map_or(1.0, |v| v.clamp(0.0, 1.0))),
             TargetKind::PartMute => Some(values.get(&kind_key(AssignmentKind::PartMute, 0, 0, m.part)).copied().unwrap_or(0.0)),
-            TargetKind::SendLevel => None, // shortcut: no sends yet
+            TargetKind::SendLevel => values.get(&(SEND_KEY, 0, m.bus, m.part)).map(|v| v.clamp(0.0, 1.0)),
             TargetKind::Macro => Some(self.c.macros.iter().find(|x| x.id == m.macro_id).map_or(0.0, |x| x.value)),
             TargetKind::Morph => Some(0.0),
         }
@@ -1295,7 +1314,16 @@ impl Drive for SnapshotDrive<'_, '_> {
             }
             TargetKind::PartLevel => c.set_fader(self.reach.graph, m.part, Some(x), None),
             TargetKind::PartMute => c.set_fader(self.reach.graph, m.part, None, Some(x >= 0.5)),
-            TargetKind::SendLevel => {} // shortcut: no sends yet
+            TargetKind::SendLevel => {
+                let k = (SEND_KEY, 0, m.bus, m.part);
+                if let Some(value) = c.values.get_mut(&k) {
+                    *value = x;
+                    c.unapplied.insert(k);
+                    if let Some(&slot) = c.sends.get(&(m.part, m.bus)) {
+                        c.write(self.reach.graph, slot, x); // a live send is heard at the next block
+                    }
+                }
+            }
             TargetKind::Morph => c.morph(self.reach, m.scene_from, m.scene_to, x)?,
             TargetKind::Macro => {}
         }
@@ -1648,17 +1676,9 @@ impl Session {
                 (p.level, p.mute) = (level, mute);
             }
         };
-        // shortcut: no static faders yet, so a part with a fader slot is live (liveFader).
-        if self.fader_slots.contains_key(&id) {
+        if self.live_fader(id) {
             // Session::editFaders, its live gains left to the caller.
-            let (parts, wires) = (self.parts.clone(), self.wires.clone());
-            change(self);
-            if let Err(e) = self.build_parts() {
-                (self.parts, self.wires) = (parts, wires);
-                return Err(e);
-            }
-            self.live_edit = true;
-            self.live_mute = self.live_mute || parts.iter().zip(&self.parts).any(|(a, b)| a.mute != b.mute);
+            self.edit_faders(|s| { change(s); Ok(()) }, false)?;
         } else {
             self.edit_wires(|s| {
                 change(s);
@@ -1669,7 +1689,6 @@ impl Session {
     }
 
     /// ControllerInput::liveScene: whether selecting the scene now changes only what blend() plays, and at once.
-    // shortcut: no static faders or pans, sends or splits yet: those checks have nothing to find.
     fn live_scene(&self, s: &Scene) -> bool {
         if s.glide != 0 || self.staged {
             return false;
@@ -1686,17 +1705,42 @@ impl Session {
         if has(MIX) && (s.master_level != self.master_level || s.master_pan != self.master_pan) && self.static_master {
             return false;
         }
-        let live_fader = |part: u32| self.fader_slots.contains_key(&part);
         for state in &s.parts {
             for p in self.parts.iter().filter(|p| p.id == state.part) {
-                if has(MUTES) && (state.solo != p.solo || (state.mute != p.mute && !live_fader(p.id))) {
+                if has(MUTES) && (state.solo != p.solo || (state.mute != p.mute && !self.live_fader(p.id))) {
                     return false;
                 }
                 if !has(MIX) {
                     continue;
                 }
-                if (state.level != p.level && !live_fader(p.id)) || (state.pan != p.pan && !self.pan_slots.contains_key(&p.id)) {
+                if (state.level != p.level && !self.live_fader(p.id)) || (state.pan != p.pan && !self.live_pan(p.id)) {
                     return false;
+                }
+                for send in &p.sends {
+                    for was in &state.sends {
+                        if was.0 == send.bus && was.1 != send.level && !self.live_send(p.id, send.bus) {
+                            return false;
+                        }
+                    }
+                }
+                for sp in &p.splits {
+                    for lane in &state.lanes {
+                        if lane.split != sp.id {
+                            continue;
+                        }
+                        let Some(current) = usize::try_from(lane.lane).ok().and_then(|i| sp.lanes.get(i)) else { continue };
+                        let now = LaneState {
+                            split: lane.split,
+                            lane: lane.lane,
+                            level: current.level,
+                            pan: current.pan,
+                            mute: current.mute,
+                            solo: current.solo,
+                        };
+                        if now != *lane {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -1719,8 +1763,8 @@ impl Session {
                 m.targets.iter().all(|t| match t.kind {
                     TargetKind::Parameter | TargetKind::Morph => true,
                     TargetKind::Macro => live(s, t.macro_id, known),
-                    TargetKind::SendLevel => false, // shortcut: no sends yet (liveSend)
-                    _ => s.fader_slots.contains_key(&t.part),
+                    TargetKind::SendLevel => s.live_send(t.part, t.bus),
+                    _ => s.live_fader(t.part),
                 })
             });
             known.insert(id, all);
@@ -1752,6 +1796,9 @@ impl Session {
         for p in &self.parts {
             values.insert(kind_key(AssignmentKind::PartLevel, 0, 0, p.id), p.level);
             values.insert(kind_key(AssignmentKind::PartMute, 0, 0, p.id), if p.mute { 1.0 } else { 0.0 });
+            for x in &p.sends {
+                values.insert((SEND_KEY, 0, x.bus, p.id), x.level);
+            }
         }
         let mut ranges = BTreeMap::new();
         for (&id, node) in &source.nodes {
@@ -1768,9 +1815,24 @@ impl Session {
                 ranges.insert(k, range);
             }
         }
-        // shortcut: no static faders or pans yet, so every slot given is live.
-        let slots = self.fader_slots.clone();
-        let pans = self.pan_slots.clone();
+        let mut slots = BTreeMap::new();
+        for (&part, &slot) in &self.fader_slots {
+            if self.live_fader(part) {
+                slots.insert(part, slot);
+            }
+        }
+        let mut pans = BTreeMap::new();
+        for (&part, &slot) in &self.pan_slots {
+            if self.live_pan(part) {
+                pans.insert(part, slot);
+            }
+        }
+        let mut sends = BTreeMap::new();
+        for (&(part, bus), &slot) in &self.send_slots {
+            if self.live_send(part, bus) {
+                sends.insert((part, bus), slot);
+            }
+        }
         let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
         let scenes = self.scenes.list.clone();
         let live_scenes: BTreeSet<u32> = scenes.iter().filter(|s| self.live_scene(s)).map(|s| s.id).collect();
@@ -1802,7 +1864,7 @@ impl Session {
         c.macros = macros;
         c.written.clone_from(&self.controls.written);
         (c.mapping_scene, c.scene) = (self.scenes.mapping, self.scenes.selected);
-        (c.slots, c.pans) = (slots, pans);
+        (c.slots, c.pans, c.sends) = (slots, pans, sends);
         (c.master, c.stereo) = (!self.static_master, stereo);
         (c.scenes, c.live_scenes) = (scenes, live_scenes);
         c.ranges = ranges;

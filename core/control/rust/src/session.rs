@@ -525,10 +525,15 @@ pub struct Session {
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
-    // Live gain slots: each part's fader, its pan's left and right, and those given since they were last written.
+    // Live gain slots: each part's fader, its pan's left and right, and each send's level.
     fader_slots: BTreeMap<u32, u8>,
     pan_slots: BTreeMap<u32, [u8; 2]>,
+    send_slots: BTreeMap<(u32, u32), u8>,
     fresh_slots: BTreeSet<u8>,
+    // Faders, pans and sends whose routes had to bake their gains instead of using a slot.
+    static_faders: BTreeSet<u32>,
+    static_pans: BTreeSet<u32>,
+    static_sends: BTreeSet<(u32, u32)>,
     active_outputs: BTreeMap<u32, u64>,
     revision: u64,
     sequence: u64,
@@ -810,7 +815,11 @@ impl Session {
             next_part: 1,
             fader_slots: BTreeMap::new(),
             pan_slots: BTreeMap::new(),
+            send_slots: BTreeMap::new(),
             fresh_slots: BTreeSet::new(),
+            static_faders: BTreeSet::new(),
+            static_pans: BTreeSet::new(),
+            static_sends: BTreeSet::new(),
             active_outputs: BTreeMap::new(),
             revision: 0,
             sequence: 0,
@@ -1036,13 +1045,39 @@ impl Session {
         }
     }
 
-    /// Session::connectPorts for a user wire; the wires compiled into the graph, staged.
+    /// Session::checkZones: a wire's zones, or its part input's, in the C++ order.
+    fn check_zones(zones: &[NoteZone]) -> Result<(), String> {
+        if zones.len() > parts::ZONE_CAPACITY || zones.iter().any(|z| !z.valid()) {
+            return Err("invalid or too many note zones".into());
+        }
+        Ok(())
+    }
+
+    /// Session::connectPorts: a user wire, its ID allocated only after the edit succeeds.
+    pub fn connect_ports(&mut self, wire: Wire) -> Result<u32, String> {
+        self.connect_wire(wire)
+    }
+
     fn connect_wire(&mut self, mut wire: Wire) -> Result<u32, String> {
+        wire.owner = WireOwner::User;
+        wire.part = 0;
         wire.id = self.next_wire;
+        if !wire.level.is_finite() || wire.level < 0.0 || !wire.pan.is_finite() || !(-1.0..=1.0).contains(&wire.pan) {
+            return Err("invalid level or pan".into());
+        }
+        Self::check_zones(&wire.zones)?;
+        if wire.kind == WireKind::Audio && !wire.zones.is_empty() {
+            return Err("audio wires have no note zones".into());
+        }
         match wire.kind {
-            WireKind::Notes if !sends_notes(&self.graph, wire.from) => return Err("the source has no note outputs".into()),
-            WireKind::Notes if !takes_notes(&self.graph, wire.to) => return Err("the destination has no note inputs".into()),
-            WireKind::Notes => {}
+            WireKind::Notes => {
+                if !sends_notes(&self.graph, wire.from) {
+                    return Err("the source has no note outputs".into());
+                }
+                if !takes_notes(&self.graph, wire.to) {
+                    return Err("the destination has no note inputs".into());
+                }
+            }
             WireKind::Audio => {
                 if pairs(&self.graph, &wire).is_none() {
                     let known =
@@ -1057,6 +1092,72 @@ impl Session {
         })?;
         self.next_wire += 1;
         Ok(self.next_wire - 1)
+    }
+
+    /// Session::disconnectWire: one user or part wire by its ID.
+    pub fn disconnect_wire(&mut self, id: u32) -> Result<(), String> {
+        if !self.wires.iter().any(|w| w.id == id) {
+            return Err("unknown wire".into());
+        }
+        self.edit_wires(|s| {
+            s.wires.retain(|w| w.id != id);
+            Ok(())
+        })
+    }
+
+    /// Session::setZones: a note wire's zones.
+    pub fn set_zones(&mut self, id: u32, zones: Vec<NoteZone>) -> Result<(), String> {
+        Self::check_zones(&zones)?;
+        if !self.wires.iter().any(|w| w.id == id && w.kind == WireKind::Notes) {
+            return Err("unknown note wire".into());
+        }
+        self.edit_wires(|s| {
+            let w = s.wires.iter_mut().find(|w| w.id == id).ok_or("unknown note wire")?;
+            w.zones = zones;
+            Ok(())
+        })
+    }
+
+    /// Session::setMix: a user wire's Mix, or the part/send a part wire carries.
+    pub fn set_mix(&mut self, id: u32, level: f64, pan: f64, mute: bool, solo: bool) -> Result<(), String> {
+        if !level.is_finite() || level < 0.0 || !pan.is_finite() || !(-1.0..=1.0).contains(&pan) {
+            return Err("invalid level or pan".into());
+        }
+        let Some(w) = self.wires.iter().find(|w| w.id == id) else {
+            return Err("unknown audio wire".into());
+        };
+        if w.kind != WireKind::Audio {
+            return Err("unknown audio wire".into());
+        }
+        if w.split != 0 {
+            return Err("this wire joins a split's lane: set the lane's Mix".into());
+        }
+        self.edit_wires(|s| {
+            let at = s.wires.iter().position(|w| w.id == id).ok_or("unknown audio wire")?;
+            let was = s.wires.get(at).ok_or("unknown audio wire")?.clone();
+            {
+                let w = s.wires.get_mut(at).ok_or("unknown audio wire")?;
+                (w.level, w.pan, w.mute, w.solo) = (level, pan, mute, solo);
+            }
+            if was.owner == WireOwner::Part && (was.fader || was.send != 0) {
+                let part = s.parts.iter_mut().find(|p| p.id == was.part).ok_or("unknown part")?;
+                if was.send != 0 {
+                    let part_level = part.level;
+                    if let Some(send) = part.sends.iter_mut().find(|send| send.bus == was.send) {
+                        send.level = if was.level > 0.0 { level * send.level / was.level } else if part_level > 0.0 { level / part_level } else { level };
+                    }
+                } else {
+                    let part_level = part.level;
+                    part.level = if was.level > 0.0 { level * part_level / was.level } else { level };
+                    if mute != was.mute {
+                        part.mute = mute;
+                    }
+                    part.pan = (pan - was.share).clamp(-1.0, 1.0);
+                }
+                s.build_parts()?;
+            }
+            Ok(())
+        })
     }
 
     /// Session::connectNotes: a user note wire, once.
