@@ -20,11 +20,14 @@ The first controller is the Native Instruments Maschine Mk2: its pads, patterns 
 
 ## Progress
 
-- [ ] 1. The library as a crate of the Rust workspace, behind the cargo feature `drivenbymoss` (the dependency and the feature built and tested, the catalog read; the CMake option and the offline vendoring open)
-- [x] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the library's two recorded Mk2 sessions replay as recorded, LEDs as the Java version's; the reporter sends the Session's parts, master, transport, undo, drum pads and playing notes change-only, everything again after `refresh` or a Performance load, and a value a command set again after 300 ms). The cursor device, clip and launcher are reported with steps 4 and 5; the configuration folder comes with the wiring.
+- [ ] 1. The library as a crate of the Rust workspace, behind the cargo feature `drivenbymoss` (the dependency and the feature built and tested, the catalog read, the CMake option `OSCAIRN_DRIVENBYMOSS`; the offline vendoring open)
+- [x] 2. The host in the Rust control layer: instances, the backend, the tick, the model reporter; checked against the library's recorded Maschine Mk2 sessions (an instance started on a simulated clock sets up its note input and asks for the model; the library's two recorded Mk2 sessions replay as recorded, LEDs as the Java version's; the reporter sends the Session's parts, master, transport, undo, drum pads and playing notes change-only, everything again after `refresh` or a Performance load, and a value a command set again after 300 ms). The cursor device, clip and launcher are reported with steps 4 and 5; the configuration folder is `drivenbymoss` in the data home.
 - [ ] 3. Notes played into one part, in the Rust graph
 - [ ] 4. Maschine Mk2 pads, patterns and knobs on the Rust Session, checked on a simulated clock
-- [ ] 5. In the engine: MIDI in and out, ports bound by name, the in-process HID transport (after RFC 0049's switch and the engine shell's port)
+- [ ] 5. In the engine: MIDI in and out, ports bound by name, the in-process HID transport. Under way on the engine with `OSCAIRN_CONTROL=rust` (RFC 0049's #762–#764), switched on by `OSCAIRN_DRIVENBYMOSS=1`:
+  - done: a controller bound to each input the catalog names, its raw messages kept from the parts; the library on a thread of its own (its objects are not `Send`, and it keeps state per thread), the control thread handing it MIDI and a model snapshot each tick and carrying out what comes back; MIDI out by the output's name through the engine shell (`hosts/audio/rust`: the Session's `set_drivenbymoss_output`, the shell's `Midi::sender_by_name`), sysex paced; the transport, tempo, undo, track bank, selection, level and mute carried out. Checked on a Session with a simulated Mk2 (LEDs out, a pad played and released, group B selecting the second part);
+  - meanwhile: the note input plays on the control thread into the parts that take the controller's input (step 3 makes it one part); the device, clip and launcher wait for step 4;
+  - open: the check on the hardware, the in-process HID transport.
 - [ ] 6. Settings: choosing a DrivenByMoss controller for a port, its settings kept
 - [ ] 7. More controllers: the Launch Control XL, a Launchpad
 

@@ -34,6 +34,8 @@ libc = "0.2" # signals, Windows' C runtime's too; the lease
 
 [features]
 lv2 = ["oscairn-control/lv2"]
+# RFC drivenbymoss (draft): DrivenByMoss controllers in the Session and their MIDI out (CMake's OSCAIRN_DRIVENBYMOSS).
+drivenbymoss = ["oscairn-control/drivenbymoss", "oscairn-audio-host/drivenbymoss"]
 # The shell, with the devices it plays.
 shell = ["oscairn-audio-host/host"]
 web-rpc = []
