@@ -335,4 +335,30 @@ mod tests {
         assert_eq!(remaining, 0, "the queue is empty afterwards");
         Ok(())
     }
+
+    #[test]
+    fn later_without_a_sound_is_not_deferred() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add_instance("source", &path, "")?;
+        session.first(node)?;
+        let context = session.graph.node(node).and_then(|n| n.host.context()).ok_or("shared context")?;
+        let sound = context.engine.host.prepare_sound("later", &[], "", "", "", "", "").map_err(|f| f.message)?;
+        assert!(context.engine.host.select_sound(sound, 1).map_err(|f| f.message)?);
+        let part = session.add_part("Keys", Default::default(), None)?;
+        session.insert_into_part(part, 0, node, Default::default())?;
+        session.commit()?;
+        let mut audio = session.take_audio().ok_or("no audio half")?;
+        session.service()?;
+        let (mut left, mut right) = ([0f32; 256], [0f32; 256]);
+        // Apply the queued selection through the safe graph/audio path before constructing the context.
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 256));
+        let later = SharedSoundContext::new(context.engine.clone(), 1, 1, None, true).map_err(|e| e)?;
+        later.service();
+        assert_ne!(later.sound(), 0, "later && sound is false when no sound was supplied");
+        Ok(())
+    }
 }
