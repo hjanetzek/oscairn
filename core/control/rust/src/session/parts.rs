@@ -422,6 +422,20 @@ pub struct Send {
     pub bus: u32,
     pub level: f64,
 }
+/// parts.h's PartMidiOut: the hardware outputs a part's notes select, and their channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartMidiOut {
+    pub devices: Vec<DeviceRule>,
+    pub channel: u8,
+}
+/// parts.h's PartSource: the library Sound and revision a part came from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartSource {
+    pub sound: String,
+    pub revision: String,
+    pub name: String,
+    pub modified: bool,
+}
 /// parts.h's ChainPlace: where a chain edit applies, the part's own chain (split 0) or one lane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChainPlace {
@@ -445,12 +459,6 @@ struct BusEntry {
     faders: Vec<u32>,
 }
 
-/// parts.h's PartMidiOut: the MIDI outputs a part selects and its channel (0 keeps each message's own).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PartMidiOut {
-    pub devices: Vec<DeviceRule>,
-    pub channel: u8,
-}
 /// parts.h's Part: an input, the chain of nodes it reaches in order, its splits, and where it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -466,30 +474,9 @@ pub struct Part {
     pub solo: bool,
     pub bus: u32,
     pub sends: Vec<Send>,
+    pub from: PartSource,
     pub midi_out: PartMidiOut,
     pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
-}
-
-/// parts.h's PartMeter: a part's post-fader peaks and the notes it gave up.
-pub struct PartMeter {
-    pub part: u32,
-    pub peak: f64,
-    pub channels: Vec<f64>,
-    pub stolen: u64,
-    pub hard_chokes: u64,
-}
-
-/// parts.h's WireMeter: one audio wire's peaks after its level and pan.
-pub struct WireMeter {
-    pub wire: u32,
-    pub peak: f64,
-    pub channels: Vec<f64>,
-}
-
-/// The C++ max_element peak: empty is zero, and comparisons keep the first value on ties and NaN.
-fn meter_peak(channels: &[f64]) -> f64 {
-    let Some((&first, rest)) = channels.split_first() else { return 0.0 };
-    rest.iter().fold(first, |largest, &value| if largest < value { value } else { largest })
 }
 
 /// checkInput.
@@ -772,115 +759,6 @@ impl Session {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
-    /// Session::meter (parts.cpp:1254-1301): take each source's peaks once, then hold this tick's meters.
-    /// Session::service is the control thread, not the audio thread; like the C++ meter, this tick may allocate.
-    // The 0.99 hold is the C++ tick decay, and 16 is Graph::meterChannels (graph.h).
-    pub(super) fn meter(&mut self) {
-        // std::max returns its first argument unless the second is greater, including for NaN and signed zero.
-        let max = |a: f64, b: f64| if a < b { b } else { a };
-        let mut peaks: BTreeMap<u32, [f32; 16]> = BTreeMap::new();
-        for w in &self.wires {
-            if w.kind == WireKind::Audio && !peaks.contains_key(&w.from) {
-                peaks.insert(w.from, self.graph.take_peaks(w.from));
-            }
-        }
-        let mut wires: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-        let mut parts: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-        for w in &self.wires {
-            if w.kind != WireKind::Audio {
-                continue;
-            }
-            let Some(channels) = channels_of(&self.graph, w.from, w.from_port, false) else { continue };
-            let mut bars: Vec<f64> = vec![0.0; channels.min(16) as usize];
-            let mut offset = 0u32;
-            if w.from != GRAPH_INPUT && w.from != GRAPH_OUTPUT {
-                if let Some(n) = self.graph.node(w.from) {
-                    n.host.ports(false, |ports| {
-                        for p in ports {
-                            if p.id == w.from_port { break; }
-                            offset += p.channels;
-                        }
-                    });
-                }
-            }
-            let source = peaks.get(&w.from).copied().unwrap_or([0.0; 16]);
-            if !w.mute {
-                if let Some(compiled) = pairs(&self.graph, w, w.level) {
-                    for (from, _, gain) in compiled {
-                        let channel = offset + from;
-                        if let (Some(bar), Some(&peak)) = (bars.get_mut(from as usize), source.get(channel as usize)) {
-                            *bar = max(*bar, f64::from(peak) * gain);
-                        }
-                    }
-                }
-            }
-            if w.fader && w.owner == WireOwner::Part && w.via.is_empty() {
-                let part = parts.entry(w.part).or_default();
-                if part.len() < bars.len() { part.resize(bars.len(), 0.0); }
-                for (slot, value) in part.iter_mut().zip(&bars) { *slot = max(*slot, *value); }
-            }
-            if w.owner == WireOwner::Part && w.enabled {
-                for v in &w.via {
-                    let bus = parts.entry(v.bus).or_default();
-                    if bus.len() < bars.len() { bus.resize(bars.len(), 0.0); }
-                    if v.mute { continue; }
-                    let mut at = w.clone();
-                    at.pan = v.pan;
-                    if let Some(compiled) = pairs(&self.graph, &at, v.level) {
-                        for (from, _, gain) in compiled {
-                            let channel = offset + from;
-                            if let (Some(bar), Some(&peak)) = (bus.get_mut(from as usize), source.get(channel as usize)) {
-                                *bar = max(*bar, f64::from(peak) * gain);
-                            }
-                        }
-                    }
-                }
-            }
-            wires.insert(w.id, bars);
-        }
-        for p in &self.parts { parts.entry(p.id).or_default(); }
-        for (id, bars) in &mut parts {
-            if let Some(old) = self.meters.get(id) {
-                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
-            }
-        }
-        for (id, bars) in &mut wires {
-            if let Some(old) = self.wire_meters.get(id) {
-                for (bar, was) in bars.iter_mut().zip(old) { *bar = max(*bar, was * 0.99); }
-            }
-        }
-        self.meters = parts;
-        self.wire_meters = wires;
-    }
-
-    /// Session::partMeters: the held part peaks, with the note costs of all the part's plugins.
-    pub fn part_meters(&self) -> Vec<PartMeter> {
-        let mut out = Vec::new();
-        for (&part, channels) in &self.meters {
-            let peak = meter_peak(channels);
-            let (mut stolen, mut hard_chokes) = (0, 0);
-            if let Ok(p) = self.find_part(part) {
-                if let Ok(nodes) = self.nodes_of(p.id) {
-                    for node in nodes {
-                        let cost = self.graph.note_cost(node).unwrap_or_default();
-                        stolen += cost.stolen + cost.stolen_for_device;
-                        hard_chokes += cost.hard_chokes;
-                    }
-                }
-            }
-            out.push(PartMeter { part, peak, channels: channels.clone(), stolen, hard_chokes });
-        }
-        out
-    }
-
-    /// Session::wireMeters: the held audio-wire peaks.
-    pub fn wire_meters(&self) -> Vec<WireMeter> {
-        self.wire_meters.iter().map(|(&wire, channels)| WireMeter {
-            wire,
-            peak: meter_peak(channels),
-            channels: channels.clone(),
-        }).collect()
-    }
 
 
     /// Session::setPartLevel: the part's fader and mute, as live gains when its slot is live.
@@ -1055,6 +933,7 @@ impl Session {
             solo: false,
             bus: 0,
             sends: Vec::new(),
+            from: Default::default(),
             midi_out: PartMidiOut::default(),
             key: None,
         };
