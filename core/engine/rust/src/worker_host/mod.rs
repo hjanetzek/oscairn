@@ -13,6 +13,8 @@
 //! they are declared, so the code keeps the C++'s shape.
 #![allow(clippy::undocumented_unsafe_blocks)] // the engine's boundary with worker processes, as worker/: each unsafe use says why
 mod audio;
+pub mod face;
+pub(crate) use audio::GroupRoute;
 pub mod ffi;
 mod node;
 #[cfg(unix)]
@@ -138,9 +140,11 @@ impl PlacementPolicy {
         self.plugins.get(plugin_id).copied().unwrap_or(self.standard) == PlacementMode::Worker
     }
 
-    /// Whether `plugin_id` matches an entry (exact ID or `"prefix.*"`) in `own_host`.
+    /// Whether `plugin_id` matches an entry in `own_host`: the ID, or a publisher (an entry ending in ".*", every ID
+    /// starting with what comes before its "*"), as loadPluginInWorker reads it.
     pub fn is_own_host(&self, plugin_id: &str) -> bool {
-        self.own_host.iter().any(|pat| pat.strip_suffix('*').map_or_else(|| pat == plugin_id, |prefix| plugin_id.starts_with(prefix)))
+        self.own_host.contains(plugin_id)
+            || self.own_host.iter().any(|o| o.len() > 2 && o.ends_with(".*") && o.strip_suffix('*').is_some_and(|p| plugin_id.starts_with(p)))
     }
 }
 

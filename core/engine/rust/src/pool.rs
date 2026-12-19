@@ -5,12 +5,13 @@
 //! allocations or locks, and snapshots store the pool ("pool 1", each slot's name and inner snapshot, per-channel
 //! selection) in the exact layout the C++ reads and writes.
 
+use crate::plugin::Plugin;
 use crate::event::{Event, CORE_SPACE, GESTURE_BEGIN, GESTURE_END, MIDI, NOTE_CHOKE, NOTE_END, NOTE_ID, NOTE_ON, NOTE_SIZE, PARAM_MOD, PARAM_NOTE, PARAM_VALUE};
 use crate::route::{NoteRoute, Slot};
 use clap_sys::events::clap_event_transport;
 use oscairn_clap_host::state::{self, Bundle};
 use oscairn_clap_host::{
-    oscairn_clap_assets, Descriptor, Failure, Instance, Parameter, Port, Statistics,
+    oscairn_clap_assets, oscairn_clap_statistics, Descriptor, Failure, Parameter, Port, Statistics,
 };
 use oscairn_clap_sys::{
     oscairn_effect_resources_t, oscairn_memory_t, oscairn_sound_context_info_t,
@@ -34,8 +35,14 @@ const RETIRED_CAPACITY: usize = 32;
 const CLAP_INVALID_ID: u32 = u32::MAX;
 const PARAM_IS_READONLY: u32 = 1 << 2;
 
+/// kick::clap::Statistics{}: every count 0.
+pub fn no_statistics() -> oscairn_clap_statistics {
+    // SAFETY: plain old data, all zeros valid.
+    unsafe { std::mem::zeroed() }
+}
+
 /// Whether `PreparedInstrument` wraps this plugin (PreparedInstrument.cpp's preparedInstrument).
-pub fn should_pool(h: &Instance) -> bool {
+pub fn should_pool(h: &Plugin) -> bool {
     let inputs = h.ports(true, <[_]>::len);
     let outputs = h.ports(false, <[_]>::len);
     h.failure().is_empty()
@@ -49,14 +56,15 @@ pub fn should_pool(h: &Instance) -> bool {
 /// A graph node's host: either a plugin instance directly (effects, native sound-context instruments, stand-ins) or a
 /// plain instrument wrapped in a `PreparedInstrument` pool.
 pub enum Host {
-    Direct(Instance),
+    Direct(Plugin),
     Pool(Box<PreparedInstrument>),
 }
 
 impl Host {
     /// Wrap a plain instrument in a `PreparedInstrument` pool when it qualifies (PreparedInstrument.cpp's
     /// `preparedInstrument`); otherwise keep it direct.
-    pub fn wrap(instance: Instance, rate: f64, frames: u32) -> Host {
+    pub fn wrap(instance: impl Into<Plugin>, rate: f64, frames: u32) -> Host {
+        let instance = instance.into();
         if should_pool(&instance) {
             Host::Pool(Box::new(PreparedInstrument::new(instance, rate, frames)))
         } else {
@@ -65,27 +73,214 @@ impl Host {
     }
 
     /// Keep an instance direct without wrapping (used for stand-ins and plugins already held directly).
-    pub fn direct(instance: Instance) -> Host {
-        Host::Direct(instance)
+    pub fn direct(instance: impl Into<Plugin>) -> Host {
+        Host::Direct(instance.into())
     }
 
     pub fn is_pooled(&self) -> bool {
         matches!(self, Host::Pool(_))
     }
 
-    /// Whether this host runs the plugin out-of-process in a worker (always `false` until `Host::Worker` lands).
+    /// Whether the plugin runs in a worker process (RFC 0010): a pool's, as its first instance.
     pub fn in_worker(&self) -> bool {
-        false
+        match self {
+            Host::Direct(h) => h.in_worker(),
+            Host::Pool(p) => p.base().in_worker(),
+        }
     }
 
-    /// Resident memory reported by a worker process (0 for in-process plugins, matching C++ `PluginHost::residentBytes`).
+    /// Its share of its worker's memory (0 in the engine's process); a pool's instances' together.
     pub fn resident_bytes(&self) -> u64 {
-        0
+        match self {
+            Host::Direct(h) => h.resident_bytes(),
+            Host::Pool(p) => p.ctrl().desired.instances.iter().flatten().map(|s| s.host.resident_bytes()).sum(),
+        }
+    }
+
+    /// The CPU time of its worker processes, its share (0 in the engine's process); a pool's instances' together.
+    pub fn cpu_seconds(&self) -> f64 {
+        match self {
+            Host::Direct(h) => h.cpu_seconds(),
+            Host::Pool(p) => p.ctrl().desired.instances.iter().flatten().map(|s| s.host.cpu_seconds()).sum(),
+        }
+    }
+
+    /// PluginHost::workers: every plugin in a worker this node renders through, each once (its own, or a pool's
+    /// instances). Control thread.
+    pub fn workers(&self) -> Vec<&crate::WorkerPlugin> {
+        match self {
+            Host::Direct(h) => h.worker().into_iter().collect(),
+            Host::Pool(p) => p.ctrl().desired.instances.iter().flatten().filter_map(|s| s.host.worker()).collect(),
+        }
+    }
+
+    /// The worker's audio thread it renders on (PluginHost::lane), a pool's its first instance's; null in this process.
+    pub fn lane(&self) -> *const std::ffi::c_void {
+        match self {
+            Host::Direct(h) => h.lane(),
+            Host::Pool(p) => p.base().lane(),
+        }
+    }
+
+    /// The plugin in a worker it is, not a pool's.
+    pub fn as_worker(&self) -> Option<&crate::WorkerPlugin> {
+        match self {
+            Host::Direct(h) => h.worker(),
+            Host::Pool(_) => None,
+        }
+    }
+
+    /// RFC 0045's plugin groups: a plugin in a worker that renders its block in the block (not a pool's).
+    pub fn groupable(&self) -> bool {
+        matches!(self, Host::Direct(h) if h.groupable())
+    }
+
+    /// RFC 0045's extra block: its blocks rendered a block late; a pool's as its first instance's when it was made.
+    pub fn one_block_late(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.one_block_late(),
+            Host::Pool(p) => p.late,
+        }
+    }
+
+    /// Every field kick::clap::Statistics has: a worker's own, a pool's summed as PreparedInstrument::statistics, an
+    /// in-process plugin's with no worker's counts.
+    pub fn worker_statistics(&self) -> oscairn_clap_statistics {
+        fn of(h: &Plugin) -> oscairn_clap_statistics {
+            if let Some(w) = h.worker() {
+                return w.worker_statistics();
+            }
+            let v = h.statistics();
+            // SAFETY: plain old data, all zeros valid.
+            let mut s: oscairn_clap_statistics = unsafe { std::mem::zeroed() };
+            s.blocks = v.blocks;
+            s.droppedEvents = v.dropped_events;
+            s.processErrors = v.process_errors;
+            s.lastMicroseconds = v.last_microseconds;
+            s.maximumMicroseconds = v.maximum_microseconds;
+            s.deadlineMisses = v.deadline_misses;
+            s.controlSilences = v.control_silences;
+            s.idleBlocks = v.idle_blocks;
+            s.restarts = v.restarts;
+            s.cpuMicroseconds = v.cpu_microseconds;
+            s
+        }
+        match self {
+            Host::Direct(h) => of(h),
+            Host::Pool(p) => {
+                // SAFETY: as above.
+                let mut r: oscairn_clap_statistics = unsafe { std::mem::zeroed() };
+                for s in p.ctrl().desired.instances.iter().flatten() {
+                    let v = of(&s.host);
+                    r.blocks = r.blocks.max(v.blocks);
+                    r.droppedEvents += v.droppedEvents;
+                    r.processErrors += v.processErrors;
+                    r.lastMicroseconds += v.lastMicroseconds;
+                    r.maximumMicroseconds += v.maximumMicroseconds;
+                    r.cpuMicroseconds += v.cpuMicroseconds;
+                    r.deadlineMisses += v.deadlineMisses;
+                    r.controlSilences += v.controlSilences;
+                    r.idleBlocks += v.idleBlocks;
+                    r.restarts += v.restarts;
+                    r.lateBlocks += v.lateBlocks;
+                    r.silentBlocks += v.silentBlocks;
+                    r.allowanceMicroseconds = r.allowanceMicroseconds.max(v.allowanceMicroseconds);
+                    r.busyBlocks += v.busyBlocks;
+                    r.missPanics += v.missPanics;
+                    r.minorFaults += v.minorFaults;
+                    r.majorFaults += v.majorFaults;
+                    r.involuntarySwitches += v.involuntarySwitches;
+                }
+                r.droppedEvents += p.drops.load(Relaxed);
+                r.processErrors += p.errors.load(Relaxed);
+                r
+            }
+        }
+    }
+
+    // ---- A plugin in a worker, on the audio thread (PluginHost's; a pool's as PreparedInstrument's) ----
+
+    pub fn events_kept(&self) -> bool {
+        matches!(self, Host::Direct(h) if h.events_kept())
+    }
+    pub fn handed(&self) -> bool {
+        matches!(self, Host::Direct(h) if h.handed())
+    }
+    pub fn rest(&self, frames: u32) -> bool {
+        matches!(self, Host::Direct(h) if h.rest(frames))
+    }
+    pub fn missed_blocks(&self) -> u64 {
+        match self {
+            Host::Direct(h) => h.missed_blocks(),
+            Host::Pool(p) => p.playing_instances().map(|s| s.host.missed_blocks()).sum(),
+        }
+    }
+    /// Its worker stamps: the block's CPU time and its wait; a pool's CPU times summed and longest wait, unknown (-1)
+    /// when any instance's is.
+    pub fn block_times(&self) -> (f32, f32) {
+        match self {
+            Host::Direct(h) => h.block_times(),
+            Host::Pool(p) => {
+                let (mut cpu, mut wait, mut known) = (0f32, 0f32, false);
+                for s in p.playing_instances() {
+                    let (c, w) = s.host.block_times();
+                    if c < 0.0 || w < 0.0 {
+                        return (-1.0, -1.0);
+                    }
+                    cpu += c;
+                    wait = wait.max(w);
+                    known = true;
+                }
+                if known {
+                    (cpu, wait)
+                } else {
+                    (-1.0, -1.0)
+                }
+            }
+        }
+    }
+    /// # Safety
+    /// As process; the buffers stay the block's until finish_process. False: it renders in process instead.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn start_process(
+        &self,
+        inputs: *const *const f32,
+        ni: u32,
+        outputs: *const *mut f32,
+        no: u32,
+        frames: u32,
+        events: *const Event,
+        count: u32,
+        transport: *const clap_event_transport,
+    ) -> bool {
+        // SAFETY: the caller's; the two Events share their layout.
+        matches!(self, Host::Direct(h) if unsafe { h.start_process(inputs, ni, outputs, no, frames, events.cast(), count, transport) })
+    }
+    pub fn finish_process(&self) -> bool {
+        matches!(self, Host::Direct(h) if h.finish_process())
+    }
+    /// # Safety
+    /// As WorkerPlugin::start_grouped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn start_grouped(
+        &self,
+        routes: &[crate::worker_host::GroupRoute],
+        inputs: *const *const f32,
+        ni: u32,
+        outputs: *const *mut f32,
+        no: u32,
+        frames: u32,
+        events: *const Event,
+        count: u32,
+        transport: *const clap_event_transport,
+    ) -> bool {
+        // SAFETY: the caller's; the two Events share their layout.
+        matches!(self, Host::Direct(h) if unsafe { h.start_grouped(routes, inputs, ni, outputs, no, frames, events.cast(), count, transport) })
     }
 
     pub fn failure(&self) -> String {
         match self {
-            Host::Direct(h) => h.failure().to_owned(),
+            Host::Direct(h) => h.failure(),
             Host::Pool(p) => p.failure(),
         }
     }
@@ -271,7 +466,7 @@ impl Host {
         }
     }
 
-    pub fn effect_context(&self) -> Result<Instance, Failure> {
+    pub fn effect_context(&self) -> Result<Plugin, Failure> {
         match self {
             Host::Direct(h) => h.effect_context(),
             Host::Pool(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
@@ -396,7 +591,7 @@ impl Host {
 
     pub fn discard_sound(&self, id: u32, cut_tail: bool) -> Result<bool, Failure> {
         match self {
-            Host::Direct(h) => h.discard_sound(id),
+            Host::Direct(h) => h.discard_sound(id, cut_tail),
             Host::Pool(p) => p.discard_sound(id, cut_tail),
         }
     }
@@ -514,7 +709,7 @@ impl Host {
 
     pub fn block_microseconds(&self) -> f64 {
         match self {
-            Host::Direct(h) => h.statistics().last_microseconds,
+            Host::Direct(h) => h.block_microseconds(),
             Host::Pool(p) => p.block_microseconds(),
         }
     }
@@ -558,7 +753,7 @@ struct SlotAudio {
 
 /// One pooled plugin instance and its per-instance audio/control bookkeeping.
 struct SlotInstance {
-    host: Arc<Instance>,
+    host: Arc<Plugin>,
     id: u32,
     name: String,
     last_selection: AtomicU64,
@@ -574,7 +769,7 @@ unsafe impl Send for SlotInstance {}
 unsafe impl Sync for SlotInstance {}
 
 impl SlotInstance {
-    fn new(host: Arc<Instance>, id: u32, name: String, frames: u32) -> SlotInstance {
+    fn new(host: Arc<Plugin>, id: u32, name: String, frames: u32) -> SlotInstance {
         let channels: usize = host.ports(false, |ps| ps.iter().map(|p| p.channels as usize).sum());
         let mut audio = vec![0.0f32; channels * frames as usize].into_boxed_slice();
         let base = audio.as_mut_ptr();
@@ -649,6 +844,7 @@ pub struct PreparedInstrument {
     errors: AtomicU64,
     frames: u32,
     note_ports: u32,
+    late: bool, // its first instance's one_block_late, fixed for that host's life as for this node's
 }
 
 // SAFETY: control methods run exclusively on the control thread; audio methods run exclusively on the audio thread;
@@ -674,8 +870,9 @@ impl Drop for PreparedInstrument {
 }
 
 impl PreparedInstrument {
-    pub fn new(h: Instance, rate: f64, frames: u32) -> PreparedInstrument {
+    pub fn new(h: Plugin, rate: f64, frames: u32) -> PreparedInstrument {
         let note_ports = h.note_input_ports();
+        let late = h.one_block_late();
         let slot0 = Arc::new(SlotInstance::new(Arc::new(h), 0, "Default".to_owned(), frames));
         slot0.selected.store(0xffff, Relaxed);
         let mut desired = Plan::empty();
@@ -702,7 +899,15 @@ impl PreparedInstrument {
             errors: AtomicU64::new(0),
             frames,
             note_ports,
+            late,
         }
+    }
+
+    /// The instances the audio thread plays now (current_'s). Audio thread.
+    fn playing_instances(&self) -> impl Iterator<Item = &SlotInstance> {
+        // SAFETY: audio thread owns `current`, which is non-null.
+        let plan = unsafe { &*self.audio_ref().current };
+        plan.instances.iter().flatten().map(|s| &**s)
     }
 
     fn ctrl(&self) -> &ControlState {
@@ -727,19 +932,19 @@ impl PreparedInstrument {
         unsafe { &mut *self.audio.get() }
     }
 
-    fn base(&self) -> &Instance {
+    fn base(&self) -> &Plugin {
         let c = self.ctrl();
         // Slot 0 is always present by invariant.
         &c.desired.instances[0].as_ref().expect("default pool slot").host
     }
 
-    fn selected_host(&self) -> &Instance {
+    fn selected_host(&self) -> &Plugin {
         let c = self.ctrl();
         let idx = usize::from(c.desired.selected[0]);
         &c.desired.instances[idx].as_ref().or(c.desired.instances[0].as_ref()).expect("selected pool slot").host
     }
 
-    fn playing(&self) -> &Instance {
+    fn playing(&self) -> &Plugin {
         let a = self.audio_ref();
         // SAFETY: audio thread owns `current`, which is non-null.
         let plan = unsafe { &*a.current };
@@ -778,7 +983,7 @@ impl PreparedInstrument {
         self.ctrl().desired.instances.iter().position(|s| s.as_ref().is_some_and(|s| s.id == id))
     }
 
-    fn selected_call(&self, mut call: impl FnMut(&Instance) -> bool) -> bool {
+    fn selected_call(&self, mut call: impl FnMut(&Plugin) -> bool) -> bool {
         let c = self.ctrl();
         let mut seen = [false; CAPACITY];
         let mut ok = true;
@@ -794,7 +999,7 @@ impl PreparedInstrument {
         ok
     }
 
-    fn check_layout(base: &Instance, h: &Instance) -> Result<(), Failure> {
+    fn check_layout(base: &Plugin, h: &Plugin) -> Result<(), Failure> {
         let same_ports = |input: bool| {
             base.ports(input, |a| {
                 h.ports(input, |b| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.channels == y.channels && x.flags == y.flags))
@@ -1015,7 +1220,7 @@ impl PreparedInstrument {
             let (path, plugin_id) = base.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
             (slot, c.next_context, c.rate, c.room, c.assets, c.active_outputs, path, plugin_id)
         };
-        let h = Instance::load(&path, &plugin_id, rate, self.frames, false, room)?;
+        let h = Plugin::load(&path, &plugin_id, rate, self.frames, false, room)?;
         h.set_assets(assets);
         if let Some(mask) = active_outputs {
             h.set_active_outputs(mask);
@@ -1121,7 +1326,7 @@ impl PreparedInstrument {
         }
         let (have, rate, room, assets, active_outputs, base_path, base_id) = {
             let c = self.ctrl();
-            let have: Vec<Arc<Instance>> = c.desired.instances.iter().flatten().map(|s| s.host.clone()).collect();
+            let have: Vec<Arc<Plugin>> = c.desired.instances.iter().flatten().map(|s| s.host.clone()).collect();
             let (path, id) = self.base().descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
             (have, c.rate, c.room, c.assets, c.active_outputs, path, id)
         };
@@ -1144,7 +1349,7 @@ impl PreparedInstrument {
                 reused += 1;
                 h
             } else {
-                let loaded = Instance::load(&base_path, &base_id, rate, self.frames, false, room)?;
+                let loaded = Plugin::load(&base_path, &base_id, rate, self.frames, false, room)?;
                 if let Some(mask) = active_outputs {
                     loaded.set_active_outputs(mask);
                 }
@@ -1203,7 +1408,7 @@ impl PreparedInstrument {
         let a = self.audio_ref();
         // SAFETY: audio thread owns `current`.
         let plan = unsafe { &*a.current };
-        plan.instances.iter().flatten().map(|s| s.host.statistics().last_microseconds).sum()
+        plan.instances.iter().flatten().map(|s| s.host.block_microseconds()).sum()
     }
 
     fn append(sa: &mut SlotAudio, e: &Event) -> bool {

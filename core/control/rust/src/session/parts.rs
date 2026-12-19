@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 const FIRST_PART_SLOT: u32 = 3; // Session::firstPartSlot
 pub(super) const RELEASE_SLOT: u8 = 254; // Session::releaseSlot: what a change lets go
 const RETIRING_SLOT: u8 = 255; // Session::retiringSlot: the last Performance's fade
-const ZONE_CAPACITY: usize = 8; // NoteZones::capacity
+pub(super) const ZONE_CAPACITY: usize = 8; // NoteZones::capacity
 const RING_OUT_PORT: u32 = 0xFFFF_FFFE; // Graph::ringOutPort
 const MAX_SOURCES: u8 = 64; // note_zone.h's maxSources
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
@@ -777,7 +777,7 @@ impl Session {
 
     /// Session::harmonies: each part's harmony (RFC 0033), its key or the Performance's, for every plugin in its chain,
     /// with the chord held at its note input, through its zones.
-    // shortcut: no splits yet, so no lanes' plugins or ports splitters.
+    // Include every lane's plugins and a ports split's plugin, as Session::harmonies does.
     pub(super) fn harmonies(&self, parts: &[Part], key: MusicalKey) -> Vec<graph::Harmony> {
         parts
             .iter()
@@ -789,7 +789,16 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                graph::Harmony { key: part.id, nodes: part.chain.clone(), input, zones, root: k.root, scale: k.scale }
+                let mut nodes: Vec<u32> = part.chain.iter().copied().filter(|&node| node & SPLIT_MARK == 0).collect();
+                for split in &part.splits {
+                    if split.kind == SplitKind::Ports && split.splitter & SPLIT_MARK == 0 {
+                        nodes.push(split.splitter);
+                    }
+                    for lane in &split.lanes {
+                        nodes.extend(lane.chain.iter().copied().filter(|&node| node & SPLIT_MARK == 0));
+                    }
+                }
+                graph::Harmony { key: part.id, nodes, input, zones, root: k.root, scale: k.scale }
             })
             .collect()
     }
@@ -903,6 +912,25 @@ impl Session {
             }
             if bus_ways(&next) > BUS_VISITS {
                 return Err("a bus would reach other buses by more than 256 ways".into());
+            }
+        }
+        let existing = self.find_part(id)?.sends.iter().any(|send| send.bus == bus);
+        if let Some(level) = level {
+            if self.live_send(id, bus) && existing {
+                // A send's level alone: its live gain, no plan; the views read the wires again for it.
+                self.edit_faders(
+                    |s| {
+                        for p in s.parts.iter_mut().filter(|p| p.id == id) {
+                            for send in p.sends.iter_mut().filter(|send| send.bus == bus) {
+                                send.level = level;
+                            }
+                        }
+                        Ok(())
+                    },
+                    true,
+                )?;
+                self.live_mute = true;
+                return Ok(());
             }
         }
         self.edit_wires(|s| {
@@ -1745,51 +1773,73 @@ impl Session {
         Ok(())
     }
 
-    /// Session::assignSlots: a live gain slot for each part's fader, then two for its pan, from the table's free ones;
-    /// past its end the rest are baked.
+    /// Session::assignSlots: a live gain slot for each part's fader, then two for its pan and one for each send;
+    /// past the table's end the rest are baked.
     fn assign_slots(&mut self) {
         let parts = &self.parts;
         self.fader_slots.retain(|id, _| parts.iter().any(|p| p.id == *id));
         let faders = &self.fader_slots;
         self.pan_slots.retain(|id, _| faders.contains_key(id));
+        self.send_slots.retain(|(part, bus), _| {
+            parts.iter().any(|p| p.id == *part && p.sends.iter().any(|s| s.bus == *bus))
+        });
         let mut used: BTreeSet<u8> = [RETIRING_SLOT, RELEASE_SLOT].into();
         used.extend(self.fader_slots.values());
         used.extend(self.pan_slots.values().flatten());
+        used.extend(self.send_slots.values());
         let mut next = FIRST_PART_SLOT;
         for p in &self.parts {
-            if self.fader_slots.contains_key(&p.id) {
-                continue;
-            }
-            while (next as usize) < graph::LIVE_GAINS && used.contains(&(next as u8)) {
-                next += 1;
-            }
-            if next as usize == graph::LIVE_GAINS {
-                break; // past 253 parts the rest are baked, and compile plans when moved
-            }
+            if self.fader_slots.contains_key(&p.id) { continue; }
+            while (next as usize) < graph::LIVE_GAINS && used.contains(&(next as u8)) { next += 1; }
+            if next as usize == graph::LIVE_GAINS { break; }
             self.fader_slots.insert(p.id, next as u8);
             used.insert(next as u8);
             self.fresh_slots.insert(next as u8);
         }
-        let fresh = &mut self.fresh_slots;
-        // shortcut: no sends yet, so no send slots (sendSlots_).
         for p in &self.parts {
             if self.fader_slots.contains_key(&p.id) && !self.pan_slots.contains_key(&p.id) {
-                if let Some(l) = give(&mut used, fresh) {
-                    match give(&mut used, fresh) {
-                        Some(r) => {
-                            self.pan_slots.insert(p.id, [l, r]);
-                        }
-                        None => {
-                            used.remove(&l);
-                            fresh.remove(&l);
-                        }
+                if let Some(left) = give(&mut used, &mut self.fresh_slots) {
+                    match give(&mut used, &mut self.fresh_slots) {
+                        Some(right) => { self.pan_slots.insert(p.id, [left, right]); }
+                        None => { used.remove(&left); self.fresh_slots.remove(&left); }
                     }
+                }
+            }
+            for send in &p.sends {
+                if !self.send_slots.contains_key(&(p.id, send.bus)) {
+                    if let Some(slot) = give(&mut used, &mut self.fresh_slots) { self.send_slots.insert((p.id, send.bus), slot); }
                 }
             }
         }
     }
 
-    /// Session::writeLiveGains: the master's slots, then each part's fader and pan; a slot just given starts at its value.
+    /// Session::liveFader, livePan and liveSend: a slot only plays live while its route did not bake the gain.
+    pub(super) fn live_fader(&self, part: u32) -> bool {
+        self.fader_slots.contains_key(&part) && !self.static_faders.contains(&part)
+    }
+    pub(super) fn live_pan(&self, part: u32) -> bool {
+        self.pan_slots.contains_key(&part) && !self.static_pans.contains(&part)
+    }
+    pub(super) fn live_send(&self, part: u32, bus: u32) -> bool {
+        self.send_slots.contains_key(&(part, bus)) && !self.static_sends.contains(&(part, bus))
+    }
+
+    /// Session::editFaders: rebuild the view's wires, restoring both on error, and optionally write the live gains.
+    pub(super) fn edit_faders(&mut self, edit: impl FnOnce(&mut Session) -> Result<(), String>, live: bool) -> Result<(), String> {
+        let (parts, wires) = (self.parts.clone(), self.wires.clone());
+        if let Err(e) = edit(self).and_then(|()| self.build_parts()) {
+            (self.parts, self.wires) = (parts, wires);
+            return Err(e);
+        }
+        if live {
+            self.write_live_gains();
+        }
+        self.live_edit = true;
+        self.live_mute = self.live_mute || parts.iter().zip(&self.parts).any(|(a, b)| a.mute != b.mute);
+        Ok(())
+    }
+
+    /// Session::writeLiveGains: the master's slots, then each part's fader, pan and sends; a slot just given starts at its value.
     pub(super) fn write_live_gains(&mut self) {
         let stereo = self.graph.output_ports().first().is_some_and(|p| p.channels == 2);
         let (level, pan) = (self.master_level, self.master_pan);
@@ -1805,22 +1855,22 @@ impl Session {
                 self.graph.set_live_gain(u32::from(*l), (1.0 - p.pan).min(1.0) as f32, ramp(l));
                 self.graph.set_live_gain(u32::from(*r), (1.0 + p.pan).min(1.0) as f32, ramp(r));
             }
+            for send in &p.sends {
+                if let Some(s) = self.send_slots.get(&(p.id, send.bus)) {
+                    self.graph.set_live_gain(u32::from(*s), send.level as f32, ramp(s));
+                }
+            }
         }
         self.fresh_slots.clear();
     }
 
     /// Session::compileWires: the wires compiled into the graph's routes and note connections, changing only what
     /// differs, each wire marked connected or not; each part's fader and pan and the master as live gains.
-    // shortcut: no sends, empty buses or static faders yet (sendSlots_, staticFaders_); they come with their sections.
-    pub(super) fn compile_wires(&mut self) -> Result<(), String> {
-        self.compile(true)
-    }
+    pub(super) fn compile_wires(&mut self) -> Result<(), String> { self.compile(true) }
     /// compileWires on a graph without live gains (`live` false), as open compiles the read wires into the replacement:
     /// no slots, the master baked into the routes into the main output, no live gain written.
     pub(super) fn compile(&mut self, live: bool) -> Result<(), String> {
-        if live {
-            self.assign_slots();
-        }
+        if live { self.assign_slots(); }
         let outputs = self.graph.output_ports();
         let main_out = |w: &Wire| w.to == GRAPH_OUTPUT && outputs.first().is_some_and(|p| p.id == w.to_port);
         let stereo_out = outputs.first().is_some_and(|p| p.channels == 2);
@@ -1830,6 +1880,8 @@ impl Session {
         // with a wire that takes new notes; the others drain.
         let mut notes: BTreeMap<(u32, u32), Vec<NoteZone>> = BTreeMap::new();
         let (mut pass_all, mut live_notes) = (BTreeSet::new(), BTreeSet::new());
+        let (mut static_faders, mut static_pans, mut static_sends, mut passed) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let (off, rung_out) = (&self.disabled, &self.rung_out);
         // Whether a wire from this node is cut: it has rung out, or it is off with no trails.
         let cut = |n: u32| rung_out.contains(&n) || (off.contains(&n) && self.off_modes.get(&n) == Some(&OffMode::BypassNoTrails));
@@ -1873,21 +1925,46 @@ impl Session {
             if !live_wire {
                 (slots, used) = ([0; 4], 0);
             }
+            if live {
+                for part in w.faders.iter().skip(1) {
+                    passed.insert(*part);
+                }
+            }
             // A part's own fader wire whose pan is the part's alone takes its pan's slots; otherwise baked.
             let own = w.owner == WireOwner::Part;
             let stereo = channels_of(&self.graph, w.to, w.to_port, true) == Some(2);
-            let pan_slots = if own && w.fader && w.send == 0 && stereo && live_wire && w.share == 0.0 && used + 2 <= 4 {
-                self.pan_slots.get(&w.part).copied()
-            } else {
-                None
-            };
+            let mut pan_slots = None;
+            let mut send_slot = 0;
+            if live && own && w.fader && w.send == 0 && stereo {
+                let at = self.pan_slots.get(&w.part).copied();
+                if live_wire && w.share == 0.0 && used + 2 <= 4 && at.is_some() {
+                    pan_slots = at;
+                } else {
+                    static_pans.insert(w.part);
+                }
+            }
+            if live && own && w.send != 0 {
+                let at = self.send_slots.get(&(w.part, w.send)).copied();
+                match at {
+                    Some(slot) if live_wire && used + 2 <= 4 => send_slot = slot,
+                    _ => {
+                        static_sends.insert((w.part, w.send));
+                    }
+                }
+            }
             let structural = (soloed.contains(&(w.to, w.to_port)) && !w.solo) || !w.enabled || off.contains(&w.to) || cut(w.from);
-            // A part's send at level 0 carries nothing: it is left out.
+            // A part's send at level 0 carries nothing: it is left out, and raising it compiles it back.
             let unsent_send = own && w.send != 0 && w.level == 0.0;
+            if live && unsent_send {
+                static_sends.insert((w.part, w.send));
+            }
             let silent = structural || unsent_send || if live_wire { w.fixed_mute } else { w.mute };
             let compiled = pairs(&self.graph, w);
             let unpanned = if pan_slots.is_some() { pairs(&self.graph, &Wire { pan: 0.0, ..w.clone() }) } else { compiled.clone() };
             w.connected = compiled.is_some();
+            if live && compiled.is_some() && !live_wire {
+                static_faders.extend(w.faders.iter().copied());
+            }
             let (Some(compiled), Some(unpanned)) = (compiled, unpanned) else { continue };
             if silent {
                 continue;
@@ -1911,10 +1988,16 @@ impl Session {
                     *at = if to != 0 { pan[1] } else { pan[0] };
                     next += 1;
                 }
+                if send_slot != 0 {
+                    if let Some(at) = s.get_mut(next) {
+                        *at = send_slot;
+                    }
+                    next += 1;
+                }
                 if let (true, Some(at)) = (live_master, s.get_mut(next)) {
                     *at = (if stereo_out && to != 0 { MASTER_SLOTS[1] } else { MASTER_SLOTS[0] }) as u8;
                 }
-                let factor = if live_wire { w.fixed } else { w.level };
+                let factor = if live_wire { if send_slot != 0 { w.unsent } else { w.fixed } } else { w.level };
                 *audio.entry(((w.from, w.from_port, from, w.to, w.to_port, to), s)).or_insert(0.0) += factor * gain * master(to);
             }
         }
@@ -1967,6 +2050,17 @@ impl Session {
         if !live {
             return Ok(());
         }
+        static_pans.extend(passed.iter().copied());
+        for bus in &passed {
+            for key in self.send_slots.keys() {
+                if key.0 == *bus {
+                    static_sends.insert(*key);
+                }
+            }
+        }
+        self.static_faders = static_faders;
+        self.static_pans = static_pans;
+        self.static_sends = static_sends;
         self.static_master = false; // a compile gives the master its live gains (Live::staticMaster)
         self.write_live_gains(); // the plan playing names the same slots, so they apply at once
         self.tell_active_outputs();

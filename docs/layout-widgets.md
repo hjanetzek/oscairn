@@ -75,6 +75,13 @@ What the host sets; the widget only reads them.
 
 The widget's `width` and `height` are the rectangle the host gives it: draw relative to them.
 
+### Data feeds
+
+The layout's `data` names plugin-computed feeds, and the contract's `data` property is `[[float]]`. In this host the runtime
+currently gives the widget an empty `data` model (`Contract::new` in `ui/src/widgets.rs`): plugin-computed feeds and live
+positions are not implemented yet (#626). Do not expect values or positions from it. `waiting` above is the physical-control
+wait indicator, not a plugin feed.
+
 ### Out
 
 What the widget calls; the host acts on it.
@@ -95,7 +102,7 @@ number is dropped, and a read-only parameter is never set.
 
 | Callback | When |
 | --- | --- |
-| `adjust(int, float)` | a knob turned on an `adjust` stop: the stop, and the steps turned |
+| `adjust(int, int)` | a knob turned on an `adjust` stop: the stop, and the steps turned |
 | `activate(int)` | a press (ENTER, the dial's push) on a stop |
 
 ### Focus stops
@@ -115,8 +122,9 @@ highlight `focused`) and makes each an accessible node named by its label.
 | `kind` | `string` | `"value"`: the host steps bound parameter `index` itself; `"adjust"`: the host calls `adjust` |
 | `index` | `int` | the bound parameter it names |
 
-A widget that lists none is one stop, its whole rectangle, on its first parameter. A parameter no stop reaches is
-reached only on the generated editor; the check warns.
+With bound parameters, a widget that lists none gets one stop, its whole rectangle, on its first parameter; with no bound
+parameters it gets none. The check warns when it binds more parameters than it has stops. A parameter no stop reaches is
+available only on the generated editor.
 
 ### A shared selection
 
@@ -181,7 +189,8 @@ that should follow the theme, and the widget looks right on every theme and scre
 
 ## Limits
 
-The check refuses a widget past any of these, and the host draws its fallback.
+The check refuses a widget past the file, image, element, parameter, stop and frame limits below. The host also draws only
+the first eight widgets on one page; later ones draw their fallback with a message.
 
 | Limit | At most |
 | --- | --- |
@@ -385,6 +394,21 @@ export component Envelope inherits OscairnWidget {
     }
 }
 ```
+
+## Upstreaming a widget
+
+A widget several plugins want can become part of the host's vocabulary. The process is [RFC 0051's upstreaming process]
+(rfcs/0051-layout-widgets-and-tabs.md#upstreaming-a-widget):
+
+1. Open an issue proposing it, with the widget and the plugins that would use it.
+2. Key it on standard `oscairn.ui` fields, never one plugin's parameters; add fields to `ui.h` in a new draft where needed.
+3. The host implements it as compiled Slint in `ui/slint/`, with tests, and adds its name to the `view` names (or a new
+   element kind) in `docs/layout-file.schema.json`, `core/control/src/layout.cpp` and `docs/layout-file.md`. The widget may
+   be the starting point only when its license allows; upstreaming needs a license compatible with the host's AGPL, or the
+   author's permission.
+4. Plugins switch their layout to the vocabulary name in their next version and drop the widget file. A host too old to know
+   the name refuses the layout at install and draws the generated editor, as for any unknown view. The host keeps no copy of
+   any plugin's widget.
 
 ## Versions
 

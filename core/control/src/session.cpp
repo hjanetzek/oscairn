@@ -54,9 +54,12 @@ namespace oscairn
         // (issue #19): the rings are not armed here, the host arms what it plays; this only says
         // what capture.buffer answers and what a capture can read once set.
         const auto saved = dataHome() / "capture-buffer";
-        double kept = 0; std::ifstream( saved ) >> kept;
-        const auto choices = captureBufferChoices();
-        if( std::find( choices.begin(), choices.end(), kept ) != choices.end() ) captureBuffer_ = kept;
+        double kept = 0;
+        if( std::ifstream( saved ) >> kept )
+        {
+            const auto choices = captureBufferChoices();
+            if( std::find( choices.begin(), choices.end(), kept ) != choices.end() ) captureBuffer_ = kept;
+        }
         // The keep-tempo setting the last engine saved (issue #471), beside the other persistent settings.
         { std::ifstream in( dataHome() / "keep-tempo" ); int flag = 0; in >> flag; keepTempo_ = flag != 0; }
         baseline_ = std::make_shared<const Model>( model() );

@@ -5,8 +5,7 @@
 //! from its plugins' roles, the Performance's conventions (faders play part levels, buttons part mutes) and the
 //! effects bank. The device's control groups come from controllers.set (controller_input.rs).
 //!
-//! shortcut: no splits yet, so a part's plugins are its chain (flatten), and no editor page (controllers.view), so the
-//! screen knobs play Play's banks; both come with their sections.
+//! shortcut: no editor page (controllers.view), so the screen knobs play Play's banks; that comes with its section.
 
 use super::controller_input::{BankKind, ControlGroup, GroupRole};
 use super::parts::{FUNCTION_NAMES, PEDAL_NAMES};
@@ -293,9 +292,27 @@ fn role_from_name(name: &str, module: &str) -> String {
 fn part_of(s: &AssignmentSource, id: u32) -> Option<&Part> {
     s.parts.iter().find(|p| p.id == id)
 }
-/// A chain's nodes in order. shortcut: no splits yet, so a split's entry has no lanes to take.
+/// A chain's nodes in order, each split's lanes one after another.
 fn flatten(p: &Part) -> Vec<u32> {
-    p.chain.iter().copied().filter(|&e| e & SPLIT_MARK == 0).collect()
+    fn add(p: &Part, chain: &[u32], out: &mut Vec<u32>) {
+        for &entry in chain {
+            if entry & SPLIT_MARK == 0 {
+                out.push(entry);
+                continue;
+            }
+            let id = entry & !SPLIT_MARK;
+            for split in &p.splits {
+                if split.id == id {
+                    for lane in &split.lanes {
+                        add(p, &lane.chain, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    add(p, &p.chain, &mut out);
+    out
 }
 fn nodes_of<'a>(s: &'a AssignmentSource, p: &Part) -> Vec<&'a AssignableNode> {
     flatten(p).iter().filter_map(|id| s.nodes.get(id)).collect()
