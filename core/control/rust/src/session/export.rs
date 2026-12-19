@@ -154,7 +154,7 @@ fn lexically_normal(path: &Path) -> PathBuf {
 }
 
 /// `bundleName` in `performance.cpp`: a build's own filename, never its parent directory.
-fn bundle_name(path: &str) -> String {
+pub(super) fn bundle_name(path: &str) -> String {
     let p = lexically_normal(Path::new(path));
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
