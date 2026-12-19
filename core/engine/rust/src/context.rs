@@ -452,9 +452,7 @@ impl SoundContext {
         let queue = unsafe { &*self.queue.get() };
         while tail != head {
             if let Some(event) = queue.get((tail as usize) % queue.len()) {
-                if !emit(event) {
-                    break;
-                }
+                let _ = emit(event); // sound_context.h:84-91: the emit result is ignored
             }
             tail = tail.wrapping_add(1);
             self.tail.store(tail, Release);

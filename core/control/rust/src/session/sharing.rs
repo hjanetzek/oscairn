@@ -301,4 +301,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
+
+    #[test]
+    fn parameter_queue_drains_even_when_emit_refuses() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add_instance("source", &path, "")?;
+        session.first(node)?;
+        let context = session.graph.node(node).and_then(|n| n.host.context()).ok_or("shared context")?;
+        context.take_parameters(|_| true); // the constructor's bus event
+        let bus = context.engine.bus_parameter;
+        let (id, minimum, maximum) = context.engine.host.parameters(|ps| {
+            ps.iter()
+                .find(|p| p.id != bus && p.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0 && p.minimum < p.maximum)
+                .map(|p| (p.id, p.minimum, p.maximum))
+        }).ok_or("a writable parameter")?;
+        assert!(context.set_parameter(id, minimum));
+        assert!(context.set_parameter(id, maximum));
+        let mut seen = 0;
+        context.take_parameters(|_| {
+            seen += 1;
+            false
+        });
+        assert_eq!(seen, 2, "emit's result does not retain events");
+        let mut remaining = 0;
+        context.take_parameters(|_| {
+            remaining += 1;
+            true
+        });
+        assert_eq!(remaining, 0, "the queue is empty afterwards");
+        Ok(())
+    }
 }
