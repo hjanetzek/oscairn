@@ -2305,7 +2305,6 @@ mod tests {
     #[test]
     fn ringing_out_node_has_no_descriptor_name() -> Result<(), String> {
         let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
-            eprintln!("OSCAIRN_TEST_MEMORY not set: skipped");
             return Ok(());
         };
         let mut session = Session::new(48000.0, 256)?;
