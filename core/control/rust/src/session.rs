@@ -21,6 +21,7 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Order
 use std::sync::Arc;
 
 mod assets;
+mod samples;
 mod assignments;
 mod audition;
 mod budget;
@@ -48,7 +49,7 @@ mod trust;
 mod undo;
 mod versions;
 mod workers;
-pub use workers::{EngineTiming, InstanceTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
+pub use workers::{EngineTiming, InstanceTiming, OpenTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 
 /// Native effect-context resource counters (oscairn_effect_resources_t).
@@ -75,7 +76,7 @@ pub use packages_install::{
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, Send,
+    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, PartSource, Send,
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
@@ -1700,6 +1701,7 @@ impl Session {
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
     }
     /// Session::sounds: a node's sound context capacity, mode and current contexts.
+    #[allow(clippy::unnecessary_cast)]
     pub fn sounds(&self, node: u32) -> Result<Sounds, String> {
         let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
         let contexts = n

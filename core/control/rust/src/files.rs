@@ -14,6 +14,10 @@ pub mod versions;
 
 use std::path::{Path, PathBuf};
 
+/// Serializes the unit tests that temporarily replace the process-wide data folder.
+#[cfg(test)]
+pub(crate) static DATA_HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Where this user's library and settings live: OSCAIRN_DATA_HOME, else the platform's place.
 pub fn data_home() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("OSCAIRN_DATA_HOME").filter(|h| !h.is_empty()) {

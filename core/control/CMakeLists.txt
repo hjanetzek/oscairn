@@ -203,6 +203,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_sounds.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
@@ -213,7 +214,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")

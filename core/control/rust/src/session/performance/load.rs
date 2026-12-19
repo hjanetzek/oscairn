@@ -10,13 +10,14 @@
 //! silent (RFC 0006, #331). Read too, as performance.cpp's read reads them: the key, the master, node roles, a part's
 //! key, the parameter mappings, scenes and the parameters they leave alone, the scene selected, controls, assignments,
 //! unlinked and momentary controls, and the input settings. A document using what the Rust Session cannot hold yet
-//! (shared engines, sound assets, splits, buses, sends, a part's MIDI out or Sound, plugins or wires off, in the document
-//! or in a scene) is refused, never opened with it lost. Each comes with its section.
+//! (shared engines, a part's MIDI out) is refused, never opened with it lost. Each comes with its section. Sound assets
+//! are checked before any plugin loads (a required one missing refuses the open, an optional one is a notice), and a
+//! part keeps the Sound it came from.
 
 use super::super::assignments::{press_control, valid_physical_control};
 use super::super::{functions_from, pedals_from, DeviceRule, InputKind, Lane, NoteZone, PartInput, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS};
 use super::super::{
-    Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartState, Scene,
+    Assignment, AssignmentKind, AssignmentOverride, ChangeKind, Curve, LaneState, Launch, Macro, MacroTarget, MusicalKey, OffMode, Part, PartSource, PartState, Scene,
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
@@ -89,6 +90,11 @@ struct Saved {
     folder: TemporaryDirectory,
 }
 
+/// performance.cpp's Clock: the milliseconds since `at`, which a phase of engine.timing's open adds up.
+fn ms(at: Instant) -> f64 {
+    at.elapsed().as_secs_f64() * 1e3
+}
+
 /// A Performance read, ready to publish (Session::Prepared).
 pub(in crate::session) struct Prepared {
     pub(super) root: PathBuf,
@@ -116,6 +122,7 @@ pub(in crate::session) struct Prepared {
     roles: BTreeMap<u32, String>,
     sections: Sections,
     notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
+    stats: super::super::OpenTiming, // engine.timing's open: its counts and the read's times
 }
 
 /// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
@@ -814,6 +821,10 @@ impl Session {
         self.performance.fresh = fresh;
         let result = self.open_performance(directory);
         self.performance.fresh = false;
+        if let Err(e) = &result {
+            self.performance.refused_loads += 1;
+            self.performance.refusal = e.clone();
+        }
         result
     }
 
@@ -827,6 +838,7 @@ impl Session {
 
     /// Session::openPerformance, with no budget: seamless, nothing let go for it.
     fn open_performance(&mut self, directory: &str) -> Result<(), String> {
+        let began = Instant::now();
         let root = performance_root(directory)?;
         // Opening a Performance keeps what an audition tried; auditionStart sets its own after (performance.cpp:1139).
         self.audition = None;
@@ -854,11 +866,16 @@ impl Session {
             Some(p) => p,
             None => self.read_taking(&root, !fresh && !keep, !fresh && !keep)?,
         };
+        let mut stats = std::mem::take(&mut prepared.stats);
+        let at = Instant::now();
         self.open(&mut prepared)?;
+        stats.publish = ms(at);
         if !keep {
             self.remember(&root);
             self.performance.open_root = Some(root.to_string_lossy().into_owned());
         }
+        stats.total = ms(began);
+        self.performance.last_open = stats;
         Ok(())
     }
 
@@ -1035,6 +1052,9 @@ impl Session {
 
     /// Session::read: the document in `root` read into a replacement graph beside the playing one.
     fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
+        let loads = oscairn_clap_host::plugin_instances_loaded();
+        let began = Instant::now();
+        self.performance.reading = Default::default();
         validate_tree(root)?;
         let doc = read_document(root)?;
         let d = &doc;
@@ -1086,9 +1106,49 @@ impl Session {
         // shortcut: the default audio layout only, whose outputs have no flags (as the save writes them).
         let outputs: Vec<(u32, u32, u32)> = self.graph.output_ports().iter().map(|p| (p.id, p.channels, 0)).collect();
         check_ports(field(d, "audioOutputs")?, &outputs)?;
-        if let Some(l) = d.member("libraries") {
-            for l in array(l, 4096)? {
-                fields(l, &["id", "name", "fingerprint"])?;
+        // Every required sound asset must resolve before any plugin loads; report all that do not. An optional one missing
+        // is a notice: the plugin loads, its resolve failing.
+        let mut notices = Vec::new();
+        {
+            let mut library_names: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(l) = d.member("libraries") {
+                for l in array(l, 4096)? {
+                    fields(l, &["id", "name", "fingerprint"])?;
+                    library_names.insert(text(Some(field(l, "id")?))?.to_owned(), text(Some(field(l, "name")?))?.to_owned());
+                }
+            }
+            let mut missing = Vec::new();
+            for node in array(field(d, "nodes")?, 256)? {
+                let Some(list) = node.member("assets") else { continue };
+                let mut unavailable: BTreeMap<String, (usize, String)> = BTreeMap::new();
+                let mut total = 0usize;
+                for a in array(list, 65536)? {
+                    fields(a, &["library", "path", "sha256", "optional"])?;
+                    total += 1;
+                    let (library, path, sha256) = (text(Some(field(a, "library")?))?, text(Some(field(a, "path")?))?, text(Some(field(a, "sha256")?))?);
+                    let optional = a.member("optional").is_some() && boolean(field(a, "optional")?)?;
+                    if let Err(e) = self.resolve_asset(library, path, sha256) {
+                        if optional {
+                            notices.push(format!("{}: optional {path} unavailable, so it plays without it: {e}", text(Some(field(node, "name")?))?));
+                            continue;
+                        }
+                        let u = unavailable.entry(library.to_owned()).or_default();
+                        if u.0 == 0 {
+                            u.1 = e;
+                        }
+                        u.0 += 1;
+                    }
+                }
+                for (library, (count, e)) in &unavailable {
+                    missing.push(format!(
+                        "{}: {count} of {total} files from library '{}' unavailable, e.g. {e}",
+                        text(Some(field(node, "name")?))?,
+                        library_names.get(library).unwrap_or(library)
+                    ));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(bad(format!("missing sound assets: {}", missing.join("; "))));
             }
         }
         let fresh = self.performance.fresh;
@@ -1114,9 +1174,6 @@ impl Session {
             }
             if text(node.member("engine"))? != key || !matches!(field(node, "sound")?, Value::Null) {
                 return Err(unheld("a shared engine"));
-            }
-            if !empty(node.member("assets")) {
-                return Err(unheld("sound assets"));
             }
         }
         let refs = parameter_refs(d)?;
@@ -1221,6 +1278,8 @@ impl Session {
                             }
                             taken.push(n);
                             held.push((n, runtime));
+                            self.performance.reading.reused += 1;
+                            self.performance.reading.kept += 1;
                             return Ok(runtime);
                         }
                         holders.remove(&n);
@@ -1247,7 +1306,10 @@ impl Session {
                                 continue;
                             }
                             let old: Vec<u32> = host.sound_contexts().iter().map(|c| c.id).filter(|&id| id != 0).collect();
-                            let selected = match host.prepare_snapshot(&snapshot.to_string_lossy()) {
+                            let at = Instant::now();
+                            let prepared = host.prepare_snapshot(&snapshot.to_string_lossy());
+                            self.performance.reading.beside += ms(at);
+                            let selected = match prepared {
                                 Ok(s) => s,
                                 Err(e) => {
                                     let was = self.nodes.get(&n).cloned().unwrap_or_default();
@@ -1265,6 +1327,7 @@ impl Session {
                             }
                             taken.push(n);
                             beside.push(Beside { was: n, now, host, old, fresh: fresh_ids, selected, chokes: false });
+                            self.performance.reading.reused += 1;
                             return Ok(now);
                         }
                     }
@@ -1280,6 +1343,7 @@ impl Session {
                             if let Some(f) = at {
                                 let host = free.get_mut(f).and_then(|x| x.host.take()).ok_or("no free instance")?;
                                 let mut runtime = next.add_host(host)?;
+                                self.performance.reading.reused += 1;
                                 let entry = free.get(f).ok_or("no free instance")?;
                                 origins.insert(runtime, Loaded { build: entry.loaded.build.clone(), source: source(&key) });
                                 if entry.node != 0 {
@@ -1302,13 +1366,26 @@ impl Session {
                     let version = text(plugin.member("version"))?;
                     let mut reason = "not installed".to_owned();
                     let saved_path = self.saved_build(path);
-                    let candidates = [saved_path.clone(), Session::stored_plugin(format, id, version), self.bundled_plugin(format, id)];
                     if saved_path.is_none() && Path::new(path).exists() {
                         reason = "its saved path is not an installed plugin build, and plugins load only from installed builds".into();
                     }
-                    for candidate in candidates.into_iter().flatten() {
+                    for i in 0..3 {
+                        // Each candidate read only when the one before did not load: the bundled folder's plugins are each
+                        // opened to read their IDs (resolvePlugin's "the folder read only when needed").
+                        let candidate = match i {
+                            0 => saved_path.clone(),
+                            1 => Session::stored_plugin(format, id, version),
+                            _ => self.bundled_plugin(format, id),
+                        };
+                        let Some(candidate) = candidate else { continue };
+                        if !candidate.exists() {
+                            continue;
+                        }
                         let at = candidate.to_string_lossy().into_owned();
-                        match next.add(&at, id) {
+                        let began = Instant::now();
+                        let added = next.add(&at, id);
+                        self.performance.reading.load += ms(began);
+                        match added {
                             Ok(n) => {
                                 let have = next.node(n).map(|x| x.host.descriptor(|d| d.version.to_string_lossy().into_owned())).unwrap_or_default();
                                 if have == version {
@@ -1382,11 +1459,20 @@ impl Session {
             if id == u32::MAX {
                 return Err(bad("an ID with no ID after it"));
             }
+            let from = match field(p, "from")? {
+                Value::Null => PartSource::default(),
+                f => {
+                    fields(f, &["sound", "revision", "name", "modified"])?;
+                    let (sound, revision, name) = (text(Some(field(f, "sound")?))?, text(Some(field(f, "revision")?))?, text(Some(field(f, "name")?))?);
+                    let from = PartSource { sound: sound.to_owned(), revision: revision.to_owned(), name: name.to_owned(), modified: boolean(field(f, "modified")?)? };
+                    if from.sound.is_empty() {
+                        return Err(bad("a part's source names no Sound"));
+                    }
+                    from
+                }
+            };
             if id == 0 || !part_ids.insert(id) {
                 return Err(bad("invalid or duplicate part"));
-            }
-            if !empty(p.member("from")) {
-                return Err(unheld("a part's Sound"));
             }
             if json::parse(br#"{"devices":[],"channel":0}"#).as_ref() != p.member("midiOut") {
                 return Err(unheld("a part's MIDI out"));
@@ -1491,6 +1577,7 @@ impl Session {
                 mute,
                 solo,
                 sends,
+                from,
                 midi_out: Default::default(),
                 key,
             });
@@ -1636,6 +1723,10 @@ impl Session {
         for s in saved.iter().filter(|s| !taken.contains(&s.node)) {
             put_back(s); // let go for a fresh one: it plays on
         }
+        let mut stats = std::mem::take(&mut self.performance.reading);
+        stats.loaded = oscairn_clap_host::plugin_instances_loaded().wrapping_sub(loads);
+        stats.name.clone_from(&info.name);
+        stats.read = ms(began);
         Ok(Prepared {
             root: root.to_path_buf(),
             stamp: stamp(root),
@@ -1661,7 +1752,8 @@ impl Session {
             master,
             roles,
             sections,
-            notices: Vec::new(),
+            notices,
+            stats,
         })
     }
 
@@ -2051,7 +2143,10 @@ impl Session {
     fn restore(&mut self, next: &mut Graph, runtime: u32, node: &Value, root: &Path) -> Result<(), String> {
         let h = next.node(runtime).map(|x| x.host.clone()).ok_or("map::at:  key not found")?;
         let key = text(node.member("key"))?;
-        super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy()).map_err(|f| f.message)?;
+        let at = Instant::now();
+        let loaded = super::pool::load(&h, &root.join("nodes").join(key).to_string_lossy());
+        self.performance.reading.restore += ms(at);
+        loaded.map_err(|f| f.message)?;
         check_host_ports(node, &h)?;
         if !check_note_ports(node, &h)? {
             return Err(bad("note port layout changed"));
@@ -2116,11 +2211,17 @@ impl Session {
         if entry.loaded.source == source {
             if let Ok(now) = TemporaryDirectory::new() {
                 let at = now.path.join("now");
-                if super::pool::save(&h, &at.to_string_lossy()).is_ok()
-                    && same_tree(&at, &root.join("nodes").join(key))
-                    && h.reset()
-                    && check_host_ports(node, &h).is_ok()
+                let began = Instant::now();
+                let saved_now = super::pool::save(&h, &at.to_string_lossy()).is_ok();
+                self.performance.reading.save += ms(began);
+                if saved_now && same_tree(&at, &root.join("nodes").join(key)) && {
+                    let began = Instant::now();
+                    let reset = h.reset();
+                    self.performance.reading.reset += ms(began);
+                    reset
+                } && check_host_ports(node, &h).is_ok()
                 {
+                    self.performance.reading.kept += 1;
                     return Ok(());
                 }
             }
@@ -2129,7 +2230,10 @@ impl Session {
         if entry.node != 0 {
             savable = false;
             if let (Some(host), Ok(folder)) = (self.graph.node(entry.node).map(|x| x.host.clone()), TemporaryDirectory::new()) {
-                if super::pool::save(&h, &folder.path.join("was").to_string_lossy()).is_ok() {
+                let began = Instant::now();
+                let was = super::pool::save(&h, &folder.path.join("was").to_string_lossy());
+                self.performance.reading.save += ms(began);
+                if was.is_ok() {
                     saved.push(Saved { node: entry.node, host, folder });
                     savable = true;
                 }
@@ -2137,13 +2241,19 @@ impl Session {
         }
         // Cleared first, as a fresh instance starts, which a state load alone need not do.
         if savable {
+            let began = Instant::now();
             h.reset();
+            self.performance.reading.reset += ms(began);
             if self.restore(next, runtime, node, root).is_ok() {
                 return Ok(());
             }
         }
         let (path, id) = h.descriptor(|d| (d.path.to_string_lossy().into_owned(), d.id.to_string_lossy().into_owned()));
-        next.reload(runtime, &path, &id)?;
+        let began = Instant::now();
+        let reloaded = next.reload(runtime, &path, &id);
+        self.performance.reading.load += ms(began);
+        reloaded?;
+        self.performance.reading.reused = self.performance.reading.reused.saturating_sub(1); // loaded afresh after all
         origins.insert(runtime, Loaded { build: self.build_digest(&path, false), source: source.to_owned() });
         if entry.node != 0 {
             taken.retain(|&n| n != entry.node);
@@ -2367,7 +2477,7 @@ impl Session {
         self.note_bases();
         let arriving = self.controls.list.clone();
         self.settle_lanes(&arriving);
-        self.performance.notices.append(&mut p.notices);
+        self.performance.notices = std::mem::take(&mut p.notices); // this Performance's notices in place of the last one's
         // engine.timing: the change's first blocks count as startup, the callback's and each worker's.
         self.warm_up_timing();
         Ok(())
@@ -2496,6 +2606,31 @@ mod tests {
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
         format!(r#"{{"bank":0,"banks":[{}]}}"#, vec![bank; 8].join(","))
+    }
+
+    // resolvePlugin's "the folder read only when needed": a node whose saved build loads never reads the bundled folder,
+    // which opens every plugin in it to read its IDs (on the FANTOM, most of a Performance switch's time).
+    #[test]
+    fn a_saved_build_that_loads_reads_no_bundled_folder() -> Result<(), String> {
+        let Some(synth) = std::env::var("OSCAIRN_TEST_PLUGIN").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let folder = Path::new(&synth).parent().ok_or("no folder")?.to_path_buf();
+        session.set_bundled_plugins(vec![folder]);
+        let a = session.add("synth", &synth, "")?;
+        let part = session.add_part("Keys", crate::session::PartInput::default(), None)?;
+        session.insert_into_part(part, 0, a, Default::default())?;
+        session.commit()?;
+        let saved = TemporaryDirectory::new()?;
+        let at = saved.path.join("p").to_string_lossy().into_owned();
+        session.save_performance(&at)?;
+        let before = crate::session::hosts::BUNDLED_READS.with(std::cell::Cell::get);
+        session.load_performance(&at, true)?;
+        assert!(session.nodes.values().any(|n| n == "synth"), "the synth opened");
+        assert_eq!(crate::session::hosts::BUNDLED_READS.with(std::cell::Cell::get), before, "the bundled folder was read for a saved build that loads");
+        Ok(())
     }
 
     // unfed (performance.cpp): a node kept as it is loses its place when a node that is not kept, and sounds, plays into

@@ -445,6 +445,15 @@ struct BusEntry {
     faders: Vec<u32>,
 }
 
+/// Where a part came from (RFC 0021): the library Sound and revision loaded into it; none: an empty sound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PartSource {
+    pub sound: String,
+    pub revision: String,
+    pub name: String,
+    pub modified: bool,
+}
+
 /// parts.h's PartMidiOut: the MIDI outputs a part selects and its channel (0 keeps each message's own).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartMidiOut {
@@ -466,6 +475,7 @@ pub struct Part {
     pub solo: bool,
     pub bus: u32,
     pub sends: Vec<Send>,
+    pub from: PartSource,
     pub midi_out: PartMidiOut,
     pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
 }
@@ -1055,6 +1065,7 @@ impl Session {
             solo: false,
             bus: 0,
             sends: Vec::new(),
+            from: PartSource::default(),
             midi_out: PartMidiOut::default(),
             key: None,
         };
