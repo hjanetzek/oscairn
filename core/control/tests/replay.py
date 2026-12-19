@@ -86,6 +86,8 @@ MACHINE = {'hash', 'sha256', 'platform'}
 FRESH = {'id', 'revision', 'parent', 'sound'}
 # The longest message the control layer takes (JsonRpc::maxMessageBytes); a socket closes on a longer line.
 MESSAGE_BYTES = 65536
+# core/package/rust/src/rules.rs PLATFORMS: installed-plugin path components that vary by host.
+PLATFORMS = ('linux-arm64', 'linux-x86_64', 'macos-arm64', 'macos-x86_64', 'windows-x86_64')
 
 
 def fixtures_of(lines):
@@ -120,6 +122,10 @@ def normalize(lines):
             continue
         for raw, key in forms:
             line = line.replace(raw, b'<' + key + b'>')
+        for platform in PLATFORMS:
+            for separator in (bytes([92, 92]), bytes([92]), b'/'):
+                line = line.replace(separator + platform.encode() + separator,
+                                    separator + b'<platform>' + separator)
         out.append(line)
     return out
 
