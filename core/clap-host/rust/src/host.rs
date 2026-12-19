@@ -82,6 +82,7 @@ impl Clone for Parameter {
         Parameter { name: self.name.clone(), module: self.module.clone(), algorithms: self.algorithms.clone(), seconds: self.seconds.clone(), ..*self }
     }
 }
+#[derive(Clone)]
 pub struct Port {
     pub id: clap_id,
     pub name: CString,
