@@ -620,6 +620,7 @@ impl Session {
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
                 sends: Vec::new(),
+                midi_out: Default::default(),
                 key,
             });
         }

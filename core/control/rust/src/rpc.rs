@@ -7,7 +7,7 @@
 use crate::json::{self, Value};
 use crate::session::{
     functions_from, pedals_from, pedals_json, role_name, Change, ChangeKind, DeviceRule, InputKind, Lamp, MusicalKey, NoteZone, OffMode, PadMap, Part,
-    PartInput, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
+    PartInput, PartMidiOut, ReplaceError, Session, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PADS, PAD_BANKS, PAD_SCALES, SPLIT_MARK,
 };
 use crate::transcript;
 use crate::transport::{ClockSource, TempoCurve};
@@ -671,8 +671,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "parts.meters" | "wires.meters" => Ok(meters(session, method)),
+
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send"
-        | "parts.level" | "parts.pan" | "parts.solo" | "parts.name" | "parts.input" | "parts.addLane" | "parts.removeLane" | "parts.lane" => {
+        | "parts.level" | "parts.pan" | "parts.solo" | "parts.name" | "parts.input" | "parts.midiOut" | "parts.addLane" | "parts.removeLane" | "parts.lane" => {
             parts_edit(session, method, p)
         }
         "scenes.add" | "scenes.store" | "scenes.select" | "scenes.remove" | "scenes.name" | "scenes.scope" | "scenes.transition" | "scenes.tempo"
@@ -1631,7 +1633,7 @@ fn part_json(p: &Part) -> String {
     let i = &p.input;
     let sends = join(&p.sends.iter().map(|s| format!(r#"{{"bus":{},"level":{}}}"#, s.bus, encode(s.level))).collect::<Vec<_>>());
     format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":null}}"#,
         p.id,
         json::quote(&p.name),
         i.port,
@@ -1650,6 +1652,8 @@ fn part_json(p: &Part) -> String {
         p.solo,
         p.bus,
         sends,
+        devices_json(&p.midi_out.devices),
+        p.midi_out.channel,
         p.key.map_or_else(|| "null".to_owned(), |k| key_json(&k))
     )
 }
@@ -1664,6 +1668,22 @@ fn place(p: &Value) -> Result<crate::session::ChainPlace> {
     }
     Ok(place)
 }
+fn meters(session: &Session, method: &str) -> String {
+    let mut out = Vec::new();
+    if method == "parts.meters" {
+        for m in session.part_meters() {
+            let channels = m.channels.iter().map(|v| encode(*v)).collect::<Vec<_>>().join(",");
+            out.push(format!(r#"{{"part":{},"peak":{},"channels":[{}],"stolen":{},"hardChokes":{}}}"#, m.part, encode(m.peak), channels, m.stolen, m.hard_chokes));
+        }
+    } else {
+        for m in session.wire_meters() {
+            let channels = m.channels.iter().map(|v| encode(*v)).collect::<Vec<_>>().join(",");
+            out.push(format!(r#"{{"wire":{},"peak":{},"channels":[{}]}}"#, m.wire, encode(m.peak), channels));
+        }
+    }
+    format!(r#"{{"meters":[{}]}}"#, out.join(","))
+}
+
 /// parts.add, parts.remove, parts.insert, parts.removeNode and parts.move; the Session's refusals answer -32003.
 fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> {
     let refused = |e: String| Failure::new(-32003, e);
@@ -1732,6 +1752,19 @@ fn parts_edit(session: &mut Session, method: &str, p: &Value) -> Result<String> 
             fields(p, &["part", "input"])?;
             let input = input_from(p.member("input").ok_or_else(|| invalid("Expected named parameters"))?)?;
             session.set_part_input(integer(p.member("part"), u32::MAX)?, input).map_err(refused)?;
+        }
+        "parts.midiOut" => {
+            fields(p, &["part", "midiOut"])?;
+            let out = p.member("midiOut").ok_or_else(|| invalid("Expected named parameters"))?;
+            fields(out, &["devices", "channel"])?;
+            let mut midi_out = PartMidiOut::default();
+            if out.member("devices").is_some() {
+                midi_out.devices = devices_from(out.member("devices"))?;
+            }
+            if out.member("channel").is_some() {
+                midi_out.channel = integer(out.member("channel"), 16)? as u8;
+            }
+            session.set_part_midi_out(integer(p.member("part"), u32::MAX)?, midi_out).map_err(refused)?;
         }
         "parts.addSplit" => {
             fields(p, &["part", "index", "split", "lane", "kind", "splitter", "joiner"])?;
