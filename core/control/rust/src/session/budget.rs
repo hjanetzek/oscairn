@@ -270,6 +270,8 @@ pub(super) struct State {
     residents_tended: Option<Instant>,
     #[cfg(test)]
     measurements_path: Option<PathBuf>,
+    /// The OS pressure trigger, present exactly while memory classes have one armed.
+    pressure: Option<crate::sys::MemoryPressure>,
 }
 
 fn percent(share: f64) -> String {
@@ -653,11 +655,25 @@ impl Session {
         if budget.cpu > 0.0 {
             self.load_measurements();
         }
-        if self.memory_classes() {
+        let classes = self.memory_classes();
+        if classes {
             self.evict_opportunistic();
         }
-        // shortcut: OS memory pressure trigger (Linux PSI / macOS dispatch_source) is not armed in Rust yet.
+        // budget.cpp:378: arm on the memory-classes transition, and retry if no trigger was available.
+        if classes != self.budget.pressure.is_some() {
+            self.budget.pressure = if classes { crate::sys::MemoryPressure::arm(true) } else { None };
+        }
         Ok(())
+    }
+
+    /// `Session::pollPressure`: apply one report per Linux notification, or each macOS callback count.
+    pub(super) fn poll_pressure(&mut self) {
+        let reports = self.budget.pressure.as_ref().map_or(0, crate::sys::MemoryPressure::poll);
+        for _ in 0..reports {
+            if !self.memory_pressure() {
+                break;
+            }
+        }
     }
 
     /// `Session::setShellMemory`.
@@ -1843,6 +1859,7 @@ impl Drop for Session {
         if self.budget.budget.cpu > 0.0 {
             self.save_measurements();
         }
+        self.budget.pressure = None; // Session::~Session: armPressure(false)
     }
 }
 
@@ -2076,6 +2093,33 @@ mod tests {
         assert_eq!(after.memory, 32 * MIB);
         assert_eq!(after.declared, 200);
         let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_trigger_follows_memory_classes() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("oscairn-pressure-trigger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        fs::write(root.join("memory.pressure"), b"").map_err(|e| e.to_string())?;
+        let old = std::env::var_os("OSCAIRN_CGROUP");
+        std::env::set_var("OSCAIRN_CGROUP", &root);
+        let result: Result<(bool, bool), String> = (|| {
+            let mut s = test_session()?;
+            s.set_budget(Budget { cpu: 0.8, device: 4 * GIB, system: GIB, floor: GIB, margin: 512 * MIB, ..Budget::default() })?;
+            let armed = s.budget.pressure.is_some();
+            s.set_budget(Budget::default())?;
+            Ok((armed, s.budget.pressure.is_none()))
+        })();
+        match old {
+            Some(value) => std::env::set_var("OSCAIRN_CGROUP", value),
+            None => std::env::remove_var("OSCAIRN_CGROUP"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        let (armed, disarmed) = result?;
+        assert!(armed, "memory classes did not arm the PSI trigger");
+        assert!(disarmed, "disabling memory classes left the PSI trigger armed");
         Ok(())
     }
 }
