@@ -254,7 +254,6 @@ impl TimingShared {
         for most in &self.phase_max_ns {
             most.store(0, Relaxed);
         }
-        self.after_blocks.store(0, Relaxed);
         OpenPhase { shared: self.clone() }
     }
 
@@ -357,4 +356,29 @@ mod tests {
         }
         assert_eq!(shared.open_phase.load(Relaxed), 0, "the after phase ends after the C++ warm-up window");
     }
+
+    // performance.cpp:1133-1138 resets only phaseMaxNs_; session.cpp:689 carries afterBlocks_ across opens.
+    #[test]
+    fn begin_open_keeps_the_after_block_window() {
+        let shared = Arc::new(TimingShared::default());
+        {
+            let _phase = shared.begin_open();
+            shared.open_publishing();
+            shared.open_published();
+            for i in 0..(WARMUP_BLOCKS - 1) {
+                let at = i as i64 * 100;
+                shared.block_times(at, at + 100, 100);
+            }
+        }
+        assert_eq!(shared.after_blocks.load(Relaxed), WARMUP_BLOCKS - 1);
+        assert_eq!(shared.open_phase.load(Relaxed), 3);
+        {
+            let _phase = shared.begin_open();
+            shared.open_publishing();
+            shared.open_published();
+            shared.block_times(100_000, 100_100, 100);
+        }
+        assert_eq!(shared.open_phase.load(Relaxed), 0, "the stale afterBlocks_ count ends this window");
+    }
+
 }
