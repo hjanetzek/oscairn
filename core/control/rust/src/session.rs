@@ -759,7 +759,9 @@ impl Session {
 
     /// The audio thread's half, once.
     pub fn take_audio(&mut self) -> Option<SessionAudio> {
-        self.audio.take()
+        let audio = self.audio.take()?;
+        self.shared.timing.audio_started(); // AudioEngine::prepare's first stream start (AudioEngine.cpp:818)
+        Some(audio)
     }
     pub(crate) fn engine_timing(&self, reset: bool) -> timing::TimingReport {
         let (callback, lateness) = self.shared.timing.read(reset);
@@ -2285,5 +2287,16 @@ mod tests {
         session.set_tempo(60.0).unwrap();
         block(&mut audio);
         assert_eq!(session.transport_state().tempo, 60.0);
+    }
+
+    // AudioEngine::prepare calls audioStarted before the first stream block (AudioEngine.cpp:818).
+    #[test]
+    fn first_stream_start_skips_lateness_across_handoff() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        session.shared.timing.block_times(100, 200, 100); // a block before the stream handoff
+        let mut audio = session.take_audio().unwrap();
+        block(&mut audio);
+        let (_, lateness) = session.shared.timing.read(false);
+        assert_eq!(lateness.steady.count() + lateness.startup.count(), 0, "the handoff gap is not a late callback");
     }
 }
