@@ -19,7 +19,6 @@ use oscairn_engine_core::Event;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
-
 mod assets;
 mod assignments;
 mod audition;
@@ -28,6 +27,9 @@ mod controller_input;
 mod controls;
 mod export;
 mod hosts;
+mod meters;
+pub use meters::{PartMeter, WireMeter};
+pub mod timing;
 mod library;
 mod packages_install;
 pub use hosts::{
@@ -75,8 +77,8 @@ pub use packages_install::{
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, Send,
-    Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
+    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput,
+    PartMidiOut, PartSource, Send, Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
@@ -324,7 +326,8 @@ struct Shared {
     // The keys held on each source (Session::heldKeys_), two words a source: the audio thread's holdKeys writes them.
     held_keys: [AtomicU64; MAX_SOURCES * 2],
     // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
-    timing: workers::CallbackTiming,
+    timing: Arc<workers::CallbackTiming>,
+    meter_state: Arc<meters::MeterShared>,
 }
 
 // AudioPause from core/engine/include/oscairn/graph.h: the session and graph each have their own pair.
@@ -573,9 +576,6 @@ pub struct Session {
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
-    // Session::meters_ and wireMeters_: the last control tick's held peaks, by part and wire.
-    meters: BTreeMap<u32, Vec<f64>>,
-    wire_meters: BTreeMap<u32, Vec<f64>>,
     // Live gain slots: each part's fader, its pan's left and right, and each send's level.
     fader_slots: BTreeMap<u32, u8>,
     pan_slots: BTreeMap<u32, [u8; 2]>,
@@ -798,6 +798,7 @@ impl Session {
         if !rate.is_finite() || rate <= 0.0 || frames == 0 {
             return Err("session needs a positive sample rate and block size".into());
         }
+        let _ = timing::now(); // initialize the monotonic origin before the audio thread starts
         let (graph, graph_audio) = Graph::with_layout(rate, frames, inputs, outputs).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
             rate: AtomicF64::new(rate),
@@ -828,7 +829,8 @@ impl Session {
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
             held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
-            timing: workers::CallbackTiming::default(),
+            timing: Arc::new(workers::CallbackTiming::default()),
+            meter_state: Arc::new(meters::MeterShared::default()),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -866,8 +868,6 @@ impl Session {
             next_wire: 1,
             parts: Vec::new(),
             next_part: 1,
-            meters: BTreeMap::new(),
-            wire_meters: BTreeMap::new(),
             fader_slots: BTreeMap::new(),
             pan_slots: BTreeMap::new(),
             send_slots: BTreeMap::new(),
@@ -961,9 +961,10 @@ impl Session {
 
     /// The audio thread's half, once.
     pub fn take_audio(&mut self) -> Option<SessionAudio> {
-        self.audio.take()
+        let audio = self.audio.take()?;
+        self.shared.timing.audio_started(); // AudioEngine::prepare's first stream start (AudioEngine.cpp:818)
+        Some(audio)
     }
-
     /// Whether a path is in the library's own storage (`Session::inLibrary`).
     pub fn in_library(&self, path: &str) -> bool {
         if path.is_empty() {
@@ -2342,7 +2343,13 @@ impl SessionAudio {
 
     /// Session::process for the graph's outputs alone, with no audio inputs, events from outside or MIDI clock.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
-        self.process_with(&[], outputs, frames, &[], &[], &[])
+        let start = timing::now();
+        let rate = self.shared.rate.load(Acquire);
+        let period = if rate > 0.0 { (frames as f64 / rate * 1e9) as i64 } else { 0 };
+        let ok = self.process_with(&[], outputs, frames, &[], &[], &[]);
+        let end = timing::now();
+        self.shared.timing.block_times(start, end, period);
+        ok
     }
 
     /// Session::process: the control tick's requests taken (a new plan, the tempo, the queued notes), then the block of
@@ -2709,6 +2716,33 @@ mod tests {
         session.set_tempo(60.0).unwrap();
         block(&mut audio);
         assert_eq!(session.transport_state().tempo, 60.0);
+    }
+
+    // AudioEngine::prepare calls audioStarted before the first stream block (AudioEngine.cpp:818).
+    #[test]
+    fn first_stream_start_skips_lateness_across_handoff() {
+        let mut session = Session::new(48000.0, 64).unwrap();
+        session.shared.timing.block_times(100, 200, 100); // a block before the stream handoff
+        let mut audio = session.take_audio().unwrap();
+        block(&mut audio);
+        let (_, lateness) = session.shared.timing.read(false);
+        assert_eq!(lateness.steady.count() + lateness.startup.count(), 0, "the handoff gap is not a late callback");
+    }
+
+    // session.cpp:667-670: a node still ringing out gets an instance, but no open-Performance node name.
+    #[test]
+    fn ringing_out_node_has_no_descriptor_name() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add("old", &plugin, "org.kick.test.memory")?;
+        session.nodes.remove(&node);
+        session.performance.leaving.insert(node);
+        let report = session.engine_timing(false);
+        let instance = report.instances.iter().find(|instance| instance.in_use).ok_or("no ringing-out instance")?;
+        assert!(instance.nodes.is_empty());
+        Ok(())
     }
 
     #[test]
