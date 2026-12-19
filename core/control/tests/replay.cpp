@@ -123,6 +123,19 @@ namespace
                     line.replace(at,key.size() + 2,json ? escaped(path) : path);
             return line;
         }
+#ifdef _WIN32
+        // <KEY> as a saved file on Windows holds a fixture's path: backslashed inside a JSON string, extended (\\?\) or not.
+        std::string windowsWritten( std::string line, bool extended ) const
+        {
+            for( const auto& [key, path] : fixtures )
+            {
+                auto native = ( extended ? std::string("\\\\?\\") : std::string() ) + path;
+                std::replace(native.begin(),native.end(),'/','\\');
+                for( size_t at; ( at = line.find('<' + key + '>') ) != std::string::npos; ) line.replace(at,key.size() + 2,escaped(native));
+            }
+            return line;
+        }
+#endif
         oscairn::Session& control()
         {
             if( !session ) throw std::runtime_error("no '! session' line before this one");
@@ -433,17 +446,25 @@ namespace
             else if( word == "replace" || word == "remove" ) // a saved file damaged, or gone
             {
                 const auto line = expand(rest,false);
-                std::istringstream parts(line);
+                std::istringstream parts(rest); // split before the fixtures' paths go in, so FROM keeps its <KEY>s
                 std::string verb, file, from, to, more;
                 parts >> verb >> file;
                 if( word == "replace" ) parts >> from >> to;
                 if( file.empty() || ( word == "replace" && ( from.empty() || to.empty() ) ) || ( parts >> more ) )
                     throw std::runtime_error("replace FILE FROM TO, remove FILE");
+                file = expand(file,false);
                 if( word == "remove" ) { if( !fs::remove(file) ) throw std::runtime_error("no " + file + " to remove"); }
                 else
                 {
                     std::ifstream in(file,std::ios::binary);
                     std::string text( (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>() );
+                    const auto pattern = from;
+                    from = expand(pattern,false);
+                    to = expand(to,false);
+#ifdef _WIN32
+                    for( const bool extended : {true,false} )
+                        if( text.find(from) == std::string::npos && text.find(windowsWritten(pattern,extended)) != std::string::npos ) from = windowsWritten(pattern,extended);
+#endif
                     if( !in || text.find(from) == std::string::npos ) throw std::runtime_error("no " + from + " in " + file);
                     for( size_t at = 0; ( at = text.find(from,at) ) != std::string::npos; at += to.size() ) text.replace(at,from.size(),to);
                     std::ofstream(file,std::ios::binary | std::ios::trunc) << text;
