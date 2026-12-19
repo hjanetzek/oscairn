@@ -8,11 +8,12 @@ same files with the same words, and the UI reads layouts through it (`oscairn_la
 what the check passes.*
 
 A plugin may ship a **layout file**: a declarative description of a screen, stored as data in its
-package, with no code. The Rust UI renders it with the shared components (Oscairn's elements and the
+package. Version 2 can also name a plugin-shipped Slint widget, which the host checks and compiles under
+its widget contract. The Rust UI renders the file with the shared components (Oscairn's elements and the
 theme), in the shell's own process, so a layout introduces no crash and needs no sandbox. It is the
 middle path between the generated editor (always present) and a plugin's own custom UI: it says which
-parameters appear on which page, how they are shown, and where; it never says how to draw a widget —
-the host owns drawing and the theme.
+parameters appear on which page, how they are shown, and where; for vocabulary elements the host owns
+drawing and the theme, while a widget uses [the widget contract](layout-widgets.md#the-contract-widget-api-1).
 
 A layout file is **one screen mode** ([RFC 0048, "Screen sizes and
 fallback"](../rfcs/0048-plugin-sdk.md#screen-sizes-and-fallback)): a `full` or a `compact` mode,

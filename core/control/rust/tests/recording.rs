@@ -51,9 +51,9 @@ fn recording_slice_one_end_to_end() {
     };
     let mut rpc = JsonRpc::new();
 
-    // Capture buffer defaults & persistence (matches C++ session.cpp:56-59: absent file -> 0).
+    // Capture buffer defaults & persistence (a missing file keeps the default 30 seconds).
     let got = call(&mut rpc, &mut session, "capture.buffer", "{}");
-    assert!(got.contains(r#""seconds":0,"default":30,"max":120"#), "{got}");
+    assert!(got.contains(r#""seconds":30,"default":30,"max":120"#), "{got}");
     assert!(got.contains(r#"{"seconds":0,"memory":0}"#), "{got}");
     // 10s @ 48kHz, stereo, max_frames=256: 2 * (480000 + 256) * 4 + 65536 * 16 = 3842048 + 1048576 = 4890624
     assert!(got.contains(r#"{"seconds":10,"memory":4890624}"#), "{got}");

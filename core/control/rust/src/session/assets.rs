@@ -739,6 +739,11 @@ fn package_dependents(data: &Path, root: &Path, id: &str, installed: &[Installed
 }
 
 impl Session {
+    /// Session's graph_.setAssets(&assets_): where its plugins resolve sound assets, in this process and in workers (the
+    /// host's store, a C++ assets::Store while sample packs have no Rust reader; it outlives the Session); none: they cannot.
+    pub fn set_assets(&mut self, assets: Option<oscairn_clap_host::oscairn_clap_assets>) {
+        self.graph.set_assets(assets);
+    }
     fn asset_library_users(&self, data: &Path, root: &Path, id: &str, lib: &mut Library) -> Vec<String> {
         let hashes: HashSet<String> = load_index(root, id).into_values().map(|e| e.sha256).collect();
         let uses = |refs: &[AssetRef]| refs.iter().any(|r| r.library == id || hashes.contains(&r.sha256));

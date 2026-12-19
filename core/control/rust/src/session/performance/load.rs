@@ -115,6 +115,7 @@ pub(in crate::session) struct Prepared {
     master: (f64, f64),
     roles: BTreeMap<u32, String>,
     sections: Sections,
+    notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
 }
 
 /// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
@@ -696,6 +697,21 @@ pub(super) fn read_document(root: &Path) -> Result<Value, String> {
 pub(super) fn state_refusal(e: &str) -> bool {
     e.contains("CLAP state restore failed") || (e.contains("No such file") && e.contains("filesystem error"))
 }
+/// documentPlacement: RFC 0045's plugin groups, the group each node of a document is placed in, decided from its audio
+/// wires before any plugin loads (a part's instrument alone, its inserts together, each bus and the master their own);
+/// each load of a document its own groups.
+pub(super) fn document_placement(nodes: &[Value], wires: &[Value]) -> Result<BTreeMap<String, oscairn_engine_core::PlacementGroup>, String> {
+    static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let keys = nodes.iter().map(|n| text(n.member("key")).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
+    let mut audio = Vec::new();
+    for w in wires {
+        if text(w.member("kind"))? == "audio" {
+            audio.push((text(w.member("from"))?.to_owned(), text(w.member("to"))?.to_owned()));
+        }
+    }
+    let load = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    Ok(oscairn_engine_core::placement_groups(&keys, &audio, &format!("load-{load}/")))
+}
 /// standIn: a node's plugin that is not here, or refused its state, standing in its place (unavailable_plugin.h): its
 /// saved identity, ports, and the parameters the document (`refs`) and its saved snapshot name.
 pub(super) fn stand_in(node: &Value, snapshot: &Path, refs: &BTreeSet<u32>, reason: &str, refused: bool) -> Result<Host, String> {
@@ -847,8 +863,23 @@ impl Session {
     }
 
     /// Session::readTaking: read with the instances it may take over: those kept warm, and the playing ones free.
-    // shortcut: no workers, so none fails or stops during the read, and it is read once.
     pub(super) fn read_taking(&mut self, root: &Path, take_warm: bool, take_playing: bool) -> Result<Prepared, String> {
+        // A worker that died a moment ago, not yet seen by its supervisor, reads as failed now: no instance of it is taken
+        // over (it is loaded afresh, as for one known to have failed), and its supervisor restarts it.
+        oscairn_engine_core::check_workers();
+        // A worker that stopped is told by its failure, which its supervisor clears when it restarts it, within the open
+        // (issue 350): so a restart since counts too.
+        let restarts: BTreeMap<u32, u64> = self.nodes.keys().filter_map(|&n| self.graph.node(n).map(|x| (n, x.host.statistics().restarts))).collect();
+        let mut stopped: Vec<u32> = Vec::new();
+        let stopped_now = |s: &Session, stopped: &mut Vec<u32>| {
+            for (&n, &was) in &restarts {
+                let Some(h) = s.graph.node(n).map(|x| &x.host) else { continue };
+                if (!h.failure().is_empty() || h.statistics().restarts > was) && !stopped.contains(&n) {
+                    stopped.push(n);
+                }
+            }
+        };
+        stopped_now(self, &mut stopped);
         let mut free: Vec<Free> = if take_warm { std::mem::take(&mut self.performance.warm) } else { Vec::new() };
         if take_playing {
             let mut more = self.free_instances(&BTreeSet::new());
@@ -858,7 +889,42 @@ impl Session {
             }
             free.extend(more);
         }
-        let result = self.read(root, &mut free, take_playing);
+        // A worker still dying when the check ran, or dying or hanging during the read, fails the request into an instance
+        // of it; the check then fails it as its supervisor would, and the read starts again: its instances are skipped as
+        // any failed one's, its nodes loaded afresh with the document's state. A pass is tried again only when a worker
+        // failed during it, at most once for each instance offered. One stopped or still dying fails within half a second
+        // of making no progress, not the reply timeout's 30 s each.
+        let bound = oscairn_engine_core::ReplyBound::new(std::time::Duration::from_millis(500));
+        let mut pass = 0;
+        let mut result;
+        loop {
+            let failures = oscairn_engine_core::worker_failures();
+            result = self.read(root, &mut free, take_playing);
+            if result.is_ok() {
+                break;
+            }
+            // Instances kept warm it gave a state to before it failed hold that state now, not the one remembered.
+            for w in &mut self.performance.warm {
+                w.loaded.source.clear();
+            }
+            for f in &mut free {
+                f.loaded.source.clear();
+            }
+            oscairn_engine_core::check_workers();
+            stopped_now(self, &mut stopped);
+            if oscairn_engine_core::worker_failures() == failures || pass >= free.len() + self.nodes.len() {
+                break;
+            }
+            pass += 1;
+        }
+        drop(bound);
+        stopped_now(self, &mut stopped); // a worker that failed inside the read, which took its instances afresh without the read failing
+        if let (Ok(p), false) = (&mut result, stopped.is_empty()) {
+            let names: Vec<&str> = stopped.iter().filter_map(|n| self.nodes.get(n).map(String::as_str)).collect();
+            let notice = format!("Plugins of the last Performance whose worker had stopped, loaded afresh where this one uses them: {}", names.join(", "));
+            eprintln!("oscairn: {notice}");
+            p.notices.push(notice);
+        }
         // Those kept warm it did not take stay kept warm; after a read that failed, not as holding what they held.
         for mut f in free.into_iter().filter(|f| f.node == 0 && f.host.is_some()) {
             if result.is_err() {
@@ -1095,9 +1161,37 @@ impl Session {
         let fed = self.unfed(holders);
         holds.retain(|_, n| fed.contains(n));
         let mut holders = fed;
+        // RFC 0045's plugin groups: the group each node's plugin loads in (compute.workers).
+        let placed = document_placement(nodes, array(field(d, "wires")?, MAX_AUDIO_CONNECTIONS)?)?;
+        // The worker processes its loads may start, started together now instead of each at its load; as many fewer as
+        // there are instances to take over. Those no load takes are ended with the read.
+        struct Spares;
+        impl Drop for Spares {
+            fn drop(&mut self) {
+                oscairn_engine_core::drop_spare_workers();
+            }
+        }
+        let _spares = Spares;
+        {
+            let policy = self.placement_policy();
+            let mut starts = 0usize;
+            let mut chains = BTreeSet::new();
+            for node in nodes {
+                let plugin = field(node, "plugin")?;
+                if text(plugin.member("format"))? != "clap" || policy.placement(text(plugin.member("id"))?) != oscairn_engine_core::PlacementMode::Worker {
+                    continue;
+                }
+                let g = placed.get(text(node.member("key"))?).map(|g| g.key.clone()).unwrap_or_default();
+                if !policy.chain || g.is_empty() || chains.insert(g) {
+                    starts += 1;
+                }
+            }
+            oscairn_engine_core::prestart_workers(self.rate, self.frames, starts.saturating_sub(free.len()));
+        }
         let result = (|| -> Result<(), String> {
             for node in nodes {
                 let key = text(node.member("key"))?.to_owned();
+                let _placement = oscairn_engine_core::PlacementScope::new(placed.get(&key).cloned().unwrap_or_default());
                 let plugin = field(node, "plugin")?;
                 fields(plugin, &["format", "id", "version", "pathHint"])?;
                 let (format, id, path) = (text(plugin.member("format"))?, text(plugin.member("id"))?, text(plugin.member("pathHint"))?);
@@ -1567,6 +1661,7 @@ impl Session {
             master,
             roles,
             sections,
+            notices: Vec::new(),
         })
     }
 
@@ -1981,8 +2076,10 @@ impl Session {
         inplace: bool,
         restoring: impl FnOnce(&mut Session, &mut Graph, u32) -> Result<(), String>,
     ) -> Result<bool, String> {
+        let failed = oscairn_engine_core::worker_failures();
         let Err(e) = restoring(self, next, *runtime) else { return Ok(false) };
-        if !state_refusal(&e) {
+        // Not when a worker died meanwhile: read_taking reads again for that.
+        if !state_refusal(&e) || oscairn_engine_core::worker_failures() != failed {
             return Err(e);
         }
         let host = Arc::new(stand_in(node, &root.join("nodes").join(text(node.member("key"))?), refs, &e, true)?);
@@ -2270,6 +2367,9 @@ impl Session {
         self.note_bases();
         let arriving = self.controls.list.clone();
         self.settle_lanes(&arriving);
+        self.performance.notices.append(&mut p.notices);
+        // engine.timing: the change's first blocks count as startup, the callback's and each worker's.
+        self.warm_up_timing();
         Ok(())
     }
 
