@@ -175,6 +175,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/pads.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/roland_next_boot.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/graph_edits.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sharing.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/wires_edit.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/scene_sends.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/parts.txt"

@@ -616,12 +616,13 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         }
         "instruments.share" => {
             fields(p, &["name", "source"])?;
-            if p.member("name").is_some() {
-                string(p.member("name"))?;
+            let name = if p.member("name").is_some() { string(p.member("name"))? } else { "" };
+            let source = node(session, p.member("source"))?;
+            if !name.is_empty() && session.node_id(name).is_some() {
+                return Err(invalid(&format!("duplicate node name: {name}")));
             }
-            node(session, p.member("source"))?;
-            // shortcut: shared instances (Session::shareInstrument) are not in the Rust yet; not found until they are.
-            Err(Failure::new(-32601, "Method not found"))
+            let id = session.share_instrument(name, source).map_err(|e| Failure::new(-32004, &e))?;
+            Ok(format!(r#"{{"node":{id}}}"#))
         }
         "graph.replace" => {
             fields(p, &["node", "path", "pluginId", "preset"])?;
@@ -1303,8 +1304,12 @@ fn graph_json(session: &mut Session) -> String {
             let text = |s: &std::ffi::CString| s.to_string_lossy().into_owned();
             (text(&d.id), text(&d.path), text(&d.name), text(&d.version), join(&lanes))
         });
+        let shared = session.shared_info(id).map_or_else(
+            || "null".to_owned(),
+            |(engine, channel, bus)| format!(r#"{{"engine":{engine},"channel":{channel},"bus":{bus}}}"#),
+        );
         nodes.push(format!(
-            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"version":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":null,"parameterRevision":{}}}"#,
+            r#"{{"id":{id},"name":{},"plugin":{{"id":{},"path":{},"name":{},"version":{},"lanes":{lanes}}},"audioInputs":{},"audioOutputs":{},"noteInputs":{},"noteOutputs":{},"enabled":{},"ringing":{},"role":{},"offMode":{},"shared":{},"parameterRevision":{}}}"#,
             json::quote(session.node_name(id).unwrap_or_default()),
             json::quote(&plugin_id),
             json::quote(&path),
@@ -1318,6 +1323,7 @@ fn graph_json(session: &mut Session) -> String {
             session.ringing(id),
             session.node_role(id).map_or_else(|| "null".to_owned(), json::quote),
             json::quote(session.off_mode(id).name()),
+            shared,
             revisions.get(&id).copied().unwrap_or(0),
         ));
     }
