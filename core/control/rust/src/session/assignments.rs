@@ -986,6 +986,7 @@ mod tests {
             mute: false,
             solo: false,
             sends: Vec::new(),
+            from: Default::default(),
             midi_out: Default::default(),
             key: None,
         };
