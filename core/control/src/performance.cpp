@@ -594,7 +594,7 @@ std::string itemDependenciesJson(std::vector<ItemDependency> items){
 }
 std::vector<ItemDependency> itemDependenciesOf(V document){
     std::vector<ItemDependency> out;
-    for(auto node:nodeList(document))if(member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
+    for(auto node:array(field(document,"nodes"),256))if(member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
         fields(a,{"library","path","sha256","optional"});
         const bool optional=member(a,"optional") && boolean(field(a,"optional"));
         if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);

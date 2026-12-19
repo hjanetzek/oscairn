@@ -218,6 +218,9 @@ static void dependencies(const fs::path& root) {
     const auto missing=copy(file,"dependencies-missing");
     replaceText(missing/"performance.json",",\"dependencies\":{\"items\":[]}","");
     refused(missing);
+    const auto noNodes=copy(file,"dependencies-no-nodes");
+    replaceText(noNodes/"performance.json",",\"nodes\":[]",",\"nodes2\":[]");
+    refused(noNodes);
     const auto mismatch=copy(file,"dependencies-mismatch");
     replaceText(mismatch/"performance.json","\"dependencies\":{\"items\":[]}","\"dependencies\":{\"items\":[{\"type\":\"org.example.model\",\"id\":\"one\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}");
     refused(mismatch);
