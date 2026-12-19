@@ -1104,7 +1104,7 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "setlists.save" => trust::setlists_save(session, p),
         "library.types" | "library.libraries" | "library.folders" | "library.addFolder" | "library.removeFolder" | "library.rescan" | "library.query"
         | "library.favorite" | "library.tag" | "library.edit" | "library.copy" | "library.delete" => library::handle(session, method, p),
-        "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" => {
+        "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" | "parts.useVersion" => {
             versions::dispatch(session, method, p)
         }
         "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" => assets::dispatch(session, method, p),

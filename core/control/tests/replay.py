@@ -23,6 +23,8 @@ a request may hold any byte but LF (the transports' framing).
   ! replace FILE FROM TO  every FROM in FILE written TO (neither has a space; FROM must be there): a
                         saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! sound-id FILE ID   a saved Sound's deterministic info.id, with its content hash recomputed
+  ! plugin-store FORMAT ID VERSION FIXTURE  copy a fixture build into the version store
+  ! claim FORMAT ID FROM TO  sign both builds and trust a deterministic test claim key
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
   ! output NUMBER NAME  a MIDI output the host has, numbered NUMBER (1 to 63), named to the end of the line
