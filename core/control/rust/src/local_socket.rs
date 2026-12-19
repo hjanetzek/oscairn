@@ -84,7 +84,7 @@ impl Default for Budget {
 
 enum BudgetDecision {
     Run { expensive: bool, deferred: bool },
-    Refuse { reply: Option<String>, expensive: bool },
+    Refuse { reply: Option<String> },
 }
 
 struct Relayed {
@@ -376,7 +376,7 @@ impl ServerState {
             } else {
                 out.into_iter().next()
             };
-            (flood, BudgetDecision::Refuse { reply, expensive })
+            (flood, BudgetDecision::Refuse { reply })
         };
         if flood {
             for peer in self.peers.iter_mut().chain(self.joining.iter_mut()) {
@@ -2758,6 +2758,7 @@ mod tests {
             let mut peer = Peer::new(1, Stream::new(server).unwrap());
             peer.app = app.to_owned();
             let mut state = ServerState::default();
+            state.host_at = Instant::now() + Duration::from_secs(3600); // a frozen injected clock: no refill during the test
             state.peers.push(peer);
             (state, client)
         };
