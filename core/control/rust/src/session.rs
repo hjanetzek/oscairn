@@ -13,7 +13,7 @@ use clap_sys::events::{
 };
 use clap_sys::ext::params::{CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_clap_host::Parameter;
-use oscairn_engine_core::graph::{self, Connection, Graph, GraphAudio};
+use oscairn_engine_core::graph::{self, Connection, Graph, GraphAudio, MidiMessage};
 pub use oscairn_engine_core::graph::{GRAPH_INPUT, GRAPH_OUTPUT};
 use oscairn_engine_core::Event;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -46,6 +46,8 @@ mod setlists;
 mod trust;
 mod undo;
 mod versions;
+mod workers;
+pub use workers::{EngineTiming, InstanceTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
 
 /// Native effect-context resource counters (oscairn_effect_resources_t).
@@ -106,38 +108,119 @@ pub struct SessionStatus {
     pub graph_event_drops: u64,
     pub midi_event_drops: u64,
     pub notices: Vec<String>,
+    /// Each source's keys held (source, keys).
+    pub held_notes: Vec<(u8, Vec<u8>)>,
+    /// Plugins that failed: a worker given up, a stand-in's reason (node, name, why).
+    pub failures: Vec<WorkerFailure>,
+    /// Each plugin in a worker, by its node.
+    pub workers: Vec<WorkerStatus>,
+}
+
+/// The host status's audio device (Control::SessionStatus's host fields): ready unless the host says otherwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostAudio {
+    pub ready: bool,
+    pub device: String,
+    pub sample_rate: f64, // 0: the session's
+    pub buffer_size: u32, // 0: the session's
+    pub cpu_load: f64,
+    pub underruns: u64,
+    pub device_list: u64,
+    pub port_list: u64,
+    pub midi_drops: u64,
+    pub notice: String, // empty: none
+}
+impl Default for HostAudio {
+    fn default() -> Self {
+        HostAudio {
+            ready: true,
+            device: String::new(),
+            sample_rate: 0.0,
+            buffer_size: 0,
+            cpu_load: 0.0,
+            underruns: 0,
+            device_list: 0,
+            port_list: 0,
+            midi_drops: 0,
+            notice: String::new(),
+        }
+    }
 }
 
 impl Session {
-    /// Session::sessionStatus: current status including controller MIDI drops (`midiEventDrops`).
+    /// Session::sessionStatus: the host's status, then the session's; controller MIDI drops added to the host's.
     pub fn session_status(&self) -> SessionStatus {
+        let h = &self.host_audio;
+        let mut notices: Vec<String> = (!h.notice.is_empty()).then(|| h.notice.clone()).into_iter().collect(); // the host's first
+        notices.extend(self.performance.notices.iter().cloned());
         SessionStatus {
-            audio_ready: true,
-            audio_device: String::new(),
+            audio_ready: h.ready,
+            audio_device: h.device.clone(),
             midi_inputs: self.midi_inputs.clone(),
-            midi_outputs: Vec::new(),
-            sample_rate: self.rate,
-            buffer_size: self.frames,
-            cpu_load: 0.0,
+            midi_outputs: self.midi_outputs.clone(),
+            sample_rate: if h.sample_rate == 0.0 { self.rate } else { h.sample_rate },
+            buffer_size: if h.buffer_size == 0 { self.frames } else { h.buffer_size },
+            cpu_load: h.cpu_load,
             deadline_misses: 0,
             late_blocks: 0,
             silent_blocks: 0,
             bad_output_blocks: 0,
-            audio_underruns: 0,
-            audio_device_list: 0,
-            midi_port_list: 0,
+            audio_underruns: h.underruns,
+            audio_device_list: h.device_list,
+            midi_port_list: h.port_list,
             refused_loads: self.performance.refused_loads,
             refusal: self.performance.refusal.clone(),
             graph_event_drops: 0,
-            midi_event_drops: self.midi_event_drops(),
-            notices: self.performance.notices.clone(),
+            midi_event_drops: h.midi_drops + self.midi_event_drops(),
+            notices,
+            held_notes: self.held_notes(),
+            failures: Vec::new(),
+            workers: Vec::new(),
         }
+        .with_plugins(self)
+    }
+
+    /// Session::sessionStatus's heldNotes: each source's keys held now, by the notes that entered the graph.
+    pub fn held_notes(&self) -> Vec<(u8, Vec<u8>)> {
+        let mut held = Vec::new();
+        for (source, words) in self.shared.held_keys.chunks_exact(2).enumerate() {
+            let mut keys = Vec::new();
+            for (w, word) in words.iter().enumerate() {
+                let mut bits = word.load(Relaxed);
+                while bits != 0 {
+                    keys.push((w * 64) as u8 + bits.trailing_zeros() as u8);
+                    bits &= bits - 1;
+                }
+            }
+            if !keys.is_empty() {
+                held.push((source as u8, keys));
+            }
+        }
+        held
+    }
+
+    /// Session::setHostStatus for its MIDI outputs: the clock outputs resolve against them again.
+    // shortcut: the parts' MIDI out selectors are not re-resolved, as the Rust parts send no MIDI out yet (RFC 0049 step 4's parts slice).
+    pub fn set_midi_outputs(&mut self, outputs: Vec<MidiEndpoint>) {
+        if outputs == self.midi_outputs {
+            return;
+        }
+        self.midi_outputs = outputs;
+        let rules = self.clock_outputs.clone();
+        let _ = self.set_clock_outputs(rules); // valid: they were taken before
     }
 }
 
 pub const NOTE_QUEUE: usize = 128; // Session::noteQueueCapacity
 const BUILT_IN_SOURCE: u8 = 0; // note_zone.h's builtInSource
 const UNTAGGED_SOURCE: u8 = 0xFF; // note_zone.h's untaggedSource
+const MAX_SOURCES: usize = 64; // note_zone.h's maxSources
+pub const MAX_INPUT_EVENTS: usize = 256; // Session::maxInputEvents
+pub const MAX_CLOCK_EVENTS: usize = 1024; // Session::maxClockEvents
+const MAX_MIDI_OUT: usize = 1024 + 8; // Graph::maxMidiOut and the clock's
+/// The next block panics once past its argument checks (capi.rs's test of the seam's guard).
+#[cfg(test)]
+pub(crate) static PANIC_IN_BLOCK: AtomicBool = AtomicBool::new(false);
 const MASTER_SLOTS: [u32; 2] = [1, 2]; // Session::masterSlots
 pub const COMMAND_CAPACITY: usize = 4096; // Session::commandCapacity
 const HISTORY_CAPACITY: usize = 4096; // Session::historyCapacity
@@ -235,6 +318,10 @@ struct Shared {
     input_controls: AtomicBool,
     clock_ports: AtomicU64,
     ignored_sources: AtomicU64,
+    // The keys held on each source (Session::heldKeys_), two words a source: the audio thread's holdKeys writes them.
+    held_keys: [AtomicU64; MAX_SOURCES * 2],
+    // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
+    timing: workers::CallbackTiming,
 }
 
 fn all_notes_off(s: &Shared) {
@@ -493,6 +580,10 @@ pub struct Session {
     controller: controller_input::ControllerInput,
     // The host's MIDI inputs (the host status's midiInputs).
     midi_inputs: Vec<parts::MidiEndpoint>,
+    // The host's MIDI outputs (the host status's midiOutputs), which clock outputs resolve against.
+    midi_outputs: Vec<parts::MidiEndpoint>,
+    // The rest of the host status: its audio device's state.
+    host_audio: HostAudio,
     // RFC 0016's node roles.
     roles: BTreeMap<u32, String>,
     // RFC 0033's key, the Performance's.
@@ -513,6 +604,7 @@ pub struct Session {
     budget: budget::State,
     versions: versions::State,
     hosts: hosts::Hosts,
+    workers: workers::State, // plugins in workers: the load guard, engine.timing's counts at its last reset
 }
 
 /// What an off plugin does (parts.h's OffMode, issue 477).
@@ -551,18 +643,46 @@ pub struct SessionAudio {
     // fold_pressure's: each channel's keys' pressure, and the channel pressure last sent.
     key_pressure: [[u8; 128]; 16],
     pressure_sent: [u8; 16],
+    // MIDI for hardware outputs (midi_output): the block's taps' and clock's, in time order.
+    midi_out: Box<[MidiMessage]>, // MAX_MIDI_OUT, made with the Session: off the stack of whoever builds or moves it
+    midi_out_count: usize,
+    // Clock out (Session::clock): the outputs running last block, whether it played, where it ended (beats), the next pulse.
+    last_clock_ports: u64,
+    clock_playing: bool,
+    clock_end: f64,
+    next_pulse: i64,
+}
+
+/// Session::MidiClockEvent: a MIDI clock message from the preceding interval, at its absolute sample.
+#[repr(C)] // the C++'s, across the C seam
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiClockEvent {
+    pub status: u8,
+    pub sample_time: i64,
+    pub song_position: u16,
 }
 
 /// The ports' channels, by ID, of a node or the graph's own ends.
 fn channels_of(graph: &Graph, node: u32, port: u32, input: bool) -> Option<u32> {
     if node == GRAPH_INPUT || node == GRAPH_OUTPUT {
-        // The graph's outputs are the input of its output end; it has no inputs yet.
-        return if node == GRAPH_OUTPUT && input { graph.output_ports().iter().find(|p| p.id == port).map(|p| p.channels) } else { None };
+        // The graph's own input sends the layout's inputs; its output receives the layout's outputs.
+        return layout_ports(graph, node, input).and_then(|l| l.iter().find(|p| p.id == port)).map(|p| p.channels);
     }
     graph.node(node)?.host.ports(input, |p| p.iter().find(|p| p.id == port).map(|p| p.channels))
 }
+/// parts.cpp's portsOf for the graph's own ends.
+fn layout_ports(graph: &Graph, node: u32, input: bool) -> Option<&[oscairn_engine_core::graph::Port]> {
+    match (node, input) {
+        (GRAPH_INPUT, false) => Some(graph.input_ports()),
+        (GRAPH_OUTPUT, true) => Some(graph.output_ports()),
+        _ => None,
+    }
+}
 fn sends_audio(graph: &Graph, node: u32) -> bool {
-    node != GRAPH_INPUT && node != GRAPH_OUTPUT && graph.node(node).is_some_and(|n| n.host.ports(false, |p| !p.is_empty()))
+    if node == GRAPH_INPUT {
+        return !graph.input_ports().is_empty();
+    }
+    node != GRAPH_OUTPUT && graph.node(node).is_some_and(|n| n.host.ports(false, |p| !p.is_empty()))
 }
 fn takes_audio(graph: &Graph, node: u32) -> bool {
     if node == GRAPH_OUTPUT {
@@ -578,7 +698,7 @@ fn takes_notes(graph: &Graph, node: u32) -> bool {
 }
 fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
     if node == GRAPH_INPUT || node == GRAPH_OUTPUT {
-        let first = if node == GRAPH_OUTPUT && input { graph.output_ports().first() } else { None };
+        let first = layout_ports(graph, node, input).and_then(<[_]>::first);
         return first.map(|p| p.id).ok_or_else(|| "the graph has no such audio port".to_owned());
     }
     graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
@@ -614,10 +734,15 @@ fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
 
 impl Session {
     pub fn new(rate: f64, frames: u32) -> Result<Session, String> {
+        Session::with_layout(rate, frames, Vec::new(), vec![oscairn_engine_core::graph::Port { id: 0, channels: 2 }])
+    }
+
+    /// Session::Session with an AudioLayout: the hardware's input ports (sent from GRAPH_INPUT) and output ports.
+    pub fn with_layout(rate: f64, frames: u32, inputs: Vec<oscairn_engine_core::graph::Port>, outputs: Vec<oscairn_engine_core::graph::Port>) -> Result<Session, String> {
         if !rate.is_finite() || rate <= 0.0 || frames == 0 {
             return Err("session needs a positive sample rate and block size".into());
         }
-        let (graph, graph_audio) = Graph::new(rate, frames).map_err(|r| r.0.to_owned())?;
+        let (graph, graph_audio) = Graph::with_layout(rate, frames, inputs, outputs).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
             rate: AtomicF64::new(rate),
             playing: AtomicBool::new(false),
@@ -644,6 +769,8 @@ impl Session {
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
+            held_keys: std::array::from_fn(|_| AtomicU64::new(0)),
+            timing: workers::CallbackTiming::default(),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -662,6 +789,12 @@ impl Session {
             merged_sources: vec![0; capacity].into_boxed_slice(),
             key_pressure: [[0; 128]; 16],
             pressure_sent: [0; 16],
+            midi_out: vec![MidiMessage { time: 0, ports: 0, size: 0, bytes: [0; 3] }; MAX_MIDI_OUT].into_boxed_slice(),
+            midi_out_count: 0,
+            last_clock_ports: 0,
+            clock_playing: false,
+            clock_end: 0.0,
+            next_pulse: 0,
         };
         let mut session = Session {
             rate,
@@ -713,6 +846,8 @@ impl Session {
             physical: assignments::Physical::default(),
             controller: controller_input::ControllerInput::default(),
             midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            host_audio: HostAudio::default(),
             roles: BTreeMap::new(),
             key: parts::MusicalKey::default(),
             scenes: scenes::Scenes::default(),
@@ -733,6 +868,7 @@ impl Session {
             budget: budget::State::default(),
             versions: versions::State::default(),
             hosts: hosts::Hosts::default(),
+            workers: workers::State::new(),
         };
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
@@ -747,6 +883,16 @@ impl Session {
             self.library = Some(crate::files::library::Library::new(std::path::Path::new(""), crate::files::item_types::built_in(), "")?);
         }
         self.library.as_mut().ok_or_else(|| "library not opened".to_owned())
+    }
+
+    /// Session::setHostStatus's audio device: what the host says of it, shown in session.status.
+    pub fn set_host_audio(&mut self, audio: HostAudio) {
+        self.host_audio = audio;
+    }
+    /// Session::setHostControllers' ignored inputs: a host profile's, beside midi.ignore's.
+    pub fn set_host_ignored(&mut self, names: Vec<String>) {
+        self.host_ignored = names;
+        self.apply_ignored();
     }
 
     /// The audio thread's half, once.
@@ -1211,8 +1357,8 @@ impl Session {
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
     /// once and goes on (AudioEngine::contained), and the next tick starts again.
-    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters, measurements or worker failures
-    // yet; each comes with its section.
+    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters or measurements yet; each comes with
+    // its section.
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
@@ -1222,6 +1368,7 @@ impl Session {
         self.service_recording();
         self.tend_performance(); // instances kept warm, the last Performance ringing out, its sounds beside
         self.tend_residents();
+        self.guard_load();
         if !self.staged {
             self.record(); // changes that need no commit (scenes, pads) are steps too
         }
@@ -1562,7 +1709,7 @@ impl Session {
         if devices.len() > 16 || devices.iter().any(|r| !r.valid()) {
             return Err("invalid or too many device rules".into());
         }
-        let mask = if devices.is_empty() { 0 } else { parts::resolve_devices(&devices, &[]) & !1 };
+        let mask = if devices.is_empty() { 0 } else { parts::resolve_devices(&devices, &self.midi_outputs) & !1 };
         self.clock_outputs = devices;
         self.shared.clock_ports.store(mask, Release);
         Ok(())
@@ -1823,6 +1970,7 @@ impl Session {
 
         let instance = oscairn_clap_host::Instance::load(path, plugin_id, self.rate, self.frames, false, 0).map_err(|f| ReplaceError::Failed(f.message))?;
         let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
+        next_host.set_assets(self.graph.assets());
         if !preset.is_empty() {
             next_host.load_preset(preset).map_err(|f| ReplaceError::Failed(f.message))?;
         }
@@ -1900,10 +2048,50 @@ impl Session {
     }
 }
 
+/// Session::holdKeys (audio thread): a note entering the graph from a source, on or off in that source's keys; an
+/// untagged release (its input gone) lets go of the key on every source.
+fn hold_keys(held: &[AtomicU64; MAX_SOURCES * 2], event: &Event, source: u8) {
+    use clap_sys::events::{CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON};
+    const NOTE_SIZE: u32 = std::mem::size_of::<clap_sys::events::clap_event_note>() as u32;
+    const MIDI_SIZE: u32 = std::mem::size_of::<clap_sys::events::clap_event_midi>() as u32;
+    if (source as usize >= MAX_SOURCES && source != UNTAGGED_SOURCE) || event.space() != CLAP_CORE_EVENT_SPACE_ID {
+        return;
+    }
+    let kind = event.kind();
+    let (key, on) = if (kind == CLAP_EVENT_NOTE_ON || kind == CLAP_EVENT_NOTE_OFF || kind == CLAP_EVENT_NOTE_CHOKE) && event.size() == NOTE_SIZE {
+        (i32::from(event.address(16).3), kind == CLAP_EVENT_NOTE_ON)
+    } else if kind == CLAP_EVENT_MIDI && event.size() == MIDI_SIZE {
+        let (_, [status, a, b]) = event.midi_bytes();
+        match status & 0xf0 {
+            0x90 => (i32::from(a), b > 0),
+            0x80 => (i32::from(a), false),
+            _ => return,
+        }
+    } else {
+        return;
+    };
+    if !(0..128).contains(&key) {
+        return;
+    }
+    let (word, bit) = ((key >> 6) as usize, 1u64 << (key & 63));
+    if source == UNTAGGED_SOURCE {
+        if !on {
+            for w in held.iter().skip(word).step_by(2) {
+                w.fetch_and(!bit, Relaxed);
+            }
+        }
+        return;
+    }
+    if let Some(w) = held.get(source as usize * 2 + word) {
+        if on {
+            w.fetch_or(bit, Relaxed);
+        } else {
+            w.fetch_and(!bit, Relaxed);
+        }
+    }
+}
+
 impl SessionAudio {
-    /// Session::process for the graph's outputs alone: the control tick's requests taken (a new plan, the tempo, the
-    /// queued notes), then the block. False: invalid arguments, outputs silenced. Allocates nothing, takes no lock.
-    // shortcut: no audio inputs, external events, MIDI clock in or out, MIDI outputs, recorder or held-key ledger yet.
     /// Session::foldPressure: channel aftertouch made of key pressure (a source's 0xA0, or the pressure expression made of
     /// it): a key's pressure becomes its channel's, the highest of that channel's keys', sent only when that changes. A
     /// note's end clears its key. False: nothing to send.
@@ -1971,14 +2159,43 @@ impl SessionAudio {
         true
     }
 
+    /// Session::process for the graph's outputs alone, with no audio inputs, events from outside or MIDI clock.
     pub fn process(&mut self, outputs: &[*mut f32], frames: u32) -> bool {
-        if frames == 0 || frames > self.max_frames || (outputs.len() as u32) < 2 || outputs.len() > 256 || outputs.iter().take(2).any(|o| o.is_null()) {
-            let _ = self.graph.process(outputs, frames, None, &[], None); // refuses these too, silencing what it can
+        self.process_with(&[], outputs, frames, &[], &[], &[])
+    }
+
+    /// Session::process: the control tick's requests taken (a new plan, the tempo, the queued notes), then the block of
+    /// `frames` from the layout's `inputs` into `outputs`. `events`, sorted with offsets in this block (at most
+    /// MAX_INPUT_EVENTS), enter after the queued notes, each from its source in `sources` (empty: untagged) unless that
+    /// source is ignored. `clocks` (at most MAX_CLOCK_EVENTS) describe the preceding interval, for MIDI clock in. Then
+    /// the block's MIDI for hardware outputs (midi_output). False: invalid arguments, outputs silenced. Allocates
+    /// nothing, takes no lock.
+    pub fn process_with(&mut self, inputs: &[*const f32], outputs: &[*mut f32], frames: u32, events: &[Event], clocks: &[MidiClockEvent], sources: &[u8]) -> bool {
+        let needed = self.graph.output_channels() as usize;
+        if frames == 0
+            || frames > self.max_frames
+            || events.len() > MAX_INPUT_EVENTS
+            || clocks.len() > MAX_CLOCK_EVENTS
+            || (!sources.is_empty() && sources.len() != events.len())
+            || inputs.len() > 256
+            || outputs.len() > 256
+            || inputs.iter().any(|i| i.is_null())
+            || outputs.len() < needed
+            || outputs.iter().take(needed).any(|o| o.is_null())
+        {
+            self.graph.silence(outputs, frames);
             return false;
         }
-        // A new Performance: the transport starts again.
+        #[cfg(test)]
+        #[allow(clippy::panic)]
+        if PANIC_IN_BLOCK.swap(false, Relaxed) {
+            panic!("a block's panic, for the seam's test");
+        }
+        // A new Performance: the transport starts again, and the clock messages of the last block were the last one's.
+        let mut clocks = clocks;
         if self.graph.begin_block() {
             self.transport.rewind();
+            clocks = &[];
         }
         let s = &*self.shared;
         let rate = s.rate.load(Acquire);
@@ -1991,6 +2208,9 @@ impl SessionAudio {
             self.following = source;
         }
         if source == ClockSource::MidiClock {
+            for e in clocks {
+                self.transport.midi_clock(e.status, e.sample_time, e.song_position);
+            }
             // The ramp is off under MIDI clock: its tempo applies at once on the way back.
             let seq = s.ramp_seq.load(Acquire);
             if seq & 1 == 0 {
@@ -2032,6 +2252,9 @@ impl SessionAudio {
                 self.graph.panic_notes();
             }
             tail = head;
+            for word in &s.held_keys {
+                word.store(0, Relaxed);
+            }
         } else {
             while tail != head {
                 let at = (tail % NOTE_QUEUE as u64) as usize;
@@ -2048,6 +2271,17 @@ impl SessionAudio {
             }
         }
         s.note_tail.store(tail, Release);
+        let ignored = s.ignored_sources.load(Acquire);
+        for (i, event) in events.iter().enumerate() {
+            let source = sources.get(i).copied().unwrap_or(UNTAGGED_SOURCE);
+            if (source as usize) < MAX_SOURCES && ignored >> source & 1 != 0 {
+                continue; // a duplicate input's (RFC 0024)
+            }
+            if let (Some(to), Some(to_source)) = (self.merged.get_mut(count), self.merged_sources.get_mut(count)) {
+                (*to, *to_source) = (*event, source);
+                count += 1;
+            }
+        }
         if !s.poly_aftertouch.load(Relaxed) {
             // input.aftertouch channel, only where the Performance says so (poly is the default)
             let mut kept = 0;
@@ -2062,6 +2296,9 @@ impl SessionAudio {
             }
             count = kept;
         }
+        for (event, &source) in self.merged.iter().zip(self.merged_sources.iter()).take(count) {
+            hold_keys(&s.held_keys, event, source);
+        }
         let t = self.transport.current();
         s.status_playing.store(t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0, Relaxed);
         s.status_tempo.store(t.tempo, Relaxed);
@@ -2070,11 +2307,95 @@ impl SessionAudio {
         let frames_before = s.frames_processed.load(Relaxed);
         self.recorder.begin(frames_before, &t);
         self.recorder.graph_events(events);
-        let ok = self.graph.process_with_listener(outputs, frames, Some(&t), events, tags, Some(&mut self.recorder));
+        let ok = self.graph.process_with_listener(inputs, outputs, frames, Some(&t), events, tags, Some(&mut self.recorder));
         self.recorder.end(&self.graph, outputs, frames);
+        // MIDI for hardware outputs: the taps', then the clock's, in time order, each source's own order kept (an
+        // insertion sort: no allocation, nearly sorted).
+        let taps = self.graph.midi_out();
+        let n = taps.len().min(self.midi_out.len());
+        if let (Some(to), Some(from)) = (self.midi_out.get_mut(..n), taps.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.midi_out_count = n;
+        self.graph.clear_midi_out();
+        self.clock(&t, frames);
+        for i in 1..self.midi_out_count {
+            let mut j = i;
+            while j > 0 && self.midi_out.get(j - 1).map(|m| m.time) > self.midi_out.get(j).map(|m| m.time) {
+                self.midi_out.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         self.transport.advance(frames);
-        s.frames_processed.fetch_add(u64::from(frames), Relaxed);
+        self.shared.frames_processed.fetch_add(u64::from(frames), Relaxed);
         ok
+    }
+
+    /// Session::panicInput (audio thread): the next block releases every note the graph input holds.
+    pub fn panic_input(&mut self) {
+        self.graph.panic_input();
+    }
+
+    /// Session::midiOutput (audio thread, after process): the block's MIDI for hardware outputs in time order; each
+    /// message's ports are the output numbers in the session status's midiOutputs, a bit each.
+    /// A block that ended part-way (a panic caught at the seam): silence in `outputs` for `frames` and no MIDI out, never
+    /// what the last block left there, as a block refused for its arguments.
+    pub fn fail_block(&mut self, outputs: &[*mut f32], frames: u32) {
+        self.graph.silence(outputs, frames);
+        self.midi_out_count = 0;
+    }
+
+    pub fn midi_output(&self) -> &[MidiMessage] {
+        self.midi_out.get(..self.midi_out_count).unwrap_or_default()
+    }
+
+    /// Session::clock (RFC 0012 step 2): clock out from this block's transport. While it plays, a clock at each 24th of
+    /// a beat, at its sample; Start when it starts from the top, else Song Position and Continue; Stop when it stops; a
+    /// jump while playing is Stop, Song Position and Continue. Nothing while stopped. An output chosen while playing
+    /// gets Song Position and Continue, one dropped gets Stop; the outputs already running get only clock.
+    fn clock(&mut self, t: &clap_sys::events::clap_event_transport, frames: u32) {
+        let ports = self.shared.clock_ports.load(Acquire);
+        let (out, count) = (&mut self.midi_out, &mut self.midi_out_count);
+        let mut send = |to: u64, time: u32, status: u8, a: u8, b: u8, size: u8| {
+            if to == 0 {
+                return;
+            }
+            if let Some(m) = out.get_mut(*count) {
+                *m = MidiMessage { time, ports: to, size, bytes: [status, a, b] };
+                *count += 1;
+            }
+        };
+        let playing = t.flags & clap_sys::events::CLAP_TRANSPORT_IS_PLAYING != 0;
+        let beats = t.song_pos_beats as f64 / clap_sys::fixedpoint::CLAP_BEATTIME_FACTOR as f64;
+        let samples_per_beat = 60.0 * self.transport.sample_rate() / t.tempo;
+        let running = if self.clock_playing { self.last_clock_ports } else { 0 };
+        self.last_clock_ports = ports;
+        if !playing {
+            send(running, 0, 0xFC, 0, 0, 1);
+            self.clock_playing = false;
+            return;
+        }
+        let jumped = self.clock_playing && (beats - self.clock_end).abs() > 1.0 / 24.0;
+        let kept = if jumped { ports & running } else { 0 };
+        let (stop, start) = ((running & !ports) | kept, (ports & !running) | kept);
+        send(stop, 0, 0xFC, 0, 0, 1);
+        if !jumped && beats < 1e-9 {
+            send(start, 0, 0xFA, 0, 0, 1);
+        } else if start != 0 {
+            let sixteenths = ((beats * 4.0 + 1e-9).floor() as i64).clamp(0, 16383) as u16;
+            send(start, 0, 0xF2, (sixteenths & 0x7F) as u8, (sixteenths >> 7) as u8, 3);
+            send(start, 0, 0xFB, 0, 0, 1);
+        }
+        if !self.clock_playing || jumped {
+            self.next_pulse = (beats * 24.0 - 1e-6).ceil() as i64;
+        }
+        self.clock_playing = true;
+        self.clock_end = beats + f64::from(frames) / samples_per_beat;
+        while (self.next_pulse as f64) / 24.0 < self.clock_end - 1e-9 {
+            let at = ((self.next_pulse as f64 / 24.0 - beats).max(0.0) * samples_per_beat).round() as i64;
+            send(ports, at.min(i64::from(frames) - 1) as u32, 0xF8, 0, 0, 1);
+            self.next_pulse += 1;
+        }
     }
 }
 

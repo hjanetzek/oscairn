@@ -35,6 +35,7 @@ mod trust;
 mod versions;
 pub use apps::AppRelay;
 pub(crate) use controls::curve_from;
+pub(crate) use assignments::host_controllers;
 
 /// The largest message, its nesting and a batch's length (`JsonRpc::maxMessageBytes`, `maxDepth`, `maxBatch`).
 pub const MAX_MESSAGE_BYTES: usize = 65536;
@@ -2429,6 +2430,63 @@ impl JsonRpc {
     }
 }
 
+/// The host's answer to audio.devices or audio.set (capi's audio host), in audio.devices' own JSON.
+pub(crate) fn audio_devices_from(v: &Value) -> std::result::Result<crate::session::AudioDevices, String> {
+    let read = || -> Result<crate::session::AudioDevices> {
+        let list = |l: Option<&Value>| -> Result<Vec<crate::session::AudioDevice>> {
+            let mut out = Vec::new();
+            for d in array(l, 1024, 0)? {
+                let mut a = crate::session::AudioDevice { name: string(d.member("name"))?.to_owned(), ..Default::default() };
+                for r in array(d.member("sampleRates"), 64, 0)? {
+                    a.sample_rates.push(number(Some(r))?);
+                }
+                for b in array(d.member("bufferSizes"), 64, 0)? {
+                    a.buffer_sizes.push(integer(Some(b), u32::MAX)?);
+                }
+                out.push(a);
+            }
+            Ok(out)
+        };
+        Ok(crate::session::AudioDevices {
+            outputs: list(v.member("outputs"))?,
+            inputs: list(v.member("inputs"))?,
+            output: string(v.member("output"))?.to_owned(),
+            input: string(v.member("input"))?.to_owned(),
+            sample_rate: number(v.member("sampleRate"))?,
+            buffer_size: integer(v.member("bufferSize"), u32::MAX)?,
+            source: string(v.member("source"))?.to_owned(),
+            notice: string(v.member("notice"))?.to_owned(),
+            fixed: boolean(v.member("fixed"))?,
+        })
+    };
+    read().map_err(|f| format!("the host's audio devices: {}", f.message))
+}
+
+/// The host's MIDI ports as controllers.inputs lists them ({"inputs":[...]}), for capi's controller host.
+pub(crate) fn midi_ports_from(v: &Value) -> std::result::Result<Vec<crate::session::MidiPort>, String> {
+    let read = || -> Result<Vec<crate::session::MidiPort>> {
+        let names = |l: Option<&Value>| -> Result<Vec<String>> { array(l, 1024, 0)?.iter().map(|x| string(Some(x)).map(str::to_owned)).collect() };
+        let mut out = Vec::new();
+        for p in array(v.member("inputs"), 1024, 0)? {
+            let mut profiles = Vec::new();
+            for f in array(p.member("profiles"), 1024, 0)? {
+                profiles.push(crate::session::ControllerProfile { id: string(f.member("id"))?.to_owned(), name: string(f.member("name"))?.to_owned() });
+            }
+            out.push(crate::session::MidiPort {
+                name: string(p.member("name"))?.to_owned(),
+                profiles,
+                automatic: boolean(p.member("automatic"))?,
+                chosen: names(p.member("chosen"))?,
+                playing: names(p.member("playing"))?,
+                use_kind: string(p.member("use"))?.to_owned(),
+                ignored: boolean(p.member("ignored"))?,
+            });
+        }
+        Ok(out)
+    };
+    read().map_err(|f| format!("the host's MIDI ports: {}", f.message))
+}
+
 fn session_status_json(session: &Session) -> String {
     let s = session.session_status();
     let endpoints = |list: &[crate::session::MidiEndpoint]| {
@@ -2447,8 +2505,33 @@ fn session_status_json(session: &Session) -> String {
         format!("[{}]", items.join(","))
     };
     let notices: Vec<String> = s.notices.iter().map(|n| json::quote(n)).collect();
+    let failures: Vec<String> =
+        s.failures.iter().map(|f| format!(r#"{{"node":{},"name":{},"reason":{}}}"#, f.node, json::quote(&f.name), json::quote(&f.reason))).collect();
+    let workers: Vec<String> = s
+        .workers
+        .iter()
+        .map(|w| {
+            format!(
+                r#"{{"node":{},"name":{},"cpu":{},"memory":{},"block":{},"blockMax":{},"allowance":{},"late":{},"silent":{}}}"#,
+                w.node,
+                json::quote(&w.name),
+                encode(w.cpu),
+                w.memory,
+                encode(w.block),
+                encode(w.block_max),
+                encode(w.allowance),
+                w.late,
+                w.silent
+            )
+        })
+        .collect();
+    let held: Vec<String> = s
+        .held_notes
+        .iter()
+        .map(|(source, keys)| format!(r#"{{"source":{source},"keys":[{}]}}"#, keys.iter().map(u8::to_string).collect::<Vec<_>>().join(",")))
+        .collect();
     format!(
-        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[],"notices":[{}],"workers":[],"heldNotes":[]}}"#,
+        r#"{{"audioReady":{},"audioInputs":[],"audioOutputs":[],"audioDevice":{},"midiInputs":{},"midiOutputs":{},"sampleRate":{},"bufferSize":{},"cpuLoad":{},"deadlineMisses":{},"lateBlocks":{},"silentBlocks":{},"badOutputBlocks":{},"audioUnderruns":{},"audioDeviceList":{},"midiPortList":{},"refusedLoads":{},"refusal":{},"mixedVersions":[],"ringOut":{{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0}},"graphEventDrops":{},"midiEventDrops":{},"failures":[{}],"notices":[{}],"workers":[{}],"heldNotes":[{}]}}"#,
         s.audio_ready,
         json::quote(&s.audio_device),
         endpoints(&s.midi_inputs),
@@ -2467,7 +2550,10 @@ fn session_status_json(session: &Session) -> String {
         json::quote(&s.refusal),
         s.graph_event_drops,
         s.midi_event_drops,
+        failures.join(","),
         notices.join(","),
+        workers.join(","),
+        held.join(","),
     )
 }
 
