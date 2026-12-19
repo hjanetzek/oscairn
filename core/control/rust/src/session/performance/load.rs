@@ -54,6 +54,7 @@ pub(in crate::session) struct Free {
     pub(in crate::session) host: Option<Arc<Host>>,
     loaded: Loaded,
     keep: bool,
+    pub(in crate::session) idle: Instant, // session.h Free::idle: when this instance was kept warm
 }
 
 /// Outgoing sounds of an instance taken over with sounds beside (Session::Retiring), going once idle.
@@ -951,7 +952,7 @@ impl Session {
             if busy.contains(&n) || node.host.effect_resources().is_some() {
                 continue;
             }
-            out.push(Free { node: n, host: Some(node.host.clone()), loaded: loaded.clone(), keep: false });
+            out.push(Free { node: n, host: Some(node.host.clone()), loaded: loaded.clone(), keep: false, idle: Instant::now() });
         }
         out
     }
@@ -2409,7 +2410,7 @@ impl Session {
             return;
         }
         if let Some(host) = self.graph.release(n) {
-            self.performance.warm.push(Free { node: 0, host: Some(host), loaded, keep: false });
+            self.performance.warm.push(Free { node: 0, host: Some(host), loaded, keep: false, idle: Instant::now() });
         }
         if self.performance.warm.len() > WARM_LIMIT {
             self.performance.warm.remove(0); // letGo: the oldest, in this process, at once
@@ -2683,5 +2684,23 @@ mod tests {
         let report = session.engine_timing(false);
         assert_eq!(report.open.name, "e");
         assert!(report.open.total >= report.open.read);
+    }
+
+    // session.cpp:675: a warm instance reports the time since it was kept warm, not zero.
+    #[test]
+    fn warm_instance_reports_idle_time() -> Result<(), String> {
+        let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+            eprintln!("OSCAIRN_TEST_MEMORY not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add("memory", &plugin, "org.kick.test.memory")?;
+        session.performance.loaded.insert(node, Loaded::default());
+        session.keep_warm(node);
+        std::thread::sleep(Duration::from_millis(20));
+        let report = session.engine_timing(false);
+        let warm = report.instances.iter().find(|instance| !instance.in_use).ok_or("no warm instance")?;
+        assert!(warm.idle > 0.0);
+        Ok(())
     }
 }
