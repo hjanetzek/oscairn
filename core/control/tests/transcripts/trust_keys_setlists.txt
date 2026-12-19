@@ -69,9 +69,9 @@
 > {"jsonrpc":"2.0","id":31,"method":"setlists.get","params":{"id":1}}
 < {"jsonrpc":"2.0","id":31,"error":{"code":-32602,"message":"Expected a string","data":null}}
 > {"jsonrpc":"2.0","id":32,"method":"setlists.save","params":{"setlist":{"format":"oscairn.setlist","version":2,"info":{"id":"","name":"Friday","description":"Live","tags":["gig"],"color":"#112233","revision":"","parent":"","hash":"","origin":null},"display":{"mode":"grid","columns":4,"rows":3},"pages":[{"name":"Set 1","slots":[{"id":"perf1","name":"Intro","color":"#112233","label":"A"},null,{"id":"","name":"Placeholder","color":"","label":""}]}]}}}
-< {"jsonrpc":"2.0","id":32,"result":{"id":"4a022cb982948650"}}
+< {"jsonrpc":"2.0","id":32,"result":{"id":"d265474d94962922"}}
 ! files <data>/Setlists
-< {"files":[{"path":"Friday.osetlist/setlist.json","sha256":"ab0a141855931bdeb7b7744bc620c4b6c32e44f919f8d7465b767ba46fe5b0e3","json":{"format":"oscairn.setlist","version":2,"info":{"id":"4a022cb982948650","name":"Friday","description":"Live","tags":["gig"],"color":"#112233","revision":"5d068e5f441c633c","parent":"","hash":"3a3c56ab26a8a64dd10230d1e90f32ee6da4af03f5a6571169cff3bf3af22f49","origin":null},"display":{"mode":"grid","columns":4,"rows":3},"pages":[{"name":"Set 1","slots":[{"id":"perf1","name":"Intro","color":"#112233","label":"A"},null,{"id":"","name":"Placeholder","color":"","label":""}]}]}}]}
+< {"files":[{"path":"Friday.osetlist/setlist.json","sha256":"ab0a141855931bdeb7b7744bc620c4b6c32e44f919f8d7465b767ba46fe5b0e3","json":{"format":"oscairn.setlist","version":2,"info":{"id":"d265474d94962922","name":"Friday","description":"Live","tags":["gig"],"color":"#112233","revision":"a5c765dc35501a17","parent":"","hash":"3a3c56ab26a8a64dd10230d1e90f32ee6da4af03f5a6571169cff3bf3af22f49","origin":null},"display":{"mode":"grid","columns":4,"rows":3},"pages":[{"name":"Set 1","slots":[{"id":"perf1","name":"Intro","color":"#112233","label":"A"},null,{"id":"","name":"Placeholder","color":"","label":""}]}]}}]}
 > {"jsonrpc":"2.0","id":33,"method":"setlists.save","params":{}}
 < {"jsonrpc":"2.0","id":33,"error":{"code":-32602,"message":"Missing setlist","data":null}}
 > {"jsonrpc":"2.0","id":34,"method":"setlists.save","params":{"setlist":null}}
