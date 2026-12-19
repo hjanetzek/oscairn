@@ -286,7 +286,7 @@ impl Session {
             result_parts.push(p.id);
         }
         for m in mappings {
-            let _ = self.graph.map_param_target(m.source, m.lane, m.target, m.param);
+            self.graph.map_param_target(m.source, m.lane, m.target, m.param).map_err(|r| r.0.to_owned())?;
         }
         for m in &macros {
             self.controls.next = self.controls.next.max(m.id.saturating_add(1));
