@@ -8,9 +8,9 @@
 //! ordering stays close to C++.
 
 use super::load::{
-    array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, number, parameter_refs,
-    read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, state_refusal, text, unheld, wire_ref, zones_from, Loaded,
-    MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
+    array, boolean, check_host_ports, check_note_ports, empty, field, fields, has_param, input_from, integer, key_from, master_from, midi_out_from, number,
+    parameter_refs, part_source_from, read_document, read_lock, scene_moves, scene_scope, scene_tempo, stand_in, state_refusal, text, unheld, wire_ref, zones_from,
+    Loaded, MAX_AUDIO_CHANNELS, MAX_AUDIO_CONNECTIONS,
 };
 use super::super::controls::control_paths;
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
@@ -19,7 +19,7 @@ use super::super::{
     WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK,
 };
 use super::{bad, lv2_path, validate_tree, LockEntry};
-use crate::json::{self, Value};
+use crate::json::Value;
 use crate::rpc;
 use oscairn_clap_host::state;
 use oscairn_engine_core::graph::Mapping;
@@ -563,7 +563,6 @@ impl Session {
             }
         }
 
-        let empty_midi_out = json::parse(br#"{"devices":[],"channel":0}"#);
         let parse_chain = |list: &Value| -> Result<Vec<u32>, String> {
             let mut out = Vec::new();
             for n in array(list, 256)? {
@@ -590,14 +589,13 @@ impl Session {
                 continue;
             }
             fields(p, &["id", "name", "input", "chain", "splits", "output", "bus", "sends", "level", "pan", "mute", "solo", "midiOut", "key", "from"])?;
-            if !empty(p.member("from")) {
-                return Err(unheld("a part's Sound"));
-            }
-            if empty_midi_out.as_ref() != p.member("midiOut") {
-                return Err(unheld("a part's MIDI out"));
-            }
             let name = text(Some(field(p, "name")?))?.to_owned();
             let input = input_from(field(p, "input")?)?;
+            let midi_out = midi_out_from(field(p, "midiOut")?)?;
+            let key = match field(p, "key")? {
+                Value::Null => None,
+                k => Some(key_from(k)?),
+            };
             if input.kind == InputKind::Audio {
                 return Err(bad(format!("{name} listens to an audio input this device does not have")));
             }
@@ -678,9 +676,9 @@ impl Session {
             if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
                 return Err(bad("invalid part level or pan"));
             }
-            let key = match field(p, "key")? {
-                Value::Null => None,
-                k => Some(key_from(k)?),
+            let from = match field(p, "from")? {
+                Value::Null => Default::default(),
+                f => part_source_from(f)?,
             };
             let mapped_id = *part_ids.get(&file_id).ok_or_else(|| bad("a reference to something not in that Performance"))?;
             parts.push(Part {
@@ -696,6 +694,8 @@ impl Session {
                 mute: boolean(field(p, "mute")?)?,
                 solo: boolean(field(p, "solo")?)?,
                 sends,
+                from,
+                midi_out,
                 key,
             });
         }
@@ -861,7 +861,11 @@ impl Session {
                         target.part = *part_ids.get(&pid).ok_or_else(|| bad("a reference to something not in that Performance"))?;
                     }
                     "sendLevel" => {
-                        return Err(unheld("a send"));
+                        target.kind = TargetKind::SendLevel;
+                        let pid = integer(field(t, "part")?, u32::MAX)?;
+                        target.part = *part_ids.get(&pid).ok_or_else(|| bad("a reference to something not in that Performance"))?;
+                        let bus = integer(field(t, "bus")?, u32::MAX)?;
+                        target.bus = *part_ids.get(&bus).ok_or_else(|| bad("a reference to something not in that Performance"))?;
                     }
                     "control" => {
                         target.kind = TargetKind::Macro;

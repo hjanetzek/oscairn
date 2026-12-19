@@ -237,7 +237,7 @@ pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
     Ok(zones)
 }
 /// devicesFrom: RFC 0012 device selectors on a part's input, every field there.
-fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
+pub(super) fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
     let named = |names: &[&str], v: &Value, error: &str| -> Result<usize, String> {
         let name = text(Some(v))?;
         names.iter().position(|n| *n == name).ok_or_else(|| bad(error))
@@ -256,6 +256,23 @@ fn devices_from(v: &Value) -> Result<Vec<DeviceRule>, String> {
         rules.push(rule);
     }
     Ok(rules)
+}
+/// midiOutFrom: a part's hardware-output selectors and channel.
+pub(super) fn midi_out_from(v: &Value) -> Result<super::super::PartMidiOut, String> {
+    fields(v, &["devices", "channel"])?;
+    Ok(super::super::PartMidiOut {
+        devices: devices_from(field(v, "devices")?)?,
+        channel: integer(field(v, "channel")?, 16)? as u8,
+    })
+}
+/// A part's Sound provenance, as importPerformance reads it.
+pub(super) fn part_source_from(v: &Value) -> Result<super::super::PartSource, String> {
+    fields(v, &["sound", "revision", "name", "modified"])?;
+    let sound = text(Some(field(v, "sound")?))?.to_owned();
+    let revision = text(Some(field(v, "revision")?))?.to_owned();
+    let name = text(Some(field(v, "name")?))?.to_owned();
+    let modified = boolean(field(v, "modified")?)?;
+    Ok(super::super::PartSource { sound, revision, name, modified })
 }
 /// A part's input as read reads it: every field there but `receive` (pedalsIn, functionsIn: absent, every device's).
 pub(super) fn input_from(v: &Value) -> Result<PartInput, String> {
@@ -1397,6 +1414,8 @@ impl Session {
                 mute,
                 solo,
                 sends,
+                from: Default::default(),
+                midi_out: Default::default(),
                 key,
             });
             next_part = next_part.max(id + 1);
