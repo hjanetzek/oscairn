@@ -1279,6 +1279,7 @@ impl Session {
         }
         self.send_parameters();
         self.measure();
+        self.poll_pressure();
         Ok(())
     }
 
