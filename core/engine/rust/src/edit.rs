@@ -468,7 +468,7 @@ pub(crate) unsafe extern "C" fn planned(routes: *mut Routes, data: *mut *const R
     }
 }
 /// Whether a played change's ramp reaches `node` (end_routes): the engine mixes into it, not a plugin group.
-unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
+pub(crate) unsafe extern "C" fn ramping(routes: *const Routes, node: u32) -> bool {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).ramping.iter().any(|(n, _)| *n == node) }
 }

@@ -22,6 +22,10 @@
 
 namespace oscairn::host
 {
+#ifdef OSCAIRN_CONTROL_RUST
+    inline namespace rust
+    {
+#endif
     namespace
     {
         // The user's choice (audio.set): audio.json in the data folder, only what they chose. Unreadable: none.
@@ -127,6 +131,10 @@ namespace oscairn::host
             throw std::runtime_error("the audio device runs at "+std::to_string(int(info_.rate))+" Hz, not the "+std::to_string(config.sampleRate)+" Hz asked for");
         if(!started_)throw std::runtime_error("Requested audio channels are unavailable; no output fallback is permitted for explicit mappings");
 
+#ifdef OSCAIRN_CONTROL_RUST
+        // The Rust Session makes the startup Performance below itself (oscairn_session_new). shortcut: no Mackie surfaces.
+        session_ = std::make_unique<RustSession>( sampleRate_, maxFrames, channelMap_.layout(), pluginDir, placementPolicy().worker, placementPolicy().scan );
+#else
         session_        = std::make_unique<Session>( sampleRate_, maxFrames, Lv2BufferLimits{}, channelMap_.layout() );
         surfaces_       = std::make_unique<ControllerSurfaces>( *session_ );
         session_->setBundledPlugins( pluginDir );
@@ -145,6 +153,7 @@ namespace oscairn::host
         session_->connectNotes( seq, synth );
         session_->commit();
         session_->clearHistory(); // undo starts from the startup instrument
+#endif
 
         // RFC 0011's instant controls: a control's move that waits for the control thread wakes it.
         session_->setControllerWake( [this] { wake(); } );
@@ -161,7 +170,9 @@ namespace oscairn::host
             // sends only its own memory (memory.shell).
             try
             {
+#ifndef OSCAIRN_CONTROL_RUST // shortcut: the Rust Session's setup from a profile (RustSession.h)
                 standalone::setUpSession( *session_, profile );
+#endif
                 session_->recordRetro( standalone::readCaptureSeconds( standalone::configurationFolder(), profile ) );
             }
             catch( const std::exception& e ) { std::fprintf( stderr, "oscairn: session setup from the profile: %s\n", e.what() ); }
@@ -530,7 +541,7 @@ namespace oscairn::host
         session_->setHostStatus(std::move(status));
         // The inputs or a choice changed: the controllers they make played (after the status, which names the inputs).
         if( changes != controllerChanges_ ) { controllerChanges_ = changes; auto a = controllers_->applied(); session_->setHostControllers( std::move( a.groups ), std::move( a.ports ), std::move( a.ignored ) ); bindSurfaces(); }
-        surfaces_->service( [this]( const ControllerSurfaces::Key& port, const uint8_t* bytes, size_t size ) {
+        if( surfaces_ ) surfaces_->service( [this]( const ControllerSurfaces::Key& port, const uint8_t* bytes, size_t size ) {
             std::lock_guard lock( outputLock_ );
             if( const auto outputs = surfaceOutputs_.find( port ); outputs != surfaceOutputs_.end() )
                 for( const auto i : outputs->second ) if( i < midiOutputs_.size() ) midiOutputs_[i]->send( bytes, size );
@@ -563,7 +574,7 @@ namespace oscairn::host
         names = midiOutputNames_;
         surfaceOutputs_.clear();
         for( const auto& o : controllers_->outputs( names ) ) surfaceOutputs_[{ o.device, o.port }].push_back( o.output );
-        surfaces_->bind( sources, displays, !surfaceOutputs_.empty() );
+        if( surfaces_ ) surfaces_->bind( sources, displays, !surfaceOutputs_.empty() );
     }
 
     void AudioEngine::contained( const std::function<void()>& work ) noexcept
@@ -777,7 +788,7 @@ namespace oscairn::host
             if( kind == 0xB0 || kind == 0x80 || kind == 0x90 || kind == 0xE0 || kind == 0xD0 )
             {
                 session_->controllerMidi( source, bytes, size );
-                surfaces_->midi( source, bytes, size );
+                if( surfaces_ ) surfaces_->midi( source, bytes, size );
             }
         }
     }
@@ -888,4 +899,7 @@ namespace oscairn::host
         // The callback's share of its block, smoothed over about twenty (status cpuLoad).
         cpuLoad_.store(cpuLoad_.load(std::memory_order_relaxed)*.95+.05*(end-now)*sampleRate_/numSamples,std::memory_order_relaxed);
     }
+#ifdef OSCAIRN_CONTROL_RUST
+    }
+#endif
 }
