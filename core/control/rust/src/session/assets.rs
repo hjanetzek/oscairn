@@ -266,7 +266,7 @@ pub(super) fn resolve_here_at(root: &Path, library: &str, path: &str, sha256: &s
     if Path::new(&l.path).join(path).exists() {
         return Err(format!("{path} changed since it was saved (library {})", l.name));
     }
-    Err(format!("{path} not found in library {} ({})", l.name, l.path))
+    Err(format!("{path} not found in library {} ({})", l.name, l.path.replace('\\', "/")))
 }
 
 fn ensure_user_library(root: &Path) -> Result<StoredLibrary, String> {
