@@ -3,7 +3,13 @@
 
 use super::{channels_of, pairs, Session, WireKind, WireOwner, GRAPH_INPUT, GRAPH_OUTPUT};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
+#[derive(Default)]
+pub struct MeterShared {
+    pub meters: Mutex<BTreeMap<u32, Vec<f64>>>,
+    pub wire_meters: Mutex<BTreeMap<u32, Vec<f64>>>,
+}
 pub struct PartMeter {
     pub part: u32,
     pub peak: f64,
@@ -101,13 +107,16 @@ impl Session {
             }
             std::mem::swap(held, now);
         };
-        hold(&mut self.meters, &mut parts);
-        hold(&mut self.wire_meters, &mut wires);
+        let mut meters = self.shared.meter_state.meters.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut wire_meters = self.shared.meter_state.wire_meters.lock().unwrap_or_else(PoisonError::into_inner);
+        hold(&mut meters, &mut parts);
+        hold(&mut wire_meters, &mut wires);
     }
 
     pub fn part_meters(&self) -> Vec<PartMeter> {
         let mut out = Vec::new();
-        for (part, channels) in &self.meters {
+        let meters = self.shared.meter_state.meters.lock().unwrap_or_else(PoisonError::into_inner);
+        for (part, channels) in meters.iter() {
             let peak = channels.iter().copied().fold(0.0, f64::max);
             let (mut stolen, mut hard_chokes) = (0, 0);
             if let Ok(nodes) = self.nodes_of(*part) {
@@ -123,7 +132,8 @@ impl Session {
     }
 
     pub fn wire_meters(&self) -> Vec<WireMeter> {
-        self.wire_meters
+        let meters = self.shared.meter_state.wire_meters.lock().unwrap_or_else(PoisonError::into_inner);
+        meters
             .iter()
             .map(|(wire, channels)| WireMeter {
                 wire: *wire,

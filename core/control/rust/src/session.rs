@@ -238,7 +238,8 @@ struct Shared {
     input_controls: AtomicBool,
     clock_ports: AtomicU64,
     ignored_sources: AtomicU64,
-    timing: timing::TimingShared,
+    timing: Arc<timing::TimingShared>,
+    meter_state: Arc<meters::MeterShared>,
 }
 
 fn all_notes_off(s: &Shared) {
@@ -439,8 +440,6 @@ pub struct Session {
     // Edits since the last commit (Session::staged_).
     staged: bool,
     wires: Vec<Wire>,
-    meters: BTreeMap<u32, Vec<f64>>,
-    wire_meters: BTreeMap<u32, Vec<f64>>,
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
@@ -651,7 +650,8 @@ impl Session {
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
             ignored_sources: AtomicU64::new(0),
-            timing: timing::TimingShared::default(),
+            timing: Arc::new(timing::TimingShared::default()),
+            meter_state: Arc::new(meters::MeterShared::default()),
         });
         let mut transport = Transport::new(rate, 120.0);
         transport.set_playing(false);
@@ -680,8 +680,6 @@ impl Session {
             nodes: BTreeMap::new(),
             staged: false,
             wires: Vec::new(),
-            meters: BTreeMap::new(),
-            wire_meters: BTreeMap::new(),
             next_wire: 1,
             parts: Vec::new(),
             next_part: 1,
