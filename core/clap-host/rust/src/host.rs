@@ -900,9 +900,18 @@ pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, librar
     // SAFETY: plain C chars; all zero is every field empty.
     let mut r: oscairn_asset_ref_t = unsafe { std::mem::zeroed() };
     let fill = |to: &mut [c_char], from: &str| {
+        if from.as_bytes().contains(&0) {
+            return false;
+        }
         (from.len() < to.len()).then(|| to.iter_mut().zip(from.bytes()).for_each(|(t, b)| *t = b as c_char)).is_some()
     };
     if !fill(&mut r.library, library) || !fill(&mut r.path, path) || !fill(&mut r.sha256, sha256) {
+        if path.as_bytes().contains(&0) {
+            return Err(format!("invalid asset path: {path}"));
+        }
+        if library.as_bytes().contains(&0) || sha256.as_bytes().contains(&0) {
+            return Err("invalid asset reference".into());
+        }
         return Err(format!("{path}: asset reference too long"));
     }
     let Some(resolve) = assets.resolve else { return Err("this host has no sound asset store".into()) };
@@ -3154,4 +3163,37 @@ pub fn initialize_context(s: H, rate: f64, frames: u32) -> R<()> {
 }
 pub fn refusal(s: &Host, bytes: u64) -> String {
     refuse(s, bytes)
+}
+
+#[cfg(test)]
+mod asset_reference_tests {
+    use super::*;
+    use crate::bindings::oscairn_clap_assets;
+
+    unsafe extern "C" fn resolve(
+        _context: *mut c_void,
+        _ref: *mut oscairn_asset_ref_t,
+        _path: *mut c_char,
+        _path_capacity: u32,
+        _message: *mut c_char,
+        _message_capacity: u32,
+    ) -> bool {
+        true
+    }
+
+    #[test]
+    fn nul_asset_reference_is_refused_before_store() {
+        let assets = oscairn_clap_assets {
+            context: null_mut(),
+            resolve: Some(resolve),
+            library_root: None,
+            create: None,
+            resolve_sample: None,
+        };
+        for (library, path, sha256) in [("a\0b", "ok", ""), ("", "a\0../x", ""), ("", "ok", "a\0b")] {
+            let result = resolve_store_asset(&assets, library, path, sha256);
+            assert!(result.is_err(), "NUL reached the store: {result:?}");
+        }
+        assert!(resolve_store_asset(&assets, "", "ok/path", "").is_ok());
+    }
 }
