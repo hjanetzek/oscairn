@@ -362,16 +362,20 @@ typedef struct oscairn_plugin_item_choice {
 
 A model may fit only some of the plugin's modes: a reverb model made for Hall only. `filter` names a
 `field` (1 to 32 bytes, lowercase letters, digits and `-`) and a stepped parameter `param` by its CLAP
-ID. A model item that fits some modes carries them in its info block, `"fits": {"mode": ["Hall"]}`; an
-item without `fits.<field>` fits every mode.
+ID. A model item that fits some modes carries them in its info block as the parameter's plain values,
+`"fits": {"mode": 4}` or a list, `"fits": {"mode": [4, 5]}` (whole numbers, at most 64); an item without
+`fits.<field>` fits every mode, and one whose `fits.<field>` holds anything else is refused at install as
+a malformed item.
 
-- **Value text, not index.** The picker shows Oscairn and the items whose `fits.<field>` holds the
-  parameter's current value text, compared bytewise. A text is what a model's author can write without the
-  plugin's source, and it survives a new version that inserts a mode; the plugin keeps its mode texts as
-  part of its state contract, and `versions.move` reports models whose mode text the new version no longer
-  gives as it reports a picker gone.
+- **Plain value, not text.** The picker shows Oscairn and the items whose `fits.<field>` holds the
+  parameter's current plain value, compared exactly as integers. Value texts are display and get renamed
+  (the effects renamed every mode's text on 2026-12-19); the values stayed. The filter applies only to a
+  stepped parameter (`CLAP_PARAM_IS_STEPPED`), whose value is always a whole number, so there is no
+  non-integer value to round: the layout check refuses a `filter` on any other parameter. The plugin keeps
+  its mode values as part of its state contract, as it keeps parameter IDs, and `versions.move` reports a
+  model whose mode value the new version no longer has as it reports a picker gone.
 - **Reading it.** The control layer reads the value on the main thread with `clap_plugin_params`'
-  `get_value` and `value_to_text`, when the picker opens and on every change of that parameter it already
+  `get_value`, when the picker opens and on every change of that parameter it already
   sees (its own `params.set`, a scene, a control, automation, and the plugin's own output events, which the
   engine passes to the main thread as it does for the UI). An open picker lists again when it changes.
 - **On a mode change.** When the parameter changes and the picker's current item does not fit the new
@@ -445,8 +449,8 @@ plugin and a test type) runs against the C++ and the Rust layer alike.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `library.query` | as now, plus optional `maxVersion` (0 or absent: any) | items as now, plus `version` (the document's) and `hash`; an item above `maxVersion` is left out |
-| `library.query` | also optional `fits`: `{field, value}`; items whose `fits.<field>` lacks `value` are left out (an item without the field is kept) | as above |
-| `assets.chosen` | `node` | `choices`: each `item-picker` of the node's layout by its ID, `{picker, type, id, sha256, name, builtIn, state, filterValue}` (`filterValue` the filter parameter's current value text, absent without a filter), `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` `Oscairn` |
+| `library.query` | also optional `fits`: `{field, value}`, `value` a whole number; items whose `fits.<field>` lacks `value` are left out (an item without the field is kept) | as above |
+| `assets.chosen` | `node` | `choices`: each `item-picker` of the node's layout by its ID, `{picker, type, id, sha256, name, builtIn, state, filterValue}` (`filterValue` the filter parameter's current plain value, a whole number, absent without a filter), `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` `Oscairn` |
 | `assets.choose` | `node`, `picker`, `id` and `sha256` (both empty: the built-in model); the type is the picker's | `{"accepted":true}`, after `set_item` returned true; the item is found by steps 1 and 2 only (a picker always offers an installed item), else `-32602`; a picker the node's layout does not have is `-32602`; a plugin's refusal is `-32003` with its message. An edit, undone with `edit.undo` |
 
 ```json
