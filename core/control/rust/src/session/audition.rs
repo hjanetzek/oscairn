@@ -5,9 +5,8 @@
 //! before it (holding `Arc<Host>` instances), so stopping restores the exact same instances
 //! with their state rather than reloading copies.
 //!
-//! shortcut: `parts.loadSound` (`loadSoundInto`) and `parts.useVersion` are not yet ported to
-//! the Rust `Session`, so auditioning a `sound` or starting an audition with non-empty
-//! `versions` performs validation and budget checks and then returns a clear runtime error.
+//! Sound audition loads through `load_sound_into`; version comparison moves nodes through
+//! `use_version`, with the C++'s validation, budget checks, and rollback on failure.
 
 use super::{undo, ChangeKind, PerformanceInfo, Session};
 use crate::transport::ClockSource;
