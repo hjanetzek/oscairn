@@ -2859,4 +2859,43 @@ mod tests {
         assert!(warm.idle > 0.0);
         Ok(())
     }
+
+    #[test]
+    fn dependency_validation_runs_through_public_load_import_and_contents() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let file = folder.path.join("performance.json");
+        let empty = EMPTY.replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads());
+        let mismatch = empty.replace(
+            r#""dependencies":{"items":[]}"#,
+            r#""dependencies":{"items":[{"type":"org.example.model","id":"one","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        );
+        let missing = empty.replace(r#","dependencies":{"items":[]}"#, "");
+        for document in [mismatch, missing] {
+            std::fs::write(&file, &document).unwrap();
+            let mut loader = Session::new(48000.0, 256).unwrap();
+            let error = loader.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+            assert!(error.contains("dependencies") || error.contains("nodes"), "{error}");
+            let mut importer = Session::new(48000.0, 256).unwrap();
+            let error = importer.import_performance(&folder.path.to_string_lossy(), &[], &[]).unwrap_err();
+            assert!(error.contains("dependencies") || error.contains("nodes"), "{error}");
+        }
+        let entries = (0..4097)
+            .map(|i| format!(r#"{{"type":"org.example.model","id":"{i}","sha256":"{}"}}"#, "0".repeat(64)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cap = empty.replace(
+            r#""dependencies":{"items":[]}"#,
+            &format!(r#""dependencies":{{"items":[{entries}]}}"#),
+        );
+        std::fs::write(&file, cap).unwrap();
+        let session = Session::new(48000.0, 256).unwrap();
+        let error = session.performance_contents(&folder.path.to_string_lossy()).err().unwrap();
+        assert!(error.contains("too many entries"), "{error}");
+        let mut loader = Session::new(48000.0, 256).unwrap();
+        let error = loader.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+        assert!(error.contains("too many entries"), "{error}");
+        let mut importer = Session::new(48000.0, 256).unwrap();
+        let error = importer.import_performance(&folder.path.to_string_lossy(), &[], &[]).unwrap_err();
+        assert!(error.contains("too many entries"), "{error}");
+    }
 }
