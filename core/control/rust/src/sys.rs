@@ -810,6 +810,7 @@ impl MemoryPressure {
                     return Some(Self { fd: owned });
                 }
             }
+            #[allow(clippy::needless_return)] // one of the cfg branches; others follow
             return None;
         }
         #[cfg(target_os = "macos")]
@@ -851,6 +852,7 @@ impl MemoryPressure {
         {
             use std::os::fd::AsRawFd;
             let mut p = PollFd::new(self.fd.as_raw_fd(), libc::POLLPRI);
+            #[allow(clippy::needless_return)] // one of the cfg branches; others follow
             return match poll(std::slice::from_mut(&mut p), 0) {
                 Ok(n) if n > 0 && p.revents & libc::POLLPRI != 0 => 1,
                 _ => 0,
