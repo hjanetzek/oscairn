@@ -43,6 +43,7 @@ mod plugins;
 mod recording;
 mod repositories;
 mod scenes;
+mod sharing;
 mod setlists;
 mod trust;
 mod undo;
@@ -75,7 +76,7 @@ pub use packages_install::{
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartSource, Send,
+    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, PartSource, Send,
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
@@ -313,6 +314,8 @@ struct Shared {
     end_ringing: AtomicBool, // all_notes_off: ring_out ends the last Performance's plugins at once
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
+    pause_held: AtomicBool,   // Session::pause_ (AudioPause): control thread wants whole callbacks paused
+    pause_inside: AtomicBool, // audio thread is currently inside SessionAudio::process_with
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
@@ -323,6 +326,51 @@ struct Shared {
     held_keys: [AtomicU64; MAX_SOURCES * 2],
     // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
     timing: workers::CallbackTiming,
+}
+
+// AudioPause from core/engine/include/oscairn/graph.h: the session and graph each have their own pair.
+struct PauseHold {
+    shared: Arc<Shared>,
+}
+
+impl PauseHold {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared.pause_held.store(true, SeqCst);
+        while shared.pause_inside.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        Self { shared }
+    }
+}
+
+impl Drop for PauseHold {
+    fn drop(&mut self) {
+        self.shared.pause_held.store(false, SeqCst);
+    }
+}
+
+struct PauseBlock {
+    shared: Arc<Shared>,
+    entered: bool,
+}
+
+impl PauseBlock {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared.pause_inside.store(true, SeqCst);
+        let entered = !shared.pause_held.load(SeqCst);
+        if !entered {
+            shared.pause_inside.store(false, SeqCst);
+        }
+        Self { shared, entered }
+    }
+}
+
+impl Drop for PauseBlock {
+    fn drop(&mut self) {
+        if self.entered {
+            self.shared.pause_inside.store(false, SeqCst);
+        }
+    }
 }
 
 fn all_notes_off(s: &Shared) {
@@ -526,6 +574,9 @@ pub struct Session {
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
+    // Session::meters_ and wireMeters_: the last control tick's held peaks, by part and wire.
+    meters: BTreeMap<u32, Vec<f64>>,
+    wire_meters: BTreeMap<u32, Vec<f64>>,
     // Live gain slots: each part's fader, its pan's left and right, and each send's level.
     fader_slots: BTreeMap<u32, u8>,
     pan_slots: BTreeMap<u32, [u8; 2]>,
@@ -535,7 +586,7 @@ pub struct Session {
     static_faders: BTreeSet<u32>,
     static_pans: BTreeSet<u32>,
     static_sends: BTreeSet<(u32, u32)>,
-    active_outputs: BTreeMap<u32, u64>,
+    active_outputs: BTreeMap<usize, u64>,
     revision: u64,
     sequence: u64,
     history: VecDeque<Change>,
@@ -709,8 +760,8 @@ fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
     }
     graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
 }
-/// An audio wire's channel pairs and gains (parts.cpp's pairs), or none when the ports do not fit.
-fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
+/// An audio wire's channel pairs and gains at `gain` (parts.cpp's pairs), or none when the ports do not fit.
+fn pairs(graph: &Graph, w: &Wire, gain: f64) -> Option<Vec<(u32, u32, f64)>> {
     let (n, m) = (channels_of(graph, w.from, w.from_port, false)?, channels_of(graph, w.to, w.to_port, true)?);
     let mut result = if !w.channels.is_empty() {
         let mut list = Vec::with_capacity(w.channels.len());
@@ -718,15 +769,15 @@ fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
             if a >= n || b >= m {
                 return None;
             }
-            list.push((a, b, 1.0));
+            list.push((a, b, gain));
         }
         list
     } else if n == m {
-        (0..n).map(|c| (c, c, 1.0)).collect()
+        (0..n).map(|c| (c, c, gain)).collect()
     } else if n == 1 && m == 2 {
-        vec![(0, 0, 1.0), (0, 1, 1.0)]
+        vec![(0, 0, gain), (0, 1, gain)]
     } else if n == 2 && m == 1 {
-        vec![(0, 0, std::f64::consts::FRAC_1_SQRT_2), (1, 0, std::f64::consts::FRAC_1_SQRT_2)]
+        vec![(0, 0, gain * std::f64::consts::FRAC_1_SQRT_2), (1, 0, gain * std::f64::consts::FRAC_1_SQRT_2)]
     } else {
         return None;
     };
@@ -771,6 +822,8 @@ impl Session {
             end_ringing: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
+            pause_held: AtomicBool::new(false),
+            pause_inside: AtomicBool::new(false),
             poly_aftertouch: AtomicBool::new(true),
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
@@ -814,6 +867,8 @@ impl Session {
             next_wire: 1,
             parts: Vec::new(),
             next_part: 1,
+            meters: BTreeMap::new(),
+            wire_meters: BTreeMap::new(),
             fader_slots: BTreeMap::new(),
             pan_slots: BTreeMap::new(),
             send_slots: BTreeMap::new(),
@@ -911,8 +966,18 @@ impl Session {
     }
 
     /// Whether a path is in the library's own storage (`Session::inLibrary`).
-    // shortcut: no library yet, so every path is outside it; the library section (step 4.6) answers it.
-    pub fn in_library(&self, _path: &str) -> bool {
+    pub fn in_library(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let Some(at) = performance::weakly_canonical(std::path::Path::new(path)) else { return false; };
+        let Some(home) = self.library.as_ref().map(|l| l.home().to_path_buf()).or_else(|| crate::files::data_home().ok()) else { return false; };
+        for root in [home.join("Performances"), home.join("Libraries")] {
+            let Some(root) = performance::weakly_canonical(&root) else { continue; };
+            if at != root && at.strip_prefix(&root).is_ok() {
+                return true;
+            }
+        }
         false
     }
 
@@ -934,21 +999,13 @@ impl Session {
         self.nodes.iter().find(|(_, n)| n.as_str() == name).map(|(id, _)| *id)
     }
 
-    /// Session::add (addInstance): a plugin as a node of its own.
-    // shortcut: no instance sharing (OSCAIRN_SHARING=memory) and no memory budget yet; they come with their sections.
+    /// Session::add: share an eligible instance when OSCAIRN_SHARING requests it, else add a new one.
     pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
-        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
-            return Err(format!("duplicate node name: {name}"));
-        }
-        let id = self.graph.add(path, plugin_id)?;
         self.added_build(path);
-        self.nodes.insert(id, name.to_owned());
-        if let Some(node) = self.graph.node(id) {
-            let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
-            self.observed.extend(values);
+        if let Some(source) = self.sharing_source(path, plugin_id) {
+            return self.share_instrument(name, source);
         }
-        self.staged = true;
-        Ok(id)
+        self.add_instance(name, path, plugin_id)
     }
 
     /// Session::addEffectContext: a native effect context created from `source` as a node of its own.
@@ -1080,7 +1137,7 @@ impl Session {
                 }
             }
             WireKind::Audio => {
-                if pairs(&self.graph, &wire).is_none() {
+                if pairs(&self.graph, &wire, 1.0).is_none() {
                     let known =
                         channels_of(&self.graph, wire.from, wire.from_port, false).is_some() && channels_of(&self.graph, wire.to, wire.to_port, true).is_some();
                     return Err(if known { "these ports' channels need an explicit channel choice" } else { "no such audio port" }.into());
@@ -1191,7 +1248,7 @@ impl Session {
             if w.kind != WireKind::Audio || (w.from, w.from_port) != (c.from.0, c.from.1) || (w.to, w.to_port) != (c.to.0, c.to.1) {
                 continue;
             }
-            let explicit = if w.channels.is_empty() { pairs(&self.graph, w).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
+            let explicit = if w.channels.is_empty() { pairs(&self.graph, w, 1.0).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
             if let Some(w) = self.wires.get_mut(i) {
                 if let Some(list) = explicit {
                     w.channels = list;
@@ -1212,7 +1269,7 @@ impl Session {
         }
         let channels = (0..c.channels).map(|i| (c.from.2.wrapping_add(i), c.to.2.wrapping_add(i))).collect();
         let mut w = Wire { from: c.from.0, to: c.to.0, from_port: c.from.1, to_port: c.to.1, channels, level: c.gain, ..Wire::default() };
-        if pairs(&self.graph, &w).is_none() {
+        if pairs(&self.graph, &w, 1.0).is_none() {
             return Err("no such audio port or channel range".into());
         }
         self.edit_wires(|s| {
@@ -1403,25 +1460,35 @@ impl Session {
     fn tell_active_outputs(&mut self) {
         let routes = self.graph.audio_routes();
         let mut told = BTreeMap::new();
+        let mut hosts = BTreeMap::new();
         for (id, node) in self.graph.nodes() {
-            let main = graph::main_ports(&node.host, false);
-            let mask = node.host.ports(false, |ports| {
-                if ports.len() < 2 {
-                    return None;
-                }
-                Some(ports.iter().take(64).enumerate().fold(0u64, |m, (i, p)| {
-                    if main == Some(p.id) || routes.iter().any(|r| r.from.0 == id && r.from.1 == p.id) {
-                        m | 1 << i
-                    } else {
-                        m
-                    }
-                }))
-            });
-            let Some(mask) = mask else { continue };
-            if self.active_outputs.get(&id) != Some(&mask) {
-                node.host.set_active_outputs(mask);
+            let shared = node.host.context();
+            if shared.is_none() && self.performance.leaving.contains(&id) {
+                continue;
             }
-            told.insert(id, mask);
+            let host = shared.as_ref().map_or_else(|| node.host.clone(), |c| c.engine.host.clone());
+            let bus = shared.as_ref().map(|c| c.bus);
+            let ports = host.ports(false, |ps| ps.to_vec());
+            if ports.len() < 2 {
+                continue;
+            }
+            let main = host.ports(false, |ps| ps.iter().filter(|p| p.flags & 1 != 0).map(|p| p.id).collect::<Vec<_>>());
+            let key = Arc::as_ptr(&host) as usize;
+            hosts.insert(key, host);
+            let mask = told.entry(key).or_insert(0u64);
+            for (i, port) in ports.iter().take(64).enumerate() {
+                let routed = bus.is_none() && routes.iter().any(|r| r.from.0 == id && r.from.1 == port.id);
+                if main.contains(&port.id) || bus == Some(i as u32) || routed {
+                    *mask |= 1 << i;
+                }
+            }
+        }
+        for (&key, &mask) in &told {
+            if self.active_outputs.get(&key) != Some(&mask) {
+                if let Some(host) = hosts.get(&key) {
+                    host.set_active_outputs(mask);
+                }
+            }
         }
         self.active_outputs = told;
     }
@@ -1459,8 +1526,7 @@ impl Session {
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
     /// once and goes on (AudioEngine::contained), and the next tick starts again.
-    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters or measurements yet; each comes with
-    // its section.
+    // Controllers, recorder, residents, fades, retiring sounds, meters, measurements and worker failures come with their sections.
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
@@ -1527,7 +1593,9 @@ impl Session {
             }
         }
         self.send_parameters();
+        self.meter();
         self.measure();
+        self.poll_pressure();
         Ok(())
     }
 
@@ -1547,8 +1615,20 @@ impl Session {
             let mut sent_value = false;
             while let Some(&(kind, value)) = self.pending.get(&(node, param)).and_then(VecDeque::front) {
                 if kind == ChangeKind::Value {
-                    if sent_value || !host.set_parameter(param, value) {
-                        break; // shortcut: no shared instances yet, so a refusal is a full queue (keepsBus)
+                    if sent_value {
+                        break;
+                    }
+                    if !host.set_parameter(param, value) {
+                        // A shared node's bus is its place in the engine, not a value to set (Session::keepsBus).
+                        if !host.context().is_some_and(|c| c.keeps_bus(param)) {
+                            break;
+                        }
+                        self.publish(ChangeKind::Resync, node, param, 0.0, false);
+                        if let Some(commands) = self.pending.get_mut(&(node, param)) {
+                            commands.pop_front();
+                        }
+                        self.command_count -= 1;
+                        continue;
                     }
                     sent_value = true;
                     // The value the plugin took (clamped, stepped) where it differs from the one asked.
@@ -2288,6 +2368,11 @@ impl SessionAudio {
             self.graph.silence(outputs, frames);
             return false;
         }
+        let _pause = PauseBlock::new(self.shared.clone());
+        if !_pause.entered {
+            self.graph.silence(outputs, frames);
+            return true; // Session::setSampleRate is reactivating the plugins.
+        }
         #[cfg(test)]
         #[allow(clippy::panic)]
         if PANIC_IN_BLOCK.swap(false, Relaxed) {
@@ -2625,5 +2710,25 @@ mod tests {
         session.set_tempo(60.0).unwrap();
         block(&mut audio);
         assert_eq!(session.transport_state().tempo, 60.0);
+    }
+
+    #[test]
+    fn paused_block_leaves_transport_and_frames_untouched() {
+        let mut session = Session::new(48_000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_playing(true);
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        let outs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        for _ in 0..2 {
+            assert!(audio.process(&outs, 64));
+        }
+        let beat = audio.transport.current().song_pos_beats;
+        let frames = session.shared.frames_processed.load(Relaxed);
+        let hold = PauseHold::new(session.shared.clone());
+        let rendered = audio.process(&outs, 64);
+        drop(hold);
+        assert!(rendered);
+        assert_eq!(audio.transport.current().song_pos_beats, beat, "a paused block advanced the transport");
+        assert_eq!(session.shared.frames_processed.load(Relaxed), frames, "a paused block advanced the frame counter");
     }
 }
