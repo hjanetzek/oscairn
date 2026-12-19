@@ -582,7 +582,7 @@ fn f64_store(a: &AtomicU64, v: f64) {
 }
 /// A fixed-size C string field up to its first NUL, as std::string(p, strnlen(p, n)) takes it.
 fn field(p: &[c_char]) -> CString {
-    let bytes: Vec<u8> = p.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = p.iter().take_while(|&&c| c != 0).map(|&c| c.to_ne_bytes()[0]).collect();
     CString::new(bytes).unwrap_or_default()
 }
 fn text(p: *const c_char) -> CString {
@@ -1845,7 +1845,7 @@ fn read_seconds(s: H, q: &mut Parameter, values: i64) {
 }
 /// strtod, then " ms", " s" or " sec" (spaces skipped), as readSeconds reads a value text; -1 where it cannot.
 fn parse_seconds(text: &[c_char]) -> f64 {
-    let bytes: Vec<u8> = text.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = text.iter().take_while(|&&c| c != 0).map(|&c| c.to_ne_bytes()[0]).collect();
     let mut end = 0;
     let (mut best, mut value) = (0, 0.0);
     // The longest prefix strtod takes (after leading spaces), as C reads a number.
@@ -2449,7 +2449,7 @@ pub fn parameter_text(s: &Host, id: clap_id, value: f64) -> Vec<u8> {
     if let Some(f) = s.params.get().and_then(|p| p.value_to_text) {
         let mut text = [0 as c_char; 256];
         if s.live().call(f, (id, value, text.as_mut_ptr(), 256)) {
-            return text.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            return text.iter().take_while(|&&c| c != 0).map(|&c| c.to_ne_bytes()[0]).collect();
         }
     }
     cpp_to_string(value).into_bytes()
