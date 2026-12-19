@@ -1450,11 +1450,11 @@ mod tests {
     #[test]
     fn item_dependency_limit_is_enforced() {
         let item = |i: usize| ItemDependency { kind: "org.example.model".into(), id: i.to_string(), sha256: "0".repeat(64) };
-        let at_limit = normalized_item_dependencies((0..4096).map(item).collect()).map(|items| items.len());
-        assert_eq!(at_limit, Ok(4096));
-        let past_limit = normalized_item_dependencies((0..4097).map(item).collect());
+        let at_limit = item_dependencies_json((0..4096).map(item).collect()).unwrap();
+        assert_eq!(at_limit.matches("\"type\"").count(), 4096);
+        let past_limit = item_dependencies_json((0..4097).map(item).collect());
         assert!(past_limit.is_err());
-        let duplicates = normalized_item_dependencies((0..4097).map(|_| item(0)).collect()).map(|items| items.len());
-        assert_eq!(duplicates, Ok(1));
+        let duplicates = item_dependencies_json((0..4097).map(|_| item(0)).collect()).unwrap();
+        assert_eq!(duplicates.matches("\"type\"").count(), 1);
     }
 }

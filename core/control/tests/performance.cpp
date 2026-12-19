@@ -208,6 +208,9 @@ static void dependencies(const fs::path& root) {
     Session contents(48000,127);contents.performanceContents(file.string());
     auto copy=[&](const fs::path& from,const char* name){const auto to=root/name;fs::copy(from,to,fs::copy_options::recursive);return to;};
     auto refused=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.performanceContents(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"a dependencies.items mismatch is refused");};
+    auto refusedLoad=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.loadPerformance(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"Performance load refuses a dependencies.items mismatch");};
+    auto refusedImport=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.importPerformance(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"Performance import refuses a dependencies.items mismatch");};
+    auto refusedCap=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.performanceContents(folder.string());}catch(const std::exception& e){rejected=std::string(e.what()).find("too many entries")!=std::string::npos;}check(rejected,"the saved dependencies.items array has its own 4096 cap");};
     const auto missing=copy(file,"dependencies-missing");
     replaceText(missing/"performance.json",",\"dependencies\":{\"items\":[]}","");
     refused(missing);
@@ -217,7 +220,17 @@ static void dependencies(const fs::path& root) {
     const auto mismatch=copy(file,"dependencies-mismatch");
     replaceText(mismatch/"performance.json","\"dependencies\":{\"items\":[]}","\"dependencies\":{\"items\":[{\"type\":\"org.example.model\",\"id\":\"one\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}");
     refused(mismatch);
+    refusedLoad(missing); refusedImport(missing);
+    refusedLoad(noNodes); refusedImport(noNodes);
+    refusedLoad(mismatch); refusedImport(mismatch);
+    // The saved array has its own 4096 cap, independently of the normalized node references (RFC 0052).
+    const auto cap=copy(file,"dependencies-cap");
+    std::string many="\"dependencies\":{\"items\":[";
+    for(int i=0;i<4097;++i){if(i)many+=',';many+="{\"type\":\"org.example.model\",\"id\":\""+std::to_string(i)+"\",\"sha256\":\""+std::string(64,'0')+"\"}";}
+    many+="]}";
+    replaceText(cap/"performance.json","\"dependencies\":{\"items\":[]}",many);
     const auto items=copy(file,"dependencies-items");
+    refusedCap(cap); refusedLoad(cap); refusedImport(cap);
     replaceText(items/"performance.json","\"nodes\":[]",R"json("nodes":[{"assets":[{"library":"","path":"org.z.model:z","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true},{"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111","optional":true},{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},{"library":"samples","path":"sample:3333333333333333333333333333333333333333333333333333333333333333","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}]}])json");
     const std::string sorted=R"json("dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},{"type":"org.a.model","id":"b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},{"type":"org.z.model","id":"z","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]})json";
     replaceText(items/"performance.json","\"dependencies\":{\"items\":[]}",sorted);

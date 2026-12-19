@@ -676,6 +676,13 @@ set_tests_properties(control-performance PROPERTIES TIMEOUT 60)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set_tests_properties(control-performance PROPERTIES TIMEOUT 600) # 58 to 59 s in CI's ThreadSanitizer job
 endif()
+
+if(OSCAIRN_POSIX_HOST)
+add_executable(oscairn-dependencies-test tests/dependencies.cpp)
+target_link_libraries(oscairn-dependencies-test PRIVATE oscairn_control)
+add_test(NAME control-dependencies COMMAND oscairn-dependencies-test $<TARGET_FILE:oscairn-sample-fixture>)
+set_tests_properties(control-dependencies PROPERTIES TIMEOUT 120)
+endif()
 # Issue 475, engine part: Performances prepared ahead in a list, used by the open that matches them.
 add_executable(oscairn-warmth-test tests/warmth.cpp)
 target_include_directories(oscairn-warmth-test PRIVATE ../clap-host/tests)

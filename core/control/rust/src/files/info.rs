@@ -247,3 +247,24 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::item_types::built_in;
+
+    #[test]
+    fn sound_info_checks_item_dependencies() {
+        let document = br#"{"format":"oscairn.sound","version":9,"info":{"id":"s","name":"S","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}]}"#;
+        let types = built_in();
+        let error = read_info(document, "oscairn.sound", true, &types).unwrap_err();
+        assert!(error.contains("dependencies.items"), "{error}");
+        let valid = String::from_utf8(document.to_vec())
+            .unwrap()
+            .replace(
+                r#""dependencies":{"items":[]}"#,
+                r#""dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]}"#,
+            );
+        assert!(read_info(valid.as_bytes(), "oscairn.sound", true, &types).is_ok());
+    }
+}
