@@ -3,11 +3,9 @@
 //! `core/control/src/versions.cpp`: planning, background move jobs, atomic journaled folder swaps,
 //! crash recovery, listing kept moves, undoing, and forgetting.
 //!
-//! shortcut: the Rust `Session` does not wire `worker_host` (`loadPluginInWorker`) yet, so opening
-//! a node's plugin build in an isolated offline worker returns the exact worker-unavailable error
-//! rather than loading an untrusted plugin in-process. All validation, claims, lock/document
-//! rewriting for non-engine shared nodes, staging, journaling, atomic swaps, recovery, listing,
-//! undo, and forget match the C++ bit-for-bit.
+//! `useVersion` wires `worker_host` (`load_in_worker`) for isolated offline plugin builds. All
+//! validation, claims, lock/document rewriting for non-engine shared nodes, staging, journaling,
+//! atomic swaps, recovery, listing, undo, and forget match the C++ bit-for-bit.
 
 use super::Session;
 use crate::files::info::{content_hash_file, read_info, read_info_file, write_info};
