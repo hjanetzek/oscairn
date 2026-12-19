@@ -21,7 +21,7 @@ Checked when built and tested. Each slice is one pull request with its tests, in
 where it touches them, and a test that is shown to fail with the code broken. **Bounded** marks a slice
 a local model can take with this text as its brief; **judgment** marks one that needs a Claude agent.
 
-- [ ] 1. **Listing by type** (bounded). The library index keeps each managed item's document `version`
+- [x] 1. **Listing by type** (bounded). The library index keeps each managed item's document `version`
       and its content hash (as `info.hash` is computed), for every type. `assets.items`
       ([below](#the-assetsitems-request)) in both layers, its order, filter and caps. A transcript,
       `core/control/tests/transcripts/items.txt`, over a test type: no items, one, two with the same id

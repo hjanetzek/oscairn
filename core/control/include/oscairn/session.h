@@ -88,6 +88,7 @@ namespace oscairn
         Setlist setlist(const std::string& id) override;
         std::string saveSetlist(const Setlist& setlist) override;
         std::vector<LibraryType> libraryTypes() override;
+        Control::AssetItems assetItems(const std::string& type, uint32_t maxVersion) override;
         std::vector<std::string> libraryFolders() override;
         void addLibraryFolder(const std::string& folder) override;
         void removeLibraryFolder(const std::string& folder) override;
