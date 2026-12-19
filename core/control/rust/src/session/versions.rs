@@ -937,3 +937,77 @@ impl Session {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TempHome {
+        _guard: MutexGuard<'static, ()>,
+        path: PathBuf,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl TempHome {
+        fn new() -> Result<Self, String> {
+            let guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let path = std::env::temp_dir().join(format!("oscairn-version-guard-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            let prev = std::env::var_os("OSCAIRN_DATA_HOME");
+            std::env::set_var("OSCAIRN_DATA_HOME", &path);
+            Ok(Self { _guard: guard, path, prev })
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("OSCAIRN_DATA_HOME", v),
+                None => std::env::remove_var("OSCAIRN_DATA_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn running_job(session: &mut Session) {
+        let work = Arc::new(VersionWork {
+            id: 1,
+            shared: Mutex::new(JobShared {
+                job: VersionJob { id: 1, state: "running".into(), ..VersionJob::default() },
+                checked: Vec::new(),
+                finished: false,
+            }),
+            swapped: AtomicBool::new(false),
+            target: Target {
+                plugin: PluginVersion::default(),
+                to: String::new(),
+                build: PathBuf::new(),
+                lock: Vec::new(),
+                claimed: false,
+                do_move: false,
+                worker: String::new(),
+                types: Vec::new(),
+                home: PathBuf::new(),
+            },
+            stage: PathBuf::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: Mutex::new(None),
+        });
+        session.versions.work = Some(work);
+    }
+
+    #[test]
+    fn remove_unused_refuses_a_running_version_job() -> Result<(), String> {
+        let _home = TempHome::new()?;
+        let mut session = Session::new(48_000.0, 512)?;
+        running_job(&mut session);
+        let plugin = PluginVersion { format: "clap".into(), id: "org.test.missing".into(), version: "1".into() };
+        let err = session.remove_unused_plugins(&[plugin]).err().unwrap_or_default();
+        assert!(err.contains("a version job is running; wait for it to finish"), "{err}");
+        Ok(())
+    }
+}
