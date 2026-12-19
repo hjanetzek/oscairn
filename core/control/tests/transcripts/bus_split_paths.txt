@@ -83,3 +83,7 @@
 < {"jsonrpc":"2.0","id":25,"result":{"saved":true}}
 > {"jsonrpc":"2.0","id":26,"method":"performance.load","params":{"directory":"<data>/buseleven"}}
 < {"jsonrpc":"2.0","id":26,"result":{"loaded":true}}
+# An import checks a bad wire before the split-path limit, as the C++ does.
+! replace <data>/busmany/performance.json "part":2,"from":"node-1","to":"output","fromPort":0,"toPort":0,"channels":[],"level":1 "part":2,"from":"node-1","to":"output","fromPort":0,"toPort":0,"channels":[],"level":-1
+> {"jsonrpc":"2.0","id":31,"method":"performance.import","params":{"directory":"<data>/busmany"}}
+< {"jsonrpc":"2.0","id":31,"error":{"code":-32005,"message":"Performance: invalid wire level or pan","data":null}}

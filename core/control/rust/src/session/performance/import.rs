@@ -738,12 +738,6 @@ impl Session {
                 key,
             });
         }
-        if bus_ways(&parts) > BUS_VISITS {
-            return Err(bad("a bus reaches other buses by more than 256 ways"));
-        }
-        if split_paths(&parts, &self.disabled, &self.off_modes) > SPLIT_VISITS {
-            return Err(bad("a part's splits make more than 4096 paths"));
-        }
 
         let mut users = Vec::new();
         let mut mixes = Vec::new();
@@ -940,6 +934,12 @@ impl Session {
         }
         if control_paths(&macros) > CONTROL_VISITS {
             return Err(bad("a control reaches other controls by more than 4096 paths"));
+        }
+        if bus_ways(&parts) > BUS_VISITS {
+            return Err(bad("a bus reaches other buses by more than 256 ways"));
+        }
+        if split_paths(&parts, &self.disabled, &self.off_modes) > SPLIT_VISITS {
+            return Err(bad("a part's splits make more than 4096 paths"));
         }
 
         let mut untouched = Vec::new();
