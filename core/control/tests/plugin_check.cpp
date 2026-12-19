@@ -521,8 +521,16 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
         for(const auto& [param, value] : set) check(s.setParameter(node, param, value), what + ": parameter " + std::to_string(param) + " set");
         render(s, synth); // edits reach the plugin at service(), which a render does
         const auto item = s.savePerformanceToLibrary(what, true);
-        s.loadPerformanceFromLibrary(item);
-        const auto before = render(s, notes);
+        // Each render the check compares is a Session of its own: an earlier render's retired instance keeps ringing into the next one otherwise.
+        const auto renderFresh = [&](bool moved) {
+            Session fresh(rate, block, {}, stereoIn, mode);
+            midiOutput(fresh);
+            fresh.libraryRescan();
+            fresh.loadPerformanceFromLibrary(item);
+            if(moved) opened(fresh, what + ": opens again in " + version + " for its render");
+            return render(fresh, notes);
+        };
+        const auto before = renderFresh(false);
         const auto notesBefore = notesSent;
         // A pass must mean something: the old build plays the test state (sound, or notes for a note effect).
         constexpr double floor = 1e-4; // -80 dB
@@ -552,7 +560,7 @@ void stateFrom(const std::string& plugin, const std::string& id, bool synth, con
                              ", " + (c.before ? std::to_string(*c.before) : "nothing (new)") + " in " + oldVersion + (c.after && !c.before ? " (new, and not at its default)" : ""));
         }
         if(addedOnly) check(true, what + ": opens in " + version + " with every parameter as " + oldVersion + " reads it");
-        const auto after = render(s, notes);
+        const auto after = renderFresh(true);
         if(noteEffect)
         {
             std::printf("%s: %zu MIDI messages out before, %zu after\n", what.c_str(), notesBefore.size(), notesSent.size());
