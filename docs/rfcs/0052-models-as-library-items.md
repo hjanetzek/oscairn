@@ -1,7 +1,8 @@
 # RFC 0052: Models as library items
 
 Status: proposed, 2026-12-19, from the owner's decisions of that day on #775 ([below](#decided-by-the-owner-2026-12-19));
-amended the same day for [the host's model picker](#the-hosts-model-picker); not built. Tracker: #775.
+amended the same day for [the host's model picker](#the-hosts-model-picker), and again so the picker opens to
+any item type the plugin's package depends on ([decision 6](#decided-by-the-owner-2026-12-19)); not built. Tracker: #775.
 Builds on item types ([RFC 0023](0023-item-types.md)), sound assets and the `oscairn.assets` extension
 ([RFC 0009](0009-sound-assets-and-dependencies.md)), the library and its files
 ([RFC 0021](0021-sounds-performances-and-library.md)), moving sounds to newer plugin versions
@@ -87,7 +88,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       `layout_docs.py`; `oscairn-plugin-check`'s package type rule, its extension check and its `set_item`
       call ([below](#what-the-layout-check-refuses)), with a refused-package case for each.
 - [ ] 12. **The device's picker** (judgment: UI and the frame budget). The element and the Library's pick
-      view opened for a type in the Rust UI ([below](#the-devices-picker)): Oscairn pinned first, makers,
+      view opened for a type in the Rust UI ([below](#the-devices-picker)): the built-in choice pinned first, makers,
       tags and search, dial, knobs, Enter and Back, a loading row, the changed and missing marks; a UI test
       that walks it by buttons alone, and the frame time on the FANTOM at Part Edit's pane with 1000 items,
       measured under 33 ms. Needs slices 10 and 11.
@@ -180,7 +181,7 @@ order ([below](#the-list-call-in-oscairnassets)), the state gets
 1. the first with that id and that sha256;
 2. else the first with that sha256, whatever its id: the same contents, so nothing is reported;
 3. else the first with that id: it plays, and the change is **reported**;
-4. else none: the built-in model, Oscairn, plays, and the model is **reported missing**.
+4. else none: the built-in choice plays (for models, Oscairn; for a waveform picker, its `none`), and the item is **reported missing**.
 
 A state never falls back to the built-in model while step 3 finds an item. The plugin applies these
 steps to what the list call gives it; the host applies the same steps to the Performance's or Sound's
@@ -269,7 +270,7 @@ other `assets.*` requests.
 Amended 2026-12-19 ([decision 5](#decided-by-the-owner-2026-12-19)): the host draws the model chooser,
 not the plugin. A layout element bound to a model type
 ([RFC 0051](0051-layout-widgets-and-tabs.md#the-item-picker-element)) shows the chosen model; pressing it
-opens the host's picker, filled from the library with the browsing the Library gives
+opens the host's picker (for a type of another kind, such as waveforms, the same picker, with its own `none` name), filled from the library with the browsing the Library gives
 `oscairn.pick.<type>` (search, makers, tags, the user's own), **Oscairn** first. The host hands the
 choice to the plugin on the main thread; the plugin stores `{type, id, sha256}` in its state and reads
 the file the host resolved. Why: one picker for every plugin, no listing code in each plugin, and no
@@ -291,7 +292,13 @@ own window list through it, and a host without draft 5 still gets the plugin's o
   `item-picker` elements of the plugin's layouts (all its pages and placements; in a bundle of several
   plugins, per plugin). A plugin may have several pickers of one type (an amp and a second amp, a dual
   effect's two halves); everything below is keyed by the picker's ID, not its type.
-- `type`: a model type the plugin's package declares ([below](#what-the-layout-check-refuses)).
+- `type`: an item type that the plugin's package declares, or that a package it depends on declares
+  ([below](#what-the-layout-check-refuses)). Model types are the first case; waveforms
+  (`org.oscairn.sample-types.waveform`), samples and impulse responses are examples of the second.
+- `none` (optional string, 1 to 32 bytes, default `Oscairn`): the name of the built-in choice, shown first in
+  the list and on the closed element when `set_item` was given NULL. A model picker keeps `Oscairn`
+  ([decision 4](#decided-by-the-owner-2026-12-19)); a waveform picker says `None`, since Oscairn reads oddly
+  there. NULL from `set_item` still means the plugin's built-in or none, whatever it is called.
 - `maxVersion` (optional, 0 or absent: any): the highest document version the plugin reads. The layout
   lives in the build, so it moves with the binary that reads the format.
 - `filter` (optional): models that fit only some of the plugin's modes ([below](#models-for-some-modes)).
@@ -409,12 +416,13 @@ changes already select Sounds. Not an owner decision: nothing a player has today
 
 ### The device's picker
 
-- **The element** is one focus stop, drawn as a `list` is: the label and the chosen model's name
-  (`Oscairn` for the built-in), marked when the load rule reported it changed or missing. The cursor
+- **The element** is one focus stop that looks different from a parameter row, because it opens a list: it is
+  drawn with the Library's item row style, the label and the chosen item's name (the element's `none` name,
+  `Oscairn` by default, for the built-in), marked when the load rule reported it changed or missing. The cursor
   reaches it like any element; a press opens the picker.
 - **The picker** is the Library's pick view for the type, the same component, opened over the plugin's
   page with its tab row and search under the top bar and its sidebar for makers (libraries, and `Mine`)
-  and tags, as the Library's rail is drawn ([ui/TABS.md](../../ui/TABS.md)). **Oscairn** is pinned as the first row of every
+  and tags, as the Library's rail is drawn ([ui/TABS.md](../../ui/TABS.md)). The built-in choice (the element's `none` name, `Oscairn` for models) is pinned as the first row of every
   list and filter. The dial moves a border cursor, the knobs under the screen scroll, nothing is chosen
   until a press (Enter) confirms; Back closes with nothing changed. Search uses the on-screen keyboard,
   reached and typed by dial and buttons. Every action works without touch.
@@ -432,14 +440,15 @@ changes already select Sounds. Not an owner decision: nothing a player has today
 
 `oscairn::layoutError` (C++), `oscairn_layout` (Rust) and `docs/layout-file.schema.json` take the element,
 with one set of cases all three answer alike. They refuse an `item-picker` whose `type` is not an item
-type's ID, an `oscairn.` type, an `id` missing, malformed or used by another `item-picker` of the plugin,
+type's ID, a `none` that is not a string of 1 to 32 bytes, an `oscairn.` type, an `id` missing, malformed or used by another `item-picker` of the plugin,
 a `maxVersion` that is not a whole number from 0, and a `filter` whose `field` is malformed or whose `param`
-is not a stepped parameter the plugin declares. `oscairn-plugin-check`, given the package, refuses a `type` that no required `library`
-part of the plugin's own package declares in `Types/` (the type must be there with every model part off),
+is not a stepped parameter the plugin declares. `oscairn-plugin-check`, given the package, refuses a `type` that is neither declared by a required `library`
+part of the plugin's own package in `Types/` (the type must be there with every model part off) nor by a
+package the plugin's package depends on (RFC 0050's dependencies, whose required parts carry the type's manifest); a type from neither is refused,
 and a plugin whose layout has an `item-picker` but which does not answer `oscairn.item-choice/draft-1`; it
 then calls `set_item` with NULL for each picker, which must return true, and `get_item`, which must then
 return false. A package install runs the same
-type rule, so a layout never reaches a device with a picker for a type the plugin does not own.
+type rule, so a layout never reaches a device with a picker for a type neither the plugin's package nor its dependencies declare.
 
 ### Both control layers
 
@@ -450,7 +459,7 @@ plugin and a test type) runs against the C++ and the Rust layer alike.
 | --- | --- | --- |
 | `library.query` | as now, plus optional `maxVersion` (0 or absent: any) | items as now, plus `version` (the document's) and `hash`; an item above `maxVersion` is left out |
 | `library.query` | also optional `fits`: `{field, value}`, `value` a whole number; items whose `fits.<field>` lacks `value` are left out (an item without the field is kept) | as above |
-| `assets.chosen` | `node` | `choices`: each `item-picker` of the node's layout by its ID, `{picker, type, id, sha256, name, builtIn, state, filterValue}` (`filterValue` the filter parameter's current plain value, a whole number, absent without a filter), `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` `Oscairn` |
+| `assets.chosen` | `node` | `choices`: each `item-picker` of the node's layout by its ID, `{picker, type, id, sha256, name, builtIn, state, filterValue}` (`filterValue` the filter parameter's current plain value, a whole number, absent without a filter), `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` the picker's `none` name, `Oscairn` for models |
 | `assets.choose` | `node`, `picker`, `id` and `sha256` (both empty: the built-in model); the type is the picker's | `{"accepted":true}`, after `set_item` returned true; the item is found by steps 1 and 2 only (a picker always offers an installed item), else `-32602`; a picker the node's layout does not have is `-32602`; a plugin's refusal is `-32003` with its message. An edit, undone with `edit.undo` |
 
 ```json
@@ -498,7 +507,7 @@ from the Catalog.
 The repository index (version 2, RFC 0050) gives each `library` part `typed`: each item of a type a
 package declares (not Oscairn's own Performances, Sounds, setlists, samples and waveforms),
 `{type, id, sha256}`, at most 4096 per part. The index builder computes the hashes from the part's files
-by the rule above and refuses a part that exceeds the bound.
+by the rule above and refuses a part that exceeds the bound. Items of a type a dependency declares (a waveform type from a sample-types package) are typed items of that package's parts by the same rule; Oscairn's own flat samples and waveforms stay out.
 
 | Method | Parameters | Result |
 | --- | --- | --- |
@@ -551,3 +560,8 @@ those Performances then play by the load rule, and say so.
 5. The host draws the model picker, from a layout element bound to a type; the plugin receives the choice
    and stores the id and hash; the draft-5 list call stays for hosts without the picker (approved on the
    plugin side's proposal, #775).
+6. The item picker is open to any library item type the plugin's package depends on, not only model types it
+   declares (waveforms, samples and impulse responses are examples). The `type` is declared by the plugin's
+   package or by a package it depends on; a type from neither is refused. Each picker names its own built-in
+   label in `none` (`Oscairn` for models, `None` for waveforms); models keep `Oscairn`. The closed picker is
+   drawn with the Library's item row style, not as a parameter row (from the prototype review).
