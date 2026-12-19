@@ -2799,4 +2799,30 @@ mod tests {
         assert_eq!(reply.matches(r#""code":-32010"#).count(), 17, "{reply}");
         assert!(!reply.contains("retryMs"), "an over-burst batch cannot run later: {reply}");
     }
+
+    #[test]
+    fn app_flood_closes_every_its_connections() {
+        let pair = |id, app: &str| {
+            let (server, client) = local::socket_pair().unwrap();
+            let mut peer = Peer::new(id, Stream::new(server).unwrap());
+            peer.app = app.to_owned();
+            (peer, client)
+        };
+        let (first, _first_client) = pair(1, "flood");
+        let (second, _second_client) = pair(2, "flood");
+        let (calm, _calm_client) = pair(3, "calm");
+        let mut state = ServerState::default();
+        state.peers = vec![first, second, calm];
+        let one = r#"{"jsonrpc":"2.0","id":1,"method":"library.save"}"#;
+        let batch = format!("[{}]", vec![one; 17].join(","));
+        // Each refusal is less than APP_FLOOD_GAP_NS apart; the fourth spans APP_FLOOD_NS.
+        for step in 0u64..=4 {
+            state.host_at = Instant::now() - Duration::from_millis(4000 + step * 900);
+            let result = state.over_budget(1, batch.as_bytes(), false);
+            assert_eq!(result.is_err(), step == 4, "flood step {step}");
+        }
+        assert!(!state.peers[0].stream.is_open());
+        assert!(!state.peers[1].stream.is_open(), "the app's other connection closes too");
+        assert!(state.peers[2].stream.is_open(), "another app keeps its budget and connection");
+    }
 }
