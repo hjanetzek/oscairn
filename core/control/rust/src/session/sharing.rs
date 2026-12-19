@@ -222,4 +222,83 @@ mod tests {
         assert!(session.staged(), "the lead graph change remains staged");
         Ok(())
     }
+
+    #[test]
+    fn shared_node_snapshots_use_its_values() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let first = session.add_instance("first", &path, "")?;
+        let second = session.share_instrument("second", first)?;
+        let first = session.graph.node(first).and_then(|n| n.host.context()).ok_or("first shared context")?;
+        let second = session.graph.node(second).and_then(|n| n.host.context()).ok_or("second shared context")?;
+        let bus = first.engine.bus_parameter;
+        let candidates = first.engine.host.parameters(|ps| {
+            ps.iter()
+                .filter(|p| p.id != bus && p.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0 && p.minimum < p.maximum)
+                .map(|p| (p.id, p.minimum, p.maximum))
+                .collect::<Vec<_>>()
+        });
+        let (id, minimum, maximum) = candidates.into_iter().next().ok_or("a writable parameter")?;
+        assert!(first.set_parameter(id, minimum));
+        assert!(second.set_parameter(id, maximum));
+        let root = std::env::temp_dir().join(format!("oscairn-shared-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let saved = root.join("saved");
+        Host::Context(first.clone()).save_snapshot(&saved.to_string_lossy()).map_err(|f| f.message)?;
+        let text = std::fs::read_to_string(saved.join("snapshot")).map_err(|e| e.to_string())?;
+        assert!(text.starts_with("parameters 1\n"), "the node writes its parameter snapshot: {text:?}");
+        assert!(first.set_parameter(id, maximum));
+        assert!(second.set_parameter(id, maximum));
+        Host::Context(second.clone()).load_snapshot(&saved.to_string_lossy()).map_err(|f| f.message)?;
+        assert_eq!(second.parameter_value(id), minimum, "load writes the receiving node's values");
+        assert_eq!(first.parameter_value(id), maximum, "load does not write another node");
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_snapshot_refusals_and_bus_match_the_cpp() -> Result<(), String> {
+        let Ok(path) = std::env::var("OSCAIRN_TEST_PLUGIN") else {
+            eprintln!("OSCAIRN_TEST_PLUGIN not set: skipped");
+            return Ok(());
+        };
+        let mut session = Session::new(48000.0, 256)?;
+        let node = session.add_instance("source", &path, "")?;
+        session.first(node)?;
+        let context = session.graph.node(node).and_then(|n| n.host.context()).ok_or("shared context")?;
+        let bus = context.engine.bus_parameter;
+        let id = context.engine.host.parameters(|ps| {
+            ps.iter().find(|p| p.id != bus && p.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0).map(|p| p.id)
+        }).ok_or("a writable parameter")?;
+        let root = std::env::temp_dir().join(format!("oscairn-shared-snapshot-refusals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cases = vec![
+            ("empty", String::new(), "Invalid shared sound snapshot"),
+            ("version", "parameters 2\n".to_owned(), "Invalid shared sound snapshot"),
+            ("header suffix", "parameters 1x\n".to_owned(), "Shared sound snapshot does not match the plugin"),
+            ("unknown", "parameters 1\n4294967295 0\n".to_owned(), "Shared sound snapshot does not match the plugin"),
+            ("duplicate", format!("parameters 1\n{id} 0\n{id} 1\n"), "Shared sound snapshot does not match the plugin"),
+            ("nonfinite", format!("parameters 1\n{id} nan\n"), "Shared sound snapshot does not match the plugin"),
+            ("trailing", format!("parameters 1\n{id} 0 x\n"), "Shared sound snapshot does not match the plugin"),
+        ];
+        for (name, text, expected) in cases {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            std::fs::write(directory.join("snapshot"), text).map_err(|e| e.to_string())?;
+            let error = Host::Context(context.clone()).load_snapshot(&directory.to_string_lossy()).err().map(|f| f.message);
+            assert_eq!(error.as_deref(), Some(expected), "{name}");
+        }
+        for (name, text) in [("empty valid", "parameters 1\n".to_owned()), ("bus", format!("parameters 1\n{bus} 99\n"))] {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            std::fs::write(directory.join("snapshot"), text).map_err(|e| e.to_string())?;
+            Host::Context(context.clone()).load_snapshot(&directory.to_string_lossy()).map_err(|f| f.message)?;
+            assert_eq!(context.parameter_value(bus), f64::from(context.bus), "the bus is not overwritten");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
