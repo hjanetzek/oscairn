@@ -22,6 +22,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
+use crate::context::SoundContext;
 
 pub use oscairn_clap_sys::oscairn_sound_parameter_t as SoundParameter;
 
@@ -46,11 +47,11 @@ pub fn should_pool(h: &Instance) -> bool {
         && h.note_output_ports() == 0
 }
 
-/// A graph node's host: either a plugin instance directly (effects, native sound-context instruments, stand-ins) or a
-/// plain instrument wrapped in a `PreparedInstrument` pool.
+/// A graph node's host: a plugin instance, a prepared pool, or one sound context of a shared engine.
 pub enum Host {
     Direct(Instance),
     Pool(Box<PreparedInstrument>),
+    Context(std::sync::Arc<SoundContext>),
 }
 
 impl Host {
@@ -73,6 +74,14 @@ impl Host {
         matches!(self, Host::Pool(_))
     }
 
+    /// The per-node sound context, when this host is one context of a shared engine.
+    pub fn context(&self) -> Option<Arc<SoundContext>> {
+        match self {
+            Host::Context(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
     /// Whether this host runs the plugin out-of-process in a worker (always `false` until `Host::Worker` lands).
     pub fn in_worker(&self) -> bool {
         false
@@ -87,6 +96,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.failure().to_owned(),
             Host::Pool(p) => p.failure(),
+            Host::Context(c) => c.engine.host.failure(),
         }
     }
 
@@ -94,6 +104,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.descriptor(f),
             Host::Pool(p) => p.base().descriptor(f),
+            Host::Context(c) => c.engine.host.descriptor(f),
         }
     }
 
@@ -101,6 +112,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.parameters(f),
             Host::Pool(p) => p.base().parameters(f),
+            Host::Context(c) => c.engine.host.parameters(f),
         }
     }
 
@@ -108,6 +120,9 @@ impl Host {
         match self {
             Host::Direct(h) => h.ports(input, f),
             Host::Pool(p) => p.base().ports(input, f),
+            Host::Context(c) => {
+                if input { f(&[]) } else { f(std::slice::from_ref(c.port())) }
+            },
         }
     }
 
@@ -115,6 +130,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.note_input_ports(),
             Host::Pool(p) => p.note_ports,
+            Host::Context(c) => c.engine.host.note_input_ports(),
         }
     }
 
@@ -122,6 +138,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.note_output_ports(),
             Host::Pool(_) => 0,
+            Host::Context(_) => 0,
         }
     }
 
@@ -129,6 +146,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.uses_clap_notes(port),
             Host::Pool(p) => port < p.note_ports,
+            Host::Context(c) => c.engine.host.uses_clap_notes(port),
         }
     }
 
@@ -136,6 +154,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.takes_sysex(),
             Host::Pool(p) => p.base().takes_sysex(),
+            Host::Context(c) => c.engine.host.takes_sysex(),
         }
     }
 
@@ -143,6 +162,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.emits_sysex(),
             Host::Pool(_) => false,
+            Host::Context(_) => false,
         }
     }
 
@@ -150,6 +170,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.supports_state(),
             Host::Pool(p) => p.selected_host().supports_state(),
+            Host::Context(c) => c.engine.host.supports_state(),
         }
     }
 
@@ -163,6 +184,7 @@ impl Host {
                 }
             }
             Host::Pool(_) => "instances",
+            Host::Context(c) => c.engine.host.sound_context_mode(),
         }
     }
 
@@ -170,6 +192,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.sound_context_capacity(),
             Host::Pool(_) => CAPACITY as u32,
+            Host::Context(c) => c.engine.host.sound_context_capacity(),
         }
     }
 
@@ -177,6 +200,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.has_window(),
             Host::Pool(p) => p.selected_host().has_window(),
+            Host::Context(c) => c.engine.host.has_window(),
         }
     }
 
@@ -184,6 +208,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.prepares_snapshots(),
             Host::Pool(_) => false,
+            Host::Context(c) => c.engine.host.prepares_snapshots(),
         }
     }
 
@@ -191,6 +216,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.rings_out(),
             Host::Pool(_) => false,
+            Host::Context(c) => c.engine.host.rings_out(),
         }
     }
 
@@ -198,6 +224,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.saves_sounds(),
             Host::Pool(_) => false,
+            Host::Context(c) => c.engine.host.saves_sounds(),
         }
     }
 
@@ -205,6 +232,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.revision(),
             Host::Pool(p) => p.base().revision(),
+            Host::Context(c) => c.engine.host.revision(),
         }
     }
 
@@ -212,6 +240,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.value_rescans(),
             Host::Pool(p) => p.selected_host().value_rescans(),
+            Host::Context(c) => c.value_revision(),
         }
     }
 
@@ -219,6 +248,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.service(),
             Host::Pool(p) => p.service(),
+            Host::Context(c) => c.service(),
         }
     }
 
@@ -226,6 +256,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.reset(),
             Host::Pool(p) => p.reset(),
+            Host::Context(c) => c.engine.host.reset(),
         }
     }
 
@@ -233,6 +264,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.reconfigure(rate, frames),
             Host::Pool(p) => p.reconfigure(rate, frames),
+            Host::Context(c) => c.engine.host.reconfigure(rate, frames),
         }
     }
 
@@ -240,6 +272,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.set_memory_room(bytes),
             Host::Pool(p) => p.set_memory_room(bytes),
+            Host::Context(c) => c.engine.host.set_memory_room(bytes),
         }
     }
 
@@ -247,6 +280,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.set_active_outputs(ports),
             Host::Pool(p) => p.set_active_outputs(ports),
+            Host::Context(c) => c.engine.host.set_active_outputs(ports),
         }
     }
 
@@ -254,6 +288,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.set_assets(assets),
             Host::Pool(p) => p.set_assets(assets),
+            Host::Context(c) => c.engine.host.set_assets(assets),
         }
     }
 
@@ -261,6 +296,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.show_window(show, title),
             Host::Pool(p) => p.show_window(show, title),
+            Host::Context(c) => c.engine.host.show_window(show, title),
         }
     }
 
@@ -268,6 +304,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.declared_memory(),
             Host::Pool(p) => p.declared_memory(),
+            Host::Context(c) => c.engine.host.declared_memory(),
         }
     }
 
@@ -275,6 +312,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.effect_context(),
             Host::Pool(_) => Err(Failure::runtime("Plugin has no native effect contexts")),
+            Host::Context(c) => c.engine.host.effect_context(),
         }
     }
 
@@ -282,6 +320,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.presets(),
             Host::Pool(p) => p.base().presets(),
+            Host::Context(c) => c.engine.host.presets(),
         }
     }
 
@@ -289,6 +328,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.effect_resources(),
             Host::Pool(_) => None,
+            Host::Context(c) => c.engine.host.effect_resources(),
         }
     }
 
@@ -296,6 +336,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.parameter_value(id),
             Host::Pool(p) => p.selected_host().parameter_value(id),
+            Host::Context(c) => c.parameter_value(id),
         }
     }
 
@@ -303,6 +344,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.parameter_text(id, value),
             Host::Pool(p) => p.selected_host().parameter_text(id, value),
+            Host::Context(c) => c.engine.host.parameter_text(id, value),
         }
     }
 
@@ -310,6 +352,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.set_parameter(id, value),
             Host::Pool(p) => p.selected_call(|h| h.set_parameter(id, value)),
+            Host::Context(c) => c.set_parameter(id, value),
         }
     }
 
@@ -317,6 +360,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.parameter_gesture(id, begin),
             Host::Pool(p) => p.selected_call(|h| h.parameter_gesture(id, begin)),
+            Host::Context(c) => c.parameter_gesture(id, begin),
         }
     }
 
@@ -324,6 +368,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.pop_output(),
             Host::Pool(p) => p.pop_output(),
+            Host::Context(_) => None,
         }
     }
 
@@ -331,6 +376,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.save_state(path),
             Host::Pool(p) => p.selected_host().save_state(path),
+            Host::Context(c) => c.engine.host.save_state(path),
         }
     }
 
@@ -342,6 +388,7 @@ impl Host {
                 let _ = p.select_sound(id, -1)?;
                 Ok(())
             }
+            Host::Context(c) => c.engine.host.load_state(path),
         }
     }
 
@@ -353,6 +400,7 @@ impl Host {
                 let _ = p.select_sound(id, -1)?;
                 Ok(())
             }
+            Host::Context(c) => c.engine.host.load_preset(uri),
         }
     }
 
@@ -360,6 +408,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.asset_dependencies(),
             Host::Pool(p) => p.asset_dependencies(),
+            Host::Context(c) => c.engine.host.asset_dependencies(),
         }
     }
 
@@ -367,6 +416,15 @@ impl Host {
         match self {
             Host::Direct(h) => h.sound_contexts(),
             Host::Pool(p) => p.sound_contexts(),
+            Host::Context(c) => c.sound_contexts(),
+        }
+    }
+
+    pub fn sound_values(&self, id: u32) -> Vec<oscairn_sound_parameter_t> {
+        match self {
+            Host::Direct(h) => h.sound_values(id),
+            Host::Pool(p) => p.base().sound_values(id),
+            Host::Context(c) => c.sound_values(id),
         }
     }
 
@@ -384,6 +442,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.prepare_sound(name, values, state, preset, sfz, library, directory),
             Host::Pool(p) => p.prepare_sound(name, values, state, preset, sfz, library, directory),
+            Host::Context(c) => c.prepare_sound(name, values, state, preset, sfz, library, directory),
         }
     }
 
@@ -391,6 +450,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.select_sound(id, channel),
             Host::Pool(p) => p.select_sound(id, channel),
+            Host::Context(c) => c.select_sound(id, channel),
         }
     }
 
@@ -398,6 +458,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.discard_sound(id),
             Host::Pool(p) => p.discard_sound(id, cut_tail),
+            Host::Context(c) => c.discard_sound(id, cut_tail),
         }
     }
 
@@ -405,6 +466,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.choke_retiring(),
             Host::Pool(_) => false,
+            Host::Context(c) => c.engine.host.choke_retiring(),
         }
     }
 
@@ -412,6 +474,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.prepare_snapshot(directory),
             Host::Pool(_) => Err(Failure::invalid("Plugin cannot prepare a snapshot beside its sounds")),
+            Host::Context(c) => c.engine.host.prepare_snapshot(directory),
         }
     }
 
@@ -419,6 +482,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.save_snapshot(directory),
             Host::Pool(p) => p.save_snapshot(directory),
+            Host::Context(c) => c.engine.host.save_snapshot(directory),
         }
     }
 
@@ -426,6 +490,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.load_snapshot(directory),
             Host::Pool(p) => p.load_snapshot(directory),
+            Host::Context(c) => c.engine.host.load_snapshot(directory),
         }
     }
 
@@ -435,6 +500,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.panic(),
             Host::Pool(p) => p.panic.store(true, Relaxed),
+            Host::Context(c) => c.engine.host.panic(),
         }
     }
 
@@ -446,6 +512,7 @@ impl Host {
                 unsafe { std::slice::from_raw_parts(ev.as_ptr().cast::<Event>(), ev.len()) }
             }
             Host::Pool(p) => p.output_events(),
+            Host::Context(_) => &[],
         }
     }
 
@@ -453,6 +520,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.output_event_drops(),
             Host::Pool(p) => p.output_event_drops(),
+            Host::Context(_) => 0,
         }
     }
 
@@ -460,6 +528,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.statistics(),
             Host::Pool(p) => p.statistics(),
+            Host::Context(c) => if c.leads() { c.engine.host.statistics() } else { Statistics::default() },
         }
     }
 
@@ -467,6 +536,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.asleep(),
             Host::Pool(p) => p.asleep(),
+            Host::Context(c) => c.engine.host.asleep(),
         }
     }
 
@@ -474,6 +544,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.was_reset(),
             Host::Pool(p) => p.was_reset(),
+            Host::Context(c) => c.engine.host.was_reset(),
         }
     }
 
@@ -481,6 +552,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.voice_budget(),
             Host::Pool(p) => p.playing().voice_budget(),
+            Host::Context(c) => c.engine.host.voice_budget(),
         }
     }
 
@@ -488,6 +560,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.honors_volume(),
             Host::Pool(p) => p.playing().honors_volume(),
+            Host::Context(c) => c.engine.host.honors_volume(),
         }
     }
 
@@ -495,6 +568,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.set_voice_limits(limit, contexts),
             Host::Pool(p) => p.playing().set_voice_limits(limit, contexts),
+            Host::Context(c) => c.engine.host.set_voice_limits(limit, contexts),
         }
     }
 
@@ -502,6 +576,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.voice_report(),
             Host::Pool(p) => p.playing().voice_report(),
+            Host::Context(c) => c.engine.host.voice_report(),
         }
     }
 
@@ -509,6 +584,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.importance_report(),
             Host::Pool(p) => p.playing().importance_report(),
+            Host::Context(c) => c.engine.host.importance_report(),
         }
     }
 
@@ -516,6 +592,7 @@ impl Host {
         match self {
             Host::Direct(h) => h.statistics().last_microseconds,
             Host::Pool(p) => p.block_microseconds(),
+            Host::Context(c) => if c.leads() { c.engine.host.statistics().last_microseconds } else { 0.0 },
         }
     }
 
@@ -542,6 +619,7 @@ impl Host {
                 // SAFETY: caller's contract.
                 unsafe { p.process(outputs, no, frames, events, count, transport) }
             }
+            Host::Context(_) => false,
         }
     }
 }

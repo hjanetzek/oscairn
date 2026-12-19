@@ -1643,7 +1643,7 @@ impl Session {
         }
     }
 
-    fn shares_parts() -> bool {
+    pub(crate) fn shares_parts() -> bool {
         matches!(std::env::var("OSCAIRN_SHARING").as_deref(), Ok("memory" | "balanced"))
     }
 

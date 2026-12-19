@@ -42,6 +42,7 @@ mod plugins;
 mod recording;
 mod repositories;
 mod scenes;
+mod sharing;
 mod setlists;
 mod trust;
 mod undo;
@@ -442,7 +443,7 @@ pub struct Session {
     fader_slots: BTreeMap<u32, u8>,
     pan_slots: BTreeMap<u32, [u8; 2]>,
     fresh_slots: BTreeSet<u8>,
-    active_outputs: BTreeMap<u32, u64>,
+    active_outputs: BTreeMap<usize, u64>,
     revision: u64,
     sequence: u64,
     history: VecDeque<Change>,
@@ -778,21 +779,13 @@ impl Session {
         self.nodes.iter().find(|(_, n)| n.as_str() == name).map(|(id, _)| *id)
     }
 
-    /// Session::add (addInstance): a plugin as a node of its own.
-    // shortcut: no instance sharing (OSCAIRN_SHARING=memory) and no memory budget yet; they come with their sections.
+    /// Session::add: share an eligible instance when OSCAIRN_SHARING requests it, else add a new one.
     pub fn add(&mut self, name: &str, path: &str, plugin_id: &str) -> Result<u32, String> {
-        if !name.is_empty() && self.nodes.values().any(|n| n == name) {
-            return Err(format!("duplicate node name: {name}"));
-        }
-        let id = self.graph.add(path, plugin_id)?;
         self.added_build(path);
-        self.nodes.insert(id, name.to_owned());
-        if let Some(node) = self.graph.node(id) {
-            let values: Vec<_> = node.host.parameters(|ps| ps.iter().map(|p| ((id, p.id), node.host.parameter_value(p.id))).collect());
-            self.observed.extend(values);
+        if let Some(source) = self.sharing_source(path, plugin_id) {
+            return self.share_instrument(name, source);
         }
-        self.staged = true;
-        Ok(id)
+        self.add_instance(name, path, plugin_id)
     }
 
     /// Session::addEffectContext: a native effect context created from `source` as a node of its own.
@@ -1155,25 +1148,35 @@ impl Session {
     fn tell_active_outputs(&mut self) {
         let routes = self.graph.audio_routes();
         let mut told = BTreeMap::new();
+        let mut hosts = BTreeMap::new();
         for (id, node) in self.graph.nodes() {
-            let main = graph::main_ports(&node.host, false);
-            let mask = node.host.ports(false, |ports| {
-                if ports.len() < 2 {
-                    return None;
-                }
-                Some(ports.iter().take(64).enumerate().fold(0u64, |m, (i, p)| {
-                    if main == Some(p.id) || routes.iter().any(|r| r.from.0 == id && r.from.1 == p.id) {
-                        m | 1 << i
-                    } else {
-                        m
-                    }
-                }))
-            });
-            let Some(mask) = mask else { continue };
-            if self.active_outputs.get(&id) != Some(&mask) {
-                node.host.set_active_outputs(mask);
+            let shared = node.host.context();
+            if shared.is_none() && self.performance.leaving.contains(&id) {
+                continue;
             }
-            told.insert(id, mask);
+            let host = shared.as_ref().map_or_else(|| node.host.clone(), |c| c.engine.host.clone());
+            let bus = shared.as_ref().map(|c| c.bus);
+            let ports = host.ports(false, |ps| ps.to_vec());
+            if ports.len() < 2 {
+                continue;
+            }
+            let main = host.ports(false, |ps| ps.iter().filter(|p| p.flags & 1 != 0).map(|p| p.id).collect::<Vec<_>>());
+            let key = Arc::as_ptr(&host) as usize;
+            hosts.insert(key, host);
+            let mask = told.entry(key).or_insert(0u64);
+            for (i, port) in ports.iter().take(64).enumerate() {
+                let routed = bus.is_none() && routes.iter().any(|r| r.from.0 == id && r.from.1 == port.id);
+                if main.contains(&port.id) || bus == Some(i as u32) || routed {
+                    *mask |= 1 << i;
+                }
+            }
+        }
+        for (&key, &mask) in &told {
+            if self.active_outputs.get(&key) != Some(&mask) {
+                if let Some(host) = hosts.get(&key) {
+                    host.set_active_outputs(mask);
+                }
+            }
         }
         self.active_outputs = told;
     }
@@ -1299,8 +1302,20 @@ impl Session {
             let mut sent_value = false;
             while let Some(&(kind, value)) = self.pending.get(&(node, param)).and_then(VecDeque::front) {
                 if kind == ChangeKind::Value {
-                    if sent_value || !host.set_parameter(param, value) {
-                        break; // shortcut: no shared instances yet, so a refusal is a full queue (keepsBus)
+                    if sent_value {
+                        break;
+                    }
+                    if !host.set_parameter(param, value) {
+                        // A shared node's bus is its place in the engine, not a value to set (Session::keepsBus).
+                        if !host.context().is_some_and(|c| c.keeps_bus(param)) {
+                            break;
+                        }
+                        self.publish(ChangeKind::Resync, node, param, 0.0, false);
+                        if let Some(commands) = self.pending.get_mut(&(node, param)) {
+                            commands.pop_front();
+                        }
+                        self.command_count -= 1;
+                        continue;
                     }
                     sent_value = true;
                     // The value the plugin took (clamped, stepped) where it differs from the one asked.
