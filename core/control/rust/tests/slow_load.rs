@@ -34,9 +34,30 @@ impl Drop for Folder {
     }
 }
 
+/// The fixture reads the C runtime's environment (getenv), which on Windows std::env (SetEnvironmentVariableW) does not reach.
+fn set_slow(value: Option<&str>) {
+    #[cfg(windows)]
+    {
+        extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+        }
+        let value = std::ffi::CString::new(value.unwrap_or("")).unwrap(); // "" removes it
+        // SAFETY: both are NUL-terminated and outlive the call; no other thread reads the environment then.
+        assert_eq!(unsafe { _putenv_s(c"KICK_FIXTURE_MEMORY_SLOW_MS".as_ptr(), value.as_ptr()) }, 0);
+    }
+    #[cfg(not(windows))]
+    match value {
+        Some(v) => std::env::set_var("KICK_FIXTURE_MEMORY_SLOW_MS", v),
+        None => std::env::remove_var("KICK_FIXTURE_MEMORY_SLOW_MS"),
+    }
+}
+
 #[test]
 fn real_slow_load_serves_safe_requests() {
-    let plugin = std::env::var("OSCAIRN_TEST_MEMORY").expect("OSCAIRN_TEST_MEMORY must name kick-clap-fixture-normal");
+    // CMake names no fixture under ThreadSanitizer, where the Rust cannot load it (core/control/CMakeLists.txt), as for session.rs's tests.
+    let Some(plugin) = std::env::var("OSCAIRN_TEST_MEMORY").ok().filter(|p| !p.is_empty()) else {
+        return;
+    };
     let folder = Folder::new();
     let saved = folder.child("saved");
     let mut s = Session::new(48000.0, 64).unwrap();
@@ -46,12 +67,12 @@ fn real_slow_load_serves_safe_requests() {
     struct ClearSlow;
     impl Drop for ClearSlow {
         fn drop(&mut self) {
-            std::env::remove_var("KICK_FIXTURE_MEMORY_SLOW_MS");
+            set_slow(None);
         }
     }
     let _clear = ClearSlow;
     // Fixture.cpp:166-174: this is spent in CLAP activate, not in the test.
-    std::env::set_var("KICK_FIXTURE_MEMORY_SLOW_MS", "400");
+    set_slow(Some("400"));
     let mut server = LocalServer::new();
     let (mut loader, mut watcher) = (connected_client(&mut server), connected_client(&mut server));
     let params = format!(r#"{{"directory":{}}}"#, json::quote(&saved.to_string_lossy()));
@@ -76,7 +97,8 @@ fn real_slow_load_serves_safe_requests() {
             }
             replies
         });
-        while !loading.is_finished() {
+        // Until both are done: a watcher request the helper missed is then answered late and fails the check below, not its wait.
+        while !loading.is_finished() || !watching.is_finished() {
             server.poll(&mut s, 0);
             std::thread::yield_now();
         }

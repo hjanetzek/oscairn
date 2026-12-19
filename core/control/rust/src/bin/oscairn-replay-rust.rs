@@ -115,6 +115,16 @@ impl Replay {
         }
         line
     }
+    /// `<KEY>` as a saved file on Windows holds a fixture's path: backslashed inside a JSON string, extended (`\\?\`) or not.
+    #[cfg(windows)]
+    fn windows_written(&self, word: &str, extended: bool) -> String {
+        let mut word = word.to_owned();
+        for (key, path) in &self.fixtures {
+            let native = format!("{}{path}", if extended { r"\\?\" } else { "" }).replace('/', "\\");
+            word = word.replace(&format!("<{key}>"), &escaped(&native));
+        }
+        word
+    }
     /// The session and client `n`, made at its first line.
     fn client(&mut self, n: u32) -> Result<(&mut Session, &mut JsonRpc), String> {
         let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
@@ -485,11 +495,28 @@ impl Replay {
             "replace" | "remove" => {
                 // A saved file damaged, or gone (replay.cpp's replace and remove).
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();
-                let words: Vec<&str> = line.split_ascii_whitespace().collect();
+                // Split before the fixtures' paths go in, so FROM keeps its <KEY>s.
+                let raw = String::from_utf8_lossy(text.get(2..).unwrap_or_default()).into_owned();
+                let words: Vec<&str> = raw.split_ascii_whitespace().collect();
+                let expand = |w: &str| String::from_utf8_lossy(&self.expand(w.as_bytes(), false)).into_owned();
                 match words[..] {
-                    ["remove", file] => std::fs::remove_file(file).map_err(|e| format!("no {file} to remove: {e}"))?,
-                    ["replace", file, from, to] => {
-                        let was = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                    ["remove", file] => {
+                        let file = expand(file);
+                        std::fs::remove_file(&file).map_err(|e| format!("no {file} to remove: {e}"))?
+                    }
+                    ["replace", file, pattern, to] => {
+                        let file = expand(file);
+                        let was = std::fs::read(&file).map_err(|e| format!("{file}: {e}"))?;
+                        #[allow(unused_mut)] // set again only on Windows
+                        let mut from = expand(pattern);
+                        #[cfg(windows)]
+                        for extended in [true, false] {
+                            let contains = |s: &str| was.windows(s.len()).any(|w| w == s.as_bytes());
+                            if !contains(&from) && contains(&self.windows_written(pattern, extended)) {
+                                from = self.windows_written(pattern, extended);
+                            }
+                        }
+                        let to = expand(to);
                         let (from, to) = (from.as_bytes(), to.as_bytes());
                         let (mut now, mut rest, mut found) = (Vec::new(), &was[..], false);
                         while let Some(i) = rest.windows(from.len()).position(|w| w == from) {
@@ -503,7 +530,7 @@ impl Replay {
                         if !found {
                             return Err(format!("no {} in {file}", String::from_utf8_lossy(from)));
                         }
-                        std::fs::write(file, now).map_err(|e| format!("{file}: {e}"))?;
+                        std::fs::write(&file, now).map_err(|e| format!("{file}: {e}"))?;
                     }
                     _ => return Err("replace FILE FROM TO, remove FILE".into()),
                 }
