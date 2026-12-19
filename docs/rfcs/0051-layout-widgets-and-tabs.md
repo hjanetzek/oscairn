@@ -673,13 +673,15 @@ element bound to an item type, not a parameter, that the host draws as one focus
 pick view for that type, the plugin's built-in model first.
 
 ```json
-{ "element": "item-picker", "type": "org.oscairn.organ.voicing", "label": "Voicing", "maxVersion": 1 }
+{ "element": "item-picker", "id": "voicing", "type": "org.oscairn.organ.voicing", "label": "Voicing",
+  "maxVersion": 1 }
 ```
 
-It takes `type`, optional `maxVersion`, and the fields every element takes; no `parameter` and no `fallback`. The
-layout check refuses a `type` the plugin's own package does not declare in a required `library` part, and a second
-picker for one type; the rest of its rules, the plugin's `oscairn.item-choice` callback and the control requests are
-RFC 0052's.
+It takes a required `id` (unique among the plugin's pickers, so one plugin may have several of one type), `type`,
+optional `maxVersion` and `filter` (`{field, param}`: models shown only for the modes they fit), and the fields
+every element takes; no `parameter` and no `fallback`. The layout check refuses a `type` the plugin's own package
+does not declare in a required `library` part, and a picker `id` used twice; the rest of its rules, the plugin's
+`oscairn.item-choice` callbacks and the control requests are RFC 0052's.
 
 ### Upstreaming a widget
 
