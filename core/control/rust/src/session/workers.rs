@@ -96,9 +96,10 @@ impl CallbackTiming {
         self.callback.record(ns, start, 0);
         let phase = self.open_phase.load(Acquire);
         if (1..=3).contains(&phase) {
-            let most = &self.phase_max_ns[(phase - 1) as usize];
-            if ns > most.load(Relaxed) {
-                most.store(ns, Relaxed);
+            if let Some(most) = self.phase_max_ns.get((phase - 1) as usize) {
+                if ns > most.load(Relaxed) {
+                    most.store(ns, Relaxed);
+                }
             }
             if phase == 3 {
                 if self.after_blocks.fetch_add(1, Relaxed) + 1 >= WARMUP_BLOCKS {

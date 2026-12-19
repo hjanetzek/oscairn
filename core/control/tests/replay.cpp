@@ -372,6 +372,14 @@ namespace
                 mark("< " + reply);
                 answer(reply);
             }
+            else if( word == "pressure" ) // one Session::memoryPressure report, for a deterministic pressure transcript
+            {
+                const bool released = control().memoryPressure();
+                mark(text);
+                const std::string reply = std::string("{\"released\":") + ( released ? "true" : "false" ) + '}';
+                mark("< " + reply);
+                answer(reply);
+            }
             else if( word == "files" ) // FOLDER's files: each one's SHA-256, a JSON file's without its info block, and parsed
             {
                 const auto line = expand(rest,false);

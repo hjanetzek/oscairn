@@ -1,4 +1,5 @@
 //! The slow-load socket regression in its own test process: environment mutation is then single-threaded.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 use oscairn_control::{json, LocalClient, LocalServer, Session};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

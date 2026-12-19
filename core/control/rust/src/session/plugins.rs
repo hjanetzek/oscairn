@@ -442,7 +442,9 @@ impl Session {
 
     /// `Session::removeUnusedPlugins` (`plugins.removeUnused`).
     pub fn remove_unused_plugins(&mut self, remove: &[PluginVersion]) -> Result<Vec<UnusedPlugin>, String> {
-        // shortcut: version-move jobs are not ported to Rust Session yet (C++ checks versionJobRunning()).
+        if self.version_job_running() {
+            return Err(bad("a version job is running; wait for it to finish"));
+        }
         let is_unused = |p: &InstalledPlugin| p.kept_by.is_empty() && !p.newest;
         let mut out = Vec::new();
         if remove.is_empty() {

@@ -25,6 +25,43 @@ namespace
     void check( bool ok, const std::string& what ) { if( !ok ) { std::fprintf( stderr, "FAIL: %s\n", what.c_str() ); ++failures; } }
     using Value = oscairn::standalone::json::Value;
     using Ms = std::chrono::milliseconds;
+
+    // A backend whose device opens at `rate` even when the request asks for another rate.
+    class RateOverrideBackend final : public oscairn::host::AudioBackend
+    {
+        using NullBackend = oscairn::host::NullBackend;
+        using AudioStream = oscairn::host::AudioStream;
+        NullBackend backend_;
+        double rate_;
+
+        class Stream final : public AudioStream
+        {
+            std::unique_ptr<AudioStream> inner_;
+            double rate_;
+        public:
+            Stream( std::unique_ptr<AudioStream> inner, double rate ) : inner_( std::move( inner ) ), rate_( rate ) {}
+            oscairn::host::StreamInfo info() const override
+            {
+                auto info = inner_->info();
+                info.rate = rate_;
+                return info;
+            }
+            std::string start() override { return inner_->start(); }
+            oscairn::host::StreamStats stats() override { return inner_->stats(); }
+        };
+
+    public:
+        explicit RateOverrideBackend( double rate ) : backend_( std::vector<NullBackend::Device>{ { "Test", { rate }, { 128 }, 2 } } ), rate_( rate ) {}
+        std::vector<std::string> list( bool input ) override { return backend_.list( input ); }
+        std::optional<oscairn::host::AudioCaps> describe( const std::string& name, bool input ) override { return backend_.describe( name, input ); }
+        uint64_t generation() override { return backend_.generation(); }
+        std::unique_ptr<AudioStream> open( const oscairn::host::StreamRequest& request, oscairn::host::AudioSink& sink, std::string& error ) override
+        {
+            auto stream = backend_.open( request, sink, error );
+            if( !stream ) return {};
+            return std::make_unique<Stream>( std::move( stream ), rate_ );
+        }
+    };
 }
 
 int main( int argc, char** argv )
@@ -36,6 +73,20 @@ int main( int argc, char** argv )
     ::setenv( "OSCAIRN_CONFIG_HOME", folder, 1 );
     try
     {
+        {
+            oscairn::host::AudioConfiguration config;
+            config.setOption( "--sample-rate", "48000" );
+            bool refused = false;
+            try
+            {
+                oscairn::host::AudioEngine engine( argv[1], config, std::make_unique<RateOverrideBackend>( 44100.0 ) );
+            }
+            catch( const std::exception& e )
+            {
+                refused = std::string( e.what() ).find( "the audio device runs at 44100 Hz, not the 48000 Hz asked for" ) != std::string::npos;
+            }
+            check( refused, "the engine refuses a device that opens at a different requested sample rate" );
+        }
         using oscairn::host::NullBackend;
         auto backend = std::make_unique<NullBackend>( std::vector<NullBackend::Device>{ { "Test", { 48000 }, { 128 }, 2 } } );
         auto* devices = backend.get();

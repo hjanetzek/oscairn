@@ -2382,11 +2382,37 @@ mod tests {
         client_while_polling_at(server, session, now, || client.call(method, params, SECOND).unwrap())
     }
 
+    fn call_now_monotonic(server: &mut LocalServer, session: &mut Session, client: &mut LocalClient, method: &str, params: &str, now: u64) -> String {
+        client_while_polling_monotonic(server, session, now, || client.call(method, params, SECOND).unwrap())
+    }
+
+    /// Keep a fake timestamp monotonic across polls, including real time spent between them.
+    fn poll_at(server: &mut LocalServer, session: &mut Session, now: u64) {
+        let (host_now, elapsed) = {
+            let state = lock_state(&server.shared.state);
+            let elapsed = u64::try_from(state.host_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            (state.host_now, elapsed)
+        };
+        let at = now.max(host_now.saturating_add(elapsed));
+        server.poll(session, at);
+    }
+
     fn client_while_polling_at<R: Send>(server: &mut LocalServer, session: &mut Session, now: u64, action: impl FnOnce() -> R + Send) -> R {
         std::thread::scope(|scope| {
             let client = scope.spawn(action);
             while !client.is_finished() {
                 server.poll(session, now);
+                std::thread::yield_now();
+            }
+            client.join().unwrap()
+        })
+    }
+
+    fn client_while_polling_monotonic<R: Send>(server: &mut LocalServer, session: &mut Session, now: u64, action: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|scope| {
+            let client = scope.spawn(action);
+            while !client.is_finished() {
+                poll_at(server, session, now);
                 std::thread::yield_now();
             }
             client.join().unwrap()
@@ -2497,20 +2523,20 @@ mod tests {
 
         // Heartbeat: apps.ping + apps.status + apps.pong.
         let t1 = t0 + 2_000_000_000;
-        server.poll(&mut s, t1);
+        poll_at(&mut server, &mut s, t1);
         app.poll().unwrap();
         let ping_notices = app.take_notifications();
         // The newest ping: an older one may still be queued from before t1, and answering it leaves the newer unanswered (silent grows).
         let ping_line = ping_notices.iter().rev().find(|n| n.contains("apps.ping")).expect("app receives apps.ping");
         let ping_num: u64 = ping_line.split(r#""ping":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
-        let pong = call_now(&mut server, &mut s, &mut app, "apps.pong", &format!(r#"{{"ping":{ping_num}}}"#), t1);
+        let pong = call_now_monotonic(&mut server, &mut s, &mut app, "apps.pong", &format!(r#"{{"ping":{ping_num}}}"#), t1);
         assert!(pong.contains(r#""accepted":true"#), "{pong}");
         let t2 = t1 + 2_000_000_000;
-        server.poll(&mut s, t2);
+        poll_at(&mut server, &mut s, t2);
         host.poll().unwrap();
         let status_notices = host.take_notifications();
         assert!(
-            status_notices.iter().any(|n| n.contains("apps.status") && n.contains("com.example.setlist") && n.contains(r#""silent":0"#)),
+            status_notices.iter().rev().find(|n| n.contains("apps.status") && n.contains("com.example.setlist")).is_some_and(|n| n.contains(r#""silent":0"#)),
             "host receives apps.status with silent:0 after pong: {status_notices:?}"
         );
 
@@ -2536,7 +2562,12 @@ mod tests {
         let pending = call_now(&mut server, &mut s, &mut host, "apps.request", r#"{"app":"com.example.setlist","action":"save"}"#, t2);
         let pending_id: u64 = pending.split(r#""request":"#).nth(1).unwrap().split('}').next().unwrap().parse().unwrap();
         drop(app);
-        server.poll(&mut s, t2 + 100_000_000);
+        let disconnect_deadline = Instant::now() + SECOND;
+        while server.clients() != 1 && Instant::now() < disconnect_deadline {
+            server.poll(&mut s, t2 + 100_000_000);
+            std::thread::yield_now();
+        }
+        assert_eq!(server.clients(), 1, "dropped app is collected");
         server.poll(&mut s, t2 + 200_000_000);
         host.poll().unwrap();
         let cancel_notices = host.take_notifications();
@@ -2548,6 +2579,7 @@ mod tests {
         let mid = call_now(&mut server, &mut s, &mut host, "memory.state", "{}", t2 + 1_000_000_000);
         assert!(mid.contains("com.example.setlist"), "kept during grace: {mid}");
         // After 3s grace: freed.
+        server.poll(&mut s, t2 + 5_000_000_000);
         let after = call_now(&mut server, &mut s, &mut host, "memory.state", "{}", t2 + 5_000_000_000);
         assert!(!after.contains("com.example.setlist"), "freed after grace: {after}");
     }
@@ -2708,9 +2740,11 @@ mod tests {
             let (server, client) = local::socket_pair().unwrap();
             let mut peer = Peer::new(1, Stream::new(server).unwrap());
             peer.app = app.to_owned();
-            let mut state = ServerState::default();
-            state.host_at = Instant::now() + Duration::from_secs(3600); // a frozen injected clock: no refill during the test
-            state.peers.push(peer);
+            let state = ServerState {
+                host_at: Instant::now() + Duration::from_secs(3600), // a frozen injected clock: no refill during the test
+                peers: vec![peer],
+                ..ServerState::default()
+            };
             (state, client)
         };
         let refusal = |decision: Result<BudgetDecision, String>| match decision.unwrap() {
@@ -2756,8 +2790,7 @@ mod tests {
         let (first, _first_client) = pair(1, "flood");
         let (second, _second_client) = pair(2, "flood");
         let (calm, _calm_client) = pair(3, "calm");
-        let mut state = ServerState::default();
-        state.peers = vec![first, second, calm];
+        let mut state = ServerState { peers: vec![first, second, calm], ..ServerState::default() };
         let one = r#"{"jsonrpc":"2.0","id":1,"method":"library.save"}"#;
         let batch = format!("[{}]", vec![one; 17].join(","));
         // Each refusal is less than APP_FLOOD_GAP_NS apart; the fourth spans APP_FLOOD_NS.

@@ -218,14 +218,16 @@ impl Replay {
                 let bits = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
                 let app_client = self.app_clients.contains(&n);
                 let sockets = self.sockets.as_mut().ok_or("no sockets")?;
-                if sockets.clients.contains_key(&n) {
-                    if !app_client {
+                match sockets.clients.entry(n) {
+                    std::collections::btree_map::Entry::Occupied(_) if !app_client => {
                         return Err("over a socket, restrict is a client's first line".into());
                     }
-                } else {
-                    let mut rpc = JsonRpc::new();
-                    rpc.restrict(bits);
-                    sockets.clients.insert(n, Connection::Local(Box::new(rpc)));
+                    std::collections::btree_map::Entry::Occupied(_) => {}
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        let mut rpc = JsonRpc::new();
+                        rpc.restrict(bits);
+                        slot.insert(Connection::Local(Box::new(rpc)));
+                    }
                 }
             }
             "poll" if self.sockets.is_some() => {
@@ -418,6 +420,14 @@ impl Replay {
                 let played = session.controller_control(name, ControlInput { kind, value });
                 mark(text);
                 let reply = format!(r#"{{"played":{played}}}"#);
+                mark(format!("< {reply}").as_bytes());
+                self.answer(&reply);
+            }
+            "pressure" => {
+                let session = self.session.as_mut().ok_or("no '! session' line before this one")?;
+                let released = session.memory_pressure();
+                mark(text);
+                let reply = format!(r#"{{"released":{released}}}"#);
                 mark(format!("< {reply}").as_bytes());
                 self.answer(&reply);
             }
