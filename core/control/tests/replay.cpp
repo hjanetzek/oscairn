@@ -60,6 +60,18 @@ namespace
         std::map<uint32_t,std::unique_ptr<oscairn::local::Stream>> streams; // null once the server closed it
         std::vector<oscairn::MidiEndpoint> inputs; // the host's MIDI inputs, as "! input" lines gave them
         std::vector<oscairn::ControlGroup> panel; // the host profile's groups, as "! panel" lines gave them
+        std::vector<oscairn::MidiEndpoint> outputs; // the host's MIDI outputs, as "! output" lines gave them
+        uint32_t inputChannels = 0; // the session's audio inputs ("! session RATE FRAMES INPUTS")
+        std::vector<kick::clap::Event> events; std::vector<uint8_t> sources; // "! event" lines', for the next render's first block
+        std::vector<oscairn::Session::MidiClockEvent> clocks; // "! clock" lines', likewise
+        void hostStatus() { oscairn::Control::SessionStatus status; status.midiInputs = inputs; status.midiOutputs = outputs; control().setHostStatus(status); }
+        static std::vector<uint8_t> hexBytes( const std::string& hex )
+        {
+            if( hex.empty() || hex.size() % 2 || hex.size() > 6 || hex.find_first_not_of("0123456789abcdef") != std::string::npos ) return {};
+            std::vector<uint8_t> bytes;
+            for( size_t i = 0; i < hex.size() / 2; ++i ) bytes.push_back(uint8_t(std::stoul(hex.substr(i * 2,2),nullptr,16)));
+            return bytes;
+        }
 
         bool overSocket( uint32_t n ) const { return server && !clients.contains(n); }
         // A message to client n over its connection, made at its first line; what the server answered.
@@ -117,13 +129,30 @@ namespace
             float* out[]{left.data(),right.data()};
             uint64_t hash = 1469598103934665603ull; // FNV-1a over the samples' bits
             bool silent = true;
+            // The audio inputs: each channel a ramp, (frame + 7 * channel) % 64 / 64 - 0.5, over the whole render.
+            std::vector<std::vector<float>> in(inputChannels,std::vector<float>(length));
+            std::vector<const float*> ins;
+            for( const auto& c : in ) ins.push_back(c.data());
+            const auto blockEvents = std::move(events); const auto blockSources = std::move(sources); const auto blockClocks = std::move(clocks);
+            events.clear(); sources.clear(); clocks.clear();
+            std::string midi;
             for( uint32_t b = 0; b < blocks; ++b )
             {
+                for( uint32_t c = 0; c < inputChannels; ++c )
+                    for( uint32_t i = 0; i < length; ++i ) in[c][i] = float((size_t(b) * length + i + 7 * c) % 64) / 64.f - .5f;
                 control().service();
                 forbidAllocation = true;
-                const bool ok = control().process(out,length);
+                const bool first = b == 0;
+                const bool ok = control().process(ins.data(),inputChannels,out,2,length,first ? std::span(blockEvents) : std::span<const kick::clap::Event>{},
+                                                  first ? std::span(blockClocks) : std::span<const oscairn::Session::MidiClockEvent>{},first ? std::span(blockSources) : std::span<const uint8_t>{});
                 forbidAllocation = false;
                 if( !ok ) throw std::runtime_error("render failed");
+                for( const auto& m : control().midiOutput() )
+                {
+                    char bytes[7] = "";
+                    for( uint8_t i = 0; i < m.size; ++i ) std::snprintf(bytes + 2 * i,3,"%02x",m.bytes[i]);
+                    midi += std::string(midi.empty() ? "" : ",") + '"' + std::to_string(b) + '/' + std::to_string(m.time) + ' ' + std::to_string(m.ports) + ' ' + bytes + '"';
+                }
                 control().service();
                 for( const auto* channel : {&left,&right} )
                     for( const float x : *channel )
@@ -135,7 +164,7 @@ namespace
             }
             char hex[17];
             std::snprintf(hex,sizeof hex,"%016llx",static_cast<unsigned long long>(hash));
-            const std::string reply = std::string("{\"silent\":") + ( silent ? "true" : "false" ) + ",\"hash\":\"" + hex + "\"}";
+            const std::string reply = std::string("{\"silent\":") + ( silent ? "true" : "false" ) + ",\"hash\":\"" + hex + '"' + ( midi.empty() ? "" : ",\"midi\":[" + midi + ']' ) + '}';
             mark("< " + reply);
             answer(reply);
         }
@@ -193,7 +222,12 @@ namespace
                 double rate = 0;
                 words >> rate >> frames;
                 if( session || rate <= 0 || !frames ) throw std::runtime_error("one session, with a rate and a block size");
-                session = std::make_unique<oscairn::Session>(rate,frames);
+                // INPUTS: an audio input port of that many channels, sent from the graph input (none: no inputs).
+                if( !( words >> inputChannels ) ) inputChannels = 0;
+                if( inputChannels > 8 ) throw std::runtime_error("session RATE FRAMES [INPUTS], INPUTS 1 to 8");
+                oscairn::AudioLayout layout;
+                if( inputChannels ) layout.inputs.push_back({0,"Input",inputChannels,0});
+                session = std::make_unique<oscairn::Session>(rate,frames,oscairn::Lv2BufferLimits{},layout);
                 mark(text);
                 if( !endpoint.empty() ) { server = std::make_unique<oscairn::LocalServer>(*session); server->listen(endpoint); }
             }
@@ -227,9 +261,40 @@ namespace
                 if( !source || source > 63 || name.empty() ) throw std::runtime_error("input SOURCE NAME, SOURCE 1 to 63");
                 std::erase_if(inputs,[&]( const oscairn::MidiEndpoint& e ) { return e.source == source; });
                 inputs.push_back({oscairn::MidiEndpoint::Kind::Usb,uint8_t(source),name,0});
-                oscairn::Control::SessionStatus status;
-                status.midiInputs = inputs;
-                control().setHostStatus(status);
+                hostStatus();
+                mark(text);
+            }
+            else if( word == "output" ) // "output NUMBER NAME": a MIDI output the host has (a USB one), its name to the end of the line
+            {
+                unsigned number = 0;
+                std::string name;
+                words >> number;
+                std::getline(words >> std::ws,name);
+                if( !number || number > 63 || name.empty() ) throw std::runtime_error("output NUMBER NAME, NUMBER 1 to 63");
+                std::erase_if(outputs,[&]( const oscairn::MidiEndpoint& e ) { return e.source == number; });
+                outputs.push_back({oscairn::MidiEndpoint::Kind::Usb,uint8_t(number),name,0});
+                hostStatus();
+                mark(text);
+            }
+            else if( word == "event" ) // "event SOURCE HEX": a message from that input (255: untagged) into the graph at the next render's first block, at frame 0
+            {
+                unsigned source = 256;
+                std::string hex;
+                words >> source >> hex;
+                const auto bytes = hexBytes(hex);
+                if( source > 255 || bytes.empty() ) throw std::runtime_error("event SOURCE HEX, 1 to 3 bytes in lowercase hex");
+                auto at = [&]( size_t i ) { return i < bytes.size() ? bytes[i] : uint8_t(0); };
+                events.push_back(kick::clap::Event::midi(at(0),at(1),at(2)));
+                sources.push_back(uint8_t(source));
+                mark(text);
+            }
+            else if( word == "clock" ) // "clock STATUS SAMPLE POSITION": a MIDI clock message (hex status) at an absolute sample, into the next render's first block
+            {
+                std::string status;
+                int64_t sample = 0;
+                unsigned position = 0;
+                if( !( words >> status >> sample >> position ) || status.size() != 2 || position > 65535 ) throw std::runtime_error("clock STATUS SAMPLE POSITION");
+                clocks.push_back({uint8_t(std::stoul(status,nullptr,16)),sample,uint16_t(position)});
                 mark(text);
             }
             else if( word == "midi" ) // "midi SOURCE HEX": a message from that input to the controller input, as its MIDI thread hands it over

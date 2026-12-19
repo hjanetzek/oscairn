@@ -3,9 +3,7 @@
 //! (`preparePerformance`, `preparePerformances`, `prepareNext`, `prepareMore`,
 //! `performanceWarmth`, and `reopenPerformance` in `core/control/src/performance.cpp`).
 //!
-//! shortcut: `Host::Worker` is not wired into the Rust `Session` yet, so prepared Performances
-//! hold in-process `Graph` instances rather than worker-host pre-warmed processes, and memory
-//! accounting uses `estimate()` rather than per-worker RSS. Shared-parts `sharing()` is also
+//! shortcut: memory accounting uses `estimate()` rather than per-worker RSS. Shared-parts `sharing()` is also
 //! not ported yet, so every prepare reads fresh instances (never taking warm or playing ones,
 //! matching C++ `readTaking(root, false, false, 0, shares)`).
 

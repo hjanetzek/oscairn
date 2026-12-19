@@ -5,14 +5,14 @@
 //! held by the steps, so it comes back with its state. Parameter values set through the control interface are steps of
 //! their own.
 //!
-//! shortcut: the model has only the sections the Rust Session has so far (parts, wires, scenes, the untouched list,
-//! controls, pads, the master, physical controls' assignments with the unlinked and momentary ones, poly aftertouch and
-//! `input.controls`, parameter mappings, node roles, the key, nodes, off plugins and off modes). Together (controls,
-//! Sounds) and markEdited (parts from Sounds) join it with their sections.
+//! The model holds parts (including their splits and sends), wires, scenes, the untouched list, controls, pads, the master,
+//! physical controls' assignments with the unlinked and momentary ones, poly aftertouch and `input.controls`, parameter
+//! mappings, node roles, the key, nodes, off plugins and off modes. Together (controls, Sounds) and markEdited (parts from
+//! Sounds) join it with their sections.
 
 use super::assignments::AssignmentOverride;
 use super::controls::{same_macros, Macro};
-use super::{MusicalKey, OffMode, PadMap, Part, Scene, Session, Wire, WireKind, WireOwner};
+use super::{MusicalKey, OffMode, PadMap, Part, Scene, Session, SplitKind, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -449,7 +449,10 @@ impl Session {
                 field(&mut n.name, &f.name, &t.name);
                 field(&mut n.input, &f.input, &t.input);
                 field(&mut n.chain, &f.chain, &t.chain);
+                field(&mut n.splits, &f.splits, &t.splits);
                 field(&mut n.output, &f.output, &t.output);
+                field(&mut n.bus, &f.bus, &t.bus);
+                field(&mut n.sends, &f.sends, &t.sends);
                 field(&mut n.level, &f.level, &t.level);
                 field(&mut n.pan, &f.pan, &t.pan);
                 field(&mut n.mute, &f.mute, &t.mute);
@@ -522,6 +525,25 @@ impl Session {
 
         self.build_parts()?;
         self.sync_wires()?;
+        // A split's nodes follow its kind and lanes.
+        let splits: Vec<_> = self.parts.iter().flat_map(|p| p.splits.iter().cloned()).collect();
+        for split in splits {
+            if split.kind == SplitKind::Ports {
+                continue; // its plugin has no mode
+            }
+            let mode = match split.kind {
+                SplitKind::LeftRight => 0.0,
+                SplitKind::MidSide => 1.0,
+                _ => 2.0,
+            };
+            if split.splitter != 0 && self.graph.contains(split.splitter) {
+                self.apply_parameter(split.splitter, 1, mode)?;
+                self.apply_parameter(split.splitter, 2, split.lanes.len().clamp(2, 4) as f64)?;
+            }
+            if split.joiner != 0 && self.graph.contains(split.joiner) {
+                self.apply_parameter(split.joiner, 1, mode)?;
+            }
+        }
         // A plugin switched on or off or its off mode changed is played, undone or redone too: it fades (issue 477).
         if from.disabled != to.disabled || from.off_modes != to.off_modes {
             self.ramp_gains = true;
@@ -573,12 +595,17 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
             if only(&|r| r.pan = p.pan) {
                 return (format!("{} pan", p.name), key + "pan");
             }
-            // shortcut: no sends or splits yet, so no "sends" or "lanes" step.
+            if only(&|r| r.sends.clone_from(&p.sends)) {
+                return (format!("{} sends", p.name), key + "sends");
+            }
             if only(&|r| r.solo = p.solo) {
                 return plain(format!("{} solo", p.name));
             }
             if only(&|r| r.name.clone_from(&p.name)) {
                 return (format!("Rename {}", p.name), key + "name");
+            }
+            if only(&|r| r.splits.clone_from(&p.splits)) {
+                return (format!("{} lanes", p.name), key + "lanes");
             }
             if only(&|r| r.input = p.input.clone()) {
                 return plain(format!("{} input", p.name));
