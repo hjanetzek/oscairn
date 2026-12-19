@@ -325,6 +325,33 @@ fn now() -> i64 {
     START.get().map_or(0, |s| i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX)) + 1
 }
 
+/// Graph::NoteCost (graph.h): the activity the voice budget keeps for a node.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteCost {
+    pub rest: f64,
+    pub per_note: f64,
+    pub stolen: u64,
+    pub hard_chokes: u64,
+    pub stolen_for_device: u64,
+    pub lane_limit: f64,
+    pub lane_took: f64,
+    pub stolen_for_loss: u64,
+    pub lost_blocks: u64,
+    pub stolen_for_deadline: u64,
+    pub unfit_blocks: u64,
+    pub importance_mismatch: u64,
+    pub held_off: u64,
+}
+impl Default for NoteCost {
+    fn default() -> Self {
+        // graph.h's NoteCost defaults: unmeasured rest and per-note costs are -1.
+        Self {
+            rest: -1.0, per_note: -1.0, stolen: 0, hard_chokes: 0, stolen_for_device: 0,
+            lane_limit: 0.0, lane_took: 0.0, stolen_for_loss: 0, lost_blocks: 0,
+            stolen_for_deadline: 0, unfit_blocks: 0, importance_mismatch: 0, held_off: 0,
+        }
+    }
+}
 impl Graph {
     /// A graph at `rate` with blocks of at most `max_frames`, and its audio thread's half. The audio layout is
     /// AudioLayout's default: no inputs, one stereo main output.
@@ -1022,6 +1049,33 @@ impl Graph {
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
     pub fn sounding(&self, node: u32) -> u32 {
         self.hosts.get(&node).map_or(u32::MAX, |n| n.activity.sounding.load(Relaxed))
+    }
+
+    /// Graph::noteCost: the activity the voice budget keeps for `node`; an unknown node has default costs.
+    pub fn note_cost(&self, node: u32) -> NoteCost {
+        let Some(n) = self.hosts.get(&node) else { return NoteCost::default() };
+        let a = &n.activity;
+        NoteCost {
+            rest: f64::from(a.rest.get()),
+            per_note: f64::from(a.per_note.get()),
+            stolen: a.stolen.load(Relaxed),
+            hard_chokes: a.hard_chokes.load(Relaxed),
+            stolen_for_device: a.stolen_for_device.load(Relaxed),
+            lane_limit: f64::from(a.lane_limit.get()),
+            lane_took: f64::from(a.lane_took.get()),
+            stolen_for_loss: a.faded_for_loss.load(Relaxed),
+            lost_blocks: a.lost.load(Relaxed),
+            stolen_for_deadline: a.faded_for_deadline.load(Relaxed),
+            unfit_blocks: a.unfit.load(Relaxed),
+            importance_mismatch: a.importance_mismatch.load(Relaxed),
+            held_off: a.held_off.load(Relaxed),
+        }
+    }
+
+    /// Graph::takePeaks: each output channel's peak since the last call, reset as it is read.
+    pub fn take_peaks(&self, node: u32) -> [f32; 16] {
+        let Some(n) = self.hosts.get(&node) else { return [0.0; 16] };
+        std::array::from_fn(|c| f32::from_bits(n.peaks[c].swap(0, Relaxed)))
     }
 
     /// Graph::silent: `node` sounds nothing, and has slept or been quiet `quiet_frames`. A node not here is silent (the

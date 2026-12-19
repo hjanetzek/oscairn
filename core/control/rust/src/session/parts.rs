@@ -445,6 +445,12 @@ struct BusEntry {
     faders: Vec<u32>,
 }
 
+/// parts.h's PartMidiOut: the MIDI outputs a part selects and its channel (0 keeps each message's own).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartMidiOut {
+    pub devices: Vec<DeviceRule>,
+    pub channel: u8,
+}
 /// parts.h's Part: an input, the chain of nodes it reaches in order, its splits, and where it plays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
@@ -460,7 +466,30 @@ pub struct Part {
     pub solo: bool,
     pub bus: u32,
     pub sends: Vec<Send>,
+    pub midi_out: PartMidiOut,
     pub key: Option<MusicalKey>, // its own key (RFC 0033); none: the Performance's
+}
+
+/// parts.h's PartMeter: a part's post-fader peaks and the notes it gave up.
+pub struct PartMeter {
+    pub part: u32,
+    pub peak: f64,
+    pub channels: Vec<f64>,
+    pub stolen: u64,
+    pub hard_chokes: u64,
+}
+
+/// parts.h's WireMeter: one audio wire's peaks after its level and pan.
+pub struct WireMeter {
+    pub wire: u32,
+    pub peak: f64,
+    pub channels: Vec<f64>,
+}
+
+/// The C++ max_element peak: empty is zero, and comparisons keep the first value on ties and NaN.
+fn meter_peak(channels: &[f64]) -> f64 {
+    let Some((&first, rest)) = channels.split_first() else { return 0.0 };
+    rest.iter().fold(first, |largest, &value| if largest < value { value } else { largest })
 }
 
 /// checkInput.
@@ -743,6 +772,116 @@ impl Session {
         self.parts.iter().find(|p| p.id == id).ok_or_else(|| "unknown part".to_owned())
     }
 
+    /// Session::meter (parts.cpp:1254-1301): take each source's peaks once, then hold this tick's meters.
+    /// Session::service is the control thread, not the audio thread; like the C++ meter, this tick may allocate.
+    // The 0.99 hold is the C++ tick decay, and 16 is Graph::meterChannels (graph.h).
+    pub(super) fn meter(&mut self) {
+        // std::max returns its first argument unless the second is greater, including for NaN and signed zero.
+        let max = |a: f64, b: f64| if a < b { b } else { a };
+        let mut peaks: BTreeMap<u32, [f32; 16]> = BTreeMap::new();
+        for w in &self.wires {
+            if w.kind == WireKind::Audio && !peaks.contains_key(&w.from) {
+                peaks.insert(w.from, self.graph.take_peaks(w.from));
+            }
+        }
+        let mut wires: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+        let mut parts: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
+        for w in &self.wires {
+            if w.kind != WireKind::Audio {
+                continue;
+            }
+            let Some(channels) = channels_of(&self.graph, w.from, w.from_port, false) else { continue };
+            let mut bars: Vec<f64> = vec![0.0; channels.min(16) as usize];
+            let mut offset = 0u32;
+            if w.from != GRAPH_INPUT && w.from != GRAPH_OUTPUT {
+                if let Some(n) = self.graph.node(w.from) {
+                    n.host.ports(false, |ports| {
+                        for p in ports {
+                            if p.id == w.from_port { break; }
+                            offset += p.channels;
+                        }
+                    });
+                }
+            }
+            let source = peaks.get(&w.from).copied().unwrap_or([0.0; 16]);
+            if !w.mute {
+                if let Some(compiled) = pairs(&self.graph, w, w.level) {
+                    for (from, _, gain) in compiled {
+                        let channel = offset + from;
+                        if (from as usize) < bars.len() && channel < 16 {
+                            bars[from as usize] = max(bars[from as usize], f64::from(source[channel as usize]) * gain);
+                        }
+                    }
+                }
+            }
+            if w.fader && w.owner == WireOwner::Part && w.via.is_empty() {
+                let part = parts.entry(w.part).or_default();
+                if part.len() < bars.len() { part.resize(bars.len(), 0.0); }
+                for (c, value) in bars.iter().enumerate() { part[c] = max(part[c], *value); }
+            }
+            if w.owner == WireOwner::Part && w.enabled {
+                for v in &w.via {
+                    let bus = parts.entry(v.bus).or_default();
+                    if bus.len() < bars.len() { bus.resize(bars.len(), 0.0); }
+                    if v.mute { continue; }
+                    let mut at = w.clone();
+                    at.pan = v.pan;
+                    if let Some(compiled) = pairs(&self.graph, &at, v.level) {
+                        for (from, _, gain) in compiled {
+                            let channel = offset + from;
+                            if (from as usize) < bus.len() && channel < 16 {
+                                bus[from as usize] = max(bus[from as usize], f64::from(source[channel as usize]) * gain);
+                            }
+                        }
+                    }
+                }
+            }
+            wires.insert(w.id, bars);
+        }
+        for p in &self.parts { parts.entry(p.id).or_default(); }
+        for (id, bars) in &mut parts {
+            if let Some(old) = self.meters.get(id) {
+                for c in 0..bars.len().min(old.len()) { bars[c] = max(bars[c], old[c] * 0.99); }
+            }
+        }
+        for (id, bars) in &mut wires {
+            if let Some(old) = self.wire_meters.get(id) {
+                for c in 0..bars.len().min(old.len()) { bars[c] = max(bars[c], old[c] * 0.99); }
+            }
+        }
+        self.meters = parts;
+        self.wire_meters = wires;
+    }
+
+    /// Session::partMeters: the held part peaks, with the note costs of all the part's plugins.
+    pub fn part_meters(&self) -> Vec<PartMeter> {
+        let mut out = Vec::new();
+        for (&part, channels) in &self.meters {
+            let peak = meter_peak(channels);
+            let (mut stolen, mut hard_chokes) = (0, 0);
+            if let Ok(p) = self.find_part(part) {
+                if let Ok(nodes) = self.nodes_of(p.id) {
+                    for node in nodes {
+                        let cost = self.graph.note_cost(node);
+                        stolen += cost.stolen + cost.stolen_for_device;
+                        hard_chokes += cost.hard_chokes;
+                    }
+                }
+            }
+            out.push(PartMeter { part, peak, channels: channels.clone(), stolen, hard_chokes });
+        }
+        out
+    }
+
+    /// Session::wireMeters: the held audio-wire peaks.
+    pub fn wire_meters(&self) -> Vec<WireMeter> {
+        self.wire_meters.iter().map(|(&wire, channels)| WireMeter {
+            wire,
+            peak: meter_peak(channels),
+            channels: channels.clone(),
+        }).collect()
+    }
+
     fn live_fader(&self, id: u32) -> bool {
         self.fader_slots.contains_key(&id)
     }
@@ -854,6 +993,24 @@ impl Session {
         })
     }
 
+    /// Session::setPartMidiOut: the part's MIDI output selector and channel.
+    pub fn set_part_midi_out(&mut self, id: u32, midi_out: PartMidiOut) -> Result<(), String> {
+        self.find_part(id)?;
+        // parts.cpp:1128-1130: at most 16 valid device rules; channel 0 keeps each message's own, 1 to 16 selects one.
+        if midi_out.devices.len() > 16 || midi_out.devices.iter().any(|r| !r.valid()) {
+            return Err("invalid or too many device rules".into());
+        }
+        if midi_out.channel > 16 {
+            return Err("a MIDI channel is 1 to 16, or 0 to keep each message's own".into());
+        }
+        self.edit_wires(|s| {
+            if let Some(p) = s.parts.iter_mut().find(|p| p.id == id) {
+                p.midi_out = midi_out;
+            }
+            Ok(())
+        })
+    }
+
     /// The Performance's key (RFC 0033).
     pub fn key(&self) -> MusicalKey {
         self.key
@@ -919,6 +1076,7 @@ impl Session {
             solo: false,
             bus: 0,
             sends: Vec::new(),
+            midi_out: PartMidiOut::default(),
             key: None,
         };
         if channels_of(&self.graph, GRAPH_OUTPUT, part.output, true).is_none() {
@@ -1978,8 +2136,8 @@ impl Session {
             // A part's send at level 0 carries nothing: it is left out.
             let unsent_send = own && w.send != 0 && w.level == 0.0;
             let silent = structural || unsent_send || if live_wire { w.fixed_mute } else { w.mute };
-            let compiled = pairs(&self.graph, w);
-            let unpanned = if pan_slots.is_some() { pairs(&self.graph, &Wire { pan: 0.0, ..w.clone() }) } else { compiled.clone() };
+            let compiled = pairs(&self.graph, w, 1.0);
+            let unpanned = if pan_slots.is_some() { pairs(&self.graph, &Wire { pan: 0.0, ..w.clone() }, 1.0) } else { compiled.clone() };
             w.connected = compiled.is_some();
             let (Some(compiled), Some(unpanned)) = (compiled, unpanned) else { continue };
             if silent {
@@ -2139,6 +2297,22 @@ mod tests {
         assert_eq!(resolve_devices(&[rule(USB_NAMED, EQUALS, "keystep")], &endpoints), 1 << 3);
         assert_eq!(resolve_devices(&[DeviceRule { port: 1, ..rule(PORT, CONTAINS, "") }, rule(EXTERNAL, CONTAINS, "")], &endpoints), 1 << 3 | 1 << 5);
         assert_eq!(resolve_devices(&[rule(NETWORK, CONTAINS, "")], &endpoints), 0);
+    }
+
+    #[test]
+    fn midi_out_checks_match_parts_cpp() {
+        let mut session = Session::new(48000.0, 512).unwrap();
+        let id = session.add_part("MIDI", PartInput::default(), None).unwrap();
+        let invalid = PartMidiOut { devices: vec![rule(ALL, REGEX, "(")], channel: 0 };
+        assert_eq!(session.set_part_midi_out(id, invalid).unwrap_err(), "invalid or too many device rules");
+        let too_many = PartMidiOut { devices: vec![rule(ALL, CONTAINS, ""); 17], channel: 0 };
+        assert_eq!(session.set_part_midi_out(id, too_many).unwrap_err(), "invalid or too many device rules");
+        let bad_channel = PartMidiOut { devices: Vec::new(), channel: 17 };
+        assert_eq!(session.set_part_midi_out(id, bad_channel).unwrap_err(), "a MIDI channel is 1 to 16, or 0 to keep each message's own");
+        let good = PartMidiOut { devices: vec![rule(USB_NAMED, REGEX, "^Key")], channel: 16 };
+        session.set_part_midi_out(id, good.clone()).unwrap();
+        assert_eq!(session.find_part(id).unwrap().midi_out, good);
+        assert_eq!(session.set_part_midi_out(99, PartMidiOut::default()).unwrap_err(), "unknown part");
     }
 
     #[test]

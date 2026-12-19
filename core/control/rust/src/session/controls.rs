@@ -6,11 +6,10 @@
 //! may drive a control: the tree under it is flattened into the graph, so the lane's events reach every parameter at
 //! their sample.
 //!
-//! shortcut: no sends yet, so a send target is refused (no such send) and nothing drops them (dropSendTargets); no
-//! splits, so a part's plugins are its chain (nodesOf). noteBases and settleLanes come with the Performance section that
-//! loads controls.
+//! shortcut: no sends yet, so a send target is refused (no such send) and nothing drops them (dropSendTargets).
+//! noteBases and settleLanes come with the Performance section that loads controls.
 
-use super::Session;
+use super::{Session, SPLIT_MARK};
 use clap_sys::ext::params::{CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_READONLY, CLAP_PARAM_IS_STEPPED};
 use oscairn_engine_core::graph::{ControlCurve, ControlTarget, ControlTargets, Graph, Host, GRAPH_INPUT, GRAPH_OUTPUT};
 use std::collections::{BTreeMap, BTreeSet};
@@ -502,10 +501,20 @@ impl Session {
     fn find_macro_mut(&mut self, id: u32) -> Result<&mut Macro, String> {
         self.controls.list.iter_mut().find(|m| m.id == id).ok_or_else(|| "unknown control".to_owned())
     }
-    /// Session::nodesOf: a part's plugins.
+    /// Session::nodesOf: a part's plugins, including the split and join nodes and every lane.
     pub(super) fn nodes_of(&self, part: u32) -> Result<BTreeSet<u32>, String> {
-        let mut out: BTreeSet<u32> = self.find_part(part)?.chain.iter().copied().collect();
-        out.remove(&0);
+        let p = self.find_part(part)?;
+        let mut out = BTreeSet::new();
+        let mut add = |chain: &[u32]| {
+            for &entry in chain {
+                if entry & SPLIT_MARK == 0 && entry != 0 { out.insert(entry); }
+            }
+        };
+        add(&p.chain);
+        for split in &p.splits {
+            add(&[split.splitter, split.joiner]);
+            for lane in &split.lanes { add(&lane.chain); }
+        }
         Ok(out)
     }
 

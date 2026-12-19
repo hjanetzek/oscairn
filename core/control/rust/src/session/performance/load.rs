@@ -1397,6 +1397,7 @@ impl Session {
                 mute,
                 solo,
                 sends,
+                midi_out: Default::default(),
                 key,
             });
             next_part = next_part.max(id + 1);

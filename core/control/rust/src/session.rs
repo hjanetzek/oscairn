@@ -72,7 +72,7 @@ pub use packages_install::{
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
 pub use parts::{
-    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, Send,
+    functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, Send,
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
@@ -438,6 +438,9 @@ pub struct Session {
     next_wire: u32,
     parts: Vec<Part>,
     next_part: u32,
+    // Session::meters_ and wireMeters_: the last control tick's held peaks, by part and wire.
+    meters: BTreeMap<u32, Vec<f64>>,
+    wire_meters: BTreeMap<u32, Vec<f64>>,
     // Live gain slots: each part's fader, its pan's left and right, and those given since they were last written.
     fader_slots: BTreeMap<u32, u8>,
     pan_slots: BTreeMap<u32, [u8; 2]>,
@@ -583,8 +586,8 @@ fn main_port(graph: &Graph, node: u32, input: bool) -> Result<u32, String> {
     }
     graph.node(node).and_then(|n| graph::main_ports(&n.host, input)).ok_or_else(|| "no main audio port".to_owned())
 }
-/// An audio wire's channel pairs and gains (parts.cpp's pairs), or none when the ports do not fit.
-fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
+/// An audio wire's channel pairs and gains at `gain` (parts.cpp's pairs), or none when the ports do not fit.
+fn pairs(graph: &Graph, w: &Wire, gain: f64) -> Option<Vec<(u32, u32, f64)>> {
     let (n, m) = (channels_of(graph, w.from, w.from_port, false)?, channels_of(graph, w.to, w.to_port, true)?);
     let mut result = if !w.channels.is_empty() {
         let mut list = Vec::with_capacity(w.channels.len());
@@ -592,15 +595,15 @@ fn pairs(graph: &Graph, w: &Wire) -> Option<Vec<(u32, u32, f64)>> {
             if a >= n || b >= m {
                 return None;
             }
-            list.push((a, b, 1.0));
+            list.push((a, b, gain));
         }
         list
     } else if n == m {
-        (0..n).map(|c| (c, c, 1.0)).collect()
+        (0..n).map(|c| (c, c, gain)).collect()
     } else if n == 1 && m == 2 {
-        vec![(0, 0, 1.0), (0, 1, 1.0)]
+        vec![(0, 0, gain), (0, 1, gain)]
     } else if n == 2 && m == 1 {
-        vec![(0, 0, std::f64::consts::FRAC_1_SQRT_2), (1, 0, std::f64::consts::FRAC_1_SQRT_2)]
+        vec![(0, 0, gain * std::f64::consts::FRAC_1_SQRT_2), (1, 0, gain * std::f64::consts::FRAC_1_SQRT_2)]
     } else {
         return None;
     };
@@ -675,6 +678,8 @@ impl Session {
             next_wire: 1,
             parts: Vec::new(),
             next_part: 1,
+            meters: BTreeMap::new(),
+            wire_meters: BTreeMap::new(),
             fader_slots: BTreeMap::new(),
             pan_slots: BTreeMap::new(),
             fresh_slots: BTreeSet::new(),
@@ -898,7 +903,7 @@ impl Session {
             WireKind::Notes if !takes_notes(&self.graph, wire.to) => return Err("the destination has no note inputs".into()),
             WireKind::Notes => {}
             WireKind::Audio => {
-                if pairs(&self.graph, &wire).is_none() {
+                if pairs(&self.graph, &wire, 1.0).is_none() {
                     let known =
                         channels_of(&self.graph, wire.from, wire.from_port, false).is_some() && channels_of(&self.graph, wire.to, wire.to_port, true).is_some();
                     return Err(if known { "these ports' channels need an explicit channel choice" } else { "no such audio port" }.into());
@@ -943,7 +948,7 @@ impl Session {
             if w.kind != WireKind::Audio || (w.from, w.from_port) != (c.from.0, c.from.1) || (w.to, w.to_port) != (c.to.0, c.to.1) {
                 continue;
             }
-            let explicit = if w.channels.is_empty() { pairs(&self.graph, w).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
+            let explicit = if w.channels.is_empty() { pairs(&self.graph, w, 1.0).map(|l| l.iter().map(|p| (p.0, p.1)).collect()) } else { None };
             if let Some(w) = self.wires.get_mut(i) {
                 if let Some(list) = explicit {
                     w.channels = list;
@@ -964,7 +969,7 @@ impl Session {
         }
         let channels = (0..c.channels).map(|i| (c.from.2.wrapping_add(i), c.to.2.wrapping_add(i))).collect();
         let mut w = Wire { from: c.from.0, to: c.to.0, from_port: c.from.1, to_port: c.to.1, channels, level: c.gain, ..Wire::default() };
-        if pairs(&self.graph, &w).is_none() {
+        if pairs(&self.graph, &w, 1.0).is_none() {
             return Err("no such audio port or channel range".into());
         }
         self.edit_wires(|s| {
@@ -1211,8 +1216,7 @@ impl Session {
     /// their parameters published, and the values waiting sent.
     /// A scene that fails to apply ends the tick there, as the C++ throws out of service(); the engine's loop says so
     /// once and goes on (AudioEngine::contained), and the next tick starts again.
-    // shortcut: no controllers, recorder, residents, fades, retiring sounds, meters, measurements or worker failures
-    // yet; each comes with its section.
+    // Controllers, residents, fades, retiring sounds, measurements and worker failures come with their sections.
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
@@ -1278,6 +1282,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        self.meter();
         self.measure();
         Ok(())
     }
