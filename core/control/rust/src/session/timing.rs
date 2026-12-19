@@ -3,6 +3,7 @@
 //! The audio thread is the only writer; control-thread reads and resets use atomics.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const WARMUP_BLOCKS: u32 = 512; // timing.h:55-57
@@ -46,14 +47,14 @@ pub struct Instance {
     pub worker: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CallbackMax {
     pub read: f64,
     pub publish: f64,
     pub after: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Open {
     pub name: String,
     pub reused: u64,
@@ -210,6 +211,9 @@ pub struct TimingShared {
     pub lateness: BlockTiming,
     last_start: AtomicI64,
     audio_started: AtomicBool,
+    open_phase: AtomicU32,
+    phase_max_ns: [AtomicI64; 3],
+    after_blocks: AtomicU32,
 }
 
 impl Default for TimingShared {
@@ -219,7 +223,21 @@ impl Default for TimingShared {
             lateness: BlockTiming::default(),
             last_start: AtomicI64::new(0),
             audio_started: AtomicBool::new(false),
+            open_phase: AtomicU32::new(0),
+            phase_max_ns: std::array::from_fn(|_| AtomicI64::new(0)),
+            after_blocks: AtomicU32::new(0),
         }
+    }
+}
+
+/// A load's callback-phase guard (session.cpp:682-695): a failed read stops at phase 1.
+pub struct OpenPhase {
+    shared: Arc<TimingShared>,
+}
+
+impl Drop for OpenPhase {
+    fn drop(&mut self) {
+        let _ = self.shared.open_phase.compare_exchange(1, 0, AcqRel, Relaxed);
     }
 }
 
@@ -230,8 +248,50 @@ impl TimingShared {
         self.lateness.warm_up();
     }
 
+    /// Session::openPerformance's phase 1, resetting the three maxima (performance.cpp:1133-1138).
+    pub fn begin_open(self: &Arc<Self>) -> OpenPhase {
+        self.open_phase.store(1, Release);
+        for most in &self.phase_max_ns {
+            most.store(0, Relaxed);
+        }
+        self.after_blocks.store(0, Relaxed);
+        OpenPhase { shared: self.clone() }
+    }
+
+    pub fn open_publishing(&self) {
+        self.open_phase.store(2, Release);
+    }
+
+    pub fn open_published(&self) {
+        self.open_phase.store(3, Release);
+    }
+
+    /// session.cpp:677-678: the last load's longest callback in each phase, in microseconds.
+    pub fn open_callback_max(&self) -> CallbackMax {
+        CallbackMax {
+            read: self.phase_max_ns[0].load(Relaxed) as f64 / 1e3,
+            publish: self.phase_max_ns[1].load(Relaxed) as f64 / 1e3,
+            after: self.phase_max_ns[2].load(Relaxed) as f64 / 1e3,
+        }
+    }
+
     pub fn block_times(&self, start: i64, end: i64, period: i64) {
-        self.callback.record(end - start, start, 0);
+        let ns = end - start;
+        self.callback.record(ns, start, 0);
+        let phase = self.open_phase.load(Acquire);
+        if (1..=3).contains(&phase) {
+            let most = &self.phase_max_ns[(phase - 1) as usize];
+            if ns > most.load(Relaxed) {
+                most.store(ns, Relaxed);
+            }
+            if phase == 3 {
+                if self.after_blocks.fetch_add(1, Relaxed) + 1 >= WARMUP_BLOCKS {
+                    let _ = self.open_phase.compare_exchange(3, 0, AcqRel, Relaxed);
+                }
+            } else {
+                self.after_blocks.store(0, Relaxed);
+            }
+        }
         if self.audio_started.swap(false, Acquire) {
             self.last_start.store(0, Relaxed);
         }
@@ -277,5 +337,24 @@ mod tests {
         assert_eq!(timing.read().startup.count(), 0);
         timing.record(50_000, 2_000, 0);
         assert_eq!(timing.read().startup.count(), 1);
+    }
+
+    #[test]
+    fn open_phase_tracks_callback_maxima() {
+        let shared = Arc::new(TimingShared::default());
+        {
+            let _phase = shared.begin_open();
+            shared.block_times(0, 100, 10);
+            shared.open_publishing();
+            shared.block_times(100, 220, 10);
+            shared.open_published();
+            shared.block_times(220, 320, 10);
+        }
+        let max = shared.open_callback_max();
+        assert_eq!((max.read, max.publish, max.after), (100.0 / 1e3, 120.0 / 1e3, 100.0 / 1e3));
+        for i in 0..WARMUP_BLOCKS {
+            shared.block_times(320 + i as i64 * 100, 420 + i as i64 * 100, 100);
+        }
+        assert_eq!(shared.open_phase.load(Relaxed), 0, "the after phase ends after the C++ warm-up window");
     }
 }

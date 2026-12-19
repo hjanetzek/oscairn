@@ -763,7 +763,8 @@ impl Session {
     }
     pub(crate) fn engine_timing(&self, reset: bool) -> timing::TimingReport {
         let (callback, lateness) = self.shared.timing.read(reset);
-        let mut report = timing::TimingReport { callback, lateness, ..Default::default() };
+        let mut report = timing::TimingReport { callback, lateness, open: self.performance.last_open.clone(), ..Default::default() };
+        report.open.callback_max = self.shared.timing.open_callback_max();
         let mut seen = BTreeMap::<usize, usize>::new();
         let mut playing = self.performance.leaving.clone();
         playing.extend(self.nodes.keys().copied());
