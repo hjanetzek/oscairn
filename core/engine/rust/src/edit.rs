@@ -477,7 +477,7 @@ pub(crate) unsafe extern "C" fn committed(routes: *mut Routes) {
     // SAFETY: graph_edit.h's contract.
     unsafe { (*routes).last = (*routes).routes.clone() };
 }
-unsafe extern "C" fn share(routes: *mut Routes, facts: *const Facts, id: u32) {
+pub(crate) unsafe extern "C" fn share(routes: *mut Routes, facts: *const Facts, id: u32) {
     // SAFETY: graph_edit.h's contract.
     unsafe {
         let ports = (*facts).ports(id, true);

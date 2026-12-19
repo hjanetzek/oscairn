@@ -772,3 +772,151 @@ mod windows {
         format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
     }
 }
+
+/// The operating system's memory-pressure notification, armed on the control thread.
+/// Linux uses PSI; macOS uses a dispatch source whose callback only increments an atomic count.
+pub struct MemoryPressure {
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::OwnedFd,
+    #[cfg(target_os = "macos")]
+    source: usize,
+}
+
+impl MemoryPressure {
+    /// `Session::armPressure`: `None` means no trigger is armed.
+    pub fn arm(on: bool) -> Option<Self> {
+        if !on {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            let root = std::env::var_os("OSCAIRN_CGROUP").filter(|v| !v.is_empty());
+            let file = root.map_or_else(|| std::path::PathBuf::from("/proc/pressure/memory"), |r| std::path::PathBuf::from(r).join("memory.pressure"));
+            let path = std::ffi::CString::new(file.as_os_str().as_bytes()).ok()?;
+            // budget.cpp:497: the two PSI trigger windows, including their terminating NUL.
+            for trigger in [&b"some 100000 1000000\0"[..], &b"some 150000 2000000\0"[..]] {
+                // SAFETY: `path` is NUL-terminated and the flags are those of budget.cpp:499.
+                let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                if fd < 0 {
+                    break;
+                }
+                // SAFETY: `fd` is a new descriptor owned by this value.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                // SAFETY: `trigger` is a live byte string of the length passed.
+                let written = unsafe { libc::write(owned.as_raw_fd(), trigger.as_ptr().cast(), trigger.len()) };
+                if written > 0 {
+                    return Some(Self { fd: owned });
+                }
+            }
+            #[allow(clippy::needless_return)] // one of the cfg branches; others follow
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::AtomicU32;
+            let count = Box::new(AtomicU32::new(0));
+            let count_ptr = Box::into_raw(count);
+            // libdispatch's source.h: warning | critical; qos.h: QOS_CLASS_UTILITY (0x11).
+            let source = unsafe {
+                dispatch_source_create(
+                    &_dispatch_source_type_memorypressure as *const u8 as *const std::ffi::c_void,
+                    0,
+                    0x02 | 0x04,
+                    dispatch_get_global_queue(0x11, 0),
+                )
+            };
+            if source.is_null() {
+                // SAFETY: creation failed, so the cancellation handler will not run.
+                drop(unsafe { Box::from_raw(count_ptr) });
+                return None;
+            }
+            unsafe {
+                dispatch_set_context(source, count_ptr.cast());
+                dispatch_source_set_event_handler_f(source, pressure_event);
+                dispatch_source_set_cancel_handler_f(source, pressure_cancel);
+                dispatch_resume(source);
+            }
+            Some(Self { source: source as usize })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    /// The number of pressure reports to apply at the next control tick.
+    pub fn poll(&self) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut p = PollFd::new(self.fd.as_raw_fd(), libc::POLLPRI);
+            #[allow(clippy::needless_return)] // one of the cfg branches; others follow
+            return match poll(std::slice::from_mut(&mut p), 0) {
+                Ok(n) if n > 0 && p.revents & libc::POLLPRI != 0 => 1,
+                _ => 0,
+            };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let count = unsafe { dispatch_get_context(self.source as *mut std::ffi::c_void) }.cast::<std::sync::atomic::AtomicU32>();
+            if count.is_null() {
+                return 0;
+            }
+            // SAFETY: the dispatch context owns this count until its cancellation handler.
+            #[allow(clippy::needless_return)] // one of three cfg branches; the others follow it
+            return unsafe { (*count).swap(0, Relaxed) };
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            0
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn pressure_event(count: *mut std::ffi::c_void) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: the dispatch context is a live AtomicU32 until pressure_cancel.
+    unsafe { &*count.cast::<std::sync::atomic::AtomicU32>() }.fetch_add(1, Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn pressure_cancel(count: *mut std::ffi::c_void) {
+    if !count.is_null() {
+        // SAFETY: the count was made by Box::into_raw in arm and freed once here.
+        drop(unsafe { Box::from_raw(count.cast::<std::sync::atomic::AtomicU32>()) });
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MemoryPressure {
+    fn drop(&mut self) {
+        // SAFETY: this is the source created in arm; cancellation frees its count.
+        unsafe {
+            dispatch_source_cancel(self.source as *mut std::ffi::c_void);
+            dispatch_release(self.source as *mut std::ffi::c_void);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    static _dispatch_source_type_memorypressure: u8;
+    fn dispatch_source_create(
+        kind: *const std::ffi::c_void,
+        handle: usize,
+        mask: usize,
+        queue: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn dispatch_get_global_queue(identifier: usize, flags: usize) -> *mut std::ffi::c_void;
+    fn dispatch_set_context(object: *mut std::ffi::c_void, context: *mut std::ffi::c_void);
+    fn dispatch_get_context(object: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn dispatch_source_set_event_handler_f(source: *mut std::ffi::c_void, handler: unsafe extern "C" fn(*mut std::ffi::c_void));
+    fn dispatch_source_set_cancel_handler_f(source: *mut std::ffi::c_void, handler: unsafe extern "C" fn(*mut std::ffi::c_void));
+    fn dispatch_resume(source: *mut std::ffi::c_void);
+    fn dispatch_source_cancel(source: *mut std::ffi::c_void);
+    fn dispatch_release(source: *mut std::ffi::c_void);
+}

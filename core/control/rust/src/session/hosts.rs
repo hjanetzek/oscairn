@@ -158,6 +158,7 @@ impl Session {
         if rate == self.rate {
             return Ok(());
         }
+        let _hold = super::PauseHold::new(self.shared.clone());
         // Loaded at the old rate and not playing: let go, loaded again when asked for.
         self.performance.prepared = None;
         self.performance.prepared_opportunistic = false;

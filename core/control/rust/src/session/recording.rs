@@ -382,6 +382,11 @@ impl Session {
                         } else {
                             None
                         };
+                        let send = if live && w.send != 0 && w.faders.len() + 2 <= slots.len() && self.live_send(part.id, w.send) {
+                            self.send_slots.get(&(part.id, w.send)).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
                         let silent = (if live { w.fixed_mute } else { w.mute })
                             || (soloed.contains(&(w.to, w.to_port)) && !w.solo)
                             || !w.enabled
@@ -392,13 +397,20 @@ impl Session {
                         }
                         let Some((at, _, _)) = self.port_offset(w.from, w.from_port, false) else { continue };
                         let centered = if pan.is_some() { Wire { pan: 0.0, ..w.clone() } } else { w.clone() };
-                        let Some(compiled) = pairs(&self.graph, &centered) else { continue };
-                        let scale = if live { if w.send != 0 { w.unsent } else { w.fixed } } else { w.level };
+                        let Some(compiled) = pairs(&self.graph, &centered, 1.0) else { continue };
+                        let scale = if live { if send != 0 { w.unsent } else { w.fixed } } else { w.level };
                         for (from_ch, to_ch, gain) in compiled {
                             let mut s = slots;
+                            let mut next = w.faders.len();
                             if let Some([left, right]) = pan {
-                                if let Some(dst) = s.get_mut(w.faders.len()) {
+                                if let Some(dst) = s.get_mut(next) {
                                     *dst = if to_ch != 0 { right } else { left };
+                                }
+                                next += 1;
+                            }
+                            if send != 0 {
+                                if let Some(dst) = s.get_mut(next) {
+                                    *dst = send;
                                 }
                             }
                             let entry = gains.entry((w.from, at.saturating_add(from_ch), to_ch, s)).or_insert(0.0);
@@ -778,5 +790,105 @@ impl Session {
         let recordings = home.join("recordings");
         let at = if recordings.exists() { recordings } else { home };
         crate::sys::disk_space(&at).map_err(|e| format!("the recordings drive could not be read: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{InputKind, PartInput};
+    use oscairn_clap_host::{Descriptor, Instance, Parameter, Port, StandInPlugin};
+    use oscairn_engine_core::graph::Host;
+    use std::ffi::CString;
+    use std::sync::Arc;
+
+    fn add_stand_in(session: &mut Session) -> Result<u32, String> {
+        let parameter = Parameter {
+            id: 0,
+            name: CString::default(),
+            module: CString::default(),
+            minimum: -1.0,
+            maximum: 1.0,
+            default_value: 0.0,
+            flags: 0,
+            widget: 0,
+            priority: 0,
+            range_high: u32::MAX,
+            group: 0,
+            role: 0,
+            view: 0,
+            field: 0,
+            index: 0,
+            algorithms: Vec::new(),
+            seconds: Vec::new(),
+        };
+        let host = Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: vec![Port { id: 0, name: CString::default(), channels: 2, flags: 0 }],
+            note_inputs: 0,
+            note_outputs: 0,
+            parameters: vec![parameter],
+            reason: "test stand-in".into(),
+        }));
+        let node = session.graph.add_host(Arc::new(host))?;
+        session.nodes.insert(node, format!("stand-in-{node}"));
+        Ok(node)
+    }
+
+    fn part_tap(session: &mut Session, part: u32) -> Result<Taps, String> {
+        let tap = RecordTap { kind: TapKind::Part, part, pre_fader: false, ..RecordTap::default() };
+        session.compile_taps(&[tap], true).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn live_part_send_tap_uses_slot_and_fixed_gain() -> Result<(), String> {
+        let mut session = Session::new(48_000.0, 64)?;
+        let source_node = add_stand_in(&mut session)?;
+        let source = session.add_part("source", PartInput::default(), None)?;
+        let bus = session.add_part("bus", PartInput { kind: InputKind::Bus, ..PartInput::default() }, None)?;
+        session.insert_into_part(source, 0, source_node, Default::default())?;
+        session.set_send(source, bus, Some(0.5))?;
+        session.commit()?;
+        // compile_taps' post-fader input is the send wire itself.
+        for w in &mut session.wires {
+            if w.owner == WireOwner::Part && w.part == source && w.send == bus {
+                w.fader = true;
+            }
+        }
+        let (unsent, fixed, send_slot, source_fader, bus_fader) = {
+            let wire = session
+                .wires
+                .iter()
+                .find(|w| w.owner == WireOwner::Part && w.part == source && w.send == bus)
+                .ok_or("no send wire")?;
+            (
+                wire.unsent as f32,
+                wire.fixed as f32,
+                *session.send_slots.get(&(source, bus)).ok_or("no send slot")?,
+                *session.fader_slots.get(&source).ok_or("no source fader slot")?,
+                *session.fader_slots.get(&bus).ok_or("no bus fader slot")?,
+            )
+        };
+        assert_ne!(unsent, fixed, "the test needs distinct send gains");
+        let taps = part_tap(&mut session, source)?;
+        let live = taps
+            .audio
+            .iter()
+            .flat_map(|a| a.sources.iter())
+            .find(|s| s.live.contains(&send_slot))
+            .ok_or("the send slot is missing from the tap")?;
+        assert_eq!(live.gain, unsent);
+
+        session.static_sends.insert((source, bus));
+        let taps = part_tap(&mut session, source)?;
+        let baked = taps
+            .audio
+            .iter()
+            .flat_map(|a| a.sources.iter())
+            .find(|s| s.live[0] == source_fader && s.live[1] == bus_fader && s.live[2] == 0 && s.gain == fixed)
+            .ok_or("the baked send did not use its fixed gain")?;
+        assert_eq!(baked.gain, fixed);
+        Ok(())
     }
 }
