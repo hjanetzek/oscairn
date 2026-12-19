@@ -60,3 +60,4 @@ tests it, with a note on what remains of a step that is partly done. The
 | [0049](0049-control-layer-in-rust.md) | The control layer in Rust (#23 stage 4, with stage 3) | accepted 2026-12-06; not built (steps start now) |
 | [0050](0050-packages-with-multiple-part-types.md) | Repository packages with multiple part types | accepted 2026-12-06; built as RFC 0049 step 2 |
 | [0051](0051-layout-widgets-and-tabs.md) | Custom widgets in layout files, and tabs the host places | proposed |
+| [0052](0052-models-as-library-items.md) | Models as library items: plugins list models by type | proposed; not built |
