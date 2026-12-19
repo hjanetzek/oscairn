@@ -637,7 +637,7 @@ impl Session {
         std::fs::create_dir(&nodes_folder).map_err(|e| fs_error("create_directory", &e, &[&nodes_folder]).message)?;
         let mut keys: BTreeMap<u32, String> = BTreeMap::from([(GRAPH_INPUT, "input".to_owned()), (GRAPH_OUTPUT, "output".to_owned())]);
         let leaving = &self.performance.leaving; // ringing out of the last Performance: not this one's
-        let inside = sound.map(|part| super::controls::part_nodes(part)).unwrap_or_default();
+        let inside = sound.map(super::controls::part_nodes).unwrap_or_default();
         let ids: Vec<u32> = self.graph.nodes().map(|(id, _)| id).filter(|id| !leaving.contains(id) && sound.is_none_or(|_| inside.contains(id))).collect();
         for (i, &id) in ids.iter().enumerate() {
             keys.insert(id, format!("node-{}", i + 1));
@@ -700,7 +700,7 @@ impl Session {
         }
         let mut wires = Vec::new();
         for w in &self.wires {
-            if let Some(_) = sound {
+            if sound.is_some() {
                 let from = inside.contains(&w.from);
                 let to = inside.contains(&w.to);
                 if !from && !to {
