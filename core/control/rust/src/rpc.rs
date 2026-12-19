@@ -671,6 +671,21 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             session.set_wire_enabled(wire, boolean(p.member("enabled"))?).map_err(|e| Failure::new(-32003, &e))?;
             Ok(r#"{"accepted":true}"#.to_owned())
         }
+        "parts.meters" | "wires.meters" => {
+            fields(p, &[])?;
+            let meters = if method == "parts.meters" {
+                session.part_meters().into_iter().map(|m| {
+                    let channels = m.channels.iter().map(|v| encode(*v)).collect::<Vec<_>>().join(",");
+                    format!(r#"{{"part":{},"peak":{},"channels":[{}],"stolen":{},"hardChokes":{}}}"#, m.part, encode(m.peak), channels, m.stolen, m.hard_chokes)
+                }).collect::<Vec<_>>()
+            } else {
+                session.wire_meters().into_iter().map(|m| {
+                    let channels = m.channels.iter().map(|v| encode(*v)).collect::<Vec<_>>().join(",");
+                    format!(r#"{{"wire":{},"peak":{},"channels":[{}]}}"#, m.wire, encode(m.peak), channels)
+                }).collect::<Vec<_>>()
+            };
+            Ok(format!(r#"{{"meters":{}}}"#, join(&meters)))
+        }
         "parts.add" | "parts.remove" | "parts.insert" | "parts.removeNode" | "parts.move" | "parts.addSplit" | "parts.removeSplit" | "parts.output" | "parts.send" => {
             parts_edit(session, method, p)
         }

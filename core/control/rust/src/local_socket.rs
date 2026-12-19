@@ -27,7 +27,7 @@ pub const MAX_REQUESTS_PER_APP: usize = 16; // an app's apps.request waiting for
 pub const MAX_QUEUED_BYTES: usize = local::MAX_QUEUED_BYTES;
 pub const MAX_REQUESTS_PER_TICK: usize = 16; // per client
 
-const TAKEOVER: Duration = Duration::from_millis(25);
+const TAKEOVER: Duration = Duration::from_millis(25); // local_socket.cpp:83
 const HEARTBEAT_INTERVAL_NS: u64 = 1_000_000_000;
 const APP_GRACE_NS: u64 = 3_000_000_000;
 #[cfg(unix)]
@@ -36,8 +36,56 @@ const SAVE_WAIT: Duration = Duration::from_millis(2000);
 const CLOSE_WAIT: Duration = Duration::from_millis(3000);
 const KILL_WAIT: Duration = Duration::from_millis(2000);
 
+// RFC 0022 step 4, ported from local_socket.cpp:91-95.
+const APP_RATE: f64 = 500.0;
+const APP_BURST: f64 = 500.0;
+const COSTLY_RATE: f64 = 4.0;
+const COSTLY_BURST: f64 = 16.0;
+const APP_FLOOD_NS: u64 = 3_000_000_000;
+const APP_FLOOD_GAP_NS: u64 = 1_000_000_000;
+
 const CONTROL_FREE: &[&str] = &["session.hello", "apps.connect", "apps.request", "apps.answer", "apps.pong"];
 const DURING_LOAD: &[&str] = &["session.status", "parts.meters", "wires.meters", "notes.send", "notes.panic", "subscribe", "unsubscribe"];
+// local_socket.cpp:99-116: every method not listed here is expensive for an app's budget.
+const CHEAP_METHODS: &[&str] = &[
+    "session.hello", "session.status", "subscribe", "unsubscribe", "hardware.capabilities",
+    "apps.connect", "apps.request", "apps.answer", "apps.pong", "apps.front", "memory.reserve", "memory.unreserve",
+    "notes.send", "notes.controller", "notes.panic", "transport.set", "transport.get", "scenes.select", "controls.set", "pads.play", "pads.pressure",
+    "graph.get", "params.list", "params.get", "params.text", "params.set", "params.gesture", "pads.get", "pads.set", "input.get", "input.set",
+    "assignments.get", "assignments.controls", "assignments.set", "assignments.link", "assignments.latch", "assignments.reset", "assignments.takeUp",
+    "harmony.get", "harmony.set", "parts.meters", "wires.meters", "sounds.get", "sounds.discard", "effects.resources", "state.info", "window.info",
+    "properties.list", "properties.get", "properties.request", "edit.history", "settings.keepTempo",
+    "graph.remove", "graph.connect", "graph.disconnect", "graph.map", "graph.unmap", "graph.enable", "graph.role", "master.set",
+    "parts.input", "parts.output", "parts.send", "parts.level", "parts.name", "parts.solo", "parts.pan", "parts.midiOut", "parts.lane",
+    "wires.enable", "wires.mix", "wires.zones",
+    "scenes.remove", "scenes.name", "scenes.scope", "scenes.transition", "scenes.tempo", "scenes.untouched",
+    "controls.add", "controls.remove", "controls.name", "controls.targets", "controls.source",
+    "library.types", "library.folders", "library.libraries", "performance.info",
+    "audition.get", "record.get", "record.takes", "record.storage", "record.exportJob", "record.exportCancel", "assets.libraries", "versions.job",
+    "controllers.get", "controllers.view", "controllers.inputs", "panel.lamps",
+    "packages.job", "packages.preinstalled",
+    "memory.state", "memory.lock", "memory.unlock", "engine.timing",
+];
+
+#[derive(Clone, Copy)]
+struct Budget {
+    all: f64,
+    costly: f64,
+    at: u64,
+    flood_since: u64,
+    flood_last: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self { all: APP_BURST, costly: COSTLY_BURST, at: 0, flood_since: 0, flood_last: 0 }
+    }
+}
+
+enum BudgetDecision {
+    Run { expensive: bool, deferred: bool },
+    Refuse { reply: Option<String>, expensive: bool },
+}
 
 struct Relayed {
     end: u64,
@@ -163,6 +211,8 @@ struct ServerState {
     host_now: u64,
     host_at: Instant,
     window_active: bool,
+    budgets: BTreeMap<String, Budget>,
+    yield_app_costly_until: Option<Instant>,
 }
 
 impl Default for ServerState {
@@ -195,6 +245,8 @@ impl Default for ServerState {
             host_now: 0,
             host_at: now,
             window_active: false,
+            budgets: BTreeMap::new(),
+            yield_app_costly_until: None,
         }
     }
 }
@@ -252,6 +304,91 @@ impl ServerState {
         let elapsed = u64::try_from(self.host_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.host_now.saturating_add(elapsed)
     }
+    /// local_socket.cpp:388-426: two token buckets per app, with the C++ refusal and flood behavior.
+    fn over_budget(&mut self, peer_id: u64, line: &[u8], defer_expensive: bool) -> Result<BudgetDecision, String> {
+        let app = self.peer_by_id(peer_id).map(|p| p.app.clone()).unwrap_or_default();
+        let parsed = if json::preflight(line, MAX_DEPTH).is_some() { None } else { json::parse(line) };
+        let doc = parsed.filter(|d| matches!(d, Value::Object(_) | Value::Array(_)));
+        let mut cheap = 1.0;
+        let mut dear = 0.0;
+        let mut asked = Vec::new();
+        if let Some(doc) = &doc {
+            match doc {
+                Value::Object(_) => {
+                    asked.push(doc);
+                    if !method_of(doc).is_some_and(|m| CHEAP_METHODS.contains(&m)) {
+                        dear += 1.0;
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        asked.push(item);
+                        if matches!(item, Value::Object(_)) && !method_of(item).is_some_and(|m| CHEAP_METHODS.contains(&m)) {
+                            dear += 1.0;
+                        }
+                    }
+                    cheap = (asked.len() as f64).max(1.0);
+                }
+                _ => {}
+            }
+        }
+        let expensive = dear > 0.0;
+        let now = self.clock();
+        let (flood, decision) = {
+            let b = self.budgets.entry(app.clone()).or_default();
+            let dt = if now > b.at && b.at != 0 { (now - b.at) as f64 / 1e9 } else { 0.0 };
+            b.at = now;
+            b.all = APP_BURST.min(b.all + dt * APP_RATE);
+            b.costly = COSTLY_BURST.min(b.costly + dt * COSTLY_RATE);
+            if b.all >= cheap && b.costly >= dear {
+                if defer_expensive && dear > 0.0 {
+                    return Ok(BudgetDecision::Run { expensive, deferred: true });
+                }
+                b.all -= cheap;
+                b.costly -= dear;
+                return Ok(BudgetDecision::Run { expensive, deferred: false });
+            }
+            let wait = ((cheap - b.all).max(0.0) / APP_RATE).max((dear - b.costly).max(0.0) / COSTLY_RATE);
+            b.flood_since = if b.flood_last != 0 && now - b.flood_last < APP_FLOOD_GAP_NS { b.flood_since } else { now };
+            b.flood_last = now;
+            let flood = now - b.flood_since >= APP_FLOOD_NS;
+            let retry = if dear > COSTLY_BURST {
+                String::new()
+            } else {
+                format!(",\"data\":{{\"retryMs\":{}}}", (wait * 1000.0).ceil() as u64 + 1)
+            };
+            let message = json::quote("This app is sending too much; this did not run.");
+            let mut out = Vec::new();
+            for request in asked {
+                if matches!(request, Value::Object(_)) {
+                    if let Some(id) = request.member("id") {
+                        out.push(format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":-32010,"message":{message}{retry}}}}}"#,
+                            id_token(id)
+                        ));
+                    }
+                }
+            }
+            let reply = if out.is_empty() {
+                None
+            } else if matches!(&doc, Some(Value::Array(_))) {
+                Some(format!("[{}]", out.join(",")))
+            } else {
+                out.into_iter().next()
+            };
+            (flood, BudgetDecision::Refuse { reply, expensive })
+        };
+        if flood {
+            for peer in self.peers.iter_mut().chain(self.joining.iter_mut()) {
+                if peer.app == app {
+                    peer.stream.close();
+                }
+            }
+            return Err("An app sending too much".to_owned());
+        }
+        Ok(decision)
+    }
+
 
     fn all_peers(&self) -> impl Iterator<Item = &Peer> {
         self.peers.iter().chain(self.joining.iter())
@@ -677,6 +814,31 @@ impl ServerState {
                         peer.stream.close();
                     }
                     break;
+                }
+                let app = self.peer_by_id(id).map(|p| p.app.clone()).unwrap_or_default();
+                if !app.is_empty() {
+                    match self.over_budget(id, &line, false) {
+                        Ok(BudgetDecision::Refuse { reply, .. }) => {
+                            if self.answer_peer(id, reply.as_deref()).is_err() {
+                                if let Some(peer) = self.peer_by_id_mut(id) {
+                                    peer.stream.close();
+                                }
+                                break;
+                            }
+                            if let Some(peer) = self.peer_by_id_mut(id) {
+                                peer.spoke = true;
+                            }
+                            requests += 1;
+                            continue;
+                        }
+                        Ok(BudgetDecision::Run { .. }) => {}
+                        Err(_) => {
+                            if let Some(peer) = self.peer_by_id_mut(id) {
+                                peer.stream.close();
+                            }
+                            break;
+                        }
+                    }
                 }
                 let (reply, held) = self.refuse_or_serve(id, &line, session.as_deref_mut());
                 if held {
@@ -1182,6 +1344,10 @@ impl LocalServer {
             let refused = std::mem::take(&mut s.refused);
             let now = s.clock();
             let params = format!(r#"{{"busy":false,"method":{},"ms":{ms}}}"#, json::quote(&method));
+            let app = s.peer_by_id(peer_id).map(|p| p.app.clone()).unwrap_or_default();
+            if !app.is_empty() && !refused.is_empty() {
+                s.yield_app_costly_until = Some(Instant::now() + TAKEOVER);
+            }
             let state = &mut *s;
             for p in state.peers.iter_mut().chain(state.joining.iter_mut()) {
                 if refused.contains(&p.id) {
@@ -1222,6 +1388,7 @@ impl LocalServer {
             let apps: Vec<u64> = s.peers.iter().filter(|p| !p.app.is_empty()).map(|p| p.id).collect();
             (trusted, apps)
         };
+        let mut ran_expensive = BTreeSet::new(); // local_socket.cpp:674-675: one expensive app request per tick
         // Trusted clients run before apps, matching C++.
         for peer_id in trusted_ids.into_iter().chain(app_ids) {
             let mut requests = 0usize;
@@ -1262,6 +1429,49 @@ impl LocalServer {
                     }
                     break;
                 }
+                let mut expensive = false;
+                let app = lock_state(&self.shared.state).peers.iter().find(|p| p.id == peer_id).map(|p| p.app.clone()).unwrap_or_default();
+                if !app.is_empty() {
+                    let defer = {
+                        let s = lock_state(&self.shared.state);
+                        s.yield_app_costly_until.is_some_and(|until| Instant::now() < until) || ran_expensive.contains(&app)
+                    };
+                    let mut s = lock_state(&self.shared.state);
+                    match s.over_budget(peer_id, &line, defer) {
+                        Ok(BudgetDecision::Run { expensive: e, deferred }) => {
+                            expensive = e;
+                            if deferred {
+                                if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                                    let mut restored = Vec::with_capacity(line.len() + 1 + peer.stream.input.len());
+                                    restored.extend_from_slice(&line);
+                                    restored.push(b'\n');
+                                    restored.extend_from_slice(&peer.stream.input);
+                                    peer.stream.input = restored;
+                                }
+                                break;
+                            }
+                        }
+                        Ok(BudgetDecision::Refuse { reply, .. }) => {
+                            if s.answer_peer(peer_id, reply.as_deref()).is_err() {
+                                if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                                    peer.stream.close();
+                                }
+                                break;
+                            }
+                            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                                peer.spoke = true;
+                            }
+                            requests += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
+                                peer.stream.close();
+                            }
+                            break;
+                        }
+                    }
+                }
                 let (was_attached, was_released) = {
                     let s = lock_state(&self.shared.state);
                     s.peers
@@ -1297,7 +1507,15 @@ impl LocalServer {
                 if let Some(peer) = s.peers.iter_mut().find(|p| p.id == peer_id) {
                     peer.spoke = true;
                 }
+                if app.is_empty() {
+                    s.yield_app_costly_until = None;
+                } else if expensive {
+                    ran_expensive.insert(app.clone());
+                }
                 requests += 1;
+                if expensive {
+                    break;
+                }
             }
         }
         let (closed_apps, ended_apps, watch_update) = {
@@ -2474,5 +2692,104 @@ mod tests {
             assert!(status.contains("-32009"), "session.status refused outside load_window: {status}");
         });
         assert!(loader.wait(load_id, SECOND).unwrap().contains(r#""tempo""#));
+    }
+
+    #[test]
+    fn real_slow_load_serves_safe_requests() {
+        let plugin = std::env::var("OSCAIRN_TEST_MEMORY").expect("OSCAIRN_TEST_MEMORY must name kick-clap-fixture-normal");
+        let folder = Folder::new();
+        let saved = folder.child("saved");
+        let mut s = Session::new(48000.0, 64).unwrap();
+        s.add("memory", &plugin, "org.kick.test.memory").unwrap();
+        s.commit().unwrap();
+        s.save_performance(&saved.to_string_lossy()).unwrap();
+        struct ClearSlow;
+        impl Drop for ClearSlow {
+            fn drop(&mut self) {
+                std::env::remove_var("KICK_FIXTURE_MEMORY_SLOW_MS");
+            }
+        }
+        let _clear = ClearSlow;
+        // Fixture.cpp:166-174: this is spent in CLAP activate, not in the test.
+        std::env::set_var("KICK_FIXTURE_MEMORY_SLOW_MS", "400");
+        let mut server = LocalServer::new();
+        let (mut loader, mut watcher) = (connected_client(&mut server), connected_client(&mut server));
+        let params = format!(r#"{{"directory":{}}}"#, json::quote(&saved.to_string_lossy()));
+        let load_id = loader.send("performance.load", &params, Duration::from_secs(30)).unwrap();
+        let load_done = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let loading_done = load_done.clone();
+            let loading = scope.spawn(move || {
+                let began = Instant::now();
+                let reply = loader.wait(load_id, Duration::from_secs(30)).unwrap();
+                loading_done.store(true, Ordering::Release);
+                (reply, began.elapsed())
+            });
+            let watching_done = load_done.clone();
+            let watching = scope.spawn(move || {
+                // Past TAKEOVER; the fixture's activation is still running.
+                std::thread::sleep(Duration::from_millis(50));
+                let mut replies = Vec::new();
+                for (method, params) in [("parts.meters", "{}"), ("session.status", "{}"), ("notes.panic", "{}")] {
+                    let reply = watcher.call(method, params, SECOND).unwrap();
+                    replies.push((reply, !watching_done.load(Ordering::Acquire)));
+                }
+                replies
+            });
+            while !loading.is_finished() {
+                server.poll(&mut s, 0);
+                std::thread::yield_now();
+            }
+            let replies = watching.join().unwrap();
+            let (loaded, elapsed) = loading.join().unwrap();
+            assert!(loaded.contains(r#""loaded":true"#), "{loaded}");
+            assert!(elapsed >= Duration::from_millis(100), "the fixture did not take the slow activation path: {elapsed:?}");
+            for (reply, during) in replies {
+                assert!(during, "the watcher ran after the load, not during it");
+                assert!(reply.contains(r#""result""#) && !reply.contains("-32009"), "during-load reply: {reply}");
+            }
+        });
+    }
+
+    #[test]
+    fn app_budget_matches_cpp() {
+        let make = |app: &str| {
+            let (server, client) = local::socket_pair().unwrap();
+            let mut peer = Peer::new(1, Stream::new(server).unwrap());
+            peer.app = app.to_owned();
+            let mut state = ServerState::default();
+            state.peers.push(peer);
+            (state, client)
+        };
+        let refusal = |decision: Result<BudgetDecision, String>| match decision.unwrap() {
+            BudgetDecision::Refuse { reply, .. } => reply.unwrap(),
+            _ => panic!("request was not refused"),
+        };
+        let cheap = br#"{"jsonrpc":"2.0","id":1,"method":"session.status"}"#;
+        let (mut state, _client) = make("flood");
+        for _ in 0..500 {
+            assert!(matches!(state.over_budget(1, cheap, false), Ok(BudgetDecision::Run { .. })));
+        }
+        let reply = refusal(state.over_budget(1, cheap, false));
+        assert!(reply.contains(r#""code":-32010"#) && reply.contains("This app is sending too much; this did not run.") && reply.contains(r#""retryMs""#), "{reply}");
+
+        let batch = |method: &str, count: usize| {
+            let one = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#);
+            format!("[{}]", vec![one; count].join(","))
+        };
+        let (mut state, _client) = make("batch");
+        let sixty_four = batch("session.status", 64);
+        for _ in 0..7 {
+            assert!(matches!(state.over_budget(1, sixty_four.as_bytes(), false), Ok(BudgetDecision::Run { .. })));
+        }
+        let reply = refusal(state.over_budget(1, sixty_four.as_bytes(), false));
+        assert_eq!(reply.matches(r#""code":-32010"#).count(), 64, "{reply}");
+        assert!(reply.contains(r#""retryMs""#), "{reply}");
+
+        let (mut state, _client) = make("expensive");
+        let seventeen = batch("library.save", 17);
+        let reply = refusal(state.over_budget(1, seventeen.as_bytes(), false));
+        assert_eq!(reply.matches(r#""code":-32010"#).count(), 17, "{reply}");
+        assert!(!reply.contains("retryMs"), "an over-burst batch cannot run later: {reply}");
     }
 }

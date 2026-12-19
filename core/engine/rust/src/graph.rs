@@ -142,6 +142,21 @@ pub struct Hosted {
     pub audio_outputs: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct NoteCost {
+    pub stolen: u64,
+    pub hard_chokes: u64,
+    pub stolen_for_device: u64,
+    pub lane_limit: f32,
+    pub lane_took: f32,
+    pub faded_for_loss: u64,
+    pub lost: u64,
+    pub faded_for_deadline: u64,
+    pub unfit: u64,
+    pub importance_mismatch: u64,
+    pub held_off: u64,
+}
+
 /// Graph::Harmony: a part's key for the plugins of its chain, its input's chord held through its zones (RFC 0033).
 pub struct Harmony {
     pub key: u32,
@@ -465,6 +480,31 @@ impl Graph {
     pub fn node(&self, id: u32) -> Option<&Hosted> {
         self.hosts.get(&id)
     }
+    /// Graph::takePeaks: read a node's sixteen peak floats and reset them for the next control tick.
+    pub fn take_peaks(&self, id: u32) -> [f32; 16] {
+        let Some(hosted) = self.hosts.get(&id) else { return [0.0; 16] };
+        hosted.peaks.each_ref().map(|peak| f32::from_bits(peak.swap(0, Relaxed)))
+    }
+
+    /// Graph::noteCost: the voice-budget counters shared by the audio and control threads.
+    pub fn note_cost(&self, id: u32) -> NoteCost {
+        let Some(hosted) = self.hosts.get(&id) else { return NoteCost::default() };
+        let a = &*hosted.activity;
+        NoteCost {
+            stolen: a.stolen.load(Relaxed),
+            hard_chokes: a.hard_chokes.load(Relaxed),
+            stolen_for_device: a.stolen_for_device.load(Relaxed),
+            lane_limit: a.lane_limit.get(),
+            lane_took: a.lane_took.get(),
+            faded_for_loss: a.faded_for_loss.load(Relaxed),
+            lost: a.lost.load(Relaxed),
+            faded_for_deadline: a.faded_for_deadline.load(Relaxed),
+            unfit: a.unfit.load(Relaxed),
+            importance_mismatch: a.importance_mismatch.load(Relaxed),
+            held_off: a.held_off.load(Relaxed),
+        }
+    }
+
     pub fn nodes(&self) -> impl Iterator<Item = (u32, &Hosted)> {
         self.hosts.iter().map(|(id, h)| (*id, h))
     }

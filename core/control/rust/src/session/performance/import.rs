@@ -434,7 +434,8 @@ impl Session {
                                 let build = self.build_digest(&at, false);
                                 let restored = (|| -> Result<(), String> {
                                     let h = self.graph.node(n).map(|x| x.host.clone()).ok_or("no such node")?;
-                                    super::pool::load(&h, &snapshot.to_string_lossy()).map_err(|f| f.message)?;
+                                    let snapshot_name = snapshot.to_string_lossy().into_owned();
+                                    crate::local_socket::load_window(self, || super::pool::load(&h, &snapshot_name)).map_err(|f| f.message)?;
                                     check_host_ports(node, &h)?;
                                     if !check_note_ports(node, &h)? {
                                         return Err(bad("note port layout changed"));
