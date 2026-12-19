@@ -1159,8 +1159,30 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
             name(&super::DEVICE_MATCHES, r.matching)
         ));
     }
+    let mut midi_devices = Vec::new();
+    for r in &p.midi_out.devices {
+        let name = |names: &[&'static str], n: usize| names.get(n).copied().unwrap_or_default();
+        midi_devices.push(format!(
+            r#"{{"kind":"{}","port":{},"pattern":{},"match":"{}"}}"#,
+            name(&super::DEVICE_RULE_KINDS, r.kind),
+            r.port,
+            quote(&r.pattern)?,
+            name(&super::DEVICE_MATCHES, r.matching)
+        ));
+    }
+    let from = if p.from.sound.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(
+            r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#,
+            quote(&p.from.sound)?,
+            quote(&p.from.revision)?,
+            quote(&p.from.name)?,
+            p.from.modified
+        )
+    };
     Ok(format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":{},"channel":{}}},"key":{},"from":{}}}"#,
         p.id,
         quote(&p.name)?,
         i.port,
@@ -1179,7 +1201,10 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         p.solo,
         p.bus,
         join(&sends),
-        p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text)
+        join(&midi_devices),
+        p.midi_out.channel,
+        p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text),
+        from
     ))
 }
 
