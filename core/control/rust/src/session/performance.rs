@@ -180,16 +180,24 @@ pub(super) struct ItemDependency {
     sha256: String,
 }
 
+/// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
+fn valid_item_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// RFC 0052's item reference: optional, with no library and a dotted type ID before the first colon.
-fn item_dependency(library: &str, path: &str, sha256: &str, optional: bool) -> Option<ItemDependency> {
+fn item_dependency(library: &str, path: &str, sha256: &str, optional: bool) -> Result<Option<ItemDependency>, String> {
     if !optional || !library.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (kind, id) = path.split_once(':')?;
+    let Some((kind, id)) = path.split_once(':') else { return Ok(None) };
     if kind.is_empty() || id.is_empty() || !kind.contains('.') {
-        return None;
+        return Ok(None);
     }
-    Some(ItemDependency { kind: kind.to_owned(), id: id.to_owned(), sha256: sha256.to_owned() })
+    if !valid_item_hash(sha256) {
+        return Err(bad("invalid item sha256"));
+    }
+    Ok(Some(ItemDependency { kind: kind.to_owned(), id: id.to_owned(), sha256: sha256.to_owned() }))
 }
 
 fn normalized_item_dependencies(mut items: Vec<ItemDependency>) -> Result<Vec<ItemDependency>, String> {
@@ -226,7 +234,7 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
                 load::text(Some(load::field(asset, "path")?))?,
                 load::text(Some(load::field(asset, "sha256")?))?,
                 optional,
-            ) {
+            )? {
                 out.push(item);
             }
         }
@@ -734,7 +742,7 @@ impl Session {
                     quote(&sha256)?,
                     if optional { r#","optional":true"# } else { "" }
                 ));
-                if let Some(item) = item_dependency(&library, &path, &sha256, optional) {
+                if let Some(item) = item_dependency(&library, &path, &sha256, optional)? {
                     item_dependencies.push(item);
                 }
                 libraries.insert(library.clone());
@@ -1422,8 +1430,8 @@ mod tests {
             ]}
         }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
         check_item_dependencies(&document)?;
-        assert!(item_dependency("", "org.example.model:id", "0", false).is_none());
-        assert!(item_dependency("", "sample:id", "0", true).is_none());
+        assert!(item_dependency("", "org.example.model:id", "0", false).unwrap().is_none());
+        assert!(item_dependency("", "sample:id", "0", true).unwrap().is_none());
         let wrong = json::parse(br#"{
             "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}],
             "dependencies":{"items":[]}
@@ -1431,6 +1439,11 @@ mod tests {
         assert!(check_item_dependencies(&wrong).is_err());
         let empty = json::parse(br#"{"nodes":[],"dependencies":{"items":[]}}"#).ok_or_else(|| "invalid test JSON".to_owned())?;
         check_item_dependencies(&empty)?;
+        for hash in ["x".to_owned(), "A".repeat(64), "0".repeat(63), "0".repeat(65)] {
+            let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"org.a.model:a","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"org.a.model","id":"a","sha256":"{hash}"}}]}}}}"#);
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted malformed sha256 {hash}");
+        }
         Ok(())
     }
 

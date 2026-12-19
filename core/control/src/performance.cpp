@@ -566,6 +566,8 @@ std::unique_ptr<json_value_s,decltype(&std::free)> document(const fs::path& root
 struct ItemDependency {
     std::string type,id,sha256;
 };
+// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
+bool validItemHash(const std::string& hash){return hash.size()==64 && std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');});}
 // An item reference is an asset dependency with no library and `<type ID>:<id>` as its path
 // (RFC 0052). Draft 4's sample: and waveform: paths have no dotted type and stay ordinary assets.
 std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256,bool optional){
@@ -573,6 +575,7 @@ std::optional<ItemDependency> itemDependency(const std::string& library,const st
     const auto colon=path.find(':');if(colon==std::string::npos)return std::nullopt;
     const auto type=path.substr(0,colon),id=path.substr(colon+1);
     if(type.empty() || id.empty() || type.find('.')==std::string::npos)return std::nullopt;
+    if(!validItemHash(sha256))bad("invalid item sha256");
     return ItemDependency{type,id,sha256};
 }
 std::vector<ItemDependency> normalizedItemDependencies(std::vector<ItemDependency> items){
