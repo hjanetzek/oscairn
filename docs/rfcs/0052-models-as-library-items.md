@@ -67,14 +67,20 @@ a local model can take with this text as its brief; **judgment** marks one that 
 - [ ] 9. **`oscairn.item-choice/draft-1`** (judgment: ABI and threads). The plugin extension
       ([below](#how-the-plugin-receives-the-choice)) in `assets.h`, `tools/check-clap-ext.py`, the bindings
       regenerated, the host's call and the worker's forwarding. `core/clap-host/tests/Fixture.cpp` implements
-      it with the two one-slot mailboxes; a test calls `set_item` while the fixture processes, in process and
-      in a worker, and checks the next block plays the new model, nothing is allocated in `process()`
+      it with two pickers of one type, one with a mode filter, and the one-slot mailboxes; a test calls
+      `set_item` and `get_item` while the fixture processes, in process and in a worker, and checks a later
+      block plays the new model, the fixture plays its built-in in a mode its item does not fit from that
+      block on, nothing is allocated in `process()`
       (`core/clap-host/tests/AllocationGuard.h`), a refusal changes nothing and returns its message, and NULL gives the
       built-in. Docs: `docs/plugin-porting.md`.
-- [ ] 10. **`assets.chosen`, `assets.choose` and `library.query`'s `maxVersion`** (bounded). Both layers,
-      the choice an edit with its undo and redo ([below](#both-control-layers)), in a transcript
-      `core/control/tests/transcripts/item-picker.txt`: the built-in chosen, an item chosen, a refusal, undo
-      and redo, undo after the item was removed, a type with no picker, an item above `maxVersion`. Docs:
+- [ ] 10. **`assets.chosen`, `assets.choose`, `itemChoices` and `library.query`'s `maxVersion` and
+      `fits`** (judgment: the mode rule's threads and the file format). Both layers, the choice an edit with
+      its undo and redo ([below](#both-control-layers)), `itemChoices` in Performance version 14 and Sound
+      version 9 with slice 3, in a transcript `core/control/tests/transcripts/item-picker.txt`: the
+      built-in chosen, an item chosen, two pickers of one type, a refusal, undo and redo, undo after the item
+      was removed, a picker not in the layout, an item above `maxVersion`, a mode change that does not fit
+      (the built-in), a change back (the mode's model restored), a mode change from a scene, and a save,
+      export and reload that keeps the map. `versions.move` of a fixture version that drops a picker. Docs:
       `docs/control-protocol.md`. Needs slices 1 and 9.
 - [ ] 11. **The `item-picker` element and its check** (bounded). `docs/layout-file.schema.json`,
       `layout.cpp`, `oscairn_layout`, `docs/layout-file.md`, the shared cases in `files.txt` and
@@ -88,7 +94,8 @@ a local model can take with this text as its brief; **judgment** marks one that 
 
 The plugin side is not in this list: the organ (oscairn/organ#37) and the rotary (oscairn/effects#38)
 declare their types, ship their models as library parts, put an `item-picker` in their layouts, implement
-`set_item`, list with draft 5 only in their own windows and save `{type, id, sha256}` in their state.
+`set_item` and `get_item`, list with draft 5 only in their own windows and save
+`{picker, type, id, sha256}` per picker in their state.
 Once the organ reads its voicings by type, its `library_root` lookup of `org.oscairn.organ.voicings` and that asset library go, in the same release.
 
 ## Problem
@@ -275,18 +282,22 @@ own window list through it, and a host without draft 5 still gets the plugin's o
 ### The layout element
 
 ```json
-{ "element": "item-picker", "type": "org.oscairn.organ.voicing", "label": "Voicing",
-  "maxVersion": 1, "place": { "x": 0, "y": 0, "w": 3, "h": 1 } }
+{ "element": "item-picker", "id": "reverb", "type": "org.oscairn.effects.reverb-model", "label": "Model",
+  "maxVersion": 1, "filter": { "field": "mode", "param": 12 },
+  "place": { "x": 0, "y": 0, "w": 3, "h": 1 } }
 ```
 
+- `id` (required): the picker's ID, 1 to 32 bytes of lowercase letters, digits and `-`, unique among the
+  `item-picker` elements of the plugin's layouts (all its pages and placements; in a bundle of several
+  plugins, per plugin). A plugin may have several pickers of one type (an amp and a second amp, a dual
+  effect's two halves); everything below is keyed by the picker's ID, not its type.
 - `type`: a model type the plugin's package declares ([below](#what-the-layout-check-refuses)).
 - `maxVersion` (optional, 0 or absent: any): the highest document version the plugin reads. The layout
   lives in the build, so it moves with the binary that reads the format.
-- `label`, `place`, `visible`, `id` as for any element. No `parameter`, no `fallback`: every host that
+- `filter` (optional): models that fit only some of the plugin's modes ([below](#models-for-some-modes)).
+- `label`, `place` and `visible` as for any element. No `parameter`, no `fallback`: every host that
   reads the element draws it, and one that does not know it refuses the layout and draws the generated
   editor (RFC 0051's rule for an unknown view).
-- At most one `item-picker` per `type` per layout. A plugin with two model slots of one type declares a
-  second type; there is no slot index.
 
 ### How the plugin receives the choice
 
@@ -297,45 +308,90 @@ per choice.
 
 ```c
 /* The host's model picker (docs/rfcs/0052-models-as-library-items.md). Main thread only, never while
- * the host is inside another call to this plugin. item is a draft-5 item the host resolved (its path
- * read-only, its sha256 the host's), or NULL for the plugin's built-in model, Oscairn. Returns true when
- * the plugin has read and checked the item, now plays it (or will at its next process block) and its
- * state names {type, id, sha256}; it then calls clap_host_state.mark_dirty. Returns false to refuse
- * (a type it does not take, a version above what it reads, a malformed document): nothing changes, and
- * a reason of at most message_capacity bytes, UTF-8, is written to message. */
+ * the host is inside another call to this plugin. picker is an item-picker's id in the plugin's layout,
+ * type that picker's type.
+ * set_item: item is a draft-5 item the host resolved (its path read-only, its sha256 the host's), or
+ * NULL for the plugin's built-in model, Oscairn. Returns true when the plugin has read and checked the
+ * item, plays it for that picker from one of its next process blocks and its state names
+ * {picker, type, id, sha256}; it then calls clap_host_state.mark_dirty. Returns false to refuse (a picker
+ * or type it does not have, a version above what it reads, a malformed document): nothing changes, and
+ * a reason of at most message_capacity bytes, UTF-8, is written to message. NULL is never refused.
+ * get_item: copies the picker's current choice into id and sha256 (each 65 bytes, NUL-terminated) and
+ * returns true; false for the built-in model or a picker it does not have. */
 static const char OSCAIRN_EXT_ITEM_CHOICE[] = "oscairn.item-choice/draft-1";
 typedef struct oscairn_plugin_item_choice {
-    bool (CLAP_ABI *set_item)(const clap_plugin_t*, const char* type, const oscairn_item_t* item,
-                              char* message, uint32_t message_capacity);
+    bool (CLAP_ABI *set_item)(const clap_plugin_t*, const char* picker, const char* type,
+                              const oscairn_item_t* item, char* message, uint32_t message_capacity);
+    bool (CLAP_ABI *get_item)(const clap_plugin_t*, const char* picker, char* id, char* sha256);
 } oscairn_plugin_item_choice_t;
 ```
 
-- **No getter.** The host reads the current choice from what it already reads: the plugin's
-  `oscairn.asset-dependencies` entry for the type (`path` `<type ID>:<id>`, `sha256`); no entry is the
-  built-in model.
+- **The state** names the choice per picker, `{picker, type, id, sha256}`, in the plugin's own format.
+  `oscairn.asset-dependencies` still lists each chosen item (`path` `<type ID>:<id>`), so exports and the
+  load rule are unchanged; `get_item` is how the host tells two pickers of one type apart.
 - **Main thread, audio running.** `set_item` is called on the main thread while the plugin may be
   processing; the host neither deactivates nor stops it. The plugin reads and checks the file in the
   call (documents are bounded at 4 MiB), builds the new model as an immutable object, and publishes it to
-  the audio thread through one atomic pointer (a one-slot mailbox): `process()` takes it at the start of
-  a block with one atomic exchange, never allocating, locking or freeing, and puts the model it replaced
-  in a second one-slot mailbox. The main thread frees retired models (`clap_host.request_callback`, then
-  `on_main_thread`). A second `set_item` before the audio thread took the first replaces the pending
-  model, which the main thread frees. A plugin that is not active swaps directly. How the sound moves to
-  the new model (at once, after held notes, a short crossfade) is the plugin's, documented with its
-  parameters; the organ and rotary change at the next block. A plugin whose models take long to prepare
-  may finish in a thread of its own, but checks the document before returning true, so a refusal is
-  always synchronous.
+  the audio thread through one atomic pointer per picker (a one-slot mailbox): `process()` takes it at the
+  start of a block with one atomic exchange, never allocating, locking or freeing, and puts the model it
+  replaced in a second one-slot mailbox. The main thread frees retired models
+  (`clap_host.request_callback`, then `on_main_thread`). A second `set_item` before the audio thread took
+  the first replaces the pending model, which the main thread frees. A plugin that is not active swaps
+  directly. How the sound moves to the new model (at once, after held notes, a short crossfade) is the
+  plugin's, documented with its parameters; the organ and rotary change at the next block. A plugin whose
+  models take long to prepare may finish in a thread of its own, but checks the document before
+  returning true, so a refusal is always synchronous.
 - **Refusal.** False changes nothing, the picker stays open on the same row, and the reason is shown as
   the request's error message (below). The host never retries or falls back on its own.
-- **Workers.** In a worker the call is one exchange with the worker's main thread, as `resolve` is
+- **Workers.** In a worker each call is one exchange with the worker's main thread, as `resolve` is
   forwarded; the path is the same file on the same filesystem.
 - **Undo and redo.** A choice is a Performance edit, one step that needs no commit (as a `params.set`),
-  labeled `<plugin>: <type name> '<item name>'`. The step holds `{type, id, sha256}` before and after; undo
-  calls `set_item` with the before item, found by steps 1 and 2 of
+  labeled `<plugin>: <picker label> '<item name>'`. The step holds the picker and `{type, id, sha256}`
+  before and after; undo calls `set_item` with the before item, found by steps 1 and 2 of
   [the load rule](#which-item-a-state-gets) (NULL when it was the built-in). An undo whose item has since
   been removed or changed applies steps 3 and 4 and reports in `session.status` as a load does. A refused
   undo leaves the history where it was and reports. Saving writes `dependencies.items` from the plugin's
-  references, as for any state.
+  references and the [mode choices](#models-for-some-modes), as for any state.
+- **Picker IDs between plugin versions.** A picker's ID is part of the plugin's state contract: a new
+  version keeps the IDs its states name, as it keeps parameter IDs. `versions.move` compares the old and
+  the moved state per picker through `get_item`: a picker the new layout lacks is a `models` entry with
+  `after` null, a new picker one with `before` null (it starts at the built-in), and an item with either
+  is `changed` ([version moves](#version-moves)). The host renames nothing.
+
+### Models for some modes
+
+A model may fit only some of the plugin's modes: a reverb model made for Hall only. `filter` names a
+`field` (1 to 32 bytes, lowercase letters, digits and `-`) and a stepped parameter `param` by its CLAP
+ID. A model item that fits some modes carries them in its info block, `"fits": {"mode": ["Hall"]}`; an
+item without `fits.<field>` fits every mode.
+
+- **Value text, not index.** The picker shows Oscairn and the items whose `fits.<field>` holds the
+  parameter's current value text, compared bytewise. A text is what a model's author can write without the
+  plugin's source, and it survives a new version that inserts a mode; the plugin keeps its mode texts as
+  part of its state contract, and `versions.move` reports models whose mode text the new version no longer
+  gives as it reports a picker gone.
+- **Reading it.** The control layer reads the value on the main thread with `clap_plugin_params`'
+  `get_value` and `value_to_text`, when the picker opens and on every change of that parameter it already
+  sees (its own `params.set`, a scene, a control, automation, and the plugin's own output events, which the
+  engine passes to the main thread as it does for the UI). An open picker lists again when it changes.
+- **On a mode change.** When the parameter changes and the picker's current item does not fit the new
+  value, the host calls `set_item(picker, type, NULL)` and the element shows Oscairn. Changes from
+  automation, scenes and controls follow the same rule, always on the main thread, never from
+  `process()`.
+- **Choices per mode.** The host keeps the last choice per picker and filter value, so switching back to
+  Hall restores the Hall model with another `set_item` (found by steps 1 and 2; a missing one leaves the
+  built-in and reports as a load does). The map lives in the Performance's node and the Sound's state
+  record, beside the plugin state, as `itemChoices`: each `{picker, value, type, id, sha256}`, at most 64
+  per node, written at every save, carried by exports (each entry is a `dependencies.items` entry, so its
+  item travels with the Performance or Sound), and kept by `versions.move` for the pickers and values the
+  new version still has (the others are reported as above). Undo of a choice also restores the map entry it
+  changed.
+- **Audio never waits for the host.** The plugin knows each loaded model's `fits` (it read the
+  document), so `process()` plays its built-in model for any mode the current item does not fit, from the
+  block the mode changes in. The host's `set_item` lands one or more blocks later, on the main thread: the
+  swap is not in the same block as the mode change, and need not be, since the plugin's own rule already
+  plays the right model. `set_item` with an item that does not fit the current mode is refused; that
+  refusal, not the host's filter, is what guards a mismatch.
 
 ### Automation, MIDI and scenes
 
@@ -372,11 +428,13 @@ changes already select Sounds. Not an owner decision: nothing a player has today
 
 `oscairn::layoutError` (C++), `oscairn_layout` (Rust) and `docs/layout-file.schema.json` take the element,
 with one set of cases all three answer alike. They refuse an `item-picker` whose `type` is not an item
-type's ID, an `oscairn.` type, a second one with the same `type`, and a `maxVersion` that is not a whole
-number from 0. `oscairn-plugin-check`, given the package, refuses a `type` that no required `library`
+type's ID, an `oscairn.` type, an `id` missing, malformed or used by another `item-picker` of the plugin,
+a `maxVersion` that is not a whole number from 0, and a `filter` whose `field` is malformed or whose `param`
+is not a stepped parameter the plugin declares. `oscairn-plugin-check`, given the package, refuses a `type` that no required `library`
 part of the plugin's own package declares in `Types/` (the type must be there with every model part off),
 and a plugin whose layout has an `item-picker` but which does not answer `oscairn.item-choice/draft-1`; it
-then calls `set_item` with NULL for each type, which must return true. A package install runs the same
+then calls `set_item` with NULL for each picker, which must return true, and `get_item`, which must then
+return false. A package install runs the same
 type rule, so a layout never reaches a device with a picker for a type the plugin does not own.
 
 ### Both control layers
@@ -387,11 +445,12 @@ plugin and a test type) runs against the C++ and the Rust layer alike.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `library.query` | as now, plus optional `maxVersion` (0 or absent: any) | items as now, plus `version` (the document's) and `hash`; an item above `maxVersion` is left out |
-| `assets.chosen` | `node` | `choices`: each `item-picker` type of the node's layout, `{type, id, sha256, name, builtIn, state}`, `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` `Oscairn` |
-| `assets.choose` | `node`, `type`, `id` and `sha256` (both empty: the built-in model) | `{"accepted":true}`, after `set_item` returned true; the item is found by steps 1 and 2 only (a picker always offers an installed item), else `-32602`; a type the node's layout has no picker for is `-32602`; a plugin's refusal is `-32003` with its message. An edit, undone with `edit.undo` |
+| `library.query` | also optional `fits`: `{field, value}`; items whose `fits.<field>` lacks `value` are left out (an item without the field is kept) | as above |
+| `assets.chosen` | `node` | `choices`: each `item-picker` of the node's layout by its ID, `{picker, type, id, sha256, name, builtIn, state, filterValue}` (`filterValue` the filter parameter's current value text, absent without a filter), `state` `ok`, `changed` or `missing` as the load rule found it; the built-in model has `id` and `sha256` empty and `name` `Oscairn` |
+| `assets.choose` | `node`, `picker`, `id` and `sha256` (both empty: the built-in model); the type is the picker's | `{"accepted":true}`, after `set_item` returned true; the item is found by steps 1 and 2 only (a picker always offers an installed item), else `-32602`; a picker the node's layout does not have is `-32602`; a plugin's refusal is `-32003` with its message. An edit, undone with `edit.undo` |
 
 ```json
-{"jsonrpc":"2.0","id":8,"method":"assets.choose","params":{"node":"organ","type":"org.oscairn.organ.voicing",
+{"jsonrpc":"2.0","id":8,"method":"assets.choose","params":{"node":"organ","picker":"voicing",
  "id":"6f1c…","sha256":"9a0e…"}}
 {"jsonrpc":"2.0","id":8,"result":{"accepted":true}}
 ```
@@ -404,7 +463,8 @@ model is its fallback). A type ID always holds a dot, so these paths never meet 
 `waveform:` references.
 
 Performance version 14 and Sound version 9 add `dependencies`: `{"items": [{type, id, sha256}]}`, the
-nodes' item references without repeats, sorted by type, id and sha256, at most 4096. A save writes it;
+nodes' item references and their `itemChoices` ([models for some modes](#models-for-some-modes)) without
+repeats, sorted by type, id and sha256, at most 4096. A save writes it;
 a reader refuses a file whose list is not exactly that. It is what the load rule, the export
 collectors, the Catalog lookup and the removal warnings read, without opening the nodes.
 
@@ -448,7 +508,8 @@ as a changed model, which the load rule reports once it is installed.
 `versions.move` re-saves a state through the newer plugin version, which may name another hash for a
 model (step 3). A move must report that sound change, never make it silently. Each item in
 `versions.job` gains `models`: each entry whose `{type, id, sha256}` the move changes,
-`{node, type, id, before, after}` (`after` null when the moved state names no such model), and an item
+`{node, picker, type, id, before, after}` (`after` null when the moved state names no such model or the
+new version has no such picker, `before` null for a new picker; [picker IDs](#how-the-plugin-receives-the-choice)), and an item
 with any is `changed`, as a parameter change makes it. The job opens each node in a worker, whose list call is forwarded as any worker's is, so the plugin
 lists models as at any load; a model missing there is reported and does not fail the move.
 
