@@ -19,7 +19,7 @@ use oscairn_engine_core::Event;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::Arc;
-
+use std::time::Instant;
 mod assets;
 mod assignments;
 mod audition;
@@ -807,6 +807,7 @@ impl Session {
                 }
             }
         }
+        let now = Instant::now(); // session.cpp:674-675
         for free in &self.performance.warm {
             let Some(host) = &free.host else { continue };
             let key = Arc::as_ptr(host) as usize;
@@ -818,7 +819,7 @@ impl Session {
                 plugin: host.descriptor(|d| d.id.to_string_lossy().into_owned()),
                 memory: host.resident_bytes(),
                 in_use: false,
-                idle: 0.0,
+                idle: now.duration_since(free.idle).as_secs_f64(),
                 nodes: Vec::new(),
                 parts: Vec::new(),
                 worker: if host.in_worker() { "w1".to_owned() } else { "engine".to_owned() },
