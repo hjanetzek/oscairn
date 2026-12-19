@@ -6,6 +6,7 @@
 // and the AssetResolver's answers to a worker, the rest the Rust host's. It goes with the C++ Session.
 #include "Worker.h"
 #include "worker_host.h"
+#include "clap_host.h"
 #include "oscairn/realtime.h"
 #include <algorithm>
 #include <cmath>
@@ -415,6 +416,11 @@ namespace oscairn
         oscairn_worker_host_prestart(policy.worker.data(), policy.worker.size(), sampleRate, maxFrames, policy.memoryLimit, policy.chain, count);
     }
     void dropSpareWorkers() { oscairn_worker_host_drop_spares(); }
+    void lendAssets(kick::clap::AssetResolver* assets, void (*use)(void* context, const void* table, AssetAnswer answer), void* context)
+    {
+        const auto table = oscairn_clap_assets_of(assets);
+        use(context, assets ? &table : nullptr, answer);
+    }
     std::vector<PluginHostInfo> pluginHosts()
     {
         std::vector<PluginHostInfo> result;

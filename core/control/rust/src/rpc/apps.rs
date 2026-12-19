@@ -2,7 +2,7 @@
 //! App relay, app lifecycle, and engine lifetime/timing JSON-RPC handlers (`apps.*`,
 //! `engine.{attach,release,timing}`), matching `core/control/src/json_rpc.cpp`.
 
-use super::{array, boolean, encode, fields, integer, invalid, string, Failure, JsonRpc, Result, PERMISSION_NAMES};
+use super::{array, boolean, fields, integer, invalid, string, Failure, JsonRpc, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
 use crate::session::Session;
 
@@ -124,73 +124,7 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
         "engine.timing" => {
             fields(p, &["reset"])?;
             let reset = p.member("reset").is_some() && boolean(p.member("reset"))?;
-            let histogram = |h: &crate::session::timing::Histogram| {
-                let buckets = h.counts.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-                format!(
-                    r#"{{"count":{},"max":{},"maxAt":{},"maxCpu":{},"buckets":[{}]}}"#,
-                    h.count(),
-                    encode(h.max_ns as f64 / 1e3),
-                    encode(h.max_at as f64 / 1e9),
-                    encode(h.max_cpu_ns as f64 / 1e3),
-                    buckets
-                )
-            };
-            let snapshot = |s: &crate::session::timing::Snapshot| {
-                format!(
-                    r#"{{"seconds":{},"steady":{},"startup":{}}}"#,
-                    encode(s.seconds),
-                    histogram(&s.steady),
-                    histogram(&s.startup)
-                )
-            };
-            let report = session.engine_timing(reset);
-            let instances = report
-                .instances
-                .iter()
-                .map(|i| {
-                    let nodes = i.nodes.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
-                    let parts = i.parts.iter().map(|s| quote(s)).collect::<Vec<_>>().join(",");
-                    format!(
-                        r#"{{"plugin":{},"memory":{},"inUse":{},"idle":{},"nodes":[{}],"parts":[{}],"worker":{}}}"#,
-                        quote(&i.plugin),
-                        i.memory,
-                        i.in_use,
-                        encode(i.idle),
-                        nodes,
-                        parts,
-                        quote(&i.worker)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let o = &report.open;
-            let open = format!(
-                r#"{{"name":{},"reused":{},"loaded":{},"kept":{},"total":{},"read":{},"load":{},"restore":{},"reset":{},"save":{},"beside":{},"publish":{},"callbackMax":{{"read":{},"publish":{},"after":{}}}}}"#,
-                quote(&o.name),
-                o.reused,
-                o.loaded,
-                o.kept,
-                encode(o.total),
-                encode(o.read),
-                encode(o.load),
-                encode(o.restore),
-                encode(o.reset),
-                encode(o.save),
-                encode(o.beside),
-                encode(o.publish),
-                encode(o.callback_max.read),
-                encode(o.callback_max.publish),
-                encode(o.callback_max.after)
-            );
-            let cores = std::env::var("OSCAIRN_AUDIO_THREAD_CORES").unwrap_or_default();
-            Ok(format!(
-                r#"{{"warmupBlocks":512,"bucketBounds":[16,32,64,128,256,512,1024,2048,4096,8192,16384,32768,65536],"callback":{},"lateness":{},"workers":[],"instances":[{}],"cores":{},"open":{}}}"#,
-                snapshot(&report.callback),
-                snapshot(&report.lateness),
-                instances,
-                quote(&cores),
-                open
-            ))
+            Ok(timing_json(&session.engine_timing(reset)))
         }
         "apps.removeData" => {
             fields(p, &["app"])?;
@@ -220,4 +154,111 @@ pub(super) fn call(session: &mut Session, client: &mut JsonRpc, relay: Option<&m
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }
+}
+
+/// engine.timing's result, as json_rpc.cpp writes Control::Timing.
+fn timing_json(t: &crate::session::EngineTiming) -> String {
+    use oscairn_engine_core::timing::{Histogram, Snapshot, BUCKETS, WARMUP_BLOCKS};
+    let encode = super::encode;
+    let histogram = |h: &Histogram| {
+        let b: Vec<String> = h.counts.iter().map(u64::to_string).collect();
+        format!(
+            r#"{{"count":{},"max":{},"maxAt":{},"maxCpu":{},"buckets":[{}]}}"#,
+            h.count(),
+            encode(h.max_ns as f64 / 1e3),
+            encode(h.max_at as f64 / 1e9),
+            encode(h.max_cpu_ns as f64 / 1e3),
+            b.join(",")
+        )
+    };
+    let snapshot = |s: &Snapshot| format!(r#"{{"seconds":{},"steady":{},"startup":{}}}"#, encode(s.seconds), histogram(&s.steady), histogram(&s.startup));
+    let texts = |v: &[String]| format!("[{}]", v.iter().map(|x| quote(x)).collect::<Vec<_>>().join(","));
+    let bounds: Vec<String> = (0..BUCKETS - 1).map(|i| Histogram::upper_microseconds(i).to_string()).collect();
+    let workers: Vec<String> = t
+        .workers
+        .iter()
+        .map(|w| {
+            format!(
+                r#"{{"node":{},"name":{},"roundTrip":{},"allowance":{},"late":{},"silent":{},"collect":{},"wake":{},"run":{},"busy":{},"missPanics":{},"minorFaults":{},"majorFaults":{},"cpu":{},"involuntarySwitches":{},"parts":{},"guard":{{"limit":{},"took":{},"faded":{},"fadedForTotal":{},"choked":{},"fadedForLoss":{},"lost":{},"fadedForDeadline":{},"unfit":{},"importanceMismatch":{},"heldOff":{}}},"called":{},"rested":{},"events":{},"mostEvents":{},"asleep":{},"controlSilences":{}}}"#,
+                w.node,
+                quote(&w.name),
+                snapshot(&w.round_trip),
+                encode(w.allowance),
+                w.late,
+                w.silent,
+                snapshot(&w.collect),
+                snapshot(&w.wake),
+                snapshot(&w.run),
+                w.busy,
+                w.miss_panics,
+                w.minor_faults,
+                w.major_faults,
+                snapshot(&w.cpu),
+                w.involuntary_switches,
+                texts(&w.parts),
+                encode(f64::from(w.guard.limit)),
+                encode(f64::from(w.guard.took)),
+                w.guard.faded,
+                w.guard.faded_for_total,
+                w.guard.choked,
+                w.guard.faded_for_loss,
+                w.guard.lost,
+                w.guard.faded_for_deadline,
+                w.guard.unfit,
+                w.guard.importance_mismatch,
+                w.guard.held_off,
+                w.called,
+                w.rested,
+                w.events,
+                w.most_events,
+                w.asleep,
+                w.control_silences
+            )
+        })
+        .collect();
+    let instances: Vec<String> = t
+        .instances
+        .iter()
+        .map(|i| {
+            format!(
+                r#"{{"plugin":{},"memory":{},"inUse":{},"idle":{},"nodes":{},"parts":{},"worker":{}}}"#,
+                quote(&i.plugin),
+                i.memory,
+                i.in_use,
+                encode(i.idle),
+                texts(&i.nodes),
+                texts(&i.parts),
+                quote(&i.worker)
+            )
+        })
+        .collect();
+    let o = &t.open;
+    let open = format!(
+        r#"{{"name":{},"reused":{},"loaded":{},"kept":{},"total":{},"read":{},"load":{},"restore":{},"reset":{},"save":{},"beside":{},"publish":{},"callbackMax":{{"read":{},"publish":{},"after":{}}}}}"#,
+        quote(&o.name),
+        o.reused,
+        o.loaded,
+        o.kept,
+        encode(o.total),
+        encode(o.read),
+        encode(o.load),
+        encode(o.restore),
+        encode(o.reset),
+        encode(o.save),
+        encode(o.beside),
+        encode(o.publish),
+        encode(o.callback_max.read),
+        encode(o.callback_max.publish),
+        encode(o.callback_max.after)
+    );
+    format!(
+        r#"{{"warmupBlocks":{WARMUP_BLOCKS},"bucketBounds":[{}],"callback":{},"lateness":{},"workers":[{}],"instances":[{}],"cores":{},"open":{}}}"#,
+        bounds.join(","),
+        snapshot(&t.callback),
+        snapshot(&t.lateness),
+        workers.join(","),
+        instances.join(","),
+        quote(&t.cores),
+        open
+    )
 }

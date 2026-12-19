@@ -369,6 +369,9 @@ impl Session {
         let mut ids = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let nodes = array(field(d, "nodes")?, 256)?;
+        // RFC 0045's plugin groups: each plugin placed with those its audio would be rendered with, so a policy grouping
+        // them (compute.workers) puts them in one process.
+        let placed = super::load::document_placement(nodes, array(field(d, "wires")?, super::load::MAX_AUDIO_CONNECTIONS)?)?;
         let result = (|| -> Result<(), String> {
             for node in nodes {
                 fields(
@@ -376,6 +379,7 @@ impl Session {
                     &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
                 )?;
                 let key = text(node.member("key"))?;
+                let _placement = oscairn_engine_core::PlacementScope::new(placed.get(key).cloned().unwrap_or_default());
                 let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
                 if key.len() < 6 || key.len() > 12 || !key.starts_with("node-") || !digits || !seen.insert(key.to_owned()) {
                     return Err(bad("invalid or duplicate node key"));

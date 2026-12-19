@@ -10,11 +10,14 @@ a request may hold any byte but LF (the transports' framing).
   N! poll NOW           client N's notifications at NOW nanoseconds; the next "N<" line lists them
   N! restrict BITS      client N is an app's connection with those permissions
   ! fixture KEY PATH    a file or folder used, written <KEY> in every other line (<data>: the data folder)
-  ! session RATE BLOCK  the control layer, empty, at that sample rate and largest block
+  ! session RATE BLOCK [INPUTS]  the control layer, empty, at that sample rate and largest block; INPUTS (1 to
+                        8): an audio input port of that many channels, which the graph input sends
   ! app HOST CLIENT     adopt the descriptor from HOST's apps.connect as CLIENT's socket (socket mode only)
   ! startup NAME PATH   a node from PATH, notes in, audio out, committed, the undo history cleared
   ! render BLOCKS FRAMES  each block a control tick, FRAMES of audio and a tick, then
-  < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples
+  < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples; with "midi":
+                        ["BLOCK/FRAME PORTS HEX",...] when the blocks sent MIDI to the host's outputs (Session::midiOutput).
+                        A session with inputs hears on each channel c the ramp (frame + 7c) % 64 / 64 - 0.5
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
                         without its info block (where the fresh IDs are), and a JSON file parsed
   ! env NAME VALUE      an environment variable the control layer reads, set (! unenv NAME: removed)
@@ -22,6 +25,11 @@ a request may hold any byte but LF (the transports' framing).
                         saved file damaged, a plugin made one that is not here (! remove FILE: gone)
   ! input SOURCE NAME   a MIDI input the host has, numbered SOURCE (1 to 63), named to the end of the line
   ! midi SOURCE HEX     a MIDI message (1 to 3 bytes, lowercase hex) from input SOURCE to the controller input
+  ! output NUMBER NAME  a MIDI output the host has, numbered NUMBER (1 to 63), named to the end of the line
+  ! event SOURCE HEX    a MIDI message from input SOURCE (255: untagged) into the graph, at frame 0 of the next
+                        render's first block, as the audio thread hands the host's MIDI to process()
+  ! clock STATUS SAMPLE POSITION  a MIDI clock message (hex status) at an absolute sample, song position
+                        POSITION, given to the next render's first block
   ! panel KIND COUNT ROLE FUNCTIONS FOLLOWS REST JUMP  a group of the host profile's panel controls, added to those
                         before (no arguments: none): each list comma-separated or "-", REST's "x" for unsprung, JUMP 0 or 1
   ! control NAME KIND VALUE  a panel's control by identity (knob:1, wheel:1...) moved: KIND absolute, relative or

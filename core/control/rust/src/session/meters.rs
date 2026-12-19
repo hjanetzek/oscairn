@@ -121,9 +121,10 @@ impl Session {
             let (mut stolen, mut hard_chokes) = (0, 0);
             if let Ok(nodes) = self.nodes_of(*part) {
                 for node in nodes {
-                    let cost = self.graph.note_cost(node);
-                    stolen += cost.stolen + cost.stolen_for_device;
-                    hard_chokes += cost.hard_chokes;
+                    if let Some(cost) = self.graph.note_cost(node) {
+                        stolen += cost.stolen + cost.stolen_for_device;
+                        hard_chokes += cost.hard_chokes;
+                    }
                 }
             }
             out.push(PartMeter { part: *part, peak, channels: channels.clone(), stolen, hard_chokes });
