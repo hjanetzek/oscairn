@@ -204,6 +204,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_switch_state.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_sounds.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sounds_parts.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_split_paths.txt"
@@ -304,12 +305,12 @@ if(Python3_Interpreter_FOUND)
     # Each transcript replayed twice: the first run against its recorded answers, the second against the first, audio too.
     add_test(NAME control-replay COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run
         --driver ${control_replay_driver} --driver ${control_replay_driver}
-        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_replay_transcripts})
+        --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_replay_transcripts})
     if(NOT CMAKE_CROSSCOMPILING)
         # --messages: the Rust answers with the C++'s error messages, word for word (#599).
         add_test(NAME control-replay-rust COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_rust_transcripts})
         add_test(NAME control-envelope-fuzz COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/envelope_fuzz.py"
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}" --count 20000)
         # The same over sockets: each client a connection of its own to the server of each layer (replay.py run --socket).
@@ -319,7 +320,7 @@ if(Python3_Interpreter_FOUND)
         list(REMOVE_ITEM control_rust_socket_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt")
         add_test(NAME control-replay-socket COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" run --socket --messages
             --driver $<TARGET_FILE:oscairn-replay> --driver "${oscairn_replay_rust}"
-            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> ${control_posix_fixtures} ${control_rust_socket_transcripts})
+            --fixture basic_synth=$<TARGET_FILE:oscairn_basic_synth> --fixture delay=$<TARGET_FILE:oscairn_delay> --fixture lifecycle=$<TARGET_FILE:oscairn-lifecycle-fixture> --fixture seq=$<TARGET_FILE:oscairn_step_sequencer> --fixture transpose=$<TARGET_FILE:oscairn_transpose> --fixture synth_v1=$<TARGET_FILE:kick-clap-fixture-normal> --fixture synth_v2=$<TARGET_FILE:kick-clap-fixture-v2> ${control_posix_fixtures} ${control_rust_socket_transcripts})
         set_tests_properties(control-replay-rust control-envelope-fuzz control-replay-socket PROPERTIES TIMEOUT 120)
     endif()
     add_test(NAME control-replay-self-test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay.py" self-test)

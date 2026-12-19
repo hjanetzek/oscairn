@@ -80,13 +80,13 @@ pub use parts::{
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
 pub use library::{LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry};
+pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
-pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionMove, VersionScope, VersionUndone};
+pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionMove, VersionScope, VersionUndone, VersionUsed};
 
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]
@@ -573,6 +573,8 @@ pub struct Session {
     wires: Vec<Wire>,
     next_wire: u32,
     parts: Vec<Part>,
+    // A part being loaded from a Sound: its own load is not an edit to mark it modified.
+    loading: BTreeSet<u32>,
     next_part: u32,
     // Session::meters_ and wireMeters_: the last control tick's held peaks, by part and wire.
     meters: BTreeMap<u32, Vec<f64>>,
@@ -616,6 +618,9 @@ pub struct Session {
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
     baseline: Option<Arc<undo::Model>>,
+    together: u32,
+    together_start: Option<Arc<undo::Model>>,
+    together_label: String,
     quiet: u32,
     mergeable: bool,
     grouping: u32,
@@ -866,6 +871,7 @@ impl Session {
             wires: Vec::new(),
             next_wire: 1,
             parts: Vec::new(),
+            loading: BTreeSet::new(),
             next_part: 1,
             meters: BTreeMap::new(),
             wire_meters: BTreeMap::new(),
@@ -900,6 +906,9 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             baseline: None,
+            together: 0,
+            together_start: None,
+            together_label: String::new(),
             quiet: 0,
             mergeable: false,
             grouping: 0,
