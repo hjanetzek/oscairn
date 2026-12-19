@@ -115,6 +115,9 @@ pub(super) struct State {
     digests: BTreeMap<String, Digest>,
     /// Keep the tempo playing when switching Performances (keepTempo_, issue #471).
     pub(in crate::session) keep_tempo: bool,
+    /// engine.timing's open: the last Performance opened (lastOpen_), and the one being read (read's stats).
+    pub(in crate::session) last_open: super::workers::OpenTiming,
+    pub(in crate::session) reading: super::workers::OpenTiming,
 }
 
 /// The keep-tempo setting the last engine saved (issue #471), beside the other persistent settings: an integer read as
@@ -1095,6 +1098,12 @@ fn asset_libraries() -> Result<BTreeMap<String, (String, String)>, String> {
 
 /// A part's entry (writeDocument's), its chain by node key.
 fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
+    let f = &p.from;
+    let from = if f.sound.is_empty() {
+        "null".to_owned()
+    } else {
+        format!(r#"{{"sound":{},"revision":{},"name":{},"modified":{}}}"#, quote(&f.sound)?, quote(&f.revision)?, quote(&f.name)?, f.modified)
+    };
     let chain_text = |entries: &[u32]| -> Result<String, String> {
         let mut chain = Vec::new();
         for &n in entries {
@@ -1160,7 +1169,7 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":null}}"#,
+        r#"{{"id":{},"name":{},"input":{{"kind":"{kind}","port":{},"zones":{},"devices":{},"maxNotes":{},"reserve":{},"priority":{},"receive":{}}},"chain":{},"splits":{},"output":{},"level":{},"pan":{},"mute":{},"solo":{},"bus":{},"sends":{},"midiOut":{{"devices":[],"channel":0}},"key":{},"from":{}}}"#,
         p.id,
         quote(&p.name)?,
         i.port,
@@ -1179,7 +1188,8 @@ fn part_text(p: &Part, keys: &BTreeMap<u32, String>) -> Result<String, String> {
         p.solo,
         p.bus,
         join(&sends),
-        p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text)
+        p.key.as_ref().map_or_else(|| "null".to_owned(), musical_key_text),
+        from
     ))
 }
 
