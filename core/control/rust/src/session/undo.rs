@@ -61,7 +61,7 @@ pub(super) struct Step {
     key: String, // the one thing it changed, for merging; empty when several
     when: Instant,
     before: Option<Arc<Model>>,
-    after: Option<Arc<Model>>,
+    pub(super) after: Option<Arc<Model>>,
     node: u32,
     param: u32,
     from: f64,

@@ -422,6 +422,12 @@ impl Session {
         committed?;
         Ok(flagged)
     }
+    /// Load a Sound from a folder into a part without marking the library item used.
+    pub fn load_sound_into(&mut self, part_id: u32, path: &Path) -> Result<Vec<String>, String> {
+        let prepared = self.read_sound(path, part_id)?;
+        self.merge_sound(part_id, prepared)
+    }
+
     /// `Session::loadSound`: load a library Sound into an existing part and mark it used.
     pub fn load_sound(&mut self, part_id: u32, id: &str) -> Result<Vec<String>, String> {
         let path = {
@@ -429,8 +435,7 @@ impl Session {
             let item = library.find(id).filter(|item| item.kind == "sound").cloned().ok_or_else(|| bad("no such Sound in the library"))?;
             item.path
         };
-        let prepared = self.read_sound(Path::new(&path), part_id)?;
-        let flagged = self.merge_sound(part_id, prepared)?;
+        let flagged = self.load_sound_into(part_id, Path::new(&path))?;
         self.library()?.used(id)?;
         Ok(flagged)
     }
