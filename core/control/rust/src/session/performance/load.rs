@@ -1058,7 +1058,10 @@ impl Session {
         self.performance.reading = Default::default();
         validate_tree(root)?;
         let doc = read_document(root)?;
-        self.read_value(root, free, take_playing, doc)
+        let mut prepared = self.read_value(root, free, take_playing, doc)?;
+        prepared.stats.loaded = oscairn_clap_host::plugin_instances_loaded().wrapping_sub(loads);
+        prepared.stats.read = ms(began);
+        Ok(prepared)
     }
 
     /// The same read over an already parsed document (a Sound is read as its one part's Performance shape).
@@ -1730,9 +1733,7 @@ impl Session {
             put_back(s); // let go for a fresh one: it plays on
         }
         let mut stats = std::mem::take(&mut self.performance.reading);
-        stats.loaded = oscairn_clap_host::plugin_instances_loaded().wrapping_sub(loads);
         stats.name.clone_from(&info.name);
-        stats.read = ms(began);
         Ok(Prepared {
             root: root.to_path_buf(),
             stamp: stamp(root),
