@@ -61,6 +61,8 @@ mod sharing;
 mod setlists;
 mod trust;
 mod undo;
+#[cfg(feature = "drivenbymoss")]
+mod drivenbymoss;
 mod versions;
 mod workers;
 pub use workers::{EngineTiming, InstanceTiming, Lost, WorkerFailure, WorkerStatus, WorkerTimingReport};
@@ -746,6 +748,9 @@ pub struct Session {
     held_pads: [HeldPad; PADS],
     ignored_inputs: Vec<String>,
     host_ignored: Vec<String>,
+    /// RFC drivenbymoss (draft): the DrivenByMoss controllers, on the inputs they are bound to.
+    #[cfg(feature = "drivenbymoss")]
+    drivenbymoss: crate::drivenbymoss::host::Host,
     clock_outputs: Vec<DeviceRule>,
     /// Whether the panel's TEMPO lamp was last set lit; none before the first service.
     tempo_lamp: Option<bool>,
@@ -1105,6 +1110,8 @@ impl Session {
             held_pads: [HeldPad::default(); PADS],
             ignored_inputs: Vec::new(),
             host_ignored: Vec::new(),
+            #[cfg(feature = "drivenbymoss")]
+            drivenbymoss: crate::drivenbymoss::host::Host::default(),
             clock_outputs: Vec::new(),
             tempo_lamp: None,
             link: link::State::default(),
@@ -1846,6 +1853,8 @@ impl Session {
     pub fn service(&mut self) -> Result<(), String> {
         // First: what the controls played reaches the model before anything reads it.
         self.take_controller_midi();
+        #[cfg(feature = "drivenbymoss")]
+        self.service_drivenbymoss(std::time::Instant::now());
         self.service_controllers();
         if self.shared.stopped.swap(false, Acquire) {
             self.stop_note_effects();
@@ -2356,7 +2365,11 @@ impl Session {
     pub(super) fn apply_ignored(&self) {
         let mut mask = 0u64;
         for input in &self.midi_inputs {
-            if input.source < 64 && (self.ignored_inputs.iter().any(|n| n == &input.name) || self.host_ignored.iter().any(|n| n == &input.name)) {
+            #[cfg(feature = "drivenbymoss")]
+            let controller = self.drivenbymoss.inputs().contains(&input.name);
+            #[cfg(not(feature = "drivenbymoss"))]
+            let controller = false;
+            if input.source < 64 && (controller || self.ignored_inputs.iter().any(|n| n == &input.name) || self.host_ignored.iter().any(|n| n == &input.name)) {
                 mask |= 1u64 << input.source;
             }
         }

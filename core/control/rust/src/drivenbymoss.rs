@@ -23,6 +23,7 @@ use drivenbymoss::protocol::Cmd;
 
 use crate::json::{self, Value};
 
+pub mod host;
 pub mod report;
 
 /// The commit of drivenbymoss-rust this crate is pinned to (`Cargo.toml`'s `rev`): its recorded

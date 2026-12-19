@@ -254,7 +254,20 @@ impl Midi {
         outputs.append(&mut opened);
         let endpoints = listed(&mut outputs, &ports);
         self.output_names = endpoints.iter().map(|e| e.name.clone()).collect();
+        drop(outputs);
         endpoints
+    }
+
+    /// RFC drivenbymoss (draft): what sends a message now to the open output of a name, its trailing spaces aside as
+    /// ALSA's port names have them; for the Session's DrivenByMoss controllers (their LEDs and displays).
+    #[cfg(feature = "drivenbymoss")]
+    pub fn sender_by_name(&self) -> impl FnMut(&str, &[u8]) + Send + 'static {
+        let outputs = self.outputs.clone();
+        move |name: &str, bytes: &[u8]| {
+            for output in lock(&outputs).iter_mut().filter(|o| o.info.name.trim_end_matches(' ') == name) {
+                output.port.send(bytes);
+            }
+        }
     }
 
     /// A message now, to the output at `index` of those open: a Mackie surface's feedback.

@@ -117,6 +117,9 @@ impl AudioEngine {
         session.set_controller_wake(move || waker.wake()); // RFC 0011's instant controls
         session.set_audio_host(Some(Box::new(DeviceHost(devices.clone()))));
         session.set_controller_host(Some(Box::new(PortHost(controllers.clone()))));
+        // RFC drivenbymoss (draft): the DrivenByMoss controllers' MIDI (LEDs, displays) to the output of that name.
+        #[cfg(feature = "drivenbymoss")]
+        session.set_drivenbymoss_output(Some(Box::new(midi.sender_by_name())));
         // RFC 0045: on an instrument each worker is serviced at most every 20 ms of the 5 ms ticks.
         if std::env::var_os("OSCAIRN_RELIABILITY").is_some_and(|level| level == "instrument" || level == "pass-through") {
             set_worker_service_interval(20);

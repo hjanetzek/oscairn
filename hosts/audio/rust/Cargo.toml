@@ -34,6 +34,8 @@ session = ["dep:oscairn-control"] # Mackie surfaces on the Rust Session
 # CMake's OSCAIRN_USB_GADGET: the device is a USB audio device to a computer, whose sound the engine takes (#438) and to
 # which it sends its own (#435).
 usb-gadget = ["host"]
+# RFC drivenbymoss (draft): the DrivenByMoss controllers' MIDI out and the ports their USB devices claim.
+drivenbymoss = ["host", "oscairn-control/drivenbymoss"]
 # CMake's OSCAIRN_ROLAND_FANTOM0: the engine reads a FANTOM-0's panel and keys.
 roland-fantom0 = ["host", "dep:oscairn-fantom-link"]
 
