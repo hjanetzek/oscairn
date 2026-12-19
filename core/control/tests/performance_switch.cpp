@@ -999,6 +999,28 @@ namespace
             std::printf("steps, preempted audio: the load took %.0f ms, %zu samples between, the largest step %.5f\n", w.ms, t.between, t.step);
             l.s.note(false, 1, 0); l.s.setBudget({});
         }
+        // Issue 760: a callback stopped for good must not hold a Performance switch until the 13 x fadeSeconds cap.
+        // Keep it held throughout open(); the final ramp gets one fadeSeconds, then the existing 10 x -> 13 x crawling
+        // grace. Exclude read and publish from open()'s time; one more fadeSeconds allows control-thread scheduling around fadeOut.
+        {
+            const auto lone = tempPath / "steps-lone-stopped"; many(lone, 0, argv[4], 1);
+            Live l; l.serve(4);
+            load(l.s, lone); l.serve(20);
+            l.s.note(true, 1, .8); l.serve(10);
+            l.s.setBudget({64}); l.s.forgetMeasurements();
+            const auto one = l.memoryOf(0), next = l.s.estimate(incoming.string()).memory;
+            allow(l.s, next + one / 2); l.s.forgetMeasurements();
+            l.hold.store(true, std::memory_order_release);
+            while(!l.held.load(std::memory_order_acquire)) std::this_thread::yield();
+            const auto w = load(l.s, incoming);
+            const double fadeSeconds = .15; // Session::fadeSeconds, session.h
+            const double bound = (1 + (13 - 10)) * fadeSeconds * 1000;
+            const double fadeAndOther = w.open.total - w.open.read - w.open.publish;
+            std::printf("steps, stopped audio: the load took %.0f ms, open %.0f ms, fade and other %.0f ms\n", w.ms, w.open.total, fadeAndOther);
+            check(fadeAndOther < bound + fadeSeconds * 1000, "steps, stopped audio: the switch returned within the stopped-callback bound: " + std::to_string(fadeAndOther) + " ms");
+            l.hold.store(false, std::memory_order_release);
+            l.s.note(false, 1, 0); l.s.setBudget({});
+        }
         // Issue 350: a node ringing out still renders, so its missed deadlines are the session's. The slow fixture takes 2 ms a
         // block, over 128 frames' 1.33 ms at 96 kHz: in the engine every block it renders misses, held or ringing out.
         if(slowFixture && placementPolicy().worker.empty())
