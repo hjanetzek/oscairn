@@ -72,7 +72,7 @@ namespace oscairn
         std::optional<uint32_t> permissions() const { return permissions_; }
         /// The app this connection is, set by the transport (empty for any other client): memory.reserve is its own.
         void app( std::string name ) { app_ = std::move( name ); }
-        const std::string& app() const { return app_; }
+        void record_transport( char tag, std::string_view text ) { record(tag,text); }
 
     private:
         std::optional<std::string> respond( std::string_view message );

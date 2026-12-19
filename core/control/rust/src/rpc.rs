@@ -2442,6 +2442,9 @@ impl JsonRpc {
     fn record(&mut self, tag: u8, text: &[u8]) {
         transcript::record(&mut self.client, tag, text);
     }
+    pub fn record_transport(&mut self, tag: u8, text: &[u8]) {
+        self.record(tag, text);
+    }
 }
 
 fn session_status_json(session: &Session) -> String {

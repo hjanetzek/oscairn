@@ -11,7 +11,7 @@ a request may hold any byte but LF (the transports' framing).
   N! restrict BITS      client N is an app's connection with those permissions
   ! fixture KEY PATH    a file or folder used, written <KEY> in every other line (<data>: the data folder)
   ! session RATE BLOCK  the control layer, empty, at that sample rate and largest block
-  ! startup NAME PATH   a node from PATH, notes in, audio out, committed, the undo history cleared
+  ! app HOST CLIENT     adopt the descriptor from HOST's apps.connect as CLIENT's socket (socket mode only)
   ! render BLOCKS FRAMES  each block a control tick, FRAMES of audio and a tick, then
   < {"silent":B,"hash":"H"}  whether they were all silent, and a hash of their samples
   ! files FOLDER        the files under FOLDER, by path: each one's SHA-256, a JSON file's of its text
@@ -219,10 +219,11 @@ def parse(payload, audio, names, render, messages=False):
 
 
 def over_socket(events):
-    """The events a socket replay compares: no polls, no message past the limit, nor what they answered."""
+    """The events a socket replay compares: no polls, app grants made by apps.connect, or oversized lines."""
+    app_clients = {int(e[3].split()[2]) for e in events if e[2] == b'!' and e[3].startswith(b'app ')}
     def kept(e):
         said = e[4] if e[2] == b'<' else e[3]
-        return not (e[2] in (b'!', b'<') and said.startswith(b'poll ')) and not (e[2] in (b'>', b'<') and len(said) > MESSAGE_BYTES)
+        return not (e[2] in (b'!', b'<') and said.startswith(b'poll ')) and not (e[2] == b'!' and said.startswith(b'restrict ') and e[1] in app_clients) and not (e[2] in (b'>', b'<') and len(said) > MESSAGE_BYTES)
     return [e for e in events if kept(e)]
 
 
