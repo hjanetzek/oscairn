@@ -1564,6 +1564,8 @@ impl Session {
         let apps = self.midi_inputs.iter().filter(|e| e.kind == EndpointKind::App && e.source < 64).fold(0u64, |m, e| m | 1 << e.source);
         self.shared.unshifted.store(apps, Release);
         self.release_sources(&gone);
+        #[cfg(feature = "drivenbymoss")]
+        self.drivenbymoss.bind(&self.midi_inputs);
         self.apply_ignored();
         if self.parts.iter().any(|p| !p.input.devices.is_empty() || !p.midi_out.devices.is_empty()) {
             self.resolve_selectors();
@@ -1580,6 +1582,11 @@ impl Session {
             }
             Ok::<(), String>(())
         });
+    }
+
+    /// The part the controls follow (controllers.view's part).
+    pub fn control_part(&self) -> u32 {
+        self.controller.part
     }
 
     /// Session::setControlView: what controllers.view sets.
@@ -1632,6 +1639,10 @@ impl Session {
     /// ControllerInput::midi does on the MIDI thread in the C++); service() applies them to the model.
     pub fn take_controller_midi(&mut self) {
         for (source, bytes, size) in self.controller.midi.drain() {
+            #[cfg(feature = "drivenbymoss")]
+            if self.drivenbymoss_midi(source, bytes.get(..size).unwrap_or_default()) {
+                continue; // a DrivenByMoss controller's: nothing else plays it
+            }
             self.controller_message(source, bytes.get(..size).unwrap_or_default());
         }
     }

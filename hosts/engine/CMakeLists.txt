@@ -1,5 +1,11 @@
 # The engine: audio, MIDI and the control layer in one process (hosts/README.md), in Rust (rust/), for the desktop app and the device.
 set(shell_features shell)
+# RFC drivenbymoss (draft): DrivenByMoss controllers in the Rust Session (the crate is a git dependency, so the build
+# fetches it). Run the engine with OSCAIRN_DRIVENBYMOSS=1 to bind them.
+option(OSCAIRN_DRIVENBYMOSS "DrivenByMoss controllers in the Rust Session (RFC drivenbymoss, draft)" OFF)
+if(OSCAIRN_DRIVENBYMOSS)
+    list(APPEND shell_features drivenbymoss)
+endif()
 if(OSCAIRN_ROLAND_FANTOM0)
     list(APPEND shell_features roland-fantom0)
 endif()
