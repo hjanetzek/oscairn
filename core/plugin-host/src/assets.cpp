@@ -636,7 +636,7 @@ namespace oscairn::assets
         if(found == libraries_.end()) fail(ref.path + " not found: library " + ref.library + " is not registered");
         std::error_code ec;
         if(fs::exists(fs::path(found->second.path) / ref.path, ec)) fail(ref.path + " changed since it was saved (library " + found->second.name + ")");
-        fail(ref.path + " not found in library " + found->second.name + " (" + found->second.path + ")");
+        fail(ref.path + " not found in library " + found->second.name + " (" + fs::path(found->second.path).generic_string() + ")");
     }
     std::string Store::resolve(const std::string& library, const std::string& path, std::string& hash)
     {

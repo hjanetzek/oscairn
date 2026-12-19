@@ -393,7 +393,7 @@ fn resolve_asset(root: &Path, r: &mut AssetRef) -> Result<PathBuf, String> {
     if Path::new(&lib.path).join(&r.path).exists() {
         return Err(format!("{} changed since it was saved (library {})", r.path, lib.name));
     }
-    Err(format!("{} not found in library {} ({})", r.path, lib.name, lib.path))
+    Err(format!("{} not found in library {} ({})", r.path, lib.name, lib.path.replace('\\', "/")))
 }
 
 fn export_content_asset(root: &Path, handler: &str, id: &str, types: &[item_types::ItemType]) -> Result<(String, PathBuf, Option<PathBuf>), String> {

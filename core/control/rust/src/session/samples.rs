@@ -569,9 +569,9 @@ mod tests {
         let waveform = write(&root.0, &format!("waveforms/{WAVE}.owf"), &from_hex(WAVE_BYTES)?)?;
 
         let got = assets::resolve_here_at(&root.0, "", &format!("sample:{A}"), "")?;
-        assert_eq!(got, pack_a.to_string_lossy());
+        assert_eq!(Path::new(&got), pack_a);
         let got = assets::resolve_here_at(&root.0, "", &format!("waveform:{WAVE}"), "")?;
-        assert_eq!(got, waveform.to_string_lossy());
+        assert_eq!(Path::new(&got), waveform);
 
         let wrong = assets::resolve_here_at(&root.0, "", &format!("sample:{A}"), &"0".repeat(64));
         assert!(wrong.is_err_and(|e| e.contains("its digest is not its id")));
