@@ -229,6 +229,13 @@ static void dependencies(const fs::path& root) {
     const auto duplicate=copy(items,"dependencies-duplicate");
     replaceText(duplicate/"performance.json",sorted,R"json("dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]})json");
     refused(duplicate);
+    // Both the saved list and the node references carry the same malformed hash: only syntax validation can refuse it.
+    size_t badHash=0;
+    for(const auto& hash:{std::string("x"),std::string(64,'A'),std::string(63,'0'),std::string(65,'0')}){
+        const auto folder=copy(items,("dependencies-hash-"+std::to_string(badHash++)).c_str());
+        for(int i=0;i<3;++i)replaceText(folder/"performance.json",std::string(64,'2'),hash);
+        refused(folder);
+    }
 }
 static void hosted(const char* path,const fs::path& root) {
     Session s(48000,127);const auto n=s.add("synth",path,"org.kick.test.midi");s.connectNotes(graphInput,n);s.connectAudio(n,graphOutput);s.commit();
