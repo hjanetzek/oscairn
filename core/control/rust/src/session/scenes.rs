@@ -2,10 +2,8 @@
 //! Scenes (parts.cpp's scene half, parts.h's Scene) and the master (setMaster): a scene records what plays, and
 //! selecting it gives that back for the kinds in its scope, at once or over its glide, now or at the next beat or bar.
 //!
-//! shortcut: no wires.mix, splits, sends or static faders yet. So a scene captures no lanes or sends (one read from a
-//! file keeps its own, which apply to nothing here), and every fader and pan with a slot is live; each comes with its
-//! section. Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the
-//! Performance section.
+//! Sends and split lanes are captured and applied with the part's Mix; static faders, pans and sends compile their routes.
+//! Nor are nodes marked edited for a reload (edited_, issue 333): that comes with the Performance section.
 
 use super::{NoteZone, Part, Session, Wire, WireKind, WireOwner};
 use crate::transport::TempoCurve;
@@ -249,10 +247,13 @@ impl Session {
         t
     }
 
-    /// Session::touched: whether scenes touch a parameter: every automatable, writable one the user has not set aside.
-    // shortcut: no splits yet, so no node is a split's (splitNode).
+    /// Session::touched: whether scenes touch a parameter: every automatable, writable one the user has not set aside,
+    /// except a split's own mode parameters, which follow its kind and lanes.
     fn touched(&self, node: u32, id: u32, flags: u32) -> bool {
-        flags & CLAP_PARAM_IS_AUTOMATABLE != 0 && flags & CLAP_PARAM_IS_READONLY == 0 && !self.scenes.untouched.contains(&(node, id))
+        flags & CLAP_PARAM_IS_AUTOMATABLE != 0
+            && flags & CLAP_PARAM_IS_READONLY == 0
+            && !self.split_node(node, true)
+            && !self.scenes.untouched.contains(&(node, id))
     }
 
     /// Session::capture: all of it as it is now, pending edits included. The tempo is not captured: a scene carries
@@ -272,15 +273,30 @@ impl Session {
         scene.parts = self
             .parts
             .iter()
-            .map(|p| PartState {
-                part: p.id,
-                level: p.level,
-                pan: p.pan,
-                mute: p.mute,
-                solo: p.solo,
-                sends: Vec::new(), // shortcut: no sends or splits yet (p.sends, p.splits' lanes)
-                lanes: Vec::new(),
-                zones: (scene.scope & ZONES != 0).then(|| p.input.zones.clone()),
+            .map(|p| {
+                let mut lanes = Vec::new();
+                for split in &p.splits {
+                    for (index, lane) in split.lanes.iter().enumerate() {
+                        lanes.push(LaneState {
+                            split: split.id,
+                            lane: index as u32,
+                            level: lane.level,
+                            pan: lane.pan,
+                            mute: lane.mute,
+                            solo: lane.solo,
+                        });
+                    }
+                }
+                PartState {
+                    part: p.id,
+                    level: p.level,
+                    pan: p.pan,
+                    mute: p.mute,
+                    solo: p.solo,
+                    sends: p.sends.iter().map(|send| (send.bus, send.level)).collect(),
+                    lanes,
+                    zones: (scene.scope & ZONES != 0).then(|| p.input.zones.clone()),
+                }
             })
             .collect();
         scene.values.clear();
@@ -346,7 +362,6 @@ impl Session {
                 }
             }
         }
-        // shortcut: no sends or splits yet, so a scene's sends and lanes apply to nothing.
         self.edit_mix(switched, |s| {
             if has(MIX) {
                 (s.master_level, s.master_pan) = (scene.master_level, scene.master_pan);
@@ -361,6 +376,22 @@ impl Session {
                     }
                     if has(MIX) {
                         (p.level, p.pan) = (state.level, state.pan);
+                        for send in &mut p.sends {
+                            for was in &state.sends {
+                                if was.0 == send.bus {
+                                    send.level = was.1;
+                                }
+                            }
+                        }
+                        for split in &mut p.splits {
+                            for lane in &state.lanes {
+                                if lane.split == split.id {
+                                    if let Some(l) = usize::try_from(lane.lane).ok().and_then(|i| split.lanes.get_mut(i)) {
+                                        (l.level, l.pan, l.mute, l.solo) = (lane.level, lane.pan, lane.mute, lane.solo);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -423,7 +454,7 @@ impl Session {
     }
 
     /// Session::liveOnly: whether the parts and wires differ from before only in what live gains play.
-    // shortcut: no static faders or pans, and no sends yet: every slot given is live.
+    // A slot is live only while compileWires left the corresponding gain out of the route.
     fn live_only(&self, before: &[Part], wires_before: &[Wire], level: f64, pan: f64) -> bool {
         if (level != self.master_level || pan != self.master_pan) && self.static_master {
             return false;
@@ -436,11 +467,18 @@ impl Session {
             if was.id != now.id {
                 return false;
             }
-            if self.fader_slots.contains_key(&now.id) {
+            if self.live_fader(now.id) {
                 (was.level, was.mute) = (now.level, now.mute);
             }
-            if self.pan_slots.contains_key(&now.id) {
+            if self.live_pan(now.id) {
                 was.pan = now.pan;
+            }
+            if was.sends.len() == now.sends.len() {
+                for (old, new) in was.sends.iter_mut().zip(&now.sends) {
+                    if old.bus == new.bus && self.live_send(now.id, new.bus) {
+                        old.level = new.level;
+                    }
+                }
             }
             if was != *now {
                 return false;
