@@ -312,6 +312,8 @@ struct Shared {
     end_ringing: AtomicBool, // all_notes_off: ring_out ends the last Performance's plugins at once
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
+    pause_held: AtomicBool,   // Session::pause_ (AudioPause): control thread wants whole callbacks paused
+    pause_inside: AtomicBool, // audio thread is currently inside SessionAudio::process_with
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
     // folds it (SessionAudio::fold_pressure); controls off, assignable controls play nothing.
     poly_aftertouch: AtomicBool,
@@ -322,6 +324,51 @@ struct Shared {
     held_keys: [AtomicU64; MAX_SOURCES * 2],
     // engine.timing's callback histograms (block_times, audio thread) and the device start (audio_started).
     timing: workers::CallbackTiming,
+}
+
+// AudioPause from core/engine/include/oscairn/graph.h: the session and graph each have their own pair.
+struct PauseHold {
+    shared: Arc<Shared>,
+}
+
+impl PauseHold {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared.pause_held.store(true, SeqCst);
+        while shared.pause_inside.load(SeqCst) {
+            std::thread::yield_now();
+        }
+        Self { shared }
+    }
+}
+
+impl Drop for PauseHold {
+    fn drop(&mut self) {
+        self.shared.pause_held.store(false, SeqCst);
+    }
+}
+
+struct PauseBlock {
+    shared: Arc<Shared>,
+    entered: bool,
+}
+
+impl PauseBlock {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared.pause_inside.store(true, SeqCst);
+        let entered = !shared.pause_held.load(SeqCst);
+        if !entered {
+            shared.pause_inside.store(false, SeqCst);
+        }
+        Self { shared, entered }
+    }
+}
+
+impl Drop for PauseBlock {
+    fn drop(&mut self) {
+        if self.entered {
+            self.shared.pause_inside.store(false, SeqCst);
+        }
+    }
 }
 
 fn all_notes_off(s: &Shared) {
@@ -770,6 +817,8 @@ impl Session {
             end_ringing: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
+            pause_held: AtomicBool::new(false),
+            pause_inside: AtomicBool::new(false),
             poly_aftertouch: AtomicBool::new(true),
             input_controls: AtomicBool::new(true),
             clock_ports: AtomicU64::new(0),
@@ -2287,6 +2336,11 @@ impl SessionAudio {
             self.graph.silence(outputs, frames);
             return false;
         }
+        let _pause = PauseBlock::new(self.shared.clone());
+        if !_pause.entered {
+            self.graph.silence(outputs, frames);
+            return true; // Session::setSampleRate is reactivating the plugins.
+        }
         #[cfg(test)]
         #[allow(clippy::panic)]
         if PANIC_IN_BLOCK.swap(false, Relaxed) {
@@ -2624,5 +2678,25 @@ mod tests {
         session.set_tempo(60.0).unwrap();
         block(&mut audio);
         assert_eq!(session.transport_state().tempo, 60.0);
+    }
+
+    #[test]
+    fn paused_block_leaves_transport_and_frames_untouched() {
+        let mut session = Session::new(48_000.0, 64).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.set_playing(true);
+        let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+        let outs = [left.as_mut_ptr(), right.as_mut_ptr()];
+        for _ in 0..2 {
+            assert!(audio.process(&outs, 64));
+        }
+        let beat = audio.transport.current().song_pos_beats;
+        let frames = session.shared.frames_processed.load(Relaxed);
+        let hold = PauseHold::new(session.shared.clone());
+        let rendered = audio.process(&outs, 64);
+        drop(hold);
+        assert!(rendered);
+        assert_eq!(audio.transport.current().song_pos_beats, beat, "a paused block advanced the transport");
+        assert_eq!(session.shared.frames_processed.load(Relaxed), frames, "a paused block advanced the frame counter");
     }
 }
