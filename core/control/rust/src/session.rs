@@ -1701,6 +1701,7 @@ impl Session {
         Ok(self.graph.node(node).map(|n| String::from_utf8_lossy(&n.host.parameter_text(param, value)).into_owned()).unwrap_or_default())
     }
     /// Session::sounds: a node's sound context capacity, mode and current contexts.
+    #[allow(clippy::unnecessary_cast)]
     pub fn sounds(&self, node: u32) -> Result<Sounds, String> {
         let n = self.graph.node(node).ok_or_else(|| format!("no node {node}"))?;
         let contexts = n
