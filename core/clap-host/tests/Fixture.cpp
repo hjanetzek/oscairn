@@ -121,6 +121,9 @@ struct Plugin {
     // oscillator phase and drift: a render right after loading repeats, a second one plays other levels.
     const bool noteRandom = std::getenv("KICK_FIXTURE_NOTE_RANDOM") != nullptr;
     uint32_t noteSeed = 1; float noteLevel = 1;
+    // KICK_FIXTURE_LONG_TAIL: after its note ends the output decays over seconds and the plugin never reports sleep, as a long reverb's tail.
+    const bool longTail = std::getenv("KICK_FIXTURE_LONG_TAIL") != nullptr;
+    double tail = 0;
     double modulation = 0; // audio thread: the gain's CLAP modulation, added to it in the output
     double shownMode = 0; // main thread: the mode the parameters' info last described
     clap_id timerId = CLAP_INVALID_ID;
@@ -291,6 +294,7 @@ struct Plugin {
                 if (s.kind == 3) value = std::numeric_limits<float>::quiet_NaN();
                 if (s.renderDrift && !s.offlineRender) value *= static_cast<float>(s.drift) / 2;
                 if (s.noteRandom) value *= s.noteLevel;
+                if (s.longTail && s.kind == 0) { if (c == 0) { if (s.gate) s.tail = value; else s.tail *= .99999; } value = s.gate ? value : static_cast<float>(s.tail); }
 #ifdef FIXTURE_v2_sound
                 value *= .9f;
 #endif
