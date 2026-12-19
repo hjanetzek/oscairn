@@ -5,9 +5,8 @@
 //!
 //! shortcut: the document holds the sections the Rust Session has so far (nodes and their roles, wires, parts with
 //! chains and keys, mappings, pads, the transport, the key, the master, scenes, the untouched list, controls,
-//! assignments, unlinked and momentary controls and the input settings). Its other sections are written as the C++
-//! writes them empty or at their defaults (splits, buses, sends, MIDI out and a part's Sound); each section writes its
-//! own when it is ported.
+//! assignments, unlinked and momentary controls and the input settings). MIDI out and a part's Sound are
+//! written from the part. Other unported sections are written as the C++ writes them empty or at their defaults.
 
 use super::{AssignmentKind, Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
 use super::{CURVE_KINDS, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
