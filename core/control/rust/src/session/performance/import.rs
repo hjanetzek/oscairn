@@ -706,6 +706,8 @@ impl Session {
             }
             let level = number(field(p, "level")?)?;
             let pan = number(field(p, "pan")?)?;
+            let mute = boolean(field(p, "mute")?)?;
+            let solo = boolean(field(p, "solo")?)?;
             if level < 0.0 || !(-1.0..=1.0).contains(&pan) {
                 return Err(bad("invalid part level or pan"));
             }
@@ -724,8 +726,8 @@ impl Session {
                 bus,
                 level,
                 pan,
-                mute: boolean(field(p, "mute")?)?,
-                solo: boolean(field(p, "solo")?)?,
+                mute,
+                solo,
                 sends,
                 from,
                 midi_out,
