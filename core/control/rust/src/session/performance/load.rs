@@ -97,43 +97,44 @@ pub(in crate::session) struct Prepared {
     pub(in crate::session) estimated_memory: u64,
     pub(super) next: Graph,
     pads: super::super::PadMap,
-    info: PerformanceInfo,
-    lock: Vec<LockEntry>,
+    pub(super) info: PerformanceInfo,
+    pub(super) lock: Vec<LockEntry>,
     tempo: f64,
     clock: ClockSource,
     pub(super) names: BTreeMap<u32, String>,
-    wires: Vec<Wire>,
-    parts: Vec<Part>,
+    pub(super) wires: Vec<Wire>,
+    pub(super) parts: Vec<Part>,
     next_part: u32,
     next_wire: u32,
     taken: Vec<u32>,
-    origins: BTreeMap<u32, Loaded>,
+    pub(super) origins: BTreeMap<u32, Loaded>,
     beside: Vec<Beside>,
     held: Vec<(u32, u32)>,
-    off_modes: BTreeMap<u32, OffMode>,
-    disabled: BTreeSet<u32>,
+    pub(super) off_modes: BTreeMap<u32, OffMode>,
+    pub(super) disabled: BTreeSet<u32>,
     key: MusicalKey,
     master: (f64, f64),
-    roles: BTreeMap<u32, String>,
-    sections: Sections,
-    notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
+    pub(super) roles: BTreeMap<u32, String>,
+    pub(super) sections: Sections,
+    pub(super) notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
 }
+
 
 /// What read reads after the wires: scenes, controls, the physical controls' overrides and settings (Session::Prepared's).
 #[derive(Default)]
-struct Sections {
-    scenes: Vec<Scene>,
-    untouched: Vec<(u32, u32)>,
-    next_scene: u32,
-    selected: u32,
-    mapping_scene: u32,
-    macros: Vec<Macro>,
-    next_macro: u32,
-    assignments: Vec<AssignmentOverride>,
-    unlinked: Vec<String>,
-    momentary: Vec<String>,
-    poly_aftertouch: bool,
-    controls: bool,
+pub(super) struct Sections {
+    pub(super) scenes: Vec<Scene>,
+    pub(super) untouched: Vec<(u32, u32)>,
+    pub(super) next_scene: u32,
+    pub(super) selected: u32,
+    pub(super) mapping_scene: u32,
+    pub(super) macros: Vec<Macro>,
+    pub(super) next_macro: u32,
+    pub(super) assignments: Vec<AssignmentOverride>,
+    pub(super) unlinked: Vec<String>,
+    pub(super) momentary: Vec<String>,
+    pub(super) poly_aftertouch: bool,
+    pub(super) controls: bool,
 }
 
 /// state_files::TemporaryDirectory: a folder of its own, removed with everything in it when dropped.
@@ -636,7 +637,7 @@ pub(super) fn read_lock(d: &Value) -> Result<Vec<LockEntry>, String> {
     Ok(out)
 }
 /// library.cpp's readInfo over the document already parsed.
-fn read_info(d: &Value) -> Result<PerformanceInfo, String> {
+pub(super) fn read_info(d: &Value) -> Result<PerformanceInfo, String> {
     let info = d.member("info").filter(|i| matches!(i, Value::Object(_))).ok_or("no info block")?;
     let s = |v: Option<&Value>| if let Some(Value::String(s)) = v { s.clone() } else { String::new() };
     let mut out = PerformanceInfo {
@@ -1042,6 +1043,11 @@ impl Session {
     fn read(&mut self, root: &Path, free: &mut [Free], take_playing: bool) -> Result<Prepared, String> {
         validate_tree(root)?;
         let doc = read_document(root)?;
+        self.read_value(root, free, take_playing, doc)
+    }
+
+    /// The same read over an already parsed document (a Sound is read as its one part's Performance shape).
+    pub(super) fn read_value(&mut self, root: &Path, free: &mut [Free], take_playing: bool, doc: Value) -> Result<Prepared, String> {
         let d = &doc;
         fields(
             d,
