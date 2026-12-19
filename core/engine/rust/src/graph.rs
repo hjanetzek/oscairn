@@ -1283,7 +1283,6 @@ impl Graph {
                 // SAFETY: this graph's table.
                 groupable: node.host.groupable() && !unsafe { edit::ramping(self.routes, id) },
                 late: node.host.one_block_late(),
-                ..Default::default()
             });
         }
         let planned = {
@@ -1348,6 +1347,7 @@ impl Graph {
         let held = unsafe { edit_notes::hold(self.notes) };
         let mut plan =
             Box::new(Plan { run: null_mut(), audio: null_mut(), notes: null_mut(), steps: Vec::new(), held, replacement: self.replacement, ramp_gains: false });
+        #[allow(clippy::type_complexity)]
         let mut audio_steps: Vec<(
             *const c_void,
             &plan::Step,

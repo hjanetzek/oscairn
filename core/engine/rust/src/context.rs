@@ -295,6 +295,7 @@ impl SoundContext {
         !values.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)] // the C++ signature, argument for argument
     pub fn prepare_sound(
         &self,
         name: &str,

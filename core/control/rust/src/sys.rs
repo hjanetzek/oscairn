@@ -864,6 +864,7 @@ impl MemoryPressure {
                 return 0;
             }
             // SAFETY: the dispatch context owns this count until its cancellation handler.
+            #[allow(clippy::needless_return)] // one of three cfg branches; the others follow it
             return unsafe { (*count).swap(0, Relaxed) };
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
