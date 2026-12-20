@@ -516,7 +516,7 @@ pub struct Version {
     pub parts: Vec<Part>,
 }
 
-/// Index version 2's part of a release (RFC 0050): kind, role, ID, version, items (a library's), size and installed.
+/// One RFC 0052 catalog entry: a type, a plain item ID and the content SHA-256.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TypedItem {
     pub r#type: String,
@@ -524,6 +524,7 @@ pub struct TypedItem {
     pub sha256: String,
 }
 
+/// Index version 2's part of a release (RFC 0050): kind, role, ID, version, items (a library's), size and installed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Part {
     pub kind: String,
