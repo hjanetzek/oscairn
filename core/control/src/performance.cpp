@@ -569,13 +569,26 @@ struct ItemDependency {
 };
 // RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
 bool validItemHash(const std::string& hash){return hash.size()==64 && std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');});}
+// The same reverse-DNS, at-most-128-byte type ID rule as item_types.cpp's readItemType (RFC 0023).
+bool validItemType(const std::string& type){
+    if(type.size()>128 || type.find('.')==std::string::npos)return false;
+    for(size_t at=0;;){
+        const auto end=type.find('.',at);
+        const auto word=type.substr(at,end==std::string::npos?std::string::npos:end-at);
+        if(word.empty() || !std::all_of(word.begin(),word.end(),[](char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';}))return false;
+        if(end==std::string::npos)return true;
+        at=end+1;
+    }
+}
+bool validItemReference(const std::string& type,const std::string& id){return validItemType(type) && !id.empty() && id.size()<=64;}
 // An item reference is an asset dependency with no library and `<type ID>:<id>` as its path
 // (RFC 0052). Draft 4's sample: and waveform: paths have no dotted type and stay ordinary assets.
 std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256,bool optional){
     if(!optional || !library.empty())return std::nullopt;
     const auto colon=path.find(':');if(colon==std::string::npos)return std::nullopt;
     const auto type=path.substr(0,colon),id=path.substr(colon+1);
-    if(type.empty() || id.empty() || type.find('.')==std::string::npos)return std::nullopt;
+    if(type=="sample" || type=="waveform")return std::nullopt;
+    if(!validItemReference(type,id))bad("invalid model item reference");
     if(!validItemHash(sha256))bad("invalid item sha256");
     return ItemDependency{type,id,sha256};
 }
@@ -610,7 +623,9 @@ void checkItemDependencies(V document){
     auto actual=saved.begin();
     for(const auto& want:expected){
         fields(*actual,{"type","id","sha256"});
-        if(text(field(*actual,"type"))!=want.type || text(field(*actual,"id"))!=want.id || text(field(*actual,"sha256"))!=want.sha256)
+        const auto kind=text(field(*actual,"type")),id=text(field(*actual,"id"));
+        if(!validItemReference(kind,id))bad("invalid model item reference");
+        if(kind!=want.type || id!=want.id || text(field(*actual,"sha256"))!=want.sha256)
             bad("dependencies.items does not match the nodes' item references");
         ++actual;
     }
