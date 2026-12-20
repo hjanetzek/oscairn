@@ -239,7 +239,11 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
     let mut out = Vec::new();
     for node in load::array(load::field(document, "nodes")?, 256)? {
         let Some(assets) = node.member("assets") else { continue };
-        for asset in load::array(assets, 65536)? {
+        let assets = load::array(assets, 65536)?;
+        if duplicate_dependency_key(node, "assets") {
+            return Err(bad("unknown or duplicate field"));
+        }
+        for asset in assets {
             load::fields(asset, &["library", "path", "sha256", "optional"])?;
             let optional = asset.member("optional").map(load::boolean).transpose()?.unwrap_or(false);
             if let Some(item) = item_dependency(
@@ -255,27 +259,22 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
     normalized_item_dependencies(out)
 }
 
-/// JSON objects preserve duplicate members; no file reader may choose the first one and hide another.
-fn duplicated(v: &json::Value) -> bool {
-    match v {
-        json::Value::Array(items) => items.iter().any(duplicated),
-        json::Value::Object(members) => {
-            let mut seen = std::collections::BTreeSet::new();
-            members.iter().any(|(name, value)| !seen.insert(name.as_str()) || duplicated(value))
-        }
-        _ => false,
-    }
+/// Dependency readers must not choose the first of duplicate `nodes`, `assets`, or `dependencies`
+/// members and hide a hostile reference in the second. Other JSON fields retain their recorded behavior.
+fn duplicate_dependency_key(v: &json::Value, key: &str) -> bool {
+    let json::Value::Object(members) = v else { return false };
+    members.iter().filter(|(name, _)| name == key).count() > 1
 }
 
 /// The saved list is exactly the nodes' normalized item references, including its order and lack of repeats.
 pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
-    if duplicated(document) {
-        return Err(bad("unknown or duplicate field"));
-    }
     let dependencies = load::field(document, "dependencies")?;
     load::fields(dependencies, &["items"])?;
     let saved = load::array(load::field(dependencies, "items")?, 4096)?;
     let expected = item_dependencies_of(document)?;
+    if duplicate_dependency_key(document, "nodes") || duplicate_dependency_key(document, "dependencies") {
+        return Err(bad("unknown or duplicate field"));
+    }
     if saved.len() != expected.len() {
         return Err(bad("dependencies.items does not match the nodes' item references"));
     }
