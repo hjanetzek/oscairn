@@ -606,30 +606,34 @@ std::string itemDependenciesJson(std::vector<ItemDependency> items){
         out.push_back("{\"type\":"+quote(i.type)+",\"id\":"+quote(i.id)+",\"sha256\":"+quote(i.sha256)+'}');
     return "{\"items\":"+join(out)+"}";
 }
+bool duplicatedDependencyKey(V v,std::string_view key);
 std::vector<ItemDependency> itemDependenciesOf(V document){
     std::vector<ItemDependency> out;
-    for(auto node:array(field(document,"nodes"),256))if(member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
-        fields(a,{"library","path","sha256","optional"});
-        const bool optional=member(a,"optional") && boolean(field(a,"optional"));
-        if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
+    for(auto node:array(field(document,"nodes"),256)){
+        if(member(node,"assets")){
+            const auto assets=array(field(node,"assets"),65536);
+            if(duplicatedDependencyKey(node,"assets"))bad("unknown or duplicate field");
+            for(auto a:assets){
+                fields(a,{"library","path","sha256","optional"});
+                const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+                if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
+            }
+        }
     }
     return normalizedItemDependencies(std::move(out));
 }
-bool duplicated(V v){
-    if(v->type==json_type_array){for(auto* e=static_cast<const json_array_s*>(v->payload)->start;e;e=e->next)if(duplicated(e->value))return true;return false;}
-    if(v->type!=json_type_object)return false;
-    std::set<std::string_view> seen;
-    for(auto* e=static_cast<const json_object_s*>(v->payload)->start;e;e=e->next){
-        const std::string_view key(e->name->string,e->name->string_size);
-        if(!seen.insert(key).second || duplicated(e->value))return true;
-    }
+bool duplicatedDependencyKey(V v,std::string_view key){
+    if(!v || v->type!=json_type_object)return false;
+    size_t count=0;
+    for(auto* e=static_cast<const json_object_s*>(v->payload)->start;e;e=e->next)
+        if(std::string_view(e->name->string,e->name->string_size)==key && ++count>1)return true;
     return false;
 }
 void checkItemDependencies(V document){
-    if(duplicated(document))bad("unknown or duplicate field");
     const auto dependencies=field(document,"dependencies");fields(dependencies,{"items"});
     const auto saved=array(field(dependencies,"items"),4096);
     const auto expected=itemDependenciesOf(document);
+    if(duplicatedDependencyKey(document,"nodes") || duplicatedDependencyKey(document,"dependencies"))bad("unknown or duplicate field");
     if(saved.size()!=expected.size())bad("dependencies.items does not match the nodes' item references");
     auto actual=saved.begin();
     for(const auto& want:expected){
