@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The engine built with OSCAIRN_CONTROL=rust (RFC 0049 step 4) runs the Rust Session: oscairn-engine on the null device in
-fresh data and home folders saves its startup Performance, loads it, and plays a note into a take; the take's Main.wav holds
+fresh data and home folders saves its startup Performance, loads it, and plays a note into a take; the take's Device outputs.wav holds
 the note and Notes.mid its events, and engine.timing the synth's worker's load guard.
 
     rust_session.py ENGINE
@@ -62,8 +62,10 @@ with tempfile.TemporaryDirectory() as home:
         rpc(path, 'performance.save', {'directory': saved})
         rpc(path, 'performance.load', {'directory': saved})
         assert rpc(path, 'performance.info')['name'] == 'Rust', 'the saved Performance is open'
-        names = {n['name'] for n in rpc(path, 'graph.get')['nodes']}
+        graph = rpc(path, 'graph.get')
+        names = {n['name'] for n in graph['nodes']}
         assert {'synth', 'delay', 'sequencer'} <= names, names
+        assert graph['audioOutputs'][0]['name'] == 'Device outputs', graph['audioOutputs']
 
         take = rpc(path, 'record.start')['take']
         rpc(path, 'notes.send', {'on': True, 'key': 60, 'velocity': 1.0})
@@ -82,7 +84,7 @@ with tempfile.TemporaryDirectory() as home:
             time.sleep(0.05)
         assert found and found[0]['state'] == 'done', found
         folder = found[0]['folder']
-        loudest = peak(os.path.join(folder, 'Main.wav'))
+        loudest = peak(os.path.join(folder, 'Device outputs.wav'))
         assert loudest > 0.01, 'the note is heard: peak %g' % loudest
         assert os.path.getsize(os.path.join(folder, 'Notes.mid')) > 0, 'and its events recorded'
         assert process.poll() is None, 'the engine still runs'
