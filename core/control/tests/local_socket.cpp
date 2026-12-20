@@ -471,7 +471,9 @@ namespace
                 }
                 catch(const std::exception&) { closed = true; }
                 // The other app, at its own pace, during the flood: its budget is not the flooder's.
-                if(rounds++ % 3 == 0) { check(!has(calm.call(calmAsked % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood"); ++calmAsked; }
+                ++rounds;
+                check(!has(calm.call(calmAsked % 20 ? "library.types" : "session.status"), "-32010"), "an app at a normal pace is not refused during another's flood");
+                ++calmAsked;
                 const auto at = std::chrono::steady_clock::now();
                 // Behind a save that runs past the takeover (a slow runner's disk or TSan), it is refused as busy (-32009, it did not run)
                 // within milliseconds and asked again, as the UI's client does (docs/control-protocol.md): each call stays under 200 ms,
