@@ -70,6 +70,12 @@ typedef struct
     bool (*create)(void* context, const char* file, oscairn_asset_ref_t* ref, char* message, uint32_t message_capacity);
     bool (*resolve_sample)(void* context, const oscairn_asset_ref_t* ref, char* path, uint32_t path_capacity, oscairn_sample_location_t* location,
                            char* message, uint32_t message_capacity);
+    /* RFC 0052 (draft 5's list): the installed library items of `type` (1 to 128 bytes) whose document version is at most max_version (0: any),
+     * as the control layer's assets.items lists them, written into items, at most capacity; returns how many it wrote. Any thread (a worker's
+     * request may come from a restart's), so it reads what the control layer published, never the library itself. Its own context:
+     * the control layer's, not the store's. Null: no items. Each other member null: that call fails, as with no store. */
+    void* items_context;
+    uint32_t (*items)(void* items_context, const char* type, uint32_t max_version, oscairn_item_t* items, uint32_t capacity);
 } oscairn_clap_assets;
 
 /* The process's accelerators (oscairn.hardware, RFC 0004), kick::clap::HardwareAccess's calls on its context: owner is

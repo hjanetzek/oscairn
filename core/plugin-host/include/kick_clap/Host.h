@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -141,6 +142,10 @@ struct AssetResolver {
     // Throws std::exception carrying the reason.
     struct SampleLocation { std::string pack; uint64_t offset = 0, length = 0, preload = 0; };
     virtual SampleLocation resolveSample(const std::string&) { throw std::runtime_error("this host has no sample store"); }
+    // The installed library items of a type (oscairn.assets draft 5's list, RFC 0052), as the control layer's assets.items
+    // lists them: written into out, at most capacity, and how many were. Any thread (a worker restarting asks from its
+    // supervisor). The control layer sets it; empty: no items.
+    std::function<uint32_t(const char* type, uint32_t maxVersion, oscairn_item_t* out, uint32_t capacity)> items;
 };
 
 // Whether a transport moved other than by playing on since the last call: its flags, tempo or time

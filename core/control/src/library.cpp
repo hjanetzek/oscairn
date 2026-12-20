@@ -770,7 +770,34 @@ namespace oscairn
         // Rows of files gone, or no longer listed, leave the index.
         index_->keep(seen);
         // Favorites and recents of items that went stay in the user file, for when they return.
+        publish();
         return uint32_t(items_.size());
+    }
+
+    void Library::publishTo(const std::shared_ptr<ItemListing>& listing)
+    {
+        listing_ = listing;
+        publish();
+    }
+
+    void Library::publish() const
+    {
+        if(const auto listing = listing_.lock())
+        {
+            auto all = std::make_shared<const std::vector<Control::LibraryItem>>(allItems_);
+            std::lock_guard held(listing->lock);
+            listing->listed = std::move(all);
+        }
+    }
+
+    std::shared_ptr<const std::vector<Control::LibraryItem>> listedItems(const std::shared_ptr<ItemListing>& listing)
+    {
+        { std::lock_guard held(listing->lock); if(listing->listed) return listing->listed; }
+        auto library = std::make_unique<Library>(); // not under the lock: its rescan publishes
+        library->publishTo(listing);
+        std::lock_guard held(listing->lock);
+        if(!listing->opened) listing->opened = std::move(library);
+        return listing->listed;
     }
 
     Control::LibraryResult Library::query(const Control::LibraryQuery& q) const

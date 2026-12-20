@@ -635,6 +635,50 @@ pub struct Library {
     tag_colors: BTreeMap<String, String>,
     index: Option<Index>,        // opened at the first rescan
     extraction: Option<Extraction>, // started when a file first needs its extractor
+    listing: Option<&'static ItemListing>, // where each rescan publishes what oscairn.assets draft 5 lists (RFC 0052)
+}
+
+/// What a listing published: the library's types and every item, at its last rescan.
+pub type Listed = Arc<(Vec<ItemType>, Vec<LibraryItem>)>;
+/// RFC 0052: what oscairn.assets draft 5's list reads, from any thread and apart from the Session, which may be inside a call
+/// to the plugin: the session's library at its last rescan, or one the list opened before the session did, for it to take.
+#[derive(Default)]
+pub struct ItemListing {
+    listed: Mutex<Option<Listed>>,
+    opened: Mutex<Option<Library>>,
+    closed: AtomicBool, // the session is gone: nothing is listed, and nothing opened
+}
+impl ItemListing {
+    /// What to list from: the last published, else a library opened now and kept for the session (none once closed).
+    pub fn listed(&'static self) -> Option<Listed> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(listed) = lock(&self.listed).clone() {
+            return Some(listed);
+        }
+        let mut library = Library::new(Path::new(""), super::item_types::built_in(), "").ok()?;
+        library.publish_to(self);
+        let listed = lock(&self.listed).clone();
+        lock(&self.opened).get_or_insert(library);
+        listed
+    }
+    /// The library the list opened, for the session to keep as its own.
+    pub fn take_opened(&self) -> Option<Library> {
+        lock(&self.opened).take()
+    }
+    /// The session let its library go (its types changed): the next list opens it again.
+    pub fn forget(&self) {
+        *lock(&self.listed) = None;
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        *lock(&self.listed) = None;
+        *lock(&self.opened) = None;
+    }
+}
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Library {
@@ -659,6 +703,7 @@ impl Library {
             tag_colors: BTreeMap::new(),
             index: None,
             extraction: None,
+            listing: None,
         };
         remove_stale_staging(&l.home);
         l.read_user();
@@ -929,7 +974,19 @@ impl Library {
         // Rows of files gone, or no longer listed, leave the index.
         index.keep(&seen);
         // Favorites and recents of items that went stay in the user file, for when they return.
-        items.len() as u32
+        let n = items.len() as u32;
+        self.publish();
+        n
+    }
+    /// Publishes to `listing` at every rescan from now on, and now.
+    pub fn publish_to(&mut self, listing: &'static ItemListing) {
+        self.listing = Some(listing);
+        self.publish();
+    }
+    fn publish(&self) {
+        if let Some(listing) = self.listing.filter(|l| !l.closed.load(Ordering::SeqCst)) {
+            *lock(&listing.listed) = Some(Arc::new((self.types.clone(), self.all_items.clone())));
+        }
     }
 
     pub fn query(&self, q: &LibraryQuery) -> LibraryResult {

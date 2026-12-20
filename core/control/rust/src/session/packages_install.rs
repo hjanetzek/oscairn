@@ -2650,6 +2650,7 @@ impl Session {
             Ok(())
         })();
         self.library = None; // package installs can declare types; reopen the cached library next time
+        self.item_listing.forget();
 
         if let Err(err) = apply {
             for f in undo_files.into_iter().rev() {

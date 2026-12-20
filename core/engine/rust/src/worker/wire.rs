@@ -44,6 +44,7 @@ pub const INVALID: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_INV
 pub const CREATE_ASSET: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_CREATE_ASSET as u8;
 pub const LIBRARY_ROOT: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_LIBRARY_ROOT as u8;
 pub const RESOLVE_SAMPLE: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_RESOLVE_SAMPLE as u8;
+pub const ITEMS: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_ITEMS as u8;
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);
