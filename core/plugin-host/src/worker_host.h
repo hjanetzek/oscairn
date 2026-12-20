@@ -76,7 +76,7 @@ int oscairn_worker_host_reset(const oscairn_worker_node* node);
 bool oscairn_worker_host_save_sound(const oscairn_worker_node* node, uint32_t id, const char* directory, size_t size);
 bool oscairn_worker_host_sound_values(const oscairn_worker_node* node, uint32_t id, void (*each)(void*, const oscairn_sound_parameter_t*), void* to);
 bool oscairn_worker_host_prepare_snapshot(const oscairn_worker_node* node, const char* directory, size_t size, uint32_t* ids /* 16 */);
-void oscairn_worker_host_set_assets(const oscairn_worker_node* node, void* assets);
+void oscairn_worker_host_set_assets(const oscairn_worker_node* node, const void* assets); /* an oscairn_clap_assets (clap_host.h), copied; null: none */
 bool oscairn_worker_host_asset_dependencies(const oscairn_worker_node* node,
                                             void (*each)(void*, const char*, size_t, const char*, size_t, const char*, size_t, bool), void* to);
 bool oscairn_worker_host_show_window(const oscairn_worker_node* node, bool show, const char* title, size_t size);

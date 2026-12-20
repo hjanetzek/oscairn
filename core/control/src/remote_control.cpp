@@ -5,6 +5,7 @@
 #include "JsonInput.h"
 #include "CurveJson.h"
 #include "oscairn/setlist.h"
+#include "oscairn/item_types.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -1002,6 +1003,19 @@ namespace oscairn
     {auto doc=impl_->call("assets.register","{\"folder\":"+quote(folder)+"}",600000);auto r=field(doc.get(),"result");return {string(field(r,"library")),string(field(r,"directory"))};}
     kick::clap::AssetReference RemoteControl::importAsset(const std::string& file)
     {auto doc=impl_->call("assets.import","{\"file\":"+quote(file)+"}",60000);auto r=field(doc.get(),"result");return {string(field(r,"library")),string(field(r,"path")),string(field(r,"sha256"))};}
+    Control::AssetItems RemoteControl::assetItems(const std::string& type,uint32_t maxVersion)
+    {
+        auto doc=impl_->call("assets.items","{\"type\":"+quote(type)+",\"maxVersion\":"+std::to_string(maxVersion)+"}");
+        const auto t=itemType(type);const auto kind=t?t->kind():type;
+        const auto r=field(doc.get(),"result");Control::AssetItems out;out.truncated=boolean(field(r,"truncated"));
+        for(auto v:array(field(r,"items")))
+        {
+            Control::LibraryItem item;item.kind=kind;item.id=string(field(v,"id"));item.name=string(field(v,"name"));
+            item.hash=string(field(v,"sha256"));item.library=string(field(v,"library"));item.path=string(field(v,"path"));item.version=integer(field(v,"version"));
+            out.items.push_back(std::move(item));
+        }
+        return out;
+    }
     std::vector<Control::AssetLibrary> RemoteControl::assetLibraries() const
     {
         auto doc=impl_->call("assets.libraries");std::vector<AssetLibrary> result;

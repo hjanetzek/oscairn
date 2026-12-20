@@ -283,6 +283,33 @@ extern "C" fn library_root(c: *mut c_void, library: *const c_char, min_version: 
         _ => false,
     }
 }
+/// oscairn.assets draft 5's item_count (RFC 0052): one exchange with the engine, whose answer the worker's host keeps as the
+/// instance's snapshot. An item whose fields the engine sent too long for oscairn_item_t is left out, never cut short.
+extern "C" fn items(c: *mut c_void, type_: *const c_char, max_version: u32, out: *mut oscairn_clap_sys::oscairn_item_t, capacity: u32) -> u32 {
+    let Ok(mut answer) = engine(c).ask(ITEMS, Writer::default().str(&text_of(type_, 128)).u32(max_version)) else { return 0 };
+    let Ok(n) = answer.count(28) else { return 0 }; // seven fields of at least four bytes
+    let mut written = 0;
+    for _ in 0..n {
+        let Ok(fields) = (0..6).map(|_| answer.raw()).collect::<Result<Vec<_>, _>>() else { break };
+        let Ok(version) = answer.u32() else { break };
+        if written == capacity {
+            continue;
+        }
+        // SAFETY: the host's buffer of `capacity` items; plain old data, all zeros valid.
+        let item = unsafe { &mut *out.add(written as usize) };
+        *item = oscairn_clap_sys::oscairn_item_t::default();
+        let slots: [&mut [c_char]; 6] = [&mut item.type_, &mut item.id, &mut item.name, &mut item.sha256, &mut item.library, &mut item.path];
+        if fields.iter().zip(&slots).any(|(f, slot)| f.len() >= slot.len() || f.contains(&0)) {
+            continue;
+        }
+        for (f, slot) in fields.iter().zip(slots) {
+            put(slot.as_mut_ptr(), slot.len(), f);
+        }
+        item.version = version;
+        written += 1;
+    }
+    written
+}
 extern "C" fn create(c: *mut c_void, file: *const c_char, r: *mut AssetRef, message: *mut c_char, size: u32) -> bool {
     let answer = engine(c).ask(CREATE_ASSET, Writer::default().str(&text_of(file, 4096))).and_then(|mut a| Ok((a.raw()?, a.raw()?, a.raw()?)));
     match answer {
@@ -942,6 +969,8 @@ impl<const H: u8> Worker<H> {
             library_root: Some(library_root),
             create: Some(create),
             resolve_sample: Some(resolve_sample),
+            items_context: (&*self.engine as *const Engine).cast_mut().cast(),
+            items: Some(items),
         }
     }
     /// Replies with the node's index and description, then maps the shared block the engine sends for it, if any, and

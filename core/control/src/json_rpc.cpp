@@ -655,7 +655,7 @@ namespace oscairn
                 {"performance.save",Library},{"performance.load",Library},{"performance.reload",Library},{"performance.prepare",Library},{"performance.warmth",Library},{"performance.export",Library},{"performance.info",Library},
                 {"performance.setInfo",Library},{"performance.contents",Library},{"performance.import",Library},{"budget.estimate",Library},
                 {"audition.start",Library},{"audition.stop",Library},{"audition.switch",Library},{"audition.get",Library},
-                {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},
+                {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},{"assets.items",Library},
                 {"record.start",Library},{"record.stop",Library},{"record.retro",Library},{"record.get",Library},{"record.takes",Library},{"record.delete",Library},
                 {"record.rename",Library},{"record.play",Library},{"record.storage",Library},{"record.export",Library},{"record.exportJob",Library},{"record.exportCancel",Library},{"record",Library},
                 {"packages.list",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
@@ -1723,6 +1723,21 @@ namespace oscairn
                 auto optional=[&](const char* name){return member(p,name)?std::string(string(member(p,name))):std::string();};
                 if(member(p,"parameters"))for(auto v:array(member(p,"parameters"),128,0)){fields(v,{"id","value"});patch.push_back({integer(member(v,"id")),number(member(v,"value"))});}
                 try{return "{\"context\":"+std::to_string(c.prepareSound(n,std::string(string(member(p,"name"))),patch,optional("state"),optional("preset"),optional("sfz"),optional("library"),optional("directory")))+'}';}
+                catch(const std::runtime_error& e){throw Failure{-32005,e.what()};}
+            }
+            if(method=="assets.items")
+            {
+                fields(p,{"type","maxVersion"});
+                const auto type=std::string(string(member(p,"type")));
+                uint32_t maxVersion=0;
+                if(member(p,"maxVersion"))maxVersion=integer(member(p,"maxVersion"));
+                try
+                {
+                    const auto r=c.assetItems(type,maxVersion);std::vector<std::string> items;
+                    for(const auto& item:r.items)items.push_back("{\"type\":"+quote(type)+",\"id\":"+quote(item.id)+",\"name\":"+quote(item.name)+",\"sha256\":"+quote(item.hash)+",\"library\":"+quote(item.library)+",\"path\":"+quote(item.path)+",\"version\":"+std::to_string(item.version)+'}');
+                    return "{\"items\":"+join(items)+",\"truncated\":"+(r.truncated?"true":"false")+'}';
+                }
+                catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::runtime_error& e){throw Failure{-32005,e.what()};}
             }
             if(method=="assets.register")

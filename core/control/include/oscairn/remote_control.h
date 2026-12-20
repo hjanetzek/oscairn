@@ -80,6 +80,7 @@ namespace oscairn
         PerformanceInfo performanceInfo() const override;
         void setPerformanceInfo(const PerformanceInfo& info) override;
         LibraryResult libraryQuery(const LibraryQuery& query) override;
+        AssetItems assetItems(const std::string& type, uint32_t maxVersion) override;
         void libraryFavorite(const std::string& id, bool favorite) override;
         void libraryTag(const std::string& tag, bool hidden, const std::string& color) override;
         uint32_t libraryRescan() override;

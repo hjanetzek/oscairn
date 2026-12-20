@@ -146,8 +146,8 @@ impl Plugin {
     pub fn set_assets(&self, assets: Option<oscairn_clap_assets>) {
         match self {
             Plugin::Clap(h) => h.set_assets(assets),
-            // The worker's requests are answered from the resolver the table is over (face.rs's answer).
-            Plugin::Worker(w) => w.set_assets(assets.map_or(std::ptr::null_mut(), |a| a.context)),
+            // The worker's requests are answered from the resolver the table is over (face.rs's answer), its list from the table's items.
+            Plugin::Worker(w) => w.set_assets(assets),
         }
     }
     pub fn show_window(&self, show: bool, title: &str) -> Result<(), Failure> {

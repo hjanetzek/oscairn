@@ -13,7 +13,7 @@ use clap_sys::factory::preset_discovery::*;
 use clap_sys::timestamp::clap_timestamp;
 use clap_sys::universal_plugin_id::clap_universal_plugin_id;
 use clap_sys::version::clap_version_is_compatible;
-use oscairn_clap_sys::ids::{OSCAIRN_EXT_ASSETS, OSCAIRN_EXT_ASSETS_DRAFT_2, OSCAIRN_EXT_ASSETS_DRAFT_3};
+use oscairn_clap_sys::ids::{OSCAIRN_EXT_ASSETS, OSCAIRN_EXT_ASSETS_DRAFT_2, OSCAIRN_EXT_ASSETS_DRAFT_3, OSCAIRN_EXT_ASSETS_DRAFT_4};
 use oscairn_clap_sys::oscairn_host_assets_t;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -292,7 +292,7 @@ unsafe extern "C" fn indexer_extension(i: *const clap_preset_discovery_indexer, 
     // SAFETY: the indexer we made, its Indexing; the plugin's ID, or null.
     let (d, id) = unsafe { (&*(*i).indexer_data.cast::<Indexing>(), (!id.is_null()).then(|| CStr::from_ptr(id))) };
     // oscairn.assets for library_root only (resolve and create need a plugin instance's host); not draft 1, whose resolve this has not.
-    let asked = id.is_some_and(|id| [OSCAIRN_EXT_ASSETS, OSCAIRN_EXT_ASSETS_DRAFT_3, OSCAIRN_EXT_ASSETS_DRAFT_2].contains(&id));
+    let asked = id.is_some_and(|id| [OSCAIRN_EXT_ASSETS, OSCAIRN_EXT_ASSETS_DRAFT_4, OSCAIRN_EXT_ASSETS_DRAFT_3, OSCAIRN_EXT_ASSETS_DRAFT_2].contains(&id));
     if asked && d.assets.is_some() {
         std::ptr::from_ref(&LIBRARIES.0).cast()
     } else {
@@ -300,7 +300,7 @@ unsafe extern "C" fn indexer_extension(i: *const clap_preset_discovery_indexer, 
     }
 }
 static LIBRARIES: Table<oscairn_host_assets_t> =
-    Table(oscairn_host_assets_t { resolve: None, library_root: Some(library_root), create: None, resolve_sample: None });
+    Table(oscairn_host_assets_t { resolve: None, library_root: Some(library_root), create: None, resolve_sample: None, item_count: None, item_get: None });
 unsafe extern "C" fn library_root(owner: *const c_void, library: *const c_char, min: *const c_char, path: *mut c_char, capacity: u32) -> bool {
     let i = owner.cast::<clap_preset_discovery_indexer>();
     if i.is_null() || library.is_null() || path.is_null() || capacity == 0 {
