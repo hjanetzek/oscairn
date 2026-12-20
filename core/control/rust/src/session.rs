@@ -316,6 +316,7 @@ struct Shared {
     end_ringing: AtomicBool, // all_notes_off: ring_out ends the last Performance's plugins at once
     dropped_notes: AtomicU64,
     frames_processed: AtomicU64,
+    block_frames: AtomicU32, // the audio thread's last block (Session::blockFrames_)
     pause_held: AtomicBool,   // Session::pause_ (AudioPause): control thread wants whole callbacks paused
     pause_inside: AtomicBool, // audio thread is currently inside SessionAudio::process_with
     // The Performance's input (input.get/set): poly aftertouch (the default) passes key pressure per note, channel (false)
@@ -828,6 +829,7 @@ impl Session {
             end_ringing: AtomicBool::new(false),
             dropped_notes: AtomicU64::new(0),
             frames_processed: AtomicU64::new(0),
+            block_frames: AtomicU32::new(0),
             pause_held: AtomicBool::new(false),
             pause_inside: AtomicBool::new(false),
             poly_aftertouch: AtomicBool::new(true),
@@ -2532,6 +2534,7 @@ impl SessionAudio {
         }
         self.transport.advance(frames);
         self.shared.frames_processed.fetch_add(u64::from(frames), Relaxed);
+        self.shared.block_frames.store(frames, Relaxed);
         ok
     }
 
@@ -2754,6 +2757,22 @@ mod tests {
         let instance = report.instances.iter().find(|instance| instance.in_use).ok_or("no ringing-out instance")?;
         assert!(instance.nodes.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_cpu_budget_sets_the_shared_voice_budget() {
+        // budget.cpp's measure: a profile's CPU budget (a device's) is the share of each block the notes may take, as the
+        // C++ gives the graph; without one the load guard's -1. A budget set used to leave the graph with none, guard off.
+        let mut session = Session::new(48_000.0, 128).unwrap();
+        let mut audio = session.take_audio().unwrap();
+        session.service().unwrap();
+        assert_eq!(session.graph.voice_budget(), -1.0, "with no budget, the load guard");
+        session.set_budget(Budget { cpu: 0.75, ..Budget::default() }).unwrap();
+        let (mut left, mut right) = ([0.0f32; 128], [0.0f32; 128]);
+        assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 128));
+        session.service().unwrap();
+        assert!((session.graph.voice_budget() - 2000.0).abs() < 1e-3, "0.75 of a 128-frame block at 48 kHz: {}", session.graph.voice_budget());
+        assert!(session.load_guard());
     }
 
     #[test]
