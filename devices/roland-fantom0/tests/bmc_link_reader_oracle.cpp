@@ -173,12 +173,12 @@ namespace
             auto quiet = [&] { std::lock_guard l( lock ); const auto s = reader.stats(); return s.frames + s.messages + s.stale + s.unknown; };
             auto waitQuiet = [&] {
                 uint64_t last = quiet();
-                unsigned same = 0;
+                auto quietSince = std::chrono::steady_clock::now();
                 for( auto until = std::chrono::steady_clock::now() + 5s; std::chrono::steady_clock::now() < until; std::this_thread::sleep_for( 5ms ) )
                 {
                     const uint64_t n = quiet();
-                    if( n == last ) { if( ++same >= 40 ) return; }
-                    else { same = 0; last = n; }
+                    if( n == last ) { if( std::chrono::steady_clock::now() - quietSince >= 150ms ) return; }
+                    else { last = n; quietSince = std::chrono::steady_clock::now(); }
                 }
             };
             waitQuiet();

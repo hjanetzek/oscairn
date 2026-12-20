@@ -42,6 +42,8 @@ mod tty {
         pub const O_NOCTTY: c_int = 0x100;
         pub const O_NONBLOCK: c_int = 0x800;
         pub const TCSANOW: c_int = 0;
+        pub const F_SETFD: c_int = 2;
+        pub const FD_CLOEXEC: c_int = 1;
         pub const F_GETFL: c_int = 3;
         pub const F_SETFL: c_int = 4;
         pub const LCHECK: Flag = 0x8 | 0x10 | 0x20 | 0x40 | 0x2; // ECHO ECHOE ECHOK ECHONL ICANON
@@ -66,6 +68,8 @@ mod tty {
         pub const O_NOCTTY: c_int = 0x20000;
         pub const O_NONBLOCK: c_int = 0x4;
         pub const TCSANOW: c_int = 0;
+        pub const F_SETFD: c_int = 2;
+        pub const FD_CLOEXEC: c_int = 1;
         pub const F_GETFL: c_int = 3;
         pub const F_SETFL: c_int = 4;
         pub const LCHECK: Flag = 0x8 | 0x2 | 0x4 | 0x10 | 0x100; // ECHO ECHOE ECHOK ECHONL ICANON
@@ -88,6 +92,10 @@ mod tty {
 
 use tty::*;
 
+/// Serializes pty creation (until FD_CLOEXEC is set) against spawning the oracle subprocess, so a
+/// sibling test's oracle cannot inherit an open pty master and keep the slave open after `close`.
+static FORK_LOCK: Mutex<()> = Mutex::new(());
+
 /// A pty master and the slave's path (what the reader opens in place of /dev/ttyGS0).
 struct Pty {
     master: Option<File>,
@@ -96,8 +104,13 @@ struct Pty {
 
 impl Pty {
     fn open() -> Pty {
-        let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
-        assert!(fd >= 0, "a pty master");
+        let fd = {
+            let _guard = FORK_LOCK.lock().unwrap();
+            let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+            assert!(fd >= 0, "a pty master");
+            assert_eq!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) }, 0, "FD_CLOEXEC");
+            fd
+        };
         assert_eq!(unsafe { grantpt(fd) }, 0, "grantpt");
         assert_eq!(unsafe { unlockpt(fd) }, 0, "unlockpt");
         let mut buf = [0 as std::os::raw::c_char; 128];
@@ -183,7 +196,10 @@ static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// The oracle's output for `args` with `input` on stdin.
 fn run_oracle(args: &[String], input: &[u8]) -> String {
-    let mut child = Command::new(&*ORACLE).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle");
+    let mut child = {
+        let _guard = FORK_LOCK.lock().unwrap();
+        Command::new(&*ORACLE).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("runs the oracle")
+    };
     let mut stdin = child.stdin.take().expect("the oracle's stdin");
     let input = input.to_vec();
     let writer = thread::spawn(move || stdin.write_all(&input));
@@ -268,18 +284,17 @@ fn wait_quiet(reader: &LinkReader) {
     };
     let until = Instant::now() + Duration::from_secs(5);
     let mut last = quiet();
-    let mut same = 0u32;
+    let mut quiet_since = Instant::now();
     while Instant::now() < until {
         sleep_ms(5);
         let n = quiet();
         if n == last {
-            same += 1;
-            if same >= 40 {
+            if quiet_since.elapsed() >= Duration::from_millis(150) {
                 return;
             }
         } else {
-            same = 0;
             last = n;
+            quiet_since = Instant::now();
         }
     }
 }
