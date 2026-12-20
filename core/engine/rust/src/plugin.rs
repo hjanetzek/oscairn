@@ -204,6 +204,15 @@ impl Plugin {
     pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
         each!(self, h => h.asset_dependencies())
     }
+    pub fn has_item_choice(&self) -> bool {
+        each!(self, h => h.has_item_choice())
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_clap_sys::oscairn_item_t>) -> Result<(), Failure> {
+        each!(self, h => h.set_item(picker, type_, item))
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        each!(self, h => h.get_item(picker))
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         each!(self, h => h.sound_contexts())
     }

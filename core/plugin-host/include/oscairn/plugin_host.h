@@ -109,6 +109,13 @@ namespace oscairn
         // Main thread. Sound assets (RFC 0009): where the plugin resolves them, and which it uses.
         virtual void setAssets(kick::clap::AssetResolver*) noexcept {}
         virtual std::vector<kick::clap::AssetReference> assetDependencies() const { return {}; }
+        // Main thread. The host's model picker (oscairn.item-choice/draft-1, RFC 0052):
+        // setItem hands an oscairn_item_t (or null for the plugin's built-in choice) while the plugin
+        // may be processing, throwing on refusal with the plugin's message; getItem returns {id, sha256},
+        // or empty for the built-in choice or an unknown picker.
+        virtual bool hasItemChoice() const noexcept { return false; }
+        virtual void setItem(const std::string& /*picker*/, const std::string& /*type*/, const oscairn_item_t* /*item*/) { throw std::invalid_argument("Plugin does not support item choice"); }
+        virtual std::optional<std::pair<std::string, std::string>> getItem(const std::string& /*picker*/) const { return {}; }
         virtual void saveState(const std::string&) { throw std::runtime_error("Plugin state saving is unsupported"); }
         virtual void loadState(const std::string&) { throw std::runtime_error("Plugin state restoration is unsupported"); }
         virtual std::vector<PresetInfo> presets() { return {}; }

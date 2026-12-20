@@ -543,6 +543,16 @@ impl WorkerPlugin {
         let s = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         Ok(self.node.asset_dependencies().map_err(failure)?.into_iter().map(|(l, p, h, o)| (s(l), s(p), s(h), o)).collect())
     }
+    pub fn has_item_choice(&self) -> bool {
+        self.node.has_item_choice()
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_clap_sys::oscairn_item_t>) -> Result<(), Failure> {
+        self.node.set_item(picker.as_bytes(), type_.as_bytes(), item).map_err(failure)
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        let s = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        Ok(self.node.get_item(picker.as_bytes()).map_err(failure)?.map(|(i, h)| (s(i), s(h))))
+    }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         self.node.sound_contexts().unwrap_or_default()
     }

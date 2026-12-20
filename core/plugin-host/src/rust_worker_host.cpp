@@ -297,6 +297,17 @@ namespace oscairn
                     static_cast<std::vector<kick::clap::AssetReference>*>(to)->push_back({std::string(l, ln), std::string(p, pn), std::string(s, sn), optional}); }, &refs));
                 return refs;
             }
+            bool hasItemChoice() const noexcept override { return oscairn_worker_host_has_item_choice(node_); }
+            void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override
+            {
+                check(oscairn_worker_host_set_item(node_, picker.data(), picker.size(), type.data(), type.size(), item));
+            }
+            std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override
+            {
+                char id[65]{}, sha256[65]{};
+                if (!answered(oscairn_worker_host_get_item(node_, picker.data(), picker.size(), id, sha256))) return {};
+                return std::pair<std::string, std::string>{id, sha256};
+            }
             const kick::clap::Descriptor& descriptor() const noexcept override { return descriptor_; }
             const std::vector<kick::clap::Parameter>& parameters() const noexcept override { return parameters_; }
             const std::vector<kick::clap::Port>& inputPorts() const noexcept override { return inputs_; }

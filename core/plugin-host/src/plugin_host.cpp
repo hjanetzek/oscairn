@@ -187,6 +187,15 @@ namespace oscairn
                 checked(rust_clap_asset_dependencies(host,[](void* to,const oscairn_clap_asset* a){static_cast<std::vector<kick::clap::AssetReference>*>(to)->push_back({a->library,a->path,a->sha256,a->optional});},&r));
                 return r;
             }
+            bool hasItemChoice() const noexcept override { return rust_clap_has_item_choice(host); }
+            void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override {
+                checked(rust_clap_set_item(host, picker.c_str(), type.c_str(), item));
+            }
+            std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override {
+                char id[65]{}, sha256[65]{};
+                if (!checked(rust_clap_get_item(host, picker.c_str(), id, sha256))) return {};
+                return std::pair<std::string, std::string>{id, sha256};
+            }
             void saveSnapshot(const std::string& directory) override {
                 if(soundContextCapacity() && !rust_clap_supports_sound_snapshot(host))throw std::runtime_error("Native engine has no complete sound-context snapshot interface");
                 PluginHost::saveSnapshot(directory);

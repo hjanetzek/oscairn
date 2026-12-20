@@ -389,6 +389,57 @@ pub unsafe extern "C" fn oscairn_worker_host_asset_dependencies(
     })
 }
 #[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_has_item_choice(n: *const Node) -> bool {
+    // SAFETY: the face's node.
+    unsafe { node(n) }.has_item_choice()
+}
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_set_item(
+    n: *const Node,
+    picker: *const c_char,
+    picker_size: usize,
+    type_: *const c_char,
+    type_size: usize,
+    item: *const oscairn_clap_sys::oscairn_item_t,
+) -> bool {
+    // SAFETY: the face's node, strings and optional item.
+    ok(unsafe { node(n).set_item(bytes(picker, picker_size), bytes(type_, type_size), item.as_ref()) }, |_| {})
+}
+#[no_mangle]
+pub unsafe extern "C" fn oscairn_worker_host_get_item(
+    n: *const Node,
+    picker: *const c_char,
+    picker_size: usize,
+    id: *mut c_char,
+    sha256: *mut c_char,
+) -> c_int {
+    if id.is_null() || sha256.is_null() {
+        failed(Error::Invalid("Null output buffer".into()));
+        return -1;
+    }
+    // SAFETY: the face's node, picker string and 65-byte writable id and sha256 buffers.
+    match unsafe { node(n).get_item(bytes(picker, picker_size)) } {
+        Ok(Some((i, s))) => {
+            let copy = |dst: *mut c_char, src: &[u8]| {
+                let len = src.len().min(64);
+                // SAFETY: dst is a 65-byte writable buffer checked non-null above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr().cast::<c_char>(), dst, len);
+                    *dst.add(len) = 0;
+                }
+            };
+            copy(id, &i);
+            copy(sha256, &s);
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            failed(e);
+            -1
+        }
+    }
+}
+#[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_show_window(n: *const Node, show: bool, title: *const c_char, size: usize) -> bool {
     // SAFETY: the face's node and string.
     ok(unsafe { node(n).show_window(show, bytes(title, size)) }, |_| {})

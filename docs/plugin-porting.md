@@ -197,7 +197,7 @@ development; rebuild against the current headers.
 | Parameter-target lanes (`oscairn.param-target`, `oscairn.param-target-lanes/draft`) | For sequencers and modulators: change other plugins' parameters at an exact sample in the same block, directly or through a control | [param-target](https://github.com/oscairn/oscairn-clap/blob/main/docs/param-target.md) | Step Sequencer, LFO |
 | Free-running beat (`oscairn.beat`) | For arpeggiators and clocks: a beat position shared by every plugin that runs while the transport is stopped | [beat](https://github.com/oscairn/oscairn-clap/blob/main/docs/beat.md) | Test fixture (`follower_fixture.cpp`) |
 | Harmony (`oscairn.harmony`, `oscairn.harmony/draft`) | For harmonizers, chord memories and scripts: the part's key, scale and held chord | [harmony](https://github.com/oscairn/oscairn-clap/blob/main/docs/harmony.md) | Test fixture (`follower_fixture.cpp`) |
-| Sound assets (`oscairn.assets/draft-5`, `oscairn.asset-dependencies/draft-2`) | For samplers: the host resolves sample files, and Performances list their samples so they can be checked and moved between machines; draft 4 adds samples in Oscairn Sample Packs and waveforms by id (`sample:<id>`, `waveform:<id>`), a sample resolved to its pack and record offset by `resolve_sample` ([library archive](library-archive.md#samples-and-waveforms)); draft 5 lists the installed library items of a type (`item_count`, `item_get`: [models as library items](#models-as-library-items)) | [assets](https://github.com/oscairn/oscairn-clap/blob/main/docs/assets.md) | Legacy Sampler; asset libraries' preset providers (Oscairn Analog's factory patches); the sample fixture (`core/engine/tests/sample_fixture.cpp`) for draft 4 |
+| Sound assets (`oscairn.assets/draft-5`, `oscairn.asset-dependencies/draft-2`, `oscairn.item-choice/draft-1`) | For samplers and model plugins: the host resolves sample files, and Performances list their samples so they can be checked and moved between machines; draft 4 adds samples in Oscairn Sample Packs and waveforms by id (`sample:<id>`, `waveform:<id>`), a sample resolved to its pack and record offset by `resolve_sample` ([library archive](library-archive.md#samples-and-waveforms)); draft 5 lists the installed library items of a type (`item_count`, `item_get`: [models as library items](#models-as-library-items)); `oscairn.item-choice/draft-1` lets the host's picker hand a chosen item (or NULL for the built-in choice) to the plugin per picker on the main thread while audio runs (`set_item`, `get_item`) | [assets](https://github.com/oscairn/oscairn-clap/blob/main/docs/assets.md) | Legacy Sampler; asset libraries' preset providers (Oscairn Analog's factory patches); the sample fixture (`core/engine/tests/sample_fixture.cpp`) for draft 4; the stepped fixture (`core/clap-host/tests/Fixture.cpp`) for `item-choice` |
 | Hardware backends (`oscairn.hardware/draft`) | A backend of your own for a device's DSP, FPGA region or sound chip, with your CPU path for every other device, offline rendering and failures. Draft | The header, `core/clap-ext/include/oscairn-clap/hardware.h`; [below](#hardware-backends-draft) | Test fixture (`core/hardware/tests/hardware_fixture.cpp`) |
 | CLAP preset discovery | Presets listed in Oscairn's sound lists and prepared as instant-switch sounds | SDK [preset-discovery-plugin](https://github.com/oscairn/oscairn-clap/blob/main/docs/preset-discovery-plugin.md) | Basic Synth |
 
@@ -228,6 +228,29 @@ the item's contents; `path` is the item's document, read-only, and stays valid w
 The `assets.items` request ([control protocol](control-protocol.md)) answers from the same code, so a
 test can compare what your plugin read with it field by field (`control-asset-items-plugin` does so for
 the fixture, in the engine and in a worker).
+
+**The host's item picker (`oscairn.item-choice/draft-1`).** On Oscairn, the host draws the picker for each
+`item-picker` element in the plugin's layout and hands the choice to the plugin on the main thread through
+`oscairn_plugin_item_choice_t` (`core/clap-ext/include/oscairn-clap/assets.h`), while the plugin may be
+processing (the host neither deactivates nor stops it):
+
+- `set_item(plugin, picker, type, item, message, message_capacity)` receives a draft-5 `oscairn_item_t`
+  the host resolved (its `path` read-only, its `sha256` the host's), or `NULL` for the plugin's built-in
+  choice (never refused). Read and check the document synchronously in `set_item` (documents are bounded at
+  4 MiB), build the immutable model on the main thread, publish it to `process()` through a one-slot atomic
+  mailbox per picker (retiring the replaced model through a second one-slot mailbox freed in
+  `on_main_thread` via `clap_host.request_callback`, or swapping directly when inactive), and call
+  `clap_host_state.mark_dirty`. Return `false` with a UTF-8 reason in `message` to refuse (unknown picker,
+  wrong type, unsupported version, malformed document, or a model that does not fit the current mode),
+  changing nothing.
+- `get_item(plugin, picker, id, sha256)` copies the picker's current choice into `id` and `sha256` (each
+  65 bytes, NUL-terminated) and returns `true`, or `false` for the built-in choice or an unknown picker.
+- **Mode filters.** For a mode-filtered picker, `process()` plays the built-in model from the exact block
+  the mode changes to one the current model does not fit, without waiting for the host; `set_item` also
+  refuses an item that does not fit the current mode.
+- **In a worker** each `set_item` and `get_item` is one exchange with the worker's main thread; the path is
+  the same file on the same filesystem (`item-choice` tests both in-process and in a worker, with
+  `AllocationGuard.h` checking zero allocations in `process()`).
 
 ### A plugin as a control source
 

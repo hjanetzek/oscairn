@@ -79,6 +79,11 @@ bool oscairn_worker_host_prepare_snapshot(const oscairn_worker_node* node, const
 void oscairn_worker_host_set_assets(const oscairn_worker_node* node, const void* assets); /* an oscairn_clap_assets (clap_host.h), copied; null: none */
 bool oscairn_worker_host_asset_dependencies(const oscairn_worker_node* node,
                                             void (*each)(void*, const char*, size_t, const char*, size_t, const char*, size_t, bool), void* to);
+bool oscairn_worker_host_has_item_choice(const oscairn_worker_node* node);
+bool oscairn_worker_host_set_item(const oscairn_worker_node* node, const char* picker, size_t picker_size,
+                                  const char* type, size_t type_size, const oscairn_item_t* item);
+int oscairn_worker_host_get_item(const oscairn_worker_node* node, const char* picker, size_t picker_size,
+                                 char id[65], char sha256[65]);
 bool oscairn_worker_host_show_window(const oscairn_worker_node* node, bool show, const char* title, size_t size);
 bool oscairn_worker_host_reconfigure(const oscairn_worker_node* node, double rate, uint32_t frames);
 double oscairn_worker_host_parameter_value(const oscairn_worker_node* node, uint32_t id);

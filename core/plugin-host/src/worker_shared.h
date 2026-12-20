@@ -143,7 +143,10 @@ enum oscairn_worker_op
     OSCAIRN_WORKER_RECONFIGURE,      /* the plugin activated again at a new sample rate, the block size kept */
     OSCAIRN_WORKER_LOAD,             /* one more plugin in the worker, beside those it holds (Init sets the rate and block first) */
     OSCAIRN_WORKER_ACTIVE_OUTPUTS,   /* the output ports the engine takes sound from (clap.audio-ports-activation) */
-    OSCAIRN_WORKER_EVENT             /* one event to the plugin at its next block (PluginHost::sendEvent) */
+    OSCAIRN_WORKER_EVENT,            /* one event to the plugin at its next block (PluginHost::sendEvent) */
+    OSCAIRN_WORKER_SET_ITEM,         /* oscairn.item-choice/draft-1's set_item (RFC 0052) */
+    OSCAIRN_WORKER_GET_ITEM,         /* oscairn.item-choice/draft-1's get_item (RFC 0052) */
+    OSCAIRN_WORKER_HAS_ITEM_CHOICE   /* whether the plugin implements oscairn.item-choice/draft-1 */
 };
 /* The first byte of every message from the worker: a reply, or a request to the engine made while the worker
  * serves one (the plugin resolving a sound asset or finding an asset library; a node about to activate, with

@@ -229,6 +229,9 @@ impl Instance {
     pub fn honors_volume(&self) -> bool {
         self.0.honors_volume.get()
     }
+    pub fn has_item_choice(&self) -> bool {
+        self.0.item_choice().is_some()
+    }
     pub fn wants_events(&self) -> u32 {
         wants_events(&self.0)
     }
@@ -380,6 +383,18 @@ impl Instance {
         let s = |c: &std::ffi::CStr| c.to_string_lossy().into_owned();
         more::asset_dependencies(&self.0, |l, p, h, o| all.push((s(l), s(p), s(h), o)))?;
         Ok(all)
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_item_t>) -> Result<(), Failure> {
+        if self.1.is_some() {
+            return Err(Failure::invalid("Plugin is unavailable"));
+        }
+        more::set_item(&self.0, picker, type_, item)
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        if self.1.is_some() {
+            return Ok(None);
+        }
+        more::get_item(&self.0, picker)
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         more::sound_contexts(&self.0)
