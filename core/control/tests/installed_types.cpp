@@ -134,7 +134,15 @@ int main()
             check(s.assetItems("com.example.models.model", 0).items.empty(), "assets.items starts empty for a known type");
             write(temp.path / "assets/Models/One.omodel/model.json", model("same-id", "Alpha", 1, "one"));
             s.libraryRescan();
-            check(s.assetItems("com.example.models.model", 0).items.size() == 1, "assets.items lists one item");
+            const auto one = s.assetItems("com.example.models.model", 0);
+            check(one.items.size() == 1, "assets.items lists one item");
+            const auto before_aux = one.items[0].hash;
+            write(temp.path / "assets/Models/One.omodel/payload.txt", "auxiliary");
+            s.libraryRescan();
+            const auto refreshed = s.assetItems("com.example.models.model", 0);
+            check(refreshed.items.size() == 1 && refreshed.items[0].hash != before_aux &&
+                  refreshed.items[0].hash == managedContentHash(refreshed.items[0].path),
+                  "assets.items refreshes a managed hash when only an auxiliary file changes");
             write(temp.path / "assets/Models/Two.omodel/model.json", model("same-id", "Beta", 2, "two"));
             s.libraryRescan();
             const auto two = s.assetItems("com.example.models.model", 0);

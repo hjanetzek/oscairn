@@ -637,17 +637,22 @@ namespace oscairn
             if(const auto c = cached.find(path); c != cached.end() && c->second.first == modified && c->second.second.kind == kind)
             {
                 item = std::move(c->second.second);
-                if(item->version == 0)
-                    if(const auto t = itemType(kind); t && t->indexed())
-                        try
+                if(const auto t = itemType(kind); t && t->indexed())
+                    try
+                    {
+                        const auto manifest = fs::path(item->path) / t->document;
+                        const bool migrated = item->version == 0;
+                        if(migrated)
                         {
-                            const auto manifest = fs::path(item->path) / t->document;
                             const auto info = readInfo(manifest, t->format);
                             item->version = info.version;
-                            item->hash = t->id.starts_with("oscairn.") ? contentHash(manifest) : managedContentHash(manifest);
-                            fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
                         }
-                        catch(const std::exception&) { item.reset(); }
+                        // A manifest timestamp does not cover auxiliary files in the item folder.
+                        const auto hash = t->id.starts_with("oscairn.") ? contentHash(manifest) : managedContentHash(manifest);
+                        if(item->hash != hash) { item->hash = hash; fresh = true; }
+                        if(migrated) fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
+                    }
+                    catch(const std::exception&) { item.reset(); }
             }
             else { item = read(); fresh = true; }
             if(!item) return nullptr; // unreadable: it stays on disk

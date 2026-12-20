@@ -765,18 +765,26 @@ impl Library {
                 Some((m, item)) if m == modified && item.kind == kind => {
                     let mut item = item;
                     let mut fresh = false;
-                    if item.version == 0 {
-                        if let Some(t) = item_type(known_types, kind).filter(|t| t.indexed()) {
-                            let metadata = (|| -> Option<()> {
-                                let manifest = Path::new(&item.path).join(&t.document);
+                    if let Some(t) = item_type(known_types, kind).filter(|t| t.indexed()) {
+                        let metadata = (|| -> Option<()> {
+                            let manifest = Path::new(&item.path).join(&t.document);
+                            let migrated = item.version == 0;
+                            if migrated {
                                 let info = read_info_file(&manifest, &t.format, known_types).ok()?;
                                 item.version = info.version;
-                                item.hash = if t.id.starts_with("oscairn.") { content_hash_file(&manifest).ok()? } else { managed_content_hash_file(&manifest).ok()? };
-                                Some(())
-                            })();
-                            metadata?;
-                            fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
-                        }
+                            }
+                            // A manifest timestamp does not cover auxiliary files in the item folder.
+                            let hash = if t.id.starts_with("oscairn.") { content_hash_file(&manifest).ok()? } else { managed_content_hash_file(&manifest).ok()? };
+                            if item.hash != hash {
+                                item.hash = hash;
+                                fresh = true;
+                            }
+                            if migrated {
+                                fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
+                            }
+                            Some(())
+                        })();
+                        metadata?;
                     }
                     (Some(item), fresh)
                 }
