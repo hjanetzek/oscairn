@@ -198,7 +198,12 @@ impl AudioEngine {
         let _ = self.session.set_lamps(&[]); // none asked for: those the panel's link lost are sent again
         if self.midi_ports {
             let generation = lock(&self.devices).backend.midi_generation();
-            if std::mem::replace(&mut self.midi_generation, generation) != generation || self.midi.raw_changed() {
+            // RFC drivenbymoss (draft): a USB device claiming its port, or letting it go, opens the ports again.
+            #[cfg(feature = "drivenbymoss")]
+            let claimed = self.midi.set_claimed(self.session.drivenbymoss_claimed_ports());
+            #[cfg(not(feature = "drivenbymoss"))]
+            let claimed = false;
+            if std::mem::replace(&mut self.midi_generation, generation) != generation || self.midi.raw_changed() || claimed {
                 self.open_midi();
                 self.bind_surfaces();
             }
@@ -251,6 +256,9 @@ impl AudioEngine {
     }
 
     fn open_midi(&mut self) {
+        // RFC drivenbymoss (draft): the ports the Session's DrivenByMoss controllers' USB devices claim stay closed.
+        #[cfg(feature = "drivenbymoss")]
+        self.midi.set_claimed(self.session.drivenbymoss_claimed_ports());
         let ((inputs, again), outputs) = {
             let devices = lock(&self.devices);
             let backend = self.midi_ports.then_some(&devices.backend);

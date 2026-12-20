@@ -29,12 +29,19 @@ impl Session {
         self.drivenbymoss.set_output(output);
     }
 
-    /// Switches the DrivenByMoss controllers on or off (default: `OSCAIRN_DRIVENBYMOSS`), their
-    /// configuration files in `config_dir` (default: `drivenbymoss` in the data home).
-    pub fn configure_drivenbymoss(&mut self, enabled: bool, config_dir: Option<PathBuf>) {
-        self.drivenbymoss.configure(enabled, config_dir);
+    /// Switches the DrivenByMoss controllers on or off (default: `OSCAIRN_DRIVENBYMOSS`), and
+    /// their looking for USB controllers (default on), their configuration files in `config_dir`
+    /// (default: `drivenbymoss` in the data home).
+    pub fn configure_drivenbymoss(&mut self, enabled: bool, usb: bool, config_dir: Option<PathBuf>) {
+        self.drivenbymoss.configure(enabled, usb, config_dir);
         self.drivenbymoss.bind(&self.midi_inputs);
         self.apply_ignored();
+    }
+
+    /// The MIDI ports the host must not open (by the start of their names): those of devices a
+    /// DrivenByMoss controller drives over USB.
+    pub fn drivenbymoss_claimed_ports(&self) -> Vec<String> {
+        self.drivenbymoss.claimed_ports()
     }
 
     /// The inputs a DrivenByMoss controller is bound to.
@@ -67,7 +74,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let kept = sent.clone();
         session.set_drivenbymoss_output(Some(Box::new(move |output: &str, bytes: &[u8]| kept.lock().expect("sent").push((output.to_owned(), bytes.to_vec())))));
-        session.configure_drivenbymoss(true, Some(dir.clone()));
+        session.configure_drivenbymoss(true, false, Some(dir.clone()));
         session.set_midi_inputs(vec![MidiEndpoint { kind: EndpointKind::Usb, source: SOURCE, name: INPUT.into(), port: 0 }]);
         (session, sent, dir)
     }
@@ -114,7 +121,7 @@ mod tests {
     #[test]
     fn switched_off_no_input_is_bound() {
         let mut session = Session::new(48000.0, 64).expect("session");
-        session.configure_drivenbymoss(false, None);
+        session.configure_drivenbymoss(false, false, None);
         session.set_midi_inputs(vec![MidiEndpoint { kind: EndpointKind::Usb, source: SOURCE, name: INPUT.into(), port: 0 }]);
         assert!(session.drivenbymoss_inputs().is_empty());
         assert_eq!(session.ignored_sources(), 0);
