@@ -7,7 +7,7 @@
 //! checked against them by the recorded vectors (core/control/tests/vectors/files.txt). The C++
 //! keeps the known item types in one global list; here the library owns them (`types`).
 
-use super::info::{content_hash_file, managed_content_hash_file, read_bounded, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
+use super::info::{managed_content_hash_file, read_bounded, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
@@ -774,7 +774,7 @@ impl Library {
                                 item.version = info.version;
                             }
                             // A manifest timestamp does not cover auxiliary files in the item folder.
-                            let hash = if t.id.starts_with("oscairn.") { content_hash_file(&manifest).ok()? } else { managed_content_hash_file(&manifest).ok()? };
+                            let hash = managed_content_hash_file(&manifest).ok()?;
                             if item.hash != hash {
                                 item.hash = hash;
                                 fresh = true;
@@ -851,7 +851,7 @@ impl Library {
                 let mut read = || {
                     // not one the library can show; it stays on disk
                     let info = read_info_file(&manifest, &t.format, &self.types).ok()?;
-                    let hash = if t.id.starts_with("oscairn.") { content_hash_file(&manifest).ok()? } else { managed_content_hash_file(&manifest).ok()? };
+                    let hash = managed_content_hash_file(&manifest).ok()?;
                     Some(LibraryItem {
                         kind: t.kind().to_owned(),
                         id: info.id,
