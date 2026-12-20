@@ -79,7 +79,7 @@ fn event(kind: u16, code: u16, value: i32) -> Vec<u8> {
 }
 
 /// The same records through both, `chunk` bytes at a time, compared line by line.
-fn differential(name: &str, streams: &[Vec<u8>], chunk: usize) {
+fn differential(name: &str, streams: &[Vec<u8>], chunk: usize) -> usize {
     let mut input = Vec::new();
     for stream in streams {
         input.extend_from_slice(&record(stream));
@@ -87,8 +87,10 @@ fn differential(name: &str, streams: &[Vec<u8>], chunk: usize) {
     let expected = run(&input, chunk);
     // The Rust side, printed to a buffer the same way the oracle's lines are.
     let mut want = String::new();
+    let mut played = 0;
     for stream in streams {
         let mut reader = KeyReader::new(keys(), |control: &str, in_: ControlInput| {
+            played += 1;
             let kind = match in_.kind {
                 InputKind::Switch => "Switch",
                 InputKind::Absolute => "Absolute",
@@ -102,6 +104,7 @@ fn differential(name: &str, streams: &[Vec<u8>], chunk: usize) {
         want.push_str("end\n");
     }
     assert!(expected == want, "{name} (chunk {chunk}):\n--- C++\n{expected}\n--- Rust\n{want}");
+    played
 }
 
 /// The C++ test's cases (tests/input_keys_test.cpp): MENU pressed, repeated and let go; a key with
@@ -110,20 +113,38 @@ fn differential(name: &str, streams: &[Vec<u8>], chunk: usize) {
 #[test]
 fn the_keys_play_the_same_controls_as_the_cpp() {
     let syn = event(0, 0, 0); // EV_SYN, SYN_REPORT
+    // More records than the C++'s 16-event buffer, then a tail cut short.
+    let mut burst = Vec::new();
+    for i in 0..40 {
+        burst.extend_from_slice(&event(1, [139u16, 152, 157][i % 3], (i % 2) as i32));
+    }
+    burst.extend_from_slice(&[0u8; EVENT_SIZE - 1]);
     let streams: Vec<Vec<u8>> = vec![
         // The C++ test's own sequence.
         [&event(1, 139, 1)[..], &syn, &event(1, 139, 2), &syn, &event(1, 139, 0), &syn].concat(),
         [&event(1, 30, 1)[..], &syn, &event(4, 4, 139)].concat(), // a key with no function, a scan code
         [&syn[..], &event(1, 152, 0), &event(1, 157, 1), &event(1, 157, 0), &syn].concat(),
         vec![], // empty
+        // Press, repeat and release pairs for every mapped key.
+        [&event(1, 157, 1)[..], &event(1, 157, 2), &event(1, 157, 0), &event(1, 139, 1), &event(1, 139, 2), &event(1, 139, 0), &event(1, 152, 1), &event(1, 152, 2), &event(1, 152, 0)].concat(),
+        // A value above 1 is passed over; a negative value is not (the C++ only rejects value > 1).
+        [&event(1, 139, 3)[..], &event(1, 139, -1), &event(1, 152, i32::MIN)].concat(),
+        // Non-key event types and unmapped codes at record boundaries.
+        [&event(0, 139, 1)[..], &event(4, 139, 1), &event(1, 0, 1), &event(1, 65535, 0)].concat(),
+        // Truncated records: a partial record at the end is dropped; a whole one before it plays.
+        vec![0u8; EVENT_SIZE - 1],
+        [&event(1, 139, 1)[..], &[0u8; EVENT_SIZE - 1][..]].concat(),
+        // A burst longer than the C++'s 16-event buffer, with a tail cut short.
+        burst,
     ];
     for chunk in [1usize, 10, EVENT_SIZE, 4096] {
-        differential("the C++ test's cases", &streams, chunk);
+        assert!(differential("the C++ test's cases", &streams, chunk) > 0);
     }
 }
 
 /// At least 200 generated hostile inputs: garbage bytes, truncated messages, out-of-range values,
-/// bursts. Fed in awkward chunks so records are split and joined.
+/// bursts. Fed in awkward chunks so records are split and joined. Well-formed records are placed on
+/// record boundaries so mapped presses and releases reach the play callback among the garbage.
 #[test]
 fn hostile_streams_play_the_same_as_the_cpp() {
     let mut state: u64 = 0x9E3779B97F4A7C15;
@@ -140,20 +161,21 @@ fn hostile_streams_play_the_same_as_the_cpp() {
         for b in &mut stream {
             *b = (next() & 0xFF) as u8;
         }
-        // Half the streams carry some well-formed key records at random offsets, so the filter and
+        // Half the streams carry a well-formed key record on a record boundary, so the filter and
         // map are exercised among the garbage.
         if next() & 1 == 0 {
-            let at = (next() as usize) % (len + 1);
             let code = (next() % 200) as u16; // mostly unmapped, sometimes 139/152/157
             let code = if next() % 3 == 0 { [139u16, 152, 157][(next() % 3) as usize] } else { code };
             let value = (next() % 4) as i32; // 0, 1, 2 (autorepeat), 3 (out of range)
             let e = event(1, code, value);
-            let at = at.min(len);
+            let at = ((next() as usize) % (len / EVENT_SIZE + 1)) * EVENT_SIZE;
             stream.splice(at..at, e);
         }
         streams.push(stream);
     }
+    let mut played = 0;
     for chunk in [1usize, 7, EVENT_SIZE - 1, EVENT_SIZE, EVENT_SIZE + 1, 4096] {
-        differential("hostile", &streams, chunk);
+        played += differential("hostile", &streams, chunk);
     }
+    assert!(played > 0, "the hostile streams never reached a mapped key press or release");
 }
