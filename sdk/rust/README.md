@@ -67,7 +67,9 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   lock. Duplicate ids are refused at creation. `Params::set` rounds a stepped value before clamping it (as the C++
   Split and Join's events do); `Params::set_exact` stores a checked state value without rounding or clamping.
   `Plugin::value_to_text` and `Plugin::text_to_value` replace the table's text and parse for a parameter and return
-  `Err(())` to refuse a value; `Param::text` and `Param::parse` are the defaults.
+  `Err(())` to refuse a value; `Param::text` and `Param::parse` are the defaults. `Plugin::param_default` overrides a
+  parameter's default at runtime, and `Plugin::param_hidden` overrides `CLAP_PARAM_IS_HIDDEN` at runtime; call
+  `Host::rescan_params(CLAP_PARAM_RESCAN_INFO)` when either changes.
 - **Ports:** `AUDIO_INPUTS`, `AUDIO_OUTPUTS` (the first of each is the main port), `NOTE_INPUTS`, `NOTE_OUTPUTS`.
   `Block::input_channels`, `Block::input_has_channel` and `Block::output_has_channel` report the host's channel
   counts and non-null channel pointers.
@@ -94,8 +96,14 @@ bindings vendored in `core/clap-host/rust/vendor` (clap-sys 0.5.0 and oscairn-cl
   whole state in a plugin's own format (return true; the crate writes those bytes unchanged). This is what RFC
   0043's claim needs: raise `STATE_VERSION` when the body changes, keep `load` reading every older one, and check
   it with `oscairn-plugin-check --state-from` before publishing with `--opens-state-from`.
+- **Latency, tail and render mode:** `clap.latency` (`Plugin::latency`, default 0) and `clap.tail` (`Plugin::tail`,
+  default 0; non-blocking because it may be called on the audio thread) are always offered, with
+  `Host::latency_changed`, `Host::tail_changed` and `Host::request_restart`. Set `RENDER_MODE` to offer `clap.render`
+  (`Plugin::has_hard_realtime_requirement` and `Plugin::set_render_mode` with `RenderMode::Realtime` or `Offline`).
 - **Oscairn extensions**, each offered when its constant is set:
   - `DECLARES_MEMORY`: `oscairn.memory` from `memory(rate, max_frames)`;
+  - `EFFECT_CONTEXTS`: `oscairn.effect-contexts` from `create_effect_context(host)` (returns a sibling sharing the
+    plugin's engine state, e.g. via `Arc`, with independent params, host and lifecycle) and `effect_resources()`;
   - `LISTS_ASSETS`: `oscairn.asset-dependencies` draft 2 from `assets()` (each `Asset` a library, path and
     SHA-256, or a `sample:<id>`, and whether it is optional); `Host::resolve` asks the host's `oscairn.assets` for a
     local, verified path;
@@ -128,8 +136,7 @@ Listed on issue 403 for the next slices:
 - native sound contexts and sound snapshots (`oscairn.sound-contexts`, `oscairn.sound-snapshots`: multitimbral
   parts sharing one instance and instant switching, what `sound-contexts-plugin.hpp` gives a C++ plugin) and a
   voice-importance helper with RFC 0046's order (`voice-budget-plugin.hpp`'s);
-- native effect contexts (`oscairn.effect-contexts`), latency, tail and render-mode extensions, and CLAP preset
-  discovery;
+- CLAP preset discovery;
 - `oscairn.ui`'s tabs, value icons, envelope seconds and FM algorithms (only `param_hint` now);
 - parameter-target lanes, beat and harmony events, sysex, output parameter events and gestures;
 - the parameter table as a derive macro (RFC 0048 names one; the table here is a `const` array, which needs no

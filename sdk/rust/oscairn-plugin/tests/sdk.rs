@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! The crate through its exported entry, as a host loads it: blocks split at every event, parameters, state and its
 //! versions, two plugins in one factory, a panic contained, and no allocation while processing.
-use oscairn_plugin::clap_sys::ext::params::{clap_plugin_params, CLAP_EXT_PARAMS};
+use oscairn_plugin::clap_sys::ext::latency::{clap_plugin_latency, CLAP_EXT_LATENCY};
+use oscairn_plugin::clap_sys::ext::params::{
+    clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_STEPPED, CLAP_PARAM_RESCAN_INFO,
+};
+use oscairn_plugin::clap_sys::ext::render::{clap_plugin_render, CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME};
+use oscairn_plugin::clap_sys::ext::tail::{clap_plugin_tail, CLAP_EXT_TAIL};
 use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
+use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::process::{CLAP_PROCESS_ERROR, CLAP_PROCESS_SLEEP};
+use oscairn_plugin::sys::{oscairn_plugin_effect_contexts, OSCAIRN_EXT_EFFECT_CONTEXTS};
 use oscairn_plugin::testing::{Harness, Send};
-use oscairn_plugin::{AudioPort, Block, Descriptor, Event, Host, Note, NotePort, Param, Params, Plugin, Status};
+use oscairn_plugin::{AudioPort, Block, Descriptor, EffectResources, Event, Host, Note, NotePort, Param, Params, Plugin, RenderMode, Status, CLAP_VERSION};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::ffi::CStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Counts the allocations this thread makes while `COUNTING` is set.
 struct Counting;
@@ -196,7 +205,146 @@ impl Plugin for Hooked {
     }
 }
 
-oscairn_plugin::entry!(Recorder, Other, Seen, Hooked);
+const FX_MIX: u32 = 1;
+const FX_HIDDEN_STATIC: u32 = 2;
+const FX_HIDE_TOGGLE: u32 = 3;
+const FX_OVERLONG_LABELS: u32 = 4;
+const FX_BAD_PARSE: u32 = 5;
+
+struct SharedEngine {
+    id: u32,
+    prepared: AtomicU32,
+    dropped_mask: &'static AtomicU64,
+}
+
+impl Drop for SharedEngine {
+    fn drop(&mut self) {
+        self.dropped_mask.fetch_or(1u64 << (self.id % 64), Ordering::Relaxed);
+    }
+}
+
+static ENGINE_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static ENGINE_DROPPED_MASK: AtomicU64 = AtomicU64::new(0);
+static LAST_RENDER_MODE: AtomicU32 = AtomicU32::new(99);
+static REFUSE_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+struct Fx {
+    host: Host,
+    engine: Arc<SharedEngine>,
+    latency: u32,
+    tail: u32,
+    hard_rt: bool,
+    hide_mix: bool,
+    reveal_static: bool,
+    tail_active: bool,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        self.engine.prepared.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Plugin for Fx {
+    const DESCRIPTOR: Descriptor = Descriptor { id: c"test.fx", name: c"Fx", features: &[c"audio-effect", c"stereo"], ..Descriptor::DEFAULT };
+    const PARAMS: &'static [Param] = &[
+        Param::new(FX_MIX, "Mix", 0.0, 1.0, 0.5),
+        Param::new(FX_HIDDEN_STATIC, "Secret", 0.0, 1.0, 0.0).stepped().hidden(),
+        Param::new(FX_HIDE_TOGGLE, "Toggle", 0.0, 2.0, 0.0).labels(&["Normal", "Swap", "Default"]),
+        Param::new(FX_OVERLONG_LABELS, "Over", 0.0, 1.0, 0.0).labels(&["Zero", "One", "Two"]),
+        Param::new(FX_BAD_PARSE, "Bad", 0.0, 1.0, 0.0),
+    ];
+    const AUDIO_INPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
+    const AUDIO_OUTPUTS: &'static [AudioPort] = &[AudioPort::STEREO];
+    const RENDER_MODE: bool = true;
+    const EFFECT_CONTEXTS: bool = true;
+
+    fn new(host: Host) -> Self {
+        let engine =
+            Arc::new(SharedEngine { id: ENGINE_NEXT_ID.fetch_add(1, Ordering::Relaxed), prepared: AtomicU32::new(1), dropped_mask: &ENGINE_DROPPED_MASK });
+        Fx { host, engine, latency: 0, tail: 4800, hard_rt: false, hide_mix: false, reveal_static: false, tail_active: true }
+    }
+    fn activate(&mut self, rate: f64, _max_frames: u32) {
+        self.latency = (rate / 375.0) as u32; // 128 at 48 kHz
+    }
+    fn event(&mut self, e: &Event, _: &mut Block) {
+        if let Event::Param { id: FX_HIDE_TOGGLE, value, .. } = *e {
+            self.hide_mix = (0.5..1.5).contains(&value);
+            self.reveal_static = (0.5..1.5).contains(&value);
+            self.host.request_callback();
+        }
+    }
+    fn on_main_thread(&mut self) {
+        self.host.rescan_params(CLAP_PARAM_RESCAN_INFO);
+    }
+    fn render(&mut self, _: &mut Block) {}
+    fn latency(&self) -> u32 {
+        self.latency
+    }
+    fn tail(&self) -> u32 {
+        self.tail
+    }
+    fn has_hard_realtime_requirement(&self) -> bool {
+        self.hard_rt
+    }
+    fn set_render_mode(&mut self, mode: RenderMode) -> bool {
+        if mode == RenderMode::Offline && REFUSE_OFFLINE.load(Ordering::Relaxed) {
+            return false;
+        }
+        LAST_RENDER_MODE.store(
+            match mode {
+                RenderMode::Realtime => 0,
+                RenderMode::Offline => 1,
+            },
+            Ordering::Relaxed,
+        );
+        self.tail = if mode == RenderMode::Offline { i32::MAX as u32 } else { 4800 };
+        true
+    }
+    fn param_hidden(&self, id: u32) -> Option<bool> {
+        match id {
+            FX_MIX => Some(self.hide_mix),
+            FX_HIDDEN_STATIC => self.reveal_static.then_some(false),
+            _ => None,
+        }
+    }
+    fn text_to_value(id: u32, text: &str) -> Result<f64, ()> {
+        if id == FX_BAD_PARSE {
+            return match text {
+                "nan" => Ok(f64::NAN),
+                "inf" => Ok(f64::INFINITY),
+                "panic" => panic!("bad parse"),
+                _ => Err(()),
+            };
+        }
+        Self::PARAMS.iter().find(|p| p.id == id).and_then(|p| p.parse(text)).ok_or(())
+    }
+    fn create_effect_context(&self, host: Host) -> Option<Self> {
+        let prev = self.engine.prepared.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 2).then_some(n + 1)).ok()?;
+        let _ = prev;
+        Some(Fx {
+            host,
+            engine: Arc::clone(&self.engine),
+            latency: self.latency,
+            tail: self.tail,
+            hard_rt: self.hard_rt,
+            hide_mix: false,
+            reveal_static: false,
+            tail_active: false,
+        })
+    }
+    fn effect_resources(&self) -> Option<EffectResources> {
+        Some(EffectResources {
+            shared_bytes: u64::from(self.engine.id) * 1024,
+            context_bytes: 256,
+            capacity: 2,
+            prepared: self.engine.prepared.load(Ordering::Relaxed),
+            tail_active: self.tail_active,
+        })
+    }
+}
+
+oscairn_plugin::entry!(Recorder, Other, Seen, Hooked, Fx);
 
 const ID: &CStr = c"test.recorder";
 
@@ -274,10 +422,10 @@ fn several_plugins_in_one_factory() {
         assert!(clap_entry.init.unwrap()(c"".as_ptr()));
         let f = clap_entry.get_factory.unwrap()(CLAP_PLUGIN_FACTORY_ID.as_ptr()).cast::<clap_plugin_factory>();
         let f = &*f;
-        assert_eq!(f.get_plugin_count.unwrap()(f), 4);
-        let ids: Vec<_> = (0..4).map(|i| CStr::from_ptr((*f.get_plugin_descriptor.unwrap()(f, i)).id)).collect();
-        assert_eq!(ids, [c"test.recorder", c"test.other", c"test.seen", c"test.hooked"]);
-        assert!(f.get_plugin_descriptor.unwrap()(f, 4).is_null());
+        assert_eq!(f.get_plugin_count.unwrap()(f), 5);
+        let ids: Vec<_> = (0..5).map(|i| CStr::from_ptr((*f.get_plugin_descriptor.unwrap()(f, i)).id)).collect();
+        assert_eq!(ids, [c"test.recorder", c"test.other", c"test.seen", c"test.hooked", c"test.fx"]);
+        assert!(f.get_plugin_descriptor.unwrap()(f, 5).is_null());
         let d = &*f.get_plugin_descriptor.unwrap()(f, 1);
         assert_eq!(CStr::from_ptr(*d.features), c"audio-effect");
         assert!((*d.features.add(1)).is_null());
@@ -479,4 +627,197 @@ fn port_hooks_control_activation_buffers_events_and_state() {
     }
     assert_eq!(value, 3.7);
     assert_eq!(h.save(), Some(b"hooked 3.7".to_vec()));
+}
+
+#[test]
+fn latency_tail_and_render_extensions() {
+    let other = Harness::new(&clap_entry, c"test.other", 48000.0, 64).unwrap();
+    // SAFETY: CLAP extension table types and null-pointer safety checks.
+    unsafe {
+        let p = other.plugin();
+        assert!(p.get_extension.unwrap()(p, null()).is_null());
+        assert!(p.get_extension.unwrap()(p, c"oscairn.does-not-exist".as_ptr()).is_null());
+        assert_eq!(other.extension::<clap_plugin_latency>(CLAP_EXT_LATENCY.to_bytes_with_nul()).unwrap().get.unwrap()(p), 0);
+        assert_eq!(other.extension::<clap_plugin_tail>(CLAP_EXT_TAIL.to_bytes_with_nul()).unwrap().get.unwrap()(p), 0);
+        assert!(other.extension::<clap_plugin_render>(CLAP_EXT_RENDER.to_bytes_with_nul()).is_none());
+        assert!(other.extension::<oscairn_plugin_effect_contexts>(OSCAIRN_EXT_EFFECT_CONTEXTS).is_none());
+    }
+
+    REFUSE_OFFLINE.store(false, Ordering::Relaxed);
+    let fx = Harness::new(&clap_entry, c"test.fx", 48000.0, 64).unwrap();
+    // SAFETY: CLAP extension table types and null-pointer safety checks.
+    unsafe {
+        let p = fx.plugin();
+        let latency = fx.extension::<clap_plugin_latency>(CLAP_EXT_LATENCY.to_bytes_with_nul()).unwrap();
+        let tail = fx.extension::<clap_plugin_tail>(CLAP_EXT_TAIL.to_bytes_with_nul()).unwrap();
+        let render = fx.extension::<clap_plugin_render>(CLAP_EXT_RENDER.to_bytes_with_nul()).unwrap();
+
+        assert_eq!(latency.get.unwrap()(p), 128);
+        assert_eq!(latency.get.unwrap()(null()), 0);
+
+        COUNTING.with(|c| c.set(true));
+        let t = tail.get.unwrap()(p);
+        COUNTING.with(|c| c.set(false));
+        assert_eq!(t, 4800);
+        assert_eq!(ALLOCATIONS.with(Cell::get), 0, "tail.get must not allocate");
+        assert_eq!(tail.get.unwrap()(null()), 0);
+
+        assert!(!render.has_hard_realtime_requirement.unwrap()(p));
+        assert!(!render.has_hard_realtime_requirement.unwrap()(null()));
+        assert!(render.set.unwrap()(p, CLAP_RENDER_OFFLINE));
+        assert_eq!(LAST_RENDER_MODE.load(Ordering::Relaxed), 1);
+        assert_eq!(tail.get.unwrap()(p), i32::MAX as u32);
+        assert!(render.set.unwrap()(p, CLAP_RENDER_REALTIME));
+        assert_eq!(LAST_RENDER_MODE.load(Ordering::Relaxed), 0);
+        assert_eq!(tail.get.unwrap()(p), 4800);
+
+        // Hostile / unknown modes and null plugin pointers are refused.
+        assert!(!render.set.unwrap()(p, 99));
+        assert!(!render.set.unwrap()(p, -1));
+        assert!(!render.set.unwrap()(null(), CLAP_RENDER_REALTIME));
+
+        REFUSE_OFFLINE.store(true, Ordering::Relaxed);
+        assert!(!render.set.unwrap()(p, CLAP_RENDER_OFFLINE));
+        REFUSE_OFFLINE.store(false, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn runtime_hidden_params_toggle_and_preserve_flags() {
+    let mut h = Harness::new(&clap_entry, c"test.fx", 48000.0, 64).unwrap();
+    assert_eq!(h.param_flags(FX_MIX).unwrap() & (CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_HIDDEN), CLAP_PARAM_IS_AUTOMATABLE);
+    assert_eq!(h.param_flags(FX_HIDDEN_STATIC).unwrap() & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_HIDDEN), CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_HIDDEN);
+    assert_eq!(h.param_flags(FX_HIDE_TOGGLE).unwrap() & CLAP_PARAM_IS_HIDDEN, 0);
+
+    let mut out = stereo(16);
+    h.process(&mut stereo(16), &mut out, &[Send::Param { time: 0, id: FX_HIDE_TOGGLE, value: 1.0 }]);
+    assert_eq!(h.main_thread(), CLAP_PARAM_RESCAN_INFO);
+    assert_eq!(h.param_flags(FX_MIX).unwrap() & (CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_HIDDEN), CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_HIDDEN);
+    assert_eq!(h.param_flags(FX_HIDDEN_STATIC).unwrap() & (CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_HIDDEN), CLAP_PARAM_IS_STEPPED);
+
+    h.process(&mut stereo(16), &mut out, &[Send::Param { time: 0, id: FX_HIDE_TOGGLE, value: 2.0 }]);
+    assert_eq!(h.main_thread(), CLAP_PARAM_RESCAN_INFO);
+    assert_eq!(h.param_flags(FX_MIX).unwrap() & CLAP_PARAM_IS_HIDDEN, 0);
+    assert_eq!(h.param_flags(FX_HIDDEN_STATIC).unwrap() & CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_HIDDEN);
+}
+
+#[test]
+fn text_to_value_hostile_inputs_and_stepped_edge_cases() {
+    let h = Harness::new(&clap_entry, c"test.fx", 48000.0, 64).unwrap();
+    // SAFETY: CLAP_EXT_PARAMS table type and explicit null/invalid-UTF-8 calls.
+    let params = unsafe { h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }.unwrap();
+    let from_text = params.text_to_value.unwrap();
+    let p = h.plugin();
+
+    // SAFETY: testing hostile pointers/bytes/values against FFI guards.
+    unsafe {
+        let mut v = 42.0;
+        assert!(!from_text(p, FX_MIX, null(), &mut v));
+        assert_eq!(v, 42.0);
+        assert!(!from_text(p, FX_MIX, c"0.5".as_ptr(), null_mut()));
+        let bad_utf8: [c_char; 3] = [-1, -2, 0];
+        assert!(!from_text(p, FX_MIX, bad_utf8.as_ptr(), &mut v));
+        assert_eq!(v, 42.0);
+        assert!(!from_text(p, 9999, c"0.5".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_MIX, c"".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_MIX, c"   ".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_MIX, c"NaN".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_MIX, c"inf".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_MIX, c"-inf".as_ptr(), &mut v));
+
+        // Named/stepped trimming, case-insensitivity, numeric rounding, and overlong label clamping.
+        assert!(from_text(p, FX_HIDE_TOGGLE, c"  sWaP ".as_ptr(), &mut v));
+        assert_eq!(v, 1.0);
+        assert!(from_text(p, FX_HIDE_TOGGLE, c"1.6".as_ptr(), &mut v));
+        assert_eq!(v, 2.0);
+        assert!(from_text(p, FX_OVERLONG_LABELS, c"Two".as_ptr(), &mut v));
+        assert_eq!(v, 1.0, "label index past max is clamped");
+
+        // Custom text_to_value returning non-finite or panicking is rejected cleanly.
+        v = 7.0;
+        assert!(!from_text(p, FX_BAD_PARSE, c"nan".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_BAD_PARSE, c"inf".as_ptr(), &mut v));
+        assert!(!from_text(p, FX_BAD_PARSE, c"panic".as_ptr(), &mut v));
+        assert_eq!(v, 7.0);
+
+        // Null plugin pointer for get_info is rejected.
+        let mut info = std::mem::zeroed();
+        assert!(!params.get_info.unwrap()(null(), 0, &mut info));
+    }
+}
+
+unsafe extern "C" fn dummy_get_ext(_: *const clap_host, _: *const c_char) -> *const c_void {
+    null()
+}
+unsafe extern "C" fn dummy_req(_: *const clap_host) {}
+
+#[test]
+fn effect_contexts_share_engine_and_outlive_parent() {
+    assert_eq!(std::mem::size_of::<EffectResources>(), 32);
+    assert_eq!(std::mem::align_of::<EffectResources>(), 8);
+    assert_eq!(std::mem::offset_of!(EffectResources, shared_bytes), 0);
+    assert_eq!(std::mem::offset_of!(EffectResources, context_bytes), 8);
+    assert_eq!(std::mem::offset_of!(EffectResources, capacity), 16);
+    assert_eq!(std::mem::offset_of!(EffectResources, prepared), 20);
+    assert_eq!(std::mem::offset_of!(EffectResources, tail_active), 24);
+
+    let child_host = clap_host {
+        clap_version: CLAP_VERSION,
+        host_data: null_mut(),
+        name: c"child-host".as_ptr(),
+        vendor: c"".as_ptr(),
+        url: c"".as_ptr(),
+        version: c"0".as_ptr(),
+        get_extension: Some(dummy_get_ext),
+        request_restart: Some(dummy_req),
+        request_process: Some(dummy_req),
+        request_callback: Some(dummy_req),
+    };
+
+    let parent = Harness::new(&clap_entry, c"test.fx", 48000.0, 64).unwrap();
+    // SAFETY: OSCAIRN_EXT_EFFECT_CONTEXTS table type and manual CLAP lifecycle for the child context.
+    unsafe {
+        let ext = parent.extension::<oscairn_plugin_effect_contexts>(OSCAIRN_EXT_EFFECT_CONTEXTS).unwrap();
+        let create = ext.create.unwrap();
+        let resources = ext.resources.unwrap();
+        let pp = parent.plugin();
+
+        let mut res: EffectResources = std::mem::zeroed();
+        assert!(!resources(null(), &mut res));
+        assert!(!resources(pp, null_mut()));
+        assert!(create(null(), &child_host).is_null());
+        assert!(create(pp, null()).is_null());
+
+        assert!(resources(pp, &mut res));
+        let engine_bytes = res.shared_bytes;
+        assert_eq!((res.context_bytes, res.capacity, res.prepared, res.tail_active), (256, 2, 1, true));
+
+        let child = create(pp, &child_host);
+        assert!(!child.is_null());
+        // Capacity is 2: a third context is refused without disturbing existing ones.
+        assert!(create(pp, &child_host).is_null());
+
+        // Normal uninitialized lifecycle: init must preserve the sibling created above, not overwrite with P::new.
+        assert!((*child).init.unwrap()(child));
+        assert!((*child).activate.unwrap()(child, 48000.0, 1, 64));
+        assert!((*child).start_processing.unwrap()(child));
+
+        let child_ext = (*child).get_extension.unwrap()(child, OSCAIRN_EXT_EFFECT_CONTEXTS.as_ptr().cast()).cast::<oscairn_plugin_effect_contexts>();
+        let mut child_res: EffectResources = std::mem::zeroed();
+        assert!((*child_ext).resources.unwrap()(child, &mut child_res));
+        assert_eq!(child_res.shared_bytes, engine_bytes, "child must share parent's engine after init");
+        assert_eq!((child_res.prepared, child_res.tail_active), (2, false));
+
+        // Dropping parent keeps the shared engine alive for the child.
+        let engine_bit = 1u64 << ((engine_bytes / 1024) % 64);
+        drop(parent);
+        assert_eq!(ENGINE_DROPPED_MASK.load(Ordering::Relaxed) & engine_bit, 0);
+        assert!((*child_ext).resources.unwrap()(child, &mut child_res));
+        assert_eq!((child_res.shared_bytes, child_res.prepared), (engine_bytes, 1));
+
+        (*child).stop_processing.unwrap()(child);
+        (*child).deactivate.unwrap()(child);
+        (*child).destroy.unwrap()(child);
+        assert_ne!(ENGINE_DROPPED_MASK.load(Ordering::Relaxed) & engine_bit, 0);
+    }
 }
