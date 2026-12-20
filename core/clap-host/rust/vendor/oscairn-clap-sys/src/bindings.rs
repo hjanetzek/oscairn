@@ -10,6 +10,7 @@ use clap_sys::plugin::clap_plugin as clap_plugin_t;
 use clap_sys::stream::{clap_istream as clap_istream_t, clap_ostream as clap_ostream_t};
 
 
+pub const OSCAIRN_ITEMS_MAX: u32 = 1024;
 pub const OSCAIRN_HARDWARE_UNKNOWN: u32 = 4294967295;
 pub const OSCAIRN_HARDWARE_UNKNOWN_BYTES: u64 = 18446744073709551615;
 #[repr(C)]
@@ -40,7 +41,8 @@ impl Default for oscairn_asset_ref {
     }
 }
 pub type oscairn_asset_ref_t = oscairn_asset_ref;
-pub const OSCAIRN_EXT_ASSETS: &[u8; 23] = b"oscairn.assets/draft-4\0";
+pub const OSCAIRN_EXT_ASSETS: &[u8; 23] = b"oscairn.assets/draft-5\0";
+pub const OSCAIRN_EXT_ASSETS_DRAFT_4: &[u8; 23] = b"oscairn.assets/draft-4\0";
 pub const OSCAIRN_EXT_ASSETS_DRAFT_3: &[u8; 23] = b"oscairn.assets/draft-3\0";
 pub const OSCAIRN_EXT_ASSETS_DRAFT_2: &[u8; 23] = b"oscairn.assets/draft-2\0";
 pub const OSCAIRN_EXT_ASSETS_DRAFT_1: &[u8; 23] = b"oscairn.assets/draft-1\0";
@@ -64,6 +66,42 @@ const _: () = {
         [::std::mem::offset_of!(oscairn_sample_location, preload) - 16usize];
 };
 pub type oscairn_sample_location_t = oscairn_sample_location;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct oscairn_item {
+    pub type_: [::std::os::raw::c_char; 129usize],
+    pub id: [::std::os::raw::c_char; 65usize],
+    pub name: [::std::os::raw::c_char; 257usize],
+    pub sha256: [::std::os::raw::c_char; 65usize],
+    pub library: [::std::os::raw::c_char; 65usize],
+    pub path: [::std::os::raw::c_char; 1024usize],
+    pub version: u32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of oscairn_item"][::std::mem::size_of::<oscairn_item>() - 1612usize];
+    ["Alignment of oscairn_item"][::std::mem::align_of::<oscairn_item>() - 4usize];
+    ["Offset of field: oscairn_item::type_"][::std::mem::offset_of!(oscairn_item, type_) - 0usize];
+    ["Offset of field: oscairn_item::id"][::std::mem::offset_of!(oscairn_item, id) - 129usize];
+    ["Offset of field: oscairn_item::name"][::std::mem::offset_of!(oscairn_item, name) - 194usize];
+    ["Offset of field: oscairn_item::sha256"]
+        [::std::mem::offset_of!(oscairn_item, sha256) - 451usize];
+    ["Offset of field: oscairn_item::library"]
+        [::std::mem::offset_of!(oscairn_item, library) - 516usize];
+    ["Offset of field: oscairn_item::path"][::std::mem::offset_of!(oscairn_item, path) - 581usize];
+    ["Offset of field: oscairn_item::version"]
+        [::std::mem::offset_of!(oscairn_item, version) - 1608usize];
+};
+impl Default for oscairn_item {
+    fn default() -> Self {
+        let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub type oscairn_item_t = oscairn_item;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct oscairn_host_assets {
@@ -106,10 +144,24 @@ pub struct oscairn_host_assets {
             message_capacity: u32,
         ) -> bool,
     >,
+    pub item_count: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *const clap_host_t,
+            type_: *const ::std::os::raw::c_char,
+            max_version: u32,
+        ) -> u32,
+    >,
+    pub item_get: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *const clap_host_t,
+            index: u32,
+            item: *mut oscairn_item_t,
+        ) -> bool,
+    >,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of oscairn_host_assets"][::std::mem::size_of::<oscairn_host_assets>() - 32usize];
+    ["Size of oscairn_host_assets"][::std::mem::size_of::<oscairn_host_assets>() - 48usize];
     ["Alignment of oscairn_host_assets"][::std::mem::align_of::<oscairn_host_assets>() - 8usize];
     ["Offset of field: oscairn_host_assets::resolve"]
         [::std::mem::offset_of!(oscairn_host_assets, resolve) - 0usize];
@@ -119,6 +171,10 @@ const _: () = {
         [::std::mem::offset_of!(oscairn_host_assets, create) - 16usize];
     ["Offset of field: oscairn_host_assets::resolve_sample"]
         [::std::mem::offset_of!(oscairn_host_assets, resolve_sample) - 24usize];
+    ["Offset of field: oscairn_host_assets::item_count"]
+        [::std::mem::offset_of!(oscairn_host_assets, item_count) - 32usize];
+    ["Offset of field: oscairn_host_assets::item_get"]
+        [::std::mem::offset_of!(oscairn_host_assets, item_get) - 40usize];
 };
 pub type oscairn_host_assets_t = oscairn_host_assets;
 pub const OSCAIRN_EXT_ASSET_DEPENDENCIES: &[u8; 35] = b"oscairn.asset-dependencies/draft-2\0";
@@ -1378,6 +1434,7 @@ pub type oscairn_plugin_voice_budget_t = oscairn_plugin_voice_budget;
 pub mod ids {
     use core::ffi::CStr;
     pub const OSCAIRN_EXT_ASSETS: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS);
+    pub const OSCAIRN_EXT_ASSETS_DRAFT_4: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS_DRAFT_4);
     pub const OSCAIRN_EXT_ASSETS_DRAFT_3: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS_DRAFT_3);
     pub const OSCAIRN_EXT_ASSETS_DRAFT_2: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS_DRAFT_2);
     pub const OSCAIRN_EXT_ASSETS_DRAFT_1: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS_DRAFT_1);

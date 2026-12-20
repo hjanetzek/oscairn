@@ -3361,7 +3361,7 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
                 doc=to/documentOf(i.kind);
                 auto info=readInfo(doc,formatOf(i.kind));
                 info.id=freshId();info.parent.clear();info.revision=freshId();
-                info.hash=contentHash(doc);info.origin={p.id,i.id,info.hash};
+                info.hash=contentHash(doc);info.origin={p.id,i.id,managedContentHash(doc)};
                 writeInfo(doc,info);
                 ids[i.id]=info.id;++out.added;
             }
@@ -4556,7 +4556,7 @@ std::string Session::libraryCopy(const std::string& id) {
         auto info=readInfo(doc,formatOf(from.kind));
         info.id=freshId();info.name=name;info.parent.clear();info.revision=freshId();
         info.hash=contentHash(doc);
-        if(locked)info.origin={from.library,from.id,info.hash}; // as installing it as the user's own would
+        if(locked)info.origin={from.library,from.id,managedContentHash(doc)}; // as installing it as the user's own would
         writeInfo(doc,info);
         l.rescan();
         return info.id;

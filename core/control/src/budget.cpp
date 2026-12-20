@@ -1030,6 +1030,38 @@ namespace oscairn
         return result;
     }
 
+    Control::AssetItems Session::assetItems(const std::string& type, uint32_t maxVersion)
+    {
+        library().collect(); // open the library first: it reads Types/ declared here
+        return assetItemsOf(type, maxVersion, library().allItems());
+    }
+
+    Control::AssetItems assetItemsOf(const std::string& type, uint32_t maxVersion, const std::vector<Control::LibraryItem>& all)
+    {
+        const auto t = itemType(type);
+        if(!t || t->id != type) throw std::invalid_argument("unknown item type");
+        Control::AssetItems out;
+        if(!t->indexed()) return out; // content and in-place types have no managed document items
+        constexpr size_t maxItems = 1024; // RFC 0052's OSCAIRN_ITEMS_MAX
+        for(const auto& item : all)
+        {
+            if(item.kind != t->kind() || (maxVersion && item.version > maxVersion)) continue;
+            const bool plainName = std::none_of(item.name.begin(), item.name.end(), [](char c) { return static_cast<unsigned char>(c) < 32 || c == 127; });
+            const bool sha = item.hash.size() == 64 && std::all_of(item.hash.begin(), item.hash.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+            auto result = item;
+            result.path = (fs::path(item.path) / t->document).string();
+            if(item.id.empty() || item.id.size() > 64 || item.name.size() > 256 || !plainName || !sha ||
+               item.library.size() > 64 || item.path.empty() || result.path.size() >= 1024) continue; // oscairn_item_t's path holds 1023 bytes and its NUL
+            out.items.push_back(std::move(result));
+        }
+        std::sort(out.items.begin(), out.items.end(), [](const auto& a, const auto& b) {
+            return std::tie(a.name, a.id, a.hash, a.library, a.path) < std::tie(b.name, b.id, b.hash, b.library, b.path);
+        });
+        out.truncated = out.items.size() > maxItems;
+        if(out.truncated) out.items.resize(maxItems);
+        return out;
+    }
+
     // FNV-1a over the folder's files, their paths and bytes in path order; empty past 16 MiB or unreadable (no figure tied to it).
     std::string Session::stateDigest(const fs::path& folder)
     {

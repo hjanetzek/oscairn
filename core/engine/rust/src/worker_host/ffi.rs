@@ -368,9 +368,9 @@ pub unsafe extern "C" fn oscairn_worker_host_prepare_snapshot(n: *const Node, di
 }
 /// The face's AssetResolver (opaque here: its answers come through the calls' answer).
 #[no_mangle]
-pub unsafe extern "C" fn oscairn_worker_host_set_assets(n: *const Node, assets: *mut c_void) {
-    // SAFETY: the face's node.
-    unsafe { node(n) }.set_assets(assets);
+pub unsafe extern "C" fn oscairn_worker_host_set_assets(n: *const Node, assets: *const oscairn_clap_host::oscairn_clap_assets) {
+    // SAFETY: the face's node; the table or null, copied.
+    unsafe { node(n) }.set_assets(unsafe { assets.as_ref() }.copied());
 }
 #[no_mangle]
 pub unsafe extern "C" fn oscairn_worker_host_asset_dependencies(

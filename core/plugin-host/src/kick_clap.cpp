@@ -5,6 +5,7 @@
 // oscairn_clap_assets_of, an AssetResolver as the table the Rust host calls.
 #include "clap_host.h"
 #include <kick_clap/Discovery.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -226,5 +227,10 @@ oscairn_clap_assets oscairn_clap_assets_of(kick::clap::AssetResolver* assets)
                 *location = {at.offset, at.length, at.preload};
                 return true;
             } catch (const std::exception& e) { return report(message, size, e.what()); }
+        },
+        assets,
+        [](void* c, const char* type, uint32_t maxVersion, oscairn_item_t* out, uint32_t capacity) -> uint32_t {
+            const auto& items = static_cast<R*>(c)->items;
+            try { return items ? std::min(items(type, maxVersion, out, capacity), capacity) : 0; } catch (...) { return 0; }
         }};
 }

@@ -193,7 +193,7 @@ int main(int argc, char** argv)
         s.libraryRescan(); // two sessions here, so two libraries in memory; a device has one
         const auto listed = s.libraryQuery(all);
         const auto latest = std::find_if(listed.items.begin(), listed.items.end(), [&](const auto& i) { return i.id == saved.id; });
-        check(latest != listed.items.end() && latest->revision == latestSave.revision && latest->hash == info.hash, "the library has the newer revision, with its hash");
+        check(latest != listed.items.end() && latest->revision == latestSave.revision && latest->hash == managedContentHash(next), "the library has the newer revision, with its RFC managed hash");
         s.loadSound(part, saved.id);
         check(s.parts()[0].from.revision == latestSave.revision, "Update from library loads it");
         // Kept with the Performance, in the library or exported to a folder.

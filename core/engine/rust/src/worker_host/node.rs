@@ -1081,8 +1081,10 @@ impl Node {
         }
         c.beside_record = true;
     }
-    pub fn set_assets(&self, assets: *mut c_void) {
-        self.process().assets.store(assets, SeqCst);
+    pub fn set_assets(&self, assets: Option<oscairn_clap_host::oscairn_clap_assets>) {
+        let process = self.process();
+        process.assets.store(assets.map_or(std::ptr::null_mut(), |a| a.context), SeqCst);
+        *lock(&process.items) = super::Items(assets.and_then(|a| a.items), assets.map_or(std::ptr::null_mut(), |a| a.items_context));
     }
     /// The plugin's asset references: library, path, sha256 and whether optional, each.
     pub fn asset_dependencies(&self) -> R<Vec<AssetReference>> {
