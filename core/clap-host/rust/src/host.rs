@@ -425,6 +425,7 @@ pub struct Host {
     asset_dependencies: Ext<oscairn_plugin_asset_dependencies_t>,
     asset_optional: Owned<bool>,
     pub assets: Owned<Option<crate::bindings::oscairn_clap_assets>>,
+    items: Owned<Vec<oscairn_item_t>>, // oscairn.assets draft 5's snapshot, this instance's own (RFC 0052)
     window: Owned<*mut crate::window::Window>,
     plugin_latency: Ext<clap_plugin_latency>,
     timer_support: Ext<clap_plugin_timer_support>,
@@ -668,7 +669,7 @@ impl Host {
                 request_process: Some(request_process),
                 request_callback: Some(request_callback),
             },
-            main_thread: Owned::new(None), library: Owned::new(None), assets: Owned::new(None), transport: Owned::new(TransportWatch::default()),
+            main_thread: Owned::new(None), library: Owned::new(None), assets: Owned::new(None), items: Owned::new(Vec::new()), transport: Owned::new(TransportWatch::default()),
             info: Owned::new(Descriptor::default()), message: Owned::new(String::new()), last_logged_error: Owned::new(String::new()),
             param_info: Owned::new(Vec::new()), cookies: Owned::new(Vec::new()), param_values: Owned::new(Box::new([])),
             inputs: Owned::new(Vec::new()), outputs: Owned::new(Vec::new()), note_inputs: Owned::new(Vec::new()), note_outputs: Owned::new(Vec::new()),
@@ -952,9 +953,9 @@ unsafe extern "C" fn resolve_asset(
     }
     match s.assets.get() {
         // SAFETY: as above.
-        Some(a) => unsafe { a.resolve.unwrap()(a.context, r, path, capacity, message, size) },
+        Some(crate::bindings::oscairn_clap_assets { resolve: Some(resolve), context, .. }) => unsafe { resolve(context, r, path, capacity, message, size) },
         // SAFETY: as above.
-        None => unsafe { report(message, size, "this host has no sound asset store") },
+        _ => unsafe { report(message, size, "this host has no sound asset store") },
     }
 }
 unsafe extern "C" fn create_asset(h: *const clap_host, file: *const c_char, r: *mut oscairn_asset_ref_t, message: *mut c_char, size: u32) -> bool {
@@ -970,9 +971,9 @@ unsafe extern "C" fn create_asset(h: *const clap_host, file: *const c_char, r: *
     }
     match s.assets.get() {
         // SAFETY: as resolve_asset.
-        Some(a) => unsafe { a.create.unwrap()(a.context, file, r, message, size) },
+        Some(crate::bindings::oscairn_clap_assets { create: Some(create), context, .. }) => unsafe { create(context, file, r, message, size) },
         // SAFETY: as resolve_asset.
-        None => unsafe { report(message, size, "this host has no sound asset store") },
+        _ => unsafe { report(message, size, "this host has no sound asset store") },
     }
 }
 unsafe extern "C" fn resolve_sample(
@@ -996,9 +997,9 @@ unsafe extern "C" fn resolve_sample(
     }
     match s.assets.get() {
         // SAFETY: as resolve_asset.
-        Some(a) => unsafe { a.resolve_sample.unwrap()(a.context, r, path, capacity, location, message, size) },
+        Some(crate::bindings::oscairn_clap_assets { resolve_sample: Some(resolve_sample), context, .. }) => unsafe { resolve_sample(context, r, path, capacity, location, message, size) },
         // SAFETY: as resolve_asset.
-        None => unsafe { report(message, size, "this host has no sample store") },
+        _ => unsafe { report(message, size, "this host has no sample store") },
     }
 }
 unsafe extern "C" fn library_root(owner: *const c_void, library: *const c_char, min: *const c_char, path: *mut c_char, capacity: u32) -> bool {
@@ -1008,7 +1009,61 @@ unsafe extern "C" fn library_root(owner: *const c_void, library: *const c_char, 
         return false;
     }
     // SAFETY: as above; the plugin's strings and buffer, the resolver's table.
-    unsafe { me(h) }.assets.get().is_some_and(|a| unsafe { a.library_root.unwrap()(a.context, library, min, path, capacity) })
+    unsafe { me(h) }.assets.get().is_some_and(|a| a.library_root.is_some_and(|f| unsafe { f(a.context, library, min, path, capacity) }))
+}
+/// oscairn.assets draft 5 (RFC 0052): on the main thread only, the embedder's items of `type` as this instance's snapshot,
+/// replacing its last. Refused on the audio thread before anything else (a thread-local read: no lock, no allocation),
+/// then on any thread but the main one.
+unsafe extern "C" fn item_count(h: *const clap_host, type_: *const c_char, max_version: u32) -> u32 {
+    if h.is_null() {
+        return 0;
+    }
+    // SAFETY: as is_main.
+    let s = unsafe { me(h) };
+    if AUDIO_SCOPE.with(|a| a.get() == s.ptr().cast_const()) || !is_main_of(&s) {
+        return 0;
+    }
+    let items = match s.assets.get() {
+        // SAFETY: the plugin's string, read at most 129 bytes: one longer than an ID may be is refused.
+        Some(crate::bindings::oscairn_clap_assets { items: Some(items), items_context, .. }) if !type_.is_null() && (1..=128).contains(&unsafe { strnlen(type_, 129) }) => {
+            let mut out = vec![oscairn_item_t::default(); OSCAIRN_ITEMS_MAX as usize];
+            // SAFETY: the embedder's table (clap_host.h), the buffer of the capacity given.
+            let n = unsafe { items(items_context, type_, max_version, out.as_mut_ptr(), OSCAIRN_ITEMS_MAX) }.min(OSCAIRN_ITEMS_MAX);
+            out.truncate(n as usize);
+            out.shrink_to_fit();
+            out
+        }
+        _ => Vec::new(),
+    };
+    let n = items.len() as u32;
+    s.items.set(items);
+    n
+}
+unsafe extern "C" fn item_get(h: *const clap_host, index: u32, item: *mut oscairn_item_t) -> bool {
+    if h.is_null() || item.is_null() {
+        return false;
+    }
+    // SAFETY: as is_main.
+    let s = unsafe { me(h) };
+    if AUDIO_SCOPE.with(|a| a.get() == s.ptr().cast_const()) || !is_main_of(&s) {
+        return false;
+    }
+    s.items.with(|items| match items.get(index as usize) {
+        Some(found) => {
+            // SAFETY: the plugin's item to fill.
+            unsafe { *item = *found };
+            true
+        }
+        None => false,
+    })
+}
+/// The bytes before p's NUL, counting at most `most`.
+///
+/// # Safety
+/// p is NUL-terminated or readable for `most` bytes.
+unsafe fn strnlen(p: *const c_char, most: usize) -> usize {
+    // SAFETY: the caller's.
+    (0..most).find(|&i| unsafe { *p.add(i) } == 0).unwrap_or(most)
 }
 unsafe extern "C" fn preset_error(h: *const clap_host, _: u32, _: *const c_char, _: *const c_char, _: i32, message: *const c_char) {
     // SAFETY: as is_main; the message the plugin's NUL-terminated string, or null.
@@ -1190,6 +1245,8 @@ static ASSETS: Table<oscairn_host_assets_t> = Table(oscairn_host_assets_t {
     library_root: Some(library_root),
     create: Some(create_asset),
     resolve_sample: Some(resolve_sample),
+    item_count: Some(item_count),
+    item_get: Some(item_get),
 });
 static PRESET_LOAD: Table<clap_host_preset_load> = Table(clap_host_preset_load { on_error: Some(preset_error), loaded: Some(preset_loaded) });
 static WINDOWS: Table<clap_host_gui> = Table(clap_host_gui {
@@ -1222,11 +1279,12 @@ unsafe extern "C" fn extension(_: *const clap_host, id: *const c_char) -> *const
     if id == CLAP_EXT_GUI {
         p(&WINDOWS)
     } else if id == ids::OSCAIRN_EXT_ASSETS
+        || id == ids::OSCAIRN_EXT_ASSETS_DRAFT_4
         || id == ids::OSCAIRN_EXT_ASSETS_DRAFT_3
         || id == ids::OSCAIRN_EXT_ASSETS_DRAFT_2
         || id == ids::OSCAIRN_EXT_ASSETS_DRAFT_1
     {
-        p(&ASSETS) // earlier drafts are draft 4's first members
+        p(&ASSETS) // earlier drafts are draft 5's first members
     } else if id == ids::OSCAIRN_EXT_HARMONY {
         p(&HARMONY)
     } else if id == CLAP_EXT_PRESET_LOAD || id == CLAP_EXT_PRESET_LOAD_COMPAT {
@@ -3195,6 +3253,8 @@ mod asset_reference_tests {
             library_root: None,
             create: None,
             resolve_sample: None,
+            items_context: null_mut(),
+            items: None,
         };
         for (library, path, sha256) in [("a\0b", "ok", ""), ("", "a\0../x", ""), ("", "ok", "a\0b")] {
             let result = resolve_store_asset(&assets, library, path, sha256);

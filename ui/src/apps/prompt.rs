@@ -420,7 +420,7 @@ mod tests {
             "wires.enable", "wires.meters", "wires.mix", "wires.zones",
         ]),
         ("library", "read and change your library: Sounds, Performances, setlists and samples", &[
-            "assets.collect", "assets.import", "assets.libraries", "assets.register",
+            "assets.collect", "assets.import", "assets.items", "assets.libraries", "assets.register",
             "assets.uninstall", "audition.get", "audition.start", "audition.stop",
             "audition.switch", "budget.estimate", "library.addFolder", "library.contents",
             "library.copy", "library.delete", "library.edit", "library.export",

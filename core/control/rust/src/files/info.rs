@@ -31,6 +31,8 @@ pub struct Info {
     pub revision: String,
     pub parent: String,
     pub hash: String,
+    /// The document's own version (RFC 0052).
+    pub version: u32,
     pub origin: Origin,
 }
 
@@ -140,6 +142,30 @@ pub fn content_hash_file(file: &Path) -> Result<String, String> {
     content_hash(&rest, &file.parent().unwrap_or(Path::new("")).join("nodes"))
 }
 
+/// RFC 0052's managed-item hash: the document without its info, then every other file in the
+/// item's folder by path and its own SHA-256, in path order.
+pub fn managed_content_hash_file(file: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let text = read_bounded(file, MAX_FILE)?;
+    let (from, to) = info_span(&text, file)?;
+    let mut summary = [text.get(..from).unwrap_or_default(), text.get(to..).unwrap_or_default()].concat();
+    summary.push(b'\n');
+    let parent = file.parent().unwrap_or(Path::new(""));
+    let mut files = Vec::new();
+    files_under(parent, &mut files);
+    files.retain(|f| f != file);
+    files.sort();
+    for f in &files {
+        let relative = f.strip_prefix(parent).unwrap_or(f);
+        let generic: Vec<_> = relative.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        summary.extend_from_slice(generic.join("/").as_bytes());
+        summary.push(b' ');
+        summary.extend_from_slice(sha256_file(f)?.as_bytes());
+        summary.push(b'\n');
+    }
+    Ok(Sha256::digest(&summary).iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn list(values: &[String]) -> String {
     format!("[{}]", values.iter().map(|v| quote(v)).collect::<Vec<_>>().join(","))
 }
@@ -205,10 +231,10 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
     }
     // The document version its type reads (RFC 0023), when it names one.
     let t = types.iter().find(|t| t.format == format).ok_or_else(|| format!("no item type reads {format}"))?;
-    match d.member("version") {
-        Some(Value::Number(n)) if t.version == 0 || *n == t.version.to_string() => {}
+    let document_version = match d.member("version") {
+        Some(Value::Number(n)) if t.version == 0 || *n == t.version.to_string() => n.parse::<u32>().map_err(|_| "unsupported version".to_owned())?,
         _ => return Err("unsupported version".to_owned()),
-    }
+    };
     let info = match d.member("info") {
         Some(i @ Value::Object(_)) => i,
         _ => return Err("no info block".to_owned()),
@@ -222,6 +248,7 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
         revision: str(info.member("revision"))?,
         parent: str(info.member("parent"))?,
         hash: str(info.member("hash"))?,
+        version: document_version,
         origin: Origin::default(),
     };
     let o = info.member("origin");

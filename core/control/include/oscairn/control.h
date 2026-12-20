@@ -442,7 +442,7 @@ namespace oscairn
         struct Origin { std::string library, item, hash; bool operator==(const Origin&) const = default; };
         // unsaved: read only; it has changes since it was last saved or opened that a save would
         // write: undoable edits (back to where it was saved reads as none) and its info.
-        struct PerformanceInfo { std::string id, name, description; std::vector<std::string> tags; std::string color, revision, parent, hash; Origin origin; bool unsaved = false; };
+        struct PerformanceInfo { std::string id, name, description; std::vector<std::string> tags; std::string color, revision, parent, hash; Origin origin; bool unsaved = false; uint32_t version = 0; };
         virtual PerformanceInfo performanceInfo() const = 0;
         virtual void setPerformanceInfo(const PerformanceInfo& info) = 0; // the ID is kept as it is
         // The library (RFC 0021): the device's Performances, by tags, text, favorites and
@@ -457,7 +457,7 @@ namespace oscairn
                              bool readOnly = false, inPlace = false; bool missing = false;
                              // missing: a plugin (or package) a version it needs is not installed,
                              // so the item opens with a stand-in; absent (false) when all are here.
-                             std::vector<std::pair<std::string, std::string>> fields = {}; };
+                             std::vector<std::pair<std::string, std::string>> fields = {}; uint32_t version = 0; };
         // kind: one item type's kind ("performance", "sound"...); empty for every type. types: item
         // types by ID or kind (RFC 0023), any of them; empty for every type. source: "mine" for the
         // user's own items, an installed library's ID for its items, empty for all. id: that item
@@ -467,6 +467,9 @@ namespace oscairn
         // tagColors: the colors the user gave tags; hiddenTags: every tag the user hid.
         struct LibraryResult { std::vector<LibraryItem> items; std::vector<std::pair<std::string, uint32_t>> tags; uint32_t total = 0;
                                std::vector<std::pair<std::string, std::string>> tagColors; std::vector<std::string> hiddenTags; };
+        // RFC 0052's assets.items answer: the first 1024 items in the request's order.
+        struct AssetItems { std::vector<LibraryItem> items; bool truncated = false; };
+        virtual AssetItems assetItems(const std::string& type, uint32_t maxVersion) = 0;
         virtual LibraryResult libraryQuery(const LibraryQuery& query) = 0;
         virtual void libraryFavorite(const std::string& id, bool favorite) = 0;
         // A tag as the user sees it (RFC 0021): hidden from the tag list (a search typed in full still

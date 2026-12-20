@@ -50,8 +50,19 @@ typedef struct oscairn_asset_ref {
  * valid while the plugin holds the sound prepared: packs are appended to, never rewritten. An
  * in-memory lookup, cheap enough for every sample of a sound. On failure it returns false with
  * a NUL-terminated reason in message. From an indexer, resolve_sample is NULL. A host answers
- * drafts 1 to 3 with the same table. */
-static const char OSCAIRN_EXT_ASSETS[] = "oscairn.assets/draft-4";
+ * drafts 1 to 3 with the same table.
+ *
+ * Draft 5: the installed library items of a type (docs/rfcs/0052-models-as-library-items.md). Main
+ * thread only. item_count takes a snapshot of the items of `type` (an item type's ID, at most 128
+ * bytes) whose document version is at most max_version (0: any), ordered by name, then id, then
+ * sha256, then library, bytewise; it returns how many it holds, at most OSCAIRN_ITEMS_MAX, and
+ * replaces this instance's (this clap_host_t's) earlier snapshot. item_get copies entry `index` of the latest
+ * snapshot into item and returns true; false when index is past its end or there is none. Called on
+ * any other thread, item_count returns 0 and item_get false, doing nothing. An unknown or malformed
+ * type gives 0. Paths are read-only and stay valid while the item is installed. From an indexer,
+ * item_count and item_get are NULL. A host answers drafts 1 to 4 with the same table. */
+static const char OSCAIRN_EXT_ASSETS[] = "oscairn.assets/draft-5";
+static const char OSCAIRN_EXT_ASSETS_DRAFT_4[] = "oscairn.assets/draft-4";
 static const char OSCAIRN_EXT_ASSETS_DRAFT_3[] = "oscairn.assets/draft-3";
 static const char OSCAIRN_EXT_ASSETS_DRAFT_2[] = "oscairn.assets/draft-2";
 static const char OSCAIRN_EXT_ASSETS_DRAFT_1[] = "oscairn.assets/draft-1";
@@ -60,6 +71,16 @@ typedef struct oscairn_sample_location {
     uint64_t length;  /* the record's length, bytes */
     uint64_t preload; /* bytes from the record's start to the end of its preload window: read these first */
 } oscairn_sample_location_t;
+#define OSCAIRN_ITEMS_MAX 1024
+typedef struct oscairn_item {
+    char type[129];    /* the type's ID, as asked */
+    char id[65];       /* the item's info id, at most 64 bytes */
+    char name[257];    /* its info name, UTF-8, at most 256 bytes, no control characters */
+    char sha256[65];   /* its contents' SHA-256 as the host computed it, 64 lowercase hex digits */
+    char library[65];  /* the installed library holding it; empty: the user's own storage */
+    char path[1024];   /* its document's absolute path, read-only */
+    uint32_t version;  /* its document's version */
+} oscairn_item_t;
 typedef struct oscairn_host_assets {
     bool (CLAP_ABI *resolve)(const clap_host_t*, oscairn_asset_ref_t* ref, char* path, uint32_t path_capacity,
                              char* message, uint32_t message_capacity);
@@ -67,6 +88,8 @@ typedef struct oscairn_host_assets {
     bool (CLAP_ABI *create)(const clap_host_t*, const char* file, oscairn_asset_ref_t* ref, char* message, uint32_t message_capacity); /* draft 3 */
     bool (CLAP_ABI *resolve_sample)(const clap_host_t*, const oscairn_asset_ref_t* ref, char* path, uint32_t path_capacity,
                                     oscairn_sample_location_t* location, char* message, uint32_t message_capacity); /* draft 4 */
+    uint32_t (CLAP_ABI *item_count)(const clap_host_t*, const char* type, uint32_t max_version); /* draft 5 */
+    bool (CLAP_ABI *item_get)(const clap_host_t*, uint32_t index, oscairn_item_t* item);          /* draft 5 */
 } oscairn_host_assets_t;
 
 /* Plugin extension. Main thread. Lists every asset the plugin's current state uses, so a host

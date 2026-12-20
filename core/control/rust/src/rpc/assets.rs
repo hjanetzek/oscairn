@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `assets.*` RPCs (`core/control/src/json_rpc.cpp` RFC 0009):
-//! `assets.register`, `assets.import`, `assets.libraries`, `assets.uninstall`, and `assets.collect`.
+//! `assets.register`, `assets.import`, `assets.libraries`, `assets.uninstall`, `assets.collect`, and `assets.items`.
 
-use super::{fields, join, string, Failure, Result};
+use super::{fields, invalid, join, string, Failure, Result};
 use crate::json::{self, Value};
 use crate::session::Session;
 
@@ -10,8 +10,44 @@ fn failed(message: String) -> Failure {
     Failure::new(-32005, message)
 }
 
-pub(super) fn dispatch(session: &Session, method: &str, p: &Value) -> Result<String> {
+fn max_version(p: &Value) -> Result<u32> {
+    let Some(value) = p.member("maxVersion") else { return Ok(0) };
+    let Value::Number(number) = value else { return Err(invalid("Expected a number")) };
+    let n = number.parse::<f64>().map_err(|_| invalid("Expected a finite representable number"))?;
+    if !n.is_finite() {
+        return Err(invalid("Expected a finite representable number"));
+    }
+    if n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
+        return Err(invalid("Integer outside permitted range"));
+    }
+    Ok(n as u32)
+}
+
+pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result<String> {
     match method {
+        "assets.items" => {
+            fields(p, &["type", "maxVersion"])?;
+            let type_id = string(p.member("type"))?;
+            let max_version = max_version(p)?;
+            let r = session.asset_items(type_id, max_version).map_err(|e| if e.ends_with("unknown item type") { invalid(&e) } else { failed(e) })?;
+            let items: Vec<String> = r
+                .items
+                .iter()
+                .map(|item| {
+                    format!(
+                        r#"{{"type":{},"id":{},"name":{},"sha256":{},"library":{},"path":{},"version":{}}}"#,
+                        json::quote(type_id),
+                        json::quote(&item.id),
+                        json::quote(&item.name),
+                        json::quote(&item.hash),
+                        json::quote(&item.library),
+                        json::quote(&item.path),
+                        item.version
+                    )
+                })
+                .collect();
+            Ok(format!(r#"{{"items":{},"truncated":{}}}"#, join(&items), r.truncated))
+        }
         "assets.register" => {
             fields(p, &["folder"])?;
             let folder = string(p.member("folder"))?;
