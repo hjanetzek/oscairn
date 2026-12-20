@@ -81,6 +81,7 @@ pub use parts::{
     functions_from, pedals_from, pedals_json, ChainPlace, DeviceRule, EndpointKind, InputKind, Lane, MidiEndpoint, MusicalKey, NoteZone, Part, PartInput, PartMidiOut, PartSource, Send,
     Split, SplitKind, DEVICE_MATCHES, DEVICE_RULE_KINDS, PAD_SCALES, SPLIT_MARK,
 };
+pub(crate) use library::asset_items_of;
 pub use library::{AssetItems, LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
 pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
@@ -661,6 +662,9 @@ pub struct Session {
     audition: Option<audition::Auditioning>,
     trust: trust::State,
     library: Option<crate::files::library::Library>,
+    // What oscairn.assets draft 5's list answers plugins from (RFC 0052): never freed, since copies of the asset table may
+    // outlive the session (a version move's workers); emptied when it drops.
+    item_listing: &'static crate::files::library::ItemListing,
     repositories: repositories::State,
     packages_install: packages_install::State,
     budget: budget::State,
@@ -937,6 +941,7 @@ impl Session {
             recording: recording_state,
             trust: trust::State::default(),
             library: None,
+            item_listing: Box::leak(Box::default()),
             repositories: repositories::State::default(),
             packages_install: packages_install::State::default(),
             budget: budget::State::default(),
@@ -947,6 +952,7 @@ impl Session {
         session.performance.keep_tempo = performance::saved_keep_tempo();
         session.recording.capture_buffer = recording::saved_capture_buffer();
         session.baseline = Some(Arc::new(session.model()));
+        session.set_assets(None); // the list's items, with no store until the host lends one
         session.recover_version_moves();
         Ok(session)
     }
@@ -954,7 +960,12 @@ impl Session {
     /// The library of saved items, opened on first use (`Session::library`).
     pub(in crate::session) fn library(&mut self) -> Result<&mut crate::files::library::Library, String> {
         if self.library.is_none() {
-            self.library = Some(crate::files::library::Library::new(std::path::Path::new(""), crate::files::item_types::built_in(), "")?);
+            let mut library = match self.item_listing.take_opened() {
+                Some(library) => library,
+                None => crate::files::library::Library::new(std::path::Path::new(""), crate::files::item_types::built_in(), "")?,
+            };
+            library.publish_to(self.item_listing);
+            self.library = Some(library);
         }
         self.library.as_mut().ok_or_else(|| "library not opened".to_owned())
     }

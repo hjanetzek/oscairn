@@ -46,6 +46,27 @@ namespace oscairn
         if( !std::isfinite( sampleRate ) || sampleRate <= 0 || maxFrames == 0 )
             throw std::invalid_argument( "session needs a positive sample rate and block size" );
         if( const char* guard = std::getenv( "OSCAIRN_LOAD_GUARD" ); guard && !std::strcmp( guard, "off" ) ) loadGuard_ = false;
+        // oscairn.assets draft 5's list (RFC 0052), from any thread: what the library last published, never the library itself.
+        assets_.items = [listing = itemListing_]( const char* type, uint32_t maxVersion, oscairn_item_t* out, uint32_t capacity ) -> uint32_t {
+            const auto all = listedItems( listing );
+            uint32_t n = 0;
+            if( !all ) return n;
+            for( const auto& item : assetItemsOf( type, maxVersion, *all ).items )
+            {
+                if( n == capacity ) break;
+                auto& to = out[n];
+                to = {};
+                const std::string* fields[] = { nullptr, &item.id, &item.name, &item.hash, &item.library, &item.path };
+                char* slots[] = { to.type, to.id, to.name, to.sha256, to.library, to.path };
+                const std::string asked( type );
+                fields[0] = &asked;
+                if( std::any_of( std::begin( fields ), std::end( fields ), []( const std::string* f ) { return f->find( '\0' ) != std::string::npos; } ) ) continue; // left out, never cut short
+                for( size_t i = 0; i < 6; ++i ) std::memcpy( slots[i], fields[i]->c_str(), fields[i]->size() + 1 ); // each fits with its NUL (assetItemsOf)
+                to.version = item.version;
+                ++n;
+            }
+            return n;
+        };
         graph_.setAssets( &assets_ );
         graph_.setListener( &recorder_ );
         controllers_ = std::make_unique<ControllerInput>( *this );

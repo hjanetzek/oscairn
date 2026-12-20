@@ -30,7 +30,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       whose required `library` part holds only `Types/` installs and its type is known (a corpus case;
       whether today's readers accept such a part is not checked, and they change if they refuse it). Docs:
       `docs/control-protocol.md`.
-- [ ] 2. **`oscairn.assets/draft-5`** (judgment: ABI and threads). The header's struct and two members
+- [x] 2. **`oscairn.assets/draft-5`** (judgment: ABI and threads). The header's struct and two members
       ([below](#the-list-call-in-oscairnassets)), `tools/check-clap-ext.py`, the vendored
       `oscairn-clap-sys` bindings and `core/clap-host/rust/src/bindings.rs` regenerated, the
       pass-through in `core/clap-host/rust/src/host.rs` (NULL in the indexer's table,
@@ -240,8 +240,9 @@ typedef struct oscairn_host_assets {
   each other's. It is freed when the instance is destroyed.
 - **A snapshot, not a live list.** An install between two lists changes the next snapshot, never the one
   the plugin is reading. The host pushes nothing; the plugin lists again when it opens its chooser.
-- **Workers.** A plugin in a worker process gets the same answers: each call is one exchange with the
-  engine, which keeps the snapshot for that instance, as `resolve` and `library_root` are forwarded now.
+- **Workers.** A plugin in a worker process gets the same answers: each `item_count` is one exchange with
+  the engine, as `resolve` and `library_root` are forwarded, and the worker's host keeps the snapshot for
+  that instance, so `item_get` is answered there.
 - **Hostile input.** Unsigned and user-made models are listed like any other; the plugin's reader
   refuses malformed documents, as the organ's and rotary's do.
 

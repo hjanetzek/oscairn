@@ -791,15 +791,21 @@ fn package_dependents(data: &Path, root: &Path, id: &str, installed: &[Installed
 impl Session {
     /// Session's graph_.setAssets(&assets_): where its plugins resolve sound assets, in this process and in workers (the
     /// host's store, a C++ assets::Store while sample packs have no Rust reader; it outlives the Session); none: they cannot.
+    /// The list of library items (oscairn.assets draft 5) is the session's own, with or without a store.
     pub fn set_assets(&mut self, assets: Option<oscairn_clap_host::oscairn_clap_assets>) {
-        self.graph.set_assets(assets);
+        let null = std::ptr::null_mut();
+        let none = oscairn_clap_host::oscairn_clap_assets { context: null, resolve: None, library_root: None, create: None, resolve_sample: None, items_context: null, items: None };
+        let mut table = assets.unwrap_or(none); // no store: each of its calls fails as with none
+        table.items_context = std::ptr::from_ref(self.item_listing).cast_mut().cast();
+        table.items = Some(crate::capi::list_items);
+        self.graph.set_assets(Some(table));
     }
     /// assets_.resolve: where a sound asset of a document is, or why it is not there; through the store the host lent
     /// (set_assets), or with none (a Rust-only process, as the replay) the data folder's store read here.
     pub(super) fn resolve_asset(&self, library: &str, path: &str, sha256: &str) -> Result<String, String> {
         match self.graph.assets() {
-            Some(assets) => oscairn_clap_host::resolve_store_asset(&assets, library, path, sha256),
-            None => resolve_here(library, path, sha256),
+            Some(assets) if assets.resolve.is_some() => oscairn_clap_host::resolve_store_asset(&assets, library, path, sha256),
+            _ => resolve_here(library, path, sha256),
         }
     }
     fn asset_library_users(&self, data: &Path, root: &Path, id: &str, lib: &mut Library) -> Vec<String> {

@@ -5,11 +5,13 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace oscairn
 {
+    struct ItemListing;
     /// The library (RFC 0021): the items of every type it indexes (RFC 0023: Performances, Sounds
     /// and the rest) in the user's library folders, found by scanning,
     /// with their info blocks (name, tags, description) read from each file. Files first: the
@@ -58,6 +60,8 @@ namespace oscairn
         // files of the in-place types are listed where they are, never moved or changed.
         const std::vector<std::string>& folders() const { return folders_; }
         void addFolder(const std::string& folder); // throws std::invalid_argument for one that is not a folder
+        // Publishes every item to `listing` at each rescan from now on, and now (RFC 0052).
+        void publishTo(const std::shared_ptr<ItemListing>& listing);
         void removeFolder(const std::string& folder);
 
     private:
@@ -73,7 +77,24 @@ namespace oscairn
         std::unique_ptr<Index> index_; // opened at the first rescan
         struct Extraction;
         std::unique_ptr<Extraction> extraction_; // started when a file first needs its extractor
+        std::weak_ptr<ItemListing> listing_;      // where each rescan publishes what oscairn.assets draft 5 lists
+        void publish() const;
     };
+
+    // RFC 0052: what oscairn.assets draft 5's list reads, from any thread and apart from the Session, which may be inside a
+    // call to the plugin: the session's library's items at its last rescan, or a library the list opened before the
+    // session did, for it to take (Session::library).
+    struct ItemListing
+    {
+        std::mutex lock;
+        std::shared_ptr<const std::vector<Control::LibraryItem>> listed; // null: nothing published yet
+        std::unique_ptr<Library> opened;
+    };
+    // What to list from: the last published, else a library opened now and kept in listing.opened.
+    std::shared_ptr<const std::vector<Control::LibraryItem>> listedItems(const std::shared_ptr<ItemListing>& listing);
+    // assets.items and the list call over a library's items: those of `type` at most maxVersion (0: any) whose fields fit
+    // oscairn_item_t, in its order, at most OSCAIRN_ITEMS_MAX. Throws std::invalid_argument for a type not known.
+    Control::AssetItems assetItemsOf(const std::string& type, uint32_t maxVersion, const std::vector<Control::LibraryItem>& all);
 
     // What an extractor answered (RFC 0023 step 4), checked as the untrusted text it is: one JSON
     // object, its identity a SHA-256 in lowercase hex (required for a payload identity), its fields

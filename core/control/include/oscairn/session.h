@@ -866,7 +866,18 @@ namespace oscairn
         bool rampGains_ = false; // the next commit is played (a control moved): its gains ramp
         PerformanceInfo info_; // the open Performance's; its ID is made at its first save
         std::unique_ptr<Library> library_; // made at first use, so a session without the library never reads the user's folders
-        Library& library() {if(!library_)library_=std::make_unique<Library>();return *library_;}
+        // What oscairn.assets draft 5's list answers plugins from (RFC 0052), through assets_.items.
+        std::shared_ptr<ItemListing> itemListing_ = std::make_shared<ItemListing>();
+        Library& library()
+        {
+            if(!library_)
+            {
+                { std::lock_guard held(itemListing_->lock); library_ = std::move(itemListing_->opened); }
+                if(!library_) library_ = std::make_unique<Library>();
+                library_->publishTo(itemListing_);
+            }
+            return *library_;
+        }
         // The Performance last opened or saved, remembered in last_ once reopenPerformance has set it,
         // so tests and tools that never ask never write the user's data folder. Control thread.
         std::filesystem::path last_;

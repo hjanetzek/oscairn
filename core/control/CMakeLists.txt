@@ -59,6 +59,13 @@ add_executable(oscairn-installed-types-test tests/installed_types.cpp)
 target_link_libraries(oscairn-installed-types-test PRIVATE oscairn_control)
 target_compile_options(oscairn-installed-types-test PRIVATE "${oscairn_warnings}")
 add_test(NAME control-installed-types COMMAND oscairn-installed-types-test)
+# RFC 0052 slice 2: oscairn.assets draft 5's list, in the engine and in a worker, against assets.items.
+add_executable(oscairn-asset-items-plugin-test tests/asset_items_plugin.cpp)
+target_link_libraries(oscairn-asset-items-plugin-test PRIVATE oscairn_control)
+target_compile_options(oscairn-asset-items-plugin-test PRIVATE "${oscairn_warnings}")
+add_test(NAME control-asset-items-plugin COMMAND oscairn-asset-items-plugin-test $<TARGET_FILE:kick-clap-fixture-normal> $<TARGET_FILE:oscairn-plugin-worker>
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib" "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib")
+set_tests_properties(control-asset-items-plugin PROPERTIES TIMEOUT 120)
 
 if(UNIX) # extractors run in a process of their own on Linux and macOS (RFC 0023 step 4)
     add_executable(oscairn-extract-fixture tests/extract_fixture.cpp)
