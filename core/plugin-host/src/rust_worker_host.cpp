@@ -289,7 +289,7 @@ namespace oscairn
                 check(oscairn_worker_host_prepare_snapshot(node_, directory.data(), directory.size(), ids.data()));
                 return ids;
             }
-            void setAssets(kick::clap::AssetResolver* assets) noexcept override { oscairn_worker_host_set_assets(node_, assets); }
+            void setAssets(kick::clap::AssetResolver* assets) noexcept override { const auto table = oscairn_clap_assets_of(assets); oscairn_worker_host_set_assets(node_, assets ? &table : nullptr); }
             std::vector<kick::clap::AssetReference> assetDependencies() const override
             {
                 std::vector<kick::clap::AssetReference> refs;

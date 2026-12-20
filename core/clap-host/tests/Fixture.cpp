@@ -99,6 +99,11 @@ struct Plugin {
     const clap_host_thread_check_t* check;
     int kind;
     std::string asset; // main thread: a sound asset its state names ("library\0path"), resolved through oscairn.assets
+    // oscairn.assets draft 5 (RFC 0052): the list its state asked for, which process() asks again once; its answers, kept for the save.
+    const oscairn_host_assets_t* listing = nullptr;
+    char listType[129] = "";
+    std::atomic<uint32_t> processCount{UINT32_MAX};
+    std::atomic<int> processGot{-1};
     bool active = false, processing = false, gate = false, held = false, sustain = false;
     // Atomic: CLAP lets the main thread (state save, get_value) read these while
     // the audio thread writes them in process().
@@ -266,6 +271,11 @@ struct Plugin {
         static const long work = [] { const char* v = std::getenv("KICK_FIXTURE_WORK_US"); return v ? std::atol(v) : 0L; }();
         if (work > 0) { const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(work); while (std::chrono::steady_clock::now() < until) {} }
         if (blockProcess.exchange(false)) { enteredProcess=true; while (!releaseProcess.load()) std::this_thread::yield(); }
+        if (s.listing && s.processCount.load() == UINT32_MAX) { // the list asked from process(), where it must give nothing
+            oscairn_item_t item;
+            s.processGot = s.listing->item_get(s.host, 0, &item) ? 1 : 0;
+            s.processCount = s.listing->item_count(s.host, s.listType, 0);
+        }
         if (!s.active || !s.processing || !b->frames_count || b->frames_count > s.maxFrames) ++threadErrors;
         if (s.kind == 4) return CLAP_PROCESS_ERROR;
         if (s.kind == 11) s.gate = b->transport && (b->transport->flags & CLAP_TRANSPORT_IS_PLAYING);
@@ -398,7 +408,8 @@ struct Plugin {
                 const double value = get(p).gain;
                 const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
                 for (size_t i = 0; i < sizeof(value); ++i) if (out->write(out, bytes + i, 1) != 1) return false;
-                const auto& asset = get(p).asset;
+                auto asset = get(p).asset;
+                if (!asset.empty() && asset[0] == '\x03') asset += "process " + std::to_string(get(p).processCount.load()) + ' ' + std::to_string(get(p).processGot.load()) + '\n';
                 if (!asset.empty() && out->write(out, asset.data(), asset.size()) != int64_t(asset.size())) return false;
                 return !(get(p).kind == 10 && value > .65);
             },
@@ -457,6 +468,27 @@ struct Plugin {
                     char root[2048];
                     const bool found = assets->library_root(s.host, library.c_str(), minVersion.c_str(), root, sizeof root);
                     s.gain = value; s.asset = '\x02' + library + '\0' + minVersion + '\0' + (found ? root : ""); return true;
+                }
+                // Or "\x03", an item type's ID, NUL and a highest version: listed through oscairn.assets draft 5's
+                // item_count and item_get, each item's fields kept after another NUL (one line each, tab-separated, then
+                // whether item_get past the end said true), and asked again from process(), whose answers the save adds.
+                if (asset.size() > 1 && asset[0] == '\x03') {
+                    const auto* assets = static_cast<const oscairn_host_assets_t*>(s.host->get_extension(s.host, OSCAIRN_EXT_ASSETS));
+                    const auto zero = asset.find('\0'), end = asset.find('\0', zero == std::string::npos ? zero : zero + 1);
+                    if (!assets || !assets->item_count || !assets->item_get || zero == std::string::npos) return false;
+                    const auto type = asset.substr(1, zero - 1), maxVersion = asset.substr(zero + 1, end == std::string::npos ? end : end - zero - 1);
+                    const auto n = assets->item_count(s.host, type.c_str(), uint32_t(std::strtoul(maxVersion.c_str(), nullptr, 10)));
+                    std::string listed = std::to_string(n) + '\n';
+                    oscairn_item_t item;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        if (!assets->item_get(s.host, i, &item)) return false;
+                        for (const char* f : {item.type, item.id, item.name, item.sha256, item.library, item.path}) listed += std::string(f) + '\t';
+                        listed += std::to_string(item.version) + '\n';
+                    }
+                    listed += std::string("past ") + (assets->item_get(s.host, n, &item) ? "1" : "0") + '\n';
+                    s.listing = assets; std::snprintf(s.listType, sizeof s.listType, "%s", type.c_str());
+                    s.processCount = UINT32_MAX; s.processGot = -1;
+                    s.gain = value; s.asset = '\x03' + type + '\0' + maxVersion + '\0' + listed; return true;
                 }
                 if (!asset.empty()) {
                     const auto zero = asset.find('\0');

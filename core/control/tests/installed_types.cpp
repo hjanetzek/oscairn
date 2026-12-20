@@ -39,6 +39,11 @@ namespace
         return R"({"format":"com.example.grooves.pattern","version":1,"info":{"id":")" + id + R"(","name":")" + name +
                R"(","description":"","tags":[],"color":"","revision":"r1","parent":"","hash":"","origin":null},"steps":16})" "\n";
     }
+    std::string model(const std::string& id, const std::string& name, uint32_t version, const std::string& payload)
+    {
+        return "{\"format\":\"com.example.models.model\",\"version\":" + std::to_string(version) +
+               ",\"info\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"claimed\",\"origin\":null},\"payload\":\"" + payload + "\"}\n";
+    }
     // A library package of `id` holding `files` (path -> text) and listing `items`.
     void pack(const fs::path& archive, const std::string& id, const std::vector<std::pair<std::string, std::string>>& files, const std::vector<Package::Item>& items)
     {
@@ -79,6 +84,10 @@ int main()
                   "the type installed with its package, known and owned by it");
             check(items.size() == 2 && items[0].name == "Basic" && items[0].library == "com.example.grooves" && !items[0].readOnly && fs::exists(temp.path / "a/Types/com.example.grooves/com.example.grooves.pattern.json"),
                   "its items are listed, and the type kept in the data folder");
+            const auto listed = a.assetItems("com.example.grooves.pattern", 0);
+            check(listed.items.size() == 2 && !listed.truncated && listed.items[0].version == 1 && listed.items[1].version == 1 &&
+                  listed.items[0].hash == managedContentHash(listed.items[0].path) && listed.items[1].hash == managedContentHash(listed.items[1].path),
+                  "assets.items keeps each managed item's version and computed content hash");
             // Another package's type in the same folder: the first keeps it.
             std::string clash = patternType;
             clash.replace(clash.find("com.example.grooves.pattern\",\"name\""), 27, "com.example.drums.pattern");
@@ -114,6 +123,89 @@ int main()
                   "an item exported with its type installs, read-only until its package is here");
             b.installArchive(grooves.string(), true);
             check(!known(b, "com.example.grooves.pattern")->readOnly && !ofType(b, "com.example.grooves.pattern").front().readOnly, "with the package installed, it is no longer read-only");
+        }
+        // assets.items over a managed type whose manifest leaves recognize.version out: no items,
+        // one, duplicate IDs with other hashes, version filtering and the 1024-item cap.
+        {
+            device(temp.path / "assets");
+            write(temp.path / "assets/Libraries/com.example.models/library.json", R"({"id":"com.example.models","name":"Models"})");
+            write(temp.path / "assets/Types/com.example.models/model.json", R"({"format":"oscairn.type","version":1,"id":"com.example.models.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"com.example.models.model"},"storage":"managed","folder":"Models","identity":"id"})");
+            Session s(48000, 64);
+            check(s.assetItems("com.example.models.model", 0).items.empty(), "assets.items starts empty for a known type");
+            write(temp.path / "assets/Models/One.omodel/model.json", model("same-id", "Alpha", 1, "one"));
+            s.libraryRescan();
+            const auto one = s.assetItems("com.example.models.model", 0);
+            check(one.items.size() == 1, "assets.items lists one item");
+            const auto before_aux = one.items[0].hash;
+            write(temp.path / "assets/Models/One.omodel/payload.txt", "auxiliary");
+            s.libraryRescan();
+            const auto refreshed = s.assetItems("com.example.models.model", 0);
+            check(refreshed.items.size() == 1 && refreshed.items[0].hash != before_aux &&
+                  refreshed.items[0].hash == managedContentHash(refreshed.items[0].path),
+                  "assets.items refreshes a managed hash when only an auxiliary file changes");
+            write(temp.path / "assets/Models/Two.omodel/model.json", model("same-id", "Beta", 2, "two"));
+            s.libraryRescan();
+            const auto two = s.assetItems("com.example.models.model", 0);
+            check(two.items.size() == 2 && two.items[0].id == two.items[1].id && two.items[0].hash != two.items[1].hash &&
+                  ((two.items[0].version == 1 && two.items[1].version == 2) || (two.items[0].version == 2 && two.items[1].version == 1)),
+                  "assets.items keeps duplicate IDs with different versions and hashes");
+            check(s.assetItems("com.example.models.model", 1).items.size() == 1, "maxVersion filters documents above it");
+#ifndef _WIN32
+            // RFC 0052 hashes the item-folder path, not a symlink's target.
+            const auto linkedDocument = model("link-id", "Link", 1, "same");
+            write(temp.path / "assets/Models/Link.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/Models/Regular.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/target.txt", "auxiliary");
+            fs::create_symlink(temp.path / "assets/target.txt", temp.path / "assets/Models/Link.omodel/payload.txt");
+            write(temp.path / "assets/Models/Regular.omodel/payload.txt", "auxiliary");
+            s.libraryRescan();
+            const auto linked = s.assetItems("com.example.models.model", 0);
+            std::string linkHash, regularHash;
+            for(const auto& item : linked.items)
+            {
+                if(item.path.find("Link.omodel") != std::string::npos) linkHash = item.hash;
+                if(item.path.find("Regular.omodel") != std::string::npos) regularHash = item.hash;
+            }
+            check(!linkHash.empty() && !regularHash.empty() && linkHash == regularHash,
+                  "assets.items hashes a symlink by its lexical item-folder path");
+#endif
+
+            for(int i = 0; i < 1025; ++i)
+            {
+                const auto name = "Cap" + std::to_string(i);
+                write(temp.path / "assets/Models" / (name + ".omodel/model.json"), model(name, name, 1, name));
+            }
+            s.libraryRescan();
+            const auto capped = s.assetItems("com.example.models.model", 0);
+            check(capped.items.size() == 1024 && capped.truncated, "assets.items returns the first 1024 and reports truncation");
+            bool unknown = false;
+            try { (void)s.assetItems("no.such.type", 0); } catch(const std::invalid_argument&) { unknown = true; }
+            check(unknown, "an unknown type is invalid");
+        }
+        // RFC 0052's every-file hash also applies to Oscairn's own managed types.
+        {
+            device(temp.path / "builtin-hash");
+            write(temp.path / "builtin-hash/Performances/One.oscairn/performance.json",
+                  R"({"format":"oscairn.performance","version":13,"info":{"id":"builtin-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"nodes":[]})");
+            write(temp.path / "builtin-hash/Performances/One.oscairn/payload.txt", "auxiliary");
+            Session s(48000, 64);
+            const auto items = s.assetItems("oscairn.performance", 0);
+            check(items.items.size() == 1 && items.items[0].hash == managedContentHash(items.items[0].path),
+                  "assets.items uses the every-file hash for an Oscairn managed type");
+        }
+
+        // A required library part holding only Types/ installs and makes its type known, with no items.
+        {
+            device(temp.path / "types-only");
+            const std::string oldId = "com.example.grooves.pattern", newId = "com.example.typesonly.pattern";
+            std::string manifest = patternType;
+            for(size_t at = 0; (at = manifest.find(oldId, at)) != std::string::npos; at += newId.size()) manifest.replace(at, oldId.size(), newId);
+            pack(temp.path / "TypesOnly.olib", "com.example.typesonly", {{"Types/com.example.typesonly/pattern.json", manifest}}, {});
+            Session s(48000, 64);
+            s.installArchive((temp.path / "TypesOnly.olib").string(), true);
+            const auto type = known(s, newId);
+            const auto items = s.assetItems(newId, 0);
+            check(type && !type->readOnly && items.items.empty() && !items.truncated, "a Types-only required library part installs and its type is known");
         }
         // Device C: a type stored in place indexes the folders chosen, where they are.
         {
