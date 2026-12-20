@@ -995,6 +995,8 @@ impl Library {
     /// name made safe and unique.
     pub fn new_folder(&self, name: &str, kind: &str) -> Result<PathBuf, String> {
         let mut safe: String = name.bytes().map(|c| if c.is_ascii_alphanumeric() || c == b' ' || c == b'-' || c == b'_' { char::from(c) } else { '_' }).collect();
+        // The document keeps the full name; the folder's is cut (all ASCII now) so a path stays within Windows' MAX_PATH.
+        safe.truncate(64);
         safe.truncate(safe.trim_end_matches(' ').len());
         let t = item_type(&self.types, kind).filter(|t| t.indexed()).ok_or_else(|| format!("no item type {kind} keeps folders in the library"))?;
         if safe.is_empty() {
