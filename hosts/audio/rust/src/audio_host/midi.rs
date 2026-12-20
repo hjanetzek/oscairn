@@ -61,6 +61,8 @@ pub(super) struct Midi {
     input_numbers: BTreeMap<String, u8>, // by identifier: a device keeps its number while the engine runs
     output_numbers: BTreeMap<String, u8>,
     outputs: Outputs,
+    /// Session's DrivenByMoss library drives the device over USB (the Mk2's: using it makes the device drop out).
+    claimed: Vec<String>,
     stopping: Arc<AtomicBool>,
     sender: Option<JoinHandle<()>>,
 }
@@ -120,6 +122,7 @@ impl Midi {
             input_numbers,
             output_numbers,
             outputs,
+            claimed: Vec::new(),
             stopping,
             sender: Some(sender),
         })
@@ -153,6 +156,8 @@ impl Midi {
         #[cfg(not(target_os = "linux"))]
         let raw = false;
         let ports = if raw { self.raw_ports() } else { backend.map(|backend| backend.midi_ports(true)).unwrap_or_default() };
+        // RFC drivenbymoss (draft): a claimed port is not there for the engine; one open is closed as gone.
+        let ports: Vec<_> = ports.into_iter().filter(|port| !self.claimed(&port.name)).collect();
         let connected = |input: &Open<MidiInput>| match &input.port {
             #[cfg(target_os = "linux")]
             MidiInput::Raw(_, ended) => !ended.load(Relaxed),
@@ -227,6 +232,20 @@ impl Midi {
         Vec::new()
     }
 
+    /// RFC drivenbymoss (draft): the ports to leave closed from the next opening on, by the start of their names. True
+    /// when that differs from the last.
+    #[cfg(feature = "drivenbymoss")]
+    pub fn set_claimed(&mut self, names: Vec<String>) -> bool {
+        let changed = names != self.claimed;
+        self.claimed = names;
+        changed
+    }
+
+    /// Whether a port of this name is left closed.
+    fn claimed(&self, name: &str) -> bool {
+        self.claimed.iter().any(|c| name.starts_with(c.as_str()))
+    }
+
     /// The number of an input, `present` those there now; the keyboard's are always there.
     fn input_number(&mut self, identifier: &str, present: &[MidiPortInfo]) -> Option<u8> {
         let present: Vec<_> = present.iter().chain(self.keyboard.iter().map(|(port, _)| port)).cloned().collect();
@@ -237,6 +256,8 @@ impl Midi {
     // shortcut: past 63 outputs ever seen, new ones are not opened until the engine restarts (as the C++).
     pub fn open_outputs(&mut self, backend: Option<&Backend>) -> Vec<MidiEndpoint> {
         let ports = backend.map(|backend| backend.midi_ports(false)).unwrap_or_default();
+        // RFC drivenbymoss (draft): as for the inputs.
+        let ports: Vec<_> = ports.into_iter().filter(|port| !self.claimed(&port.name)).collect();
         // The system is asked, and ports closed and opened, while the sender goes on: it is held up only to change the list.
         let mut kept: Vec<_> = lock(&self.outputs).iter().map(|output| output.info.clone()).collect();
         kept.retain(|info| ports.contains(info) && backend.is_some_and(|backend| backend.midi_connected(&info.identifier, false)));

@@ -16,6 +16,12 @@
 //!   and the tracks' selection, level and mute; the device, clip and launcher come with steps 4
 //!   and 5. The others are logged once each.
 //! - It is switched on by `OSCAIRN_DRIVENBYMOSS=1` in the engine's environment (step 6: settings).
+//!
+//! A controller the library drives itself over USB (the Maschine Mk2 and JAM, [`usb_controllers`])
+//! is bound when its device is connected, checked once a second, unless a MIDI port already binds
+//! it. It has no MIDI port: the library reads the device on its thread, polled every
+//! [`USB_POLL`], applies the note input itself and hands back the notes to play, which play as
+//! the built-in keys' notes.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -27,12 +33,18 @@ use drivenbymoss::backend::BackendCall;
 use drivenbymoss::protocol::{Arg, Cmd};
 
 use super::report::{self, View};
-use super::{controller_for_input, Instance, TICK_MS};
+use super::{controller_for_input, usb_controllers, usb_devices, Instance, UsbController, TICK_MS};
 use crate::session::{MidiEndpoint, Session};
 
 /// The bytes of sysex sent each service (5 ms): about 200 KB/s, so a display's update cannot hold
 /// up the control thread.
 pub const SYSEX_BYTES_PER_SERVICE: usize = 1024;
+
+/// How often the library's thread reads a USB controller's device between messages.
+pub const USB_POLL: Duration = Duration::from_millis(2);
+
+/// How often the host looks for USB controllers being connected or gone.
+pub const USB_SCAN: Duration = Duration::from_secs(1);
 
 /// Where the host sends a controller's MIDI: the output's name and the message.
 pub type MidiOut = Box<dyn FnMut(&str, &[u8]) + Send>;
@@ -78,8 +90,11 @@ impl NoteInput {
 /// One controller on one input.
 struct Bound {
     id: u32,
+    /// The MIDI input it is bound to, or `usb:<vendor>:<product>` for a USB controller.
     input: String,
     output: String,
+    /// The MIDI input its notes play as: its own, none (the built-in keys) for a USB controller.
+    notes_from: String,
     /// Why the library stopped this controller, once it did.
     failed: Option<String>,
     created: Instant,
@@ -98,7 +113,7 @@ struct Bound {
 
 /// What the control thread asks of the library's thread.
 enum ToLibrary {
-    Start { id: u32, uuid: String, dir: PathBuf },
+    Start { id: u32, uuid: String, dir: PathBuf, usb: bool },
     Stop(u32),
     Midi(u32, Vec<u8>),
     Tick { id: u32, elapsed: Duration, model: Box<report::Model> },
@@ -151,12 +166,38 @@ impl Drop for Library {
 /// The library's thread: the instances, each call answered with what the controller asked.
 fn run_library(inbox: &Receiver<ToLibrary>, outbox: &Sender<FromLibrary>) {
     let mut instances: BTreeMap<u32, Instance> = BTreeMap::new();
+    let mut usb: BTreeSet<u32> = BTreeSet::new();
     let version = concat!("Oscairn ", env!("CARGO_PKG_VERSION"));
-    while let Ok(message) = inbox.recv() {
+    loop {
+        // With a USB controller, its device is read between messages: a pad plays at once.
+        let message = if usb.is_empty() {
+            match inbox.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return,
+            }
+        } else {
+            match inbox.recv_timeout(USB_POLL) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        for &id in &usb {
+            if let Some(i) = instances.get_mut(&id) {
+                if i.poll_devices() > 0 {
+                    flush(outbox, id, i, false);
+                }
+            }
+        }
+        let Some(message) = message else { continue };
         let (id, notify) = match message {
-            ToLibrary::Start { id, uuid, dir } => {
+            ToLibrary::Start { id, uuid, dir, usb: over_usb } => {
                 match Instance::new(&uuid, &dir, version) {
                     Ok(mut instance) => {
+                        if over_usb {
+                            instance.enable_device_transport();
+                            usb.insert(id);
+                        }
                         instance.set_time(Duration::ZERO);
                         instance.start();
                         instances.insert(id, instance);
@@ -170,6 +211,7 @@ fn run_library(inbox: &Receiver<ToLibrary>, outbox: &Sender<FromLibrary>) {
             }
             ToLibrary::Stop(id) => {
                 instances.remove(&id); // its last MIDI is not sent: the port goes with it
+                usb.remove(&id);
                 continue;
             }
             ToLibrary::Midi(id, bytes) => {
@@ -197,26 +239,40 @@ fn run_library(inbox: &Receiver<ToLibrary>, outbox: &Sender<FromLibrary>) {
                 continue;
             }
         };
-        let Some(i) = instances.get_mut(&id) else { continue };
-        let calls = i.take_calls();
-        let notices = if notify { i.take_notifications() } else { Vec::new() };
-        let log = i.take_log();
-        let failed = i.failed().map(str::to_owned);
-        if !calls.is_empty() || !notices.is_empty() || !log.is_empty() || failed.is_some() {
-            let _ = outbox.send(FromLibrary::Calls { id, calls, notices, log, failed });
+        if let Some(i) = instances.get_mut(&id) {
+            flush(outbox, id, i, notify);
         }
+    }
+}
+
+/// What an instance asked for since the last time, to the control thread.
+fn flush(outbox: &Sender<FromLibrary>, id: u32, i: &mut Instance, notify: bool) {
+    let calls = i.take_calls();
+    let notices = if notify { i.take_notifications() } else { Vec::new() };
+    let log = i.take_log();
+    let failed = i.failed().map(str::to_owned);
+    if !calls.is_empty() || !notices.is_empty() || !log.is_empty() || failed.is_some() {
+        let _ = outbox.send(FromLibrary::Calls { id, calls, notices, log, failed });
     }
 }
 
 /// The controllers the Session runs.
 pub struct Host {
     enabled: bool,
+    /// Whether it looks for USB controllers (off in tests: the machine's own devices).
+    usb_scan: bool,
+    /// Whether a USB controller's instance drives its device (off in tests).
+    device_transport: bool,
     controllers: Vec<Bound>,
     output: Option<MidiOut>,
     config_dir: Option<PathBuf>,
     library: Option<Library>,
     next_id: u32,
     synced: u64,
+    /// The MIDI inputs as last bound, and the USB controllers connected as last scanned.
+    midi_inputs: Vec<MidiEndpoint>,
+    usb: Vec<UsbController>,
+    scanned: Option<Instant>,
     /// Counts the Performances loaded, as far as the host sees them.
     pub performances: u64,
 }
@@ -224,7 +280,26 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         let enabled = std::env::var("OSCAIRN_DRIVENBYMOSS").is_ok_and(|v| !v.is_empty() && v != "0");
-        Host { enabled, controllers: Vec::new(), output: None, config_dir: None, library: None, next_id: 0, synced: 0, performances: 0 }
+        // The USB controllers are known before the engine opens its MIDI ports (claimed_ports).
+        let mut host = Host {
+            enabled,
+            usb_scan: true,
+            device_transport: true,
+            controllers: Vec::new(),
+            output: None,
+            config_dir: None,
+            library: None,
+            next_id: 0,
+            synced: 0,
+            midi_inputs: Vec::new(),
+            usb: Vec::new(),
+            scanned: None,
+            performances: 0,
+        };
+        if host.enabled {
+            host.scan_usb(Instant::now());
+        }
+        host
     }
 }
 
@@ -238,9 +313,13 @@ impl Host {
     /// Switched on or off (`OSCAIRN_DRIVENBYMOSS`), with the folder of the controllers'
     /// configuration files (default: `drivenbymoss` in the data home). Takes effect at the next
     /// [`Host::bind`].
-    pub fn configure(&mut self, enabled: bool, config_dir: Option<PathBuf>) {
+    pub fn configure(&mut self, enabled: bool, usb: bool, config_dir: Option<PathBuf>) {
         self.enabled = enabled;
+        self.usb_scan = usb;
         self.config_dir = config_dir;
+        if !usb {
+            self.usb.clear();
+        }
     }
 
     /// Where the controllers' MIDI goes; none: nowhere.
@@ -255,22 +334,45 @@ impl Host {
 
     /// Binds a controller to each input the catalog names, and lets go of those whose input went.
     pub fn bind(&mut self, inputs: &[MidiEndpoint]) {
-        let wanted: Vec<(String, super::Controller, String)> = if self.enabled {
-            inputs.iter().filter_map(|i| controller_for_input(&i.name).map(|(c, out)| (i.name.clone(), c, out))).collect()
-        } else {
-            Vec::new()
-        };
+        self.midi_inputs = inputs.to_vec();
+        if self.enabled && self.usb_scan && self.scanned.is_none() {
+            self.scan_usb(Instant::now());
+        }
+        // (the key it is bound by, the controller, its output, over USB)
+        let mut wanted: Vec<(String, super::Controller, String, bool)> = Vec::new();
+        if self.enabled {
+            for i in inputs {
+                if let Some((c, out)) = controller_for_input(&i.name) {
+                    wanted.push((i.name.clone(), c, out, false));
+                }
+            }
+            for u in &self.usb {
+                if wanted.iter().any(|(_, c, ..)| c.uuid == u.uuid) {
+                    continue; // its MIDI port binds it (dbm-nihost's ports)
+                }
+                let c = super::Controller {
+                    uuid: u.uuid.clone(),
+                    vendor: u.vendor.clone(),
+                    model: u.model.clone(),
+                    midi_inputs: 0,
+                    midi_outputs: 0,
+                    linux_ports: Vec::new(),
+                };
+                wanted.push((format!("usb:{:04x}:{:04x}", u.vendor_id, u.product_id), c, String::new(), true));
+            }
+        }
         let library = &self.library;
         self.controllers.retain(|c| {
             let keep = wanted.iter().any(|(input, ..)| *input == c.input);
             if !keep {
+                eprintln!("oscairn: DrivenByMoss: {} gone", c.input);
                 if let Some(l) = library {
                     l.send(ToLibrary::Stop(c.id));
                 }
             }
             keep
         });
-        for (input, controller, output) in wanted {
+        for (input, controller, output, usb) in wanted {
             if self.controllers.iter().any(|c| c.input == input) {
                 continue;
             }
@@ -286,12 +388,14 @@ impl Host {
             let Some(library) = &self.library else { continue };
             self.next_id += 1;
             let id = self.next_id;
-            library.send(ToLibrary::Start { id, uuid: controller.uuid.clone(), dir });
+            library.send(ToLibrary::Start { id, uuid: controller.uuid.clone(), dir, usb: usb && self.device_transport });
             eprintln!("oscairn: DrivenByMoss {} {} on {input} (out: {output})", controller.vendor, controller.model);
+            let notes_from = if usb { String::new() } else { input.clone() };
             self.controllers.push(Bound {
                 id,
                 input,
                 output,
+                notes_from,
                 failed: None,
                 created: Instant::now(),
                 next: Duration::ZERO,
@@ -331,6 +435,10 @@ impl Host {
     /// What the controllers asked since the last service carried out, then their tick, each every
     /// [`TICK_MS`], and their paced sysex. `now` is the control thread's clock.
     pub fn service(&mut self, session: &mut Session, now: Instant) {
+        if self.enabled && self.usb_scan && self.scanned.is_none_or(|at| now.saturating_duration_since(at) >= USB_SCAN) && self.scan_usb(now) {
+            let inputs = std::mem::take(&mut self.midi_inputs);
+            self.bind(&inputs);
+        }
         let Host { controllers, output, performances, library, .. } = self;
         let Some(library) = library else { return };
         while let Ok(reply) = library.from.try_recv() {
@@ -363,6 +471,25 @@ impl Host {
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
             }
         }
+    }
+
+    /// The MIDI ports the host must not open (by the start of their names): those of the devices
+    /// the library drives over USB.
+    pub fn claimed_ports(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.usb.iter().filter_map(|u| u.midi_port.map(str::to_owned)).collect()
+    }
+
+    /// Looks for the USB controllers connected; true when that changed.
+    fn scan_usb(&mut self, now: Instant) -> bool {
+        self.scanned = Some(now);
+        let devices = usb_devices();
+        let connected: Vec<UsbController> = usb_controllers().into_iter().filter(|u| devices.contains(&(u.vendor_id, u.product_id))).collect();
+        let changed = connected != self.usb;
+        self.usb = connected;
+        changed
     }
 
     /// The keys a controller's note input plays now, with their velocities.
@@ -419,7 +546,7 @@ fn play_input(c: &mut Bound, session: &mut Session, m: [u8; 3]) {
         return; // blocked: plays nothing
     }
     let (to, velocity) = (to as u8, velocity as u8);
-    if session.note_from(true, i32::from(to), f64::from(velocity) / 127.0, i32::from(channel), &c.input).unwrap_or(false) {
+    if session.note_from(true, i32::from(to), f64::from(velocity) / 127.0, i32::from(channel), &c.notes_from).unwrap_or(false) {
         if let Some(h) = c.held.get_mut(at) {
             *h = to + 1;
         }
@@ -430,7 +557,7 @@ fn play_input(c: &mut Bound, session: &mut Session, m: [u8; 3]) {
 }
 
 fn release(c: &mut Bound, session: &mut Session, key: u8, channel: u8) {
-    let _ = session.note_from(false, i32::from(key), 0.0, i32::from(channel), &c.input);
+    let _ = session.note_from(false, i32::from(key), 0.0, i32::from(channel), &c.notes_from);
     let still = c.held.iter().chain(&c.raw).any(|&h| h == key + 1);
     if !still {
         if let Some(v) = c.velocity.get_mut(usize::from(key)) {
@@ -450,7 +577,17 @@ fn tick(c: &mut Bound, library: &Library, session: &Session, performances: u64, 
     library.send(ToLibrary::Tick { id: c.id, elapsed, model: Box::new(report::model(session, &view)) });
 }
 
+/// `OSCAIRN_DBM_TRACE=1`: the notes and commands the library hands the host, to stderr (the engine's log), for finding
+/// out on the hardware what arrives.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OSCAIRN_DBM_TRACE").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 fn carry(c: &mut Bound, library: &Library, session: &mut Session, output: &mut Option<MidiOut>, call: BackendCall) {
+    if trace() && !matches!(call, BackendCall::SendMidi(..)) {
+        eprintln!("oscairn: DBM trace {}: {call:?}", c.input);
+    }
     match call {
         BackendCall::Command(cmd) => command(c, library, session, &cmd.cmd()),
         BackendCall::SendMidi(0, bytes) if !bytes.is_empty() => {
@@ -475,7 +612,10 @@ fn carry(c: &mut Bound, library: &Library, session: &mut Session, output: &mut O
                     release(c, session, held - 1, channel);
                 }
             }
-            if kind == 0x90 && value > 0 && session.note_from(true, i32::from(key), f64::from(value) / 127.0, i32::from(channel), &c.input).unwrap_or(false) {
+            if kind == 0x90
+                && value > 0
+                && session.note_from(true, i32::from(key), f64::from(value) / 127.0, i32::from(channel), &c.notes_from).unwrap_or(false)
+            {
                 if let Some(h) = c.raw.get_mut(at) {
                     *h = key + 1;
                 }
@@ -571,10 +711,24 @@ fn carried(c: &mut Bound, library: &Library, session: &mut Session, processor: &
                     again(&prefix);
                     ok
                 }
+                ("pan", Some(v)) => {
+                    let ok = session.set_part_pan(id, pan_from(v)).is_ok();
+                    again(&prefix);
+                    ok
+                }
                 _ => false,
             }
         }
         _ => false,
+    }
+}
+
+/// A pan as the library sets it (0 left, 0.5 center, 1 right; the reporter's `/track/<p>/pan`) as a part's (-1 to 1).
+fn pan_from(value: f64) -> f64 {
+    if value.is_finite() {
+        (value.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -589,5 +743,73 @@ fn pace(c: &mut Bound, output: &mut Option<MidiOut>) {
         if let (Some(message), Some(out)) = (c.sysex.pop_front(), output.as_mut()) {
             out(&c.output, &message);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::session::EndpointKind;
+
+    fn usb(product_id: u16) -> UsbController {
+        usb_controllers().into_iter().find(|u| u.product_id == product_id).unwrap_or_else(|| panic!("{product_id:04x}"))
+    }
+
+    /// A host with these USB controllers connected, none of them driving a device.
+    fn host(connected: Vec<UsbController>, dir: &std::path::Path) -> Host {
+        let mut host = Host::default();
+        host.configure(true, false, Some(dir.to_path_buf()));
+        host.device_transport = false;
+        host.usb = connected;
+        host
+    }
+
+    #[test]
+    fn a_pan_the_library_sets_is_the_parts_and_reported_back_as_it_was() {
+        assert_eq!((pan_from(0.0), pan_from(0.5), pan_from(1.0), pan_from(f64::NAN)), (-1.0, 0.0, 1.0, 0.0));
+        for v in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            let reported = (pan_from(v).clamp(-1.0, 1.0) + 1.0) / 2.0; // report.rs's /track/<p>/pan
+            assert!((reported - v).abs() < 1e-12, "{v} comes back as {reported}");
+        }
+    }
+
+    #[test]
+    fn the_maschine_mk2_and_jam_are_usb_controllers() {
+        let ids: Vec<(u16, u16)> = usb_controllers().iter().map(|u| (u.vendor_id, u.product_id)).collect();
+        assert!(ids.contains(&(0x17CC, 0x1140)), "the Mk2: {ids:?}");
+        assert!(ids.contains(&(0x17CC, 0x1500)), "the JAM: {ids:?}");
+    }
+
+    #[test]
+    fn a_connected_usb_controller_is_bound_without_a_midi_port_and_plays_as_the_built_in_keys() {
+        let dir = std::env::temp_dir().join(format!("oscairn-dbm-usb-{}", std::process::id()));
+        let mut host = host(vec![usb(0x1500)], &dir);
+        host.bind(&[]);
+        assert_eq!(host.inputs(), vec!["usb:17cc:1500".to_owned()]);
+        assert_eq!(host.controllers[0].notes_from, "", "no MIDI input: the built-in keys' notes");
+        host.usb.clear();
+        host.bind(&[]);
+        assert!(host.inputs().is_empty(), "unplugged: let go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mk2_driven_over_usb_claims_its_own_midi_port_and_the_jam_none() {
+        let dir = std::env::temp_dir().join(format!("oscairn-dbm-claimed-{}", std::process::id()));
+        let mut host = host(vec![usb(0x1140), usb(0x1500)], &dir);
+        assert_eq!(host.claimed_ports(), vec!["Maschine Controller MK2".to_owned()]);
+        host.configure(false, false, Some(dir.clone()));
+        assert!(host.claimed_ports().is_empty(), "switched off: the engine opens every port");
+    }
+
+    #[test]
+    fn a_controller_its_midi_port_binds_is_not_bound_over_usb_too() {
+        let dir = std::env::temp_dir().join(format!("oscairn-dbm-usb-midi-{}", std::process::id()));
+        let mut host = host(vec![usb(0x1140)], &dir);
+        host.bind(&[MidiEndpoint { kind: EndpointKind::Usb, source: 3, name: "Maschine MK2 In ".into(), port: 0 }]);
+        assert_eq!(host.inputs(), vec!["Maschine MK2 In ".to_owned()]);
+        assert_eq!(host.controllers[0].notes_from, "Maschine MK2 In ");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
