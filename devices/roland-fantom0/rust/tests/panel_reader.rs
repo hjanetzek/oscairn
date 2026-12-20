@@ -409,8 +409,9 @@ fn build_reader_steps() -> Vec<Step> {
     assert!(controls.len() > 200, "the shipped map has the panel's controls");
     push_message_chunks(&mut steps, &controls, 16);
 
-    // Two turns of the VALUE dial the same way back to back: fast, so two steps.
-    let fast = [message(&map, Kind::Encoder, 6, 1), message(&map, Kind::Encoder, 6, 1)];
+    // Two turns of the VALUE dial the same way back to back: opposite to sample_control_messages's
+    // last +7 so turn acceleration starts fresh regardless of elapsed time, then fast so two steps.
+    let fast = [message(&map, Kind::Encoder, 6, -1), message(&map, Kind::Encoder, 6, -1)];
     let mut fast_bytes = Vec::new();
     for m in fast {
         fast_bytes.extend_from_slice(&m);
