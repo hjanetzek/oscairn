@@ -1133,4 +1133,39 @@ mod tests {
         assert!(unsafe { prefill(inputs, &[], 128) });
         assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 32, "a silent 128-frame block must use 32 chunk work units");
     }
+    #[test]
+    fn prefill_preserves_bits_and_counts_partial_chunks() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
+        let mut input = [0.0f32, -0.0, f32::NAN, f32::INFINITY, 1.0];
+        let mut output = [1.0f32; 5];
+        let mut in_channels = [input.as_mut_ptr()];
+        let mut out_channels = [output.as_mut_ptr()];
+        let input_buffer = clap_audio_buffer { data32: in_channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let output_buffer = clap_audio_buffer { data32: out_channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input_buffer);
+        let outputs = std::slice::from_ref(&output_buffer);
+        // SAFETY: both arrays are live for five frames and have one channel each.
+        let run = || unsafe { prefill(inputs, outputs, 5) };
+        let expected = input.map(f32::to_bits);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(!run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2, "five frames need two work units");
+        assert_eq!(output.map(f32::to_bits), expected);
+
+        input.fill(0.0);
+        input[0] = -0.0;
+        let expected = input.map(f32::to_bits);
+        output.fill(1.0);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2);
+        assert_eq!(output.map(f32::to_bits), expected);
+
+        input.fill(0.0);
+        output.fill(1.0);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2);
+        assert!(output.iter().all(|x| x.to_bits() == 0));
+    }
 }
