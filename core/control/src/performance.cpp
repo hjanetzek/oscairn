@@ -615,7 +615,18 @@ std::vector<ItemDependency> itemDependenciesOf(V document){
     }
     return normalizedItemDependencies(std::move(out));
 }
+bool duplicated(V v){
+    if(v->type==json_type_array){for(auto* e=static_cast<const json_array_s*>(v->payload)->start;e;e=e->next)if(duplicated(e->value))return true;return false;}
+    if(v->type!=json_type_object)return false;
+    std::set<std::string_view> seen;
+    for(auto* e=static_cast<const json_object_s*>(v->payload)->start;e;e=e->next){
+        const std::string_view key(e->name->string,e->name->string_size);
+        if(!seen.insert(key).second || duplicated(e->value))return true;
+    }
+    return false;
+}
 void checkItemDependencies(V document){
+    if(duplicated(document))bad("unknown or duplicate field");
     const auto dependencies=field(document,"dependencies");fields(dependencies,{"items"});
     const auto saved=array(field(dependencies,"items"),4096);
     const auto expected=itemDependenciesOf(document);
