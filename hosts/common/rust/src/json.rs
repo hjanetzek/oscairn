@@ -107,13 +107,21 @@ impl Value {
         self.kind == Kind::Object
     }
     pub fn as_int(&self) -> i32 {
-        // Json.h:34's C++ cast is out-of-range UB; the x86 oracle produces INT_MIN, while
-        // Rust's float-to-int cast saturates. Keep the observed x86 result for the differential.
+        // Json.h:34's C++ cast is out-of-range UB. On x86 the oracle truncates first,
+        // then returns INT_MIN only when the truncated value is outside the int range.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if !(-2_147_483_648.0..=2_147_483_647.0).contains(&self.number) {
-            return i32::MIN;
+        {
+            let truncated = self.number.trunc();
+            if (-2_147_483_648.0..=2_147_483_647.0).contains(&truncated) {
+                truncated as i32
+            } else {
+                i32::MIN
+            }
         }
-        self.number as i32
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            self.number as i32
+        }
     }
     pub fn as_double(&self) -> f64 {
         self.number

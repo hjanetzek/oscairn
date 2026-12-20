@@ -184,6 +184,19 @@ fn json_matches_cpp() {
 }
 
 #[test]
+fn double_cast_matches_cpp_at_int_boundaries() {
+    // Json.h:34 casts to int on x86; truncation happens before the range check.
+    let cases: Vec<Vec<u8>> = vec![
+        b"{\"n\":2147483647.5}".to_vec(),
+        b"{\"n\":2147483647.999999}".to_vec(),
+        b"{\"n\":2147483648.0}".to_vec(),
+        b"{\"n\":-2147483648.5}".to_vec(),
+        b"{\"n\":-2147483649.0}".to_vec(),
+    ];
+    assert_eq!(run(&cases), rust(&cases), "x86 int-cast boundary differential");
+}
+
+#[test]
 fn deeply_nested_input_does_not_overflow_the_rust_stack() {
     let mut case = vec![b'['; 2048];
     case.extend_from_slice(b"0");
