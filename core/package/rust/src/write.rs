@@ -129,6 +129,13 @@ pub fn manifest_json(m: &Manifest) -> String {
         });
         top.push(("dependencies", Json::Obj(vec![("packages", Json::Arr(list.collect()))])));
     }
+    if let Some(mf) = &m.models_for {
+        let mut o = vec![("id", s(&mf.id))];
+        if !mf.version.is_empty() {
+            o.push(("version", s(&mf.version)));
+        }
+        top.push(("modelsFor", Json::Obj(o)));
+    }
     let plugins = m.plugins.iter().map(|p| {
         let mut o = vec![("format", s(&p.format)), ("id", s(&p.id)), ("version", s(&p.version)), ("name", s(&p.name))];
         if !p.opens_state_from.is_empty() {

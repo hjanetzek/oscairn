@@ -90,6 +90,11 @@ namespace oscairn
             p.license = text(detail::member(d, "license"));
             if(const V source = detail::member(d, "source")) { p.sourceUrl = text(detail::member(source, "url")); p.sourceRevision = text(detail::member(source, "revision")); }
             each(detail::member(detail::member(d, "dependencies"), "packages"), [&](V e) { p.dependencies.push_back({text(detail::member(e, "id")), text(detail::member(e, "version"))}); });
+            if(const V mf = detail::member(d, "modelsFor"); mf && mf->type != json_type_null)
+            {
+                if(mf->type == json_type_string) p.modelsFor = Package::Dependency{text(mf), {}};
+                else if(mf->type == json_type_object) p.modelsFor = Package::Dependency{text(detail::member(mf, "id")), text(detail::member(mf, "version"))};
+            }
             each(detail::member(d, "plugins"), [&](V e) {
                 Package4::Plugin plugin{text(detail::member(e, "format")), text(detail::member(e, "id")), text(detail::member(e, "version")), text(detail::member(e, "name")),
                                         text(detail::member(e, "opensStateFrom")), text(detail::member(e, "soundChanges")), {}};
@@ -124,6 +129,18 @@ namespace oscairn
             return !id.empty() && id.size() <= 64 && std::isalnum(static_cast<unsigned char>(id.front())) && id.back() != '.' &&
                    std::all_of(id.begin(), id.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_'; });
         }
+        bool reservedName(std::string_view component)
+        {
+            const auto dot = component.find('.');
+            std::string stem(component.substr(0, dot));
+            for(auto& c : stem) c = char(std::toupper(static_cast<unsigned char>(c)));
+            if(stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+            return stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) && stem[3] >= '1' && stem[3] <= '9';
+        }
+        constexpr size_t maxItemsPerPart = 65536;
+        constexpr size_t maxDormantPathDepth = 8;
+        constexpr size_t maxDormantItemFiles = 1024;
+        constexpr uint64_t maxDormantFileBytes = 64ull << 20;
     }
 
     std::optional<Package4> openPackage4(const fs::path& container)
@@ -209,21 +226,67 @@ namespace oscairn
             for(const auto& t : p.types) if(t.kind() == kind) return t;
             return itemType(kind);
         };
+        if(p.items.size() > maxItemsPerPart) bad("a library part lists more than 65,536 items");
         // Every file in a folder of a type this device knows or the part declares, Types/ or Assets/ (an export's loose samples);
         // a handler's folder holds <id><extension> files only, kept in the listing's order.
+        // RFC 0052: items of a type not installed yet (dormant) are accepted in their declared item
+        // folders under strict path, depth, file-count and per-file size limits.
         std::map<std::string, std::string> kept;
         std::set<std::string> folders{"Types", "Assets"};
         for(const auto& list : {itemTypes(), p.types})
             for(const auto& t : list) { folders.insert(t.folder); if(!t.handler.empty()) kept[t.folder] = t.extensions.at(0); }
+        std::map<std::string, std::string> dormantKindFolder, dormantFolderKind; // 1-to-1 mapping for unknown kinds
+        std::set<std::string> dormantPaths; // <TypeFolder>/<ItemName> prefixes of declared dormant items
+        for(const auto& item : p.items)
+        {
+            if(typeOf(item.kind)) continue;
+            const auto slash = item.path.find('/');
+            if(slash == std::string::npos || slash == 0 || slash + 1 >= item.path.size() || item.path.find('/', slash + 1) != std::string::npos)
+                bad("an item's path is wrong: " + item.path);
+            const auto top = item.path.substr(0, slash), leaf = item.path.substr(slash + 1);
+            if(folders.count(top) || reservedName(top) || reservedName(leaf))
+                bad("an item's folder is reserved or belongs to another type: " + item.path);
+            const auto topLower = lower(top);
+            if(dormantKindFolder.count(item.kind) && dormantKindFolder[item.kind] != topLower)
+                bad("items of one unknown type in two folders: " + item.path);
+            if(dormantFolderKind.count(topLower) && dormantFolderKind[topLower] != item.kind)
+                bad("two unknown item types in one folder: " + item.path);
+            dormantKindFolder[item.kind] = topLower;
+            dormantFolderKind[topLower] = item.kind;
+            dormantPaths.insert(item.path);
+        }
+        std::map<std::string, size_t> dormantFileCounts;
         for(const auto& [path, sha] : part.files)
         {
             const auto top = path.substr(0, path.find('/'));
             if(!folders.count(top))
             {
-                // Most often the folder of an item type a package it needs declares (samples, waveforms): name them, as version 3 does.
-                std::string needs;
-                for(const auto& d : p4.dependencies) needs += (needs.empty() ? "" : ", ") + d.id + " " + d.version + " or later";
-                bad("a file in a folder of no item type this device knows: " + path + (needs.empty() ? "" : "; it needs the packages " + needs + ", which may declare it"));
+                const auto slash1 = path.find('/');
+                const auto slash2 = slash1 == std::string::npos ? std::string::npos : path.find('/', slash1 + 1);
+                const auto itemPrefix = slash2 == std::string::npos ? std::string() : path.substr(0, slash2);
+                if(itemPrefix.empty() || !dormantPaths.count(itemPrefix))
+                {
+                    // Most often the folder of an item type a package it needs declares (samples, waveforms): name them, as version 3 does.
+                    std::string needs;
+                    for(const auto& d : p4.dependencies) needs += (needs.empty() ? "" : ", ") + d.id + " " + d.version + " or later";
+                    bad("a file in a folder of no item type this device knows: " + path + (needs.empty() ? "" : "; it needs the packages " + needs + ", which may declare it"));
+                }
+                // Check dormant item path depth, reserved component names, per-item file count and file size.
+                size_t depth = 1;
+                for(size_t at = 0; at < path.size(); )
+                {
+                    const auto next = path.find('/', at);
+                    const auto comp = std::string_view(path).substr(at, next == std::string::npos ? path.size() - at : next - at);
+                    if(reservedName(comp)) bad("a dormant item file has a reserved name: " + path);
+                    if(next == std::string::npos) break;
+                    ++depth;
+                    at = next + 1;
+                }
+                if(depth > maxDormantPathDepth) bad("a dormant item file exceeds the path depth limit: " + path);
+                if(++dormantFileCounts[itemPrefix] > maxDormantItemFiles) bad("a dormant item holds too many files: " + itemPrefix);
+                std::error_code sizeErr;
+                const auto bytes = fs::file_size(part.root / path, sizeErr);
+                if(sizeErr || bytes > maxDormantFileBytes) bad("a dormant item file exceeds the size limit: " + path);
             }
             if(const auto k = kept.find(top); k != kept.end())
             {
@@ -237,7 +300,19 @@ namespace oscairn
         for(const auto& item : p.items)
         {
             const auto type = typeOf(item.kind);
-            if(!type || type->kind() != item.kind || !type->indexed() || !plainId(item.id) || !ids.insert(item.id).second) bad("an item's kind or ID is wrong: " + item.path);
+            if(!plainId(item.id) || !ids.insert(item.id).second) bad("an item's kind or ID is wrong: " + item.path);
+            if(!type)
+            {
+                // Dormant item: its folder must contain a valid Oscairn JSON document whose info.id matches item.id.
+                const auto doc = dormantDocument(part.root / item.path, item.id);
+                if(!doc) bad("a dormant item has no valid document matching its ID: " + item.path);
+                if(item.signatures.empty()) continue;
+                std::string hash;
+                try { hash = contentHash(*doc); } catch(const std::runtime_error&) { bad("a signed item without its info: " + item.path); }
+                for(const auto& s : item.signatures) if(!signing::verify(s, signing::itemMessage(hash))) bad("an item's signature does not verify: " + item.path);
+                continue;
+            }
+            if(type->kind() != item.kind || !type->indexed()) bad("an item's kind or ID is wrong: " + item.path);
             if(item.path.substr(0, item.path.find('/')) != type->folder || item.path.find('/', item.path.find('/') + 1) != std::string::npos || !p.files.count(item.path + "/" + type->document))
                 bad("an item is not in its part: " + item.path);
             if(item.signatures.empty()) continue;

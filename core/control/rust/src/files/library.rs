@@ -7,7 +7,7 @@
 //! checked against them by the recorded vectors (core/control/tests/vectors/files.txt). The C++
 //! keeps the known item types in one global list; here the library owns them (`types`).
 
-use super::info::{managed_content_hash_file, read_bounded, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
+use super::info::{dormant_document, managed_content_hash_file, read_bounded, read_dormant_info_file, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
@@ -811,6 +811,7 @@ impl Library {
                     let mut item = item;
                     let mut fresh = false;
                     if let Some(t) = item_type(known_types, kind).filter(|t| t.indexed()) {
+                        item.read_only = false; // reset in case a dormant item's declaring package arrived
                         let metadata = (|| -> Option<()> {
                             let manifest = Path::new(&item.path).join(&t.document);
                             let migrated = item.version == 0;
@@ -856,7 +857,13 @@ impl Library {
         // The installed libraries, the newest first: an item whose ID two installed libraries hold
         // is listed once, its first copy before the folders in the scan, so this order's first is
         // the newest installed, and it wins. A user's own item was listed above and keeps its place.
-        let mut listed: Vec<(PathBuf, String, String)> = Vec::new(); // folder, its ID, its name
+        struct DormantEntry {
+            kind: String,
+            id: String,
+            name: String,
+            path: String,
+        }
+        let mut listed: Vec<(PathBuf, String, String, Vec<DormantEntry>)> = Vec::new(); // folder, its ID, its name, dormant items
         if is_dir(&self.libraries) {
             for entry in entries(&self.libraries) {
                 if !is_dir(&entry) || hidden(&entry) {
@@ -870,12 +877,24 @@ impl Library {
                 if id != name_of(&entry) {
                     continue; // not where it was installed
                 }
-                listed.push((entry, id, name));
+                let mut dormant = Vec::new();
+                if let Some(Value::Array(list)) = doc.as_ref().and_then(|d| d.member("items")) {
+                    for e in list {
+                        let (Ok(kind), Ok(item_id), Ok(rel)) = (str(e.member("kind")), str(e.member("id")), str(e.member("path"))) else {
+                            continue;
+                        };
+                        let item_name = str(e.member("name")).unwrap_or_default();
+                        if !kind.is_empty() && !item_id.is_empty() && !rel.is_empty() && item_type(&self.types, &kind).is_none() {
+                            dormant.push(DormantEntry { kind, id: item_id, name: item_name, path: rel });
+                        }
+                    }
+                }
+                listed.push((entry, id, name, dormant));
             }
         }
         let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
         listed.sort_by_key(|l| std::cmp::Reverse(written(&l.0)));
-        for (folder, id, name) in &listed {
+        for (folder, id, name, _) in &listed {
             self.installed.push(InstalledLibrary { id: id.clone(), name: name.clone(), items: 0 });
             for t in &types {
                 folders.push((folder.join(&t.folder), t, id.clone()));
@@ -918,17 +937,59 @@ impl Library {
                 }
             }
         }
-        // RFC 0023 step 3: a type whose package is not installed here is known for the items it
-        // has, listed read-only.
+        // RFC 0052: dormant items in installed libraries whose type is not installed yet.
+        // Listed read-only so the user sees what the package brought; activate with no reinstall when the type arrives.
+        for (folder, library, _lib_name, dormant) in &listed {
+            for d in dormant {
+                let Some((top, leaf)) = d.path.split_once('/') else { continue };
+                if top.is_empty() || leaf.is_empty() || leaf.contains('/') || top.starts_with('.') || leaf.starts_with('.') || top.contains('\\') || leaf.contains('\\') {
+                    continue;
+                }
+                let item_folder = folder.join(&d.path);
+                let Some(manifest) = dormant_document(&item_folder, &d.id) else { continue };
+                let Some(modified) = stamp(&manifest) else { continue };
+                let path = item_folder.to_string_lossy().into_owned();
+                let mut read = || {
+                    let info = read_dormant_info_file(&manifest).ok()?;
+                    let hash = managed_content_hash_file(&manifest).ok()?;
+                    Some(LibraryItem {
+                        kind: d.kind.clone(),
+                        id: info.id,
+                        name: if info.name.is_empty() { d.name.clone() } else { info.name },
+                        description: info.description,
+                        tags: info.tags,
+                        color: info.color,
+                        revision: info.revision,
+                        hash,
+                        version: info.version,
+                        path: path.clone(),
+                        origin: info.origin,
+                        read_only: true,
+                        ..LibraryItem::default()
+                    })
+                };
+                let Some(at) = found(items, all_items, index, &path, modified, &d.kind, &known_types, library, &mut read) else { continue };
+                if let Some(it) = items.get_mut(at) {
+                    it.read_only = true;
+                }
+                for l in self.installed.iter_mut().filter(|l| &l.id == library) {
+                    l.items += 1;
+                }
+            }
+        }
+        // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
+        // whose type is not known yet, is listed read-only.
         let installed = &self.installed;
         let orphan = |t: &ItemType| !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner);
         for item in all_items.iter_mut() {
-            if self.types.iter().find(|x| x.kind() == item.kind).is_some_and(orphan) {
+            let t = self.types.iter().find(|x| x.kind() == item.kind);
+            if t.is_none_or(orphan) {
                 item.read_only = true;
             }
         }
         for item in items.iter_mut() {
-            if self.types.iter().find(|x| x.kind() == item.kind).is_some_and(orphan) {
+            let t = self.types.iter().find(|x| x.kind() == item.kind);
+            if t.is_none_or(orphan) {
                 item.read_only = true;
             }
         }

@@ -580,6 +580,62 @@ namespace oscairn
         return out;
     }
 
+    Control::PerformanceInfo readDormantInfo(const fs::path& file)
+    {
+        const auto document = slurp(file, maxFile);
+        if(document.size() > maxFile) throw std::runtime_error("the document is too large");
+        const auto doc = parse(document);
+        V d = doc.get();
+        if(!d || d->type != json_type_object) throw std::runtime_error("not a JSON object");
+        const auto format = str(detail::member(d, "format"));
+        if(format.empty() || format.size() > 128) throw std::runtime_error("missing format");
+        const V version = detail::member(d, "version");
+        if(!version || version->type != json_type_number) throw std::runtime_error("unsupported version");
+        const auto number = std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size);
+        uint32_t documentVersion = 0;
+        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), documentVersion);
+        if(parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || documentVersion == 0) throw std::runtime_error("unsupported version");
+        const V info = detail::member(d, "info");
+        if(!info || info->type != json_type_object) throw std::runtime_error("no info block");
+        Control::PerformanceInfo out;
+        out.version = documentVersion;
+        out.id = str(detail::member(info, "id")); out.name = str(detail::member(info, "name"));
+        out.description = str(detail::member(info, "description")); out.tags = strings(detail::member(info, "tags"));
+        out.color = str(detail::member(info, "color"));
+        out.revision = str(detail::member(info, "revision")); out.parent = str(detail::member(info, "parent")); out.hash = str(detail::member(info, "hash"));
+        if(const V o = detail::member(info, "origin"); !o || o->type != json_type_null)
+            out.origin = {str(detail::member(o, "library")), str(detail::member(o, "item")), str(detail::member(o, "hash"))};
+        if(out.id.empty() || out.id.size() > 64 || !validColor(out.color) || out.name.size() > 256 || out.description.size() > 4096 || out.tags.size() > maxTags ||
+           std::any_of(out.tags.begin(), out.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }))
+            throw std::runtime_error("invalid info");
+        return out;
+    }
+
+    std::optional<fs::path> dormantDocument(const fs::path& folder, const std::string& expectedId)
+    {
+        std::error_code e;
+        if(!fs::is_directory(folder, e)) return std::nullopt;
+        std::vector<fs::path> candidates;
+        for(const auto& entry : fs::directory_iterator(folder, e))
+        {
+            if(entry.is_symlink(e) || !entry.is_regular_file(e)) continue;
+            const auto name = entry.path().filename().string();
+            if(name.empty() || name.front() == '.' || entry.path().extension() != ".json") continue;
+            candidates.push_back(entry.path());
+        }
+        std::sort(candidates.begin(), candidates.end());
+        for(const auto& file : candidates)
+        {
+            try
+            {
+                const auto info = readDormantInfo(file);
+                if(expectedId.empty() || info.id == expectedId) return file;
+            }
+            catch(const std::exception&) {}
+        }
+        return std::nullopt;
+    }
+
     Library::Library(fs::path home)
     {
         if(home.empty()) home = dataHome();
@@ -640,6 +696,7 @@ namespace oscairn
                 if(const auto t = itemType(kind); t && t->indexed())
                     try
                     {
+                        item->readOnly = false; // reset in case a dormant item's declaring package arrived
                         const auto manifest = fs::path(item->path) / t->document;
                         const bool migrated = item->version == 0;
                         if(migrated)
@@ -675,7 +732,8 @@ namespace oscairn
         // hold (a Performance's, shared by a newer conversion of a library) is listed once, its
         // first copy before the folders in the scan, so this order's first is the newest
         // installed, and it wins. A user's own item was listed above and keeps its place.
-        std::vector<std::tuple<fs::path, std::string, std::string>> installedListed; // folder, its ID, its name
+        struct DormantEntry { std::string kind, id, name, path; };
+        std::vector<std::tuple<fs::path, std::string, std::string, std::vector<DormantEntry>>> installedListed; // folder, its ID, its name, dormant items
         if(fs::is_directory(libraries_, error))
             for(const auto& entry : fs::directory_iterator(libraries_, error))
             {
@@ -685,14 +743,25 @@ namespace oscairn
                     const auto doc = parse(slurp(entry.path() / "library.json", maxManifestBytes));
                     const auto id = str(detail::member(doc.get(), "id")), name = str(detail::member(doc.get(), "name"));
                     if(id != entry.path().filename().string()) continue; // not where it was installed
-                    installedListed.emplace_back(entry.path(), id, name);
+                    std::vector<DormantEntry> dormant;
+                    if(const V list = detail::member(doc.get(), "items"); list && list->type == json_type_array)
+                        for(auto* e = static_cast<const json_array_s*>(list->payload)->start; e; e = e->next)
+                        {
+                            const auto kind = str(detail::member(e->value, "kind"));
+                            const auto itemId = str(detail::member(e->value, "id"));
+                            const auto itemName = str(detail::member(e->value, "name"));
+                            const auto rel = str(detail::member(e->value, "path"));
+                            if(!kind.empty() && !itemId.empty() && !rel.empty() && !itemType(kind))
+                                dormant.push_back({kind, itemId, itemName, rel});
+                        }
+                    installedListed.emplace_back(entry.path(), id, name, std::move(dormant));
                 }
                 catch(const std::exception&) {} // a damaged library: install it again
             }
         std::sort(installedListed.begin(), installedListed.end(), [](const auto& a, const auto& b) {
             std::error_code ea, eb;
             return fs::last_write_time(std::get<0>(a), ea) > fs::last_write_time(std::get<0>(b), eb); });
-        for(const auto& [folder, id, name] : installedListed)
+        for(const auto& [folder, id, name, dormant] : installedListed)
         {
             installed_.push_back({id, name, 0});
             for(const auto& t : types) folders.push_back({folder / t.folder, t, id});
@@ -721,14 +790,53 @@ namespace oscairn
                 if(!item) continue;
                 for(auto& l : installed_) if(l.id == library) ++l.items;
             }
-        // RFC 0023 step 3: a type whose package is not installed here is known for the items it
-        // has, listed read-only.
+        // RFC 0052: dormant items in installed libraries whose type is not installed yet.
+        // Listed read-only so the user sees what the package brought; activate with no reinstall when the type arrives.
+        for(const auto& [folder, library, libName, dormant] : installedListed)
+        {
+            (void)libName;
+            for(const auto& d : dormant)
+            {
+                const auto slash = d.path.find('/');
+                if(slash == std::string::npos || slash == 0 || slash + 1 >= d.path.size() || d.path.find('/', slash + 1) != std::string::npos) continue;
+                const auto top = d.path.substr(0, slash), leaf = d.path.substr(slash + 1);
+                if(top.front() == '.' || leaf.front() == '.' || top.find('\\') != std::string::npos || leaf.find('\\') != std::string::npos) continue;
+                const auto itemFolder = folder / d.path;
+                const auto manifest = dormantDocument(itemFolder, d.id);
+                if(!manifest) continue;
+                const auto path = itemFolder.string();
+                auto* item = found(path, stamp(*manifest), d.kind, library, [&]() -> std::optional<Control::LibraryItem> {
+                    try
+                    {
+                        const auto info = readDormantInfo(*manifest);
+                        Control::LibraryItem item;
+                        item.kind = d.kind; item.id = info.id; item.name = info.name.empty() ? d.name : info.name;
+                        item.description = info.description; item.tags = info.tags; item.color = info.color;
+                        item.revision = info.revision; item.path = path; item.version = info.version;
+                        item.hash = managedContentHash(*manifest); item.origin = info.origin; item.readOnly = true;
+                        return item;
+                    }
+                    catch(const std::exception&) { return std::nullopt; }
+                });
+                if(!item) continue;
+                item->readOnly = true;
+                for(auto& l : installed_) if(l.id == library) ++l.items;
+            }
+        }
+        // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
+        // whose type is not known yet, is listed read-only.
         const auto all = itemTypes();
         auto orphan = [&](const ItemType& t) { return !t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }); };
         for(auto& item : allItems_)
-            if(const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; }); t != all.end() && orphan(*t)) item.readOnly = true;
+        {
+            const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; });
+            if(t == all.end() || orphan(*t)) item.readOnly = true;
+        }
         for(auto& item : items_)
-            if(const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; }); t != all.end() && orphan(*t)) item.readOnly = true;
+        {
+            const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; });
+            if(t == all.end() || orphan(*t)) item.readOnly = true;
+        }
         // Items in place: files of the in-place types in the folders the user chose, by name and
         // identity, never moved or changed. A payload identity is the extractor's (step 4); with
         // none, or none that answers, the path's.

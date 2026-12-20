@@ -6,7 +6,7 @@ use super::packages_read::{parts_json, withdrawn_json};
 use super::packages_uninstall::signer_json;
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
-use crate::session::{AppConsent, InstallError, PackageJobError, Session, Signer};
+use crate::session::{AppConsent, InstallError, ModelsFor, PackageJobError, Session, Signer};
 use std::collections::BTreeMap;
 
 fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
@@ -51,6 +51,21 @@ pub(super) fn grant_of(p: &Value) -> Result<BTreeMap<String, AppConsent>> {
     Ok(out)
 }
 
+pub(super) fn models_for_json(mf: Option<&ModelsFor>) -> String {
+    match mf {
+        Some(mf) => format!(
+            r#","modelsFor":{{"id":{},"version":{},"installed":{},"warning":{},"repository":{},"repositoryName":{}}}"#,
+            quote(&mf.id),
+            quote(&mf.version),
+            if mf.installed { "true" } else { "false" },
+            quote(&mf.warning),
+            quote(&mf.repository),
+            quote(&mf.repository_name),
+        ),
+        None => String::new(),
+    }
+}
+
 pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant"])?;
     let file = string(p.member("file"))?;
@@ -70,8 +85,9 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
     match result {
         Ok(r) => {
             let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
+            let mf = models_for_json(r.models_for.as_ref());
             Ok(format!(
-                r#"{{"added":{},"skipped":{},"notes":{},"code":{}}}"#,
+                r#"{{"added":{},"skipped":{},"notes":{},"code":{}{mf}}}"#,
                 r.added,
                 r.skipped,
                 join(&notes),
@@ -160,8 +176,9 @@ pub(super) fn packages_job(session: &mut Session, p: &Value) -> Result<String> {
                         .map(|(platform, address)| format!(r#"{{"platform":{},"address":{}}}"#, quote(platform), quote(address)))
                         .collect();
                     let parts = if v.parts.is_empty() { String::new() } else { format!(r#","parts":{}"#, parts_json(&v.parts)) };
+                    let mf = models_for_json(v.models_for.as_ref());
                     format!(
-                        r#"{{"version":{},"channel":{},"yanked":{},"incompatible":{},"sha256":{},"size":{},"installed":{},"types":{{{}}},"dependencies":{},"withdrawn":{},"exports":{}{parts}}}"#,
+                        r#"{{"version":{},"channel":{},"yanked":{},"incompatible":{},"sha256":{},"size":{},"installed":{},"types":{{{}}},"dependencies":{},"withdrawn":{},"exports":{}{parts}{mf}}}"#,
                         quote(&v.version),
                         quote(&v.channel),
                         quote(&v.yanked),
@@ -196,8 +213,9 @@ pub(super) fn packages_job(session: &mut Session, p: &Value) -> Result<String> {
         .iter()
         .map(|(id, version)| format!(r#"{{"id":{},"version":{}}}"#, quote(id), quote(version)))
         .collect();
+    let mf = models_for_json(j.installed.models_for.as_ref());
     Ok(format!(
-        r#"{{"job":{},"state":{},"error":{},"reason":{},"repository":{},"name":{},"claimedName":{},"rootKey":{},"serial":{},"packages":{},"package":{},"version":{},"installed":{{"added":{},"skipped":{},"notes":{},"code":{},"dependencies":{}}}}}"#,
+        r#"{{"job":{},"state":{},"error":{},"reason":{},"repository":{},"name":{},"claimedName":{},"rootKey":{},"serial":{},"packages":{},"package":{},"version":{},"installed":{{"added":{},"skipped":{},"notes":{},"code":{},"dependencies":{}{mf}}}}}"#,
         j.id,
         quote(&j.state),
         quote(&j.error),

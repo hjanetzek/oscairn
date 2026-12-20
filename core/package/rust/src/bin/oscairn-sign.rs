@@ -6,7 +6,7 @@
 //! read it; `archive` here signs a package of format 4 only, and `key` makes keys on POSIX systems only.
 use oscairn_package::container::Container;
 use oscairn_package::libraries::outside_libraries;
-use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, Part, Plugin};
+use oscairn_package::manifest::{AssetNeed, Build, Dependency, Item, Kind, Manifest, ModelsFor, Part, Plugin};
 use oscairn_package::read::{read, PartState, Selection};
 use oscairn_package::rules::{known_platform, safe_path, PLATFORMS};
 use oscairn_package::signing::{app_message, build_message, key_id, verify, Key, Signature};
@@ -234,6 +234,7 @@ struct Spec {
     source: (String, String),
     license_files: Vec<PathBuf>,
     dependencies: Vec<Dependency>,
+    models_for: Option<ModelsFor>,
     plugins: Vec<(String, String)>, // <id>[@<version>], name
     builds: Vec<(String, PathBuf)>,
     layouts: Option<PathBuf>,
@@ -270,7 +271,7 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
         Some(got)
     };
     while let Some(flag) = rest.first().filter(|a| a.starts_with("--")).cloned() {
-        let shared = ["--key", "--license", "--license-file", "--source", "--package-dependency"];
+        let shared = ["--key", "--license", "--license-file", "--source", "--package-dependency", "--models-for"];
         if !shared.contains(&flag.as_str()) && !extra.contains(&flag.as_str()) {
             return Ok(None);
         }
@@ -291,6 +292,11 @@ fn options(args: &[String], spec: &mut Spec, extra: &[&str]) -> Result<Option<Ve
             "--license-file" => spec.license_files.push(at(0).into()),
             "--source" => spec.source = (at(0), at(1)),
             "--package-dependency" => spec.dependencies.push(Dependency { id: at(0), version: at(1), repository: String::new() }),
+            "--models-for" => {
+                let raw = at(0);
+                let (id, version) = raw.split_once('@').map_or((raw.clone(), String::new()), |(i, v)| (i.to_owned(), v.to_owned()));
+                spec.models_for = Some(ModelsFor { id, version });
+            }
             "--id" => spec.id = at(0),
             "--name" => spec.name = at(0),
             "--release" => spec.release = at(0),
@@ -407,6 +413,7 @@ fn pack(out: &Path, spec: Spec) -> Result<()> {
         source_url: spec.source.0.clone(),
         source_revision: spec.source.1.clone(),
         dependencies: spec.dependencies.clone(),
+        models_for: spec.models_for.clone(),
         plugins: Vec::new(),
         parts: Vec::new(),
     };

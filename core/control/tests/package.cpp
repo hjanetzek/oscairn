@@ -5,9 +5,13 @@
 // file that is not the one the manifest hashed refused, leaving nothing behind.
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
+#include "oscairn/item_types.h"
 #include "oscairn/library.h"
+#include "oscairn/session.h"
 #include "miniz/miniz.h"
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <random>
@@ -385,6 +389,156 @@ int main()
                 writePackage(pathPlugin, badPlugin, signedRoot);
                 check(refused(pathPlugin, {}, std::string("plugin name ") + label), std::string("plugin name ") + label + " is refused");
             }
+        }
+
+        // RFC 0052 (#785): model packages, soft modelsFor relation, dormant items, hostile limits, and all install orders.
+        {
+            const std::string zeroHash(64, '0');
+            const std::string voicingType = R"({"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"})";
+            const std::string b3Doc = R"({"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"Classic","tags":["vintage"],"color":"","revision":"r1","parent":"","hash":"","origin":null},"drawbars":"888000000"})";
+
+            // Plugin package declaring the voicing type (library part with Types/ only, no items).
+            const auto pluginSrc = root / "organ-plugin-src";
+            write(pluginSrc / "Types/org.oscairn.organ/voicing.json", voicingType);
+            const std::string pluginManifest = R"({"format":"oscairn.package","version":4,"id":"org.oscairn.organ","name":"Organ","release":"1.2.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.oscairn.organ","version":"1.2.0","name":"Organ","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[]}]})";
+            const auto pluginOlib = root / "organ.olib";
+            writePackage4(pluginOlib, pluginManifest, {pluginSrc});
+
+            // Model package carrying a voicing item, with soft modelsFor (not dependencies.packages).
+            const auto modelSrc = root / "hammond-src";
+            write(modelSrc / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
+            const std::string modelManifest = R"({"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.0","license":"CC0-1.0","dependencies":{"packages":[]},"modelsFor":{"id":"org.oscairn.organ","version":"1.2.0"},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+            const auto modelOlib = root / "hammond.olib";
+            writePackage4(modelOlib, modelManifest, {modelSrc});
+
+            const auto opened = openPackage4(modelOlib);
+            check(opened && opened->modelsFor && opened->modelsFor->id == "org.oscairn.organ" && opened->modelsFor->version == "1.2.0",
+                  "openPackage4 reads modelsFor ID and optional least version");
+
+            auto setHome = [](const fs::path& h) { fs::create_directories(h); ::setenv("OSCAIRN_DATA_HOME", h.c_str(), 1); };
+            auto clearType = [] { removeItemType("org.oscairn.organ.voicing"); };
+
+            // Order 1 & 3 & 4: Model package alone (with cached trusted repo having the plugin) -> dormant -> plugin arrives -> active -> plugin removed -> dormant again.
+            {
+                clearType();
+                const auto h = root / "home-model-first";
+                setHome(h);
+                // Seed a cached index for the official repository containing org.oscairn.organ 1.2.0.
+                const std::string officialKey = "6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841";
+                write(h / "Repositories" / officialKey / "official.index.json",
+                      R"({"format":"oscairn.repository-index","version":2,"repository":"official","serial":1,"packages":[{"id":"org.oscairn.organ","name":"Organ","versions":[{"version":"1.2.0","channel":"stable"}]}]})");
+                Session s(48000, 64);
+
+                // Approval (library.contents) warns and links to the trusted repository.
+                const auto contents = s.archiveContents(modelOlib.string());
+                check(contents.modelsFor && !contents.modelsFor->installed &&
+                      contents.modelsFor->warning.find("org.oscairn.organ 1.2.0") != std::string::npos &&
+                      contents.modelsFor->repository == "https://packages.oscairn.org" &&
+                      contents.modelsFor->repositoryName == "Oscairn",
+                      "archiveContents warns and links to trusted repository when modelsFor plugin is not installed");
+
+                // Install model package alone: succeeds without fetching plugin, emits warning note, item is dormant & read-only.
+                const auto inst = s.installArchive(modelOlib.string(), true);
+                check(inst.added == 1 && inst.modelsFor && !inst.modelsFor->installed &&
+                      !inst.notes.empty() && inst.notes[0].find("org.oscairn.organ") != std::string::npos,
+                      "model package installs alone with modelsFor warning note");
+                Control::LibraryQuery allQ;
+                const auto listed = s.libraryQuery(allQ).items;
+                const auto it = std::find_if(listed.begin(), listed.end(), [](const Control::LibraryItem& x) { return x.id == "b3-1958"; });
+                check(it != listed.end() && it->readOnly && it->library == "org.oscairn.organ.hammond" && it->kind == "org.oscairn.organ.voicing",
+                      "dormant item is listed read-only before plugin arrives");
+                bool unknownType = false;
+                try { (void)s.assetItems("org.oscairn.organ.voicing", 0); } catch(const std::invalid_argument&) { unknownType = true; }
+                check(unknownType, "dormant item is absent from pickers (unknown type)");
+
+                // Install plugin package later: dormant item activates with NO reinstall!
+                s.installArchive(pluginOlib.string(), true);
+                const auto afterPlugin = s.libraryQuery(allQ).items;
+                const auto active = std::find_if(afterPlugin.begin(), afterPlugin.end(), [](const Control::LibraryItem& x) { return x.id == "b3-1958"; });
+                check(active != afterPlugin.end() && !active->readOnly, "dormant item activates (not read-only) when declaring package arrives");
+                const auto picked = s.assetItems("org.oscairn.organ.voicing", 0);
+                check(picked.items.size() == 1 && picked.items[0].id == "b3-1958", "activated item appears in assets.items picker with no reinstall");
+
+                // Remove plugin package after both: item becomes dormant & read-only again and leaves pickers!
+                s.uninstallPackage("org.oscairn.organ", {}, {}, false, false);
+                const auto afterRemove = s.libraryQuery(allQ).items;
+                const auto dormantAgain = std::find_if(afterRemove.begin(), afterRemove.end(), [](const Control::LibraryItem& x) { return x.id == "b3-1958"; });
+                check(dormantAgain != afterRemove.end() && dormantAgain->readOnly, "removing declaring package makes model item dormant/read-only again");
+                const auto pickedAfter = s.assetItems("org.oscairn.organ.voicing", 0);
+                check(pickedAfter.items.empty(), "removing declaring package hides model item from pickers");
+            }
+
+            // Order 2: Plugin package FIRST, then model package -> no warning, active immediately.
+            {
+                clearType();
+                const auto h = root / "home-plugin-first";
+                setHome(h);
+                Session s(48000, 64);
+                s.installArchive(pluginOlib.string(), true);
+                const auto contents = s.archiveContents(modelOlib.string());
+                check(contents.modelsFor && contents.modelsFor->installed && contents.modelsFor->warning.empty(),
+                      "archiveContents shows no warning when modelsFor plugin is already installed");
+                const auto inst = s.installArchive(modelOlib.string(), true);
+                check(inst.added == 1 && inst.notes.empty() && inst.modelsFor && inst.modelsFor->installed,
+                      "model package installs cleanly with no warning when plugin is already installed");
+                const auto picked = s.assetItems("org.oscairn.organ.voicing", 0);
+                check(picked.items.size() == 1 && picked.items[0].id == "b3-1958" && !picked.items[0].readOnly,
+                      "plugin-first order activates model items immediately");
+            }
+
+            // Hostile dormant inputs: each limit / rule refuses cleanly with nothing installed.
+            {
+                clearType();
+                const auto h = root / "home-hostile";
+                setHome(h);
+                Session s(48000, 64);
+                auto mustRefuse = [&](const fs::path& olib, const std::string& label) {
+                    bool ok = false;
+                    try { s.installArchive(olib.string(), true); } catch(const std::exception&) { ok = true; }
+                    check(ok, "hostile dormant package refused: " + label);
+                };
+
+                // 1. Unparseable dormant document.
+                {
+                    const auto src = root / "bad-json-src";
+                    write(src / "Voicings/Bad.ovoicing/voicing.json", "{not valid json");
+                    const auto olib = root / "bad-json.olib";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad1","name":"Bad","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad1","version":"1.0.0","name":"Bad","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b1","name":"Bad","path":"Voicings/Bad.ovoicing","signatures":[]}]}]})";
+                    writePackage4(olib, m, {src});
+                    mustRefuse(olib, "unparseable dormant document");
+                }
+                // 2. Stray file in unknown folder outside any declared item.
+                {
+                    const auto src = root / "stray-src";
+                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Voicings/stray.txt", "stray");
+                    const auto olib = root / "stray.olib";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad2","name":"Bad2","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad2","version":"1.0.0","name":"Bad2","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    writePackage4(olib, m, {src});
+                    mustRefuse(olib, "stray file outside dormant item folder");
+                }
+                // 3. Dormant path depth exceeded (> 8 components).
+                {
+                    const auto src = root / "deep-src";
+                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Voicings/1958 B3.ovoicing/a/b/c/d/e/f/too-deep.bin", "x");
+                    const auto olib = root / "deep.olib";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad3","name":"Bad3","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad3","version":"1.0.0","name":"Bad3","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    writePackage4(olib, m, {src});
+                    mustRefuse(olib, "dormant path depth exceeded");
+                }
+                // 4. Reserved Windows device name in dormant item path.
+                {
+                    const auto src = root / "reserved-src";
+                    write(src / "Voicings/1958 B3.ovoicing/voicing.json", b3Doc);
+                    write(src / "Voicings/1958 B3.ovoicing/NUL.txt", "x");
+                    const auto olib = root / "reserved.olib";
+                    const std::string m = R"({"format":"oscairn.package","version":4,"id":"org.example.bad4","name":"Bad4","release":"1.0.0","license":"MIT","dependencies":{"packages":[]},"plugins":[],"parts":[{"kind":"library","role":"required","id":"org.example.bad4","version":"1.0.0","name":"Bad4","listing":{"sha256":")" + zeroHash + R"(","size":1},"installed":1,"items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}]}]})";
+                    writePackage4(olib, m, {src});
+                    mustRefuse(olib, "reserved component name in dormant item");
+                }
+            }
+            clearType();
         }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); ++failures; }

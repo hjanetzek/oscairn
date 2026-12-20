@@ -787,3 +787,185 @@ fn packages_install_and_add_part_local_repo() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// RFC 0052 (#785) Slices 14–17: model packages with soft `modelsFor`, dormant items,
+/// hostile dormant limits, and all install orders in the Rust control layer.
+#[test]
+fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let voicing_type = br#"{"format":"oscairn.type","version":1,"id":"org.oscairn.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.oscairn.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"}"#;
+    let b3_doc = br#"{"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"Classic","tags":["vintage"],"color":"","revision":"r1","parent":"","hash":"","origin":null},"drawbars":"888000000"}"#;
+    let z = "a".repeat(64);
+
+    let build_packages = |dir: &Path| -> Result<(PathBuf, PathBuf), String> {
+        let plugin_src = dir.join("src-organ");
+        write_file(&plugin_src.join("Types/org.oscairn.organ/voicing.json"), voicing_type)?;
+        let plugin_json = format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"org.oscairn.organ","name":"Organ","release":"1.2.0","license":"MIT","#,
+                r#""dependencies":{{"packages":[]}},"plugins":[],"#,
+                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ","version":"1.2.0","name":"Organ","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[]}}]}}"#,
+            ),
+            z = z,
+        );
+        let plugin_olib = dir.join("organ.olib");
+        let _ = oscairn_package::write::write(&plugin_olib, &Manifest::parse(plugin_json.as_bytes()).map_err(|e| e.to_string())?, &[plugin_src], None)
+            .map_err(|e| e.to_string())?;
+
+        let model_src = dir.join("src-hammond");
+        write_file(&model_src.join("Voicings/1958 B3.ovoicing/voicing.json"), b3_doc)?;
+        let model_json = format!(
+            concat!(
+                r#"{{"format":"oscairn.package","version":4,"id":"org.oscairn.organ.hammond","name":"Hammond Models","release":"1.0.0","license":"CC0-1.0","#,
+                r#""dependencies":{{"packages":[]}},"modelsFor":{{"id":"org.oscairn.organ","version":"1.2.0"}},"plugins":[],"#,
+                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ.hammond","version":"1.0.0","name":"Hammond Models","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
+            ),
+            z = z,
+        );
+        let model_olib = dir.join("hammond.olib");
+        let _ = oscairn_package::write::write(&model_olib, &Manifest::parse(model_json.as_bytes()).map_err(|e| e.to_string())?, &[model_src], None)
+            .map_err(|e| e.to_string())?;
+        Ok((plugin_olib, model_olib))
+    };
+
+    // Order 1, 3, 4: model package alone -> dormant & read-only -> plugin arrives -> active -> plugin removed -> dormant again.
+    {
+        let home = TempHome::new("model-first")?;
+        let (plugin_olib, model_olib) = build_packages(&home.path)?;
+        let official_key = "6a7eceba0a34104fea44e99e8c904fc53f410b4ad7ee615bbb51bf6876630841";
+        write_file(
+            &home.path.join("Repositories").join(official_key).join("official.index.json"),
+            br#"{"format":"oscairn.repository-index","version":2,"repository":"official","serial":1,"packages":[{"id":"org.oscairn.organ","name":"Organ","versions":[{"version":"1.2.0","channel":"stable"}]}]}"#,
+        )?;
+        let mut session = Session::new(48_000.0, 64)?;
+        let mut rpc = JsonRpc::new();
+
+        // library.contents shows modelsFor warning & trusted repository link.
+        let contents = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&model_olib.to_string_lossy())))?;
+        let mf = contents.member("result").and_then(|r| r.member("modelsFor")).ok_or("missing modelsFor in library.contents")?;
+        assert_eq!(mf.member("installed"), Some(&Value::Bool(false)));
+        assert!(as_str(mf.member("warning"))?.contains("org.oscairn.organ 1.2.0"));
+        assert_eq!(as_str(mf.member("repository"))?, "https://packages.oscairn.org");
+        assert_eq!(as_str(mf.member("repositoryName"))?, "Oscairn");
+
+        // Install model package alone: succeeds without fetching plugin, emits warning note.
+        let inst = call(
+            &mut rpc,
+            &mut session,
+            "library.install",
+            &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&model_olib.to_string_lossy())),
+        )?;
+        let res = inst.member("result").ok_or_else(|| format!("install failed: {inst:?}"))?;
+        assert_eq!(as_u64(res.member("added"))?, 1);
+        let notes = res.member("notes").and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
+        assert!(notes.iter().any(|n| as_str(Some(n)).is_ok_and(|s| s.contains("org.oscairn.organ"))));
+
+        // Dormant item is listed read-only in library.query, absent from assets.items.
+        let q = call(&mut rpc, &mut session, "library.query", "{}")?;
+        let items = q.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
+        let dormant = items.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("dormant item missing from library.query")?;
+        assert_eq!(dormant.member("readOnly"), Some(&Value::Bool(true)));
+        assert_eq!(as_str(dormant.member("library"))?, "org.oscairn.organ.hammond");
+        assert!(session.asset_items("org.oscairn.organ.voicing", 0).is_err(), "dormant item must be absent from pickers");
+
+        // Install plugin package later: dormant item activates with NO reinstall!
+        let pi = call(
+            &mut rpc,
+            &mut session,
+            "library.install",
+            &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&plugin_olib.to_string_lossy())),
+        )?;
+        assert!(pi.member("result").is_some(), "plugin install failed: {pi:?}");
+        let q2 = call(&mut rpc, &mut session, "library.query", "{}")?;
+        let items2 = q2.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
+        let active = items2.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("active item missing")?;
+        assert_ne!(active.member("readOnly"), Some(&Value::Bool(true)), "item must activate when declaring package arrives");
+        let picked = session.asset_items("org.oscairn.organ.voicing", 0)?;
+        assert_eq!(picked.items.len(), 1);
+        assert_eq!(picked.items.first().map(|i| i.id.as_str()), Some("b3-1958"));
+
+        // Remove plugin package after both: item becomes dormant & read-only again and leaves pickers!
+        let un = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"org.oscairn.organ"}"#)?;
+        assert!(un.member("result").is_some(), "uninstall failed: {un:?}");
+        let q3 = call(&mut rpc, &mut session, "library.query", "{}")?;
+        let items3 = q3.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
+        let dormant_again = items3.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("dormant item missing after uninstall")?;
+        assert_eq!(dormant_again.member("readOnly"), Some(&Value::Bool(true)));
+        let picked_after = session.asset_items("org.oscairn.organ.voicing", 0)?;
+        assert!(picked_after.items.is_empty(), "orphaned/dormant item must leave pickers");
+    }
+
+    // Order 2: plugin package FIRST, then model package -> no warning, active immediately.
+    {
+        let home = TempHome::new("plugin-first")?;
+        let (plugin_olib, model_olib) = build_packages(&home.path)?;
+        let mut session = Session::new(48_000.0, 64)?;
+        let mut rpc = JsonRpc::new();
+        let pi = call(
+            &mut rpc,
+            &mut session,
+            "library.install",
+            &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&plugin_olib.to_string_lossy())),
+        )?;
+        assert!(pi.member("result").is_some());
+        let contents = call(&mut rpc, &mut session, "library.contents", &format!(r#"{{"file":{}}}"#, json::quote(&model_olib.to_string_lossy())))?;
+        let mf = contents.member("result").and_then(|r| r.member("modelsFor")).ok_or("missing modelsFor")?;
+        assert_eq!(mf.member("installed"), Some(&Value::Bool(true)));
+        assert_eq!(as_str(mf.member("warning"))?, "");
+        let inst = call(
+            &mut rpc,
+            &mut session,
+            "library.install",
+            &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&model_olib.to_string_lossy())),
+        )?;
+        let res = inst.member("result").ok_or_else(|| format!("install failed: {inst:?}"))?;
+        assert_eq!(as_u64(res.member("added"))?, 1);
+        let notes = res.member("notes").and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
+        assert!(notes.is_empty(), "expected no warning notes when plugin is installed: {notes:?}");
+        let picked = session.asset_items("org.oscairn.organ.voicing", 0)?;
+        assert_eq!(picked.items.len(), 1);
+        assert_eq!(picked.items.first().map(|i| i.id.as_str()), Some("b3-1958"));
+    }
+
+    // Hostile dormant inputs refused cleanly.
+    {
+        let home = TempHome::new("hostile-dormant")?;
+        let mut session = Session::new(48_000.0, 64)?;
+        let mut rpc = JsonRpc::new();
+        let make_bad = |name: &str, files: &[(&str, &[u8])]| -> Result<PathBuf, String> {
+            let src = home.path.join(format!("src-{name}"));
+            for (rel, data) in files {
+                write_file(&src.join(rel), data)?;
+            }
+            let manifest_json = format!(
+                concat!(
+                    r#"{{"format":"oscairn.package","version":4,"id":"org.example.{name}","name":"{name}","release":"1.0.0","license":"MIT","#,
+                    r#""dependencies":{{"packages":[]}},"plugins":[],"#,
+                    r#""parts":[{{"kind":"library","role":"required","id":"org.example.{name}","version":"1.0.0","name":"{name}","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[{{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"1958 B3","path":"Voicings/1958 B3.ovoicing","signatures":[]}}]}}]}}"#,
+                ),
+                name = name,
+                z = z,
+            );
+            let olib = home.path.join(format!("{name}.olib"));
+            let _ = oscairn_package::write::write(&olib, &Manifest::parse(manifest_json.as_bytes()).map_err(|e| e.to_string())?, &[src], None)
+                .map_err(|e| e.to_string())?;
+            Ok(olib)
+        };
+        for (name, files) in [
+            ("badjson", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b"{not json"[..])]),
+            ("stray", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/stray.txt", &b"x"[..])]),
+            ("deep", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/1958 B3.ovoicing/a/b/c/d/e/f/x.bin", &b"x"[..])]),
+            ("reserved", vec![("Voicings/1958 B3.ovoicing/voicing.json", &b3_doc[..]), ("Voicings/1958 B3.ovoicing/CON.txt", &b"x"[..])]),
+        ] {
+            let olib = make_bad(name, &files)?;
+            let resp = call(
+                &mut rpc,
+                &mut session,
+                "library.install",
+                &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&olib.to_string_lossy())),
+            )?;
+            assert!(resp.member("error").is_some(), "expected refusal for {name}, got {resp:?}");
+        }
+    }
+    Ok(())
+}

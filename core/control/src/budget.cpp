@@ -1045,7 +1045,7 @@ namespace oscairn
         constexpr size_t maxItems = 1024; // RFC 0052's OSCAIRN_ITEMS_MAX
         for(const auto& item : all)
         {
-            if(item.kind != t->kind() || (maxVersion && item.version > maxVersion)) continue;
+            if(item.kind != t->kind() || item.readOnly || (maxVersion && item.version > maxVersion)) continue;
             const bool plainName = std::none_of(item.name.begin(), item.name.end(), [](char c) { return static_cast<unsigned char>(c) < 32 || c == 127; });
             const bool sha = item.hash.size() == 64 && std::all_of(item.hash.begin(), item.hash.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
             auto result = item;

@@ -498,6 +498,16 @@ namespace oscairn::repository
                 }
                 members(detail::member(v, "types"), [&](const std::string& type, V n) { version.types.push_back({type, number(n, "types")}); if((type == "clap" || type == "lv2") && version.types.back().second) version.code = true; });
                 each(detail::member(detail::member(v, "requires"), "packages"), [&](V d) { version.dependencies.push_back({text(detail::member(d, "id"), "requires.packages.id"), text(detail::member(d, "version"), "requires.packages.version")}); });
+                if(const V mf = detail::member(v, "modelsFor"); mf && mf->type != json_type_null)
+                {
+                    std::string mid, mver;
+                    if(mf->type == json_type_string) mid = text(mf, "modelsFor");
+                    else if(mf->type == json_type_object) { mid = text(detail::member(mf, "id"), "modelsFor.id"); mver = text(detail::member(mf, "version"), "modelsFor.version", true); }
+                    else bad("a version's modelsFor is not a package ID or object: " + package.id + " " + version.version);
+                    if(!plainId(mid) || mid == package.id || (!mver.empty() && !plainId(mver)))
+                        bad("a version's modelsFor is malformed: " + package.id + " " + version.version);
+                    version.modelsFor = {std::move(mid), std::move(mver)};
+                }
                 auto sizes = [&](V s) { version.size += number(detail::member(s, "size"), "size"); version.installed += number(detail::member(s, "installed"), "installed"); };
                 members(detail::member(v, "platforms"), [&](const std::string& name, V s) { version.platforms.push_back(name); if(name == platform()) sizes(s); });
                 if(const V common = detail::member(v, "common")) sizes(common);

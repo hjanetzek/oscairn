@@ -74,6 +74,18 @@ impl From<String> for InstallError {
     }
 }
 
+/// RFC 0052: soft relation of a model package to the plugin package it provides models for.
+/// Never triggers a dependency fetch; carries a warning and trusted repository link when absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelsFor {
+    pub id: String,
+    pub version: String,
+    pub installed: bool,
+    pub warning: String,
+    pub repository: String,
+    pub repository_name: String,
+}
+
 /// `Control::Installed`: outcome of installing an archive or package.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Installed {
@@ -83,6 +95,7 @@ pub struct Installed {
     pub notes: Vec<String>,
     pub code: Vec<Signer>,
     pub dependencies: Vec<(String, String)>,
+    pub models_for: Option<ModelsFor>,
 }
 
 /// One version of a repository package in `packages.job` (`Control::PackageVersion`).
@@ -100,6 +113,7 @@ pub struct PackageVersion {
     pub withdrawn: Withdrawal,
     pub parts: Vec<PackagePartInfo>,
     pub exports: Vec<(String, String)>,
+    pub models_for: Option<ModelsFor>,
 }
 
 /// One package listed by a repository in `packages.job` (`Control::RepositoryPackage`).
@@ -153,6 +167,7 @@ struct PackageWorkShared {
     unpacked: bool,
     parts: Vec<Staged4>,
     source: String,
+    models_for_in_repo: bool,
 }
 
 struct PackageWork {
@@ -792,7 +807,27 @@ struct StagedParts {
     plugins: Option<StagedPlugins>,
 }
 
+const MAX_ITEMS_PER_PART: usize = 65_536;
+const MAX_DORMANT_PATH_DEPTH: usize = 8;
+const MAX_DORMANT_ITEM_FILES: usize = 1024;
+const MAX_DORMANT_FILE_BYTES: u64 = 64 << 20;
+
+fn reserved_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && matches!(bytes.get(3), Some(b'1'..=b'9'))
+}
+
 fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files: &[(String, String)], known_types: &[ItemType]) -> Result<StagedLibrary, String> {
+    if part.items.len() > MAX_ITEMS_PER_PART {
+        return Err(pkg_bad("a library part lists more than 65,536 items"));
+    }
     let mut declared = Vec::new();
     let mut declared_manifests = BTreeMap::new();
     for (path, _sha) in listing_files {
@@ -830,17 +865,69 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
             }
         }
     }
+    // RFC 0052: items of a type not installed yet (dormant) are accepted in their declared item
+    // folders under strict path, depth, file-count and per-file size limits.
+    let mut dormant_kind_folder: BTreeMap<String, String> = BTreeMap::new();
+    let mut dormant_folder_kind: BTreeMap<String, String> = BTreeMap::new();
+    let mut dormant_paths: BTreeSet<String> = BTreeSet::new();
+    for item in &part.items {
+        if item_types::item_type(&all_types, &item.kind).is_some() {
+            continue;
+        }
+        let Some((top, leaf)) = item.path.split_once('/') else {
+            return Err(pkg_bad(format!("an item's path is wrong: {}", item.path)));
+        };
+        if top.is_empty() || leaf.is_empty() || leaf.contains('/') {
+            return Err(pkg_bad(format!("an item's path is wrong: {}", item.path)));
+        }
+        if folders.contains(top) || reserved_name(top) || reserved_name(leaf) {
+            return Err(pkg_bad(format!("an item's folder is reserved or belongs to another type: {}", item.path)));
+        }
+        let top_lower = top.to_ascii_lowercase();
+        if dormant_kind_folder.get(&item.kind).is_some_and(|f| f != &top_lower) {
+            return Err(pkg_bad(format!("items of one unknown type in two folders: {}", item.path)));
+        }
+        if dormant_folder_kind.get(&top_lower).is_some_and(|k| k != &item.kind) {
+            return Err(pkg_bad(format!("two unknown item types in one folder: {}", item.path)));
+        }
+        dormant_kind_folder.insert(item.kind.clone(), top_lower.clone());
+        dormant_folder_kind.insert(top_lower, item.kind.clone());
+        dormant_paths.insert(item.path.clone());
+    }
+    let mut dormant_file_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut files = BTreeMap::new();
     for (path, sha) in listing_files {
         let top = path.split('/').next().unwrap_or(path);
         if !folders.contains(top) {
-            let needs: Vec<String> = p4.manifest.dependencies.iter().map(|d| format!("{} {} or later", d.id, d.version)).collect();
-            let tail = if needs.is_empty() {
-                String::new()
-            } else {
-                format!("; it needs the packages {}, which may declare it", needs.join(", "))
+            let item_prefix = path.split_once('/').and_then(|(a, rest)| rest.split_once('/').map(|(b, _)| format!("{a}/{b}")));
+            let Some(prefix) = item_prefix.filter(|p| dormant_paths.contains(p)) else {
+                let needs: Vec<String> = p4.manifest.dependencies.iter().map(|d| format!("{} {} or later", d.id, d.version)).collect();
+                let tail = if needs.is_empty() {
+                    String::new()
+                } else {
+                    format!("; it needs the packages {}, which may declare it", needs.join(", "))
+                };
+                return Err(pkg_bad(format!("a file in a folder of no item type this device knows: {path}{tail}")));
             };
-            return Err(pkg_bad(format!("a file in a folder of no item type this device knows: {path}{tail}")));
+            let mut depth = 0usize;
+            for comp in path.split('/') {
+                depth += 1;
+                if reserved_name(comp) {
+                    return Err(pkg_bad(format!("a dormant item file has a reserved name: {path}")));
+                }
+            }
+            if depth > MAX_DORMANT_PATH_DEPTH {
+                return Err(pkg_bad(format!("a dormant item file exceeds the path depth limit: {path}")));
+            }
+            let count = dormant_file_counts.entry(prefix.clone()).or_insert(0);
+            *count += 1;
+            if *count > MAX_DORMANT_ITEM_FILES {
+                return Err(pkg_bad(format!("a dormant item holds too many files: {prefix}")));
+            }
+            let size = fs::metadata(root.join(path)).map(|m| m.len()).unwrap_or(u64::MAX);
+            if size > MAX_DORMANT_FILE_BYTES {
+                return Err(pkg_bad(format!("a dormant item file exceeds the size limit: {path}")));
+            }
         }
         if let Some(ext) = kept.get(top) {
             let file = path.strip_prefix(&format!("{top}/")).unwrap_or("");
@@ -855,10 +942,25 @@ fn validate_library_part(p4: &Package4, part: &Part, root: &Path, listing_files:
     }
     let mut ids = BTreeSet::new();
     for item in &part.items {
-        let Some(t) = item_types::item_type(&all_types, &item.kind) else {
+        if !plain_id(&item.id) || !ids.insert(item.id.clone()) {
             return Err(pkg_bad(format!("an item's kind or ID is wrong: {}", item.path)));
+        }
+        let Some(t) = item_types::item_type(&all_types, &item.kind) else {
+            let Some(doc) = info::dormant_document(&root.join(&item.path), &item.id) else {
+                return Err(pkg_bad(format!("a dormant item has no valid document matching its ID: {}", item.path)));
+            };
+            if !item.signatures.is_empty() {
+                let hash = info::content_hash_file(&doc).map_err(|_| pkg_bad(format!("a signed item without its info: {}", item.path)))?;
+                let msg = item_message(&hash);
+                for s in &item.signatures {
+                    if !verify(s, &msg) {
+                        return Err(pkg_bad(format!("an item's signature does not verify: {}", item.path)));
+                    }
+                }
+            }
+            continue;
         };
-        if t.kind() != item.kind || !t.indexed() || !plain_id(&item.id) || !ids.insert(item.id.clone()) {
+        if t.kind() != item.kind || !t.indexed() {
             return Err(pkg_bad(format!("an item's kind or ID is wrong: {}", item.path)));
         }
         let Some((top, tail)) = item.path.split_once('/') else {
@@ -1996,8 +2098,13 @@ impl Session {
             let mut aside: Vec<(PathBuf, PathBuf)> = Vec::new();
             let step = (|| -> Result<(), String> {
                 for i in &items {
-                    let Some(t) = item_types::item_type(&all_types, &i.kind) else {
-                        return Err(bad(format!("unknown item kind {}", i.kind)));
+                    let doc_name: Option<String> = match item_types::item_type(&all_types, &i.kind) {
+                        Some(t) if t.indexed() => Some(t.document.clone()),
+                        _ => info::dormant_document(&unit.root.join(&i.path), &i.id)
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+                    };
+                    let Some(doc_name) = doc_name else {
+                        return Err(bad(format!("a dormant item has no valid document matching its ID: {}", i.path)));
                     };
                     let to = root.join(&i.path);
                     let meta = fs::symlink_metadata(&to);
@@ -2026,7 +2133,7 @@ impl Session {
                         let _ = fs::remove_dir_all(&fresh);
                         return Err(e);
                     }
-                    let _ = fs::OpenOptions::new().write(true).open(fresh.join(&t.document)).and_then(|f| f.set_modified(SystemTime::now()));
+                    let _ = fs::OpenOptions::new().write(true).open(fresh.join(&doc_name)).and_then(|f| f.set_modified(SystemTime::now()));
                     fs::rename(&to, &old).map_err(|e| format!("{}: {e}", to.display()))?;
                     aside.push((to.clone(), old));
                     fs::rename(&fresh, &to).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -2044,7 +2151,9 @@ impl Session {
                                 let gone = root.join(&path);
                                 let Some(parent) = gone.parent() else { continue };
                                 let Some(name) = gone.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                                if !all_types.iter().any(|t| t.indexed() && parent == root.join(&t.folder))
+                                let top = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                let known_or_dormant = parent.parent() == Some(root.as_path()) && !top.is_empty() && !top.starts_with('.') && top != "Types" && top != "Assets";
+                                if !known_or_dormant
                                     || name.is_empty()
                                     || name.starts_with('.')
                                     || !fs::symlink_metadata(&gone).is_ok_and(|m| m.file_type().is_dir())
@@ -2702,6 +2811,15 @@ impl Session {
                 out.notes.push(format!("{} needs the package {} {} or later, which is not installed", p.manifest.name, d.id, d.version));
             }
         }
+        if let Some(mf_spec) = &p.manifest.models_for {
+            if record_as.is_none_or(str::is_empty) {
+                let mf = self.describe_models_for(&mf_spec.id, &mf_spec.version, "", "", false)?;
+                if !mf.installed && !mf.warning.is_empty() {
+                    out.notes.push(mf.warning.clone());
+                }
+                out.models_for = Some(mf);
+            }
+        }
         for q in &p.manifest.plugins {
             let has_build = p
                 .manifest
@@ -2789,6 +2907,7 @@ impl Session {
         })?;
         let (trusted, revoked) = extract_trust_keys(&all_keys);
         let known = self.repositories().map_err(|e| PackageJobError::Failed(e.to_string()))?;
+        let have = self.installed_packages().map_err(PackageJobError::Failed)?;
         let ships = self.shipped_repositories();
         let expected = packages::recorded_keys(&known, &ships, source, &self.packages_install.preinstall_folder);
         let official_name = known.first().map(|r| r.name.clone()).unwrap_or_default();
@@ -2802,6 +2921,7 @@ impl Session {
             unpacked: false,
             parts: Vec::new(),
             source: String::new(),
+            models_for_in_repo: false,
         }));
         let source_owned = source.to_owned();
         let cancel_bg = Arc::clone(&cancel);
@@ -2845,29 +2965,30 @@ impl Session {
                     String::new()
                 };
                 let this_platform = platform();
-                for p in index.packages {
+                let all_packages = index.packages;
+                for p in &all_packages {
                     let mut listed = RepositoryPackage {
                         id: p.id.clone(),
-                        name: p.name,
-                        summary: p.summary,
-                        license: p.license,
-                        publisher: p.publisher_name,
+                        name: p.name.clone(),
+                        summary: p.summary.clone(),
+                        license: p.license.clone(),
+                        publisher: p.publisher_name.clone(),
                         publisher_key: p.publisher_key.clone(),
-                        tags: p.tags,
+                        tags: p.tags.clone(),
                         versions: Vec::new(),
                     };
                     let pub_keys = if p.publisher_key.is_empty() { Vec::new() } else { vec![p.publisher_key.clone()] };
-                    for v in p.versions {
-                        let incompatible = repository::incompatible(&v, OSCAIRN_VERSION, &this_platform);
+                    for v in &p.versions {
+                        let incompatible = repository::incompatible(v, OSCAIRN_VERSION, &this_platform);
                         let withdrawn = packages::withdrawal(&lists, &p.id, &v.version, &pub_keys, &[]);
                         let parts: Vec<PackagePartInfo> = v
                             .parts
-                            .into_iter()
+                            .iter()
                             .map(|q| PackagePartInfo {
-                                kind: q.kind,
-                                role: q.role,
-                                id: q.id,
-                                version: q.version,
+                                kind: q.kind.clone(),
+                                role: q.role.clone(),
+                                id: q.id.clone(),
+                                version: q.version.clone(),
                                 name: String::new(),
                                 platform: String::new(),
                                 items: u32::try_from(q.items).unwrap_or(u32::MAX),
@@ -2881,27 +3002,63 @@ impl Session {
                             Vec::new()
                         } else {
                             v.exports
-                                .into_iter()
+                                .iter()
                                 .map(|e| {
                                     let suffix = if e.is_empty() { String::new() } else { format!("-{e}") };
                                     let url = format!("{address}/exports/{}/{}/{}-{}{suffix}.olib", p.id, v.version, p.id, v.version);
-                                    (e, url)
+                                    (e.clone(), url)
                                 })
                                 .collect()
                         };
+                        let models_for = v.models_for.as_ref().map(|(mid, mver)| {
+                            let inst = have.iter().any(|h| h.id == *mid && (mver.is_empty() || h.version.is_empty() || !repository::older(&h.version, mver)));
+                            if inst {
+                                return ModelsFor { id: mid.clone(), version: mver.clone(), installed: true, ..ModelsFor::default() };
+                            }
+                            let in_this = all_packages.iter().any(|q| {
+                                q.id == *mid
+                                    && q.versions.iter().any(|cv| {
+                                        let qk = if q.publisher_key.is_empty() { Vec::new() } else { vec![q.publisher_key.clone()] };
+                                        cv.yanked.is_empty()
+                                            && (cv.channel.is_empty() || cv.channel == "stable")
+                                            && packages::withdrawal(&lists, &q.id, &cv.version, &qk, &[]).reason.is_empty()
+                                            && (mver.is_empty() || !repository::older(&cv.version, mver))
+                                    })
+                            });
+                            let (repo, repo_name) = if in_this {
+                                (if address.is_empty() { packages::address_of(&source_owned) } else { address.clone() }, out.name.clone())
+                            } else {
+                                (String::new(), String::new())
+                            };
+                            let what = if mver.is_empty() { mid.clone() } else { format!("{mid} {mver} or later") };
+                            let tail = if repo.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (available from {})", if repo_name.is_empty() { &repo } else { &repo_name })
+                            };
+                            ModelsFor {
+                                id: mid.clone(),
+                                version: mver.clone(),
+                                installed: false,
+                                warning: format!("These models are for {what}, which is not installed{tail}"),
+                                repository: repo,
+                                repository_name: repo_name,
+                            }
+                        });
                         listed.versions.push(PackageVersion {
-                            version: v.version,
-                            channel: v.channel,
-                            yanked: v.yanked,
+                            version: v.version.clone(),
+                            channel: v.channel.clone(),
+                            yanked: v.yanked.clone(),
                             incompatible,
-                            sha256: v.manifest_sha256,
+                            sha256: v.manifest_sha256.clone(),
                             size: v.size,
                             installed: v.installed,
-                            types: v.types.into_iter().collect(),
-                            dependencies: v.dependencies,
+                            types: v.types.iter().cloned().collect(),
+                            dependencies: v.dependencies.clone(),
                             withdrawn,
                             parts,
                             exports,
+                            models_for,
                         });
                     }
                     out.packages.push(listed);
@@ -2982,6 +3139,7 @@ impl Session {
             unpacked: false,
             parts: Vec::new(),
             source: packages::address_of(source),
+            models_for_in_repo: false,
         }));
         let source_owned = source.to_owned();
         let id_owned = id.to_owned();
@@ -2994,6 +3152,7 @@ impl Session {
         let handle = thread::spawn(move || {
             let mut root_key = String::new();
             let mut chosen = String::new();
+            let mut models_for_in_repo = false;
             let mut repository_id = String::new();
             let mut name = String::new();
             let mut claimed = String::new();
@@ -3088,6 +3247,13 @@ impl Session {
                         let staged = stage_parts(&entry.package, &entry.into, true)?;
                         ordered.push(Staged4 { package: entry.package, staged, into: entry.into, optional: entry.optional });
                     }
+                    if let Some(mf) = ordered.last().and_then(|x| x.package.manifest.models_for.as_ref()) {
+                        models_for_in_repo = index
+                            .packages
+                            .iter()
+                            .find(|p| p.id == mf.id)
+                            .is_some_and(|p| newest_version(p, &mf.version, &lists, &this_platform).is_some());
+                    }
                     Ok(ordered)
                 })();
                 if res.is_err() {
@@ -3116,6 +3282,7 @@ impl Session {
             match outcome {
                 Ok(ordered) => {
                     guard.parts = ordered;
+                    guard.models_for_in_repo = models_for_in_repo;
                     guard.unpacked = true;
                 }
                 Err(error) => {
@@ -3175,9 +3342,9 @@ impl Session {
             let accept_unsigned = work.accept_unsigned;
             let replace = work.replace;
             let consent = work.consent.clone();
-            let (parts, source) = {
+            let (parts, source, repo_name, models_for_in_repo) = {
                 let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                (std::mem::take(&mut guard.parts), guard.source.clone())
+                (std::mem::take(&mut guard.parts), guard.source.clone(), guard.job.name.clone(), guard.models_for_in_repo)
             };
             let mut done = PackageJob { state: "done".to_owned(), ..PackageJob::default() };
             let record_err = |done: &mut PackageJob, err: InstallError| {
@@ -3236,6 +3403,16 @@ impl Session {
                                 done.installed.skipped = done.installed.skipped.saturating_add(installed.skipped);
                                 done.installed.notes.extend(installed.notes);
                                 done.installed.code.extend(installed.code);
+                                if !dependency {
+                                    if let Some(mf_spec) = &x.package.manifest.models_for {
+                                        if let Ok(mf) = self.describe_models_for(&mf_spec.id, &mf_spec.version, &source, &repo_name, models_for_in_repo) {
+                                            if !mf.installed && !mf.warning.is_empty() && !done.installed.notes.contains(&mf.warning) {
+                                                done.installed.notes.push(mf.warning.clone());
+                                            }
+                                            done.installed.models_for = Some(mf);
+                                        }
+                                    }
+                                }
                             }
                             Err(err) => record_err(&mut done, err),
                         }
@@ -3258,4 +3435,90 @@ impl Session {
         let guard = work.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(guard.job.clone())
     }
+
+    /// RFC 0052: describes a model package's soft `modelsFor` relation: whether the target package
+    /// is installed, and when not, a short warning and a trusted repository link if one has it.
+    pub fn describe_models_for(
+        &self,
+        id: &str,
+        version: &str,
+        repo_address: &str,
+        repo_name: &str,
+        repo_has_it: bool,
+    ) -> Result<ModelsFor, String> {
+        let installed = package_installed(id, version)?;
+        if installed {
+            return Ok(ModelsFor { id: id.to_owned(), version: version.to_owned(), installed: true, ..ModelsFor::default() });
+        }
+        let mut repository = String::new();
+        let mut repository_name = String::new();
+        if repo_has_it && !repo_address.is_empty() {
+            repository = repo_address.to_owned();
+            repository_name = repo_name.to_owned();
+        } else if let Ok(repos) = self.repositories() {
+            let kept_dir = data_home()?.join("Repositories");
+            for r in repos {
+                if !r.enabled || r.key.is_empty() {
+                    continue;
+                }
+                let folder = kept_dir.join(&r.key);
+                let Ok(entries) = fs::read_dir(&folder) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() || !path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".index.json")) {
+                        continue;
+                    }
+                    if cached_index_has(&path, id, version) {
+                        repository = r.address.clone();
+                        repository_name = r.name.clone();
+                        break;
+                    }
+                }
+                if !repository.is_empty() {
+                    break;
+                }
+            }
+        }
+        let what = if version.is_empty() { id.to_owned() } else { format!("{id} {version} or later") };
+        let tail = if repository.is_empty() {
+            String::new()
+        } else {
+            format!(" (available from {})", if repository_name.is_empty() { &repository } else { &repository_name })
+        };
+        Ok(ModelsFor {
+            id: id.to_owned(),
+            version: version.to_owned(),
+            installed: false,
+            warning: format!("These models are for {what}, which is not installed{tail}"),
+            repository,
+            repository_name,
+        })
+    }
+}
+
+fn cached_index_has(file: &Path, id: &str, least: &str) -> bool {
+    let Ok(bytes) = read_bounded(file, MAX_MANIFEST_BYTES) else { return false };
+    if json::preflight(&bytes, 16).is_some() {
+        return false;
+    }
+    let Some(doc) = json::parse(&bytes) else { return false };
+    let Some(Value::Array(pkgs)) = doc.member("packages") else { return false };
+    for p in pkgs {
+        if p.member("id").and_then(|v| match v { Value::String(s) => Some(s.as_str()), _ => None }) != Some(id) {
+            continue;
+        }
+        let Some(Value::Array(vers)) = p.member("versions") else { continue };
+        for v in vers {
+            let ver = v.member("version").and_then(|x| match x { Value::String(s) => Some(s.as_str()), _ => None }).unwrap_or_default();
+            let chan = v.member("channel").and_then(|x| match x { Value::String(s) => Some(s.as_str()), _ => None }).unwrap_or_default();
+            let yanked = v.member("yanked").and_then(|x| match x { Value::String(s) => Some(s.as_str()), _ => None }).unwrap_or_default();
+            if ver.is_empty() || !yanked.is_empty() || (!chan.is_empty() && chan != "stable") {
+                continue;
+            }
+            if least.is_empty() || !repository::older(ver, least) {
+                return true;
+            }
+        }
+    }
+    false
 }
