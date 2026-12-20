@@ -486,7 +486,7 @@ namespace oscairn::repository
                         bad("a version's files are named wrongly: " + package.id + " " + version.version);
                     each(detail::member(v, "parts"), [&](V q) {
                         Version::Part part{text(detail::member(q, "kind"), "parts.kind"), text(detail::member(q, "role"), "parts.role"), text(detail::member(q, "id"), "parts.id"), text(detail::member(q, "version"), "parts.version"),
-                                           detail::member(q, "items") ? number(detail::member(q, "items"), "parts.items") : 0, number(detail::member(q, "size"), "parts.size"), number(detail::member(q, "installed"), "parts.installed")};
+                                           detail::member(q, "items") ? number(detail::member(q, "items"), "parts.items") : 0, number(detail::member(q, "size"), "parts.size"), number(detail::member(q, "installed"), "parts.installed"), {}};
                         if(const V typed = detail::member(q, "typed"))
                         {
                             if(typed->type != json_type_array) bad("`parts.typed` is not an array");

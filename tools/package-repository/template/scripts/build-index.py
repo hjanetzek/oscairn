@@ -551,40 +551,57 @@ def declared_type(listing, path, cache):
     if not isinstance(manifest, dict) or not isinstance(manifest.get("id"), str) or not isinstance(manifest.get("folder"), str):
         raise ValueError(f"{path} is not an item type manifest")
     recognize = manifest.get("recognize")
-    if manifest.get("storage") != "managed" or manifest.get("identity") != "id" or not isinstance(recognize, dict) or not isinstance(recognize.get("document"), str):
+    if not isinstance(recognize, dict):
+        raise ValueError(f"{path} has no recognize object")
+    handler = manifest.get("handler")
+    if handler is not None:
+        extension = {"sample": ".osp", "waveform": ".owf"}.get(handler)
+        if extension is None or manifest.get("storage") != "content" or manifest.get("identity") != "content" or recognize.get("extensions") != [extension]:
+            raise ValueError(f"{path} does not declare a supported handler type")
+        return {"type": manifest["id"], "folder": manifest["folder"], "handler": handler, "extension": extension}
+    if manifest.get("storage") != "managed" or manifest.get("identity") != "id" or not isinstance(recognize.get("document"), str):
         raise ValueError(f"{path} does not declare a managed document type")
-    return {"type": manifest["id"], "folder": manifest["folder"], "document": recognize["document"]}
+    return {"type": manifest["id"], "folder": manifest["folder"], "document": recognize["document"], "handler": None}
 
 
 def typed4(packages, cache, problems):
     """RFC 0052's per-part catalog entries, using declarations from this repository and its dependencies."""
-    declarations = {}
+    by_package, by_part = {}, {}
     releases = [(r, v, f"packages/{r['id']}/{r['release']}.json") for rs in packages.values() for r, v in rs if r.get("_format4")]
     for r, _, where in releases:
         for part, _, _ in r["_parts"]:
             if part["kind"] != "library":
                 continue
             listing = json.loads((cache / part["listing"]["sha256"]).read_bytes())
+            own = {}
             for file in listing["files"]:
                 path = file["path"]
                 if not path.startswith("Types/") or path.count("/") != 2 or not path.endswith(".json"):
                     continue
                 try:
                     declared = declared_type(listing, path, cache)
-                    declarations.setdefault(declared["type"], declared)
+                    own[declared["type"]] = declared
                 except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, zipfile.BadZipFile) as e:
                     problems.add(where, f"its declared type {path} cannot be read: {e}")
+            by_part[(r["id"], part["listing"]["sha256"])] = own
+            by_package.setdefault(r["id"], {}).update(own)
     for r, version, where in releases:
         for part, _, _ in r["_parts"]:
             if part["kind"] != "library":
                 continue
             try:
+                allowed = {}
+                for need in r["_needs_packages"]:
+                    allowed.update(by_package.get(need["id"], {}))
+                allowed.update(by_part.get((r["id"], part["listing"]["sha256"]), {}))
                 listing = json.loads((cache / part["listing"]["sha256"]).read_bytes())
                 typed = []
                 for item in part.get("items", []):
                     kind = item.get("kind")
-                    declared = declarations.get(kind)
-                    if declared is None or kind in ("performance", "sound", "setlist", "sample") or kind.startswith("oscairn."):
+                    if not isinstance(kind, str):
+                        raise ValueError("an item kind is not text")
+                    declared = allowed.get(kind)
+                    if declared is None or not declared.get("document") or kind in ("performance", "sound", "setlist", "sample") or kind.startswith("oscairn."):
                         continue
                     prefix = item["path"] + "/"
                     document = prefix + declared["document"]
@@ -599,6 +616,20 @@ def typed4(packages, cache, problems):
                         relative = file["path"][len(prefix):]
                         summary += relative.encode() + b" " + hash_part_file(listing, file, cache).encode() + b"\n"
                     typed.append({"type": declared["type"], "id": item["id"], "sha256": sha256(summary)})
+                for declared in allowed.values():
+                    if not declared.get("handler") or declared["type"].startswith("oscairn."):
+                        continue
+                    prefix, extension = declared["folder"] + "/", declared["extension"]
+                    for file in listing["files"]:
+                        path = file["path"]
+                        if not path.startswith(prefix):
+                            continue
+                        name = path[len(prefix):]
+                        item_id = name[:-len(extension)] if name.endswith(extension) else ""
+                        # RFC 0023's handler archive name is <id><extension>; RFC 0052 uses that ID and the file hash.
+                        if "/" in name or len(item_id) != 64 or any(c not in "0123456789abcdef" for c in item_id):
+                            raise ValueError(f"a handler file is not <id><extension>: {path}")
+                        typed.append({"type": declared["type"], "id": item_id, "sha256": hash_part_file(listing, file, cache)})
                 if len(typed) > MAX_TYPED:
                     problems.add(where, f"library part {part['id']} has more than {MAX_TYPED} typed items")
                     continue

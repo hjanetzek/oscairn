@@ -121,6 +121,11 @@ def main(tool):
             "format": "oscairn.type", "version": 1, "id": "com.example.test.lib.model", "name": "Model", "plural": "Models",
             "recognize": {"folder": ".omodel", "document": "model.json", "format": "com.example.test.lib.model"},
             "storage": "managed", "folder": "Models", "identity": "id", "fields": []}))
+        put(model_src / "Types/com.example.test.lib/waveform.json", json.dumps({
+            "format": "oscairn.type", "version": 1, "id": "com.example.test.lib.waveform", "name": "Waveform", "plural": "Waveforms",
+            "recognize": {"extensions": [".owf"]}, "storage": "content", "folder": "Waveforms", "identity": "content",
+            "handler": "waveform", "fields": []}))
+        put(model_src / ("Waveforms/" + "a" * 64 + ".owf"), b"wave")
         model_lib = temp / "model-lib.olib"
         out = run(tool, "library-package", "--key", keys / "publisher.key", "--license", "MIT", model_lib, "com.example.test.lib", "Models", model_src)
         assert out.returncode == 0, out.stderr
@@ -137,6 +142,14 @@ def main(tool):
         out = run(tool, "archive", keys / "publisher.key", model_lib)
         assert out.returncode == 0, out.stderr
         submit(repo, model_lib, "1", package_id="com.example.test.lib", license="MIT", platforms=[], source=None, tags=[])
+        dependent_src = src / "dependent"
+        put(dependent_src / ("Waveforms/" + "b" * 64 + ".owf"), b"dependent-wave")
+        dependent = temp / "dependent.olib"
+        out = run(tool, "library-package", "--key", keys / "publisher.key", "--license", "MIT",
+                  "--package-dependency", "com.example.test.lib", "1", dependent, "com.example.organ.dependent", "Dependent", dependent_src)
+        assert out.returncode == 0, out.stderr
+        submit(repo, dependent, "1", package_id="com.example.organ.dependent", license="MIT", platforms=[], source=None, tags=[],
+               dependencies={"packages": [{"id": "com.example.test.lib", "version": "1"}]})
         first = temp / "2.1.0.olib"
         out = package(first)
         check(out.returncode == 0 and "packed com.example.organ 2.1.0 with 6 parts, signed by" in out.stdout, "oscairn-sign packs the release: " + out.stdout + out.stderr)
@@ -158,8 +171,14 @@ def main(tool):
             + b"extra.bin " + hashlib.sha256(b"extra").hexdigest().encode() + b"\n").hexdigest()
         model_version = next(p for p in index["packages"] if p["id"] == "com.example.test.lib")["versions"][0]
         model_part = next(p for p in model_version["parts"] if p["kind"] == "library")
-        check(model_part.get("typed") == [{"type": "com.example.test.lib.model", "id": "b3", "sha256": expected}],
-              "a declared model is indexed by its host-computed content hash: " + json.dumps(model_part))
+        check(model_part.get("typed") == [
+            {"type": "com.example.test.lib.model", "id": "b3", "sha256": expected},
+            {"type": "com.example.test.lib.waveform", "id": "a" * 64, "sha256": hashlib.sha256(b"wave").hexdigest()}],
+              "declared managed and handler items are indexed by their host-computed hashes: " + json.dumps(model_part))
+        dependent_version = next(p for p in index["packages"] if p["id"] == "com.example.organ.dependent")["versions"][0]
+        dependent_part = next(p for p in dependent_version["parts"] if p["kind"] == "library")
+        check(dependent_part.get("typed") == [{"type": "com.example.test.lib.waveform", "id": "b" * 64, "sha256": hashlib.sha256(b"dependent-wave").hexdigest()}],
+              "a dependency's handler declaration types that package's waveform files: " + json.dumps(dependent_part))
         check(model_version["types"] == {"com.example.test.lib.model": 1},
               "the release's type map uses the declared type ID, not an oscairn. prefix: " + json.dumps(model_version["types"]))
         check(all(p.get("typed") == [] for p in v["parts"] if p["kind"] == "library"),
@@ -173,7 +192,7 @@ def main(tool):
         check(all((cache / b).is_file() and hashlib.sha256((cache / b).read_bytes()).hexdigest() == b for b in blobs) and v["manifest"]["sha256"] in blobs and v["signature"]["sha256"] in blobs,
               f"every blob, the manifest and its signature are in the cache under their hashes ({len(blobs)})")
         exports = sorted(p.name for p in Path(str(site) + "-exports").iterdir())
-        check(exports == ["com.example.organ-2.1.0-linux-arm64.olib", "com.example.organ-2.1.0-macos-arm64.olib", "com.example.test.lib-1.olib"], "a ready-made archive per platform: " + json.dumps(exports))
+        check(exports == ["com.example.organ-2.1.0-linux-arm64.olib", "com.example.organ-2.1.0-macos-arm64.olib", "com.example.organ.dependent-1.olib", "com.example.test.lib-1.olib"], "a ready-made archive per platform: " + json.dumps(exports))
         made_for = Path(str(site) + "-exports") / exports[0]
         out = run(tool, "verify", "--platform", "linux-arm64", made_for)
         check(out.returncode == 0 and "absent clap com.example.organ 2.1.0 macos-arm64" in out.stdout and "part library com.example.organ.examples" in out.stdout,
