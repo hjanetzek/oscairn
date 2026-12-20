@@ -992,8 +992,8 @@ namespace
             out.push_back(file(picker(R"("id":"reverb","type":")" + type + R"(")")));
         for(const std::string& none : std::vector<std::string>{std::string(), std::string(33, 'n'), "5", "true"})
             out.push_back(file(picker(R"("id":"reverb","type":"org.example.model","none":)" + (none == "5" || none == "true" ? none : "\"" + none + "\""))));
-        for(const std::string& max : {"-1", "1.5", "\"1\"", "4294967296", "1e999"})
-            out.push_back(file(picker(R"("id":"reverb","type":"org.example.model","maxVersion":)" + max)));
+        for(const char* max : {"-1", "1.5", "\"1\"", "4294967296", "1e999"})
+            out.push_back(file(picker(std::string(R"("id":"reverb","type":"org.example.model","maxVersion":)") + max)));
         for(const std::string& filter : {std::string(R"("filter":5)"), std::string(R"("filter":{})"),
                                          std::string(R"("filter":{"field":"","param":1})"), std::string(R"("filter":{"field":"Mode","param":1})"),
                                          R"("filter":{"field":")" + std::string(33, 'f') + R"(","param":1})",
