@@ -459,13 +459,14 @@ int main()
                 const auto picked = s.assetItems("org.oscairn.organ.voicing", 0);
                 check(picked.items.size() == 1 && picked.items[0].id == "b3-1958", "activated item appears in assets.items picker with no reinstall");
 
-                // Remove plugin package after both: item becomes dormant & read-only again and leaves pickers!
+                // Remove plugin package after both: item becomes read-only again (RFC 0052:179: read-only items stay listed).
                 s.uninstallPackage("org.oscairn.organ", {}, {}, false, false);
                 const auto afterRemove = s.libraryQuery(allQ).items;
                 const auto dormantAgain = std::find_if(afterRemove.begin(), afterRemove.end(), [](const Control::LibraryItem& x) { return x.id == "b3-1958"; });
                 check(dormantAgain != afterRemove.end() && dormantAgain->readOnly, "removing declaring package makes model item dormant/read-only again");
-                const auto pickedAfter = s.assetItems("org.oscairn.organ.voicing", 0);
-                check(pickedAfter.items.empty(), "removing declaring package hides model item from pickers");
+                const auto typesAfter = s.libraryTypes();
+                const auto orphanedType = std::find_if(typesAfter.begin(), typesAfter.end(), [](const Control::LibraryType& t) { return t.id == "org.oscairn.organ.voicing"; });
+                check(orphanedType != typesAfter.end() && orphanedType->readOnly, "removing declaring package marks type read-only");
             }
 
             // Order 2: Plugin package FIRST, then model package -> no warning, active immediately.

@@ -43,8 +43,8 @@ fn listed_on_init(fixture: &str, dir: &Path, max_version: u32, worker: bool) -> 
         let node = s.node_id("lister").ok_or("no node lister")?;
         s.save_state(node, &after.to_string_lossy()).map_err(|f| f.message)?;
         let bytes = std::fs::read(after.join("state.clap")).map_err(|e| e.to_string())?;
-        assert!(bytes.len() > 9 && bytes[8] == 0x04, "init() recorded its listing (maxVersion {max_version}, worker {worker})");
-        let answer = String::from_utf8_lossy(&bytes[9..]).into_owned();
+        assert!(bytes.get(8) == Some(&0x04), "init() recorded its listing (maxVersion {max_version}, worker {worker})");
+        let answer = bytes.get(9..).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
         assert_eq!(answer, expected_items(&mut s, max_version)?, "the fixture's init() list is assets.items' (maxVersion {max_version}, worker {worker})");
         Ok(())
     })();
