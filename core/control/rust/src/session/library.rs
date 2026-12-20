@@ -48,6 +48,47 @@ pub struct LibraryQueryResult {
     pub hidden_tags: Vec<String>,
 }
 
+/// The result of `assets.items` (RFC 0052).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AssetItems {
+    pub items: Vec<library::LibraryItem>,
+    pub truncated: bool,
+}
+
+/// `assets.items` and oscairn.assets draft 5's list over a library's types and items (RFC 0052): the items of `type_id` at
+/// most `max_version` (0: any) whose fields fit oscairn_item_t, in its order, at most OSCAIRN_ITEMS_MAX.
+pub(crate) fn asset_items_of(types: &[item_types::ItemType], all: &[library::LibraryItem], type_id: &str, max_version: u32) -> Result<AssetItems, String> {
+    let t = item_types::item_type(types, type_id).filter(|t| t.id == type_id).ok_or_else(|| "unknown item type".to_owned())?;
+    if !t.indexed() {
+        return Ok(AssetItems::default());
+    }
+    const MAX_ITEMS: usize = 1024; // RFC 0052's OSCAIRN_ITEMS_MAX
+    let mut items: Vec<library::LibraryItem> = all
+        .iter()
+        .filter(|item| {
+            item.kind == t.kind()
+                && (max_version == 0 || item.version <= max_version)
+                && !item.id.is_empty()
+                && item.id.len() <= 64
+                && item.name.len() <= 256
+                && !item.name.bytes().any(|c| c < 32 || c == 127)
+                && item.hash.len() == 64
+                && item.hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                && item.library.len() <= 64
+                && !item.path.is_empty()
+        })
+        .filter_map(|item| {
+            let mut item = item.clone();
+            item.path = Path::new(&item.path).join(&t.document).to_string_lossy().into_owned();
+            (item.path.len() < 1024).then_some(item) // oscairn_item_t's path holds 1023 bytes and its NUL
+        })
+        .collect();
+    items.sort_by(|a, b| (&a.name, &a.id, &a.hash, &a.library, &a.path).cmp(&(&b.name, &b.id, &b.hash, &b.library, &b.path)));
+    let truncated = items.len() > MAX_ITEMS;
+    items.truncate(MAX_ITEMS);
+    Ok(AssetItems { items, truncated })
+}
+
 fn type_of<'a>(types: &'a [item_types::ItemType], kind: &str) -> Result<&'a item_types::ItemType, String> {
     item_types::item_type(types, kind).filter(|t| t.indexed()).ok_or_else(|| bad(format!("no item type {kind} in the library")))
 }
@@ -159,6 +200,13 @@ impl Session {
         Ok(self.library()?.rescan())
     }
 
+    /// `Session::assetItems` (`assets.items`, RFC 0052).
+    pub fn asset_items(&mut self, type_id: &str, max_version: u32) -> Result<AssetItems, String> {
+        let lib = self.library()?;
+        lib.collect();
+        asset_items_of(&lib.types, lib.all_items(), type_id, max_version)
+    }
+
     /// `Session::libraryQuery`.
     pub fn library_query(&mut self, query: &library::LibraryQuery) -> Result<LibraryQueryResult, String> {
         let lib = self.library()?;
@@ -257,7 +305,7 @@ impl Session {
             cur.revision = library::random_id();
             cur.hash = info::content_hash_file(&doc)?;
             if locked {
-                cur.origin = info::Origin { library: from.library, item: from.id, hash: cur.hash.clone() };
+                cur.origin = info::Origin { library: from.library, item: from.id, hash: info::managed_content_hash_file(&doc)? };
             }
             info::write_info(&doc, &cur)?;
             lib.rescan();

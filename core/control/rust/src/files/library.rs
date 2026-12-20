@@ -7,7 +7,7 @@
 //! checked against them by the recorded vectors (core/control/tests/vectors/files.txt). The C++
 //! keeps the known item types in one global list; here the library owns them (`types`).
 
-use super::info::{read_bounded, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
+use super::info::{managed_content_hash_file, read_bounded, read_info_file, sha256_file, valid_color, Origin, MAX_FILE};
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
@@ -45,6 +45,8 @@ pub struct LibraryItem {
     pub color: String,
     pub revision: String,
     pub hash: String,
+    /// The document's own version (RFC 0052); 0 for types without a document version.
+    pub version: u32,
     /// The installed library holding it; empty for the user's own.
     pub library: String,
     pub origin: Origin,
@@ -67,6 +69,7 @@ impl Default for LibraryItem {
             color: String::new(),
             revision: String::new(),
             hash: String::new(),
+            version: 0,
             library: String::new(),
             origin: Origin::default(),
             read_only: false,
@@ -381,8 +384,8 @@ fn extract(helper: &str, s: &Shared) {
 
 type Rows = HashMap<String, (i64, LibraryItem)>;
 
-const COLUMNS: &str = "path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields";
-const INSERT: &str = "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)";
+const COLUMNS: &str = "path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version";
+const INSERT: &str = "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)";
 const REMOVE: &str = "DELETE FROM items WHERE path=?1";
 
 /// The index (RFC 0023 step 5): what was read of each file, by path, with the file's time, in
@@ -446,13 +449,16 @@ impl Index {
                 .execute_batch(
                     "CREATE TABLE items(path TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, modified INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, \
                      description TEXT NOT NULL, tags TEXT NOT NULL, color TEXT NOT NULL, revision TEXT NOT NULL, hash TEXT NOT NULL, origin_library TEXT NOT NULL, \
-                     origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL) WITHOUT ROWID; PRAGMA user_version=1",
+                     origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=2",
                 )
                 .is_err()
         {
             return false;
         }
-        if version != "0" && version != "1" {
+        if version == "1" && db.execute_batch("ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=2").is_err() {
+            return false;
+        }
+        if version != "0" && version != "1" && version != "2" {
             return false;
         }
         let _ = db.pragma_update(None, "journal_mode", "WAL");
@@ -497,6 +503,10 @@ impl Index {
                     color: text(7)?,
                     revision: text(8)?,
                     hash: text(9)?,
+                    version: match row.get_ref(14) {
+                        Ok(ValueRef::Integer(v)) if v >= 0 && v <= u32::MAX as i64 => v as u32,
+                        _ => return Err("not a document version".into()),
+                    },
                     origin: Origin { library: text(10)?, item: text(11)?, hash: text(12)? },
                     ..LibraryItem::default()
                 };
@@ -569,7 +579,8 @@ impl Index {
             item.origin.library,
             item.origin.item,
             item.origin.hash,
-            fields_json(&item.fields)
+            fields_json(&item.fields),
+            item.version
         ];
         // a cache: a row not written is read again from its file
         let _ = db.prepare_cached(INSERT).and_then(|mut s| s.execute(values));
@@ -616,6 +627,7 @@ pub struct Library {
     scan: String,
     installed: Vec<InstalledLibrary>,
     items: Vec<LibraryItem>,
+    all_items: Vec<LibraryItem>,
     favorites: Vec<String>,
     recent: Vec<String>,
     hidden_tags: Vec<String>,
@@ -623,6 +635,50 @@ pub struct Library {
     tag_colors: BTreeMap<String, String>,
     index: Option<Index>,        // opened at the first rescan
     extraction: Option<Extraction>, // started when a file first needs its extractor
+    listing: Option<&'static ItemListing>, // where each rescan publishes what oscairn.assets draft 5 lists (RFC 0052)
+}
+
+/// What a listing published: the library's types and every item, at its last rescan.
+pub type Listed = Arc<(Vec<ItemType>, Vec<LibraryItem>)>;
+/// RFC 0052: what oscairn.assets draft 5's list reads, from any thread and apart from the Session, which may be inside a call
+/// to the plugin: the session's library at its last rescan, or one the list opened before the session did, for it to take.
+#[derive(Default)]
+pub struct ItemListing {
+    listed: Mutex<Option<Listed>>,
+    opened: Mutex<Option<Library>>,
+    closed: AtomicBool, // the session is gone: nothing is listed, and nothing opened
+}
+impl ItemListing {
+    /// What to list from: the last published, else a library opened now and kept for the session (none once closed).
+    pub fn listed(&'static self) -> Option<Listed> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(listed) = lock(&self.listed).clone() {
+            return Some(listed);
+        }
+        let mut library = Library::new(Path::new(""), super::item_types::built_in(), "").ok()?;
+        library.publish_to(self);
+        let listed = lock(&self.listed).clone();
+        lock(&self.opened).get_or_insert(library);
+        listed
+    }
+    /// The library the list opened, for the session to keep as its own.
+    pub fn take_opened(&self) -> Option<Library> {
+        lock(&self.opened).take()
+    }
+    /// The session let its library go (its types changed): the next list opens it again.
+    pub fn forget(&self) {
+        *lock(&self.listed) = None;
+    }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        *lock(&self.listed) = None;
+        *lock(&self.opened) = None;
+    }
+}
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Library {
@@ -639,6 +695,7 @@ impl Library {
             scan: scan.to_owned(),
             installed: Vec::new(),
             items: Vec::new(),
+            all_items: Vec::new(),
             favorites: Vec::new(),
             recent: Vec::new(),
             hidden_tags: Vec::new(),
@@ -646,6 +703,7 @@ impl Library {
             tag_colors: BTreeMap::new(),
             index: None,
             extraction: None,
+            listing: None,
         };
         remove_stale_staging(&l.home);
         l.read_user();
@@ -702,6 +760,10 @@ impl Library {
     pub fn items(&self) -> &[LibraryItem] {
         &self.items
     }
+    /// Every indexed item, including copies that `items` lists once by ID (RFC 0052).
+    pub fn all_items(&self) -> &[LibraryItem] {
+        &self.all_items
+    }
     /// Folders indexed in place (step 3), the user's choice, kept in the user file.
     pub fn folders(&self) -> &[String] {
         &self.folders
@@ -720,7 +782,7 @@ impl Library {
         let mut cached: Rows = Rows::new();
         let index = match &mut self.index {
             Some(index) => {
-                for item in self.items.drain(..) {
+                for item in self.all_items.drain(..) {
                     if let Some(&m) = index.modified.get(&item.path) {
                         cached.entry(item.path.clone()).or_insert((m, item));
                     }
@@ -734,25 +796,56 @@ impl Library {
             }
         };
         self.items.clear();
+        self.all_items.clear();
         let mut ids: HashSet<String> = HashSet::new();
         let mut seen: HashSet<String> = HashSet::new(); // IDs listed, paths found
+        let known_types = self.types.clone();
         let items = &mut self.items;
+        let all_items = &mut self.all_items;
         // An item found: what was read before when its file has the same time, else read now and
         // kept in the index. Its place in items, or none.
-        let mut found = |items: &mut Vec<LibraryItem>, index: &mut Index, path: &str, modified: i64, kind: &str, read: &mut dyn FnMut() -> Option<LibraryItem>| -> Option<usize> {
+        let mut found = |items: &mut Vec<LibraryItem>, all_items: &mut Vec<LibraryItem>, index: &mut Index, path: &str, modified: i64, kind: &str, known_types: &[ItemType], library: &str, read: &mut dyn FnMut() -> Option<LibraryItem>| -> Option<usize> {
             seen.insert(path.to_owned());
             let (item, fresh) = match cached.remove(path) {
-                Some((m, item)) if m == modified && item.kind == kind => (Some(item), false),
+                Some((m, item)) if m == modified && item.kind == kind => {
+                    let mut item = item;
+                    let mut fresh = false;
+                    if let Some(t) = item_type(known_types, kind).filter(|t| t.indexed()) {
+                        let metadata = (|| -> Option<()> {
+                            let manifest = Path::new(&item.path).join(&t.document);
+                            let migrated = item.version == 0;
+                            if migrated {
+                                let info = read_info_file(&manifest, &t.format, known_types).ok()?;
+                                item.version = info.version;
+                            }
+                            // A manifest timestamp does not cover auxiliary files in the item folder.
+                            let hash = managed_content_hash_file(&manifest).ok()?;
+                            if item.hash != hash {
+                                item.hash = hash;
+                                fresh = true;
+                            }
+                            if migrated {
+                                fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
+                            }
+                            Some(())
+                        })();
+                        metadata?;
+                    }
+                    (Some(item), fresh)
+                }
                 _ => (read(), true),
             };
-            let item = item?;
-            if !ids.insert(item.id.clone()) {
-                return None; // a copy of one listed: the first wins
-            }
+            let mut item = item?;
+            item.library = library.to_owned();
+            let first = ids.insert(item.id.clone());
             if fresh {
                 index.put(&item, modified);
             }
-            items.push(item);
+            all_items.push(item); // the complete index, including duplicate IDs
+            if !first {
+                return None; // `items` keeps the first copy by ID
+            }
+            items.push(all_items.last().cloned()?);
             Some(items.len() - 1)
         };
         // The user's own folders, then each installed library's, its items locked: one per type
@@ -803,6 +896,7 @@ impl Library {
                 let mut read = || {
                     // not one the library can show; it stays on disk
                     let info = read_info_file(&manifest, &t.format, &self.types).ok()?;
+                    let hash = managed_content_hash_file(&manifest).ok()?;
                     Some(LibraryItem {
                         kind: t.kind().to_owned(),
                         id: info.id,
@@ -811,16 +905,14 @@ impl Library {
                         tags: info.tags,
                         color: info.color,
                         revision: info.revision,
-                        hash: info.hash,
+                        hash,
+                        version: info.version,
                         path: path.clone(),
                         origin: info.origin,
                         ..LibraryItem::default()
                     })
                 };
-                let Some(at) = found(items, index, &path, modified, t.kind(), &mut read) else { continue };
-                if let Some(item) = items.get_mut(at) {
-                    item.library = library.clone();
-                }
+                let Some(_at) = found(items, all_items, index, &path, modified, t.kind(), &known_types, library, &mut read) else { continue };
                 for l in self.installed.iter_mut().filter(|l| &l.id == library) {
                     l.items += 1;
                 }
@@ -830,6 +922,11 @@ impl Library {
         // has, listed read-only.
         let installed = &self.installed;
         let orphan = |t: &ItemType| !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner);
+        for item in all_items.iter_mut() {
+            if self.types.iter().find(|x| x.kind() == item.kind).is_some_and(orphan) {
+                item.read_only = true;
+            }
+        }
         for item in items.iter_mut() {
             if self.types.iter().find(|x| x.kind() == item.kind).is_some_and(orphan) {
                 item.read_only = true;
@@ -865,7 +962,7 @@ impl Library {
                         }
                         Some(item)
                     };
-                    if let Some(at) = found(items, index, &path, modified, t.kind(), &mut read) {
+                    if let Some(at) = found(items, all_items, index, &path, modified, t.kind(), &known_types, "", &mut read) {
                         if let Some(item) = items.get_mut(at) {
                             item.in_place = true;
                             item.read_only = true;
@@ -877,7 +974,19 @@ impl Library {
         // Rows of files gone, or no longer listed, leave the index.
         index.keep(&seen);
         // Favorites and recents of items that went stay in the user file, for when they return.
-        items.len() as u32
+        let n = items.len() as u32;
+        self.publish();
+        n
+    }
+    /// Publishes to `listing` at every rescan from now on, and now.
+    pub fn publish_to(&mut self, listing: &'static ItemListing) {
+        self.listing = Some(listing);
+        self.publish();
+    }
+    fn publish(&self) {
+        if let Some(listing) = self.listing.filter(|l| !l.closed.load(Ordering::SeqCst)) {
+            *lock(&listing.listed) = Some(Arc::new((self.types.clone(), self.all_items.clone())));
+        }
     }
 
     pub fn query(&self, q: &LibraryQuery) -> LibraryResult {
@@ -1073,7 +1182,7 @@ impl Library {
         let gone: Vec<ItemType> = self
             .types
             .iter()
-            .filter(|t| !t.owner.is_empty() && !self.installed.iter().any(|l| l.id == t.owner) && !self.items.iter().any(|i| i.kind == t.kind()) && !stored(t))
+            .filter(|t| !t.owner.is_empty() && !self.installed.iter().any(|l| l.id == t.owner) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
             .cloned()
             .collect();
         for t in gone {

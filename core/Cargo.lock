@@ -354,6 +354,7 @@ dependencies = [
  "libc",
  "miniz_oxide",
  "oscairn-clap-host",
+ "oscairn-clap-sys",
  "oscairn-engine-core",
  "oscairn-layout",
  "oscairn-package",
