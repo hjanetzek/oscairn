@@ -410,6 +410,13 @@ fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
     assert_eq!(one_items.len(), 1);
     assert_eq!(one_items[0].member("version"), Some(&Value::Number("1".into())));
     assert_ne!(str_field(&one_items[0], "sha256"), "claimed");
+    let before_aux = str_field(&one_items[0], "sha256").to_owned();
+    std::fs::write(home.path.join("Models/One.omodel/payload.txt"), "auxiliary").unwrap();
+    call(&mut rpc, &mut session, "library.rescan", "{}");
+    let refreshed = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#);
+    let refreshed_items = array_field(refreshed.member("result").unwrap(), "items");
+    assert_eq!(refreshed_items.len(), 1);
+    assert_ne!(str_field(&refreshed_items[0], "sha256"), before_aux);
 
     write_model(&home.path, "Two", "same-id", "Beta", 2, "two");
     call(&mut rpc, &mut session, "library.rescan", "{}");
