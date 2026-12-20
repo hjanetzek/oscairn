@@ -433,3 +433,18 @@ fn assets_items_keeps_versions_hashes_and_duplicate_ids() {
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":-1}"#)).0, -32602);
     assert_eq!(err_code_msg(&call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model","maxVersion":1.5}"#)).0, -32602);
 }
+
+#[test]
+fn oscairn_managed_items_hash_every_file() {
+    let home = TempHome::new("builtin-managed-hash");
+    let dir = home.path.join("Performances/One.oscairn");
+    write_perf(&dir, "builtin-one", "One", "", "[]", "", "[]");
+    std::fs::write(dir.join("payload.txt"), "auxiliary").unwrap();
+    let mut session = Session::new(48000.0, 512).unwrap();
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", r#"{"type":"oscairn.performance"}"#);
+    let items = array_field(listed.member("result").unwrap(), "items");
+    assert_eq!(items.len(), 1);
+    let expected = oscairn_control::files::info::managed_content_hash_file(&dir.join("performance.json")).unwrap();
+    assert_eq!(str_field(&items[0], "sha256"), expected);
+}

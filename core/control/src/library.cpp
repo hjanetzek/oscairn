@@ -648,7 +648,7 @@ namespace oscairn
                             item->version = info.version;
                         }
                         // A manifest timestamp does not cover auxiliary files in the item folder.
-                        const auto hash = t->id.starts_with("oscairn.") ? contentHash(manifest) : managedContentHash(manifest);
+                        const auto hash = managedContentHash(manifest);
                         if(item->hash != hash) { item->hash = hash; fresh = true; }
                         if(migrated) fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
                     }
@@ -712,7 +712,7 @@ namespace oscairn
                         Control::LibraryItem item;
                         item.kind = type.kind(); item.id = info.id; item.name = info.name; item.description = info.description; item.tags = info.tags; item.color = info.color; item.revision = info.revision; item.path = path;
                         item.version = info.version;
-                        item.hash = type.id.starts_with("oscairn.") ? contentHash(manifest) : managedContentHash(manifest);
+                        item.hash = managedContentHash(manifest);
                         item.origin = info.origin;
                         return item;
                     }

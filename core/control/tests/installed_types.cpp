@@ -162,6 +162,18 @@ int main()
             try { (void)s.assetItems("no.such.type", 0); } catch(const std::invalid_argument&) { unknown = true; }
             check(unknown, "an unknown type is invalid");
         }
+        // RFC 0052's every-file hash also applies to Oscairn's own managed types.
+        {
+            device(temp.path / "builtin-hash");
+            write(temp.path / "builtin-hash/Performances/One.oscairn/performance.json",
+                  R"({"format":"oscairn.performance","version":13,"info":{"id":"builtin-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"nodes":[]})");
+            write(temp.path / "builtin-hash/Performances/One.oscairn/payload.txt", "auxiliary");
+            Session s(48000, 64);
+            const auto items = s.assetItems("oscairn.performance", 0);
+            check(items.items.size() == 1 && items.items[0].hash == managedContentHash(items.items[0].path),
+                  "assets.items uses the every-file hash for an Oscairn managed type");
+        }
+
         // A required library part holding only Types/ installs and makes its type known, with no items.
         {
             device(temp.path / "types-only");
