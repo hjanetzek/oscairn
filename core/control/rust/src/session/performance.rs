@@ -185,14 +185,27 @@ fn valid_item_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The same reverse-DNS, at-most-128-byte type ID rule as item_types.rs's read_item_type (RFC 0023).
+fn valid_item_type(kind: &str) -> bool {
+    kind.len() <= 128 && kind.contains('.') && kind.split('.').all(|word| {
+        !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+fn valid_item_reference(kind: &str, id: &str) -> bool {
+    valid_item_type(kind) && !id.is_empty() && id.len() <= 64
+}
+
 /// RFC 0052's item reference: optional, with no library and a dotted type ID before the first colon.
 fn item_dependency(library: &str, path: &str, sha256: &str, optional: bool) -> Result<Option<ItemDependency>, String> {
     if !optional || !library.is_empty() {
         return Ok(None);
     }
     let Some((kind, id)) = path.split_once(':') else { return Ok(None) };
-    if kind.is_empty() || id.is_empty() || !kind.contains('.') {
+    if matches!(kind, "sample" | "waveform") {
         return Ok(None);
+    }
+    if !valid_item_reference(kind, id) {
+        return Err(bad("invalid model item reference"));
     }
     if !valid_item_hash(sha256) {
         return Err(bad("invalid item sha256"));
@@ -256,6 +269,9 @@ pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), Stri
         let kind = load::text(Some(load::field(actual, "type")?))?;
         let id = load::text(Some(load::field(actual, "id")?))?;
         let sha256 = load::text(Some(load::field(actual, "sha256")?))?;
+        if !valid_item_reference(kind, id) {
+            return Err(bad("invalid model item reference"));
+        }
         if kind != want.kind || id != want.id || sha256 != want.sha256 {
             return Err(bad("dependencies.items does not match the nodes' item references"));
         }
@@ -1443,6 +1459,39 @@ mod tests {
             let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"org.a.model:a","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"org.a.model","id":"a","sha256":"{hash}"}}]}}}}"#);
             let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
             assert!(check_item_dependencies(&document).is_err(), "accepted malformed sha256 {hash}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_dependency_syntax_and_bounds_are_checked() -> Result<(), String> {
+        let hash = "0".repeat(64);
+        let malformed = [
+            "org..model:a".to_owned(),
+            "Org.model:a".to_owned(),
+            "org.example/model:a".to_owned(),
+            "org.model.:a".to_owned(),
+            format!("{}.model:a", "a".repeat(124)),
+            format!("org.example.model:{}", "a".repeat(65)),
+            "org.example.model:".to_owned(),
+            format!("org.example.model:{}", "é".repeat(33)),
+        ];
+        for path in malformed {
+            assert!(item_dependency("", &path, &hash, true).is_err(), "accepted malformed item reference {path}");
+        }
+        let valid_type = format!("{}.model", "a".repeat(122));
+        let valid_id = "a".repeat(64);
+        let valid = item_dependency("", &format!("{valid_type}:{valid_id}"), &hash, true)?
+            .ok_or_else(|| "a valid boundary reference was ignored".to_owned())?;
+        assert_eq!(valid.kind.len(), 128);
+        assert_eq!(valid.id.len(), 64);
+        assert!(item_dependency("", &format!("org.example.model:{}", "é".repeat(32)), &hash, true)?.is_some());
+        let long_id = "a".repeat(65);
+        for (kind, id) in [("org..model", "a"), ("org.example.model", long_id.as_str())] {
+            let path = format!("{kind}:{id}");
+            let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"{path}","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"{kind}","id":"{id}","sha256":"{hash}"}}]}}}}"#);
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted a matching malformed saved reference {path}");
         }
         Ok(())
     }

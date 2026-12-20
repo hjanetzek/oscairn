@@ -141,14 +141,14 @@
               "type": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 4096,
-                "pattern": "^[^\\u0000]*$"
+                "maxLength": 128,
+                "pattern": "^[a-z0-9-]+(\\.[a-z0-9-]+)+$"
               },
               "id": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 4096,
-                "pattern": "^[^\\u0000]*$"
+                "maxLength": 64,
+                "pattern": "^[^\\u0000]+$"
               },
               "sha256": {
                 "type": "string",

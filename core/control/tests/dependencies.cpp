@@ -69,6 +69,24 @@ int main(int argc, char** argv)
                 check(!fs::exists(directory / "performance.json"), "the 4097-entry save publishes no manifest");
             }
         }
+        const std::vector<std::string> malformed{
+            "org..model:a", "Org.model:a", "org.example/model:a", "org.model.:a",
+            std::string(124, 'a') + ".model:a", "org.example.model:" + std::string(65, 'a'), "org.example.model:",
+        };
+        for(size_t i = 0; i < malformed.size(); ++i)
+        {
+            ::setenv("OSCAIRN_SAMPLE_FIXTURE_REFS", malformed[i].c_str(), 1);
+            ::setenv("OSCAIRN_SAMPLE_FIXTURE_OPTIONAL", "1", 1);
+            Session invalid(48000, 64);
+            invalid.add("models", argv[1], "org.oscairn.test.sample-fixture");
+            ::unsetenv("OSCAIRN_SAMPLE_FIXTURE_REFS");
+            ::unsetenv("OSCAIRN_SAMPLE_FIXTURE_OPTIONAL");
+            invalid.commit();
+            bool rejected = false;
+            try { invalid.savePerformance((temp.path / ("invalid-" + std::to_string(i))).string()); }
+            catch(const std::exception& e) { rejected = std::string(e.what()).find("invalid model item reference") != std::string::npos; }
+            check(rejected, ("malformed item reference was saved: " + malformed[i]).c_str());
+        }
         const auto references = refs(2);
         ::setenv("OSCAIRN_SAMPLE_FIXTURE_REFS", references.c_str(), 1);
         ::setenv("OSCAIRN_SAMPLE_FIXTURE_OPTIONAL", "1", 1);
