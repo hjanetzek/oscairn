@@ -2808,7 +2808,7 @@ impl Session {
         if !clean(item_type, 128)
             || sha256.len() != 64
             || !sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            || (!id.is_empty() && (id.len() > 64 || !plain_id(id)))
+            || (!id.is_empty() && (id.len() > 64 || !repository::plain_id(id)))
         {
             return Err(FindItemError::Invalid(
                 "packages.findItem takes a type, a SHA-256 and an optional plain item ID".into(),
