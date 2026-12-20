@@ -309,11 +309,21 @@ pub struct WorkerPlugin {
 }
 
 /// loadPluginInWorker: the policy's plugin hosts and chains, its own-host list, and this thread's group.
-pub fn load_in_worker(policy: &PlacementPolicy, path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<WorkerPlugin, Failure> {
+#[allow(clippy::too_many_arguments)]
+pub fn load_in_worker(
+    policy: &PlacementPolicy,
+    path: &str,
+    id: &str,
+    rate: f64,
+    frames: u32,
+    offline: bool,
+    memory_room: u64,
+    assets: Option<oscairn_clap_host::oscairn_clap_assets>,
+) -> Result<WorkerPlugin, Failure> {
     init();
     let group = placement_group();
     let place = Placement { hosts: policy.hosts, chain: policy.chain, own: policy.is_own_host(id), group: group.key.as_bytes(), alone: group.alone };
-    let node = super::load_plugin(&policy.worker, path.as_bytes(), id.as_bytes(), rate, frames, offline, policy.memory_limit, memory_room, &place)
+    let node = super::load_plugin(&policy.worker, path.as_bytes(), id.as_bytes(), rate, frames, offline, policy.memory_limit, memory_room, &place, assets)
         .map_err(failure)?;
     WorkerPlugin::new(node).map_err(failure)
 }

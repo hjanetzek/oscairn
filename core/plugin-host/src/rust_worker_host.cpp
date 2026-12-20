@@ -401,7 +401,8 @@ namespace oscairn
     std::chrono::milliseconds workerServiceInterval() noexcept { return std::chrono::milliseconds(oscairn_worker_host_service_interval()); }
 
     std::shared_ptr<PluginHost> loadPluginInWorker(const std::string& program, const std::string& path, const std::string& id,
-                                                   double sampleRate, uint32_t maxFrames, ProcessingMode mode, uint64_t memoryLimit, uint64_t memoryRoom)
+                                                   double sampleRate, uint32_t maxFrames, ProcessingMode mode, uint64_t memoryLimit, uint64_t memoryRoom,
+                                                   kick::clap::AssetResolver* assets)
     {
         oscairn_worker_host_init(&calls);
         // RFC 0045: the policy's plugin hosts and chains, and this thread's group; an own-host entry ending in ".*" names a
@@ -410,9 +411,10 @@ namespace oscairn
         const auto& group = placementGroup();
         const bool own = policy.ownHost.count(id) || std::any_of(policy.ownHost.begin(), policy.ownHost.end(), [&](const std::string& o) {
             return o.size() > 2 && o.ends_with(".*") && id.starts_with(std::string_view(o).substr(0, o.size() - 1)); });
+        const auto table = oscairn_clap_assets_of(assets);
         auto* node = oscairn_worker_host_load(program.data(), program.size(), path.data(), path.size(), id.data(), id.size(), sampleRate, maxFrames,
                                               mode == ProcessingMode::Offline, memoryLimit, memoryRoom, policy.hosts, policy.chain, own,
-                                              group.key.data(), group.key.size(), group.alone);
+                                              group.key.data(), group.key.size(), group.alone, assets ? &table : nullptr);
         if(!node) fail();
         return std::make_shared<RustWorkerHost>(node);
     }

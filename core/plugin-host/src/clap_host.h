@@ -144,6 +144,8 @@ const char* rust_clap_error(int* kind);
 /* Life: new does what loading a CLAP plugin in this process did (its library inspected, the plugin with id loaded,
  * its audio layout locked, its first service run); effect_context makes one from a loaded instance; free unloads. */
 oscairn_clap_host* rust_clap_new(const char* path, const char* id, double rate, uint32_t frames, bool offline, uint64_t memory_room);
+oscairn_clap_host* rust_clap_new_with_assets(const char* path, const char* id, double rate, uint32_t frames, bool offline, uint64_t memory_room,
+                                             const oscairn_clap_assets* assets); /* copied; null: none */
 oscairn_clap_host* rust_clap_effect_context(oscairn_clap_host* source);
 void rust_clap_free(oscairn_clap_host* host);
 /* Description: changes only when revision does (a rescan, a restart). */

@@ -547,7 +547,7 @@ impl Session {
         let (rate, frames, plugin_id) = (self.rate, self.frames, plugin.id.clone());
         let assets = self.graph.assets();
         let open = |path: &str| -> Result<oscairn_engine_core::graph::Host, VersionError> {
-            let worker = oscairn_engine_core::load_in_worker(&policy, path, &plugin_id, rate, frames, true, 0)
+            let worker = oscairn_engine_core::load_in_worker(&policy, path, &plugin_id, rate, frames, true, 0, assets)
                 .map_err(|f| VersionError::Failed(f.message))?;
             let host = oscairn_engine_core::graph::Host::wrap(
                 oscairn_engine_core::plugin::Plugin::Worker(Box::new(worker)),

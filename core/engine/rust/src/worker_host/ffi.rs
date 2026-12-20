@@ -93,6 +93,7 @@ pub unsafe extern "C" fn oscairn_worker_host_init(calls: *const Calls) {
 /// loadPluginInWorker: the new node, or null (failed); with the placement policy's hosts and chain, whether its own-host list
 /// names the plugin, and the calling thread's placement group.
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn oscairn_worker_host_load(
     program: *const c_char,
     program_size: usize,
@@ -111,12 +112,13 @@ pub unsafe extern "C" fn oscairn_worker_host_load(
     group: *const c_char,
     group_size: usize,
     alone: bool,
+    assets: *const oscairn_clap_host::oscairn_clap_assets,
 ) -> *mut Node {
-    // SAFETY: the caller's strings.
-    let (program, path, id, group) = unsafe { (bytes(program, program_size), bytes(path, path_size), bytes(id, id_size), bytes(group, group_size)) };
+    // SAFETY: the caller's strings and optional asset table (copied).
+    let (program, path, id, group, assets) = unsafe { (bytes(program, program_size), bytes(path, path_size), bytes(id, id_size), bytes(group, group_size), assets.as_ref().copied()) };
     let program = String::from_utf8_lossy(program).into_owned();
     let place = super::Placement { hosts, chain, own, group, alone };
-    match super::load_plugin(&program, path, id, rate, frames, offline, memory_limit, memory_room, &place) {
+    match super::load_plugin(&program, path, id, rate, frames, offline, memory_limit, memory_room, &place, assets) {
         Ok(n) => Box::into_raw(n),
         Err(e) => {
             failed(e);

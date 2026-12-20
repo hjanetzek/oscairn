@@ -195,6 +195,29 @@ struct Plugin {
             s.main(); s.host->request_callback(s.host);
             if (auto* timer = static_cast<const clap_host_timer_support_t*>(s.host->get_extension(s.host, CLAP_EXT_TIMER_SUPPORT)))
                 timer->register_timer(s.host, 1, &s.timerId);
+            // oscairn.assets draft 5 during plugin->init() (RFC 0052): list items when KICK_FIXTURE_LIST_ON_INIT names a type,
+            // kept in s.asset prefixed with '\x04' so saveState exposes what init() saw without any state->load().
+            if (const char* initList = std::getenv("KICK_FIXTURE_LIST_ON_INIT")) {
+                if (const auto* assets = static_cast<const oscairn_host_assets_t*>(s.host->get_extension(s.host, OSCAIRN_EXT_ASSETS))) {
+                    if (assets->item_count && assets->item_get) {
+                        const char* ver = std::getenv("KICK_FIXTURE_LIST_MAX_VERSION");
+                        const uint32_t maxVersion = ver ? uint32_t(std::strtoul(ver, nullptr, 10)) : 0;
+                        const auto n = assets->item_count(s.host, initList, maxVersion);
+                        std::string listed = std::to_string(n) + '\n';
+                        oscairn_item_t item;
+                        bool ok = true;
+                        for (uint32_t i = 0; i < n; ++i) {
+                            if (!assets->item_get(s.host, i, &item)) { ok = false; break; }
+                            for (const char* f : {item.type, item.id, item.name, item.sha256, item.library, item.path}) listed += std::string(f) + '\t';
+                            listed += std::to_string(item.version) + '\n';
+                        }
+                        if (ok) {
+                            listed += std::string("past ") + (assets->item_get(s.host, n, &item) ? "1" : "0") + '\n';
+                            s.asset = '\x04' + listed;
+                        }
+                    }
+                }
+            }
             return true;
         };
         api.destroy = [](const clap_plugin_t* p) { auto& s = get(p); s.main(); for (auto& pk : s.pickers) pk.destroyAll(); if (s.kind == 13) --memoryInstances; if (s.active || s.processing || guiOwner == &s) ++threadErrors; delete &s; };
