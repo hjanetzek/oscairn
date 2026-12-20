@@ -430,10 +430,17 @@ namespace
                 if( !fs::exists(keyFile) )
                 {
                     fs::create_directories(keyFile.parent_path());
+                    const std::string contents = "oscairn-key-1\n4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb\n"; // files_vectors.cpp's test seed
+#ifdef _WIN32
+                    // fs::permissions only flips the read-only attribute here; the key takes the product's own DACL instead.
+                    if( oscairn::local::writePrivateFile(keyFile.wstring(),contents) <= 0 )
+                        throw std::runtime_error("cannot make the replay key");
+#else
                     std::ofstream out(keyFile,std::ios::binary);
-                    out << "oscairn-key-1\n4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb\n"; // files_vectors.cpp's test seed
+                    out << contents;
                     out.close();
                     fs::permissions(keyFile,fs::perms::owner_read | fs::perms::owner_write);
+#endif
                 }
                 const auto key = oscairn::signing::loadKey(keyFile);
                 auto buildAt = [&](const std::string& version) {

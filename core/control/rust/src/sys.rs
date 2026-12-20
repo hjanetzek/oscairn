@@ -771,6 +771,42 @@ mod windows {
         unsafe { GetLocalTime(&mut st) };
         format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second)
     }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    mod tests {
+        use super::*;
+
+        /// A new file whose security descriptor is `sddl`.
+        fn file_with(path: &Path, sddl: &str) {
+            use windows_sys::Win32::Foundation::GENERIC_WRITE;
+            use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, FILE_ATTRIBUTE_NORMAL};
+            let sd = descriptor(sddl).unwrap();
+            let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: 0 };
+            // SAFETY: a NUL-terminated path, and attributes whose descriptor lives until the call returns; closed by Handle.
+            let file = Handle(unsafe { CreateFileW(wide(path).as_ptr(), GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) });
+            assert!(file.0 != INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+        }
+
+        #[test]
+        fn a_file_only_the_owner_and_system_can_use_is_private_and_one_users_can_read_is_not() {
+            let folder = std::env::temp_dir().join(format!("oscairn-private-file-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let user = user_sddl().unwrap();
+            let made = folder.join("made.key");
+            assert_eq!(write_private_file(&made, b"x"), Some(true));
+            assert!(private_file(&made), "write_private_file's own file");
+            let only = folder.join("only.key");
+            file_with(&only, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)"));
+            assert!(private_file(&only), "the owner and SYSTEM");
+            for (name, other) in [("users", "BU"), ("everyone", "WD"), ("authenticated", "AU"), ("administrators", "BA")] {
+                let file = folder.join(format!("{name}.key"));
+                file_with(&file, &format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FR;;;{other})"));
+                assert!(!private_file(&file), "{name} can read it");
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
 }
 
 /// The operating system's memory-pressure notification, armed on the control thread.
