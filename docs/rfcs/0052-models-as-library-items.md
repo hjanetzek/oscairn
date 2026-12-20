@@ -93,6 +93,25 @@ a local model can take with this text as its brief; **judgment** marks one that 
       that walks it by buttons alone, and the frame time on the FANTOM at Part Edit's pane with 1000 items,
       measured under 33 ms. Needs slices 10 and 11.
 
+- [ ] 13. **Model-package importer and index** (judgment: the release schema and the import's rules; in
+      `oscairn/packages`). A manifest and schema for a package whose library part holds items; item
+      validation by type rules; no builds and no plugin-check; one release per package by tag prefix
+      and one manifest per release; the index accepting several packages of one source repository.
+      Tests: an import of a model package beside a plugin package of the same repository.
+- [ ] 14. **The readers accept dormant items** (judgment: hostile input, both layers). `Package4.cpp` and
+      the Rust reader accept a library part file of a type not installed, under the size, count and
+      path limits ([above](#model-packages)); `modelsFor` read and checked as a well formed ID. Corpus
+      cases: an unknown type within limits, and each limit exceeded.
+- [ ] 15. **Install-time warning and link** (bounded). The approval shows the not-installed warning
+      with the link when a trusted repository has the plugin's package; the install is never refused or
+      extended for it. Both layers, `packages.cpp` and the Rust package code.
+- [ ] 16. **Activation when the type arrives** (judgment: library index and read-only state). Dormant items
+      are listed greyed and read-only, absent from pickers, and work with no reinstall once the
+      declaring package is installed; removing that package makes them dormant again.
+- [ ] 17. **Install order tests** (bounded). In `control-package` and the Rust package tests: model
+      package first then the plugin's, the plugin's first, the model package alone, and the plugin's
+      removed after both.
+
 The plugin side is not in this list: the organ (oscairn/organ#37) and the rotary (oscairn/effects#38)
 declare their types, ship their models as library parts, put an `item-picker` in their layouts, implement
 `set_item` and `get_item`, list with draft 5 only in their own windows and save
@@ -155,9 +174,10 @@ may hold only `Types/`, with no items: a plugin with no init Sounds need not inv
 organ nor the effects has an init library part today. It may also be the init library, when there is one. The
 models themselves ship in `library` parts (`org.oscairn.organ.voicings-hammond`), required or optional
 as the publisher chooses under RFC 0050's part roles, which this RFC does not change. A model package
-from another publisher names the plugin's package in `dependencies.packages` and declares no type; an
-export carries the type as RFC 0023 step 3 already does, read-only until the owner's package is
-installed. Read-only items are still listed and still play.
+from another publisher declares no type and relates to the plugin's package by `modelsFor`
+([below](#model-packages)), not by `dependencies.packages`; an export carries the type as RFC 0023
+step 3 already does, read-only until the owner's package is installed. Read-only items are still
+listed and still play.
 
 **Versioning.** The type's manifest leaves out `recognize.version`, so the library indexes items of
 every document version; each model document carries its own `version`, which counts up when its
@@ -171,6 +191,48 @@ save, as for any managed item. Its **sha256** is computed by the host the way a 
 `info.hash` is: the document without its info block, then each other file in the item's folder by path
 with its own SHA-256, in path order. The host never takes a hash a file claims. Names, tags and
 revisions are not contents.
+
+## Model packages
+
+Decided by the owner 2026-12-20 (#785). A maker's models ship as their own package (for example
+`org.oscairn.organ.hammond`, `org.oscairn.effects.yamaha`), not inside the plugin's package.
+
+**Several packages from one repository.**
+
+- Each package has its own release configuration with its own `TAG_PREFIX`: `v1.2.0` for the plugin
+  package, `hammond-v1.0.0` for the model package.
+- A release carries exactly one manifest. The import is given the repository and the tag and reads
+  that release's manifest, so two packages from one repository never share a release or an
+  `oscairn-release.json`.
+- The package index accepts several packages whose source is the same repository.
+- For a model package the importer accepts: a `library` part holding items of a type the package does
+  not declare; each item validated by the rules of its type (the type's own check, as the plugin's
+  release runs it); no build parts; and no plugin-check, which has nothing to check. The type is not
+  required to be known at import: the item's folder is checked against the type's rules in the
+  package that declares it when that package is in the index, and a type no indexed package declares
+  is refused at import.
+
+**The relation is soft.** The manifest names the plugin's package in `modelsFor` (a package ID, with
+an optional least version). It is not a `dependencies.packages` entry, so installing a model package
+never fetches the plugin's package and is never refused for lacking it.
+
+- At install, when the plugin's package is not installed, the approval shows a short warning that the
+  plugin is not installed, with a link to its package when a trusted repository has it.
+- The items install anyway and stay **dormant**: read-only and of an unknown type, as RFC 0023's
+  orphaned-type items are. When the package declaring the type is installed later, they work with no
+  reinstall; the order of the two installs does not matter.
+- So both readers (`Package4.cpp` and the Rust reader) accept a library part file in a folder of a type
+  not installed yet. Limits that still apply to such an item: the part's total size and file count as
+  for any part, the item count per part, the path rules (no `..`, absolute path, backslash, duplicate
+  or reserved name, depth), and the size of each file. An item whose document does not parse, or whose
+  folder holds a file outside those limits, is refused as now. Input stays hostile: the unknown type
+  buys no trust and no code runs for it.
+- **Dormant items in the UI.** Recommended: the Library lists them greyed, with the warning ("needs
+  the plugin, not installed"), read-only, and deletable with their package, so a user sees what the
+  install brought and why it is silent; pickers do not list them, since a picker is bound to a type
+  and a dormant item has none yet. Hiding them from the Library too was considered and left out: an
+  installed package whose items are nowhere would look like a failed install.
+  The owner may choose otherwise.
 
 ## Which item a state gets
 
@@ -565,3 +627,11 @@ those Performances then play by the load rule, and say so.
    package or by a package it depends on; a type from neither is refused. Each picker names its own built-in
    label in `none` (`Oscairn` for models, `None` for waveforms); models keep `Oscairn`. The closed picker is
    drawn with the Library's item row style, not as a parameter row (from the prototype review).
+
+## Decided by the owner 2026-12-20
+
+1. Maker models ship as their own packages; one repository may publish several, each release with its
+   own `TAG_PREFIX` and exactly one manifest ([model packages](#model-packages)).
+2. Installing a model package never fetches its plugin's package; the relation is the soft `modelsFor`
+   field, with a warning and link at install. The items install dormant and work when the type's
+   package arrives.

@@ -505,6 +505,9 @@ build to be added is judged against the trust store (the `checkOnly` pass, as no
   ([below](#the-repository-index)): the newest stable version of a package carrying that asset ID at
   that version or later, from the same repository. One the repository lacks refuses the install, as
   now. The depth-first resolution, its cycle refusal and its depth of 16 stay.
+- **Models for a plugin:** a package of model items for another package's plugin names it in
+  `modelsFor`, not in `dependencies.packages`; its install never fetches that package and warns when
+  it is missing ([RFC 0052](0052-models-as-library-items.md#model-packages)).
 - **From a file,** missing dependencies install as now, their names in the notes.
 
 ### The repository index
