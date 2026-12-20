@@ -385,8 +385,9 @@ impl WorkerPlugin {
     pub fn failure(&self) -> String {
         self.node.failure()
     }
-    /// The resolver (an AssetResolver, for the answer set_answer gave) its worker's asset requests are answered from; null: none.
-    pub fn set_assets(&self, assets: *mut c_void) {
+    /// The store (the table's context, an AssetResolver for the answer set_answer gave) its worker's asset requests are answered
+    /// from, and the table's items its list; none: neither.
+    pub fn set_assets(&self, assets: Option<oscairn_clap_host::oscairn_clap_assets>) {
         self.node.set_assets(assets);
     }
     pub fn descriptor<T>(&self, f: impl FnOnce(&Descriptor) -> T) -> T {

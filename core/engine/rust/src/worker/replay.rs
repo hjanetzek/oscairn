@@ -385,7 +385,7 @@ impl Replay<'_> {
             let a = self.there(&normal(self.child, op, &reply));
             self.check(&|| format!("the answer to op {op}"), &a)?;
             match a.first().copied() {
-                Some(RESOLVE_ASSET | RESERVE | CREATE_ASSET | LIBRARY_ROOT | RESOLVE_SAMPLE) => {
+                Some(RESOLVE_ASSET | RESERVE | CREATE_ASSET | LIBRARY_ROOT | RESOLVE_SAMPLE | ITEMS) => {
                     let answer = self.answer().unwrap_or_else(|| [&[FAILED][..], b"not in the transcript"].concat());
                     let answer = self.here(&answer);
                     self.child.send(&answer);

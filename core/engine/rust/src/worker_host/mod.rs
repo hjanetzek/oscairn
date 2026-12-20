@@ -260,6 +260,11 @@ pub struct Calls {
 }
 pub(crate) static CALLS: Mutex<Option<Calls>> = Mutex::new(None);
 static CALLS_SET: AtomicPtr<Calls> = AtomicPtr::new(std::ptr::null_mut());
+/// The control layer's list of library items (clap_host.h's items and items_context), for a worker's item_count.
+#[derive(Clone, Copy)]
+pub struct Items(pub Option<unsafe extern "C" fn(*mut c_void, *const std::ffi::c_char, u32, *mut oscairn_clap_sys::oscairn_item_t, u32) -> u32>, pub *mut c_void);
+// SAFETY: the control layer's call answers from any thread (clap_host.h), its context alive while plugins are.
+unsafe impl Send for Items {}
 /// The face's calls, for the audio thread: set once, before the first node, never freed.
 pub(crate) fn calls() -> Option<&'static Calls> {
     // SAFETY: a leaked Box, set once (ffi.rs's init) and never changed after.
@@ -368,6 +373,7 @@ pub(crate) struct Process {
     pub reaped: AtomicBool,         // fail() sets it from the supervisor without control, which a hung request may hold
     pub nodes: Mutex<Vec<NodePtr>>, // changed under control and this lock
     pub assets: AtomicPtr<c_void>,  // the face's AssetResolver, answered through Calls::answer
+    pub items: Mutex<Items>,        // what answers oscairn.assets draft 5's list (the table's items), the control layer's
     pub failed: AtomicBool,
     pub generation: AtomicU32,
     pub restarted: AtomicU64,
@@ -450,6 +456,7 @@ impl Process {
             reaped: AtomicBool::new(true),
             nodes: Mutex::new(Vec::new()),
             assets: AtomicPtr::new(std::ptr::null_mut()),
+            items: Mutex::new(Items(None, std::ptr::null_mut())),
             failed: AtomicBool::new(false),
             generation: AtomicU32::new(0),
             restarted: AtomicU64::new(0),
@@ -702,13 +709,14 @@ impl Process {
                 send(&answer)?;
                 continue;
             }
-            if !matches!(kind, Some(wire::RESOLVE_ASSET | wire::CREATE_ASSET | wire::LIBRARY_ROOT | wire::RESOLVE_SAMPLE)) {
+            if !matches!(kind, Some(wire::RESOLVE_ASSET | wire::CREATE_ASSET | wire::LIBRARY_ROOT | wire::RESOLVE_SAMPLE | wire::ITEMS)) {
                 return expect(reply);
             }
             // The store locks itself, so a restart may resolve from the supervisor thread.
             let resolver = self.assets.load(SeqCst);
             let began = sys::steady_ns();
             let answer = match calls().and_then(|c| c.answer) {
+                _ if kind == Some(wire::ITEMS) => self.items_answer(&reply),
                 Some(answer) if !resolver.is_null() => {
                     let mut out = Vec::new();
                     unsafe extern "C" fn keep(to: *mut c_void, bytes: *const u8, n: usize) {
@@ -729,6 +737,27 @@ impl Process {
         }
     }
 
+    /// oscairn.assets draft 5's item_count from a plugin in the worker (RFC 0052): the type (1 to 128 bytes, no NUL) and the
+    /// highest version, answered from the table's items with each item's fields and version, or why not.
+    #[allow(clippy::unnecessary_cast)] // c_char is u8 on some targets
+    fn items_answer(&self, request: &[u8]) -> Vec<u8> {
+        let mut r = Reader { data: request.to_vec(), at: 1 };
+        let (Ok(type_id), Ok(max_version)) = (r.raw(), r.u32()) else { return [&[wire::FAILED][..], b"Truncated worker message"].concat() };
+        let Some(type_id) = std::ffi::CString::new(type_id).ok().filter(|t| (1..=128).contains(&t.as_bytes().len())) else {
+            return [&[wire::FAILED][..], b"invalid item type"].concat();
+        };
+        let Items(items, context) = *lock(&self.items);
+        let mut out = vec![oscairn_clap_sys::oscairn_item_t::default(); oscairn_clap_sys::OSCAIRN_ITEMS_MAX as usize];
+        // SAFETY: the control layer's call (clap_host.h), any thread, given the buffer of the capacity it is told.
+        let n = items.map_or(0, |f| unsafe { f(context, type_id.as_ptr(), max_version, out.as_mut_ptr(), oscairn_clap_sys::OSCAIRN_ITEMS_MAX) });
+        let text = |b: &[std::ffi::c_char]| b.iter().map(|&c| c as u8).take_while(|&c| c != 0).collect::<Vec<u8>>();
+        let mut w = Writer::default();
+        w.u8(wire::DONE).u32(n.min(oscairn_clap_sys::OSCAIRN_ITEMS_MAX));
+        for i in out.iter().take(n as usize) {
+            w.str(&text(&i.type_)).str(&text(&i.id)).str(&text(&i.name)).str(&text(&i.sha256)).str(&text(&i.library)).str(&text(&i.path)).u32(i.version);
+        }
+        w.0
+    }
     /// A worker whose connection broke under a request has failed, though its supervisor may not have seen it yet: so said
     /// at once, so an open that reads again skips its instances and its notice names their nodes.
     pub fn failure(&self) -> String {

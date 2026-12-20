@@ -1892,6 +1892,7 @@ impl Drop for Session {
             self.save_measurements();
         }
         self.budget.pressure = None; // Session::~Session: armPressure(false)
+        self.item_listing.close();
     }
 }
 

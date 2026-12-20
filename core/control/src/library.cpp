@@ -11,6 +11,7 @@
 #include "oscairn/plugin_host.h"
 #include <kick_clap/Discovery.h>
 #include <algorithm>
+#include <charconv>
 #include <atomic>
 #include <cctype>
 #include <csignal>
@@ -251,7 +252,7 @@ namespace oscairn
         {
             Rows rows;
             sqlite3_stmt* select = nullptr;
-            if(!db || sqlite3_prepare_v2(db, "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields FROM items", -1, &select, nullptr) != SQLITE_OK) return rows;
+            if(!db || sqlite3_prepare_v2(db, "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version FROM items", -1, &select, nullptr) != SQLITE_OK) return rows;
             auto text = [&](int c) {
                 const auto* t = reinterpret_cast<const char*>(sqlite3_column_text(select, c));
                 if(!t || sqlite3_column_type(select, c) != SQLITE_TEXT) throw std::runtime_error("not text");
@@ -267,6 +268,10 @@ namespace oscairn
                     Control::LibraryItem item;
                     item.path = path; item.kind = text(1); item.id = text(3); item.name = text(4); item.description = text(5);
                     item.color = text(7); item.revision = text(8); item.hash = text(9); item.origin = {text(10), text(11), text(12)};
+                    if(sqlite3_column_type(select, 14) != SQLITE_INTEGER) continue;
+                    const auto documentVersion = sqlite3_column_int64(select, 14);
+                    if(documentVersion < 0 || documentVersion > UINT32_MAX) continue;
+                    item.version = uint32_t(documentVersion);
                     const auto tags = parse(text(6)), fields = parse(text(13));
                     item.tags = strings(tags.get());
                     if(!fields || fields->type != json_type_object) continue;
@@ -298,6 +303,7 @@ namespace oscairn
                 if(column == 3) sqlite3_bind_int64(insert, column++, time);
                 sqlite3_bind_text(insert, column++, v.data(), int(v.size()), SQLITE_TRANSIENT);
             }
+            sqlite3_bind_int64(insert, 15, item.version);
             sqlite3_step(insert); // a cache: a row not written is read again from its file
             sqlite3_reset(insert);
         }
@@ -337,12 +343,13 @@ namespace oscairn
             const auto version = single("PRAGMA user_version");
             if(version == "0" && sqlite3_exec(db, "CREATE TABLE items(path TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, modified INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,"
                                                   " description TEXT NOT NULL, tags TEXT NOT NULL, color TEXT NOT NULL, revision TEXT NOT NULL, hash TEXT NOT NULL, origin_library TEXT NOT NULL,"
-                                                  " origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL) WITHOUT ROWID; PRAGMA user_version=1",
+                                                  " origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=2",
                                               nullptr, nullptr, nullptr) != SQLITE_OK)
                 return false;
-            if(version != "0" && version != "1") return false;
+            if(version == "1" && sqlite3_exec(db, "ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=2", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+            if(version != "0" && version != "1" && version != "2") return false;
             sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
-            return sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)", -1, &insert, nullptr) == SQLITE_OK &&
+            return sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", -1, &insert, nullptr) == SQLITE_OK &&
                    sqlite3_prepare_v2(db, "DELETE FROM items WHERE path=?1", -1, &remove, nullptr) == SQLITE_OK;
         }
         void close()
@@ -507,6 +514,22 @@ namespace oscairn
         return contentHash(text.substr(0, from) + text.substr(to), file.parent_path() / "nodes");
     }
 
+    std::string managedContentHash(const fs::path& file)
+    {
+        const auto text = slurp(file);
+        const auto [from, to] = infoSpan(text, file);
+        std::string summary = text.substr(0, from) + text.substr(to);
+        summary += '\n';
+        std::vector<fs::path> files;
+        std::error_code error;
+        if(fs::is_directory(file.parent_path(), error))
+            for(const auto& e : fs::recursive_directory_iterator(file.parent_path(), error))
+                if(e.is_regular_file() && e.path() != file) files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        for(const auto& f : files) summary += f.lexically_relative(file.parent_path()).generic_string() + ' ' + assets::sha256File(f) + '\n';
+        return assets::sha256(summary);
+    }
+
     std::string infoJson(const Control::PerformanceInfo& info)
     {
         const auto& o = info.origin;
@@ -535,11 +558,16 @@ namespace oscairn
         const auto type = std::find_if(types.begin(), types.end(), [&](const ItemType& t) { return t.format == format; });
         if(type == types.end()) throw std::runtime_error("no item type reads " + format);
         const V version = detail::member(d, "version");
-        if(!version || version->type != json_type_number || (type->version && std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size) != std::to_string(type->version)))
-            throw std::runtime_error("unsupported version");
+        if(!version || version->type != json_type_number) throw std::runtime_error("unsupported version");
+        const auto number = std::string(static_cast<const json_number_s*>(version->payload)->number, static_cast<const json_number_s*>(version->payload)->number_size);
+        if(type->version && number != std::to_string(type->version)) throw std::runtime_error("unsupported version");
+        uint32_t documentVersion = 0;
+        const auto parsed = std::from_chars(number.data(), number.data() + number.size(), documentVersion);
+        if(parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size()) throw std::runtime_error("unsupported version");
         const V info = detail::member(d, "info");
         if(!info || info->type != json_type_object) throw std::runtime_error("no info block");
         Control::PerformanceInfo out;
+        out.version = documentVersion;
         out.id = str(detail::member(info, "id")); out.name = str(detail::member(info, "name"));
         out.description = str(detail::member(info, "description")); out.tags = strings(detail::member(info, "tags"));
         out.color = str(detail::member(info, "color"));
@@ -594,22 +622,46 @@ namespace oscairn
         std::unordered_map<std::string, std::pair<int64_t, Control::LibraryItem>> cached;
         if(!index_) { index_ = std::make_unique<Index>(cache_ / "index.sqlite"); cached = index_->load(); }
         else
-            for(auto& item : items_)
+            for(auto& item : allItems_)
                 if(const auto m = index_->modified.find(item.path); m != index_->modified.end()) { auto path = item.path; cached.emplace(std::move(path), std::pair{m->second, std::move(item)}); }
         items_.clear();
+        allItems_.clear();
         std::unordered_set<std::string> ids, seen; // IDs listed, paths found
         std::error_code error;
         // An item found: what was read before when its file has the same time, else read now and
         // kept in the index.
-        auto found = [&](const std::string& path, int64_t modified, const std::string& kind, const std::function<std::optional<Control::LibraryItem>()>& read) -> Control::LibraryItem* {
+        auto found = [&](const std::string& path, int64_t modified, const std::string& kind, const std::string& library, const std::function<std::optional<Control::LibraryItem>()>& read) -> Control::LibraryItem* {
             seen.insert(path);
             std::optional<Control::LibraryItem> item;
             bool fresh = false;
-            if(const auto c = cached.find(path); c != cached.end() && c->second.first == modified && c->second.second.kind == kind) item = std::move(c->second.second);
+            if(const auto c = cached.find(path); c != cached.end() && c->second.first == modified && c->second.second.kind == kind)
+            {
+                item = std::move(c->second.second);
+                if(const auto t = itemType(kind); t && t->indexed())
+                    try
+                    {
+                        const auto manifest = fs::path(item->path) / t->document;
+                        const bool migrated = item->version == 0;
+                        if(migrated)
+                        {
+                            const auto info = readInfo(manifest, t->format);
+                            item->version = info.version;
+                        }
+                        // A manifest timestamp does not cover auxiliary files in the item folder.
+                        const auto hash = managedContentHash(manifest);
+                        if(item->hash != hash) { item->hash = hash; fresh = true; }
+                        if(migrated) fresh = true; // fill the fields a v1 row did not have, keeping its other metadata
+                    }
+                    catch(const std::exception&) { item.reset(); }
+            }
             else { item = read(); fresh = true; }
-            if(!item || !ids.insert(item->id).second) return nullptr; // unreadable, or a copy of one listed: the first wins
+            if(!item) return nullptr; // unreadable: it stays on disk
+            item->library = library;
+            const bool first = ids.insert(item->id).second;
             if(fresh) index_->put(*item, modified);
-            items_.push_back(std::move(*item));
+            allItems_.push_back(std::move(*item)); // the complete index, including duplicate IDs
+            if(!first) return nullptr; // library.query keeps the first copy by ID
+            items_.push_back(allItems_.back());
             return &items_.back();
         };
         // The user's own folders, then each installed library's, its items locked: one per type
@@ -653,25 +705,28 @@ namespace oscairn
                 // Hidden folders are a save in progress or one left by a crash.
                 if(!entry.is_directory() || entry.path().filename().string().starts_with(".") || !fs::is_regular_file(manifest, error)) continue;
                 const auto path = entry.path().string();
-                auto* item = found(path, stamp(manifest), type.kind(), [&]() -> std::optional<Control::LibraryItem> {
+                auto* item = found(path, stamp(manifest), type.kind(), library, [&]() -> std::optional<Control::LibraryItem> {
                     try
                     {
                         const auto info = readInfo(manifest, type.format);
                         Control::LibraryItem item;
-                        item.kind = type.kind(); item.id = info.id; item.name = info.name; item.description = info.description; item.tags = info.tags; item.color = info.color; item.revision = info.revision; item.hash = info.hash; item.path = path;
+                        item.kind = type.kind(); item.id = info.id; item.name = info.name; item.description = info.description; item.tags = info.tags; item.color = info.color; item.revision = info.revision; item.path = path;
+                        item.version = info.version;
+                        item.hash = managedContentHash(manifest);
                         item.origin = info.origin;
                         return item;
                     }
                     catch(const std::exception&) { return std::nullopt; } // not one the library can show; it stays on disk
                 });
                 if(!item) continue;
-                item->library = library;
                 for(auto& l : installed_) if(l.id == library) ++l.items;
             }
         // RFC 0023 step 3: a type whose package is not installed here is known for the items it
         // has, listed read-only.
         const auto all = itemTypes();
         auto orphan = [&](const ItemType& t) { return !t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }); };
+        for(auto& item : allItems_)
+            if(const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; }); t != all.end() && orphan(*t)) item.readOnly = true;
         for(auto& item : items_)
             if(const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; }); t != all.end() && orphan(*t)) item.readOnly = true;
         // Items in place: files of the in-place types in the folders the user chose, by name and
@@ -694,7 +749,7 @@ namespace oscairn
                     if(std::find(type.extensions.begin(), type.extensions.end(), lower(it->path().extension().string())) == type.extensions.end()) continue;
                     const auto path = it->path().string();
                     const auto modified = stamp(it->path());
-                    auto* item = found(path, modified, type.kind(), [&]() -> std::optional<Control::LibraryItem> {
+                    auto* item = found(path, modified, type.kind(), "", [&]() -> std::optional<Control::LibraryItem> {
                         Control::LibraryItem item;
                         item.kind = type.kind(); item.name = it->path().stem().string(); item.path = path;
                         if(!type.extractor.empty() && !helper.empty())
@@ -715,7 +770,34 @@ namespace oscairn
         // Rows of files gone, or no longer listed, leave the index.
         index_->keep(seen);
         // Favorites and recents of items that went stay in the user file, for when they return.
+        publish();
         return uint32_t(items_.size());
+    }
+
+    void Library::publishTo(const std::shared_ptr<ItemListing>& listing)
+    {
+        listing_ = listing;
+        publish();
+    }
+
+    void Library::publish() const
+    {
+        if(const auto listing = listing_.lock())
+        {
+            auto all = std::make_shared<const std::vector<Control::LibraryItem>>(allItems_);
+            std::lock_guard held(listing->lock);
+            listing->listed = std::move(all);
+        }
+    }
+
+    std::shared_ptr<const std::vector<Control::LibraryItem>> listedItems(const std::shared_ptr<ItemListing>& listing)
+    {
+        { std::lock_guard held(listing->lock); if(listing->listed) return listing->listed; }
+        auto library = std::make_unique<Library>(); // not under the lock: its rescan publishes
+        library->publishTo(listing);
+        std::lock_guard held(listing->lock);
+        if(!listing->opened) listing->opened = std::move(library);
+        return listing->listed;
     }
 
     Control::LibraryResult Library::query(const Control::LibraryQuery& q) const
@@ -872,7 +954,7 @@ namespace oscairn
         };
         for(const auto& t : itemTypes())
             if(!t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }) &&
-               std::none_of(items_.begin(), items_.end(), [&](const auto& i) { return i.kind == t.kind(); }) && !stored(t))
+               std::none_of(allItems_.begin(), allItems_.end(), [&](const auto& i) { return i.kind == t.kind(); }) && !stored(t))
             {
                 std::error_code ignored;
                 fs::remove(home_ / "Types" / t.owner / (t.id + ".json"), ignored);

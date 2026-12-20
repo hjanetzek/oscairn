@@ -759,6 +759,41 @@ pub unsafe extern "C" fn oscairn_session_set_controller_host(session: *mut Sessi
     })
 }
 
+/// clap_host.h's items for every plugin of the session (oscairn.assets draft 5, RFC 0052): `context` the session's
+/// ItemListing. Any thread; what the session's library last published, never the session itself.
+#[allow(clippy::unnecessary_cast)] // c_char is u8 on some targets
+pub(crate) unsafe extern "C" fn list_items(
+    context: *mut std::ffi::c_void,
+    type_id: *const std::ffi::c_char,
+    max_version: u32,
+    out: *mut oscairn_clap_sys::oscairn_item_t,
+    capacity: u32,
+) -> u32 {
+    // SAFETY: the session's listing, never freed (Session::with_layout); the host's checked type, NUL-terminated.
+    let (listing, type_id) = unsafe { (&*context.cast_const().cast::<crate::files::library::ItemListing>(), std::ffi::CStr::from_ptr(type_id)) };
+    let Some(listed) = type_id.to_str().ok().and_then(|_| listing.listed()) else { return 0 };
+    let Ok(found) = crate::session::asset_items_of(&listed.0, &listed.1, &type_id.to_string_lossy(), max_version) else { return 0 };
+    let mut n = 0;
+    for item in &found.items {
+        if n == capacity {
+            break;
+        }
+        let fields = [type_id.to_bytes(), item.id.as_bytes(), item.name.as_bytes(), item.hash.as_bytes(), item.library.as_bytes(), item.path.as_bytes()];
+        if fields.iter().any(|f| f.contains(&0)) {
+            continue; // does not fit: left out, never cut short
+        }
+        // SAFETY: the host's buffer of `capacity` items; plain old data, all zeros valid.
+        let to = unsafe { &mut *out.add(n as usize) };
+        *to = oscairn_clap_sys::oscairn_item_t::default();
+        for (slot, f) in [&mut to.type_[..], &mut to.id, &mut to.name, &mut to.sha256, &mut to.library, &mut to.path].into_iter().zip(fields) {
+            slot.iter_mut().zip(f).for_each(|(c, &b)| *c = b as std::ffi::c_char); // each fits with its NUL (asset_items_of)
+        }
+        to.version = item.version;
+        n += 1;
+    }
+    n
+}
+
 #[cfg(test)]
 #[allow(clippy::panic, clippy::unwrap_used)]
 mod tests {
