@@ -10,6 +10,7 @@
 #pragma once
 #include "oscairn/control.h"
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,10 @@ namespace oscairn
     // parameter the plugin declares. Returns the first problem, naming the file, the JSON path
     // and the trouble, as "<file>: <path> <problem>"; empty when the layout is valid.
     std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters);
+
+    // The same check with picker IDs shared across a plugin's layout files (RFC 0052): the set is
+    // updated only when this file is valid, so a refused file cannot make a later file look duplicated.
+    std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters, std::set<std::string>& pickerIds);
 
     // Whether a plugin id can name its own layout folder, Layouts/<id>/ (#699): ASCII letters,
     // digits, '.', '-' and '_', 1 to 128 bytes, not dots only. A plugin's id is outside input, so

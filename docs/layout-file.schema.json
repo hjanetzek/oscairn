@@ -252,7 +252,8 @@
             "table",
             "detail",
             "widget",
-            "selection"
+            "selection",
+            "item-picker"
           ]
         },
         "label": {
@@ -383,6 +384,49 @@
         "selection": {
           "type": "string",
           "description": "A widget's shared selection: the id of a selection or table on its page."
+        },
+        "type": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(?!oscairn[. ])(?![\\s\\S]*[^a-z0-9.-])[a-z0-9-]+(?:[.][a-z0-9-]+)+$",
+          "description": "An item type's reverse-DNS ID; Oscairn's own oscairn. types are not pickers (RFC 0052)."
+        },
+        "none": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "default": "Oscairn",
+          "description": "The built-in choice's name, default Oscairn (RFC 0052; the check enforces the byte limit)."
+        },
+        "maxVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "default": 0,
+          "description": "The highest item document version read; 0 or absent means any (RFC 0052)."
+        },
+        "filter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "field",
+            "param"
+          ],
+          "properties": {
+            "field": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^(?![\\s\\S]*[^a-z0-9-])[a-z0-9-]+$"
+            },
+            "param": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295,
+              "description": "A stepped parameter's CLAP ID (RFC 0052)."
+            }
+          },
+          "description": "Show items whose fits.<field> contains the current plain value of this stepped parameter."
         }
       },
       "allOf": [
@@ -595,6 +639,57 @@
           "else": {
             "properties": {
               "count": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "element": {
+                "const": "item-picker"
+              }
+            },
+            "required": [
+              "element"
+            ]
+          },
+          "then": {
+            "required": [
+              "id",
+              "type"
+            ],
+            "properties": {
+              "id": {
+                "minLength": 1,
+                "maxLength": 32,
+                "pattern": "^(?![\\s\\S]*[^a-z0-9-])[a-z0-9-]+$"
+              },
+              "text": false,
+              "name": false,
+              "rows": false,
+              "from": false,
+              "parameter": false,
+              "high": false,
+              "icon": false,
+              "columns": false,
+              "elements": false,
+              "source": false,
+              "component": false,
+              "api": false,
+              "parameters": false,
+              "knobs": false,
+              "data": false,
+              "selection": false,
+              "fallback": false,
+              "count": false
+            }
+          },
+          "else": {
+            "properties": {
+              "type": false,
+              "none": false,
+              "maxVersion": false,
+              "filter": false
             }
           }
         }
