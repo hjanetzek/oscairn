@@ -1709,7 +1709,7 @@ impl Session {
             .into_iter()
             .map(|c| {
                 let len = c.name.iter().position(|&b| b == 0).unwrap_or(c.name.len());
-                let bytes: Vec<u8> = c.name.iter().take(len).map(|&b| b.to_ne_bytes()[0]).collect();
+                let bytes: Vec<u8> = c.name.iter().take(len).map(|&b| b as u8).collect();
                 SoundContext {
                     id: c.id,
                     name: String::from_utf8_lossy(&bytes).into_owned(),

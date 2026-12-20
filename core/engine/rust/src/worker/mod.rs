@@ -221,7 +221,7 @@ fn text_of(p: *const c_char, most: usize) -> Vec<u8> {
     let mut out = Vec::new();
     while !p.is_null() && out.len() < most {
         // SAFETY: the host's string, NUL-terminated or at least `most` bytes long.
-        let b = unsafe { (*p.add(out.len())).to_ne_bytes()[0] };
+        let b = unsafe { *p.add(out.len()) } as u8;
         if b == 0 {
             break;
         }
