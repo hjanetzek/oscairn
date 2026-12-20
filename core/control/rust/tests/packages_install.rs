@@ -884,15 +884,18 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
         assert_eq!(picked.items.len(), 1);
         assert_eq!(picked.items.first().map(|i| i.id.as_str()), Some("b3-1958"));
 
-        // Remove plugin package after both: item becomes dormant & read-only again and leaves pickers!
+        // Remove plugin package after both: item becomes read-only again (RFC 0052:179: read-only items stay listed).
         let un = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"org.oscairn.organ"}"#)?;
         assert!(un.member("result").is_some(), "uninstall failed: {un:?}");
         let q3 = call(&mut rpc, &mut session, "library.query", "{}")?;
         let items3 = q3.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
         let dormant_again = items3.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("dormant item missing after uninstall")?;
         assert_eq!(dormant_again.member("readOnly"), Some(&Value::Bool(true)));
-        let picked_after = session.asset_items("org.oscairn.organ.voicing", 0)?;
-        assert!(picked_after.items.is_empty(), "orphaned/dormant item must leave pickers");
+        let types_after = session.library_types()?;
+        assert!(
+            types_after.iter().any(|t| t.id == "org.oscairn.organ.voicing" && t.read_only),
+            "orphaned type stays listed read-only"
+        );
     }
 
     // Order 2: plugin package FIRST, then model package -> no warning, active immediately.
