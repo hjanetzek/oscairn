@@ -28,6 +28,14 @@
 > {"jsonrpc":"2.0","id":9,"method":"packages.findItem","params":{"type":"COM.EXAMPLE.TEST.LIB.MODEL","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
 < {"jsonrpc":"2.0","id":9,"result":{"matches":[]}}
 
+# Repository plain IDs also allow a leading '-' or '_' and a trailing '.'.
+> {"jsonrpc":"2.0","id":11,"method":"packages.findItem","params":{"type":"com.example.test.lib.model","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","id":"-x"}}
+< {"jsonrpc":"2.0","id":11,"result":{"matches":[]}}
+> {"jsonrpc":"2.0","id":12,"method":"packages.findItem","params":{"type":"com.example.test.lib.model","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","id":"_x"}}
+< {"jsonrpc":"2.0","id":12,"result":{"matches":[]}}
+> {"jsonrpc":"2.0","id":13,"method":"packages.findItem","params":{"type":"com.example.test.lib.model","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","id":"x."}}
+< {"jsonrpc":"2.0","id":13,"result":{"matches":[]}}
+
 # Apps need the system permission, as packages.list does.
 2! restrict 1
 2> {"jsonrpc":"2.0","id":10,"method":"packages.findItem","params":{"type":"com.example.test.lib.model","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
