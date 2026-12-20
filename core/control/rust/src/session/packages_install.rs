@@ -2165,7 +2165,7 @@ impl Session {
             item_info.parent.clear();
             item_info.revision = fresh_id();
             item_info.hash = info::content_hash_file(&doc)?;
-            item_info.origin = Origin { library: part.id.clone(), item: i.id.clone(), hash: item_info.hash.clone() };
+            item_info.origin = Origin { library: part.id.clone(), item: i.id.clone(), hash: info::managed_content_hash_file(&doc)? };
             info::write_info(&doc, &item_info)?;
             ids.insert(i.id.clone(), item_info.id);
             out.added += 1;

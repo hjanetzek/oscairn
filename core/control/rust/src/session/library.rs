@@ -303,7 +303,7 @@ impl Session {
             cur.revision = library::random_id();
             cur.hash = info::content_hash_file(&doc)?;
             if locked {
-                cur.origin = info::Origin { library: from.library, item: from.id, hash: cur.hash.clone() };
+                cur.origin = info::Origin { library: from.library, item: from.id, hash: info::managed_content_hash_file(&doc)? };
             }
             info::write_info(&doc, &cur)?;
             lib.rescan();
