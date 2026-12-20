@@ -36,8 +36,8 @@ namespace oscairn::host
         RustSession( double rate, uint32_t frames, const AudioLayout& layout, const std::string& plugins, const std::string& worker = {}, const std::string& scan = {} )
         {
             std::vector<OscairnPort> in, out;
-            for( const auto& p : layout.inputs ) in.push_back( { p.id, p.channels } );
-            for( const auto& p : layout.outputs ) out.push_back( { p.id, p.channels } );
+            for( const auto& p : layout.inputs ) in.push_back( { p.id, p.channels, p.name.c_str() } );
+            for( const auto& p : layout.outputs ) out.push_back( { p.id, p.channels, p.name.c_str() } );
             char why[512] = "";
             session_ = oscairn_session_new( rate, frames, in.data(), uint32_t( in.size() ), out.data(), uint32_t( out.size() ), plugins.c_str(), worker.c_str(), scan.c_str(), why, sizeof why );
             if( !session_ ) throw std::runtime_error( std::string( "the session did not start: " ) + why );

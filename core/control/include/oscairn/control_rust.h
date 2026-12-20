@@ -14,8 +14,8 @@ typedef struct OscairnSessionAudio OscairnSessionAudio;
 typedef struct OscairnServer OscairnServer;
 typedef struct OscairnControllerMidi OscairnControllerMidi;
 
-/// An audio layout's port: kick::clap::Port's ID and channels.
-typedef struct OscairnPort { uint32_t id, channels; } OscairnPort;
+/// An audio layout's port: kick::clap::Port's ID, channels and name.
+typedef struct OscairnPort { uint32_t id, channels; const char* name; } OscairnPort;
 /// Session::MidiClockEvent's layout.
 typedef struct OscairnClock { uint8_t status; int64_t sampleTime; uint16_t songPosition; } OscairnClock;
 /// Graph::MidiMessage's layout: a message for the hardware MIDI outputs whose numbers are bits of `ports`.

@@ -47,11 +47,12 @@ fn text<'a>(s: *const c_char) -> Option<&'a str> {
     (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }).and_then(|s| s.to_str().ok())
 }
 
-/// An audio layout's port (kick::clap::Port's ID and channels).
+/// An audio layout's port (kick::clap::Port's ID, channels and name).
 #[repr(C)]
 pub struct OscairnPort {
     pub id: u32,
     pub channels: u32,
+    pub name: *const c_char,
 }
 
 /// `n` items at `p` (none if null).
@@ -90,11 +91,16 @@ pub unsafe extern "C" fn oscairn_session_new(
             // SAFETY: the caller's arrays of `input_count` and `output_count` ports.
             let ports =
                 |p: *const OscairnPort, n: u32| unsafe { slice(p, n as usize) }.iter().map(|p| Port { id: p.id, channels: p.channels }).collect::<Vec<_>>();
+            let mut output_names = unsafe { slice(outputs, output_count as usize) }
+                .iter()
+                .map(|p| text(p.name).unwrap_or("Main").to_owned())
+                .collect::<Vec<_>>();
             let mut outputs = ports(outputs, output_count);
             if outputs.is_empty() {
                 outputs.push(Port { id: 0, channels: 2 });
+                output_names.push("Main".to_owned());
             }
-            let mut session = Session::with_layout(rate, frames, ports(inputs, input_count), outputs)?;
+            let mut session = Session::with_layout_named(rate, frames, ports(inputs, input_count), outputs, output_names)?;
             let mut policy = session.placement_policy();
             if let Some(w) = text(worker).filter(|w| !w.is_empty()) {
                 policy.worker = w.to_owned();
