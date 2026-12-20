@@ -614,7 +614,7 @@ namespace oscairn
 
     namespace { std::atomic<uint64_t> instancesLoaded{0}; }
     uint64_t pluginInstancesLoaded() noexcept { return instancesLoaded.load(std::memory_order_relaxed); }
-    std::shared_ptr<PluginHost> loadPlugin(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits lv2Buffers,uint64_t memoryRoom)
+    std::shared_ptr<PluginHost> loadPlugin(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits lv2Buffers,uint64_t memoryRoom,kick::clap::AssetResolver* assets)
     {
         (void)lv2Buffers; // LV2-only resource policy.
         instancesLoaded.fetch_add(1,std::memory_order_relaxed);
@@ -633,7 +633,8 @@ namespace oscairn
         const auto& policy=placementPolicy();
         const auto placement=policy.plugins.find(id);
         if(!policy.worker.empty() && (placement==policy.plugins.end()?policy.standard:placement->second)==Placement::Worker)
-            return loadPluginInWorker(policy.worker,path,id,rate,frames,mode,policy.memoryLimit,memoryRoom);
-        return std::make_shared<ClapHost>(checked(rust_clap_new(path.c_str(),id.c_str(),rate,frames,mode==ProcessingMode::Offline,memoryRoom)));
+            return loadPluginInWorker(policy.worker,path,id,rate,frames,mode,policy.memoryLimit,memoryRoom,assets);
+        const auto table=oscairn_clap_assets_of(assets);
+        return std::make_shared<ClapHost>(checked(rust_clap_new_with_assets(path.c_str(),id.c_str(),rate,frames,mode==ProcessingMode::Offline,memoryRoom,assets?&table:nullptr)));
     }
 }

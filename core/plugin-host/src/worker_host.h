@@ -36,7 +36,8 @@ const char* oscairn_worker_host_error(int* kind); /* kind: 0 runtime_error, 1 in
 void oscairn_worker_host_init(const oscairn_worker_host_calls* calls);
 oscairn_worker_node* oscairn_worker_host_load(const char* program, size_t program_size, const char* path, size_t path_size, const char* id, size_t id_size,
                                               double rate, uint32_t frames, bool offline, uint64_t memory_limit, uint64_t memory_room,
-                                              uint32_t hosts, bool chain, bool own, const char* group, size_t group_size, bool alone); /* the placement */
+                                              uint32_t hosts, bool chain, bool own, const char* group, size_t group_size, bool alone,
+                                              const void* assets); /* placement + optional oscairn_clap_assets, copied; null: none */
 void oscairn_worker_host_bind(const oscairn_worker_node* node, void* timing);
 void oscairn_worker_host_free(oscairn_worker_node* node);
 void oscairn_worker_host_description(const oscairn_worker_node* node, oscairn_worker_keep keep, void* to);

@@ -9,13 +9,48 @@ use std::path::{Path, PathBuf};
 const TYPE: &str = "com.example.models.model";
 
 /// What the fixture should have read: assets.items' answer, as the fixture writes it.
-fn expected(s: &mut Session, max_version: u32) -> Result<String, String> {
+fn expected_items(s: &mut Session, max_version: u32) -> Result<String, String> {
     let r = s.asset_items(TYPE, max_version)?;
     let mut out = format!("{}\n", r.items.len());
     for i in &r.items {
         out += &format!("{TYPE}\t{}\t{}\t{}\t{}\t{}\t{}\n", i.id, i.name, i.hash, i.library, i.path, i.version);
     }
-    Ok(out + "past 0\nprocess 0 0\n")
+    Ok(out + "past 0\n")
+}
+
+fn expected(s: &mut Session, max_version: u32) -> Result<String, String> {
+    Ok(expected_items(s, max_version)? + "process 0 0\n")
+}
+
+/// The fixture's listing during plugin->init(), on a freshly added plugin with no state->load().
+fn listed_on_init(fixture: &str, dir: &Path, max_version: u32, worker: bool) -> Result<(), String> {
+    const FRAMES: u32 = 64;
+    std::env::set_var("KICK_FIXTURE_LIST_ON_INIT", TYPE);
+    std::env::set_var("KICK_FIXTURE_LIST_MAX_VERSION", max_version.to_string());
+    let result = (|| -> Result<(), String> {
+        let mut s = Session::new(48000.0, FRAMES)?;
+        s.set_bundled_plugins(Path::new(fixture).parent().map(Path::to_path_buf).into_iter().collect());
+        s.add("lister", fixture, "org.kick.test.midi")?;
+        s.commit()?;
+        let instances = s.engine_timing(false).instances;
+        assert!(
+            !instances.is_empty() && instances.iter().all(|i| (i.worker == "engine") != worker),
+            "the fixture plays {}: {:?}",
+            if worker { "in a worker" } else { "in the engine" },
+            instances.iter().map(|i| &i.worker).collect::<Vec<_>>()
+        );
+        let after = dir.join(format!("init-{max_version}-{worker}"));
+        let node = s.node_id("lister").ok_or("no node lister")?;
+        s.save_state(node, &after.to_string_lossy()).map_err(|f| f.message)?;
+        let bytes = std::fs::read(after.join("state.clap")).map_err(|e| e.to_string())?;
+        assert!(bytes.len() > 9 && bytes[8] == 0x04, "init() recorded its listing (maxVersion {max_version}, worker {worker})");
+        let answer = String::from_utf8_lossy(&bytes[9..]).into_owned();
+        assert_eq!(answer, expected_items(&mut s, max_version)?, "the fixture's init() list is assets.items' (maxVersion {max_version}, worker {worker})");
+        Ok(())
+    })();
+    std::env::remove_var("KICK_FIXTURE_LIST_ON_INIT");
+    std::env::remove_var("KICK_FIXTURE_LIST_MAX_VERSION");
+    result
 }
 
 fn state_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -99,6 +134,7 @@ fn the_list_call_reads_what_assets_items_lists() -> Result<(), String> {
         s.set_placement_policy(policy);
         drop(s);
         for max_version in [0, 1] {
+            listed_on_init(&fixture, &home, max_version, in_worker)?;
             listed(&fixture, &home, max_version, in_worker)?;
         }
     }

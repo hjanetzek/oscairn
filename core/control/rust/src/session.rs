@@ -2174,7 +2174,7 @@ impl Session {
         let old_main_in = graph::main_ports(&old_host, true);
         let old_main_out = graph::main_ports(&old_host, false);
 
-        let instance = oscairn_clap_host::Instance::load(path, plugin_id, self.rate, self.frames, false, 0).map_err(|f| ReplaceError::Failed(f.message))?;
+        let instance = oscairn_clap_host::Instance::load_with_assets(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(|f| ReplaceError::Failed(f.message))?;
         let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
         next_host.set_assets(self.graph.assets());
         if !preset.is_empty() {

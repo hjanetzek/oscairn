@@ -356,7 +356,7 @@ namespace oscairn
     // CLAP module or LV2 bundle directory; pluginId is a CLAP ID or an LV2 URI.
     std::shared_ptr<PluginHost> loadPlugin(const std::string& path, const std::string& pluginId,
                                            double sampleRate, uint32_t maxFrames, ProcessingMode mode = ProcessingMode::Realtime, Lv2BufferLimits lv2Buffers = {},
-                                           uint64_t memoryRoom = 0); // memoryRoom: as setMemoryRoom, for its first activation
+                                           uint64_t memoryRoom = 0, kick::clap::AssetResolver* assets = nullptr); // memoryRoom: as setMemoryRoom; assets: wired before plugin->init()
     // How many times loadPlugin has been asked for an instance in this process (RFC 0021 measures reuse by it).
     uint64_t pluginInstancesLoaded() noexcept;
     // RFC 0010: a CLAP plugin hosted by the worker executable `program` in its own process,
@@ -419,7 +419,7 @@ namespace oscairn
                                                           const std::string& prefix);
     std::shared_ptr<PluginHost> loadPluginInWorker(const std::string& program, const std::string& path, const std::string& pluginId,
                                                    double sampleRate, uint32_t maxFrames, ProcessingMode mode = ProcessingMode::Realtime, uint64_t memoryLimit = 0,
-                                                   uint64_t memoryRoom = 0);
+                                                   uint64_t memoryRoom = 0, kick::clap::AssetResolver* assets = nullptr);
     // For its scope on this thread (an open: Session::readTaking), a request to a worker waits for its reply only while the
     // worker makes progress: one that made none for `stall` (stopped, or killed and not yet exited) is failed as stopped
     // answering, its instances then loaded afresh, instead of after the reply timeout (30 s). A load keeps its full time.

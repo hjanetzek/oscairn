@@ -47,7 +47,7 @@ unsafe fn arg<'a>(p: *const c_char) -> &'a str {
 }
 
 /// What loading a CLAP plugin in this process did (clap_host_cpp.cpp's cpp_clap_new): its host, else why not.
-fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<H, host::Failure> {
+fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: Option<oscairn_clap_assets>) -> Result<H, host::Failure> {
     let scan = discovery::inspect(std::path::Path::new(&path), false, None);
     let wanted = id.to_string_lossy();
     let Some(found) = scan.plugins.into_iter().find(|p| wanted.is_empty() || p.id == wanted) else {
@@ -59,6 +59,7 @@ fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, m
     let host = Host::create();
     host.memory_room.set(memory_room);
     host.offline.set(offline);
+    host.assets.set(assets);
     if !load(host, &path, &found, rate, frames) {
         let message = format!("Cannot load {}: {}", found.to_string_lossy(), host.message.with(|m| m.clone()));
         // SAFETY: Host::create's, closed, reached by nothing now.
@@ -133,7 +134,12 @@ exports! {
     raw fn rust_clap_new(path: *const c_char, id: *const c_char, rate: f64, frames: u32, offline: bool, memory_room: u64) -> *mut Host {
         // SAFETY: the caller's NUL-terminated strings.
         let (path, id) = unsafe { (CStr::from_ptr(path).to_string_lossy().into_owned(), CStr::from_ptr(id)) };
-        load_plugin(path, id, rate, frames, offline, memory_room).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
+        load_plugin(path, id, rate, frames, offline, memory_room, None).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
+    }
+    raw fn rust_clap_new_with_assets(path: *const c_char, id: *const c_char, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: *const oscairn_clap_assets) -> *mut Host {
+        // SAFETY: the caller's NUL-terminated strings and optional asset table (copied).
+        let (path, id, assets) = unsafe { (CStr::from_ptr(path).to_string_lossy().into_owned(), CStr::from_ptr(id), assets.as_ref().copied()) };
+        load_plugin(path, id, rate, frames, offline, memory_room, assets).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
     }
     raw fn rust_clap_free(host: *mut Host) -> () {
         if host.is_null() {

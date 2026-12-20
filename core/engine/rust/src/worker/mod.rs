@@ -1157,7 +1157,7 @@ impl<const H: u8> Worker<H> {
             }
             let (path, id, room) = (r.str().map_err(failure)?, r.str().map_err(failure)?, r.u64().map_err(failure)?);
             self.serving(self.vacant());
-            let host = load(&path, &id, self.rate, self.frames, self.offline, room)?;
+            let host = load(&path, &id, self.rate, self.frames, self.offline, room, Some(self.assets()))?;
             self.attach(host)?;
             return Ok(false);
         }
@@ -1436,7 +1436,7 @@ impl<const H: u8> Worker<H> {
 static WINDOWS: AtomicBool = AtomicBool::new(false);
 
 /// oscairn::loadPlugin in a worker, which hosts the plugin itself.
-fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64) -> Result<Instance, Failure> {
+fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64, assets: Option<oscairn_clap_host::oscairn_clap_assets>) -> Result<Instance, Failure> {
     if path.contains('\0') || id.contains('\0') {
         return Err(Failure::invalid("Plugin path and ID must not contain NUL bytes"));
     }
@@ -1445,7 +1445,7 @@ fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64) 
         // LV2 plugins load in the engine's process (oscairn::loadPlugin never places one in a worker).
         return Err(Failure::runtime("LV2 support is disabled; build with -DOSCAIRN_LV2=ON"));
     }
-    Instance::load(path, id, rate, frames, offline, room)
+    Instance::load_with_assets(path, id, rate, frames, offline, room, assets)
 }
 
 /// Serves the engine on `socket` until it shuts the worker down or the connection ends (Worker.cpp's run).
