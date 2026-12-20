@@ -90,6 +90,48 @@ pub fn controllers() -> Vec<Controller> {
         .collect()
 }
 
+/// A controller the library drives itself over USB (its in-process transport, Linux only: the NI
+/// Maschine Mk2 and JAM through `libdbm_nihost.so`), with the device it looks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbController {
+    pub uuid: String,
+    pub vendor: String,
+    pub model: String,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// The device's own MIDI port, which must stay closed while the library drives it: using it
+    /// makes the Mk2 drop out and come back (the JAM has none).
+    pub midi_port: Option<&'static str>,
+}
+
+/// The controllers the library can drive over USB.
+pub fn usb_controllers() -> Vec<UsbController> {
+    drivenbymoss::controller::all_factories()
+        .iter()
+        .filter_map(|f| {
+            let device = f.hid_device()?;
+            let info = f.info();
+            let midi_port = (device == drivenbymoss::nihost::HidDevice::MK2).then_some("Maschine Controller MK2");
+            Some(UsbController {
+                uuid: info.uuid.clone(),
+                vendor: info.vendor.clone(),
+                model: info.hardware_model.clone(),
+                vendor_id: device.vendor_id,
+                product_id: device.product_id,
+                midi_port,
+            })
+        })
+        .collect()
+}
+
+/// The USB devices connected, as vendor and product IDs (Linux's `/sys/bus/usb/devices`; none
+/// elsewhere).
+pub fn usb_devices() -> Vec<(u16, u16)> {
+    let id = |path: std::path::PathBuf| std::fs::read_to_string(path).ok().and_then(|t| u16::from_str_radix(t.trim(), 16).ok());
+    let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else { return Vec::new() };
+    entries.filter_map(Result::ok).filter_map(|e| Some((id(e.path().join("idVendor"))?, id(e.path().join("idProduct"))?))).collect()
+}
+
 /// The controller whose Linux input port is `name`, ignoring the trailing space ALSA's names may
 /// have: a one-port controller found by its port, as the engine binds ports (RFC drivenbymoss,
 /// step 5). With its output port's name.
@@ -150,6 +192,21 @@ impl Instance {
     /// its note input and asks for the model (`refresh`).
     pub fn start(&mut self) {
         self.call("start", |app| app.start_infrastructure());
+    }
+
+    /// Lets the controller drive its device itself over USB (the library's in-process transport,
+    /// [`usb_controllers`]), else it uses its MIDI ports. Before [`Instance::start`].
+    pub fn enable_device_transport(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.call("enable_device_transport", |app| app.enable_device_transport(Rc::new(drivenbymoss::nihost::SystemProvider)));
+    }
+
+    /// Reads what the device sent since the last call, when the controller drives it over USB: a
+    /// pad then plays without waiting for the next [`Instance::tick`]. The messages read.
+    pub fn poll_devices(&mut self) -> i32 {
+        let mut count = 0;
+        self.call("poll_devices", |app| count = app.poll_devices());
+        count
     }
 
     /// Runs the library on the host's clock from now on, not on the system's: `time` since the
