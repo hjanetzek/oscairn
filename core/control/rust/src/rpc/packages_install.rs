@@ -6,7 +6,7 @@ use super::packages_read::{parts_json, withdrawn_json};
 use super::packages_uninstall::signer_json;
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
-use crate::session::{AppConsent, InstallError, PackageJobError, Session, Signer};
+use crate::session::{AppConsent, InstallError, ItemDependency, PackageJobError, Session, Signer};
 use std::collections::BTreeMap;
 
 fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
@@ -51,6 +51,15 @@ pub(super) fn grant_of(p: &Value) -> Result<BTreeMap<String, AppConsent>> {
     Ok(out)
 }
 
+/// RFC 0052's missingItems: each `{type, id, sha256}` (json_rpc.cpp's itemRefsJson).
+pub(super) fn item_refs_json(list: &[ItemDependency]) -> String {
+    let out: Vec<String> = list
+        .iter()
+        .map(|r| format!(r#"{{"type":{},"id":{},"sha256":{}}}"#, quote(&r.kind), quote(&r.id), quote(&r.sha256)))
+        .collect();
+    join(&out)
+}
+
 pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant"])?;
     let file = string(p.member("file"))?;
@@ -71,11 +80,12 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
         Ok(r) => {
             let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
             Ok(format!(
-                r#"{{"added":{},"skipped":{},"notes":{},"code":{}}}"#,
+                r#"{{"added":{},"skipped":{},"notes":{},"code":{},"missingItems":{}}}"#,
                 r.added,
                 r.skipped,
                 join(&notes),
-                code_json(&r.code)
+                code_json(&r.code),
+                item_refs_json(&r.missing_items)
             ))
         }
         Err(InstallError::CodeRefused(e)) => Err(Failure::with_data(

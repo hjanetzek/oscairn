@@ -182,11 +182,12 @@ fn join(values: &[String]) -> String {
     format!("[{}]", values.join(","))
 }
 
+/// A model item reference `{type, id, sha256}` (RFC 0052); `kind` is its type's ID.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct ItemDependency {
-    kind: String,
-    id: String,
-    sha256: String,
+pub struct ItemDependency {
+    pub kind: String,
+    pub id: String,
+    pub sha256: String,
 }
 
 /// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
@@ -300,6 +301,52 @@ pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// A document's saved dependencies.items (RFC 0052) as its reader checks them; none before Performance 14 and Sound 9.
+pub(crate) fn saved_item_dependencies(document: &json::Value) -> Result<Vec<ItemDependency>, String> {
+    let mut out = Vec::new();
+    let Some(dependencies) = document.member("dependencies") else { return Ok(out) };
+    for i in load::array(load::field(dependencies, "items")?, 4096)? {
+        load::fields(i, &["type", "id", "sha256"])?;
+        let d = ItemDependency {
+            kind: load::text(Some(load::field(i, "type")?))?.to_owned(),
+            id: load::text(Some(load::field(i, "id")?))?.to_owned(),
+            sha256: load::text(Some(load::field(i, "sha256")?))?.to_owned(),
+        };
+        if !valid_item_reference(&d.kind, &d.id) || !valid_item_hash(&d.sha256) {
+            return Err(bad("invalid model item reference"));
+        }
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// The load rule's pick (RFC 0052, "Which item a state gets") among the installed items of its type in assets.items'
+/// order: the step that found it, 1 to 3, with the item (its path its folder); None when none does (step 4).
+pub(crate) fn pick_item(d: &ItemDependency, types: &[crate::files::item_types::ItemType], all: &[crate::files::library::LibraryItem]) -> Option<(u8, crate::files::library::LibraryItem)> {
+    let listed = super::library::asset_items_of(types, all, &d.kind, 0).ok()?.items; // a type not known here: none
+    for step in 1..=3u8 {
+        if let Some(i) = listed.iter().find(|i| match step {
+            1 => i.id == d.id && i.hash == d.sha256,
+            2 => i.hash == d.sha256,
+            _ => i.id == d.id,
+        }) {
+            let mut pick = i.clone();
+            pick.path = Path::new(&i.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            return Some((step, pick));
+        }
+    }
+    None
+}
+
+/// RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
+pub(crate) fn missing_items_of(mut wanted: Vec<ItemDependency>, types: &[crate::files::item_types::ItemType], all: &[crate::files::library::LibraryItem]) -> Vec<ItemDependency> {
+    wanted.sort();
+    wanted.dedup();
+    wanted.retain(|d| !matches!(pick_item(d, types, all), Some((1 | 2, _))));
+    wanted.truncate(4096);
+    wanted
 }
 
 /// A fresh ID: 16 hex digits, at random.
@@ -1647,6 +1694,28 @@ mod tests {
         assert!(past_limit.is_err());
         let duplicates = item_dependencies_json((0..4097).map(|_| item(0)).collect())?;
         assert_eq!(duplicates.matches("\"type\"").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_item_dependencies_refuse_hostile_lists() -> Result<(), String> {
+        let read = |doc: &str| saved_item_dependencies(&json::parse(doc.as_bytes()).ok_or("invalid JSON")?);
+        let h = "a".repeat(64);
+        assert!(read("{}")?.is_empty(), "none before Performance 14 and Sound 9");
+        let one = read(&format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{h}"}}]}}}}"#))?;
+        assert_eq!(one, [ItemDependency { kind: "org.example.model".into(), id: "m".into(), sha256: h.clone() }]);
+        for hostile in [
+            r#"{"dependencies":{}}"#.to_owned(),
+            r#"{"dependencies":{"items":{}}}"#.to_owned(),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{}"}}]}}}}"#, "A".repeat(64)),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"nodot","id":"m","sha256":"{h}"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"","sha256":"{h}"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{h}","path":"../x"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"{}","sha256":"{h}"}}]}}}}"#, "x".repeat(65)),
+            format!(r#"{{"dependencies":{{"items":[{}]}}}}"#, vec![format!(r#"{{"type":"org.example.model","id":"m","sha256":"{h}"}}"#); 4097].join(",")),
+        ] {
+            assert!(read(&hostile).is_err(), "{hostile:.120}");
+        }
         Ok(())
     }
 }

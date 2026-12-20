@@ -16,7 +16,7 @@ use super::super::{
     InputKind, Lane, LaneState, Macro, MacroTarget, OffMode, Part, PartState, Scene, Send, Session, Split, SplitKind, TargetKind, Wire, WireKind, WireMix,
     WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK,
 };
-use super::{bad, check_item_dependencies, lv2_path, validate_tree, LockEntry};
+use super::{bad, check_item_dependencies, lv2_path, missing_items_of, saved_item_dependencies, validate_tree, ItemDependency, LockEntry};
 use crate::json::Value;
 use crate::rpc;
 use oscairn_clap_host::state;
@@ -54,6 +54,8 @@ pub struct PerformanceContents {
 pub struct Imported {
     pub parts: Vec<u32>,
     pub notes: Vec<String>,
+    /// As `Installed::missing_items` (RFC 0052).
+    pub missing_items: Vec<ItemDependency>,
 }
 
 fn next_free(name: &str, taken: impl Fn(&str) -> bool) -> String {
@@ -164,6 +166,8 @@ impl Session {
             return Err(bad("unsupported format version"));
         }
         check_item_dependencies(d)?;
+        // shortcut: the whole document's model items, even for chosen parts; narrow to their nodes' if a partial import reports too much.
+        let wanted = saved_item_dependencies(d)?;
         fields(field(d, "info")?, &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"])?;
 
         let part_list = array(field(d, "parts")?, 256)?;
@@ -353,7 +357,9 @@ impl Session {
         self.staged = true;
         self.commit()?;
         notes.shrink_to_fit();
-        Ok(Imported { parts: result_parts, notes })
+        let lib = self.library()?;
+        let missing_items = missing_items_of(wanted, &lib.types, lib.all_items());
+        Ok(Imported { parts: result_parts, notes, missing_items })
     }
 
     /// C++ standIn keeps an installed build's hint, but only the bundle name for an unavailable path.
