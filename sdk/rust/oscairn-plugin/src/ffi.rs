@@ -364,8 +364,12 @@ unsafe fn channel(b: &clap_audio_buffer, c: usize) -> Option<*mut f32> {
     (!p.is_null()).then_some(p)
 }
 
+// Test-only scan work units: one per four-sample chunk, or one for a final remainder.
 #[cfg(test)]
 static PREFILL_SCAN_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+static PREFILL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Before the first run: whether every input sample is zero; then each input port copied into the output port of the
 /// same index, and every output channel without an input zeroed.
@@ -381,13 +385,24 @@ unsafe fn prefill(inputs: &[clap_audio_buffer], outputs: &[clap_audio_buffer], f
         for c in 0..b.channel_count as usize {
             // SAFETY: the caller's.
             if let Some(p) = unsafe { channel(b, c) } {
-                // Fold within a channel so a silent channel vectorizes; skip later channels once one sounds.
                 if silent {
-                    #[cfg(test)]
-                    PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
-                    // SAFETY: the caller's: a channel of `frames` samples.
-                    let sound = unsafe { std::slice::from_raw_parts(p, frames) }.iter().fold(false, |any, &x| any | (x != 0.0));
-                    silent = !sound;
+                    // SAFETY: the caller's channel; f32 and u32 have the same size and alignment.
+                    let bits = unsafe { std::slice::from_raw_parts(p.cast::<u32>(), frames) };
+                    let mut raw_any = 0u32;
+                    let mut chunks = bits.chunks_exact(4);
+                    for chunk in &mut chunks {
+                        #[cfg(test)]
+                        PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
+                        raw_any |= chunk.iter().fold(0u32, |any, &x| any | x);
+                    }
+                    let remainder = chunks.remainder();
+                    if !remainder.is_empty() {
+                        #[cfg(test)]
+                        PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
+                        raw_any |= remainder.iter().fold(0u32, |any, &x| any | x);
+                    }
+                    // IEEE 754 binary32: masking the sign bit makes exactly +0 and -0 silent, including NaNs as sound.
+                    silent = raw_any & 0x7fff_ffff == 0;
                 }
             }
         }
@@ -1093,6 +1108,7 @@ mod tests {
 
     #[test]
     fn prefill_skips_a_zero_frame_block() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
         let mut sample = 1.0f32;
         let mut channels = [&mut sample as *mut f32];
         let input = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
@@ -1104,5 +1120,17 @@ mod tests {
         // SAFETY: `sample` is live for one frame; there are no output buffers.
         assert!(!unsafe { prefill(inputs, &[], 1) });
         assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 1, "a real sample is scanned");
+    }
+    #[test]
+    fn prefill_scans_128_frame_silence_in_chunks() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
+        let mut samples = [0.0f32; 128];
+        let mut channels = [samples.as_mut_ptr()];
+        let input = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        // SAFETY: `samples` is live for 128 frames; there are no output buffers.
+        assert!(unsafe { prefill(inputs, &[], 128) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 32, "a silent 128-frame block must use 32 chunk work units");
     }
 }
