@@ -658,7 +658,7 @@ namespace oscairn
                 {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},{"assets.items",Library},
                 {"record.start",Library},{"record.stop",Library},{"record.retro",Library},{"record.get",Library},{"record.takes",Library},{"record.delete",Library},
                 {"record.rename",Library},{"record.play",Library},{"record.storage",Library},{"record.export",Library},{"record.exportJob",Library},{"record.exportCancel",Library},{"record",Library},
-                {"packages.list",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
+                {"packages.list",System},{"packages.findItem",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
                 {"packages.removeRepository",System},{"packages.enableRepository",System},{"packages.setDeviceRepositories",System},
                 {"trust.list",System},{"trust.set",System},{"trust.remove",System},{"keys.list",System},{"keys.make",System},
                 {"plugins.list",System},{"plugins.remove",System},{"plugins.addBuild",System},{"plugins.keep",System},{"plugins.removeUnused",System},
@@ -1465,6 +1465,17 @@ namespace oscairn
             // A revocation list's withdrawal (RFC 0031): null when there is none.
             auto withdrawn=[](const Control::Withdrawal& w){return w.reason.empty()?std::string("null"):"{\"repository\":"+quote(w.repository)+",\"reason\":"+quote(w.reason)+",\"date\":"+quote(w.date)+'}';};
             // Package repositories (RFC 0031): jobs off the control thread, asked about by number.
+            if(method=="packages.findItem") {
+                fields(p,{"type","sha256","id"});
+                const auto type=std::string(string(member(p,"type"))),sha256=std::string(string(member(p,"sha256")));
+                const auto id=member(p,"id")?std::string(string(member(p,"id"))):std::string();
+                try{
+                    std::vector<std::string> matches;
+                    for(const auto& x:c.findItem(type,sha256,id))matches.push_back("{\"repository\":"+quote(x.repository)+",\"package\":"+quote(x.package)+",\"release\":"+quote(x.release)+",\"part\":"+quote(x.part)+",\"id\":"+quote(x.id)+",\"sha256\":"+quote(x.sha256)+",\"exact\":"+(x.exact?"true":"false")+'}');
+                    return "{\"matches\":"+join(matches)+'}';
+                }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
+                catch(const std::exception& e){throw Failure{-32005,e.what()};}
+            }
             if(method=="packages.list" || method=="packages.install") {
                 const bool install=method=="packages.install";
                 if(install)fields(p,{"source","id","version","acceptUnsignedCode","replace","optional","grant"});else fields(p,{"source"});

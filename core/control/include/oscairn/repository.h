@@ -64,7 +64,8 @@ namespace oscairn::repository
         // kind, role, ID, version, items (a library's), size and installed.
         uint64_t manifestSize = 0, signatureSize = 0;
         std::string signatureSha256;
-        struct Part { std::string kind, role, id, version; uint64_t items = 0, size = 0, installed = 0; };
+        struct TypedItem { std::string type, id, sha256; };
+        struct Part { std::string kind, role, id, version; uint64_t items = 0, size = 0, installed = 0; std::vector<TypedItem> typed; };
         std::vector<Part> parts;
     };
     // A piece of a release (RFC 0031, "Pieces: the format"): a blob by its SHA-256 and size, the

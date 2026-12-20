@@ -244,7 +244,8 @@ set(control_items_fixtures
     --fixture empty=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/empty.olib
     --fixture one=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib
     --fixture two=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib
-    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib)
+    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib
+    --fixture catalog=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/catalog-repo)
 file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
 list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
 list(APPEND control_replay_transcripts ${control_posix_transcripts})

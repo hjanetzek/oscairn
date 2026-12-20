@@ -687,6 +687,9 @@ namespace oscairn
         // reason: a failed code refusal's "unknown-source" or "permissions", empty otherwise.
         struct PackageJob { uint64_t id = 0; std::string state, error, reason, repository, name, rootKey; uint64_t serial = 0; std::vector<RepositoryPackage> packages; std::string package, version; Installed installed; std::string claimedName; };
         virtual uint64_t listRepository(const std::string& source) = 0;
+        // RFC 0052's catalog lookup: exact hash matches first, then optional same-ID inexact matches.
+        struct FoundItem { std::string repository, package, release, part, id, sha256; bool exact = false; };
+        virtual std::vector<FoundItem> findItem(const std::string& type, const std::string& sha256, const std::string& id = {}) = 0;
         // optional (RFC 0050): the optional parts of a format 4 package to install, by ID; when not
         // given, the choice remembered from its last install (a part new since then left out), or
         // every one for a first install.

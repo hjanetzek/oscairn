@@ -505,7 +505,11 @@ namespace
                 o += "\n version " + detail::quote(v.version) + detail::quote(v.channel) + detail::quote(v.yanked) + detail::quote(v.needs) + " " + v.manifestSha256 + " " + v.piecesSha256 + " " + std::to_string(v.piecesSize) + " " +
                      (v.code ? "code" : "data") + " " + list(v.platforms) + " " + std::to_string(v.size) + " " + std::to_string(v.installed) + " " + types + " " + deps + " " + list(v.exports) + " " + std::to_string(v.manifestSize) + " " +
                      std::to_string(v.signatureSize) + " " + v.signatureSha256;
-                for(const auto& t : v.parts) o += "\n  part " + detail::quote(t.kind) + detail::quote(t.role) + detail::quote(t.id) + detail::quote(t.version) + " " + std::to_string(t.items) + " " + std::to_string(t.size) + " " + std::to_string(t.installed);
+                for(const auto& t : v.parts)
+                {
+                    o += "\n  part " + detail::quote(t.kind) + detail::quote(t.role) + detail::quote(t.id) + detail::quote(t.version) + " " + std::to_string(t.items) + " " + std::to_string(t.size) + " " + std::to_string(t.installed);
+                    for(const auto& i : t.typed) o += "\n    typed " + detail::quote(i.type) + detail::quote(i.id) + detail::quote(i.sha256);
+                }
             }
         }
         replaceAll(o, platform(), "$PLATFORM");
@@ -655,7 +659,7 @@ namespace
         replaceAll(s, R"("version":1,"repository":"org.example.repo","serial":7,"packages":[)", R"("version":2,"repository":"org.example.repo","serial":7,"packages":[)");
         replaceAll(s, R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"pieces":{"sha256":"2222222222222222222222222222222222222222222222222222222222222222","size":300},)",
                    R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":900},"signature":{"sha256":"6666666666666666666666666666666666666666666666666666666666666666","size":200},)"
-                   R"("parts":[{"kind":"plugin","role":"main","id":"org.example.synth","version":"1.2.0","size":10,"installed":20},{"kind":"library","role":"sounds","id":"org.example.sounds","version":"2","items":40,"size":30,"installed":50}],)");
+                   R"("parts":[{"kind":"plugin","role":"main","id":"org.example.synth","version":"1.2.0","size":10,"installed":20},{"kind":"library","role":"sounds","id":"org.example.sounds","version":"2","items":40,"size":30,"installed":50,"typed":[{"type":"org.example.model","id":"same-id","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],)");
         replaceAll(s, R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"},"pieces":{"sha256":"4444444444444444444444444444444444444444444444444444444444444444","size":10},)",
                    R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333","size":1},"signature":{"sha256":"7777777777777777777777777777777777777777777777777777777777777777","size":1},)");
         replaceAll(s, R"("cache":true})", R"("cache":false})");
@@ -2169,6 +2173,9 @@ namespace
             for(auto& [most, g] : gz) out.push_back({"gunzip", most, std::move(g)});
             all("repository", "", "repository", repositorySeed());
             out.push_back({"repository", "", repositorySeed2()});
+            auto typedBad = repositorySeed2();
+            replaceAll(typedBad, R"("sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")", R"("sha256":"x")");
+            out.push_back({"repository", "", typedBad});
             // One change each from the seed, by a text replaced.
             const std::vector<std::pair<std::string, std::string>> changes{
                 {R"("cache":true)", R"("cache":false)"},

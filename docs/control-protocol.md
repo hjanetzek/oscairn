@@ -1775,6 +1775,12 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `{name}` (letters, digits, `.`, `-` and `_`, at most 64, not starting with `.`) and
   returns the new key's `{name,id,key}`; its private key is written to `Keys/<name>.key`,
   readable only by the user. A name already used is refused.
+- `packages.findItem` takes `{type,sha256}` and optional `id`, with the `system` permission, and
+  returns `{matches}`: at most 16 entries from the enabled repositories' signed indexes, each
+  `{repository,package,release,part,id,sha256,exact}`. `repository` is the address used by
+  `packages.install`. Exact hash matches come first, then, when `id` is given, same-ID entries with
+  another hash (`exact: false`); newest stable, non-yanked releases come first in each group. The
+  index builder computes each library part's `typed` entries from the item documents and files.
 - `packages.list` takes `{source}` and `packages.install` takes `{source,id}` and optional
   `version`, `acceptUnsignedCode` and `replace`; each returns `{job}` at once and goes on in the engine,
   off its control thread ([RFC 0031](rfcs/0031-package-repository-and-distribution.md)).

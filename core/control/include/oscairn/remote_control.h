@@ -108,6 +108,7 @@ namespace oscairn
         void setTrustedKey(const TrustedKey& key) override;
         void removeTrustedKey(const std::string& id) override;
         uint64_t listRepository(const std::string& source) override;
+        std::vector<FoundItem> findItem(const std::string& type, const std::string& sha256, const std::string& id = {}) override;
         uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
         uint64_t addPackagePart(const std::string& id, const std::string& part) override;
         void removePackagePart(const std::string& id, const std::string& part) override;

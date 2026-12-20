@@ -773,6 +773,13 @@ namespace oscairn
     uint64_t RemoteControl::listRepository(const std::string& source) {
         auto d=impl_->call("packages.list","{\"source\":"+quote(source)+'}');return uint64_t(integer(field(field(d.get(),"result"),"job")));
     }
+
+    std::vector<Control::FoundItem> RemoteControl::findItem(const std::string& type,const std::string& sha256,const std::string& id) {
+        auto d=impl_->call("packages.findItem","{\"type\":"+quote(type)+",\"sha256\":"+quote(sha256)+(id.empty()?std::string():",\"id\":"+quote(id))+'}');
+        std::vector<FoundItem> out;
+        for(auto x:array(field(field(d.get(),"result"),"matches")))out.push_back({string(field(x,"repository")),string(field(x,"package")),string(field(x,"release")),string(field(x,"part")),string(field(x,"id")),string(field(x,"sha256")),boolean(field(x,"exact"))});
+        return out;
+    }
     uint64_t RemoteControl::installFromRepository(const std::string& source,const std::string& id,const std::string& version,bool acceptUnsignedCode,bool replace,const std::optional<std::vector<std::string>>& optional) {
         auto d=impl_->call("packages.install","{\"source\":"+quote(source)+",\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+",\"acceptUnsignedCode\":"+(acceptUnsignedCode?"true":"false")+
                                               ",\"replace\":"+(replace?"true":"false")+(optional?",\"optional\":"+quoted(*optional):std::string())+'}');

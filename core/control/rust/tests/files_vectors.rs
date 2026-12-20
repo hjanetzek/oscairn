@@ -480,6 +480,9 @@ fn repository_index_dump(x: &Index) -> String {
             );
             for t in &v.parts {
                 o += &format!("\n  part {}{}{}{} {} {} {}", quote(&t.kind), quote(&t.role), quote(&t.id), quote(&t.version), t.items, t.size, t.installed);
+                for i in &t.typed {
+                    o += &format!("\n    typed {}{}{}", quote(&i.r#type), quote(&i.id), quote(&i.sha256));
+                }
             }
         }
     }

@@ -485,8 +485,23 @@ namespace oscairn::repository
                     if(!hex(version.manifestSha256, 64) || !hex(version.signatureSha256, 64) || version.manifestSize > (16u << 20) || version.signatureSize > 4096)
                         bad("a version's files are named wrongly: " + package.id + " " + version.version);
                     each(detail::member(v, "parts"), [&](V q) {
-                        version.parts.push_back({text(detail::member(q, "kind"), "parts.kind"), text(detail::member(q, "role"), "parts.role"), text(detail::member(q, "id"), "parts.id"), text(detail::member(q, "version"), "parts.version"),
-                                                 detail::member(q, "items") ? number(detail::member(q, "items"), "parts.items") : 0, number(detail::member(q, "size"), "parts.size"), number(detail::member(q, "installed"), "parts.installed")});
+                        Version::Part part{text(detail::member(q, "kind"), "parts.kind"), text(detail::member(q, "role"), "parts.role"), text(detail::member(q, "id"), "parts.id"), text(detail::member(q, "version"), "parts.version"),
+                                           detail::member(q, "items") ? number(detail::member(q, "items"), "parts.items") : 0, number(detail::member(q, "size"), "parts.size"), number(detail::member(q, "installed"), "parts.installed")};
+                        if(const V typed = detail::member(q, "typed"))
+                        {
+                            if(typed->type != json_type_array) bad("`parts.typed` is not an array");
+                            size_t count = 0;
+                            for(auto* e = static_cast<const json_array_s*>(typed->payload)->start; e; e = e->next)
+                            {
+                                if(++count > 4096) bad("a library part has more than 4096 typed items");
+                                if(e->value->type != json_type_object) bad("a typed item is not {type,id,sha256} with a plain ID and SHA-256");
+                                Version::TypedItem item{text(detail::member(e->value, "type"), "parts.typed.type"), text(detail::member(e->value, "id"), "parts.typed.id"), text(detail::member(e->value, "sha256"), "parts.typed.sha256")};
+                                const auto clean = [](const std::string& s, size_t max) { return !s.empty() && s.size() <= max && std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7f; }); };
+                                if(!clean(item.type, 128) || !clean(item.id, 64) || !plainId(item.id) || !hex(item.sha256, 64)) bad("a typed item is not {type,id,sha256} with a plain ID and SHA-256");
+                                part.typed.push_back(std::move(item));
+                            }
+                        }
+                        version.parts.push_back(std::move(part));
                     });
                 }
                 else
