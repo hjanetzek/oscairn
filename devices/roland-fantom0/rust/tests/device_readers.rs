@@ -168,8 +168,21 @@ fn panel_lamps_resolution_is_equal() {
         vec![unknown.clone()],
         // A lamp by number is sent as it is; a control by name needs the map's lamp.
         vec![LampSet { control: "whatever".into(), number: Some(82), on: true, ..Default::default() }],
+        // A number sends even with no control name.
+        vec![LampSet { control: String::new(), number: Some(83), on: true, ..Default::default() }],
         // A color on a control with no colored lamps is unknown.
         vec![LampSet { control: "button:1".into(), color: Some([1, 2, 3]), ..Default::default() }],
+        // Level with on: the level is the lamp's own, on/off is not consulted; a zero level with on
+        // set is still 0, not the on/off 150.
+        vec![LampSet { control: "button:1".into(), on: true, level: Some(61), ..Default::default() }],
+        vec![LampSet { control: "button:1".into(), on: false, level: Some(62), ..Default::default() }],
+        vec![LampSet { control: "button:1".into(), on: true, level: Some(0), ..Default::default() }],
+        // The level's extremes are sent unchanged.
+        vec![LampSet { control: "button:2".into(), level: Some(255), ..Default::default() }],
+        // A color on a control with only red and green lamps sends those two (button:101: red 74,
+        // green 66); a control with colored lamps and no plain lamp (tempo: red 2, green 1) likewise.
+        vec![LampSet { control: "button:101".into(), color: Some([7, 8, 9]), ..Default::default() }],
+        vec![LampSet { control: "tempo".into(), color: Some([4, 5, 6]), ..Default::default() }],
         // Empty set: nothing sent, none unknown.
         vec![],
     ];
@@ -182,7 +195,7 @@ fn panel_lamps_resolution_is_equal() {
     // to keep the C++ from refusing. A refused call throws in the C++ and is not a resolution difference.
     let map = PanelMap::parse(&std::fs::read_to_string(map_path()).expect("the shipped map")).expect("the map parses");
     let mut hostile: Vec<Vec<LampSet>> = Vec::new();
-    let names = ["button:1", "pad:1", "pad:9", "nope", "", "BUTTON:1", "pad:1x", "pad:-1", "pad:01", "encoder:1"];
+    let names = ["button:1", "button:101", "pad:1", "pad:9", "tempo", "nope", "", "BUTTON:1", "pad:1x", "pad:-1", "pad:01", "encoder:1"];
     let mut seed = 0x1234_5678u64;
     let mut next = move || {
         seed ^= seed << 13;
@@ -196,11 +209,16 @@ fn panel_lamps_resolution_is_equal() {
         let mut set = Vec::new();
         for _ in 0..count {
             let mut l = lamp(names[(next() as usize) % names.len()]);
-            match next() % 5 {
+            match next() % 6 {
                 0 => l.number = Some((next() % 1100) as u16), // past the 1024 array end
                 1 => l.level = Some((next() % 300) as u8),    // past 255 (wraps, as the C++ cast does)
                 2 => l.color = Some([next() as u8, next() as u8, next() as u8]),
                 3 => l.on = next() % 2 == 0,
+                4 => {
+                    // A level with on set: the level wins.
+                    l.on = next() % 2 == 0;
+                    l.level = Some((next() % 300) as u8);
+                }
                 _ => {}
             }
             set.push(l);

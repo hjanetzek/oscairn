@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The engine shell's pure audio, MIDI and FIFO utilities (hosts/audio/{BufferSizes,ChannelMap,Fifo,MidiBlock,MidiStream,RawMidi}.h),
+# ported from C++ in #23 stage 7. A crate of its own, next to the code, with no dependencies: built offline.
+[package]
+name = "oscairn-audio-host"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

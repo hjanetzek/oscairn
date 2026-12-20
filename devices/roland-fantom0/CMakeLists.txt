@@ -98,6 +98,15 @@ add_test(NAME devices-input-keys-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUT
     --target-dir "${CMAKE_CURRENT_BINARY_DIR}/input-keys-rust-target" WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
 set_tests_properties(devices-input-keys-rust PROPERTIES TIMEOUT 300)
 
+# The panel reader and holder's Rust port (issue #23): the same messages, map changes, malformed
+# streams, socket lifecycle and holder seam through both, every event, log line and count compared
+# (tests/panel_reader_oracle.cpp, which the tests build themselves; the holder's device is a test
+# seam, nothing touches a real device).
+add_test(NAME devices-panel-reader-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_AUTO_INSTALL=0 ${SAMPLEPACK_CARGO} test --offline
+    --test panel_reader --test panel_holder --target-dir "${CMAKE_CURRENT_BINARY_DIR}/panel-reader-rust-target"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/rust)
+set_tests_properties(devices-panel-reader-rust PROPERTIES TIMEOUT 300)
+
 if(OSCAIRN_ROLAND_FANTOM0)
     # The engine's panel and keys (hosts/audio's DeviceReaders.h).
     add_library(oscairn_roland_fantom0 STATIC src/DeviceReaders.cpp src/BmcLink.cpp)

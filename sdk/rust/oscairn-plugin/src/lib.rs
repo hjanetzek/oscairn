@@ -179,7 +179,7 @@ impl Param {
     pub fn parse(&self, text: &str) -> Option<f64> {
         let text = text.trim();
         if let Some(i) = self.labels.iter().position(|l| l.eq_ignore_ascii_case(text)) {
-            return Some(self.min + i as f64);
+            return Some(self.clamp(self.min + i as f64));
         }
         let number = text.strip_suffix(self.unit).unwrap_or(text).trim();
         number.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| self.clamp(v))
@@ -491,6 +491,15 @@ impl Host {
             }
         }
     }
+    /// Asks for a full restart (deactivate and activate again), for example after latency changed while active.
+    pub fn request_restart(&self) {
+        // SAFETY: the host's table; request_restart is thread-safe (CLAP).
+        unsafe {
+            if let Some(f) = (*self.0).request_restart {
+                f(self.0)
+            }
+        }
+    }
     /// Asks for [`Plugin::on_main_thread`] on the main thread.
     pub fn request_callback(&self) {
         // SAFETY: as request_process.
@@ -498,6 +507,24 @@ impl Host {
             if let Some(f) = (*self.0).request_callback {
                 f(self.0)
             }
+        }
+    }
+    /// [main-thread, being-activated] Tells the host that [`Plugin::latency`] changed. While already active, call
+    /// [`Host::request_restart`] instead.
+    pub fn latency_changed(&self) {
+        let changed =
+            self.extension::<clap_sys::ext::latency::clap_host_latency>(clap_sys::ext::latency::CLAP_EXT_LATENCY.to_bytes_with_nul()).and_then(|e| e.changed);
+        if let Some(f) = changed {
+            // SAFETY: the host's table, during activation on the main thread (CLAP's rule).
+            unsafe { f(self.0) }
+        }
+    }
+    /// [audio-thread] Tells the host that [`Plugin::tail`] changed.
+    pub fn tail_changed(&self) {
+        let changed = self.extension::<clap_sys::ext::tail::clap_host_tail>(clap_sys::ext::tail::CLAP_EXT_TAIL.to_bytes_with_nul()).and_then(|e| e.changed);
+        if let Some(f) = changed {
+            // SAFETY: the host's table, on the audio thread (CLAP's rule).
+            unsafe { f(self.0) }
         }
     }
     /// [main-thread] Tells the host to read the parameters again (`clap_sys::ext::params::CLAP_PARAM_RESCAN_*`):
@@ -579,12 +606,21 @@ impl Asset {
 
 /// What activating allocates (`oscairn.memory`, RFC 0025): bytes once per instance, per context, and of assets.
 pub type Memory = sys::oscairn_memory;
+/// An effect context's shared and per-context resource report (`oscairn.effect-contexts`).
+pub type EffectResources = sys::oscairn_effect_resources;
 /// A sound context's voice settings from the host (`oscairn.voice-budget`'s set_limits).
 pub type VoiceContext = sys::oscairn_voice_budget_context;
 /// A sounding note, for the voice budget's `notes` report.
 pub type VoiceNote = sys::oscairn_voice_budget_note;
 /// A context's least important voices, for the voice budget's draft-2 `importance` report (RFC 0046).
 pub type VoiceImportance = sys::oscairn_voice_budget_importance;
+
+/// Whether the host is rendering in real time or offline (`clap.render`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    Realtime,
+    Offline,
+}
 
 /// A CLAP plugin. Every method has a default but [`Plugin::new`] and [`Plugin::render`].
 ///
@@ -606,6 +642,10 @@ pub trait Plugin: Sized + Send + 'static {
 
     /// Offer `oscairn.memory` ([`Plugin::memory`]).
     const DECLARES_MEMORY: bool = false;
+    /// Offer `oscairn.effect-contexts` ([`Plugin::create_effect_context`] and [`Plugin::effect_resources`]).
+    const EFFECT_CONTEXTS: bool = false;
+    /// Offer `clap.render` ([`Plugin::has_hard_realtime_requirement`] and [`Plugin::set_render_mode`]).
+    const RENDER_MODE: bool = false;
     /// Offer `oscairn.asset-dependencies` ([`Plugin::assets`]).
     const LISTS_ASSETS: bool = false;
     /// Offer `oscairn.voice-budget` draft 1: [`Plugin::set_voice_limits`], [`Plugin::active_voices`] and
@@ -681,6 +721,12 @@ pub trait Plugin: Sized + Send + 'static {
     fn param_default(&self, _id: u32) -> Option<f64> {
         None
     }
+    /// [main-thread] Whether parameter `id` is hidden (`CLAP_PARAM_IS_HIDDEN`) when it differs from the table's
+    /// `.hidden()` flag: `Some(true)` hides it, `Some(false)` shows it, `None` keeps the table's flag. Call
+    /// [`Host::rescan_params`] with CLAP_PARAM_RESCAN_INFO when it changes.
+    fn param_hidden(&self, _id: u32) -> Option<bool> {
+        None
+    }
     /// [main-thread] A value's text; the default is [`Param::text`]. Return Err(()) to refuse the value.
     fn value_to_text(id: u32, value: f64) -> Result<String, ()> {
         Self::PARAMS.iter().find(|p| p.id == id).map(|p| p.text(value)).ok_or(())
@@ -688,6 +734,37 @@ pub trait Plugin: Sized + Send + 'static {
     /// [main-thread] Parameter `id`'s value from `text`; the default is [`Param::parse`]. Return Err(()) to refuse.
     fn text_to_value(id: u32, text: &str) -> Result<f64, ()> {
         Self::PARAMS.iter().find(|p| p.id == id).and_then(|p| p.parse(text)).ok_or(())
+    }
+
+    /// [main-thread, being-activated or active] Latency in samples (`clap.latency`); 0 when none.
+    fn latency(&self) -> u32 {
+        0
+    }
+    /// [main-thread or audio-thread] Tail length in samples (`clap.tail`); 0 when none, `>= i32::MAX as u32` for
+    /// infinite. Must not allocate or lock.
+    fn tail(&self) -> u32 {
+        0
+    }
+    /// [main-thread] Whether the plugin requires real-time processing (`clap.render`, when [`Plugin::RENDER_MODE`] is
+    /// set).
+    fn has_hard_realtime_requirement(&self) -> bool {
+        false
+    }
+    /// [main-thread] Applies a rendering mode (`clap.render`, when [`Plugin::RENDER_MODE`] is set). Return false if
+    /// the mode cannot be applied.
+    fn set_render_mode(&mut self, _mode: RenderMode) -> bool {
+        true
+    }
+    /// [main-thread] Creates a sibling effect context sharing this instance's engine state (for example via `Arc`),
+    /// with its own `host`, parameters and lifecycle (`oscairn.effect-contexts`, when [`Plugin::EFFECT_CONTEXTS`] is
+    /// set). Return None when capacity is exhausted or unsupported.
+    fn create_effect_context(&self, _host: Host) -> Option<Self> {
+        None
+    }
+    /// [main-thread] Shared and per-context memory usage, context capacity and prepared count (including this
+    /// instance), and whether the tail is still active (`oscairn.effect-contexts`).
+    fn effect_resources(&self) -> Option<EffectResources> {
+        None
     }
 
     /// [main-thread] What activating at this rate and block size would allocate for the current state, without
