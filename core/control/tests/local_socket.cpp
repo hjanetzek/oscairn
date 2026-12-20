@@ -452,8 +452,8 @@ namespace
             {
                 try
                 {
-                    // 45 cheap requests a round: even at 30 rounds a second, a slow runner's, they overrun 500 a second well inside appFlood
-                    for(int i = 0; i < 50; ++i, ++sent)
+                    // 125 cheap requests a round: even at ~5 rounds a second (under TSan), they overrun 500 a second well inside appFlood
+                    for(int i = 0; i < 130; ++i, ++sent)
                     {
                         if(i < 5) { saving.insert(flood.send("library.save", "{\"name\":\"flood " + std::to_string(sent) + "\",\"new\":true}")); ++saves; }
                         else flood.send("session.status");
