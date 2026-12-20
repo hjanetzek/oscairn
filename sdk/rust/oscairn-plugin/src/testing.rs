@@ -243,8 +243,8 @@ impl Harness {
         self.asked.rescan.swap(0, Relaxed)
     }
 
-    /// Parameter `id`'s default as the plugin reports it now (CLAP param info), or None for an unknown id.
-    pub fn param_default(&self, id: u32) -> Option<f64> {
+    /// Parameter `id`'s info as the plugin reports it now (CLAP param info), or None for an unknown id.
+    pub fn param_info(&self, id: u32) -> Option<clap_param_info> {
         // SAFETY: the params extension's table type.
         let params = unsafe { self.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()) }?;
         let (count, get_info) = (params.count?, params.get_info?);
@@ -252,9 +252,19 @@ impl Harness {
         unsafe {
             (0..count(self.plugin)).find_map(|i| {
                 let mut info: clap_param_info = std::mem::zeroed();
-                (get_info(self.plugin, i, &mut info) && info.id == id).then_some(info.default_value)
+                (get_info(self.plugin, i, &mut info) && info.id == id).then_some(info)
             })
         }
+    }
+
+    /// Parameter `id`'s default as the plugin reports it now (CLAP param info), or None for an unknown id.
+    pub fn param_default(&self, id: u32) -> Option<f64> {
+        self.param_info(id).map(|info| info.default_value)
+    }
+
+    /// Parameter `id`'s flags as the plugin reports them now (CLAP param info), or None for an unknown id.
+    pub fn param_flags(&self, id: u32) -> Option<u32> {
+        self.param_info(id).map(|info| info.flags)
     }
 
     pub fn plugin(&self) -> &clap_plugin {

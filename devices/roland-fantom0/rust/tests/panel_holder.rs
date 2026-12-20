@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// The panel holder's Rust port (panel_reader.cpp's holdPanel) against the C++: the same seam
+// device, second-holder refusal, two readers, a broadcast, detach and stop through both, every
+// event field, log line and count compared. The C++ side is tests/panel_reader_oracle.cpp's
+// `holder` mode, built here once with the system C++ compiler; the device is a test seam (a
+// nonblocking socket of messages and a doorbell), never a real panel.
+//
+// Its own test binary: holdPanel installs process-wide signal handlers, so it must not share a
+// process with the reader tests' threads.
+
+use oscairn_fantom_link::{Action, InputKind, Kind, PanelDevice, PanelEvent, PanelMap, PanelReader, StreamStats};
+use std::io::{Read, Write};
+use std::os::unix::io::IntoRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = manifest.join("../tests/panel_reader_oracle.cpp");
+    let reader = manifest.join("../src/panel_reader.cpp");
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| manifest.join("target"), PathBuf::from);
+    std::fs::create_dir_all(&target).expect("the target directory");
+    let out = target.join("panel-reader-oracle");
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+    let mut build = Command::new(cxx);
+    build.args(["-std=c++20", "-O0", "-pthread"]);
+    for include in [
+        "../include",
+        "../../../core/control/include",
+        "../../../core/engine/include",
+        "../../../core/plugin-host/include",
+        "../../../core/clap-host/third_party/clap/include",
+        "../../../core/clap-ext/include",
+        "../../../core/control/src",
+    ] {
+        build.arg("-I").arg(manifest.join(include));
+    }
+    build.arg("-isystem").arg(manifest.join("../../../core/control/third_party"));
+    let built = build.arg(&source).arg(&reader).arg("-o").arg(&out).output().expect("runs the C++ compiler");
+    assert!(built.status.success(), "the oracle does not build:\n{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+    out
+});
+
+fn map_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../panels/fantom-07.json")
+}
+
+fn shipped_map() -> PanelMap {
+    let text = std::fs::read_to_string(map_path()).expect("reads the shipped map");
+    PanelMap::parse(&text).expect("parses the shipped map")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn kind_int(k: Kind) -> i32 {
+    match k {
+        Kind::Unknown => 0,
+        Kind::Encoder => 1,
+        Kind::Analog => 2,
+        Kind::SwitchOn => 3,
+        Kind::SwitchOff => 4,
+    }
+}
+
+fn input_int(k: InputKind) -> i32 {
+    match k {
+        InputKind::Absolute => 0,
+        InputKind::Relative => 1,
+        InputKind::Switch => 2,
+    }
+}
+
+fn action_int(a: Action) -> i32 {
+    match a {
+        Action::Move => 0,
+        Action::Confirm => 1,
+        Action::Cancel => 2,
+        Action::Step => 3,
+    }
+}
+
+fn event_line(e: &PanelEvent) -> String {
+    let (flag, action, pane, steps) = match &e.navigation {
+        Some(n) => (1, action_int(n.action), n.pane, n.steps),
+        None => (0, 0, 0, 0),
+    };
+    format!(
+        "event {:02x}{:02x}{:02x}{:02x} {} {} {} {} {:016x} {} {} {} {} {} {}\n",
+        e.raw[0],
+        e.raw[1],
+        e.raw[2],
+        e.raw[3],
+        kind_int(e.kind),
+        e.id,
+        e.value,
+        input_int(e.input.kind),
+        e.input.value.to_bits(),
+        i32::from(e.chatter),
+        flag,
+        action,
+        pane,
+        steps,
+        hex(e.control.as_bytes())
+    )
+}
+
+fn prefixed(tag: &str, events: &[PanelEvent], logs: &[String], stats: StreamStats) -> String {
+    let mut out = String::new();
+    for e in events {
+        out.push_str(&format!("{tag} {}", event_line(e)));
+    }
+    for line in logs {
+        out.push_str(&format!("{tag} log {line}\n"));
+    }
+    out.push_str(&format!("{tag} counts {} {} {}\n", stats.messages, stats.skipped, stats.unknown));
+    out
+}
+
+fn run_oracle(socket: &str, device: &str) -> String {
+    let out = Command::new(&*ORACLE).arg("holder").arg(map_path()).arg(socket).arg(device).output().expect("runs the oracle");
+    assert!(out.status.success(), "the oracle fails: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).expect("the oracle's output is UTF-8")
+}
+
+fn analog(id: i32, value: i32) -> [u8; 4] {
+    [0x80 | 4, (id & 0x7F) as u8, (((value >> 7) << 2) | (id >> 7)) as u8, (value & 0x7F) as u8]
+}
+
+fn count_log(logs: &[String], needle: &str) -> usize {
+    logs.iter().filter(|l| l.contains(needle)).count()
+}
+
+fn wait_log(logs: &Arc<Mutex<Vec<String>>>, pred: impl Fn(&[String]) -> bool) -> bool {
+    for _ in 0..5000 {
+        {
+            let guard = logs.lock().unwrap();
+            if pred(&guard) {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+fn wait_events(events: &Arc<Mutex<Vec<PanelEvent>>>, n: usize) -> bool {
+    for _ in 0..5000 {
+        if events.lock().unwrap().len() >= n {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+fn compare(rust: &str, cpp: &str) {
+    if rust == cpp {
+        return;
+    }
+    let rust_lines: Vec<&str> = rust.lines().collect();
+    let cpp_lines: Vec<&str> = cpp.lines().collect();
+    for (i, (r, c)) in rust_lines.iter().zip(cpp_lines.iter()).enumerate() {
+        if r != c {
+            panic!("holder: line {} differs\nrust: {r}\ncpp:  {c}", i + 1);
+        }
+    }
+    panic!(
+        "holder: outputs differ in length: rust {} lines, cpp {} lines\nrust tail: {:?}\ncpp tail: {:?}",
+        rust_lines.len(),
+        cpp_lines.len(),
+        rust_lines.last(),
+        cpp_lines.last()
+    );
+}
+
+#[test]
+fn the_panel_holder_holds_the_same_device_as_the_cpp() {
+    let base = format!("oscairn-panel-holder-{}", std::process::id());
+    let socket_path = std::env::temp_dir().join(format!("{base}.sock"));
+    let device_path = std::env::temp_dir().join(format!("{base}.device"));
+    let socket_text = socket_path.to_str().expect("UTF-8 socket path").to_string();
+    let device_text = device_path.to_str().expect("UTF-8 device path").to_string();
+    let _ = std::fs::remove_file(&socket_path);
+    std::fs::write(&device_path, b"").expect("writes the stand-in device file");
+
+    let cpp = run_oracle(&socket_text, &device_text);
+
+    let _ = std::fs::remove_file(&socket_path);
+    let holder_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (data_read, mut data_write) = UnixStream::pair().expect("the data pair");
+    data_read.set_nonblocking(true).expect("a nonblocking device, as the driver's read is");
+    let data_read = Arc::new(data_read);
+    let (bell_read, mut bell_write) = UnixStream::pair().expect("the bell pair");
+
+    let open = {
+        let logs = Arc::clone(&holder_logs);
+        let data = Arc::clone(&data_read);
+        Box::new(move |_: &str, flags: i32| {
+            logs.lock().unwrap().push(format!("seam: open {} {flags}", if flags & 3 == 2 { "read-write" } else { "other" }));
+            data.try_clone().map(|s| s.into_raw_fd()).map_err(|e| e.raw_os_error().unwrap_or(5))
+        })
+    };
+    let wait = {
+        let mut bell = bell_read;
+        Box::new(move |_: i32| loop {
+            let mut c = [0u8; 1];
+            match bell.read(&mut c) {
+                Ok(1) if c[0] == b's' => return Err(5), // EIO: the driver's wait failed
+                Ok(1) => return Ok(0),
+                Ok(_) => return Err(5),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.raw_os_error().unwrap_or(5)),
+            }
+        })
+    };
+    let logs = Arc::clone(&holder_logs);
+    let socket_for_thread = socket_text.clone();
+    let device_for_thread = device_text.clone();
+    let holder = std::thread::spawn(move || {
+        oscairn_fantom_link::hold_panel(
+            &device_for_thread,
+            &socket_for_thread,
+            move |line| logs.lock().unwrap().push(line.to_string()),
+            PanelDevice { open: Some(open), wait: Some(wait), patience: 200 },
+        )
+    });
+    assert!(wait_log(&holder_logs, |l| count_log(l, "holding ") == 1), "the holder holds the device");
+
+    // A second holder on the same socket refuses before opening the device; its probe connection
+    // reaches the first holder, which takes it in and reaps it as a reader gone.
+    let second_open = {
+        let logs = Arc::clone(&holder_logs);
+        let data = Arc::clone(&data_read);
+        Box::new(move |_: &str, _: i32| {
+            logs.lock().unwrap().push("second: open".to_string());
+            data.try_clone().map(|s| s.into_raw_fd()).map_err(|e| e.raw_os_error().unwrap_or(5))
+        })
+    };
+    let second_logs = Arc::clone(&holder_logs);
+    let second = oscairn_fantom_link::hold_panel(
+        &device_text,
+        &socket_text,
+        move |line| second_logs.lock().unwrap().push(line.to_string()),
+        PanelDevice { open: Some(second_open), wait: Some(Box::new(|_| Ok(0))), patience: 200 },
+    );
+    assert_eq!(second, 1, "a second holder is refused");
+    bell_write.write_all(b"!").expect("rings the bell for the probe");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "a reader detached (0 left)") == 1), "the holder reaps the probe");
+
+    let map = shipped_map();
+    let events1 = Arc::new(Mutex::new(Vec::<PanelEvent>::new()));
+    let logs1 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_events = Arc::clone(&events1);
+    let sink_logs = Arc::clone(&logs1);
+    let r1 = PanelReader::from_socket(
+        socket_text.clone(),
+        map.clone(),
+        move |e| sink_events.lock().unwrap().push(e),
+        move |line| sink_logs.lock().unwrap().push(line.to_string()),
+        None,
+    );
+    assert!(wait_log(&logs1, |l| count_log(l, "attached to the panel holder at ") == 1), "reader 1 attaches");
+    bell_write.write_all(b"!").expect("rings the bell for reader 1");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "a reader attached (1 now)") == 2), "the holder takes reader 1 in");
+
+    let events2 = Arc::new(Mutex::new(Vec::<PanelEvent>::new()));
+    let logs2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_events = Arc::clone(&events2);
+    let sink_logs = Arc::clone(&logs2);
+    let r2 = PanelReader::from_socket(
+        socket_text.clone(),
+        map,
+        move |e| sink_events.lock().unwrap().push(e),
+        move |line| sink_logs.lock().unwrap().push(line.to_string()),
+        None,
+    );
+    assert!(wait_log(&logs2, |l| count_log(l, "attached to the panel holder at ") == 1), "reader 2 attaches");
+    bell_write.write_all(b"!").expect("rings the bell for reader 2");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "a reader attached (2 now)") == 1), "the holder takes reader 2 in");
+
+    let mut burst = Vec::new();
+    burst.extend_from_slice(&analog(9, 500));
+    burst.extend_from_slice(&analog(9, 501));
+    data_write.write_all(&burst).expect("queues two messages");
+    bell_write.write_all(b"!").expect("rings the bell for the burst");
+    assert!(wait_events(&events1, 2) && wait_events(&events2, 2), "both readers hear the burst");
+    let stats1 = r1.stats();
+    let stats2 = r2.stats();
+
+    drop(r1);
+    bell_write.write_all(b"!").expect("rings the bell for reader 1's detach");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "a reader detached (1 left)") == 1), "the holder reaps reader 1");
+    drop(r2);
+    bell_write.write_all(b"!").expect("rings the bell for reader 2's detach");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "a reader detached (0 left)") == 2), "the holder reaps reader 2");
+
+    bell_write.write_all(b"s").expect("rings the bell to end the wait");
+    let holder_status = holder.join().expect("the holder thread ends");
+    assert_eq!(holder_status, 1, "the holder reports the wait's error");
+    assert!(wait_log(&holder_logs, |l| count_log(l, "released ") == 1), "the holder releases the device");
+    drop(data_write);
+    drop(bell_write);
+    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(&device_path);
+
+    let mut rust = String::new();
+    rust.push_str(&prefixed("r1", &events1.lock().unwrap(), &logs1.lock().unwrap(), stats1));
+    rust.push_str(&prefixed("r2", &events2.lock().unwrap(), &logs2.lock().unwrap(), stats2));
+    rust.push_str(&format!("holder status {holder_status}\n"));
+    for line in holder_logs.lock().unwrap().iter() {
+        rust.push_str(&format!("holder log {line}\n"));
+    }
+    compare(&rust, &cpp);
+    let events1 = events1.lock().unwrap();
+    assert_eq!(events1.len(), 2, "reader 1 hears both messages");
+    assert_eq!(events1.iter().map(|e| e.value).collect::<Vec<_>>(), vec![500, 501]);
+    assert!(events1.iter().all(|e| e.control == "fader:1" && e.kind == Kind::Analog), "both messages decode as fader:1");
+    assert_eq!(stats1.messages, 2);
+    assert_eq!(stats2.messages, 2);
+    let logs = holder_logs.lock().unwrap();
+    assert_eq!(count_log(&logs, "another panel holder runs"), 1);
+    assert_eq!(count_log(&logs, "second: open"), 0, "the refused holder never opens the device");
+    assert_eq!(count_log(&logs, "released "), 1);
+}

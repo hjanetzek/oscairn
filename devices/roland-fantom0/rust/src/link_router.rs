@@ -65,14 +65,28 @@ impl LinkRouter {
     /// with the C++'s text. `now` is the caller's monotonic clock, used for the log's per-second
     /// window. Every message is passed to `message` by input (an index into `SOURCES`).
     pub fn frame(&mut self, f: &Frame, settling: bool, now: Duration, mut message: impl FnMut(usize, &[u8])) {
+        if let Some(line) = self.route(f, settling, now, &mut message) {
+            self.log.push(line);
+        }
+    }
+
+    /// The same as `frame`, with the unknown-frame log line passed to `log` as the C++ calls its
+    /// `log_` (BmcLink.cpp's `BmcLinkReader::frame`) instead of kept in `log()`.
+    pub fn frame_logged(&mut self, f: &Frame, settling: bool, now: Duration, mut message: impl FnMut(usize, &[u8]), mut log: impl FnMut(&str)) {
+        if let Some(line) = self.route(f, settling, now, &mut message) {
+            log(&line);
+        }
+    }
+
+    fn route(&mut self, f: &Frame, settling: bool, now: Duration, message: &mut impl FnMut(usize, &[u8])) -> Option<String> {
         let source = SOURCES.iter().position(|&s| s == f.from());
         // `BmcLinkReader::frame` drops the long frame of kind 9 from 0xE1 (the sound engine's status);
         // any other long frame that reaches it is counted unknown and logged with its length below.
         if f.is_long && f.kind() == 9 && f.from() == 0xE1 {
-            return; // the sound engine's status
+            return None; // the sound engine's status
         }
         if !f.is_long && f.kind() == 3 && f.from() == 0x02 {
-            return; // Roland's zones' notes for a key, not the key
+            return None; // Roland's zones' notes for a key, not the key
         }
         let mut midi_bytes = [0u8; 3];
         let mut size = key(f, &mut midi_bytes);
@@ -82,13 +96,13 @@ impl LinkRouter {
         if size > 0 {
             if settling {
                 self.stale += 1;
-                return;
+                return None;
             }
             // The C++ passes `source - bmcSources.begin()`, which is `SOURCES.len()` when the source
             // was not found; a key or a MIDI word only decodes for a source the list holds.
             let input = source.unwrap_or(SOURCES.len());
-            self.deliver(input, &midi_bytes[..size], &mut message);
-            return;
+            self.deliver(input, &midi_bytes[..size], message);
+            return None;
         }
         self.unknown += 1;
         // The C++ reads the steady clock itself (`steady_clock::now().time_since_epoch()`); this takes
@@ -100,7 +114,7 @@ impl LinkRouter {
         }
         if self.logged >= 10 {
             self.hidden += 1;
-            return;
+            return None;
         }
         self.logged += 1;
         let mut line = if f.is_long { format!("unknown long frame, {} bytes:", f.length) } else { "unknown frame:".to_string() };
@@ -111,7 +125,7 @@ impl LinkRouter {
             line.push_str(&format!(" (after {} not shown)", self.hidden));
         }
         self.hidden = 0;
-        self.log.push(line);
+        Some(line)
     }
 
     /// One message passed on (BmcLink.cpp's `BmcLinkReader::deliver`): the held keys and the sustain

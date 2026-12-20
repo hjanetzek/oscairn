@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::{decode, Kind, PanelEvent, PanelMap, TurnAcceleration};
+use crate::{decode, kind_name, Kind, PanelEvent, PanelMap, TurnAcceleration};
 
 /// The last value passed on for an analog control, and which way it moved (panel_reader.h's
 /// `PanelReader::Analog`).
@@ -56,12 +56,51 @@ impl PanelStream {
     /// per-second log window). Every decoded event is passed to `sink`; the unknown-message log lines
     /// are kept and read with `log`.
     pub fn bytes(&mut self, map: &PanelMap, data: &[u8], now: Duration, mut sink: impl FnMut(PanelEvent)) {
+        let mut log = std::mem::take(&mut self.log);
+        self.feed(map, data, now, &mut sink, &mut |line| log.push(line), &mut |_| {});
+        self.log = log;
+    }
+
+    /// Feed `data` with the unknown-message log lines and the counts as they change passed to
+    /// callbacks instead of kept (panel_reader.cpp's `PanelReader::bytes`, whose `log_` and atomics
+    /// the thread updates as it goes). `now` is the caller's monotonic clock.
+    pub(crate) fn bytes_reporting(
+        &mut self,
+        map: &PanelMap,
+        data: &[u8],
+        now: Duration,
+        mut sink: impl FnMut(PanelEvent),
+        mut log: impl FnMut(&str),
+        mut stats: impl FnMut(&StreamStats),
+    ) {
+        self.feed(map, data, now, &mut sink, &mut |line| log(&line), &mut |s| stats(s));
+    }
+
+    /// Drop a message cut short, without counting its bytes (panel_reader.cpp's `PanelReader::run`
+    /// sets `have_ = 0` when it reattaches to the holder).
+    pub fn reset_partial(&mut self) {
+        self.have = 0;
+    }
+
+    fn feed(
+        &mut self,
+        map: &PanelMap,
+        data: &[u8],
+        now: Duration,
+        sink: &mut dyn FnMut(PanelEvent),
+        log: &mut dyn FnMut(String),
+        stats: &mut dyn FnMut(&StreamStats),
+    ) {
         for &b in data {
             if b & 0x80 != 0 {
-                self.skipped += self.have as u64; // a new message: one cut short before it is dropped
-                self.have = 0;
+                if self.have > 0 {
+                    self.skipped += self.have as u64; // a new message: one cut short before it is dropped
+                    self.have = 0;
+                    stats(&self.stats());
+                }
             } else if self.have == 0 {
                 self.skipped += 1; // not in a message: wait for its start
+                stats(&self.stats());
                 continue;
             }
             self.frame[self.have] = b;
@@ -87,6 +126,7 @@ impl PanelStream {
             }
             if e.control.is_empty() {
                 self.unknown += 1;
+                stats(&self.stats());
                 let second = now.as_secs() as i64;
                 if second != self.window {
                     self.window = second;
@@ -96,7 +136,7 @@ impl PanelStream {
                     self.logged += 1;
                     let suffix = if self.hidden > 0 { format!(" after {} not shown", self.hidden) } else { String::new() };
                     self.hidden = 0;
-                    self.log.push(format!(
+                    log(format!(
                         "unknown message {:02x} {:02x} {:02x} {:02x} ({}, id {}, value {}){}",
                         e.raw[0],
                         e.raw[1],
@@ -110,6 +150,8 @@ impl PanelStream {
                 } else {
                     self.hidden += 1;
                 }
+            } else {
+                stats(&self.stats());
             }
             if e.kind == Kind::Encoder {
                 if let Some(nav) = e.navigation.as_mut() {
@@ -130,16 +172,5 @@ impl PanelStream {
     /// The unknown-message log lines, in order (panel_reader.cpp's `log_` calls).
     pub fn log(&self) -> &[String] {
         &self.log
-    }
-}
-
-/// The kind's name in the unknown log line (panel_reader.cpp's `kindName`).
-fn kind_name(k: Kind) -> &'static str {
-    match k {
-        Kind::Encoder => "encoder",
-        Kind::Analog => "analog",
-        Kind::SwitchOn => "switchOn",
-        Kind::SwitchOff => "switchOff",
-        Kind::Unknown => "unknown",
     }
 }

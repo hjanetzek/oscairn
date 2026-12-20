@@ -3,13 +3,16 @@
 //! against a panic (with `panic = "unwind"`; a plugin built with `panic = "abort"` ends its process instead, and
 //! Oscairn restarts a worker), and an instance whose plugin panicked outputs silence from then on.
 use crate::state;
-use crate::{copy, Asset, Block, Event, Host, Note, Params, Plugin, Status, CLAP_VERSION};
+use crate::{copy, Asset, Block, Event, Host, Note, Params, Plugin, RenderMode, Status, CLAP_VERSION};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
+use clap_sys::ext::latency::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
+use clap_sys::ext::render::*;
 use clap_sys::ext::state::*;
+use clap_sys::ext::tail::*;
 use clap_sys::factory::plugin_factory::*;
 use clap_sys::host::clap_host;
 use clap_sys::id::{clap_id, CLAP_INVALID_ID};
@@ -224,6 +227,13 @@ impl<P: Plugin> Instance<P> {
 /// # Safety
 /// `host` is the host's live table; `desc` a 'static descriptor.
 unsafe fn create<P: Plugin>(host: *const clap_host, desc: *const clap_plugin_descriptor) -> *const clap_plugin {
+    // SAFETY: the caller's.
+    unsafe { create_with::<P>(host, desc, None) }
+}
+
+/// # Safety
+/// `host` is the host's live table; `desc` a 'static descriptor.
+unsafe fn create_with<P: Plugin>(host: *const clap_host, desc: *const clap_plugin_descriptor, plugin: Option<P>) -> *const clap_plugin {
     let ids = P::PARAMS.iter().map(|p| p.id);
     if ids.clone().enumerate().any(|(i, id)| P::PARAMS[..i].iter().any(|p| p.id == id)) {
         return null(); // a duplicate parameter id: the host would refuse it anyway, with less said
@@ -248,7 +258,7 @@ unsafe fn create<P: Plugin>(host: *const clap_host, desc: *const clap_plugin_des
         busy: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         reset_pending: AtomicBool::new(false),
-        inner: UnsafeCell::new(Inner { plugin: None, rate: 48000.0, max_frames: 0 }),
+        inner: UnsafeCell::new(Inner { plugin, rate: 48000.0, max_frames: 0 }),
     }));
     // SAFETY: just made, not yet shared.
     unsafe {
@@ -261,7 +271,10 @@ unsafe extern "C" fn init<P: Plugin>(p: *const clap_plugin) -> bool {
     // SAFETY: the host passes back our plugin (all the calls below likewise).
     let s = unsafe { Instance::<P>::of(p) };
     s.guarded(false, || {
-        s.lock().plugin = Some(P::new(s.host));
+        let mut g = s.lock();
+        if g.plugin.is_none() {
+            g.plugin = Some(P::new(s.host));
+        }
         true
     })
 }
@@ -588,6 +601,12 @@ impl<P: Plugin> Tables<P> {
     const STATE: clap_plugin_state = clap_plugin_state { save: Some(state_save::<P>), load: Some(state_load::<P>) };
     const AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(audio_ports_count::<P>), get: Some(audio_ports_get::<P>) };
     const NOTE_PORTS: clap_plugin_note_ports = clap_plugin_note_ports { count: Some(note_ports_count::<P>), get: Some(note_ports_get::<P>) };
+    const LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency_get::<P>) };
+    const TAIL: clap_plugin_tail = clap_plugin_tail { get: Some(tail_get::<P>) };
+    const RENDER: clap_plugin_render =
+        clap_plugin_render { has_hard_realtime_requirement: Some(render_has_hard_realtime_requirement::<P>), set: Some(render_set::<P>) };
+    const EFFECT_CONTEXTS: sys::oscairn_plugin_effect_contexts =
+        sys::oscairn_plugin_effect_contexts { create: Some(effect_contexts_create::<P>), resources: Some(effect_contexts_resources::<P>) };
     const UI: sys::oscairn_plugin_ui = sys::oscairn_plugin_ui {
         param_hint: Some(ui_param_hint::<P>),
         algorithm: None,
@@ -628,6 +647,10 @@ unsafe extern "C" fn get_extension<P: Plugin>(_: *const clap_plugin, id: *const 
         _ if is(CLAP_EXT_STATE) => ptr(&Tables::<P>::STATE),
         _ if is(CLAP_EXT_AUDIO_PORTS) => ptr(&Tables::<P>::AUDIO_PORTS),
         _ if is(CLAP_EXT_NOTE_PORTS) && !(P::NOTE_INPUTS.is_empty() && P::NOTE_OUTPUTS.is_empty()) => ptr(&Tables::<P>::NOTE_PORTS),
+        _ if is(CLAP_EXT_LATENCY) => ptr(&Tables::<P>::LATENCY),
+        _ if is(CLAP_EXT_TAIL) => ptr(&Tables::<P>::TAIL),
+        _ if P::RENDER_MODE && is(CLAP_EXT_RENDER) => ptr(&Tables::<P>::RENDER),
+        x if P::EFFECT_CONTEXTS && x == sys::OSCAIRN_EXT_EFFECT_CONTEXTS => ptr(&Tables::<P>::EFFECT_CONTEXTS),
         x if any_hint
             && [sys::OSCAIRN_EXT_UI.as_slice(), sys::OSCAIRN_EXT_UI_DRAFT_5, sys::OSCAIRN_EXT_UI_DRAFT_4, sys::OSCAIRN_EXT_UI_DRAFT_3].contains(&x) =>
         {
@@ -648,15 +671,25 @@ unsafe extern "C" fn params_count<P: Plugin>(_: *const clap_plugin) -> u32 {
 }
 
 unsafe extern "C" fn params_info<P: Plugin>(plugin: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
-    let (Some(p), false) = (P::PARAMS.get(index as usize), info.is_null()) else { return false };
+    let (Some(p), false) = (P::PARAMS.get(index as usize), info.is_null() || plugin.is_null()) else { return false };
     // SAFETY: as init.
     let s = unsafe { Instance::<P>::of(plugin) };
-    // A loaded model's default, else the table's (main thread: waits for a block in progress, as a state save does).
-    let default = s.guarded(p.default, || s.lock().plugin.as_ref().and_then(|g| g.param_default(p.id)).map_or(p.default, |d| p.clamp(d)));
+    // A loaded model's default and runtime hidden flag, else the table's (main thread: waits for a block in progress).
+    let (default, flags) = s.guarded((p.default, p.flags), || {
+        let g = s.lock();
+        let Some(plugin) = g.plugin.as_ref() else { return (p.default, p.flags) };
+        let default = plugin.param_default(p.id).map_or(p.default, |d| p.clamp(d));
+        let flags = match plugin.param_hidden(p.id) {
+            Some(true) => p.flags | CLAP_PARAM_IS_HIDDEN,
+            Some(false) => p.flags & !CLAP_PARAM_IS_HIDDEN,
+            None => p.flags,
+        };
+        (default, flags)
+    });
     // SAFETY: the host's structure to fill.
     let info = unsafe { &mut *info };
     info.id = p.id;
-    info.flags = p.flags;
+    info.flags = flags;
     info.cookie = null_mut();
     copy(p.name, &mut info.name);
     copy(p.module, &mut info.module);
@@ -694,9 +727,9 @@ unsafe extern "C" fn params_from_text<P: Plugin>(_: *const clap_plugin, id: clap
     if !P::PARAMS.iter().any(|p| p.id == id) || text.is_null() || value.is_null() {
         return false;
     }
-    // SAFETY: the host's NUL-terminated text.
-    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    let Ok(parsed) = catch_unwind(|| P::text_to_value(id, &text)) else { return false };
+    // SAFETY: the host's NUL-terminated UTF-8 text.
+    let Ok(text) = (unsafe { CStr::from_ptr(text) }).to_str() else { return false };
+    let Ok(parsed) = catch_unwind(|| P::text_to_value(id, text)) else { return false };
     let Ok(v) = parsed else { return false };
     if !v.is_finite() {
         return false;
@@ -871,6 +904,75 @@ unsafe extern "C" fn ui_param_hint<P: Plugin>(_: *const clap_plugin, id: clap_id
             index: h.index,
         }
     };
+    true
+}
+
+unsafe extern "C" fn latency_get<P: Plugin>(p: *const clap_plugin) -> u32 {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(0, || s.lock().plugin.as_ref().map_or(0, Plugin::latency))
+}
+
+unsafe extern "C" fn tail_get<P: Plugin>(p: *const clap_plugin) -> u32 {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    // May be called on the audio thread (CLAP), so never spin on `busy`.
+    s.guarded(0, || s.try_lock().and_then(|g| g.plugin.as_ref().map(Plugin::tail)).unwrap_or(0))
+}
+
+unsafe extern "C" fn render_has_hard_realtime_requirement<P: Plugin>(p: *const clap_plugin) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(false, || s.lock().plugin.as_ref().is_some_and(Plugin::has_hard_realtime_requirement))
+}
+
+unsafe extern "C" fn render_set<P: Plugin>(p: *const clap_plugin, mode: clap_plugin_render_mode) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    let mode = match mode {
+        CLAP_RENDER_REALTIME => RenderMode::Realtime,
+        CLAP_RENDER_OFFLINE => RenderMode::Offline,
+        _ => return false,
+    };
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    s.guarded(false, || s.lock().plugin.as_mut().is_some_and(|g| g.set_render_mode(mode)))
+}
+
+unsafe extern "C" fn effect_contexts_create<P: Plugin>(p: *const clap_plugin, host: *const clap_host) -> *const clap_plugin {
+    if p.is_null() || host.is_null() {
+        return null();
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    let Some(child) = s.guarded(None, || s.lock().plugin.as_ref()?.create_effect_context(Host(host))) else {
+        return null();
+    };
+    // SAFETY: the host's live table, and the parent's 'static descriptor.
+    unsafe { create_with::<P>(host, (*p).desc, Some(child)) }
+}
+
+unsafe extern "C" fn effect_contexts_resources<P: Plugin>(p: *const clap_plugin, out: *mut sys::oscairn_effect_resources) -> bool {
+    if p.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: as init.
+    let s = unsafe { Instance::<P>::of(p) };
+    let Some(r) = s.guarded(None, || s.lock().plugin.as_ref()?.effect_resources()) else {
+        return false;
+    };
+    // SAFETY: the host's out structure, checked non-null above.
+    unsafe { *out = r };
     true
 }
 

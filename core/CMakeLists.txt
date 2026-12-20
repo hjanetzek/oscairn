@@ -27,15 +27,27 @@ target_link_libraries(oscairn_hardware_sim PUBLIC oscairn_hardware)
 add_library(oscairn-hardware-fixture MODULE hardware/tests/hardware_fixture.cpp)
 target_link_libraries(oscairn-hardware-fixture PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-hardware-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
-# The timeline (hardware/include/oscairn/timeline.h) is Rust (hardware/rust), #23 stage 9: its test is
-# core/hardware/rust/tests/timeline_vectors.rs, which replays the C++ timeline's recorded output
-# (hardware/rust/tests/timeline_vectors.txt), and differential.rs, the deleted C++ test's checks; both
-# run by cargo as engine-core-cargo is: offline, at
-# OSCAIRN_RUST_VERSION, with its target directory under the build tree.
+# Hardware (hardware/rust) is Rust, #23 stage 9: the timeline, the capability reader and the hardware
+# service. Its tests run by cargo as engine-core-cargo is: offline, at OSCAIRN_RUST_VERSION, with its
+# target directory under the build tree. timeline_vectors.rs replays the C++ timeline's recorded output
+# (timeline_vectors.txt) and differential.rs the deleted C++ test's checks; capabilities.rs and
+# service.rs build the C++ oracle from hardware/src/capabilities.cpp and service.cpp and compare every
+# field, status, failure, JSON document and output byte.
 add_test(NAME hardware-timeline-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
     ${SAMPLEPACK_CARGO} test --offline --target-dir "${CMAKE_BINARY_DIR}/hardware-timeline-cargo"
+    --test differential --test timeline_vectors
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/hardware/rust")
 set_tests_properties(hardware-timeline-rust PROPERTIES TIMEOUT 300)
+add_test(NAME hardware-capabilities-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
+    ${SAMPLEPACK_CARGO} test --offline --target-dir "${CMAKE_BINARY_DIR}/hardware-timeline-cargo"
+    --test capabilities
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/hardware/rust")
+set_tests_properties(hardware-capabilities-rust PROPERTIES TIMEOUT 300)
+add_test(NAME hardware-service-rust COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
+    ${SAMPLEPACK_CARGO} test --offline --target-dir "${CMAKE_BINARY_DIR}/hardware-timeline-cargo"
+    --test service
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/hardware/rust")
+set_tests_properties(hardware-service-rust PROPERTIES TIMEOUT 300)
 
 # #23 stage 9: LV2 host implementation. Defaults to the Rust port (core/lv2-host/rust, exported
 # through oscairn_engine_core's static library); set to cpp to fall back to Host.cpp/Worker.cpp.
