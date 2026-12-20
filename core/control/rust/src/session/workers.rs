@@ -283,11 +283,18 @@ impl SessionStatus {
 }
 
 impl Session {
-    /// budget.cpp's measure, with no CPU budget: RFC 0045's load guard, notes giving way before a block is missed.
-    // shortcut: with a budget, measure()'s measurements and the shared budget from them are not ported yet (service's).
+    /// budget.cpp's measure: with no CPU budget RFC 0045's load guard, notes giving way before a block is missed; with one
+    /// RFC 0018's shared budget, notes stolen within the budget's share of the block.
+    // shortcut: measure()'s measurements are not ported yet, so no note costs are seeded from them (seedNoteCost).
     pub(super) fn guard_load(&self) {
-        if self.budget().cpu <= 0.0 {
+        let cpu = self.budget().cpu;
+        if cpu <= 0.0 {
             self.graph.set_voice_budget(if self.workers.load_guard { -1.0 } else { 0.0 });
+            return;
+        }
+        let frames = self.shared.block_frames.load(Relaxed);
+        if frames != 0 {
+            self.graph.set_voice_budget(cpu * f64::from(frames) / self.rate * 1e6);
         }
     }
     /// Session::loadGuard: notes give way by a budget, the load guard's or a CPU budget's.
