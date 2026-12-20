@@ -150,6 +150,26 @@ int main()
                   ((two.items[0].version == 1 && two.items[1].version == 2) || (two.items[0].version == 2 && two.items[1].version == 1)),
                   "assets.items keeps duplicate IDs with different versions and hashes");
             check(s.assetItems("com.example.models.model", 1).items.size() == 1, "maxVersion filters documents above it");
+#ifndef _WIN32
+            // RFC 0052 hashes the item-folder path, not a symlink's target.
+            const auto linkedDocument = model("link-id", "Link", 1, "same");
+            write(temp.path / "assets/Models/Link.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/Models/Regular.omodel/model.json", linkedDocument);
+            write(temp.path / "assets/target.txt", "auxiliary");
+            fs::create_symlink(temp.path / "assets/target.txt", temp.path / "assets/Models/Link.omodel/payload.txt");
+            write(temp.path / "assets/Models/Regular.omodel/payload.txt", "auxiliary");
+            s.libraryRescan();
+            const auto linked = s.assetItems("com.example.models.model", 0);
+            std::string linkHash, regularHash;
+            for(const auto& item : linked.items)
+            {
+                if(item.path.find("Link.omodel") != std::string::npos) linkHash = item.hash;
+                if(item.path.find("Regular.omodel") != std::string::npos) regularHash = item.hash;
+            }
+            check(!linkHash.empty() && !regularHash.empty() && linkHash == regularHash,
+                  "assets.items hashes a symlink by its lexical item-folder path");
+#endif
+
             for(int i = 0; i < 1025; ++i)
             {
                 const auto name = "Cap" + std::to_string(i);

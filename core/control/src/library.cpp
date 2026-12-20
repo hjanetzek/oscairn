@@ -526,7 +526,7 @@ namespace oscairn
             for(const auto& e : fs::recursive_directory_iterator(file.parent_path(), error))
                 if(e.is_regular_file() && e.path() != file) files.push_back(e.path());
         std::sort(files.begin(), files.end());
-        for(const auto& f : files) summary += fs::relative(f, file.parent_path()).generic_string() + ' ' + assets::sha256File(f) + '\n';
+        for(const auto& f : files) summary += f.lexically_relative(file.parent_path()).generic_string() + ' ' + assets::sha256File(f) + '\n';
         return assets::sha256(summary);
     }
 
