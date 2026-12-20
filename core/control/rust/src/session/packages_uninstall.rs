@@ -2,6 +2,7 @@
 //! Slice 5 of RFC 0049 stage 4 section 6: library.contents, library.uninstall,
 //! packages.uninstall and packages.removePart (performance.cpp, package4.cpp, trust.cpp).
 
+use super::packages_install::ModelsFor;
 use super::packages_read::{
     app_folder, app_record, app_versions, asset_library_version, bad, forget_removed, make_tree_writable, open_library, present, read_recorded, remove_app,
     settle_apps, store_folder, stored_builds, stored_identity, write_recorded, InstalledPackage, PackagePart, PackagePartInfo, Recorded,
@@ -58,6 +59,7 @@ pub struct Archive {
     pub format: u32,
     pub release: String,
     pub parts: Vec<PackagePartInfo>,
+    pub models_for: Option<ModelsFor>,
 }
 
 impl Default for Archive {
@@ -75,6 +77,7 @@ impl Default for Archive {
             format: 3,
             release: String::new(),
             parts: Vec::new(),
+            models_for: None,
         }
     }
 }
@@ -218,6 +221,10 @@ impl Session {
                 Some(s) if !s.key.is_empty() => std::slice::from_ref(s),
                 _ => &[],
             };
+            let models_for = match &p.models_for {
+                Some(mf) => Some(self.describe_models_for(&mf.id, &mf.version, "", "", false)?),
+                None => None,
+            };
             let mut out = Archive {
                 id: p.id,
                 name: p.name,
@@ -231,6 +238,7 @@ impl Session {
                 format: 4,
                 release: p.release,
                 parts: Vec::new(),
+                models_for,
             };
             let this_platform = platform();
             for (idx, part) in p.parts.iter().enumerate() {
@@ -343,6 +351,8 @@ impl Session {
         remove_dir_ignoring_missing(&lib.libraries().join(id))?;
         let _ = lib.rescan();
         lib.forget_orphans();
+        self.library = None;
+        self.item_listing.forget();
         forget_removed(&lib.installed())?;
         Ok(())
     }
@@ -375,6 +385,8 @@ impl Session {
         write_recorded(&all)?;
         let _ = lib.rescan();
         lib.forget_orphans();
+        self.library = None;
+        self.item_listing.forget();
         Ok(())
     }
 
@@ -504,6 +516,8 @@ impl Session {
                     }
                     let _ = lib.rescan();
                     lib.forget_orphans();
+                    self.library = None;
+                    self.item_listing.forget();
                     for r in records {
                         if r.package.id == p.id && r.package.kind == "package" {
                             for (f, i, v) in &r.plugins {

@@ -67,6 +67,7 @@ pub(crate) fn asset_items_of(types: &[item_types::ItemType], all: &[library::Lib
         .iter()
         .filter(|item| {
             item.kind == t.kind()
+                && !item.read_only
                 && (max_version == 0 || item.version <= max_version)
                 && !item.id.is_empty()
                 && item.id.len() <= 64

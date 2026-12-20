@@ -344,6 +344,7 @@ struct Session::PackageWork {
     std::map<std::string,AppConsent> consent; // what the person confirmed of its apps' permissions (confirmApps)
     bool replace=false;      // the user chose the repository's build over a different one installed
     std::string source;      // the repository's address, recorded with what it installs
+    bool modelsForInRepo=false; // RFC 0052: the repository being installed from has the top package's modelsFor target
     std::atomic<bool> cancel=false; // set when the session goes: a download stops
     std::thread thread;
     ~PackageWork(){cancel=true;if(thread.joinable())thread.join();for(const auto& [p,into]:packages){std::error_code e;fs::remove_all(into,e);}for(const auto& x:parts){std::error_code e;fs::remove_all(x.into,e);}}
@@ -458,12 +459,13 @@ uint64_t Session::listRepository(const std::string& source){
     if(packageWork_ && packageJob(packageWork_->id).state=="running")throw std::logic_error("a package job is running; wait for it to finish");
     std::vector<std::string> trusted,revoked;keys(trustedKeys(),trusted,revoked);
     const auto known=repositories(); // read on the control thread: the names this device gives them, and their keys
+    const auto have=installedPackages(); // read on the control thread: for modelsFor status (RFC 0052)
     const auto expected=recordedKeys(known,shipped(),source,preinstallFolder_);
     auto work=std::make_shared<PackageWork>();
     work->id=work->job.id=++packageJobs_;work->job.state="running";
     auto* w=work.get();
     packageWork_.reset(); // the last job's thread is done; joined here
-    w->thread=std::thread([w,source,trusted,revoked,known,expected,officialName=known.front().name]{
+    w->thread=std::thread([w,source,trusted,revoked,known,have,expected,officialName=known.front().name]{
         PackageJob out;
         try{
             auto from=sourceFor(source,&w->cancel);
@@ -482,6 +484,22 @@ uint64_t Session::listRepository(const std::string& source){
                     listed.versions.push_back({v.version,v.channel,v.yanked,repository::incompatible(v,OSCAIRN_VERSION,platform()),v.manifestSha256,v.size,v.installed,v.types,v.dependencies,
                                                withdrawal(lists,p.id,v.version,{p.publisherKey})});
                     for(const auto& q:v.parts)listed.versions.back().parts.push_back({q.kind,q.role,q.id,q.version,{},{},uint32_t(q.items),q.size,q.installed});
+                    if(v.modelsFor){
+                        const auto& [mid,mver]=*v.modelsFor;
+                        const bool inst=std::any_of(have.begin(),have.end(),[&](const auto& h){return h.id==mid && (mver.empty() || h.version.empty() || !repository::older(h.version,mver));});
+                        ModelsFor mf{mid,mver,inst};
+                        if(!inst){
+                            const bool inThis=std::any_of(index.packages.begin(),index.packages.end(),[&](const auto& q){
+                                return q.id==mid && std::any_of(q.versions.begin(),q.versions.end(),[&](const auto& cv){
+                                    return cv.yanked.empty() && (cv.channel.empty() || cv.channel=="stable") &&
+                                           withdrawal(lists,q.id,cv.version,{q.publisherKey}).reason.empty() &&
+                                           (mver.empty() || !repository::older(cv.version,mver));});});
+                            if(inThis){mf.repository=address.empty()?addressOf(source):address;mf.repositoryName=out.name;}
+                            const auto what=mid+(mver.empty()?std::string():" "+mver+" or later");
+                            mf.warning="These models are for "+what+", which is not installed"+(mf.repository.empty()?std::string():" (available from "+(mf.repositoryName.empty()?mf.repository:mf.repositoryName)+")");
+                        }
+                        listed.versions.back().modelsFor=std::move(mf);
+                    }
                     if(!address.empty())for(const auto& e:v.exports)
                         listed.versions.back().exports.push_back({e,address+"/exports/"+p.id+"/"+v.version+"/"+p.id+"-"+v.version+(e.empty()?"":"-"+e)+".olib"});
                 }
@@ -514,6 +532,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
     for(const auto& a:assets_.installedLibraries())assetVersions[a]=assets_.libraryVersion(a);
     w->thread=std::thread([w,source,id,version,trusted,revoked,assetRoot,have,ships,known,expected,officialName=known.front().name,held,assetVersions,optional]{
         std::string rootKey,error,chosen,repositoryId,name,claimed;uint64_t serial=0;
+        bool modelsForInRepo=false;
         std::vector<std::pair<Package,fs::path>> unpacked; // the package, then each package it needs, as found
         std::vector<size_t> order; // indices into unpacked: each package after those it needs
         std::map<std::string,std::string> manifests,versions;
@@ -638,6 +657,11 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
                     ordered.push_back(std::move(x));
                 }
                 staged4=std::move(ordered);
+                if(!staged4.empty() && staged4.back().package.modelsFor){
+                    const auto& mf=*staged4.back().package.modelsFor;
+                    const auto target=std::find_if(index.packages.begin(),index.packages.end(),[&](const auto& p){return p.id==mf.id;});
+                    modelsForInRepo=target!=index.packages.end() && newest(*target,mf.version)!=nullptr;
+                }
             }else
             unpack(*package,*pick);
             // The packages it needs that this device lacks, or has too old, from the same repository, and
@@ -684,7 +708,7 @@ uint64_t Session::installFromRepository(const std::string& source,const std::str
         if(!error.empty()){w->job.state="failed";w->job.error=error;return;}
         std::vector<std::pair<Package,fs::path>> ordered; // what it needs first, so each finds them installed
         for(const auto at:order)ordered.push_back(std::move(unpacked[at]));
-        w->packages=std::move(ordered);w->parts=std::move(staged4);w->manifests=std::move(manifests);w->versions=std::move(versions);w->unpacked=true;
+        w->packages=std::move(ordered);w->parts=std::move(staged4);w->manifests=std::move(manifests);w->versions=std::move(versions);w->modelsForInRepo=modelsForInRepo;w->unpacked=true;
     });
     packageWork_=std::move(work);
     return packageJobs_;
@@ -732,6 +756,59 @@ std::string Session::revokedFile(const Package4& p){
     return {};
 }
 
+namespace {
+bool cachedIndexHas(const fs::path& file,const std::string& id,const std::string& least){
+    std::error_code e;
+    if(!fs::is_regular_file(file,e) || fs::file_size(file,e)>16u*1024*1024)return false;
+    std::ifstream in(file,std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+    if(!detail::jsonPreflight(bytes,16).empty())return false;
+    const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+    const auto* pkgs=detail::member(doc.get(),"packages");
+    if(!pkgs || pkgs->type!=json_type_array)return false;
+    for(auto* p=static_cast<const json_array_s*>(pkgs->payload)->start;p;p=p->next){
+        if(str(detail::member(p->value,"id"))!=id)continue;
+        const auto* vers=detail::member(p->value,"versions");
+        if(!vers || vers->type!=json_type_array)continue;
+        for(auto* v=static_cast<const json_array_s*>(vers->payload)->start;v;v=v->next){
+            const auto ver=str(detail::member(v->value,"version"));
+            const auto chan=str(detail::member(v->value,"channel"));
+            const auto yanked=str(detail::member(v->value,"yanked"));
+            if(ver.empty() || !yanked.empty() || (!chan.empty() && chan!="stable"))continue;
+            if(least.empty() || !repository::older(ver,least))return true;
+        }
+    }
+    return false;
+}
+}
+
+Control::ModelsFor Session::describeModelsFor(const std::string& id,const std::string& version,const std::string& repoAddress,const std::string& repoName,bool repoHasIt){
+    const auto have=installedPackages();
+    const bool inst=std::any_of(have.begin(),have.end(),[&](const auto& h){return h.id==id && (version.empty() || h.version.empty() || !repository::older(h.version,version));});
+    ModelsFor out{id,version,inst};
+    if(inst)return out;
+    if(repoHasIt && !repoAddress.empty()){
+        out.repository=repoAddress;out.repositoryName=repoName;
+    }else{
+        std::error_code e;
+        for(const auto& r:repositories()){
+            if(!r.enabled || r.key.empty())continue;
+            const auto folder=kept()/r.key;
+            if(!fs::is_directory(folder,e))continue;
+            for(const auto& f:fs::directory_iterator(folder,e)){
+                if(!f.is_regular_file(e))continue;
+                const auto name=f.path().filename().string();
+                if(!name.ends_with(".index.json"))continue;
+                if(cachedIndexHas(f.path(),id,version)){out.repository=r.address;out.repositoryName=r.name;break;}
+            }
+            if(!out.repository.empty())break;
+        }
+    }
+    const auto what=id+(version.empty()?std::string():" "+version+" or later");
+    out.warning="These models are for "+what+", which is not installed"+(out.repository.empty()?std::string():" (available from "+(out.repositoryName.empty()?out.repository:out.repositoryName)+")");
+    return out;
+}
+
 // What is installed and withdrawn since (RFC 0031), by the lists last read: said, never acted on.
 void Session::markWithdrawn(std::vector<InstalledPackage>& packages){
     const auto known=repositories();
@@ -773,6 +850,14 @@ Control::PackageJob Session::packageJob(uint64_t id){
                     done.installed.added+=installed.added;done.installed.skipped+=installed.skipped;
                     done.installed.notes.insert(done.installed.notes.end(),installed.notes.begin(),installed.notes.end());
                     done.installed.code.insert(done.installed.code.end(),installed.code.begin(),installed.code.end());
+                    if(!dependency && x.package.modelsFor){
+                        const auto mf=describeModelsFor(x.package.modelsFor->id,x.package.modelsFor->version,w.source,w.job.name,w.modelsForInRepo);
+                        if(!mf.installed && !mf.warning.empty()){
+                            if(std::find(done.installed.notes.begin(),done.installed.notes.end(),mf.warning)==done.installed.notes.end())
+                                done.installed.notes.push_back(mf.warning);
+                        }
+                        done.installed.modelsFor=mf;
+                    }
                 }catch(const CodeRefused& e){done.state="failed";done.error=e.what();done.reason=e.reason;done.installed.code=e.code;}
                 catch(const std::exception& e){done.state="failed";done.error=e.what();}
                 std::error_code e;fs::remove_all(x.into,e);

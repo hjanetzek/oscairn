@@ -92,6 +92,10 @@ namespace oscairn
     };
     // What to list from: the last published, else a library opened now and kept in listing.opened.
     std::shared_ptr<const std::vector<Control::LibraryItem>> listedItems(const std::shared_ptr<ItemListing>& listing);
+    // RFC 0052: a dormant item (of a type not installed yet) has a direct .json document in its folder
+    // with a valid format, positive integer version, and info block matching `expectedId` (when non-empty).
+    std::optional<std::filesystem::path> dormantDocument(const std::filesystem::path& folder, const std::string& expectedId = {});
+    Control::PerformanceInfo readDormantInfo(const std::filesystem::path& file);
     // assets.items and the list call over a library's items: those of `type` at most maxVersion (0: any) whose fields fit
     // oscairn_item_t, in its order, at most OSCAIRN_ITEMS_MAX. Throws std::invalid_argument for a type not known.
     Control::AssetItems assetItemsOf(const std::string& type, uint32_t maxVersion, const std::vector<Control::LibraryItem>& all);

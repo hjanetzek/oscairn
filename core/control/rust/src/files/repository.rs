@@ -508,6 +508,8 @@ pub struct Version {
     pub installed: u64,
     pub types: Vec<(String, u64)>,
     pub dependencies: Vec<(String, String)>,
+    /// RFC 0052: soft relation to a plugin package (id, optional least version).
+    pub models_for: Option<(String, String)>,
     /// The platforms with a ready-made archive; one empty name for a package with no builds whose archive exists.
     pub exports: Vec<String>,
     pub manifest_size: u64,
@@ -927,6 +929,17 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
             }
             for dep in each(member(member(v, "requires"), "packages")) {
                 version.dependencies.push((required(member(Some(dep), "id"), "requires.packages.id")?, required(member(Some(dep), "version"), "requires.packages.version")?));
+            }
+            if let Some(mf) = member(v, "modelsFor").filter(|x| !matches!(x, Value::Null)) {
+                let (mid, mver) = match mf {
+                    Value::String(s) => (s.clone(), String::new()),
+                    Value::Object(_) => (required(member(Some(mf), "id"), "modelsFor.id")?, text(member(Some(mf), "version"), "modelsFor.version", true)?),
+                    _ => return Err(bad(&format!("a version's modelsFor is not a package ID or object: {} {}", package.id, version.version))),
+                };
+                if !plain_id(&mid) || mid == package.id || (!mver.is_empty() && !plain_id(&mver)) {
+                    return Err(bad(&format!("a version's modelsFor is malformed: {} {}", package.id, version.version)));
+                }
+                version.models_for = Some((mid, mver));
             }
             let sizes = |version: &mut Version, s: &Value| -> Result<(), String> {
                 version.size = version.size.wrapping_add(number(s.member("size"), "size")?);
