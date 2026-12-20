@@ -255,8 +255,23 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
     normalized_item_dependencies(out)
 }
 
+/// JSON objects preserve duplicate members; no file reader may choose the first one and hide another.
+fn duplicated(v: &json::Value) -> bool {
+    match v {
+        json::Value::Array(items) => items.iter().any(duplicated),
+        json::Value::Object(members) => {
+            let mut seen = std::collections::BTreeSet::new();
+            members.iter().any(|(name, value)| !seen.insert(name.as_str()) || duplicated(value))
+        }
+        _ => false,
+    }
+}
+
 /// The saved list is exactly the nodes' normalized item references, including its order and lack of repeats.
 pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
+    if duplicated(document) {
+        return Err(bad("unknown or duplicate field"));
+    }
     let dependencies = load::field(document, "dependencies")?;
     load::fields(dependencies, &["items"])?;
     let saved = load::array(load::field(dependencies, "items")?, 4096)?;
@@ -1478,6 +1493,7 @@ mod tests {
         ];
         for path in malformed {
             assert!(item_dependency("", &path, &hash, true).is_err(), "accepted malformed item reference {path}");
+
         }
         let valid_type = format!("{}.model", "a".repeat(122));
         let valid_id = "a".repeat(64);
@@ -1492,6 +1508,23 @@ mod tests {
             let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"{path}","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"{kind}","id":"{id}","sha256":"{hash}"}}]}}}}"#);
             let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
             assert!(check_item_dependencies(&document).is_err(), "accepted a matching malformed saved reference {path}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn duplicate_dependency_keys_are_refused() -> Result<(), String> {
+        let hash = "0".repeat(64);
+        let asset = format!(r#"{{"library":"","path":"org.a.model:a","sha256":"{hash}","optional":true}}"#);
+        let item = format!(r#"{{"type":"org.a.model","id":"a","sha256":"{hash}"}}"#);
+        let node = format!(r#"{{"assets":[{asset}]}}"#);
+        let documents = [
+            format!(r#"{{"nodes":[],"nodes":[{node}],"dependencies":{{"items":[]}}}}"#),
+            format!(r#"{{"nodes":[{{"assets":[],"assets":[{asset}]}}],"dependencies":{{"items":[]}}}}"#),
+            format!(r#"{{"nodes":[{node}],"dependencies":{{"items":[{item}]}},"dependencies":{{"items":[]}}}}"#),
+        ];
+        for (index, text) in documents.iter().enumerate() {
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted duplicate dependency keys in document {index}");
         }
         Ok(())
     }

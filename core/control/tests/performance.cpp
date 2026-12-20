@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "oscairn/session.h"
+#include "oscairn/library.h"
 #include "oscairn/package.h"
 #include "../../../plugins/step-sequencer/Parameters.h"
 #include "../../plugin-host/src/StateFiles.h"
@@ -237,7 +238,23 @@ static void dependencies(const fs::path& root) {
     Session valid(48000,127);valid.performanceContents(items.string());
     const auto duplicate=copy(items,"dependencies-duplicate");
     replaceText(duplicate/"performance.json",sorted,R"json("dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]})json");
-    refused(duplicate);
+    const std::string reference=R"json({"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true})json";
+    const auto duplicateNodes=copy(file,"dependencies-duplicate-nodes");
+    replaceText(duplicateNodes/"performance.json","\"nodes\":[]","\"nodes\":[],\"nodes\":[{\"assets\":["+reference+"]}]");
+    refused(duplicateNodes);
+    const auto duplicateAssets=copy(file,"dependencies-duplicate-assets");
+    replaceText(duplicateAssets/"performance.json","\"nodes\":[]","\"nodes\":[{\"assets\":[],\"assets\":["+reference+"]}]");
+    refused(duplicateAssets);
+    const auto duplicateDependencies=copy(items,"dependencies-duplicate-dependencies");
+    replaceText(duplicateDependencies/"performance.json",sorted,sorted+",\"dependencies\":{\"items\":[]}");
+    refused(duplicateDependencies);
+    auto libraryRefused=[&](const fs::path& folder){
+        auto bytes=state_files::read(folder/"performance.json",4*1024*1024);
+        const std::string text(bytes.begin(),bytes.end());bool rejected=false;
+        try{(void)readInfo(std::string_view(text),"oscairn.performance");}catch(const std::exception&){rejected=true;}
+        check(rejected,"library read accepts duplicate dependency keys");
+    };
+    libraryRefused(duplicateNodes);libraryRefused(duplicateAssets);libraryRefused(duplicateDependencies);
     // Both the saved list and the node references carry the same malformed hash: only syntax validation can refuse it.
     size_t badHash=0;
     for(const auto& hash:{std::string("x"),std::string(64,'A'),std::string(63,'0'),std::string(65,'0')}){

@@ -268,4 +268,11 @@ mod tests {
         assert!(read_info(valid.as_bytes(), "oscairn.sound", true, &types).is_ok());
         Ok(())
     }
+
+    #[test]
+    fn library_reader_refuses_duplicate_dependency_keys() -> Result<(), String> {
+        let document = br#"{"format":"oscairn.sound","version":9,"info":{"id":"s","name":"S","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[],"nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}]}"#;
+        assert!(read_info(document, "oscairn.sound", true, &built_in()).is_err(), "library reader accepted duplicate nodes");
+        Ok(())
+    }
 }
