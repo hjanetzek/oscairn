@@ -263,7 +263,7 @@ fn plain_library_id(id: &str) -> bool {
     !id.is_empty() && !id.starts_with('.') && !id.contains('/') && !id.contains('\\') && plain_asset(id)
 }
 
-fn check_relative_asset_path(path: &str) -> Result<(), String> {
+pub(super) fn check_relative_asset_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > 1024 || !plain_asset(path) || path.starts_with('/') || path.contains('\\') {
         return Err(format!("invalid asset path: {path}"));
     }
@@ -393,7 +393,7 @@ fn resolve_asset(root: &Path, r: &mut AssetRef) -> Result<PathBuf, String> {
     if Path::new(&lib.path).join(&r.path).exists() {
         return Err(format!("{} changed since it was saved (library {})", r.path, lib.name));
     }
-    Err(format!("{} not found in library {} ({})", r.path, lib.name, lib.path))
+    Err(format!("{} not found in library {} ({})", r.path, lib.name, lib.path.replace('\\', "/")))
 }
 
 fn export_content_asset(root: &Path, handler: &str, id: &str, types: &[item_types::ItemType]) -> Result<(String, PathBuf, Option<PathBuf>), String> {

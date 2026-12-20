@@ -864,6 +864,8 @@ namespace oscairn
     {
         std::string safe;
         for(const char c : name) safe += (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_') ? c : '_';
+        // The document keeps the full name; the folder's is cut (all ASCII now) so a path stays within Windows' MAX_PATH.
+        safe.resize(std::min<size_t>(safe.size(), 64));
         while(!safe.empty() && safe.back() == ' ') safe.pop_back();
         const auto type = itemType(kind);
         if(!type || !type->indexed()) throw std::invalid_argument("no item type " + kind + " keeps folders in the library");
