@@ -22,11 +22,33 @@ fn expected(s: &mut Session, max_version: u32) -> Result<String, String> {
     Ok(expected_items(s, max_version)? + "process 0 0\n")
 }
 
+/// The fixture reads the C runtime's environment (getenv), which on Windows std::env (SetEnvironmentVariableW) does not reach.
+fn set_fixture_env(name: &std::ffi::CStr, name_str: &str, value: Option<&str>) {
+    #[cfg(windows)]
+    #[allow(unsafe_code)] // the C runtime's _putenv_s; the crate denies unsafe elsewhere
+    {
+        extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+        }
+        if let Ok(val) = std::ffi::CString::new(value.unwrap_or("")) {
+            // SAFETY: both are NUL-terminated and outlive the call; no other thread reads the environment then.
+            assert_eq!(unsafe { _putenv_s(name.as_ptr(), val.as_ptr()) }, 0);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    match value {
+        Some(v) => std::env::set_var(name_str, v),
+        None => std::env::remove_var(name_str),
+    }
+}
+
 /// The fixture's listing during plugin->init(), on a freshly added plugin with no state->load().
 fn listed_on_init(fixture: &str, dir: &Path, max_version: u32, worker: bool) -> Result<(), String> {
     const FRAMES: u32 = 64;
-    std::env::set_var("KICK_FIXTURE_LIST_ON_INIT", TYPE);
-    std::env::set_var("KICK_FIXTURE_LIST_MAX_VERSION", max_version.to_string());
+    let max_str = max_version.to_string();
+    set_fixture_env(c"KICK_FIXTURE_LIST_ON_INIT", "KICK_FIXTURE_LIST_ON_INIT", Some(TYPE));
+    set_fixture_env(c"KICK_FIXTURE_LIST_MAX_VERSION", "KICK_FIXTURE_LIST_MAX_VERSION", Some(&max_str));
     let result = (|| -> Result<(), String> {
         let mut s = Session::new(48000.0, FRAMES)?;
         s.set_bundled_plugins(Path::new(fixture).parent().map(Path::to_path_buf).into_iter().collect());
@@ -48,8 +70,8 @@ fn listed_on_init(fixture: &str, dir: &Path, max_version: u32, worker: bool) -> 
         assert_eq!(answer, expected_items(&mut s, max_version)?, "the fixture's init() list is assets.items' (maxVersion {max_version}, worker {worker})");
         Ok(())
     })();
-    std::env::remove_var("KICK_FIXTURE_LIST_ON_INIT");
-    std::env::remove_var("KICK_FIXTURE_LIST_MAX_VERSION");
+    set_fixture_env(c"KICK_FIXTURE_LIST_ON_INIT", "KICK_FIXTURE_LIST_ON_INIT", None);
+    set_fixture_env(c"KICK_FIXTURE_LIST_MAX_VERSION", "KICK_FIXTURE_LIST_MAX_VERSION", None);
     result
 }
 
