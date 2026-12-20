@@ -1096,6 +1096,33 @@ impl Node {
         }
         Ok(refs)
     }
+    pub fn has_item_choice(&self) -> bool {
+        self.request(wire::HAS_ITEM_CHOICE, &[]).and_then(|mut r| Ok(r.u8()? != 0)).unwrap_or(false)
+    }
+    /// oscairn.item-choice/draft-1's set_item (RFC 0052), forwarded as one exchange with the worker's main thread.
+    pub fn set_item(&self, picker: &[u8], type_: &[u8], item: Option<&oscairn_clap_sys::oscairn_item_t>) -> R<()> {
+        let _lock = self.control_for()?;
+        let mut w = self.header(wire::SET_ITEM);
+        w.str(picker).str(type_).u8(u8::from(item.is_some()));
+        if let Some(it) = item {
+            let field = |s: &[std::ffi::c_char]| -> Vec<u8> { s.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect() };
+            for f in [&it.type_[..], &it.id[..], &it.name[..], &it.sha256[..], &it.library[..], &it.path[..]] {
+                w.str(&field(f));
+            }
+            w.u32(it.version);
+        }
+        self.ask(&w)?;
+        self.record(wire::SAVE_STATE);
+        Ok(())
+    }
+    /// oscairn.item-choice/draft-1's get_item (RFC 0052): None for the built-in choice or an unknown picker.
+    pub fn get_item(&self, picker: &[u8]) -> R<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut r = self.request(wire::GET_ITEM, &Writer(Vec::new()).str(picker).0)?;
+        if r.u8()? == 0 {
+            return Ok(None);
+        }
+        Ok(Some((r.raw()?, r.raw()?)))
+    }
     pub fn show_window(&self, show: bool, title: &[u8]) -> R<()> {
         let _lock = self.control_for()?;
         let c = self.ctl();
