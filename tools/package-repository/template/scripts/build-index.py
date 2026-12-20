@@ -469,6 +469,145 @@ def part_blobs(listing):
             out[f["sha256"]] = f["size"]
     return out
 
+MAX_TYPED = 4096  # RFC 0052, "The Catalog lookup by hash": at most 4096 typed items per part.
+MAX_ITEM_DOCUMENT = 4 << 20  # RFC 0052's library-document bound.
+
+
+def info_span(data):
+    """The top-level info object's byte span, as library.cpp's infoSpan reads it."""
+    key = data.find(b',\"info\":{')
+    if key < 0:
+        raise ValueError("no info block")
+    at, depth, quoted, escaped = key + 8, 0, False, False
+    while at < len(data):
+        ch = data[at]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif ch == 92:
+                escaped = True
+            elif ch == 34:
+                quoted = False
+        elif ch == 34:
+            quoted = True
+        elif ch == 123:
+            depth += 1
+        elif ch == 125:
+            depth -= 1
+            if depth == 0:
+                return key + 8, at + 1
+        at += 1
+    raise ValueError("an unfinished info block")
+
+
+def part_file(listing, path):
+    return next(f for f in listing["files"] if f["path"] == path)
+
+
+def part_file_stream(listing, file, cache):
+    """Yield a listed file's bytes without assembling a large whole or chunked file."""
+    path = file["path"]
+    if "pack" in file:
+        digest = listing["packs"][file["pack"]]["sha256"]
+        with zipfile.ZipFile(cache / digest) as pack, pack.open(path) as source:
+            while block := source.read(1 << 20):
+                yield block
+    elif "chunks" in file:
+        for digest in file["chunks"]:
+            with (cache / digest).open("rb") as source:
+                while block := source.read(1 << 20):
+                    yield block
+    else:
+        with (cache / file["sha256"]).open("rb") as source:
+            while block := source.read(1 << 20):
+                yield block
+
+
+def read_part_file(listing, path, cache, limit):
+    file = part_file(listing, path)
+    data = bytearray()
+    for block in part_file_stream(listing, file, cache):
+        data.extend(block)
+        if len(data) > limit:
+            raise ValueError(f"{path} is larger than {limit} bytes")
+    if len(data) != file["size"]:
+        raise ValueError(f"{path} is not its listed size")
+    return bytes(data)
+
+
+def hash_part_file(listing, file, cache):
+    digest = hashlib.sha256()
+    size = 0
+    for block in part_file_stream(listing, file, cache):
+        digest.update(block)
+        size += len(block)
+    if size != file["size"]:
+        raise ValueError(f"{file['path']} is not its listed size")
+    return digest.hexdigest()
+
+
+def declared_type(listing, path, cache):
+    manifest = json.loads(read_part_file(listing, path, cache, 64 * 1024))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("id"), str) or not isinstance(manifest.get("folder"), str):
+        raise ValueError(f"{path} is not an item type manifest")
+    recognize = manifest.get("recognize")
+    if manifest.get("storage") != "managed" or manifest.get("identity") != "id" or not isinstance(recognize, dict) or not isinstance(recognize.get("document"), str):
+        raise ValueError(f"{path} does not declare a managed document type")
+    return {"type": manifest["id"], "folder": manifest["folder"], "document": recognize["document"]}
+
+
+def typed4(packages, cache, problems):
+    """RFC 0052's per-part catalog entries, using declarations from this repository and its dependencies."""
+    declarations = {}
+    releases = [(r, v, f"packages/{r['id']}/{r['release']}.json") for rs in packages.values() for r, v in rs if r.get("_format4")]
+    for r, _, where in releases:
+        for part, _, _ in r["_parts"]:
+            if part["kind"] != "library":
+                continue
+            listing = json.loads((cache / part["listing"]["sha256"]).read_bytes())
+            for file in listing["files"]:
+                path = file["path"]
+                if not path.startswith("Types/") or path.count("/") != 2 or not path.endswith(".json"):
+                    continue
+                try:
+                    declared = declared_type(listing, path, cache)
+                    declarations.setdefault(declared["type"], declared)
+                except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, zipfile.BadZipFile) as e:
+                    problems.add(where, f"its declared type {path} cannot be read: {e}")
+    for r, version, where in releases:
+        for part, _, _ in r["_parts"]:
+            if part["kind"] != "library":
+                continue
+            try:
+                listing = json.loads((cache / part["listing"]["sha256"]).read_bytes())
+                typed = []
+                for item in part.get("items", []):
+                    kind = item.get("kind")
+                    declared = declarations.get(kind)
+                    if declared is None or kind in ("performance", "sound", "setlist", "sample") or kind.startswith("oscairn."):
+                        continue
+                    prefix = item["path"] + "/"
+                    document = prefix + declared["document"]
+                    if item["path"].split("/", 1)[0] != declared["folder"] or document not in {f["path"] for f in listing["files"]}:
+                        raise ValueError(f"item {item['path']} is not in the folder and document of {kind}")
+                    data = read_part_file(listing, document, cache, MAX_ITEM_DOCUMENT)
+                    start, end = info_span(data)
+                    summary = data[:start] + data[end:] + b"\n"
+                    others = [f for f in listing["files"] if f["path"].startswith(prefix) and f["path"] != document]
+                    others.sort(key=lambda f: f["path"][len(prefix):].encode())
+                    for file in others:
+                        relative = file["path"][len(prefix):]
+                        summary += relative.encode() + b" " + hash_part_file(listing, file, cache).encode() + b"\n"
+                    typed.append({"type": declared["type"], "id": item["id"], "sha256": sha256(summary)})
+                if len(typed) > MAX_TYPED:
+                    problems.add(where, f"library part {part['id']} has more than {MAX_TYPED} typed items")
+                    continue
+                for listed in version["parts"]:
+                    if listed["kind"] == "library" and listed["id"] == part["id"] and listed["version"] == part["version"]:
+                        listed["typed"] = typed
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, zipfile.BadZipFile, StopIteration) as e:
+                problems.add(where, f"library part {part.get('id', '?')} cannot be indexed by hash: {e}")
+
 
 def read_release4(r, path, publishers, tool, archive, cache, claimed, problems, before):
     """A version 4 release (RFC 0050): checked whole through oscairn-sign verify, every blob it
@@ -559,7 +698,9 @@ def read_release4(r, path, publishers, tool, archive, cache, claimed, problems, 
     types, platforms, common, index_parts = {}, {}, {"size": 0, "installed": 0}, []
     for p, size in zip(parts, sizes):
         for item in p.get("items", []):
-            types["oscairn." + item["kind"]] = types.get("oscairn." + item["kind"], 0) + 1
+            kind = item["kind"]
+            type_id = "oscairn." + kind if kind in ("performance", "sound", "setlist", "sample") else kind
+            types[type_id] = types.get(type_id, 0) + 1
         if p["kind"] == "assets":
             types["oscairn.asset"] = types.get("oscairn.asset", 0) + 1
         if p["kind"] == "build":
@@ -861,6 +1002,7 @@ def main():
     format4 = formats == {True}
     if format4:
         check4(packages, problems)
+        typed4(packages, args.cache, problems)
     # Dependencies: every asset library a release needs is an asset package here, at the version it needs or later.
     for pid, releases in sorted(packages.items()):
         for r, _ in releases:
