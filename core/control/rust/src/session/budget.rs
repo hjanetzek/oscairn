@@ -1453,7 +1453,7 @@ impl Session {
         if self.budget.budget.cpu <= 0.0 {
             return;
         }
-        let frames = self.frames;
+        let frames = self.shared.block_frames.load(std::sync::atomic::Ordering::Relaxed);
         if frames == 0 {
             return;
         }
@@ -1903,13 +1903,17 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    fn test_session() -> Result<Session, String> {
+    fn test_session_at(rate: f64) -> Result<Session, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut s = Session::new(48000.0, 512)?;
+        let mut s = Session::new(rate, 512)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         s.set_measurements_path(std::env::temp_dir().join(format!("oscairn-budget-test-{}-{n}.json", std::process::id())));
         Ok(s)
+    }
+
+    fn test_session() -> Result<Session, String> {
+        test_session_at(48000.0)
     }
 
     #[test]
@@ -1933,36 +1937,44 @@ mod tests {
                 reason: "budget test".into(),
             })))
         };
-        let mut s = test_session()?;
-        let synth = s.graph.add_host(Arc::new(direct("org.test.synth", 1)?))?;
-        let effect = s.graph.add_host(Arc::new(direct("org.test.effect", 0)?))?;
-        s.nodes.insert(synth, "synth".into());
-        s.nodes.insert(effect, "effect".into());
-        let path = s.resolve_measurements_file().ok_or("no measurements path")?;
-        std::fs::write(
-            &path,
-            r#"{"version":6,"plugins":{"org.test.synth@1.0.0":{"cpu":0.2,"rest":0.01,"voice":0.02,"voices":4,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0},"org.test.effect@1.0.0":{"cpu":0.2,"rest":0,"voice":0,"voices":0,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0}},"states":{}}"#,
-        )
-        .map_err(|e| e.to_string())?;
-        s.set_budget(Budget { cpu: 0.75, ..Budget::default() })?;
-        s.measure();
+        for rate in [44100.0, 48000.0, 96000.0] {
+            let mut s = test_session_at(rate)?;
+            let synth = s.graph.add_host(Arc::new(direct("org.test.synth", 1)?))?;
+            let effect = s.graph.add_host(Arc::new(direct("org.test.effect", 0)?))?;
+            s.nodes.insert(synth, "synth".into());
+            s.nodes.insert(effect, "effect".into());
+            let path = s.resolve_measurements_file().ok_or("no measurements path")?;
+            std::fs::write(
+                &path,
+                r#"{"version":6,"plugins":{"org.test.synth@1.0.0":{"cpu":0.2,"rest":0.01,"voice":0.02,"voices":4,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0},"org.test.effect@1.0.0":{"cpu":0.2,"rest":0,"voice":0,"voices":0,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0}},"states":{}}"#,
+            )
+            .map_err(|e| e.to_string())?;
+            s.set_budget(Budget { cpu: 0.75, ..Budget::default() })?;
+            s.measure();
+            assert_eq!(s.graph.seeded_note_cost(synth), Some((-1.0, -1.0)), "a zero-frame block must not seed");
 
-        // budget.cpp:769,840-842: saved shares become microseconds in one block; an effect uses its CPU share.
-        let block_us = 512.0 / 48000.0 * 1e6;
-        let synth_seed = s.graph.seeded_note_cost(synth).ok_or("missing synth")?;
-        assert!((synth_seed.0 - 0.01 * block_us as f32).abs() < 1e-3, "rest seed={synth_seed:?}");
-        assert!((synth_seed.1 - 0.02 * block_us as f32).abs() < 1e-3, "note seed={synth_seed:?}");
-        let effect_seed = s.graph.seeded_note_cost(effect).ok_or("missing effect")?;
-        assert!((effect_seed.0 - 0.2 * block_us as f32).abs() < 1e-3, "effect rest seed={effect_seed:?}");
-        assert_eq!(effect_seed.1, -1.0, "an effect has no per-note cost");
-        let live = s.graph.note_cost(synth).ok_or("missing synth")?;
-        assert_eq!(live.rest, -1.0, "live rest must remain unmeasured");
-        assert_eq!(live.per_note, -1.0, "live per-note must remain unmeasured");
+            let mut audio = s.take_audio().ok_or("no audio")?;
+            let (mut left, mut right) = ([0.0f32; 128], [0.0f32; 128]);
+            assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 128));
+            s.measure();
 
-        s.forget_measurements();
-        assert_eq!(s.graph.seeded_note_cost(synth), Some((0.0, 0.0)));
-        assert_eq!(s.graph.seeded_note_cost(effect), Some((0.0, 0.0)));
-        let _ = std::fs::remove_file(path);
+            // budget.cpp:769,840-842: the last block's shares become microseconds; an effect uses its CPU share.
+            let block_us = 128.0 / rate * 1e6;
+            let synth_seed = s.graph.seeded_note_cost(synth).ok_or("missing synth")?;
+            assert!((synth_seed.0 - 0.01 * block_us as f32).abs() < 1e-3, "rest seed at {rate}: {synth_seed:?}");
+            assert!((synth_seed.1 - 0.02 * block_us as f32).abs() < 1e-3, "note seed at {rate}: {synth_seed:?}");
+            let effect_seed = s.graph.seeded_note_cost(effect).ok_or("missing effect")?;
+            assert!((effect_seed.0 - 0.2 * block_us as f32).abs() < 1e-3, "effect rest seed at {rate}: {effect_seed:?}");
+            assert_eq!(effect_seed.1, -1.0, "an effect has no per-note cost");
+            let live = s.graph.note_cost(synth).ok_or("missing synth")?;
+            assert_eq!(live.rest, -1.0, "live rest must remain unmeasured");
+            assert_eq!(live.per_note, -1.0, "live per-note must remain unmeasured");
+
+            s.forget_measurements();
+            assert_eq!(s.graph.seeded_note_cost(synth), Some((0.0, 0.0)));
+            assert_eq!(s.graph.seeded_note_cost(effect), Some((0.0, 0.0)));
+            let _ = std::fs::remove_file(path);
+        }
         Ok(())
     }
 
