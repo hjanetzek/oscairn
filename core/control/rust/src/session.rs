@@ -83,7 +83,7 @@ pub use parts::{
 };
 pub(crate) use library::asset_items_of;
 pub use library::{AssetItems, LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
+pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;

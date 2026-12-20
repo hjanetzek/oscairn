@@ -48,7 +48,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       both layers, each `changed` or `missing` result a `session.status` notice in the words given.
       Extends `items.txt` or a transcript of its own: same id and hash, same hash and another id, same
       id and another hash, nothing.
-- [ ] 5. **Export collectors** (judgment: the largest piece, two layers' archive code). Exports carry
+- [x] 5. **Export collectors** (judgment: the largest piece, two layers' archive code). Exports carry
       the model items their Performances and Sounds name, with their types and licenses
       ([below](#exports-and-imports)); an install of such an archive lists what it lacks as
       `missingItems`. C++ `core/control/src/performance.cpp` and `library.cpp`, Rust

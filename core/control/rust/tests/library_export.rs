@@ -374,3 +374,149 @@ fn export_enforces_app_connection_permissions() -> Result<(), String> {
     }
     Ok(())
 }
+
+const MODEL_TYPE: &str = r#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#;
+
+/// RFC 0052: a model library installed as a package leaves it, with its type and license texts.
+fn write_model_library(home: &Path) -> Result<(), String> {
+    write_file(&home.join("Types/org.example/org.example.model.json"), MODEL_TYPE.as_bytes())?;
+    let root = home.join("Libraries/org.example");
+    write_file(
+        &root.join("library.json"),
+        br#"{"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    write_file(
+        &root.join("Models/One.omodel/model.json"),
+        br#"{"format":"org.example.model","version":1,"info":{"id":"same-id","name":"Alpha","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"payload":"one"}"#,
+    )?;
+    write_file(&root.join("Licenses/LICENSE.txt"), b"model terms")
+}
+
+/// A Performance whose one node names the model `id` with `sha256`, as its plugin lists it.
+fn write_model_performance(home: &Path, folder: &str, id: &str, model: &str, sha256: &str) -> Result<(), String> {
+    let doc = format!(
+        r#"{{"format":"oscairn.performance","version":14,"info":{{"id":"{id}","name":"Uses {model}","description":"","tags":[],"color":"","revision":"aaaaaaaaaaaaaaaa","parent":"","hash":"{}","origin":null}},"dependencies":{{"items":[{{"type":"org.example.model","id":"{model}","sha256":"{sha256}"}}]}},"nodes":[{{"key":"node-1","name":"organ","plugin":{{"format":"clap","id":"org.test.organ","version":"1.0.0","pathHint":""}},"inputs":[],"outputs":[],"noteInputs":1,"noteOutputs":0,"sound":null,"assets":[{{"library":"","path":"org.example.model:{model}","sha256":"{sha256}","optional":true}}]}}],"parts":[],"lock":{{"plugins":[]}}}}"#,
+        "0".repeat(64)
+    );
+    write_file(&home.join("Performances").join(folder).join("performance.json"), doc.as_bytes())
+}
+
+type ItemRef = (String, String, String);
+
+fn missing_items(reply: &Value) -> Result<Vec<ItemRef>, String> {
+    let result = reply.member("result").ok_or_else(|| format!("install failed: {reply:?}"))?;
+    as_array(result.member("missingItems"))?
+        .iter()
+        .map(|m| Ok((as_str(m.member("type"))?.to_owned(), as_str(m.member("id"))?.to_owned(), as_str(m.member("sha256"))?.to_owned())))
+        .collect()
+}
+
+fn notes_of(reply: &Value) -> Result<Vec<String>, String> {
+    let result = reply.member("result").ok_or_else(|| format!("export failed: {reply:?}"))?;
+    as_array(result.member("notes"))?.iter().map(|n| as_str(Some(n)).map(str::to_owned)).collect()
+}
+
+/// Installs `archive` on a fresh home (with the model library first when `with_model`), its missingItems.
+fn install_on_fresh_home(label: &str, archive: &Path, with_model: bool, as_library: bool) -> Result<(Vec<ItemRef>, Vec<String>, bool), String> {
+    let home = TempHome::new(label)?;
+    if with_model {
+        write_model_library(&home.path)?;
+    }
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let reply = call(&mut rpc, &mut session, "library.install", &format!(r#"{{"file":{},"asLibrary":{as_library}}}"#, quote(&archive.to_string_lossy())))?;
+    let missing = missing_items(&reply)?;
+    let models = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#)?;
+    let hashes = models
+        .member("result")
+        .map(|r| as_array(r.member("items")).map(|l| l.iter().filter_map(|i| as_str(i.member("sha256")).ok().map(str::to_owned)).collect()))
+        .transpose()?
+        .unwrap_or_default();
+    // A locked library keeps the license texts its package carried.
+    let kept = fs::read_dir(home.path.join("Libraries"))
+        .map(|d| d.flatten().any(|e| e.path().join("Licenses/org.example/LICENSE.txt").is_file()))
+        .unwrap_or(false);
+    Ok((missing, hashes, kept))
+}
+
+#[test]
+fn exports_carry_named_models_and_installs_list_missing_items() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = std::env::temp_dir().join(format!("oscairn-export-models-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let (with, gone, changed, absent) = (out.join("with.olib"), out.join("gone.olib"), out.join("changed.olib"), out.join("absent.olib"));
+    let (other, unknown) = ("1".repeat(64), "2".repeat(64));
+    let hash;
+    {
+        let home = TempHome::new("models")?;
+        write_model_library(&home.path)?;
+        let mut session = Session::new(48000.0, 256)?;
+        let mut rpc = JsonRpc::new();
+        let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+        let listed = call(&mut rpc, &mut session, "assets.items", r#"{"type":"org.example.model"}"#)?;
+        let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+        let [item] = items else { return Err(format!("one model expected: {listed:?}")) };
+        assert_eq!(as_str(item.member("library"))?, "org.example");
+        hash = as_str(item.member("sha256"))?.to_owned();
+        write_model_performance(&home.path, "With.oscairn", "1111111111111111", "same-id", &hash)?;
+        write_model_performance(&home.path, "Changed.oscairn", "2222222222222222", "same-id", &other)?;
+        write_model_performance(&home.path, "Gone.oscairn", "3333333333333333", "other-id", &unknown)?;
+        let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+        let export = |rpc: &mut JsonRpc, session: &mut Session, id: &str, file: &Path| -> Result<Vec<String>, String> {
+            notes_of(&call(rpc, session, "library.export", &format!(r#"{{"id":"{id}","file":{}}}"#, quote(&file.to_string_lossy())))?)
+        };
+        // Step 1: the model goes, its type and its library's license texts with it.
+        assert_eq!(export(&mut rpc, &mut session, "1111111111111111", &with)?, ["org.test.organ 1.0.0 was left out: it is not here"]);
+        let container = Container::open(&with).map_err(|e| e.to_string())?;
+        let manifest = Manifest::parse(container.manifest()).map_err(|e| e.to_string())?;
+        let lib_part = manifest.parts.iter().find(|p| p.kind == oscairn_package::manifest::Kind::Library).ok_or("no library part")?;
+        let kinds: Vec<(&str, &str, &str)> = lib_part.items.iter().map(|i| (i.kind.as_str(), i.id.as_str(), i.path.as_str())).collect();
+        assert_eq!(kinds, [("performance", "1111111111111111", "Performances/With.oscairn"), ("org.example.model", "same-id", "Models/One.omodel")]);
+        let unpack = out.join("unpacked");
+        let pkg = oscairn_package::read::read(&container, &unpack, &Selection::default()).map_err(|e| e.to_string())?;
+        let root_of = |kind| {
+            pkg.manifest.parts.iter().zip(&pkg.parts).find_map(|(part, state)| match state {
+                oscairn_package::read::PartState::Read { root, .. } if part.kind == kind => Some(root.clone()),
+                _ => None,
+            })
+        };
+        let lib = root_of(oscairn_package::manifest::Kind::Library).ok_or("library part not read")?;
+        assert!(lib.join("Models/One.omodel/model.json").is_file());
+        assert!(lib.join("Types/org.example/org.example.model.json").is_file());
+        let licenses = root_of(oscairn_package::manifest::Kind::Licenses).ok_or("no licenses part")?;
+        assert_eq!(fs::read_to_string(licenses.join("org.example/LICENSE.txt")).map_err(|e| e.to_string())?, "model terms");
+        // Step 3: the installed one goes and is said changed; step 4: said missing, and the export goes on.
+        assert_eq!(
+            export(&mut rpc, &mut session, "2222222222222222", &changed)?,
+            ["Model 'Alpha' has changed since it was saved; this device's goes", "org.test.organ 1.0.0 was left out: it is not here"]
+        );
+        assert_eq!(
+            export(&mut rpc, &mut session, "3333333333333333", &gone)?,
+            ["Model 'other-id' is not here: it was left out", "org.test.organ 1.0.0 was left out: it is not here"]
+        );
+        // Without the model here, the Performance goes alone.
+        fs::remove_dir_all(home.path.join("Libraries/org.example/Models")).map_err(|e| e.to_string())?;
+        let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+        assert_eq!(
+            export(&mut rpc, &mut session, "1111111111111111", &absent)?,
+            ["Model 'same-id' is not here: it was left out", "org.test.organ 1.0.0 was left out: it is not here"]
+        );
+    }
+    let model = |id: &str, sha: &str| ("org.example.model".to_owned(), id.to_owned(), sha.to_owned());
+    // The archive satisfies what it carries, locked or as the user's own copies; round trip: the same hash here.
+    for as_library in [true, false] {
+        let (missing, hashes, kept) = install_on_fresh_home("with", &with, false, as_library)?;
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(hashes, std::slice::from_ref(&hash));
+        assert_eq!(kept, as_library);
+    }
+    assert_eq!(install_on_fresh_home("changed", &changed, false, true)?.0, [model("same-id", &other)]);
+    assert_eq!(install_on_fresh_home("gone", &gone, false, true)?.0, [model("other-id", &unknown)]);
+    // An archive without the model: missing on a device without it, satisfied by a device with it.
+    assert_eq!(install_on_fresh_home("absent", &absent, false, true)?.0, [model("same-id", &hash)]);
+    assert!(install_on_fresh_home("absent-here", &absent, true, true)?.0.is_empty());
+    let _ = fs::remove_dir_all(&out);
+    Ok(())
+}

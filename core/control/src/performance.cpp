@@ -645,6 +645,37 @@ void checkItemDependencies(V document){
         ++actual;
     }
 }
+
+// A document's saved dependencies.items (RFC 0052) as its reader checks them; none before Performance 14 and Sound 9.
+std::vector<Control::ItemRef> savedItemDependencies(V document){
+    std::vector<Control::ItemRef> out;
+    if(!member(document,"dependencies"))return out;
+    for(auto i:array(field(field(document,"dependencies"),"items"),4096)){
+        fields(i,{"type","id","sha256"});
+        Control::ItemRef d{text(field(i,"type")),text(field(i,"id")),text(field(i,"sha256"))};
+        if(!validItemReference(d.type,d.id) || !validItemHash(d.sha256))bad("invalid model item reference");
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+// The load rule's pick (RFC 0052, "Which item a state gets") among the installed items of its type in assets.items'
+// order: the step that found it, 1 to 3, with the item (its path its folder); 0 when none does (step 4).
+int pickItem(const Control::ItemRef& d,const std::vector<Control::LibraryItem>& all,Control::LibraryItem& pick){
+    std::vector<Control::LibraryItem> listed;
+    try{listed=assetItemsOf(d.type,0,all).items;}catch(const std::invalid_argument&){return 0;} // a type not known here
+    for(int step=1;step<=3;++step)for(const auto& i:listed)
+        if(step==1?i.id==d.id && i.hash==d.sha256:step==2?i.hash==d.sha256:i.id==d.id){pick=i;pick.path=fs::path(i.path).parent_path().string();return step;}
+    return 0;
+}
+// RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
+std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wanted,const std::vector<Control::LibraryItem>& all){
+    const auto key=[](const Control::ItemRef& r){return std::tie(r.type,r.id,r.sha256);};
+    std::sort(wanted.begin(),wanted.end(),[&](const auto& a,const auto& b){return key(a)<key(b);});
+    wanted.erase(std::unique(wanted.begin(),wanted.end(),[&](const auto& a,const auto& b){return key(a)==key(b);}),wanted.end());
+    std::vector<Control::ItemRef> out;Control::LibraryItem pick;
+    for(const auto& d:wanted)if(const auto step=pickItem(d,all,pick);(step==0 || step==3) && out.size()<4096)out.push_back(d);
+    return out;
+}
 }
 
 void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
@@ -839,6 +870,7 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
         };
         for(const auto& m:manifests)for(auto ref:assetsOf(m)){
             if(std::string handler,id;assets::contentRef(ref.path,handler,id)){stageContent(handler,id);continue;}
+            if(ref.library.empty() && ref.path.substr(0,ref.path.find(':')).find('.')!=std::string::npos && ref.path.find(':')!=std::string::npos)continue; // a model item reference (RFC 0052): the items it names go below
             const auto source=assets_.resolve(ref);
             std::string holder,relative;
             if(assets_.libraryVersion(ref.library).empty() && assets_.locate(source.parent_path(),holder,relative) && !assets_.libraryVersion(holder).empty())ref.library=holder; // found in another library by its bytes
@@ -849,6 +881,31 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
         }
         for(const auto& library:licensed)if(const auto from=assets_.libraryTerms(library).licenses;!from.empty())
             {fs::create_directories(stage/"Licenses");fs::copy(from,stage/"Licenses"/library,fs::copy_options::recursive);}
+        // The model items they name (RFC 0052, "Exports and imports"): each the one the load rule's steps 1 to 3 pick, whole,
+        // with its type (stageItem) and the license texts its library was installed with. A step 3 pick goes and is said
+        // changed; a step 4 entry is said missing and the export goes on.
+        // shortcut: an installed library keeps no license expression or source, so its texts go without a source; add once installs keep them.
+        {
+            const auto all=library().allItems();
+            std::set<std::tuple<std::string,std::string,std::string>> named;
+            const auto documents=manifests;
+            for(const auto& m:documents){
+                const auto bytes=state_files::read(m,4*1024*1024);
+                const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+                if(!doc)bad("invalid JSON in "+m.string());
+                for(const auto& d:savedItemDependencies(doc.get())){
+                    if(!named.insert({d.type,d.id,d.sha256}).second)continue;
+                    LibraryItem pick;const auto step=pickItem(d,all,pick);
+                    const auto t=itemType(d.type);const auto typeName=t && !t->name.empty()?t->name:d.type;
+                    if(!step){notes.push_back(typeName+" '"+d.id+"' is not here: it was left out");continue;}
+                    if(step==3)notes.push_back(typeName+" '"+pick.name+"' has changed since it was saved; this device's goes");
+                    std::vector<PartSource> none;stageItem(pick,stage,package,none,notes);
+                    const auto texts=library().libraries()/pick.library/"Licenses";
+                    if(std::error_code e;!pick.library.empty() && fs::is_directory(fs::symlink_status(texts,e)) && !fs::exists(stage/"Licenses"/pick.library,e))
+                        {fs::create_directories(stage/"Licenses");fs::copy(texts,stage/"Licenses"/pick.library,fs::copy_options::recursive);}
+                }
+            }
+        }
         // A package with parts (RFC 0050, "Exports"): its own library part (the tree staged above), each build part of the
         // plugins its items use, every platform's the store has (this device's from its saved path while it holds the locked
         // build), the required libraries of the packages those plugins came from (their init libraries), and a licenses part.
@@ -2812,6 +2869,8 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     mergeLock(readLock(d));
     if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
     checkItemDependencies(d);
+    // shortcut: the whole document's model items, even for chosen parts; narrow to their nodes' if a partial import reports too much.
+    auto wanted=savedItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});
     // The parts that come: those chosen, and the buses they play through or send to, and theirs.
     const auto partList=array(field(d,"parts"),256);
@@ -3047,6 +3106,7 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     for(const auto& s:scenes)nextScene_=std::max(nextScene_,s.id+1);
     scenes_.insert(scenes_.end(),scenes.begin(),scenes.end());
     commit(); // one step to undo
+    result.missingItems=missingItemsOf(std::move(wanted),library().allItems());
     return result;
 }
 
@@ -3149,6 +3209,7 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
             out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string(),appConsent_);
         }catch(...){std::error_code e;fs::remove_all(into,e);throw;}
         std::error_code e;fs::remove_all(into,e);
+        out.missingItems=missingItemsOf(std::move(out.missingItems),library().allItems());
         return out;
     }
     const auto p=readPackage(file,into);
@@ -3159,7 +3220,8 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
     const auto kind=p.kind=="asset"?std::string("asset"):p.kind!="plugin" && asLibrary?std::string("library"):std::string();
     const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
     if(const auto why=kind.empty()?std::string():ownerConflict(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer,false);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error("refused: "+why);}
-    const auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    out.missingItems=missingItemsOf(std::move(out.missingItems),library().allItems());
     if(!kind.empty())ownerKept(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer);
     // From a file, no repository and no version, but a plugin package's: its first plugin's, the package's unless that plugin names its own.
     // Its manifest's SHA-256, its identity, as a repository's index lists it (RFC 0031).
@@ -3225,6 +3287,8 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             const auto bytes=state_files::read(manifest(i),4*1024*1024);
             const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
             for(auto node:nodeList(doc.get())){const V plugin=field(node,"plugin");used.insert({text(field(plugin,"format")),text(field(plugin,"id")),text(field(plugin,"version"))});}
+            // The model items it names, for installArchive's missingItems once everything is in (RFC 0052).
+            if(i.kind=="performance" || i.kind=="sound")for(auto& d:savedItemDependencies(doc.get()))out.missingItems.push_back(std::move(d));
         }
         std::set<std::pair<std::string,std::string>> revoked; // builds not installed (a revoked key's, another signer's), by plugin ID and path (a bundle holding several plugins is listed for each)
         std::set<std::pair<std::string,std::string>> replaced; // builds here, by plugin ID and platform, that `replace` puts the archive's over
@@ -3736,7 +3800,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     {std::lock_guard lock(recordedMutex);records=readRecorded();}
     const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
     auto add=[&](const Installed& i){out.added+=i.added;out.skipped+=i.skipped;out.otherBuild=out.otherBuild || i.otherBuild;
-        out.notes.insert(out.notes.end(),i.notes.begin(),i.notes.end());out.code.insert(out.code.end(),i.code.begin(),i.code.end());};
+        out.notes.insert(out.notes.end(),i.notes.begin(),i.notes.end());out.code.insert(out.code.end(),i.code.begin(),i.code.end());
+        out.missingItems.insert(out.missingItems.end(),i.missingItems.begin(),i.missingItems.end());};
     // Shared asset libraries: the signer owns the ID here, one listing per version, never older than what is here.
     std::vector<StagedParts::Unit*> assetsToInstall;
     for(auto& u:staged.assets){
@@ -3954,6 +4019,9 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(asLibrary && !fs::exists(root))undo.push_back([this,root]{std::error_code e;fs::remove_all(root,e);});
             else if(asLibrary)keep(root);
             add(installUnpacked(u->package,u->into,asLibrary,items,acceptUnsignedCode,false,false,false,false));
+            // A locked library keeps its package's license texts, which an export of its items carries (RFC 0052).
+            if(asLibrary)for(const auto& q:p.parts)if(q.kind=="licenses" && !q.root.empty() && q.root!="-"){
+                std::error_code e;fs::remove_all(root/"Licenses",e);fs::copy(q.root,root/"Licenses",fs::copy_options::recursive);}
             // One the same as what is here (one version, one listing) is left as it is, its owner too.
             if(asLibrary && recordedListing(records,"library",p.parts[u->part].id,p.parts[u->part].version).empty())ownerKept("library",u->package.id,p.parts[u->part].version,signer);
         }

@@ -1521,6 +1521,74 @@ int main(int argc, char** argv)
             b.loadPerformanceFromLibrary(shared);
             check(b.performanceInfo().name == "Old", "with the newer library gone, the first copy is the one used");
         }
+        // RFC 0052: exports carry the model items their Performances name (the load rule's pick), with their type and their
+        // library's license texts; an install lists what neither the archive nor the device has as missingItems.
+        {
+            const std::string type = R"({"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"})";
+            const auto writeFile = [](const fs::path& f, const std::string& text) { fs::create_directories(f.parent_path()); std::ofstream(f, std::ios::binary | std::ios::trunc) << text; };
+            const auto modelLibrary = [&](const fs::path& home) {
+                writeFile(home / "Types/org.example/org.example.model.json", type);
+                const auto root = home / "Libraries/org.example";
+                writeFile(root / "library.json", R"({"id":"org.example","name":"Example","items":[{"kind":"org.example.model","id":"same-id","name":"Alpha","path":"Models/One.omodel","signatures":[]}]})");
+                writeFile(root / "Models/One.omodel/model.json", R"({"format":"org.example.model","version":1,"info":{"id":"same-id","name":"Alpha","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"payload":"one"})");
+                writeFile(root / "Licenses/LICENSE.txt", "model terms");
+            };
+            const auto performance = [&](const fs::path& home, const std::string& folder, const std::string& id, const std::string& model, const std::string& sha) {
+                writeFile(home / "Performances" / folder / "performance.json",
+                          R"({"format":"oscairn.performance","version":14,"info":{"id":")" + id + R"(","name":"Uses )" + model + R"(","description":"","tags":[],"color":"","revision":"aaaaaaaaaaaaaaaa","parent":"","hash":")" + std::string(64, '0') +
+                          R"(","origin":null},"dependencies":{"items":[{"type":"org.example.model","id":")" + model + R"(","sha256":")" + sha + R"("}]},"nodes":[{"key":"node-1","name":"organ","plugin":{"format":"clap","id":"org.test.organ","version":"1.0.0","pathHint":""},"inputs":[],"outputs":[],"noteInputs":1,"noteOutputs":0,"sound":null,"assets":[{"library":"","path":"org.example.model:)" +
+                          model + R"(","sha256":")" + sha + R"(","optional":true}]}],"parts":[],"lock":{"plugins":[]}})");
+            };
+            const auto with = temp.path / "model-with.olib", changed = temp.path / "model-changed.olib", gone = temp.path / "model-gone.olib", absent = temp.path / "model-absent.olib";
+            const std::string other(64, '1'), unknown(64, '2'), left = "org.test.organ 1.0.0 was left out: it is not here";
+            std::string hash;
+            {
+                device(temp.path / "models");
+                modelLibrary(temp.path / "models");
+                Session a(48000, 64);
+                a.libraryRescan();
+                const auto listed = a.assetItems("org.example.model", 0).items;
+                check(listed.size() == 1 && listed[0].library == "org.example", "the model library's item is listed");
+                hash = listed.empty() ? std::string() : listed[0].hash;
+                performance(temp.path / "models", "With.oscairn", "1111111111111111", "same-id", hash);
+                performance(temp.path / "models", "Changed.oscairn", "2222222222222222", "same-id", other);
+                performance(temp.path / "models", "Gone.oscairn", "3333333333333333", "other-id", unknown);
+                a.libraryRescan();
+                check(a.exportLibraryItem("1111111111111111", with.string()) == std::vector<std::string>{left}, "the model it names goes with it");
+                const auto contents = a.archiveContents(with.string());
+                check(contents.items.size() == 2 && contents.items[1].kind == "org.example.model" && contents.items[1].id == "same-id", "the export lists the model item");
+                check(a.exportLibraryItem("2222222222222222", changed.string()) == std::vector<std::string>{"Model 'Alpha' has changed since it was saved; this device's goes", left},
+                      "a step 3 pick goes, said changed");
+                check(a.exportLibraryItem("3333333333333333", gone.string()) == std::vector<std::string>{"Model 'other-id' is not here: it was left out", left}, "a step 4 entry is said missing");
+                fs::remove_all(temp.path / "models/Libraries/org.example/Models");
+                a.libraryRescan();
+                check(a.exportLibraryItem("1111111111111111", absent.string()) == std::vector<std::string>{"Model 'same-id' is not here: it was left out", left}, "without the model, the Performance goes alone");
+            }
+            using Missing = std::vector<std::tuple<std::string, std::string, std::string>>;
+            int homes = 0;
+            const auto install = [&](const fs::path& file, bool withModel, bool asLibrary, std::vector<std::string>* hashes = nullptr, bool* kept = nullptr) {
+                const auto home = temp.path / ("models-" + std::to_string(++homes));
+                device(home);
+                if(withModel) modelLibrary(home);
+                Session b(48000, 64);
+                b.libraryRescan();
+                Missing out;
+                for(const auto& m : b.installArchive(file.string(), asLibrary, {}, true).missingItems) out.emplace_back(m.type, m.id, m.sha256);
+                if(hashes) for(const auto& i : b.assetItems("org.example.model", 0).items) hashes->push_back(i.hash);
+                if(kept) { *kept = false; std::error_code e; for(fs::directory_iterator it(home / "Libraries", e), end; !e && it != end; it.increment(e)) *kept = *kept || fs::is_regular_file(it->path() / "Licenses/org.example/LICENSE.txt"); }
+                return out;
+            };
+            for(const bool asLibrary : {true, false}) {
+                std::vector<std::string> hashes; bool kept = false;
+                check(install(with, false, asLibrary, &hashes, &kept).empty(), "the archive satisfies the model it carries");
+                check(hashes == std::vector<std::string>{hash}, "round trip: the model arrives with its hash");
+                check(kept == asLibrary, "a locked library keeps the license texts its package carried");
+            }
+            check(install(changed, false, true) == Missing{{"org.example.model", "same-id", other}}, "a changed model is missing at steps 1 and 2");
+            check(install(gone, false, true) == Missing{{"org.example.model", "other-id", unknown}}, "a model nowhere is missing");
+            check(install(absent, false, true) == Missing{{"org.example.model", "same-id", hash}}, "an archive without the model, on a device without it");
+            check(install(absent, true, true).empty(), "an archive without the model, on a device with it");
+        }
     }
     catch(const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); ++failures; }
     if(!failures) std::puts("ok: export, install as the user's own and as a library, reinstall, uninstall, chosen items and plugins from the store");

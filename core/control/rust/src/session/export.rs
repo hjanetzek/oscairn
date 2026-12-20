@@ -3,7 +3,7 @@
 //! (`Session::exportLibraryItem`, `Session::exportLibrary`, `Session::stageItem`,
 //! `Session::exportArchive` in `core/control/src/performance.cpp`).
 
-use super::performance::{assets_root, bad, sha256_file, AssetRef};
+use super::performance::{assets_root, bad, pick_item, saved_item_dependencies, sha256_file, AssetRef};
 use super::{LockEntry, Session};
 use crate::files::{data_home, info, item_types, library, setlist, signing, write_atomically};
 use crate::json::{self, Value};
@@ -962,6 +962,9 @@ impl Session {
                     let _ = export_content_asset(&assets, handler, id, &types)?;
                     continue;
                 }
+                if r.library.is_empty() && r.path.split_once(':').is_some_and(|(t, _)| t.contains('.')) {
+                    continue; // a model item reference (RFC 0052): the items it names go below
+                }
                 let source = resolve_asset(&assets, &mut r)?;
                 if asset_library_version(&assets, &r.library).is_empty() {
                     if let Some(holder) = source.parent().and_then(|p| locate_asset_library(&assets, p)) {
@@ -985,6 +988,38 @@ impl Session {
         for lib_id in &licensed {
             if let Some(lic_from) = asset_library_licenses(&assets, lib_id) {
                 copy_entry(&lic_from, &stage.join("Licenses").join(lib_id), true)?;
+            }
+        }
+        // The model items they name (RFC 0052, "Exports and imports"): each the one the load rule's steps 1 to 3 pick, whole,
+        // with its type (stage_item) and the license texts its library was installed with. A step 3 pick goes and is said
+        // changed; a step 4 entry is said missing and the export goes on.
+        // shortcut: an installed library keeps no license expression or source, so its texts go without a source; add once installs keep them.
+        {
+            let all = self.library()?.all_items().to_vec();
+            let mut named = BTreeSet::new();
+            for m in manifests.clone() {
+                let bytes = info::read_bounded(&m, MAX_DOCUMENT_BYTES)?;
+                let doc = json::parse(&bytes).ok_or_else(|| bad(format!("invalid JSON in {}", m.display())))?;
+                for d in saved_item_dependencies(&doc)? {
+                    if !named.insert(d.clone()) {
+                        continue;
+                    }
+                    let type_name = item_types::item_type(&types, &d.kind).filter(|t| !t.name.is_empty()).map_or_else(|| d.kind.clone(), |t| t.name.clone());
+                    let Some((step, pick)) = pick_item(&d, &types, &all) else {
+                        notes.push(format!("{type_name} '{}' is not here: it was left out", d.id));
+                        continue;
+                    };
+                    if step == 3 {
+                        notes.push(format!("{type_name} '{}' has changed since it was saved; this device's goes", pick.name));
+                    }
+                    let mut none = Vec::new();
+                    self.stage_item(&pick, stage, &mut package, &mut none, &mut notes)?;
+                    let texts = libraries_dir.join(&pick.library).join("Licenses");
+                    let to = stage.join("Licenses").join(&pick.library);
+                    if !pick.library.is_empty() && fs::symlink_metadata(&texts).is_ok_and(|m| m.file_type().is_dir()) && !to.exists() {
+                        copy_entry(&texts, &to, true)?;
+                    }
+                }
             }
         }
         let parts_dir = library::staging_folder("export")?;
