@@ -265,8 +265,8 @@ pub fn write(value: &Value, out: &mut Vec<u8>) {
                 Kind::Array => {
                     out.push(b'[');
                     pending.push(Item::Byte(b']'));
-                    for i in (0..value.items.len()).rev() {
-                        pending.push(Item::Value(&value.items[i]));
+                    for (i, item) in value.items.iter().enumerate().rev() {
+                        pending.push(Item::Value(item));
                         if i != 0 {
                             pending.push(Item::Byte(b','));
                         }
@@ -275,8 +275,7 @@ pub fn write(value: &Value, out: &mut Vec<u8>) {
                 Kind::Object => {
                     out.push(b'{');
                     pending.push(Item::Byte(b'}'));
-                    for i in (0..value.members.len()).rev() {
-                        let member = &value.members[i];
+                    for (i, member) in value.members.iter().enumerate().rev() {
                         pending.push(Item::Value(&member.value));
                         pending.push(Item::Byte(b':'));
                         pending.push(Item::Quote(&member.name));

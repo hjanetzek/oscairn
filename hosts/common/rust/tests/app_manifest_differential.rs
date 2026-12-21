@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Differential for hosts/common/AppManifest.cpp, using its real C++ reader and real files.
+// The oracles are built with the system C++ compiler, which the Windows CI job runs without (as core/hardware/rust's).
+#![cfg(not(windows))]
 
 use oscairn_hosts_common::app_manifest::{self, AppManifest};
 use std::path::{Path, PathBuf};
@@ -176,7 +178,8 @@ fn unhex(text: &str) -> Vec<u8> {
                 b'a'..=b'f' => c - b'a' + 10,
                 _ => panic!("oracle hex"),
             };
-            digit(pair[0]) << 4 | digit(pair[1])
+            let [high, low] = pair else { panic!("oracle hex") };
+            digit(*high) << 4 | digit(*low)
         })
         .collect()
 }
