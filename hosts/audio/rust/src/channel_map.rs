@@ -4,6 +4,8 @@
 /// `Graph::maxAudioChannels` (`core/engine/include/oscairn/graph.h`): the most channels either direction.
 pub const MAX_AUDIO_CHANNELS: u32 = 256;
 
+use std::collections::BTreeMap;
+
 /// Why a channel list or audio configuration is refused (`AudioConfiguration::parseChannels` and `validate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -17,27 +19,239 @@ pub enum ConfigError {
     CustomOutputsWithoutExplicit,
     /// `validate`: a channel is at or beyond `deviceChannels`.
     ChannelBeyondDevice,
+    /// An option or validation error with the C++ header's message.
+    Invalid(&'static str),
 }
 
-/// The `AudioConfiguration` fields `ChannelMap` reads (`hosts/audio/AudioConfiguration.h`).
+impl ConfigError {
+    /// The corresponding `std::invalid_argument` message where the header has one.
+    pub fn message(self) -> &'static str {
+        match self {
+            ConfigError::EmptyOrIncomplete => "Empty or incomplete audio channel list (use none to disable inputs)",
+            ConfigError::InvalidOrDuplicateChannel => "Invalid or duplicate device channel",
+            ConfigError::NoOutputs => "Audio device needs at least one output",
+            ConfigError::CustomOutputsWithoutExplicit => "Custom outputs require explicit selection",
+            ConfigError::ChannelBeyondDevice => "A mapped channel is beyond --device-channels",
+            ConfigError::Invalid(message) => message,
+        }
+    }
+}
+
+/// `hosts/audio/AudioConfiguration.h`'s audio, panel, keyboard and profile options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioConfiguration {
+    pub input_device: String,
+    pub output_device: String,
     pub inputs: Vec<u32>,
     pub outputs: Vec<u32>,
     pub explicit_outputs: bool,
+    pub buffer_frames: u32,
     pub device_channels: u32,
+    pub sample_rate: u32,
+    pub panel_device: String,
+    pub panel_map: String,
+    pub keyboard_device: String,
+    pub keyboard_local_off: bool,
+    pub input_keys: String,
+    pub input_key_map: BTreeMap<u16, String>,
+    pub profile: String,
+    pub controllers: Vec<String>,
+    pub null_device: bool,
 }
 
 impl Default for AudioConfiguration {
     fn default() -> Self {
-        AudioConfiguration { inputs: Vec::new(), outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }
+        AudioConfiguration {
+            input_device: String::new(),
+            output_device: String::new(),
+            inputs: Vec::new(),
+            outputs: vec![0, 1],
+            explicit_outputs: false,
+            buffer_frames: 0,
+            device_channels: 0,
+            sample_rate: 0,
+            panel_device: String::new(),
+            panel_map: String::new(),
+            keyboard_device: String::new(),
+            keyboard_local_off: false,
+            input_keys: String::new(),
+            input_key_map: BTreeMap::new(),
+            profile: String::new(),
+            controllers: Vec::new(),
+            null_device: false,
+        }
     }
 }
 
 impl AudioConfiguration {
-    /// A channel list: `"none"` is empty; otherwise comma-separated unique zero-based indices 0..=255
-    /// (`AudioConfiguration.h`'s `parseChannels`). Parsing matches `std::from_chars` for `uint32_t`: decimal
-    /// digits only, no sign or whitespace, overflow rejected.
+    /// Whether `name` is one of the audio options (`AudioConfiguration::isOption`).
+    pub fn is_option(name: &str) -> bool {
+        matches!(
+            name,
+            "--audio-inputs"
+                | "--audio-outputs"
+                | "--input-device"
+                | "--output-device"
+                | "--buffer-frames"
+                | "--device-channels"
+                | "--sample-rate"
+                | "--panel-device"
+                | "--panel-map"
+                | "--keyboard-device"
+                | "--keyboard-local"
+                | "--input-keys"
+                | "--input-key-map"
+                | "--device-profile"
+                | "--controller"
+                | "--audio"
+        )
+    }
+
+    /// Sets one option, with the same acceptance rules and error messages as `setOption`.
+    pub fn set_option(&mut self, name: &str, value: &str) -> Result<(), ConfigError> {
+        if value.is_empty() || value.as_bytes().contains(&0) {
+            return Err(ConfigError::Invalid("Empty or invalid audio option"));
+        }
+        match name {
+            "--audio-inputs" => self.inputs = Self::parse_channels(value)?,
+            "--audio-outputs" => {
+                self.outputs = Self::parse_channels(value)?;
+                self.explicit_outputs = true;
+            }
+            "--input-device" => self.input_device = value.to_string(),
+            "--output-device" => self.output_device = value.to_string(),
+            "--panel-device" => self.panel_device = value.to_string(),
+            "--panel-map" => self.panel_map = value.to_string(),
+            "--keyboard-device" => self.keyboard_device = value.to_string(),
+            "--keyboard-local" => {
+                if value != "off" {
+                    return Err(ConfigError::Invalid("--keyboard-local takes off"));
+                }
+                self.keyboard_local_off = true;
+            }
+            "--input-keys" => self.input_keys = value.to_string(),
+            "--input-key-map" => self.input_key_map = Self::parse_key_map(value)?,
+            "--device-profile" => self.profile = value.to_string(),
+            "--controller" => {
+                let path = std::path::absolute(value).map_err(|_| ConfigError::Invalid("Invalid audio controller path"))?;
+                self.controllers.push(path.to_string_lossy().into_owned());
+            }
+            "--buffer-frames" => self.buffer_frames = Self::number(value, 16, 8192, "--buffer-frames is 16 to 8192")?,
+            "--device-channels" => self.device_channels = Self::number(value, 1, 256, "--device-channels is 1 to 256")?,
+            "--sample-rate" => self.sample_rate = Self::number(value, 8000, 384000, "--sample-rate is 8000 to 384000")?,
+            "--audio" => {
+                if value != "null" {
+                    return Err(ConfigError::Invalid("--audio takes null"));
+                }
+                self.null_device = true;
+            }
+            _ => return Err(ConfigError::Invalid("Unknown audio option")),
+        }
+        Ok(())
+    }
+
+    /// Checks all configuration invariants (`AudioConfiguration::validate`).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for list in [&self.inputs, &self.outputs] {
+            let mut seen = [false; 256];
+            for &channel in list {
+                if channel >= 256 {
+                    return Err(ConfigError::InvalidOrDuplicateChannel);
+                }
+                if seen[channel as usize] {
+                    return Err(ConfigError::InvalidOrDuplicateChannel);
+                }
+                seen[channel as usize] = true;
+            }
+        }
+        if self.outputs.is_empty() {
+            return Err(ConfigError::NoOutputs);
+        }
+        if !self.explicit_outputs && self.outputs.as_slice() != [0, 1] {
+            return Err(ConfigError::CustomOutputsWithoutExplicit);
+        }
+        if self.input_device.as_bytes().contains(&0) || self.output_device.as_bytes().contains(&0) {
+            return Err(ConfigError::Invalid("Invalid audio device name"));
+        }
+        if self.panel_device.is_empty() != self.panel_map.is_empty() {
+            return Err(ConfigError::Invalid("--panel-device and --panel-map come together"));
+        }
+        if self.keyboard_local_off && self.keyboard_device.is_empty() {
+            return Err(ConfigError::Invalid("--keyboard-local needs --keyboard-device"));
+        }
+        if self.input_keys.is_empty() != self.input_key_map.is_empty() {
+            return Err(ConfigError::Invalid("--input-keys and --input-key-map come together"));
+        }
+        for list in [&self.inputs, &self.outputs] {
+            for &channel in list {
+                if self.device_channels != 0 && channel >= self.device_channels {
+                    return Err(ConfigError::ChannelBeyondDevice);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Revalidates and renders the options in the C++ header's order.
+    pub fn arguments(&self) -> Result<Vec<String>, ConfigError> {
+        self.validate()?;
+        let channels = |values: &[u32]| values.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let mut args = Vec::new();
+        if self.null_device {
+            args.extend(["--audio".to_string(), "null".to_string()]);
+        }
+        if !self.input_device.is_empty() {
+            args.extend(["--input-device".to_string(), self.input_device.clone()]);
+        }
+        if !self.output_device.is_empty() {
+            args.extend(["--output-device".to_string(), self.output_device.clone()]);
+        }
+        if !self.inputs.is_empty() {
+            args.extend(["--audio-inputs".to_string(), channels(&self.inputs)]);
+        }
+        if self.explicit_outputs {
+            args.extend(["--audio-outputs".to_string(), channels(&self.outputs)]);
+        }
+        if self.buffer_frames != 0 {
+            args.extend(["--buffer-frames".to_string(), self.buffer_frames.to_string()]);
+        }
+        if self.device_channels != 0 {
+            args.extend(["--device-channels".to_string(), self.device_channels.to_string()]);
+        }
+        if self.sample_rate != 0 {
+            args.extend(["--sample-rate".to_string(), self.sample_rate.to_string()]);
+        }
+        if !self.panel_device.is_empty() {
+            args.extend(["--panel-device".to_string(), self.panel_device.clone(), "--panel-map".to_string(), self.panel_map.clone()]);
+        }
+        if !self.keyboard_device.is_empty() {
+            args.extend(["--keyboard-device".to_string(), self.keyboard_device.clone()]);
+        }
+        if self.keyboard_local_off {
+            args.extend(["--keyboard-local".to_string(), "off".to_string()]);
+        }
+        if !self.input_keys.is_empty() {
+            let map = self.input_key_map.iter().map(|(code, function)| format!("{code}={function}")).collect::<Vec<_>>().join(",");
+            args.extend(["--input-keys".to_string(), self.input_keys.clone(), "--input-key-map".to_string(), map]);
+        }
+        if !self.profile.is_empty() {
+            args.extend(["--device-profile".to_string(), self.profile.clone()]);
+        }
+        for controller in &self.controllers {
+            args.extend(["--controller".to_string(), controller.clone()]);
+        }
+        Ok(args)
+    }
+
+    /// Parses an unsigned decimal integer in the inclusive range (`AudioConfiguration::number`).
+    pub fn number(value: &str, low: u32, high: u32, why: &'static str) -> Result<u32, ConfigError> {
+        match parse_u32_digits(value) {
+            Some(number) if number >= low && number <= high => Ok(number),
+            _ => Err(ConfigError::Invalid(why)),
+        }
+    }
+
+    /// A channel list: `"none"` is empty; otherwise unique decimal indices 0..=255.
     pub fn parse_channels(text: &str) -> Result<Vec<u32>, ConfigError> {
         if text == "none" {
             return Ok(Vec::new());
@@ -50,11 +264,11 @@ impl AudioConfiguration {
                 Some(at) => &rest[..at],
                 None => rest,
             };
-            let n = parse_u32_digits(item).ok_or(ConfigError::InvalidOrDuplicateChannel)?;
-            if n >= 256 || result.contains(&n) {
-                return Err(ConfigError::InvalidOrDuplicateChannel);
+            let number = parse_u32_digits(item).ok_or(ConfigError::Invalid("Audio channels must be unique zero-based indices 0..255"))?;
+            if number >= 256 || result.contains(&number) {
+                return Err(ConfigError::Invalid("Audio channels must be unique zero-based indices 0..255"));
             }
-            result.push(n);
+            result.push(number);
             match comma {
                 None => return Ok(result),
                 Some(at) => rest = &rest[at + 1..],
@@ -63,47 +277,44 @@ impl AudioConfiguration {
         Err(ConfigError::EmptyOrIncomplete)
     }
 
-    /// Checks the channel lists and device channel count (`AudioConfiguration.h`'s `validate`, the checks
-    /// `ChannelMap` and the audio options make).
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        for list in [&self.inputs, &self.outputs] {
-            let mut seen = [false; 256];
-            for &c in list {
-                if c >= 256 || seen[c as usize] {
-                    return Err(ConfigError::InvalidOrDuplicateChannel);
-                }
-                seen[c as usize] = true;
+    /// Parses `CODE=FUNCTION,...`; codes are 0..=767 and occur once (`parseKeyMap`).
+    pub fn parse_key_map(text: &str) -> Result<BTreeMap<u16, String>, ConfigError> {
+        let mut result = BTreeMap::new();
+        let mut rest = text;
+        loop {
+            let comma = rest.find(',');
+            let item = match comma {
+                Some(at) => &rest[..at],
+                None => rest,
+            };
+            let equals = item.find('=').ok_or(ConfigError::Invalid("--input-key-map is CODE=FUNCTION,..."))?;
+            if equals + 1 == item.len() {
+                return Err(ConfigError::Invalid("--input-key-map is CODE=FUNCTION,..."));
+            }
+            let code = Self::number(&item[..equals], 0, 767, "an input key's code is 0 to 767")? as u16;
+            if result.contains_key(&code) {
+                return Err(ConfigError::Invalid("an input key's code is given twice"));
+            }
+            result.insert(code, item[equals + 1..].to_string());
+            match comma {
+                None => return Ok(result),
+                Some(at) => rest = &rest[at + 1..],
             }
         }
-        if self.outputs.is_empty() {
-            return Err(ConfigError::NoOutputs);
-        }
-        if !self.explicit_outputs && self.outputs.as_slice() != [0, 1] {
-            return Err(ConfigError::CustomOutputsWithoutExplicit);
-        }
-        for list in [&self.inputs, &self.outputs] {
-            for &c in list {
-                if self.device_channels != 0 && c >= self.device_channels {
-                    return Err(ConfigError::ChannelBeyondDevice);
-                }
-            }
-        }
-        Ok(())
     }
 }
 
-/// `std::from_chars` for an unsigned decimal integer, as `parseChannels` uses it: digits only, no leading `+`
-/// or whitespace, overflowing values rejected.
+/// `std::from_chars` for an unsigned decimal integer: digits only, no sign or whitespace, overflow rejected.
 fn parse_u32_digits(item: &str) -> Option<u32> {
     if item.is_empty() {
         return None;
     }
     let mut value = 0u32;
-    for b in item.bytes() {
-        if !b.is_ascii_digit() {
+    for byte in item.bytes() {
+        if !byte.is_ascii_digit() {
             return None;
         }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        value = value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
     }
     Some(value)
 }
