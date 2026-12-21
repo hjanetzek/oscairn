@@ -1,4 +1,4 @@
-# From the locks' checksums (ui/Cargo.lock, hosts/audio-device/Cargo.lock, core/Cargo.lock) (os/scripts/ui-crates.py): each crate file's SHA-256
+# From the locks' checksums (ui/Cargo.lock, hosts/audio-device/Cargo.lock, core/Cargo.lock, tools/midi-monitor/rust/Cargo.lock) (os/scripts/ui-crates.py): each crate file's SHA-256
 sha256  01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2  ab_glyph-0.2.32.crate
 sha256  366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618  ab_glyph_rasterizer-0.1.10.crate
 sha256  320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa  adler2-2.0.1.crate
@@ -603,3 +603,4 @@ sha256  b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20  typenu
 sha256  accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426  vcpkg-0.2.15.crate
 sha256  ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b  wasi-0.11.1+wasi-snapshot-preview1.crate
 sha256  85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa  zeroize-1.9.2.crate
+sha256  f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe  pin-project-lite-0.2.19.crate
