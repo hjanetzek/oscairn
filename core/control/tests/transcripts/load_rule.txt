@@ -26,6 +26,8 @@
 < {"jsonrpc":"2.0","id":10,"result":{"saved":true}}
 > {"jsonrpc":"2.0","id":11,"method":"performance.save","params":{"directory":"<data>/p4"}}
 < {"jsonrpc":"2.0","id":11,"result":{"saved":true}}
+> {"jsonrpc":"2.0","id":16,"method":"performance.save","params":{"directory":"<data>/p5"}}
+< {"jsonrpc":"2.0","id":16,"result":{"saved":true}}
 > {"jsonrpc":"2.0","id":12,"method":"parts.saveSound","params":{"part":1,"name":"Lead1","new":true}}
 < {"jsonrpc":"2.0","id":12,"result":{"id":"87878fa38ef03aca","revision":"48a3148de59351c2","left":[]}}
 > {"jsonrpc":"2.0","id":13,"method":"parts.saveSound","params":{"part":1,"name":"Lead2","new":true}}
@@ -105,3 +107,10 @@
 < {"jsonrpc":"2.0","id":43,"result":{"parts":[2],"notes":[],"missingItems":[{"type":"com.example.models.model","id":"missing-id","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}}
 > {"jsonrpc":"2.0","id":44,"method":"session.status"}
 < {"jsonrpc":"2.0","id":44,"result":{"audioReady":true,"audioInputs":[],"audioOutputs":[],"audioDevice":"","midiInputs":[],"midiOutputs":[],"sampleRate":48000,"bufferSize":512,"cpuLoad":0,"deadlineMisses":0,"lateBlocks":0,"silentBlocks":0,"badOutputBlocks":0,"audioUnderruns":0,"audioDeviceList":0,"midiPortList":0,"refusedLoads":0,"refusal":"","mixedVersions":[],"ringOut":{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0},"graphEventDrops":0,"midiEventDrops":0,"failures":[],"notices":["synth: org.oscairn.basic-synth's Model 'missing-id' is not installed; Oscairn plays"],"workers":[],"heldNotes":[]}}
+# A dependency-free import must clear the previous Performance load's notices.
+> {"jsonrpc":"2.0","id":45,"method":"performance.load","params":{"directory":"<data>/p3"}}
+< {"jsonrpc":"2.0","id":45,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":46,"method":"performance.import","params":{"directory":"<data>/p5"}}
+< {"jsonrpc":"2.0","id":46,"result":{"parts":[2],"notes":[],"missingItems":[]}}
+> {"jsonrpc":"2.0","id":47,"method":"session.status"}
+< {"jsonrpc":"2.0","id":47,"result":{"audioReady":true,"audioInputs":[],"audioOutputs":[],"audioDevice":"","midiInputs":[],"midiOutputs":[],"sampleRate":48000,"bufferSize":512,"cpuLoad":0,"deadlineMisses":0,"lateBlocks":0,"silentBlocks":0,"badOutputBlocks":0,"audioUnderruns":0,"audioDeviceList":0,"midiPortList":0,"refusedLoads":0,"refusal":"","mixedVersions":[],"ringOut":{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0},"graphEventDrops":0,"midiEventDrops":0,"failures":[],"notices":[],"workers":[],"heldNotes":[]}}
