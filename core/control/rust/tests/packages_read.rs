@@ -171,14 +171,14 @@ fn packages_installed_and_removal_dependents() -> Result<(), String> {
     write_file(&home.path.join("Libraries/lib-a/library.json"), br#"{"format":"oscairn.library","version":1,"id":"lib-a","name":"Lib A"}"#)?;
     write_file(
         &home.path.join("Libraries/lib-a/Performances/P.operf/performance.json"),
-        br#"{"format":"oscairn.performance","version":13,"info":{"id":"aaaaaaaaaaaaaaaa","name":"P","description":"","tags":[],"color":"","revision":"bbbbbbbbbbbbbbbb","parent":"","hash":"","origin":null},"nodes":[{"key":"n1","name":"s","plugin":{"format":"clap","id":"org.x.s","version":"1.0"},"assets":[{"library":"samples","path":"kick.wav","sha256":"0000"}]}]}"#,
+        br#"{"format":"oscairn.performance","version":14,"info":{"id":"aaaaaaaaaaaaaaaa","name":"P","description":"","tags":[],"color":"","revision":"bbbbbbbbbbbbbbbb","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[{"key":"n1","name":"s","plugin":{"format":"clap","id":"org.x.s","version":"1.0"},"assets":[{"library":"samples","path":"kick.wav","sha256":"0000"}]}]}"#,
     )?;
 
     // User's own performances referencing "samples" (6 of them -> examples capped at 5).
     for i in 0..6 {
         let id = format!("000000000000000{i}");
         let body = format!(
-            r#"{{"format":"oscairn.performance","version":13,"info":{{"id":"{id}","name":"Own {i}","description":"","tags":[],"color":"","revision":"111111111111111{i}","parent":"","hash":"","origin":null}},"nodes":[{{"key":"n1","name":"s","plugin":{{"format":"clap","id":"org.x.s","version":"1.0"}},"assets":[{{"library":"samples","path":"kick.wav","sha256":"0000"}}]}}]}}"#
+            r#"{{"format":"oscairn.performance","version":14,"info":{{"id":"{id}","name":"Own {i}","description":"","tags":[],"color":"","revision":"111111111111111{i}","parent":"","hash":"","origin":null}},"dependencies":{{"items":[]}},"nodes":[{{"key":"n1","name":"s","plugin":{{"format":"clap","id":"org.x.s","version":"1.0"}},"assets":[{{"library":"samples","path":"kick.wav","sha256":"0000"}}]}}]}}"#
         );
         write_file(&home.path.join(format!("Performances/Own{i}.operf/performance.json")), body.as_bytes())?;
     }

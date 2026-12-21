@@ -669,6 +669,13 @@ namespace oscairn
                 {"settings.keepTempo",Edit}};
             return table;
         }
+        // RFC 0052's missingItems: each {type, id, sha256}.
+        std::string itemRefsJson( const std::vector<Control::ItemRef>& list )
+        {
+            std::vector<std::string> out;
+            for( const auto& r : list ) out.push_back("{\"type\":" + quote(r.type) + ",\"id\":" + quote(r.id) + ",\"sha256\":" + quote(r.sha256) + '}');
+            return join(out);
+        }
         // Who signed a build or an app, as library.contents, library.install and packages.job say it; an app's with its ID, the
         // permissions it asks for and those the newest version here was granted (null for a first install), for the install prompt.
         std::string signerJson( const Control::Signer& s )
@@ -1306,7 +1313,7 @@ namespace oscairn
                     const auto r=c.installArchive(file,member(p,"asLibrary") && boolean(member(p,"asLibrary")),chosen,member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),optionalOf(p));
                     std::vector<std::string> notes;
                     for(const auto& n:r.notes)notes.push_back(quote(n));
-                    return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+modelsForJson(r.modelsFor)+'}';
+                    return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+",\"missingItems\":"+itemRefsJson(r.missingItems)+modelsForJson(r.modelsFor)+'}';
                 }catch(const Control::CodeRefused& e){throw Failure{-32005,e.what(),"{\"reason\":"+quote(e.reason)+",\"code\":"+code(e.code)+'}'};} // its signers, to trust or to confirm
                 catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
@@ -1658,7 +1665,7 @@ namespace oscairn
                 Control::Imported r;
                 try{r=c.importPerformance(std::string(string(member(p,"directory"))),chosen,scenes);}catch(const std::exception& e){throw Failure{-32005,e.what()};}
                 std::vector<std::string> parts,notes;for(const auto id:r.parts)parts.push_back(std::to_string(id));for(const auto& n:r.notes)notes.push_back(quote(n));
-                return "{\"parts\":"+join(parts)+",\"notes\":"+join(notes)+'}';
+                return "{\"parts\":"+join(parts)+",\"notes\":"+join(notes)+",\"missingItems\":"+itemRefsJson(r.missingItems)+'}';
             }
             if(method=="parts.fromSound") {
                 fields(p,{"id"});

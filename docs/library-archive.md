@@ -46,7 +46,13 @@ part unedited since it was loaded or saved, and the library holding that revisio
 plugins list goes in once, by its hash, whatever [asset library](#asset-packages) it came from: no
 library's files are kept out; every sample and waveform of the sample pack types they list goes
 in by its id, a waveform with the samples it names ([below](#samples-and-waveforms)). The license texts of each asset
-library whose files go in go with them, under `Licenses/<library ID>/`. Each plugin they use goes in with every build there is:
+library whose files go in go with them, under `Licenses/<library ID>/`. Each model item their
+`dependencies.items` name ([RFC 0052](rfcs/0052-models-as-library-items.md#exports-and-imports))
+goes in whole, under its type's folder, with its type under `Types/` and, when an installed library
+holds it, that library's license texts under `Licenses/<library ID>/` (a library installed locked
+keeps its package's license texts for this). The item is the one a load would pick: the same id and
+hash, else the same hash, else the same id, which the export's notes name as changed; one with
+none here is named as not here and the export goes on. Each plugin they use goes in with every build there is:
 this device's from its `pathHint` while that build still has the document's locked digest (the exported
 documents give each `pathHint` as the build's name alone), else
 from the plugin store, and the store's builds for other platforms (installed from archives, or

@@ -182,6 +182,173 @@ fn join(values: &[String]) -> String {
     format!("[{}]", values.join(","))
 }
 
+/// A model item reference `{type, id, sha256}` (RFC 0052); `kind` is its type's ID.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ItemDependency {
+    pub kind: String,
+    pub id: String,
+    pub sha256: String,
+}
+
+/// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
+fn valid_item_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The same reverse-DNS, at-most-128-byte type ID rule as item_types.rs's read_item_type (RFC 0023).
+fn valid_item_type(kind: &str) -> bool {
+    kind.len() <= 128 && kind.contains('.') && kind.split('.').all(|word| {
+        !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+fn valid_item_reference(kind: &str, id: &str) -> bool {
+    valid_item_type(kind) && !id.is_empty() && id.len() <= 64
+}
+
+/// RFC 0052's item reference: optional, with no library and a dotted type ID before the first colon.
+fn item_dependency(library: &str, path: &str, sha256: &str, optional: bool) -> Result<Option<ItemDependency>, String> {
+    if !optional || !library.is_empty() {
+        return Ok(None);
+    }
+    let Some((kind, id)) = path.split_once(':') else { return Ok(None) };
+    if matches!(kind, "sample" | "waveform") {
+        return Ok(None);
+    }
+    if !valid_item_reference(kind, id) {
+        return Err(bad("invalid model item reference"));
+    }
+    if !valid_item_hash(sha256) {
+        return Err(bad("invalid item sha256"));
+    }
+    Ok(Some(ItemDependency { kind: kind.to_owned(), id: id.to_owned(), sha256: sha256.to_owned() }))
+}
+
+fn normalized_item_dependencies(mut items: Vec<ItemDependency>) -> Result<Vec<ItemDependency>, String> {
+    items.sort();
+    items.dedup();
+    if items.len() > 4096 {
+        return Err(bad("too many model item dependencies"));
+    }
+    Ok(items)
+}
+
+fn item_dependencies_json(items: Vec<ItemDependency>) -> Result<String, String> {
+    let mut out = Vec::new();
+    for item in normalized_item_dependencies(items)? {
+        out.push(format!(
+            r#"{{"type":{},"id":{},"sha256":{}}}"#,
+            quote(&item.kind)?,
+            quote(&item.id)?,
+            quote(&item.sha256)?
+        ));
+    }
+    Ok(format!(r#"{{"items":{}}}"#, join(&out)))
+}
+
+fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, String> {
+    let mut out = Vec::new();
+    for node in load::array(load::field(document, "nodes")?, 256)? {
+        let Some(assets) = node.member("assets") else { continue };
+        let assets = load::array(assets, 65536)?;
+        if duplicate_dependency_key(node, "assets") {
+            return Err(bad("unknown or duplicate field"));
+        }
+        for asset in assets {
+            load::fields(asset, &["library", "path", "sha256", "optional"])?;
+            let optional = asset.member("optional").map(load::boolean).transpose()?.unwrap_or(false);
+            if let Some(item) = item_dependency(
+                load::text(Some(load::field(asset, "library")?))?,
+                load::text(Some(load::field(asset, "path")?))?,
+                load::text(Some(load::field(asset, "sha256")?))?,
+                optional,
+            )? {
+                out.push(item);
+            }
+        }
+    }
+    normalized_item_dependencies(out)
+}
+
+/// Dependency readers must not choose the first of duplicate `nodes`, `assets`, or `dependencies`
+/// members and hide a hostile reference in the second. Other JSON fields retain their recorded behavior.
+fn duplicate_dependency_key(v: &json::Value, key: &str) -> bool {
+    let json::Value::Object(members) = v else { return false };
+    members.iter().filter(|(name, _)| name == key).count() > 1
+}
+
+/// The saved list is exactly the nodes' normalized item references, including its order and lack of repeats.
+pub(crate) fn check_item_dependencies(document: &json::Value) -> Result<(), String> {
+    let dependencies = load::field(document, "dependencies")?;
+    load::fields(dependencies, &["items"])?;
+    let saved = load::array(load::field(dependencies, "items")?, 4096)?;
+    let expected = item_dependencies_of(document)?;
+    if duplicate_dependency_key(document, "nodes") || duplicate_dependency_key(document, "dependencies") {
+        return Err(bad("unknown or duplicate field"));
+    }
+    if saved.len() != expected.len() {
+        return Err(bad("dependencies.items does not match the nodes' item references"));
+    }
+    for (actual, want) in saved.iter().zip(expected.iter()) {
+        load::fields(actual, &["type", "id", "sha256"])?;
+        let kind = load::text(Some(load::field(actual, "type")?))?;
+        let id = load::text(Some(load::field(actual, "id")?))?;
+        let sha256 = load::text(Some(load::field(actual, "sha256")?))?;
+        if !valid_item_reference(kind, id) {
+            return Err(bad("invalid model item reference"));
+        }
+        if kind != want.kind || id != want.id || sha256 != want.sha256 {
+            return Err(bad("dependencies.items does not match the nodes' item references"));
+        }
+    }
+    Ok(())
+}
+
+/// A document's saved dependencies.items (RFC 0052) as its reader checks them; none before Performance 14 and Sound 9.
+pub(crate) fn saved_item_dependencies(document: &json::Value) -> Result<Vec<ItemDependency>, String> {
+    let mut out = Vec::new();
+    let Some(dependencies) = document.member("dependencies") else { return Ok(out) };
+    for i in load::array(load::field(dependencies, "items")?, 4096)? {
+        load::fields(i, &["type", "id", "sha256"])?;
+        let d = ItemDependency {
+            kind: load::text(Some(load::field(i, "type")?))?.to_owned(),
+            id: load::text(Some(load::field(i, "id")?))?.to_owned(),
+            sha256: load::text(Some(load::field(i, "sha256")?))?.to_owned(),
+        };
+        if !valid_item_reference(&d.kind, &d.id) || !valid_item_hash(&d.sha256) {
+            return Err(bad("invalid model item reference"));
+        }
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// The load rule's pick (RFC 0052, "Which item a state gets") among the installed items of its type in assets.items'
+/// order: the step that found it, 1 to 3, with the item (its path its folder); None when none does (step 4).
+pub(crate) fn pick_item(d: &ItemDependency, types: &[crate::files::item_types::ItemType], all: &[crate::files::library::LibraryItem]) -> Option<(u8, crate::files::library::LibraryItem)> {
+    let listed = super::library::asset_items_of(types, all, &d.kind, 0).ok()?.items; // a type not known here: none
+    for step in 1..=3u8 {
+        if let Some(i) = listed.iter().find(|i| match step {
+            1 => i.id == d.id && i.hash == d.sha256,
+            2 => i.hash == d.sha256,
+            _ => i.id == d.id,
+        }) {
+            let mut pick = i.clone();
+            pick.path = Path::new(&i.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            return Some((step, pick));
+        }
+    }
+    None
+}
+
+/// RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
+pub(crate) fn missing_items_of(mut wanted: Vec<ItemDependency>, types: &[crate::files::item_types::ItemType], all: &[crate::files::library::LibraryItem]) -> Vec<ItemDependency> {
+    wanted.sort();
+    wanted.dedup();
+    wanted.retain(|d| !matches!(pick_item(d, types, all), Some((1 | 2, _))));
+    wanted.truncate(4096);
+    wanted
+}
+
 /// A fresh ID: 16 hex digits, at random.
 fn fresh() -> String {
     use std::hash::{BuildHasher, Hasher};
@@ -645,6 +812,7 @@ impl Session {
         }
         let key = |keys: &BTreeMap<u32, String>, n: u32| keys.get(&n).cloned().ok_or_else(|| "map::at:  key not found".to_owned());
         let (mut nodes, mut lock, mut assets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut item_dependencies = Vec::new();
         let mut libraries = std::collections::BTreeSet::new();
         for &id in &ids {
             let Some(host) = self.graph.node(id).map(|n| n.host.clone()) else { continue };
@@ -667,6 +835,9 @@ impl Session {
                     quote(&sha256)?,
                     if optional { r#","optional":true"# } else { "" }
                 ));
+                if let Some(item) = item_dependency(&library, &path, &sha256, optional)? {
+                    item_dependencies.push(item);
+                }
                 libraries.insert(library.clone());
                 assets.push(AssetRef { library, path, sha256 });
             }
@@ -911,12 +1082,14 @@ impl Session {
         }
         let input = if input.is_empty() { String::new() } else { format!(r#","input":{{{}}}"#, input.join(",")) };
         let (master_level, master_pan) = self.master();
+        let dependencies = item_dependencies_json(item_dependencies)?;
         let (head, tail) = if let Some(sound) = sound {
             let (chain, splits) = chain_splits_text(sound, &keys)?;
-            let head = r#"{"format":"oscairn.sound","version":8,"info":"#;
+            let head = r#"{"format":"oscairn.sound","version":9,"info":"#;
             let tail = format!(
-                r#","libraries":{},"nodes":{},"wires":{},"part":{{"chain":{},"splits":{}}},"mappings":{},"controls":{},"assignments":{},"lock":{{"plugins":{}}}}}"#,
+                r#","libraries":{},"dependencies":{},"nodes":{},"wires":{},"part":{{"chain":{},"splits":{}}},"mappings":{},"controls":{},"assignments":{},"lock":{{"plugins":{}}}}}"#,
                 join(&named),
+                dependencies,
                 join(&nodes),
                 join(&wires),
                 chain,
@@ -928,11 +1101,12 @@ impl Session {
             ) + "\n";
             (head, tail)
         } else {
-            let head = r#"{"format":"oscairn.performance","version":13,"info":"#;
+            let head = r#"{"format":"oscairn.performance","version":14,"info":"#;
             // shortcut: the sections the Rust Session does not save yet, as the C++ writes them empty or at their defaults.
             let tail = format!(
-                r#","libraries":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
+                r#","libraries":{},"dependencies":{},"transport":{{"tempo":{},"clockSource":{}}},"audioInputs":[],"audioOutputs":{},"nodes":{},"wires":{},"parts":{},"mappings":{},"pads":{{"bank":{},"banks":{}}},"key":{},"master":{},"scenes":{},"sceneUntouched":{},"scene":{},"controls":{},"assignments":{}{unlinked}{momentary}{input},"lock":{{"plugins":{}}}}}"#,
                 join(&named),
+                dependencies,
                 numeric(self.shared.tempo.load(std::sync::atomic::Ordering::SeqCst))?,
                 json::quote(source),
                 join(&outputs),
@@ -1425,5 +1599,123 @@ mod tests {
         let folder = "a%b\tc\nd\re";
         assert_eq!(escape(folder), "a%25b%09c%0Ad%0De");
         assert_eq!(unescape(&escape(folder)), folder);
+    }
+    #[test]
+    fn item_dependencies_are_normalized_and_checked() -> Result<(), String> {
+        let document = json::parse(br#"{
+            "nodes":[{"assets":[
+                {"library":"","path":"org.z.model:z","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true},
+                {"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111","optional":true},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},
+                {"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},
+                {"library":"samples","path":"sample:3333333333333333333333333333333333333333333333333333333333333333","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}
+            ]}],
+            "dependencies":{"items":[
+                {"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+                {"type":"org.a.model","id":"b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},
+                {"type":"org.z.model","id":"z","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+            ]}
+        }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        check_item_dependencies(&document)?;
+        assert!(item_dependency("", "org.example.model:id", "0", false)?.is_none());
+        assert!(item_dependency("", "sample:id", "0", true)?.is_none());
+        let wrong = json::parse(br#"{
+            "nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}],
+            "dependencies":{"items":[]}
+        }"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        assert!(check_item_dependencies(&wrong).is_err());
+        let empty = json::parse(br#"{"nodes":[],"dependencies":{"items":[]}}"#).ok_or_else(|| "invalid test JSON".to_owned())?;
+        check_item_dependencies(&empty)?;
+        for hash in ["x".to_owned(), "A".repeat(64), "0".repeat(63), "0".repeat(65)] {
+            let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"org.a.model:a","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"org.a.model","id":"a","sha256":"{hash}"}}]}}}}"#);
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted malformed sha256 {hash}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_dependency_syntax_and_bounds_are_checked() -> Result<(), String> {
+        let hash = "0".repeat(64);
+        let malformed = [
+            "org..model:a".to_owned(),
+            "Org.model:a".to_owned(),
+            "org.example/model:a".to_owned(),
+            "org.model.:a".to_owned(),
+            format!("{}.model:a", "a".repeat(124)),
+            format!("org.example.model:{}", "a".repeat(65)),
+            "org.example.model:".to_owned(),
+            format!("org.example.model:{}", "é".repeat(33)),
+        ];
+        for path in malformed {
+            assert!(item_dependency("", &path, &hash, true).is_err(), "accepted malformed item reference {path}");
+
+        }
+        let valid_type = format!("{}.model", "a".repeat(122));
+        let valid_id = "a".repeat(64);
+        let valid = item_dependency("", &format!("{valid_type}:{valid_id}"), &hash, true)?
+            .ok_or_else(|| "a valid boundary reference was ignored".to_owned())?;
+        assert_eq!(valid.kind.len(), 128);
+        assert_eq!(valid.id.len(), 64);
+        assert!(item_dependency("", &format!("org.example.model:{}", "é".repeat(32)), &hash, true)?.is_some());
+        let long_id = "a".repeat(65);
+        for (kind, id) in [("org..model", "a"), ("org.example.model", long_id.as_str())] {
+            let path = format!("{kind}:{id}");
+            let text = format!(r#"{{"nodes":[{{"assets":[{{"library":"","path":"{path}","sha256":"{hash}","optional":true}}]}}],"dependencies":{{"items":[{{"type":"{kind}","id":"{id}","sha256":"{hash}"}}]}}}}"#);
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted a matching malformed saved reference {path}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn duplicate_dependency_keys_are_refused() -> Result<(), String> {
+        let hash = "0".repeat(64);
+        let asset = format!(r#"{{"library":"","path":"org.a.model:a","sha256":"{hash}","optional":true}}"#);
+        let item = format!(r#"{{"type":"org.a.model","id":"a","sha256":"{hash}"}}"#);
+        let node = format!(r#"{{"assets":[{asset}]}}"#);
+        let documents = [
+            format!(r#"{{"nodes":[],"nodes":[{node}],"dependencies":{{"items":[]}}}}"#),
+            format!(r#"{{"nodes":[{{"assets":[],"assets":[{asset}]}}],"dependencies":{{"items":[]}}}}"#),
+            format!(r#"{{"nodes":[{node}],"dependencies":{{"items":[{item}]}},"dependencies":{{"items":[]}}}}"#),
+        ];
+        for (index, text) in documents.iter().enumerate() {
+            let document = json::parse(text.as_bytes()).ok_or_else(|| "invalid test JSON".to_owned())?;
+            assert!(check_item_dependencies(&document).is_err(), "accepted duplicate dependency keys in document {index}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_dependency_limit_is_enforced() -> Result<(), String> {
+        let item = |i: usize| ItemDependency { kind: "org.example.model".into(), id: i.to_string(), sha256: "0".repeat(64) };
+        let at_limit = item_dependencies_json((0..4096).map(item).collect())?;
+        assert_eq!(at_limit.matches("\"type\"").count(), 4096);
+        let past_limit = item_dependencies_json((0..4097).map(item).collect());
+        assert!(past_limit.is_err());
+        let duplicates = item_dependencies_json((0..4097).map(|_| item(0)).collect())?;
+        assert_eq!(duplicates.matches("\"type\"").count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_item_dependencies_refuse_hostile_lists() -> Result<(), String> {
+        let read = |doc: &str| saved_item_dependencies(&json::parse(doc.as_bytes()).ok_or("invalid JSON")?);
+        let h = "a".repeat(64);
+        assert!(read("{}")?.is_empty(), "none before Performance 14 and Sound 9");
+        let one = read(&format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{h}"}}]}}}}"#))?;
+        assert_eq!(one, [ItemDependency { kind: "org.example.model".into(), id: "m".into(), sha256: h.clone() }]);
+        for hostile in [
+            r#"{"dependencies":{}}"#.to_owned(),
+            r#"{"dependencies":{"items":{}}}"#.to_owned(),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{}"}}]}}}}"#, "A".repeat(64)),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"nodot","id":"m","sha256":"{h}"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"","sha256":"{h}"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"m","sha256":"{h}","path":"../x"}}]}}}}"#),
+            format!(r#"{{"dependencies":{{"items":[{{"type":"org.example.model","id":"{}","sha256":"{h}"}}]}}}}"#, "x".repeat(65)),
+            format!(r#"{{"dependencies":{{"items":[{}]}}}}"#, vec![format!(r#"{{"type":"org.example.model","id":"m","sha256":"{h}"}}"#); 4097].join(",")),
+        ] {
+            assert!(read(&hostile).is_err(), "{hostile:.120}");
+        }
+        Ok(())
     }
 }

@@ -102,7 +102,7 @@ int main(int argc, char** argv)
         const std::string json(text.begin(), text.end());
         check(json.find("Drums") == std::string::npos && json.find("\"seat\"") == std::string::npos && json.find("\"level\":0.7") == std::string::npos,
               "nothing of the other part, and not the part's fader");
-        check(json.find("\"version\":8") != std::string::npos && json.find("\"assignments\":[{\"control\":\"wheel:2\",\"kind\":\"parameter\"") != std::string::npos,
+        check(json.find("\"version\":9") != std::string::npos && json.find("\"assignments\":[{\"control\":\"wheel:2\",\"kind\":\"parameter\"") != std::string::npos,
               "its mod wheel assignment is saved with it");
         check(json.find("\"Verb\"") != std::string::npos && json.find("sendLevel") == std::string::npos, "its control on its send is saved without that target");
 
@@ -229,6 +229,18 @@ int main(int argc, char** argv)
               "Sounds and Performances listed apart");
         bool refused = false; try { t.loadSound(seat, performances.items[0].id); } catch(const std::exception&) { refused = true; }
         check(refused, "a Performance is not loaded as a Sound");
+
+        // A cached library item still reaches loadSoundInto; a mismatched saved list is refused there.
+        const auto original=state_files::read(sound,1<<22);
+        std::string current(original.begin(),original.end());
+        const auto at=current.find("\"dependencies\":{\"items\":[]}");
+        check(at!=std::string::npos,"the Sound has an empty dependencies.items list");
+        current.replace(at,std::string("\"dependencies\":{\"items\":[]}").size(),"\"dependencies\":{\"items\":[{\"type\":\"org.example.model\",\"id\":\"one\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}");
+        state_files::write(sound,current.data(),current.size());
+        bool refusedDependency=false;
+        try{s.loadSound(part,saved.id);}catch(const std::exception& e){refusedDependency=std::string(e.what()).find("dependencies.items")!=std::string::npos;}
+        state_files::write(sound,original.data(),original.size());
+        check(refusedDependency,"loadSoundInto refuses a Sound with mismatched dependencies.items");
     }
     catch(const std::exception& e) { forbidAllocation = false; std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
     if(!failures) std::puts("ok: a part saved as a Sound and loaded into another renders the same; edges, controls, undo and the library");

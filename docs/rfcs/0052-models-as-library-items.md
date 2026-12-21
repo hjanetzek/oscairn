@@ -39,7 +39,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       gains a call from the main thread and one from `process()`, and a test compares every field the
       fixture reads with `assets.items`, in process and in a worker; the call from `process()` returns
       0. Docs: `docs/plugin-porting.md`.
-- [ ] 3. **`dependencies.items`** (bounded). Performance version 14 and Sound version 9
+- [x] 3. **`dependencies.items`** (bounded). Performance version 14 and Sound version 9
       ([below](#dependenciesitems-in-performance-and-sound-files)): written at every save from the
       nodes' item references, refused when it differs from them on read, in both layers' readers and
       writers, `docs/performance.schema.json`, `docs/performance-format.md`, recorded vectors made again.
@@ -48,7 +48,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       both layers, each `changed` or `missing` result a `session.status` notice in the words given.
       Extends `items.txt` or a transcript of its own: same id and hash, same hash and another id, same
       id and another hash, nothing.
-- [ ] 5. **Export collectors** (judgment: the largest piece, two layers' archive code). Exports carry
+- [x] 5. **Export collectors** (judgment: the largest piece, two layers' archive code). Exports carry
       the model items their Performances and Sounds name, with their types and licenses
       ([below](#exports-and-imports)); an install of such an archive lists what it lacks as
       `missingItems`. C++ `core/control/src/performance.cpp` and `library.cpp`, Rust

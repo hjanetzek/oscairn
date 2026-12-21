@@ -56,8 +56,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-removal-') as temporary:
         tree = temp / 'trees' / package_id
         # A Sound that uses nothing: a library part is never empty (RFC 0050).
         (tree / 'Sounds' / name).mkdir(parents=True)
-        (tree / 'Sounds' / name / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': {
-            'id': package_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'nodes': []}))
+        (tree / 'Sounds' / name / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 9, 'info': {
+            'id': package_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'dependencies': {'items': []}, 'nodes': []}))
         run(tool, 'library-package', '--license', 'MIT', '--key', key, '--package-dependency', needs, least, temp / f'{package_id}.olib', package_id, name, tree)
 
     for a in ('org.kick.factory', 'org.kick.shared', 'org.kick.only'):

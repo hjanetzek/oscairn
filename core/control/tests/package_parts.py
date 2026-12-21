@@ -64,8 +64,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-parts-') as temporary:
         keys[name] = (key_id, public)
 
     def item(folder, kind, item_id, name, extra=None):
-        version = {'sound': 8, 'performance': 13}[kind]  # the built-in types' document versions
-        put(folder / f'{kind.capitalize()}s' / name / f'{kind}.json', json.dumps({'format': f'oscairn.{kind}', 'version': version, 'info': {'id': item_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': item_id, 'parent': '', 'hash': '', 'origin': None}, **(extra or {})}, separators=(',', ':')))
+        version = {'sound': 9, 'performance': 14}[kind]  # the built-in types' document versions
+        put(folder / f'{kind.capitalize()}s' / name / f'{kind}.json', json.dumps({'format': f'oscairn.{kind}', 'version': version, 'info': {'id': item_id, 'name': name, 'description': '', 'tags': [], 'color': '', 'revision': item_id, 'parent': '', 'hash': '', 'origin': None}, 'dependencies': {'items': []}, 'nodes': [], **(extra or {})}, separators=(',', ':')))
 
     def package(out, package_id='com.example.organ', release='2.1.0', plugin_id='com.example.organ', voicings='{"drawbars":"888000000"}', voicings_version='1.0.0',
                 assets_id='com.example.organ.voicings', key='publisher', init=None, sign=True, real=False, plugin_version='2.1.0', library_id=None):

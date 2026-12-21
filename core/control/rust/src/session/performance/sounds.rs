@@ -86,11 +86,12 @@ impl Session {
     fn sound_performance(&self, d: &Value, target: &Part) -> Result<Value, String> {
         load::fields(
             d,
-            &["format", "version", "info", "libraries", "nodes", "wires", "part", "mappings", "controls", "assignments", "lock"],
+            &["format", "version", "info", "libraries", "dependencies", "nodes", "wires", "part", "mappings", "controls", "assignments", "lock"],
         )?;
-        if load::text(Some(load::field(d, "format")?))? != "oscairn.sound" || load::integer(load::field(d, "version")?, u32::MAX)? != 8 {
-            return Err(bad("not a version 8 Sound"));
+        if load::text(Some(load::field(d, "format")?))? != "oscairn.sound" || load::integer(load::field(d, "version")?, u32::MAX)? != 9 {
+            return Err(bad("not a version 9 Sound"));
         }
+        super::check_item_dependencies(d)?;
         load::fields(
             load::field(d, "info")?,
             &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"],
@@ -178,9 +179,10 @@ impl Session {
         let pads = json::parse(crate::rpc::pads_json(&self.pads).as_bytes()).ok_or_else(|| "internal pad map is invalid".to_owned())?;
         Ok(object(vec![
             ("format", string("oscairn.performance")),
-            ("version", number(13)),
+            ("version", number(14)),
             ("info", load::field(d, "info")?.clone()),
             ("libraries", load::field(d, "libraries")?.clone()),
+            ("dependencies", load::field(d, "dependencies")?.clone()),
             ("transport", transport),
             ("audioInputs", constant("[]")?),
             ("audioOutputs", Value::Array(outputs)),
