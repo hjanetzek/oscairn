@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Differential tests for the pure C++ helpers in CpalBackend.h,
 // DeviceSelection.h, and NullBackend.h. No real device is opened.
+// Fixture values come from device_selection_test.cpp:44-55 and
+// device_channels_test.cpp:44-67.
 
 use oscairn_audio_host::cpal_backend::{parse_device_list, CpalCaps};
 use oscairn_audio_host::channel_map::AudioConfiguration;
