@@ -80,7 +80,7 @@ const EAGAIN: i32 = 35;
 #[cfg(target_os = "linux")]
 const CLOCKS: (c_int, c_int) = (1, 3); // libstdc++'s steady_clock: CLOCK_MONOTONIC; CLOCK_THREAD_CPUTIME_ID
 #[cfg(target_os = "macos")]
-const CLOCKS: (c_int, c_int) = (8, 16); // libc++'s steady_clock: CLOCK_UPTIME_RAW; CLOCK_THREAD_CPUTIME_ID
+const CLOCKS: (c_int, c_int) = (4, 16); // libc++'s steady_clock: CLOCK_MONOTONIC_RAW; CLOCK_THREAD_CPUTIME_ID
 const CLOCK_STEADY: c_int = CLOCKS.0;
 const CLOCK_THREAD_CPUTIME_ID: c_int = CLOCKS.1;
 pub const SIGABRT: c_int = 6;
@@ -443,9 +443,9 @@ pub fn timebase() -> (u64, u64) {
 }
 #[cfg(target_os = "macos")]
 fn wait_on(word: &AtomicU32, value: u32, ns: u64) {
-    let (numer, denom) = timebase();
+    // Apple's os_sync_wait_on_address_with_timeout takes timeout_ns in nanoseconds, not Mach ticks.
     // SAFETY: a shared wait on our word (OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME).
-    unsafe { os_sync_wait_on_address_with_timeout(word.as_ptr().cast(), u64::from(value), 4, 1, 32, (ns * denom / numer).max(1)) };
+    unsafe { os_sync_wait_on_address_with_timeout(word.as_ptr().cast(), u64::from(value), 4, 1, 32, ns.max(1)) };
 }
 #[cfg(target_os = "macos")]
 pub fn wake(word: &AtomicU32, _: Event) {
