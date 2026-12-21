@@ -65,6 +65,12 @@ fn startup_candidates_cover_user_profile_default_fixed_and_null() {
     let with_inputs = AudioConfiguration { inputs: vec![0, 1], ..AudioConfiguration::default() };
     let candidates = device_candidates(&with_inputs, &null, &AudioSetting::default());
     assert_eq!(candidates[0].input, "null");
+    let wrapped = AudioConfiguration { inputs: vec![u32::MAX], ..AudioConfiguration::default() };
+    let input_choice = AudioSetting { input: Some("Mic".into()), ..AudioSetting::default() };
+    let candidates = device_candidates(&wrapped, &settings, &input_choice);
+    assert_eq!(candidates.iter().map(|candidate| candidate.source.as_str()).collect::<Vec<_>>(), ["profile", "default"]);
+    let candidates = device_candidates(&wrapped, &null, &AudioSetting::default());
+    assert_eq!(candidates[0].input, "");
 }
 
 #[test]
