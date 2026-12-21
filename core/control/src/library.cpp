@@ -64,6 +64,33 @@ namespace oscairn
             if(text.size() > limit) throw std::runtime_error(file.string() + " is too large");
             return text;
         }
+
+        // Package input is hostile: reject links and special files, and never read more than the
+        // caller's existing limit, even if a file grows mid-read.
+        std::string slurpRegular(const fs::path& file, size_t limit)
+        {
+            std::error_code ec;
+            const auto status = fs::symlink_status(file, ec);
+            if(ec || !fs::is_regular_file(status)) throw std::runtime_error("cannot read " + file.string());
+            const auto size = fs::file_size(file, ec);
+            if(ec || size > limit) throw std::runtime_error(file.string() + " is too large");
+            std::ifstream in(file, std::ios::binary);
+            if(!in) throw std::runtime_error("cannot read " + file.string());
+            std::string text;
+            text.reserve(static_cast<size_t>(size));
+            char buffer[4096]; // stack storage; the format limit is checked before every append
+            while(in)
+            {
+                in.read(buffer, sizeof buffer);
+                const auto got = in.gcount();
+                if(got <= 0) break;
+                const auto count = static_cast<size_t>(got);
+                if(count > limit - text.size()) throw std::runtime_error(file.string() + " is too large");
+                text.append(buffer, count);
+            }
+            if(in.bad() || (!in.eof() && in.fail())) throw std::runtime_error("cannot read " + file.string());
+            return text;
+        }
         Doc parse(const std::string& text)
         {
             if(!detail::jsonPreflight(text, 32).empty()) return {nullptr, &std::free};
@@ -75,6 +102,92 @@ namespace oscairn
             const auto* s = static_cast<const json_string_s*>(v->payload);
             return {s->string, s->string_size};
         }
+
+        // The package ID and path rules (core/package/rust/src/rules.rs).
+        bool plainId(std::string_view id)
+        {
+            const auto alpha = [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
+            return !id.empty() && id.size() <= 64 && alpha(static_cast<unsigned char>(id.front())) && id.back() != '.' &&
+                   std::all_of(id.begin(), id.end(), [&](char c) { return alpha(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_'; });
+        }
+        bool safePath(std::string_view path)
+        {
+            if(path.empty() || path.size() > 1024 || path.back() == '/') return false;
+            size_t start = 0;
+            while(start < path.size())
+            {
+                auto end = path.find('/', start);
+                if(end == std::string_view::npos) end = path.size();
+                const auto part = path.substr(start, end - start);
+                if(part.empty() || part.size() > 255 || part.front() == '.' ||
+                   std::any_of(part.begin(), part.end(), [](char c) { return c == '\\' || c == ':' || static_cast<unsigned char>(c) < 32; })) return false;
+                if(end == path.size()) break;
+                start = end + 1;
+            }
+            return true;
+        }
+        std::optional<std::string_view> dottedPart(std::string_view id, std::string_view owner)
+        {
+            if(!id.starts_with(owner)) return std::nullopt;
+            const auto rest = id.substr(owner.size());
+            if(rest.size() < 2 || rest.front() != '.' || rest[1] == '.') return std::nullopt;
+            return rest.substr(1);
+        }
+        struct HashLess
+        {
+            using is_transparent = void;
+            bool operator()(std::string_view a, std::string_view b) const { return a < b; }
+        };
+        using TypeHashes = std::map<std::string, std::string, HashLess>;
+        bool validHash(std::string_view hash)
+        {
+            return hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+        }
+        // Hash only each known type's canonical installed manifest. This is bounded by unique
+        // types, excludes duplicate files and links, and matches an archive's original filename.
+        TypeHashes typeManifestHashes(const fs::path& home, const std::vector<ItemType>& types)
+        {
+            TypeHashes out;
+            for(const auto& t : types)
+            {
+                if(t.owner.empty() || !plainId(t.owner) || !plainId(t.id)) continue;
+                const auto file = home / "Types" / t.owner / (t.id + ".json");
+                try
+                {
+                    const auto bytes = slurpRegular(file, 64 * 1024);
+                    const auto parsed = readDeclaredType(bytes, t.owner);
+                    if(parsed.id == t.id && parsed.owner == t.owner) out.emplace(assets::sha256(bytes), t.id);
+                }
+                catch(const std::exception&) {}
+            }
+            return out;
+        }
+        using TypeDeclarations = std::map<std::string, std::set<std::string>>;
+        void recordTypeDeclarations(V doc, const std::string& id, const std::vector<ItemType>& types, const TypeHashes& hashes, TypeDeclarations& out)
+        {
+            if(!doc) return;
+            const V files = detail::member(doc, "files");
+            if(!files || files->type != json_type_object) return;
+            for(auto* e = static_cast<const json_object_s*>(files->payload)->start; e; e = e->next)
+            {
+                if(e->value->type != json_type_string) continue;
+                const auto* hash = static_cast<const json_string_s*>(e->value->payload);
+                const std::string_view digest(hash->string, hash->string_size);
+                const std::string_view path(e->name->string, e->name->string_size);
+                if(!validHash(digest) || !safePath(path) || !path.starts_with("Types/") || !path.ends_with(".json")) continue;
+                const auto rest = path.substr(6);
+                const auto slash = rest.find('/');
+                if(slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size() || rest.find('/', slash + 1) != std::string_view::npos) continue;
+                const auto owner = rest.substr(0, slash);
+                const auto found = hashes.find(digest);
+                if(found == hashes.end() || !plainId(owner) || !dottedPart(id, owner)) continue;
+                const auto type = std::find_if(types.begin(), types.end(), [&](const ItemType& t) { return t.id == found->second && std::string_view(t.owner) == owner; });
+                if(type == types.end()) continue;
+                out[id].insert(type->id);
+            }
+        }
+
+
         std::vector<std::string> strings(V v)
         {
             std::vector<std::string> out;
@@ -711,14 +824,18 @@ namespace oscairn
         fs::remove(cache_ / "index.json", error); // the index before step 5's
         // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
         for(const auto& owner : fs::directory_iterator(home / "Types", error))
+        {
+            std::error_code ownerError;
+            if(ownerError || !fs::is_directory(fs::symlink_status(owner.path(), ownerError)) || ownerError) continue;
             for(const auto& file : fs::directory_iterator(owner.path(), error))
                 try
                 {
                     if(file.path().extension() != ".json" || file.path().filename().string().starts_with(".")) continue;
-                    const auto type = readDeclaredType(slurp(file.path(), 64 * 1024), owner.path().filename().string());
+                    const auto type = readDeclaredType(slurpRegular(file.path(), 64 * 1024), owner.path().filename().string());
                     if(!itemType(type.id)) addItemType(type);
                 }
                 catch(const std::exception& e) { std::fprintf(stderr, "oscairn: the item type %s is not known: %s\n", file.path().string().c_str(), e.what()); }
+        }
         // The Setlist app's own files from before setlists were library items (version 1), each
         // made a library setlist once, the file removed (docs/setlist-format.md).
         std::vector<fs::path> old;
@@ -788,11 +905,14 @@ namespace oscairn
         };
         // The user's own folders, then each installed library's, its items locked: one per type
         // the library indexes (RFC 0023).
+        const auto all_types = itemTypes();
         std::vector<ItemType> types;
-        for(const auto& t : itemTypes()) if(t.indexed()) types.push_back(t);
+        for(const auto& t : all_types) if(t.indexed()) types.push_back(t);
         std::vector<std::tuple<fs::path, ItemType, std::string>> folders;
         for(const auto& t : types) folders.push_back({home_ / t.folder, t, ""});
         installed_.clear();
+        installed_type_declarations_.clear();
+        const auto type_hashes = typeManifestHashes(home_, all_types);
         // The installed libraries, the newest first: an item whose ID two installed libraries
         // hold (a Performance's, shared by a newer conversion of a library) is listed once, its
         // first copy before the folders in the scan, so this order's first is the newest
@@ -805,7 +925,7 @@ namespace oscairn
                 if(!entry.is_directory() || entry.path().filename().string().starts_with(".")) continue;
                 try
                 {
-                    const auto doc = parse(slurp(entry.path() / "library.json", maxManifestBytes));
+                    const auto doc = parse(slurpRegular(entry.path() / "library.json", maxManifestBytes));
                     const auto id = str(detail::member(doc.get(), "id")), name = str(detail::member(doc.get(), "name"));
                     if(id != entry.path().filename().string()) continue; // not where it was installed
                     std::vector<DormantEntry> dormant;
@@ -819,6 +939,7 @@ namespace oscairn
                             if(!kind.empty() && !itemId.empty() && !rel.empty() && !itemType(kind))
                                 dormant.push_back({kind, itemId, itemName, rel});
                         }
+                    recordTypeDeclarations(doc.get(), id, all_types, type_hashes, installed_type_declarations_);
                     installedListed.emplace_back(entry.path(), id, name, std::move(dormant));
                 }
                 catch(const std::exception&) {} // a damaged library: install it again
@@ -891,7 +1012,7 @@ namespace oscairn
         // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
         // whose type is not known yet, is listed read-only.
         const auto all = itemTypes();
-        auto orphan = [&](const ItemType& t) { return !t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }); };
+        auto orphan = [&](const ItemType& t) { return !t.owner.empty() && !installedOwns(t); };
         for(auto& item : allItems_)
         {
             const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; });
@@ -1032,6 +1153,20 @@ namespace oscairn
 
     std::vector<Control::InstalledLibrary> Library::installed() const { return installed_; }
 
+    bool Library::installedOwns(const ItemType& t) const
+    {
+        if(t.owner.empty()) return false;
+        return std::any_of(installed_.begin(), installed_.end(), [&](const auto& l) {
+            if(l.id == t.owner) return true;
+            const auto part = dottedPart(l.id, t.owner);
+            if(!part) return false;
+            // import-release.py's required init part is <package>.init, even with minimal library.json.
+            if(*part == "init") return true;
+            const auto declarations = installed_type_declarations_.find(l.id);
+            return declarations != installed_type_declarations_.end() && declarations->second.count(t.id) != 0;
+        });
+    }
+
     const Control::LibraryItem* Library::find(const std::string& id) const
     {
         const auto it = std::find_if(items_.begin(), items_.end(), [&](const auto& i) { return i.id == id; });
@@ -1130,7 +1265,7 @@ namespace oscairn
             return false;
         };
         for(const auto& t : itemTypes())
-            if(!t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }) &&
+            if(!t.owner.empty() && !installedOwns(t) &&
                std::none_of(allItems_.begin(), allItems_.end(), [&](const auto& i) { return i.kind == t.kind(); }) && !stored(t))
             {
                 std::error_code ignored;
