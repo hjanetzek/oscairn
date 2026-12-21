@@ -139,3 +139,10 @@
 < {"jsonrpc":"2.0","id":142,"result":{"revision":36}}
 > {"jsonrpc":"2.0","id":143,"method":"parts.saveSound","params":{"part":4,"name":"Left notice","new":true}}
 < {"jsonrpc":"2.0","id":143,"result":{"id":"cd6005dbe0b9e29c","revision":"a664dc3d1e720813","left":["the output to left inside"]}}
+# A staged graph edit must be committed before a Sound load (performance.cpp loadSoundInto).
+> {"jsonrpc":"2.0","id":200,"method":"graph.disconnect","params":{"kind":"audio","from":"left outside","to":"left inside"}}
+< {"jsonrpc":"2.0","id":200,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":201,"method":"parts.loadSound","params":{"part":4,"id":"0123456789abcdef"}}
+< {"jsonrpc":"2.0","id":201,"error":{"code":-32005,"message":"Performance: commit staged graph edits before loading a Sound","data":null}}
+> {"jsonrpc":"2.0","id":202,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":202,"result":{"revision":38}}

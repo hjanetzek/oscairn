@@ -426,6 +426,11 @@ impl Session {
     }
     /// Load a Sound from a folder into a part without marking the library item used.
     pub fn load_sound_into(&mut self, part_id: u32, path: &Path) -> Result<Vec<String>, String> {
+        if self.staged {
+            return Err(bad("commit staged graph edits before loading a Sound"));
+        }
+        self.record();
+        let _ = self.find_part(part_id)?;
         let prepared = self.read_sound(path, part_id)?;
         self.merge_sound(part_id, prepared)
     }
