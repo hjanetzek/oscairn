@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// C++ side of hosts/audio/rust/tests/device_selection.rs. Each invocation is
+// C++ side of hosts/audio/rust/tests/device_selection_oracle.rs. Each invocation is
 // one pure operation; strings are hex and doubles are their exact 64-bit bits.
+// Fixtures come from device_selection_test.cpp:44-55 and device_channels_test.cpp:44-67.
 #include "CpalBackend.h"
 #include "DeviceSelection.h"
 #include "NullBackend.h"

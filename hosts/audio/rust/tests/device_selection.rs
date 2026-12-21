@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Device fixtures mirror device_selection_test.cpp:44-55; the 8-channel/128-frame
+// case mirrors device_channels_test.cpp:44-67.
 
 use oscairn_audio_host::channel_map::{AudioConfiguration, ChannelMap};
 use oscairn_audio_host::device_selection::{
