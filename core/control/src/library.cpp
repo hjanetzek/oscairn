@@ -76,12 +76,14 @@ namespace oscairn
             return {s->string, s->string_size};
         }
 
+        // The package validator's ID rule (package4.cpp; Rust packages_install.rs).
         bool plainId(std::string_view id)
         {
             const auto alpha = [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
             return !id.empty() && id.size() <= 64 && alpha(static_cast<unsigned char>(id.front())) && id.back() != '.' &&
                    std::all_of(id.begin(), id.end(), [&](char c) { return alpha(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_'; });
         }
+        // The package format's SHA-256 shape (core/package/rust/src/lib.rs::is_sha256).
         bool validHash(std::string_view hash)
         {
             return hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
@@ -107,6 +109,7 @@ namespace oscairn
                     try
                     {
                         if(file.path().extension() != ".json" || file.path().filename().string().starts_with(".")) continue;
+                        // 64 KiB is readDeclaredType's manifest limit (item_types.cpp).
                         const auto bytes = slurp(file.path(), 64 * 1024);
                         const auto type = readDeclaredType(bytes, owner_id);
                         const auto known = std::find_if(types.begin(), types.end(), [&](const ItemType& t) { return t.id == type.id && t.owner == type.owner; });
