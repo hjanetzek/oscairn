@@ -223,3 +223,45 @@ fn item_read_only_follows_the_same_owner_rule() {
     drop(library);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_library_owner_and_types_folders_are_not_followed() {
+    let cases: [(&str, &str); 3] = [
+        ("Libraries/org.example.organ.init", "a linked library folder kept the type"),
+        ("Types/org.example.organ", "a linked owner folder supplied a type manifest"),
+        ("Types", "a linked Types folder supplied a type manifest"),
+    ];
+    for (index, (link, what)) in cases.into_iter().enumerate() {
+        let home = home(&format!("linked-{index}"));
+        seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
+        let link = home.join(link);
+        let target = home.join("external").join(link.file_name().unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::rename(&link, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let library = Library::new(&home, built_in(), "").unwrap();
+        assert!(!owns(&library, TYPE_ID), "{what}");
+        drop(library);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn a_type_id_past_the_package_id_limit_is_declared() {
+    let home = home("long-type");
+    // Item type IDs go to 128 bytes; package IDs stop at 64.
+    let long_id = format!("{OWNER}.{}", "v".repeat(70));
+    let manifest_text = TYPE.replace(TYPE_ID, &long_id);
+    let manifest = home.join("Types").join(OWNER).join(format!("{long_id}.json"));
+    write(&manifest, &manifest_text);
+    let digest = oscairn_package::sha256(manifest_text.as_bytes());
+    write(
+        &home.join("Libraries/org.example.organ.examples/library.json"),
+        &format!(r#"{{"id":"org.example.organ.examples","name":"Examples","files":{{"Types/{OWNER}/voicing.json":"{digest}"}}}}"#),
+    );
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(manifest.exists() && registered(&library, &long_id) && owns(&library, &long_id), "a declared type ID longer than 64 bytes was not retained");
+    drop(library);
+    let _ = std::fs::remove_dir_all(&home);
+}

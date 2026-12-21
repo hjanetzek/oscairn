@@ -399,7 +399,44 @@ int main()
                 Library library(home);
                 check(!itemType(typeId), "a symlink supplied an external type manifest");
             }
+            // Nor can a linked library folder, owner folder or Types folder.
+            const auto external = home / "external";
+            auto linked = [&](const fs::path& link, const fs::path& target, const char* what) {
+                fs::remove_all(home / "Libraries");
+                fs::remove_all(home / "Types");
+                fs::remove_all(external);
+                removeItemType(typeId);
+                write(home / "Libraries/org.example.organ.init/library.json", "{\"id\":\"org.example.organ.init\",\"name\":\"Example\"}");
+                write(voicingManifest, voicing);
+                fs::create_directories(target.parent_path());
+                fs::rename(link, target);
+                fs::create_symlink(target, link);
+                Library library(home);
+                check(!itemType(typeId) || !library.installedOwns(*itemType(typeId)), what);
+            };
+            linked(home / "Libraries/org.example.organ.init", external / "org.example.organ.init", "a linked library folder kept the type");
+            linked(home / "Types" / owner, external / owner, "a linked owner folder supplied a type manifest");
+            linked(home / "Types", external / "Types", "a linked Types folder supplied a type manifest");
+            fs::remove_all(external);
 #endif
+
+            // A type ID past the 64-byte package ID limit (item type IDs go to 128) is declared as any other.
+            {
+                fs::remove_all(home / "Libraries");
+                fs::remove_all(home / "Types");
+                removeItemType(typeId);
+                const std::string longId = owner + "." + std::string(70, 'v');
+                std::string manifest = voicing;
+                for(size_t at = 0; (at = manifest.find(typeId, at)) != std::string::npos; at += longId.size()) manifest.replace(at, typeId.size(), longId);
+                const auto longManifest = home / "Types" / owner / (longId + ".json");
+                write(longManifest, manifest);
+                write(home / "Libraries/org.example.organ.examples/library.json", "{\"id\":\"org.example.organ.examples\",\"name\":\"Examples\",\"files\":{\"Types/org.example.organ/voicing.json\":\"" + assets::sha256(manifest) + "\"}}");
+                {
+                    Library library(home);
+                    check(fs::exists(longManifest) && itemType(longId) && owns(library, longId), "a declared type ID longer than 64 bytes was not retained");
+                }
+                removeItemType(longId);
+            }
 
             // Session::libraryTypes uses the same ownership rule before and after removal.
             fs::remove_all(home / "Libraries");
