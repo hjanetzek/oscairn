@@ -180,7 +180,8 @@ impl NullBackend {
 
     /// Replaces output devices and advances the device generation.
     pub fn change(&self, outputs: Vec<Device>) {
-        lock_unpoison(&self.inner.state).outputs = outputs;
+        let mut state = lock_unpoison(&self.inner.state);
+        state.outputs = outputs;
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -189,7 +190,6 @@ impl NullBackend {
         let mut state = lock_unpoison(&self.inner.state);
         state.midi_inputs = inputs;
         state.midi_outputs = outputs;
-        drop(state);
         self.inner.midi_generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -357,7 +357,7 @@ impl StreamData {
         let output_channels = usize::try_from(info.output_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
         let input_channels = usize::try_from(info.input_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
         // AudioConfiguration accepts deviceChannels 1..=256 and channel indices 0..=255
-        // (AudioConfiguration.h:50,61). Reject larger device metadata before reserving any
+        // (AudioConfiguration.h:51,61). Reject larger device metadata before reserving any
         // channel vectors, including when frames is zero and the sample-byte product is zero.
         if output_channels > MAX_AUDIO_CHANNELS as usize || input_channels > MAX_AUDIO_CHANNELS as usize {
             return Err("audio stream buffer is too large".to_string());
