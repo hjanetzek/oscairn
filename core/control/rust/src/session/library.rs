@@ -22,6 +22,9 @@ pub(crate) fn removal_warnings(lib: &Library, assets: &Path, removed: &[LibraryI
             let Some(doc) = json::parse(&bytes) else { continue };
             let Some(info_doc) = doc.member("info") else { continue };
             let (Some(Value::String(id)), Some(Value::String(name))) = (info_doc.member("id"), info_doc.member("name")) else { continue };
+            if id.len() > 4096 || name.len() > 4096 || id.contains('\0') || name.contains('\0') {
+                continue;
+            }
             let item = LibraryItem {
                 kind: kind.to_owned(),
                 path: folder.to_string_lossy().into_owned(),

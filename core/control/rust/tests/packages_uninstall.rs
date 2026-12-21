@@ -630,3 +630,69 @@ fn another_exact_copy_suppresses_removal_warnings() -> Result<(), String> {
     assert!(home.path.join("Libraries/models-b/Models/A.omodel/model.json").exists());
     Ok(())
 }
+
+#[test]
+fn external_info_names_over_limits_and_nul_are_skipped() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("external-info-warning")?;
+    let kind = "org.example.model";
+    let item_id = "model-one";
+    write_file(
+        &home.path.join("Types/org.example/org.example.model.json"),
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/library.json"),
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
+    )?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
+    let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+    let hash = as_str(items.first().and_then(|i| i.member("sha256")))?.to_owned();
+    assert!(!hash.is_empty(), "the real managed item hash is listed");
+
+    let invalid = home.path.join("InvalidExternal");
+    let valid = home.path.join("ValidExternal");
+    let overlong_name = "x".repeat(4097);
+    write_file(
+        &invalid.join("performance.json"),
+        saved_model_document("oscairn.performance", 14, "cccccccccccccccc", &overlong_name, kind, item_id, &hash).as_bytes(),
+    )?;
+    write_file(
+        &invalid.join("sound.json"),
+        saved_model_document("oscairn.sound", 9, "dddddddddddddddd", "bad\\u0000name", kind, item_id, &hash).as_bytes(),
+    )?;
+    let boundary_name = "v".repeat(4096);
+    write_file(
+        &valid.join("performance.json"),
+        saved_model_document("oscairn.performance", 14, "eeeeeeeeeeeeeeee", &boundary_name, kind, item_id, &hash).as_bytes(),
+    )?;
+    write_file(
+        &home.path.join("assets/roots.tsv"),
+        format!(
+            "{}\torg.test.manual\t0000\ttone.wav\n{}\torg.test.manual\t0000\ttone.wav\n",
+            invalid.display(),
+            valid.display()
+        )
+        .as_bytes(),
+    )?;
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let deleted = call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{item_id}"}}"#))?;
+    let result = deleted.member("result").ok_or("missing delete result")?;
+    assert!(as_bool(result.member("accepted"))?);
+    let warnings = as_array(result.member("warnings"))?;
+    assert_eq!(warnings.len(), 1, "only the valid external document warns: {warnings:?}");
+    let warning = warnings.first().ok_or("missing valid external warning")?;
+    assert_eq!(as_str(warning.member("kind"))?, "performance");
+    assert_eq!(as_str(warning.member("id"))?, "eeeeeeeeeeeeeeee");
+    let name = as_str(warning.member("name"))?;
+    assert_eq!(name.len(), 4096, "C++ text() accepts exactly 4096 bytes");
+    assert!(name.bytes().all(|b| b == b'v'));
+    assert!(!home.path.join("Libraries/models/Models/One.omodel").exists());
+    Ok(())
+}
