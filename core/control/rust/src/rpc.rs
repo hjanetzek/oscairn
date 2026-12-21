@@ -1378,7 +1378,7 @@ fn graph_json(session: &mut Session) -> String {
         ));
     }
     let wires: Vec<String> = session.wires().iter().map(wire_json).collect();
-    let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":"Main","channels":{},"flags":0}}"#, p.id, p.channels)).collect();
+    let outputs: Vec<String> = graph.output_ports().iter().map(|p| format!(r#"{{"id":{},"name":{},"channels":{},"flags":0}}"#, p.id, json::quote(session.output_port_name(p.id).unwrap_or("Main")), p.channels)).collect();
     let mappings: Vec<String> =
         graph.mappings().iter().map(|m| format!(r#"{{"from":{},"lane":{},"to":{},"param":{}}}"#, m.source, m.lane, m.target, m.param)).collect();
     format!(
@@ -2919,5 +2919,24 @@ mod tests {
         assert!(!midi.push(1, &[0xF8]));
         let after = rpc.dispatch(&mut session, br#"{"jsonrpc":"2.0","id":2,"method":"session.status"}"#).unwrap();
         assert!(after.contains(r#""midiEventDrops":2"#), "{after}");
+    }
+
+    #[test]
+    fn output_names_follow_the_audio_layout() {
+        let mut rpc = JsonRpc::new();
+        let mut replay = Session::new(48_000.0, 128).unwrap();
+        let answer = rpc.dispatch(&mut replay, br#"{"jsonrpc":"2.0","id":1,"method":"graph.get"}"#).unwrap();
+        assert!(answer.contains(r#""audioOutputs":[{"id":0,"name":"Main""#), "{answer}");
+
+        let mut engine = Session::with_layout_named(
+            48_000.0,
+            128,
+            Vec::new(),
+            vec![oscairn_engine_core::graph::Port { id: 0, channels: 2 }],
+            vec!["Device outputs".to_owned()],
+        )
+        .unwrap();
+        let answer = rpc.dispatch(&mut engine, br#"{"jsonrpc":"2.0","id":2,"method":"graph.get"}"#).unwrap();
+        assert!(answer.contains(r#""audioOutputs":[{"id":0,"name":"Device outputs""#), "{answer}");
     }
 }
