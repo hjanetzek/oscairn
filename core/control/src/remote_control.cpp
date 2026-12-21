@@ -724,11 +724,13 @@ namespace oscairn
     Control::VersionJob RemoteControl::versionJob(uint64_t id) {
         auto d=impl_->call("versions.job","{\"job\":"+std::to_string(id)+'}',120000);auto r=field(d.get(),"result");
         auto value=[](V v){return v->type==json_type_null?std::optional<double>():std::optional<double>(number(v));};
+        auto modelValue=[](V v){return v->type==json_type_null?std::optional<std::string>():std::optional<std::string>(string(v));};
         VersionJob j;j.id=id;j.state=string(field(r,"state"));j.error=string(field(r,"error"));j.checked=uint32_t(integer(field(r,"checked")));j.total=uint32_t(integer(field(r,"total")));
         if(const auto m=field(r,"move");m->type!=json_type_null)j.move=string(m);
         for(auto i:array(field(r,"items"))){
-            VersionItem item{string(field(i,"id")),string(field(i,"name")),string(field(i,"kind")),string(field(i,"status")),string(field(i,"reason")),boolean(field(i,"locked")),uint32_t(integer(field(i,"nodes"))),{}};
+            VersionItem item{string(field(i,"id")),string(field(i,"name")),string(field(i,"kind")),string(field(i,"status")),string(field(i,"reason")),boolean(field(i,"locked")),uint32_t(integer(field(i,"nodes"))),{}, {}};
             for(auto x:array(field(i,"changes")))item.changes.push_back({string(field(x,"node")),string(field(x,"name")),uint32_t(integer(field(x,"param"))),value(field(x,"before")),value(field(x,"after"))});
+            for(auto x:array(field(i,"models")))item.models.push_back({string(field(x,"node")),string(field(x,"picker")),string(field(x,"type")),string(field(x,"id")),modelValue(field(x,"before")),modelValue(field(x,"after"))});
             j.items.push_back(std::move(item));
         }
         if(const auto c=field(r,"claim");c->type!=json_type_null)j.claim=VersionClaim{string(field(c,"opensStateFrom")),field(c,"soundChanges")->type==json_type_null?std::string():string(field(c,"soundChanges")),string(field(c,"key")),boolean(field(c,"checked"))};

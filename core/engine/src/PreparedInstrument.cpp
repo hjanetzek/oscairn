@@ -365,6 +365,9 @@ public:
     }
     void setMemoryRoom(uint64_t bytes) override {room_=bytes;}
     void setAssets(kick::clap::AssetResolver* assets) noexcept override {assets_=assets;for(const auto& s:desired_.instances)if(s)s->host->setAssets(assets);}
+    bool hasItemChoice() const noexcept override {return base().hasItemChoice();}
+    void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override {base().setItem(picker, type, item);}
+    std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override {return base().getItem(picker);}
     // Every instance's, each once: a Performance saving the pool records them all (RFC 0009).
     std::vector<kick::clap::AssetReference> assetDependencies() const override {
         std::vector<kick::clap::AssetReference> out;

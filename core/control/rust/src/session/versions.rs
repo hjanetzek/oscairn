@@ -10,7 +10,7 @@
 use super::Session;
 use crate::files::info::{content_hash_file, read_info, read_info_file, write_info};
 use crate::files::item_types::{self, ItemType};
-use crate::files::library::{random_id, remove_stale_staging, staging_folder, LibraryItem};
+use crate::files::library::{random_id, remove_stale_staging, staging_folder, ItemListing, LibraryItem};
 use crate::files::repository::older;
 use crate::files::setlist::setlist_performances;
 use crate::files::versions::{
@@ -64,6 +64,17 @@ pub struct VersionUsed {
     pub changes: Vec<VersionChange>,
 }
 
+/// One model change in a version plan or move job (`Control::VersionModel`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VersionModel {
+    pub node: String,
+    pub picker: String,
+    pub type_: String,
+    pub id: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
 /// One item in a version plan or move job (`Control::VersionItem`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VersionItem {
@@ -75,6 +86,7 @@ pub struct VersionItem {
     pub locked: bool,
     pub nodes: u32,
     pub changes: Vec<VersionChange>,
+    pub models: Vec<VersionModel>,
 }
 
 /// Status and results of a version plan or move job (`Control::VersionJob`).
@@ -121,12 +133,17 @@ struct Target {
     plugin: PluginVersion,
     to: String,
     build: PathBuf,
+    old: Option<PathBuf>,
     lock: Vec<String>,
     claimed: bool,
     do_move: bool,
     worker: String,
     types: Vec<ItemType>,
     home: PathBuf,
+    rate: f64,
+    frames: u32,
+    assets: crate::sys::Assets,
+    item_listing: Option<&'static ItemListing>,
 }
 
 struct VersionTemp(PathBuf);
@@ -282,6 +299,172 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+fn asset_table(t: &Target) -> Option<oscairn_clap_host::oscairn_clap_assets> {
+    let null = std::ptr::null_mut();
+    let mut table = t.assets.0.unwrap_or(oscairn_clap_host::oscairn_clap_assets {
+        context: null,
+        resolve: None,
+        library_root: None,
+        create: None,
+        resolve_sample: None,
+        items_context: null,
+        items: None,
+    });
+    if let Some(listing) = t.item_listing {
+        table.items_context = std::ptr::from_ref(listing).cast_mut().cast();
+        table.items = Some(crate::capi::list_items);
+    }
+    Some(table)
+}
+
+fn open_host(t: &Target, build: &Path) -> Result<oscairn_engine_core::graph::Host, String> {
+    let mut policy = oscairn_engine_core::placement_policy();
+    policy.worker = t.worker.clone();
+    let assets = asset_table(t);
+    let worker = oscairn_engine_core::load_in_worker(
+        &policy,
+        build.to_string_lossy().as_ref(),
+        &t.plugin.id,
+        t.rate,
+        t.frames,
+        true,
+        0,
+        assets,
+    )
+    .map_err(|f| f.message)?;
+    let host = oscairn_engine_core::graph::Host::wrap(
+        oscairn_engine_core::plugin::Plugin::Worker(Box::new(worker)),
+        t.rate,
+        t.frames,
+    );
+    host.set_assets(assets);
+    Ok(host)
+}
+
+fn whole(v: Option<&Value>) -> u32 {
+    let Some(Value::Number(number)) = v else { return 0; };
+    // Match versions.cpp:64: strtoul's base-10 prefix, then the uint32_t cast.
+    let bytes = number.as_bytes();
+    let (at, negative) = match bytes.first() {
+        Some(b'-') => (1, true),
+        Some(b'+') => (1, false),
+        _ => (0, false),
+    };
+    let mut value = 0u64;
+    let mut digits = false;
+    let mut overflow = false;
+    for &byte in bytes.iter().skip(at) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        digits = true;
+        let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add(u64::from(byte - b'0'))) else {
+            overflow = true;
+            break;
+        };
+        value = next;
+    }
+    if !digits {
+        return 0;
+    }
+    if overflow {
+        return u32::MAX;
+    }
+    if negative { value.wrapping_neg() as u32 } else { value as u32 }
+}
+
+fn same_ports(list: Option<&Value>, ports: Vec<(u32, u32, u32)>) -> bool {
+    let saved = fv::elements(list);
+    saved.len() == ports.len()
+        && saved.iter().zip(ports.iter()).all(|(v, p)| {
+            whole(v.member("id")) == p.0 && whole(v.member("channels")) == p.1 && whole(v.member("flags")) == p.2
+        })
+}
+
+fn values(host: &oscairn_engine_core::graph::Host) -> BTreeMap<u32, (String, f64)> {
+    host.parameters(|parameters| {
+        parameters
+            .iter()
+            .map(|p| (p.id, (p.name.to_string_lossy().into_owned(), host.parameter_value(p.id))))
+            .collect()
+    })
+}
+
+fn find_pickers(v: &Value, out: &mut BTreeMap<String, String>) {
+    match v {
+        Value::Object(members) => {
+            if fv::text(v.member("element")) == "item-picker" {
+                let id = fv::text(v.member("id"));
+                let type_ = fv::text(v.member("type"));
+                if !id.is_empty() && !type_.is_empty() {
+                    out.insert(id, type_);
+                }
+            }
+            for (_, child) in members {
+                find_pickers(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                find_pickers(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn layout_pickers(build: &Path, plugin: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for file in oscairn_layout::files(build, plugin) {
+        let doc = fv::parse(&fv::slurp(&file)?)?;
+        find_pickers(&doc, &mut out);
+    }
+    Ok(out)
+}
+
+fn compare_models(
+    older: &oscairn_engine_core::graph::Host,
+    newer: &oscairn_engine_core::graph::Host,
+    node: &str,
+    old_pickers: &BTreeMap<String, String>,
+    new_pickers: &BTreeMap<String, String>,
+    out: &mut Vec<VersionModel>,
+) -> Result<(), String> {
+    let ids: BTreeSet<String> = old_pickers.keys().chain(new_pickers.keys()).cloned().collect();
+    for picker in ids {
+        let old = old_pickers.get(&picker);
+        let now = new_pickers.get(&picker);
+        let before_choice = match old {
+            Some(_) => older.get_item(&picker).map_err(|f| f.message)?,
+            None => None,
+        };
+        let after_choice = match now {
+            Some(_) => newer.get_item(&picker).map_err(|f| f.message)?,
+            None => None,
+        };
+        let before = before_choice.as_ref().map(|choice| choice.1.clone());
+        let after = after_choice.as_ref().map(|choice| choice.1.clone());
+        // The same contents under another id are the same model (RFC 0052's load rule, step 2).
+        if old.is_some() && now.is_some() && old == now && before == after {
+            continue;
+        }
+        let type_ = now.or(old).cloned().unwrap_or_default();
+        let id = before_choice
+            .as_ref()
+            .or(after_choice.as_ref())
+            .map(|choice| choice.0.clone())
+            .unwrap_or_default();
+        out.push(VersionModel {
+            node: node.to_owned(),
+            picker,
+            type_,
+            id,
+            before,
+            after,
+        });
+    }
+    Ok(())
+}
 
 /// Write a parsed JSON document minified, replacing exact nodes keyed by pointer address.
 fn write_with(out: &mut String, v: &Value, with: &BTreeMap<usize, String>) {
@@ -371,6 +554,14 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
         if t.do_move {
             copy_dir_recursive(&folder, copy)?;
         }
+        let new_pickers = match &t.old {
+            Some(_) => layout_pickers(&t.build, &t.plugin.id)?,
+            None => BTreeMap::new(),
+        };
+        let old_pickers = match &t.old {
+            Some(old) => layout_pickers(old, &t.plugin.id)?,
+            None => BTreeMap::new(),
+        };
         let mut with: BTreeMap<usize, String> = BTreeMap::new();
         for node in &using {
             let key = fv::text(node.member("key"));
@@ -390,10 +581,72 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
                 return Err("canceled".into());
             }
             if !dir.as_os_str().is_empty() {
-                // shortcut: Rust Session does not wire worker_host (loadPluginInWorker) yet;
-                // never load untrusted plugins in-process during a version move.
-                let _ = &t.worker;
-                return Err("no plugin worker program was found to open plugins in, apart from the engine".into());
+                let name = fv::text(node.member("name"));
+                let fresh = open_host(t, &t.build)?;
+                let inputs = fresh.ports(true, |ports| ports.iter().map(|p| (p.id, p.channels, p.flags)).collect::<Vec<_>>());
+                let outputs = fresh.ports(false, |ports| ports.iter().map(|p| (p.id, p.channels, p.flags)).collect::<Vec<_>>());
+                if !shared
+                    && (!same_ports(node.member("inputs"), inputs)
+                        || !same_ports(node.member("outputs"), outputs)
+                        || whole(node.member("noteInputs")) != fresh.note_input_ports()
+                        || whole(node.member("noteOutputs")) != fresh.note_output_ports())
+                {
+                    return Err(format!("{name}: its audio or note ports are not the same in {}", t.to));
+                }
+                fresh.load_snapshot(dir.to_string_lossy().as_ref()).map_err(|e| {
+                    format!("{name}: its saved state does not open in {} ({})", t.to, e.message)
+                })?;
+                let after = values(&fresh);
+                if let Some(old_build) = &t.old {
+                    let older = open_host(t, old_build)?;
+                    older.load_snapshot(dir.to_string_lossy().as_ref()).map_err(|e| {
+                        format!("{name}: {} itself does not open its saved state ({})", t.plugin.version, e.message)
+                    })?;
+                    let before = values(&older);
+                    for (id, (parameter, before_value)) in &before {
+                        match after.get(id) {
+                            None => out.item.changes.push(VersionChange {
+                                node: key.clone(),
+                                name: parameter.clone(),
+                                param: *id,
+                                before: Some(*before_value),
+                                after: None,
+                            }),
+                            Some((_, after_value)) if (after_value - before_value).abs() > 1e-9 => {
+                                out.item.changes.push(VersionChange {
+                                    node: key.clone(),
+                                    name: parameter.clone(),
+                                    param: *id,
+                                    before: Some(*before_value),
+                                    after: Some(*after_value),
+                                })
+                            }
+                            _ => {}
+                        }
+                    }
+                    for (id, (parameter, after_value)) in &after {
+                        if !before.contains_key(id) {
+                            out.item.changes.push(VersionChange {
+                                node: key.clone(),
+                                name: parameter.clone(),
+                                param: *id,
+                                before: None,
+                                after: Some(*after_value),
+                            });
+                        }
+                    }
+                    compare_models(&older, &fresh, &key, &old_pickers, &new_pickers, &mut out.item.models)?;
+                }
+                if t.do_move {
+                    let written = dir
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(format!(".{}.moved", dir.file_name().unwrap_or_default().to_string_lossy()));
+                    fv::remove_all(&written);
+                    fresh.save_snapshot(written.to_string_lossy().as_ref()).map_err(|e| e.message)?;
+                    fv::remove_all(&dir);
+                    std::fs::rename(&written, &dir).map_err(|e| e.to_string())?;
+                }
             }
             if let Some(plugin) = node.member("plugin") {
                 with.insert(
@@ -410,7 +663,7 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
         }
         out.item.status = if !t.claimed {
             "noClaim".into()
-        } else if out.item.changes.is_empty() {
+        } else if out.item.changes.is_empty() && out.item.models.is_empty() {
             "movable".into()
         } else {
             "changed".into()
@@ -461,6 +714,7 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
         out.item.status = "refused".into();
         out.item.reason = err;
         out.item.changes.clear();
+        out.item.models.clear();
         if t.do_move {
             fv::remove_all(copy);
         }
@@ -792,6 +1046,8 @@ impl Session {
                 quote(&digest)
             ));
         }
+        let old_builds = stored_builds(&plugin.format, &plugin.id, &plugin.version).map_err(VersionError::Failed)?;
+        let old = old_builds.get(&this_platform).cloned();
         let trusted_list = self.trusted_keys().map_err(|e| match e {
             super::TrustError::Invalid(m) | super::TrustError::Failed(m) => VersionError::Failed(m),
         })?;
@@ -848,8 +1104,23 @@ impl Session {
             id,
             shared: Mutex::new(JobShared { job, checked: Vec::new(), finished: false }),
             swapped: AtomicBool::new(false),
-            target: Target { plugin, to, build, lock, claimed, do_move, worker, types, home },
             stage,
+            target: Target {
+                plugin,
+                to,
+                build,
+                old,
+                lock,
+                claimed,
+                do_move,
+                worker,
+                types,
+                home,
+                rate: self.rate,
+                frames: self.frames,
+                assets: crate::sys::Assets(self.graph.assets()),
+                item_listing: Some(self.item_listing),
+            },
             cancel: cancel.clone(),
             thread: Mutex::new(None),
         });
@@ -927,6 +1198,7 @@ impl Session {
                         if let Some(r) = find_item_mut(&mut guard.job.items, &c.item.id) {
                             r.status = "savedSince".into();
                             r.changes.clear();
+                            r.models.clear();
                         }
                     } else {
                         ready.push(c);
@@ -1006,6 +1278,7 @@ impl Session {
                         r.status = "refused".into();
                         r.reason = if error.is_empty() { "it was not put in place".into() } else { format!("it could not be put in place: {error}") };
                         r.changes.clear();
+                        r.models.clear();
                     }
                 }
             }
@@ -1167,18 +1440,37 @@ mod tests {
                 plugin: PluginVersion::default(),
                 to: String::new(),
                 build: PathBuf::new(),
+                old: None,
                 lock: Vec::new(),
                 claimed: false,
                 do_move: false,
                 worker: String::new(),
                 types: Vec::new(),
                 home: PathBuf::new(),
+                rate: 48_000.0,
+                frames: 512,
+                assets: crate::sys::Assets(None),
+                item_listing: None,
             },
             stage: PathBuf::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
         });
         session.versions.work = Some(work);
+    }
+
+    #[test]
+    fn whole_matches_the_cpp_strtoul_prefix() {
+        let number = |text: &str| whole(Some(&Value::Number(text.to_owned())));
+        assert_eq!(number("0"), 0);
+        assert_eq!(number("1"), 1);
+        assert_eq!(number("4294967295"), u32::MAX);
+        assert_eq!(number("4294967296"), 0);
+        assert_eq!(number("4294967301"), 5);
+        assert_eq!(number("1.5"), 1);
+        assert_eq!(number("-1"), u32::MAX);
+        assert_eq!(number("18446744073709551616"), u32::MAX);
+        assert_eq!(whole(None), 0);
     }
 
     #[test]
