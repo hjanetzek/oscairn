@@ -55,13 +55,13 @@ fn parse_inner(text: &[u8]) -> Result<Value, ()> {
 
 impl Parser<'_> {
     fn whitespace(&mut self) {
-        while self.pos < self.text.len() && matches!(self.text[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+        while self.text.get(self.pos).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
 
     fn consume(&mut self, byte: u8) -> bool {
-        if self.pos < self.text.len() && self.text[self.pos] == byte {
+        if self.text.get(self.pos) == Some(&byte) {
             self.pos += 1;
             true
         } else {
@@ -232,10 +232,10 @@ impl Parser<'_> {
                 self.pos += 1;
             }
         }
-        if self.pos < self.text.len() && !matches!(self.text[self.pos], b' ' | b'\t' | b'\r' | b'\n' | b'}' | b',' | b']') {
+        if self.text.get(self.pos).is_some_and(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'}' | b',' | b']')) {
             return Err(());
         }
-        Ok(Value::number(&self.text[start..self.pos]))
+        Ok(Value::number(self.text.get(start..self.pos).ok_or(())?))
     }
 
     fn advance(&mut self, stack: &mut Vec<Frame>, root: &mut Option<Value>) -> Result<(), ()> {
