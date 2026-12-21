@@ -6,15 +6,15 @@ mod monitor;
 mod signal;
 
 use cli::Mode;
-use monitor::Monitor;
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
+use monitor::Monitor;
 use oscairn_audio_host::midi_monitor::self_test;
 use oscairn_audio_host::midi_stream::MidiStream;
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn input_ports(midi: &MidiInput) -> Vec<(MidiInputPort, String)> {
     midi.ports()
@@ -38,29 +38,12 @@ fn print_inputs(ports: &[(MidiInputPort, String)]) {
 }
 
 fn wait_timed(seconds: u64) {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    while !signal::stopped() {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        thread::sleep((deadline - now).min(Duration::from_millis(50)));
-    }
+    thread::sleep(Duration::from_secs(seconds));
 }
 
 fn wait_for_enter() {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut ignored = String::new();
-        let _ = io::stdin().read_line(&mut ignored);
-        let _ = sender.send(());
-    });
-    while !signal::stopped() {
-        match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
+    let mut ignored = String::new();
+    let _ = io::stdin().read_line(&mut ignored);
 }
 
 fn run(mode: Mode) -> Result<(), String> {
@@ -78,7 +61,9 @@ fn run(mode: Mode) -> Result<(), String> {
     if mode == Mode::List {
         return Ok(());
     }
-    let Mode::Listen(seconds) = mode else { return Ok(()) };
+    let Mode::Listen(seconds) = mode else {
+        return Ok(());
+    };
 
     let monitor = Arc::new(Monitor::default());
     let mut connections: Vec<MidiInputConnection<()>> = Vec::new();
@@ -95,7 +80,9 @@ fn run(mode: Mode) -> Result<(), String> {
                         &port,
                         "oscairn-midi-monitor",
                         move |_, bytes, _| {
-                            stream.feed(bytes, |message| callback_monitor.received(&callback_name, message));
+                            stream.feed(bytes, |message| {
+                                callback_monitor.received(&callback_name, message)
+                            });
                         },
                         (),
                     )
@@ -126,7 +113,10 @@ fn run(mode: Mode) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let program = args.first().map(String::as_str).unwrap_or("oscairn-midi-monitor");
+    let program = args
+        .first()
+        .map(String::as_str)
+        .unwrap_or("oscairn-midi-monitor");
     let options = args.get(1..).unwrap_or(&[]);
     let mode = match cli::parse(options) {
         Ok(mode) => mode,

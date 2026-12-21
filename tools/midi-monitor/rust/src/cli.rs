@@ -9,6 +9,7 @@ pub enum Mode {
 
 /// Parses the C++ monitor's command line. Zero is the Enter/Ctrl-C mode;
 /// timed mode accepts the source's 1 through 3600 second range.
+/// `midi_monitor.cpp:139` rejects nonpositive values and values above 3600.
 pub fn parse(args: &[String]) -> Result<Mode, ()> {
     match args {
         [] => Ok(Mode::Listen(0)),
