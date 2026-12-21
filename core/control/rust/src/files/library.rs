@@ -11,6 +11,7 @@ use super::info::{dormant_document, managed_content_hash_file, read_bounded, rea
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
+use oscairn_package::rules::{plain_id, safe_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,41 +118,29 @@ pub struct InstalledLibrary {
     pub items: u32,
 }
 
-// Same ASCII ID rule as package4.cpp's plainId and packages_install.rs's plain_id.
-fn plain_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id.as_bytes().first().is_some_and(|c| c.is_ascii_alphanumeric())
-        && !id.ends_with('.')
-        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+// Format 4's required init library is <package>.init, even with a minimal library.json. Other
+// dotted parts need an explicit safe Types/ declaration; a dependent package with the same prefix
+// but no such declaration is not the owner's library part.
+fn dotted_part<'a>(id: &'a str, owner: &str) -> Option<&'a str> {
+    let part = id.strip_prefix(owner)?.strip_prefix('.')?;
+    (!part.is_empty() && !part.starts_with('.')).then_some(part)
 }
 
-// The bytes a package listed are the bytes installed under Types/. Hashing the actual manifests
-// also handles install_type's rename from an archive name to <type ID>.json. The 64 KiB read
-// limit is read_declared_type's manifest limit (item_types.rs).
+// Hash only each known type's canonical installed manifest. This is bounded by unique types,
+// excludes duplicate files and links, and still matches an archive's original filename in files.
 fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for owner in entries(&home.join("Types")) {
-        let owner_id = name_of(&owner);
-        for file in entries(&owner) {
-            if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
-                continue;
-            }
-            // 64 KiB is read_declared_type's manifest limit (item_types.rs).
-            let Ok(bytes) = read_bounded(&file, 64 * 1024) else { continue };
-            let Ok(t) = read_declared_type(types, &bytes, &owner_id) else { continue };
-            if !types.iter().any(|known| known.id == t.id && known.owner == t.owner) {
-                continue;
-            }
-            out.insert(sha256(&bytes), t.id);
+    for t in types.iter().filter(|t| !t.owner.is_empty() && plain_id(&t.owner) && plain_id(&t.id)) {
+        let file = home.join("Types").join(&t.owner).join(format!("{}.json", t.id));
+        let Ok(bytes) = read_regular_bounded(&file, 64 * 1024) else { continue };
+        let Ok(parsed) = read_declared_type(types, &bytes, &t.owner) else { continue };
+        if parsed.id == t.id && parsed.owner == t.owner {
+            out.insert(sha256(&bytes), t.id.clone());
         }
     }
     out
 }
 
-// Record only declarations that name this part's package and match a real type manifest.
-// Invalid keys never allocate an owner string or a map/set node; valid duplicates collapse to one
-// type ID, so retained declarations are bounded by the installed types, not files.
 fn record_type_declarations(
     doc: Option<&Value>,
     id: &str,
@@ -161,31 +150,17 @@ fn record_type_declarations(
 ) {
     let Some(doc) = doc else { return };
     let Some(Value::Object(files)) = doc.member("files") else { return };
-    if !plain_id(id) {
-        return;
-    }
     for (path, value) in files {
         let Value::String(digest) = value else { continue };
-        if !oscairn_package::is_sha256(digest) {
+        // The package format's safe_path and SHA-256 rules (core/package/rust/src/rules.rs, lib.rs).
+        if !oscairn_package::is_sha256(digest) || !safe_path(path) || !path.starts_with("Types/") || !path.ends_with(".json") {
             continue;
         }
-        let Some(rest) = path.strip_prefix("Types/") else { continue };
-        if !path.ends_with(".json") {
-            continue;
-        }
-        let Some((owner, tail)) = rest.split_once('/') else { continue };
-        if owner.is_empty() || tail.is_empty() || tail.contains('/') || !plain_id(owner) {
-            continue;
-        }
-        if id == owner {
-            continue;
-        }
-        let Some(part) = id.strip_prefix(owner) else { continue };
-        if !part.starts_with('.') {
-            continue;
-        }
+        let Some((owner, tail)) = path.strip_prefix("Types/").and_then(|rest| rest.split_once('/')) else { continue };
         let Some(type_id) = hashes.get(digest) else { continue };
-        if !types.iter().any(|t| &t.id == type_id && t.owner == owner) {
+        if tail.contains('/') || !plain_id(owner) || dotted_part(id, owner).is_none() ||
+            !types.iter().any(|t| &t.id == type_id && t.owner == owner)
+        {
             continue;
         }
         out.entry(id.to_owned()).or_default().insert(type_id.clone());
@@ -197,7 +172,11 @@ fn owner_installed(installed: &[InstalledLibrary], declarations: &HashMap<String
         return false;
     }
     installed.iter().any(|l| {
-        l.id == t.owner || declarations.get(&l.id).is_some_and(|ids| ids.contains(&t.id))
+        if l.id == t.owner {
+            return true;
+        }
+        let Some(part) = dotted_part(&l.id, &t.owner) else { return false };
+        part == "init" || declarations.get(&l.id).is_some_and(|ids| ids.contains(&t.id))
     })
 }
 
@@ -259,6 +238,16 @@ fn is_file(path: &Path) -> bool {
 
 fn entries(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+// Package input is never followed through a link or special file. The caller supplies the existing
+// format's limit (64 KiB for type manifests, MAX_MANIFEST for library.json).
+fn read_regular_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(file).map_err(|_| format!("cannot read {}", file.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("cannot read {}", file.display()));
+    }
+    read_bounded(file, limit)
 }
 
 fn parse(text: &[u8]) -> Option<Value> {
@@ -710,7 +699,6 @@ pub struct Library {
     cache: PathBuf,
     scan: String,
     installed: Vec<InstalledLibrary>,
-    // Library IDs to the exact type IDs declared in their installed library.json files map.
     installed_type_declarations: HashMap<String, BTreeSet<String>>,
     items: Vec<LibraryItem>,
     all_items: Vec<LibraryItem>,
@@ -797,11 +785,14 @@ impl Library {
         let _ = std::fs::remove_file(l.cache.join("index.json")); // the index before step 5's
         // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
         for owner in entries(&l.home.join("Types")) {
+            if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
             for file in entries(&owner) {
                 if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
                     continue;
                 }
-                let added = read_bounded(&file, 64 * 1024).and_then(|text| read_declared_type(&l.types, &text, &name_of(&owner))).and_then(|t| {
+                let added = read_regular_bounded(&file, 64 * 1024).and_then(|text| read_declared_type(&l.types, &text, &name_of(&owner))).and_then(|t| {
                     if item_type(&l.types, &t.id).is_none() {
                         add_item_type(&mut l.types, t)?;
                     }
@@ -962,7 +953,7 @@ impl Library {
                 if !is_dir(&entry) || hidden(&entry) {
                     continue;
                 }
-                let Ok(doc) = read_bounded(&entry.join("library.json"), MAX_MANIFEST) else { continue };
+                let Ok(doc) = read_regular_bounded(&entry.join("library.json"), MAX_MANIFEST) else { continue };
                 let doc = parse(&doc);
                 let (Ok(id), Ok(name)) = (str(doc.as_ref().and_then(|d| d.member("id"))), str(doc.as_ref().and_then(|d| d.member("name")))) else {
                     continue; // a damaged library: install it again
@@ -973,14 +964,10 @@ impl Library {
                 let mut dormant = Vec::new();
                 if let Some(Value::Array(list)) = doc.as_ref().and_then(|d| d.member("items")) {
                     for e in list {
-                        let (Ok(kind), Ok(item_id), Ok(item_name), Ok(rel)) = (
-                            str(e.member("kind")),
-                            str(e.member("id")),
-                            str(e.member("name")),
-                            str(e.member("path")),
-                        ) else {
+                        let (Ok(kind), Ok(item_id), Ok(rel)) = (str(e.member("kind")), str(e.member("id")), str(e.member("path"))) else {
                             continue;
                         };
+                        let item_name = str(e.member("name")).unwrap_or_default();
                         if !kind.is_empty() && !item_id.is_empty() && !rel.is_empty() && item_type(&self.types, &kind).is_none() {
                             dormant.push(DormantEntry { kind, id: item_id, name: item_name, path: rel });
                         }

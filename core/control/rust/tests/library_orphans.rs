@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Format 4 library parts keep exactly the item types they declare alive.
+//! Format 4 dotted library parts keep their package's item types alive.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use oscairn_control::files::item_types::built_in;
 use oscairn_control::files::library::Library;
-use oscairn_package::sha256;
 use std::path::{Path, PathBuf};
 
 const OWNER: &str = "org.example.organ";
@@ -25,18 +24,13 @@ fn home(name: &str) -> PathBuf {
     home
 }
 
-// Each tuple is archive filename, installed type ID, and the real manifest bytes. The installed
-// filename is the type ID, while the files key keeps the archive's different filename.
-fn seed(home: &Path, library: &str, declarations: &[(&str, &str, &str)], items: &str) {
-    let mut files = Vec::new();
-    for (archive, type_id, manifest) in declarations {
-        write(&home.join("Types").join(OWNER).join(format!("{type_id}.json")), manifest);
-        files.push(format!("\"Types/{OWNER}/{archive}\":\"{}\"", sha256(manifest.as_bytes())));
-    }
+// A real Format 4 required init part can have only id and name; no files map is required.
+fn seed(home: &Path, library: &str, type_id: &str, manifest: &str) {
     write(
         &home.join("Libraries").join(library).join("library.json"),
-        &format!(r#"{{"id":"{library}","name":"Example","files":{{{}}},"items":{items}}}"#, files.join(",")),
+        &format!(r#"{{"id":"{library}","name":"Example"}}"#),
     );
+    write(&home.join("Types").join(OWNER).join(format!("{type_id}.json")), manifest);
 }
 
 fn registered(library: &Library, id: &str) -> bool {
@@ -51,11 +45,11 @@ fn owns(library: &Library, id: &str) -> bool {
 fn format4_init_library_keeps_owner_type_until_removed() {
     let home = home("init");
     let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
-    seed(&home, "org.example.organ.init", &[("voicing.json", TYPE_ID, TYPE)], "[]");
+    seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
     let mut library = Library::new(&home, built_in(), "").unwrap();
     library.forget_orphans();
-    assert!(manifest.exists(), "the init library's type manifest was deleted on open");
-    assert!(registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "the init declaration did not register and unlock its type");
+    assert!(manifest.exists(), "the minimal init library's type manifest was deleted on open");
+    assert!(registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "the minimal init library did not own its type");
 
     std::fs::remove_dir_all(home.join("Libraries/org.example.organ.init")).unwrap();
     library.rescan();
@@ -67,58 +61,78 @@ fn format4_init_library_keeps_owner_type_until_removed() {
 }
 
 #[test]
-fn format4_parts_track_distinct_declared_types() {
+fn format4_parts_share_owner_until_last_part_removed() {
     let home = home("parts");
     let voicing = home.join("Types/org.example.organ/org.example.organ.voicing.json");
     let registration = home.join("Types/org.example.organ/org.example.organ.registration.json");
-    seed(&home, "org.example.organ.init", &[("voicing.json", TYPE_ID, TYPE)], "[]");
-    seed(&home, "org.example.organ.examples", &[("registration.json", OTHER_TYPE_ID, OTHER_TYPE)], "[]");
+    seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
+    seed(&home, "org.example.organ.examples", OTHER_TYPE_ID, OTHER_TYPE);
     let mut library = Library::new(&home, built_in(), "").unwrap();
-    assert!(registered(&library, TYPE_ID) && registered(&library, OTHER_TYPE_ID), "both parts' types were not registered");
-    assert!(owns(&library, TYPE_ID) && owns(&library, OTHER_TYPE_ID), "a declared type is read-only");
+    assert!(registered(&library, TYPE_ID) && registered(&library, OTHER_TYPE_ID), "both types were not registered");
+    assert!(owns(&library, TYPE_ID) && owns(&library, OTHER_TYPE_ID), "a dotted part did not unlock its owner's types");
 
     std::fs::remove_dir_all(home.join("Libraries/org.example.organ.examples")).unwrap();
     library.rescan();
     library.forget_orphans();
-    assert!(voicing.exists() && registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "removing one part damaged the other part's type");
-    assert!(!registration.exists() && !registered(&library, OTHER_TYPE_ID), "the init part kept another part's type alive");
+    assert!(voicing.exists() && registration.exists(), "one dotted part damaged another part's type");
+    assert!(registered(&library, TYPE_ID) && registered(&library, OTHER_TYPE_ID), "the remaining init part did not keep the owner alive");
 
     std::fs::remove_dir_all(home.join("Libraries/org.example.organ.init")).unwrap();
     library.rescan();
     library.forget_orphans();
-    assert!(!voicing.exists() && !registered(&library, TYPE_ID), "the last declaring part's orphan type remains");
+    assert!(!voicing.exists() && !registration.exists(), "an orphan manifest remains after the last part was removed");
+    assert!(!registered(&library, TYPE_ID) && !registered(&library, OTHER_TYPE_ID), "orphan types remain registered");
     drop(library);
     let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
-fn damaged_items_and_hostile_files_have_identical_acceptance() {
-    let home = home("hostile");
+fn non_init_part_needs_a_safe_type_declaration() {
+    let home = home("declaration");
     let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
-    seed(&home, "org.example.organ.init", &[("voicing.json", TYPE_ID, TYPE)], r#"[{"kind":1}]"#);
-    let library = Library::new(&home, built_in(), "").unwrap();
-    assert!(manifest.exists() && registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "a damaged items entry rejected the whole library");
-    drop(library);
-
-    std::fs::remove_dir_all(home.join("Libraries")).unwrap();
-    let digest = sha256(TYPE.as_bytes());
-    let mut entries = Vec::new();
-    for n in 0..256 {
-        entries.push(format!("\"Types/{OWNER}/bad{n}.json\":\"hash\""));
-    }
-    entries.push(format!("\"/Types/{OWNER}/voicing.json\":\"{digest}\""));
-    entries.push(format!("\"Types/{OWNER}/nested/voicing.json\":\"{digest}\""));
-    entries.push(format!("\"Types/org.example.organ-extra/voicing.json\":\"{digest}\""));
-    entries.push(format!("\"Types/{OWNER}/voicing.json\":\"hash\""));
+    write(&manifest, TYPE);
+    let digest = oscairn_package::sha256(TYPE.as_bytes());
+    let files = format!(r#"{{"Types/org.example.organ/voicing.json":"{digest}"}}"#);
     write(
         &home.join("Libraries/org.example.organ.examples/library.json"),
-        &format!(r#"{{"id":"org.example.organ.examples","name":"Example","files":{{{}}},"items":[]}}"#, entries.join(",")),
+        &format!(r#"{{"id":"org.example.organ.examples","name":"Examples","files":{files}}}"#),
     );
-    write(&manifest, TYPE);
-    let library = Library::new(&home, built_in(), "").unwrap();
-    assert!(!manifest.exists() && !registered(&library, TYPE_ID), "hostile files metadata kept an orphan alive");
+    let mut library = Library::new(&home, built_in(), "").unwrap();
+    assert!(manifest.exists() && registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "a safe declaration did not retain the type");
+    std::fs::remove_dir_all(home.join("Libraries/org.example.organ.examples")).unwrap();
+    library.rescan();
+    library.forget_orphans();
+    assert!(!manifest.exists() && !registered(&library, TYPE_ID), "the declared part's removal left an orphan");
     drop(library);
 
+    write(&manifest, TYPE);
+    write(
+        &home.join("Libraries/org.example.organ.hammond/library.json"),
+        r#"{"id":"org.example.organ.hammond","name":"Models","files":{"Voicings/One.ovoicing/voicing.json":"hash"}}"#,
+    );
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(!manifest.exists() && !registered(&library, TYPE_ID), "a same-prefix dependent package without a Types declaration kept the type");
+    drop(library);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn declarations_are_per_type() {
+    let home = home("per-type");
+    let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
+    let other = home.join("Types/org.example.organ/org.example.organ.registration.json");
+    write(&manifest, TYPE);
+    write(&other, OTHER_TYPE);
+    let digest = oscairn_package::sha256(TYPE.as_bytes());
+    let files = format!(r#"{{"Types/{OWNER}/voicing.json":"{digest}"}}"#);
+    write(
+        &home.join("Libraries/org.example.organ.examples/library.json"),
+        &format!(r#"{{"id":"org.example.organ.examples","name":"Examples","files":{files}}}"#),
+    );
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(registered(&library, TYPE_ID) && owns(&library, TYPE_ID), "the declared type was not retained");
+    assert!(!registered(&library, OTHER_TYPE_ID) && !other.exists(), "one declaration kept another type alive");
+    drop(library);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -126,7 +140,7 @@ fn damaged_items_and_hostile_files_have_identical_acceptance() {
 fn non_dot_prefix_does_not_own_type() {
     let home = home("prefix");
     let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
-    seed(&home, "org.example.organ-extra", &[("voicing.json", TYPE_ID, TYPE)], "[]");
+    seed(&home, "org.example.organ-extra", TYPE_ID, TYPE);
     let library = Library::new(&home, built_in(), "").unwrap();
     assert!(!manifest.exists() && !registered(&library, TYPE_ID), "org.example.organ-extra kept the owner type alive");
     drop(library);
@@ -134,15 +148,70 @@ fn non_dot_prefix_does_not_own_type() {
 }
 
 #[test]
-fn declaration_controls_item_read_only() {
+fn hostile_metadata_duplicate_and_oversized_files_do_not_keep_an_orphan() {
+    let home = home("hostile");
+    let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
+    write(&manifest, TYPE);
+    write(&home.join("Types/org.example.organ/duplicate.json"), TYPE);
+    write(&home.join("Types/org.example.organ/oversized.json"), &"x".repeat(64 * 1024 + 1));
+    let digest = oscairn_package::sha256(TYPE.as_bytes());
+    let wrong = "0".repeat(64);
+    let files = format!(
+        r#"{{"Types/{OWNER}/voicing.json":"{wrong}","Types/{OWNER}/../escape.json":"{digest}","Types/{OWNER}/.voicing.json":"{digest}","Types/{OWNER}/foo\\bar.json":"{digest}","Types/{OWNER}/C:.json":"{digest}"}}"#
+    );
+    write(
+        &home.join("Libraries/org.example.organ.examples/library.json"),
+        &format!(r#"{{"id":"org.example.organ.examples","name":"Example","files":{files}}}"#),
+    );
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(!manifest.exists() && !registered(&library, TYPE_ID), "hostile metadata or a duplicate kept an orphan alive");
+    drop(library);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn oversized_type_manifest_is_not_accepted() {
+    let home = home("oversized");
+    write(
+        &home.join("Libraries/org.example.organ.init/library.json"),
+        r#"{"id":"org.example.organ.init","name":"Example"}"#,
+    );
+    let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
+    write(&manifest, &format!("{TYPE}{}", " ".repeat(64 * 1024)));
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(!registered(&library, TYPE_ID), "an oversized manifest was accepted");
+    drop(library);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn type_manifest_symlink_is_not_accepted() {
+    let home = home("symlink");
+    let manifest = home.join("Types/org.example.organ/org.example.organ.voicing.json");
+    let external = home.join("external.json");
+    write(&external, TYPE);
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&external, &manifest).unwrap();
+    seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
+    std::fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(&external, &manifest).unwrap();
+    let library = Library::new(&home, built_in(), "").unwrap();
+    assert!(!registered(&library, TYPE_ID), "a symlink supplied an external type manifest");
+    drop(library);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn item_read_only_follows_the_same_owner_rule() {
     let home = home("readonly");
-    seed(&home, "org.example.organ.init", &[("voicing.json", TYPE_ID, TYPE)], "[]");
+    seed(&home, "org.example.organ.init", TYPE_ID, TYPE);
     write(
         &home.join("Voicings/One.ovoicing/voicing.json"),
         r#"{"format":"org.example.organ.voicing","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}}"#,
     );
     let mut library = Library::new(&home, built_in(), "").unwrap();
-    assert!(library.items().iter().any(|i| i.id == "one" && !i.read_only), "the declaring part's item is read-only");
+    assert!(library.items().iter().any(|i| i.id == "one" && !i.read_only), "the init part's item is read-only");
     std::fs::remove_dir_all(home.join("Libraries/org.example.organ.init")).unwrap();
     library.rescan();
     assert!(library.items().iter().any(|i| i.id == "one" && i.read_only), "the orphan item is editable");
@@ -150,7 +219,7 @@ fn declaration_controls_item_read_only() {
     std::fs::remove_dir_all(home.join("Voicings/One.ovoicing")).unwrap();
     library.rescan();
     library.forget_orphans();
-    assert!(!registered(&library, TYPE_ID), "the type remains after its last item and declaring part are gone");
+    assert!(!registered(&library, TYPE_ID), "the type remains after its last item and part are gone");
     drop(library);
     let _ = std::fs::remove_dir_all(&home);
 }
