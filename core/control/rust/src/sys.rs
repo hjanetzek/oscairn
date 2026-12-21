@@ -4,7 +4,16 @@
 //! ID and no SIGPIPE from a socket, on Windows a connection's peer process. The one module of the crate allowed unsafe
 //! code (the crate denies it): std has no poll, no geteuid and no ACLs, and Windows' AF_UNIX sockets come from
 //! uds_windows, whose descriptors these calls take.
-#![allow(unsafe_code)]
+#![allow(unsafe_code)] // C pointers and strings across the seam
+
+/// A copied oscairn.assets table, sent with a version job. The host-owned context outlives the
+/// Session, and the table is read-only while that job's workers use it (Graph does the same).
+#[derive(Clone, Copy)]
+pub struct Assets(pub Option<oscairn_clap_host::oscairn_clap_assets>);
+// SAFETY: the copied table and its host-owned context outlive the job; no field is mutated after
+// publication. The item-list context is separately kept alive by Session::item_listing.
+unsafe impl Send for Assets {}
+unsafe impl Sync for Assets {}
 
 /// An endpoint's identity on its file system, so cleanup removes only the endpoint it made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -2,11 +2,14 @@
 //! Integration tests for RFC 0049 Stage 4 Section 6 (`versions.*` RPCs).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
+use oscairn_control::files::signing::make_key;
 use oscairn_control::files::versions::{write_journal, Journal, JournalItem, MovesLock, PluginVersion};
+use oscairn_control::session::{ChainPlace, PartInput, TrustedKey};
 use oscairn_control::json::{self, Value};
 use oscairn_control::{JsonRpc, Session};
 use oscairn_package::rules::{platform, plugin_folder_name};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -120,6 +123,130 @@ fn write_perf(folder: &Path, id: &str, name: &str, revision: &str, version: &str
         platform()
     );
     std::fs::write(folder.join("performance.json"), doc).unwrap();
+}
+const MODEL_PLUGIN: &str = "org.kick.test.stepped";
+const MODEL_TYPE: &str = "org.kick.test.model";
+const MODEL_LAYOUT: &str = r#"{"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[{"element":"item-picker","id":"primary","type":"org.kick.test.model","maxVersion":1}]}]}"#;
+const MODEL_MANIFEST: &str = r#"{"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Models","identity":"id"}"#;
+
+fn write_file(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+fn model_document(scale: &str) -> String {
+    let mut out = String::from(r#"{"format":"org.kick.test.model","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"scale":"#);
+    out.push_str(scale);
+    out.push_str("}\n");
+    out
+}
+
+fn run_sign(sign: &str, args: &[String]) -> Result<(), String> {
+    let status = Command::new(sign).args(args).status().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("oscairn-sign failed: {status}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_model_plugin(
+    session: &mut Session,
+    home: &TempHome,
+    sign: &str,
+    fixture: &str,
+    version: &str,
+    claim: bool,
+    layouts: &Path,
+    library: &Path,
+) -> Result<(), String> {
+    let folder = home.path.join(format!("model-build-{version}"));
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let build = folder.join("Synth.clap");
+    std::fs::copy(fixture, &build).map_err(|e| e.to_string())?;
+    let key = home.path.join("author.key");
+    run_sign(
+        sign,
+        &[
+            "build".into(),
+            key.to_string_lossy().into_owned(),
+            "clap".into(),
+            MODEL_PLUGIN.into(),
+            version.into(),
+            platform(),
+            build.to_string_lossy().into_owned(),
+        ],
+    )?;
+    let archive = folder.join("Stepped.olib");
+    let mut args = vec![
+        "package".into(),
+        "--license".into(),
+        "MIT".into(),
+        "--key".into(),
+        key.to_string_lossy().into_owned(),
+        "--id".into(),
+        "org.kick.test".into(),
+        "--name".into(),
+        "Models".into(),
+        "--release".into(),
+        version.into(),
+        "--plugin".into(),
+        format!("{MODEL_PLUGIN}@{version}"),
+        "Stepped".into(),
+        "--build".into(),
+        format!("{}={}", platform(), build.to_string_lossy()),
+        "--layouts".into(),
+        layouts.to_string_lossy().into_owned(),
+        "--library".into(),
+        "org.kick.test".into(),
+        version.into(),
+        "Types".into(),
+        library.to_string_lossy().into_owned(),
+    ];
+    if claim {
+        args.extend(["--opens-state-from".into(), MODEL_PLUGIN.into(), "1".into()]);
+    }
+    args.push(archive.to_string_lossy().into_owned());
+    run_sign(sign, &args)?;
+    session.install_archive(&archive.to_string_lossy(), true, &[], true, None).map_err(|e| format!("{e:?}"))?;
+    if claim {
+        for p in session.installed_plugins()? {
+            if p.id == MODEL_PLUGIN && p.version == version && !p.claim_key.is_empty() {
+                session
+                    .set_trusted_key(TrustedKey {
+                        id: String::new(),
+                        key: p.claim_key,
+                        name: "Author".into(),
+                        scope: vec!["plugins".into()],
+                        revoked: false,
+                    })
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+        }
+    }
+    session.library_rescan()?;
+    Ok(())
+}
+
+fn save_model(home: &TempHome, name: &str) -> Result<String, String> {
+    let mut t = Session::new(48_000.0, 512)?;
+    let build = home
+        .path
+        .join("Plugins")
+        .join("clap")
+        .join(plugin_folder_name(MODEL_PLUGIN, "1"))
+        .join(platform())
+        .join("Synth.clap");
+    let node = t.add("synth", build.to_string_lossy().as_ref(), MODEL_PLUGIN)?;
+    let part = t.add_part(name, PartInput::default(), None)?;
+    t.insert_into_part(part, 0, node, ChainPlace::default())?;
+    t.commit()?;
+    t.set_parameter(node, 7, 0.8)?;
+    t.service()?;
+    t.save_performance_to_library(name, true)
 }
 
 #[test]
@@ -351,4 +478,118 @@ fn hostile_journals_and_recovery_and_unknown_items() {
     // MovesLock sanity check.
     let lock = MovesLock::new().unwrap();
     assert!(lock.held());
+}
+
+fn job_item<'a>(job: &'a Value, id: &str) -> &'a Value {
+    let Value::Array(items) = job.member("items").unwrap() else { panic!("items array") };
+    items.iter().find(|item| str_of(item.member("id")) == id).unwrap()
+}
+
+fn set_fixture_env(name: &std::ffi::CStr, name_str: &str, value: Option<&str>) {
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    {
+        extern "C" {
+            fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
+        }
+        if let Ok(val) = std::ffi::CString::new(value.unwrap_or("")) {
+            assert_eq!(unsafe { _putenv_s(name.as_ptr(), val.as_ptr()) }, 0);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    match value {
+        Some(v) => std::env::set_var(name_str, v),
+        None => std::env::remove_var(name_str),
+    }
+}
+
+#[test]
+fn version_moves_report_named_models() -> Result<(), String> {
+    if let Some(value) = std::env::var_os("OSCAIRN_TEST_SIGN") {
+        assert!(!value.is_empty(), "OSCAIRN_TEST_SIGN is empty in control-rust");
+    }
+    let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+    let (Some(v1), Some(v2), Some(sign), Some(worker)) =
+        (var("OSCAIRN_TEST_FIXTURE_V1"), var("OSCAIRN_TEST_FIXTURE_V2"), var("OSCAIRN_TEST_SIGN"), var("OSCAIRN_VERSIONS_WORKER"))
+    else {
+        eprintln!("version-move fixtures or signer not set: skipped");
+        return Ok(());
+    };
+    let home = TempHome::new("model-moves");
+    make_key(&home.path.join("author.key")).map_err(|e| e.to_string())?;
+    let layouts = home.path.join("model-layouts");
+    let library = home.path.join("model-library");
+    write_file(&layouts.join("main.json"), MODEL_LAYOUT)?;
+    write_file(&library.join("Types/org.kick.test/model.json"), MODEL_MANIFEST)?;
+    let mut session = Session::new(48_000.0, 512)?;
+    session.set_version_worker(worker);
+    install_model_plugin(&mut session, &home, &sign, &v1, "1", false, &layouts, &library)?;
+    install_model_plugin(&mut session, &home, &sign, &v2, "2", true, &layouts, &library)?;
+    let model_root = home.path.join("Libraries/org.kick.test.models");
+    write_file(
+        &model_root.join("library.json"),
+        r#"{"id":"org.kick.test.models","name":"Models","items":[{"kind":"org.kick.test.model","id":"one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    let model_path = model_root.join("Models/One.omodel/model.json");
+    write_file(&model_path, &model_document("0.5"))?;
+    session.library_rescan()?;
+    let listed = session.asset_items(MODEL_TYPE, 0)?;
+    assert_eq!(listed.items.len(), 1, "the model is listed");
+    let original_hash = listed.items[0].hash.clone();
+    let original_path = PathBuf::from(&listed.items[0].path);
+    let pick = format!("primary:{MODEL_TYPE}:one:{original_hash}");
+    set_fixture_env(c"KICK_FIXTURE_PICK_ON_INIT", "KICK_FIXTURE_PICK_ON_INIT", Some(&pick));
+    let id = save_model(&home, "Model")?;
+    set_fixture_env(c"KICK_FIXTURE_PICK_ON_INIT", "KICK_FIXTURE_PICK_ON_INIT", None);
+    session.library_rescan()?;
+    let mut rpc = JsonRpc::new();
+    let plan = |session: &mut Session, rpc: &mut JsonRpc, method: &str| {
+        call(
+            session,
+            rpc,
+            method,
+            &format!(r#"{{"plugin":{{"format":"clap","id":"{MODEL_PLUGIN}","version":"1"}},"to":"2","scope":{{"items":["{id}"]}}}}"#),
+        )
+    };
+    let plan_id = u64_of(result(&plan(&mut session, &mut rpc, "versions.plan")).member("job"));
+    let unchanged = poll_until_done(&mut session, &mut rpc, plan_id);
+    let same = job_item(&unchanged, &id);
+    assert_eq!(str_of(same.member("status")), "movable");
+    assert!(matches!(same.member("models"), Some(Value::Array(models)) if models.is_empty()));
+
+    write_file(&original_path, &model_document("1.5"))?;
+    session.library_rescan()?;
+    let changed_listed = session.asset_items(MODEL_TYPE, 0)?;
+    assert_eq!(changed_listed.items.len(), 1);
+    assert_ne!(changed_listed.items[0].hash, original_hash);
+    let changed_hash = changed_listed.items[0].hash.clone();
+    let plan_id = u64_of(result(&plan(&mut session, &mut rpc, "versions.plan")).member("job"));
+    let changed = poll_until_done(&mut session, &mut rpc, plan_id);
+    let different = job_item(&changed, &id);
+    assert_eq!(str_of(different.member("status")), "changed");
+    let Value::Array(models) = different.member("models").unwrap() else { panic!("models array") };
+    assert_eq!(models.len(), 1);
+    let model = &models[0];
+    assert_eq!(str_of(model.member("node")), "node-1");
+    assert_eq!(str_of(model.member("picker")), "primary");
+    assert_eq!(str_of(model.member("type")), MODEL_TYPE);
+    assert_eq!(str_of(model.member("id")), "one");
+    assert_eq!(str_of(model.member("before")), original_hash.as_str());
+    assert_eq!(str_of(model.member("after")), changed_hash.as_str());
+
+    let move_response = call(
+        &mut session,
+        &mut rpc,
+        "versions.move",
+        &format!(r#"{{"plugin":{{"format":"clap","id":"{MODEL_PLUGIN}","version":"1"}},"to":"2","items":["{id}"]}}"#),
+    );
+    let move_id = u64_of(result(&move_response).member("job"));
+    let moved = poll_until_done(&mut session, &mut rpc, move_id);
+    let moved_item = job_item(&moved, &id);
+    assert_eq!(str_of(moved_item.member("status")), "moved");
+    let Value::Array(models) = moved_item.member("models").unwrap() else { panic!("models array") };
+    assert_eq!(models.len(), 1);
+    assert_eq!(str_of(models[0].member("after")), changed_hash.as_str());
+    Ok(())
 }
