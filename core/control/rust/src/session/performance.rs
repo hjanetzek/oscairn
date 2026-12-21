@@ -391,14 +391,21 @@ pub(crate) fn pick_item(d: &ItemDependency, types: &[crate::files::item_types::I
 
 /// RFC 0052's host-side report at a load or import. The plugin chooses from its list;
 /// here the saved dependencies get the same four steps, without treating a model as a sound file.
+/// `keep`: only the nodes with these keys (a partial import's); None: all.
 pub(crate) fn item_load_notices(
     document: &json::Value,
     types: &[crate::files::item_types::ItemType],
     all: &[crate::files::library::LibraryItem],
+    keep: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for node in load::array(load::field(document, "nodes")?, 256)? {
         let Some(assets) = node.member("assets") else { continue };
+        if let Some(keep) = keep {
+            if !keep.contains(load::text(Some(load::field(node, "key")?))?) {
+                continue;
+            }
+        }
         let part = load::text(Some(load::field(node, "name")?))?;
         let plugin = load::text(Some(load::field(load::field(node, "plugin")?, "id")?))?;
         for asset in load::array(assets, 65536)? {

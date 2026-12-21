@@ -1168,7 +1168,7 @@ impl Session {
         let mut notices = Vec::new();
         if !saved_item_dependencies(d)?.is_empty() {
             let lib = self.library()?;
-            notices.extend(item_load_notices(d, &lib.types, lib.all_items())?);
+            notices.extend(item_load_notices(d, &lib.types, lib.all_items(), None)?);
         }
         {
             let mut library_names: BTreeMap<String, String> = BTreeMap::new();

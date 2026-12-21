@@ -693,10 +693,11 @@ int pickItem(const Control::ItemRef& d,const std::vector<Control::LibraryItem>& 
 
 // RFC 0052's host-side report at a load or import. The plugin chooses from its list;
 // here the saved dependencies get the same four steps, without treating a model as a sound file.
-std::vector<std::string> itemLoadNotices(V document,const std::vector<Control::LibraryItem>& all){
+// keep: only the nodes with these keys (a partial import's); null: all.
+std::vector<std::string> itemLoadNotices(V document,const std::vector<Control::LibraryItem>& all,const std::set<std::string>* keep=nullptr){
     std::vector<std::string> out;
     for(auto node:array(field(document,"nodes"),256)){
-        if(!member(node,"assets"))continue;
+        if(!member(node,"assets") || (keep && !keep->count(text(field(node,"key")))))continue;
         const auto part=text(field(node,"name")),plugin=text(field(field(node,"plugin"),"id"));
         for(auto a:array(field(node,"assets"),65536)){
             fields(a,{"library","path","sha256","optional"});
@@ -2639,10 +2640,10 @@ NodeId Session::adopt(const std::string& name,std::shared_ptr<PluginHost> host) 
 std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,const fs::path& root,std::vector<NodeId>& added,const std::set<std::string>* only) {
     const auto nodes=array(field(document,"nodes"),256);
     notices_.clear(); // a Sound's or an import's notices take the place of the last ones
-    if(!savedItemDependencies(document).empty())for(auto& notice:itemLoadNotices(document,library().allItems()))notices_.push_back(std::move(notice));
     auto refs=parameterRefs(document);
     std::set<std::string> keep;
     if(only){keep=*only;for(auto node:nodes){const auto key=text(field(node,"key"));if(keep.count(key))keep.insert(text(field(node,"engine")));}}
+    if(!savedItemDependencies(document).empty())for(auto& notice:itemLoadNotices(document,library().allItems(),only?&keep:nullptr))notices_.push_back(std::move(notice));
     auto wanted=[&](V node){return !only || keep.count(text(field(node,"key")))!=0;};
     for(auto node:nodes)if(wanted(node) && member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
         fields(a,{"library","path","sha256","optional"});
