@@ -295,6 +295,7 @@ namespace oscairn
                 if(afterChoice) after = afterChoice->second;
                 // The same contents under another id are the same model (RFC 0052's load rule, step 2).
                 if(hasOld && hasNew && old->second == now->second && before == after) continue;
+                if(!before && !after) continue; // a picker added or removed with nothing chosen changes no model
                 const std::string type = hasNew ? now->second : old->second;
                 const std::string id = beforeChoice ? beforeChoice->first : afterChoice ? afterChoice->first : std::string();
                 out.push_back({node, picker, type, id, before, after});

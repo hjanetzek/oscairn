@@ -593,3 +593,39 @@ fn version_moves_report_named_models() -> Result<(), String> {
     assert_eq!(str_of(models[0].member("after")), changed_hash.as_str());
     Ok(())
 }
+
+// A picker only one build's layout has, with nothing chosen, changes no model: no {before: null, after: null} entry.
+#[test]
+fn version_moves_skip_unselected_added_and_removed_pickers() -> Result<(), String> {
+    let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+    let (Some(v1), Some(v2), Some(sign), Some(worker)) =
+        (var("OSCAIRN_TEST_FIXTURE_V1"), var("OSCAIRN_TEST_FIXTURE_V2"), var("OSCAIRN_TEST_SIGN"), var("OSCAIRN_VERSIONS_WORKER"))
+    else {
+        eprintln!("version-move fixtures or signer not set: skipped");
+        return Ok(());
+    };
+    let home = TempHome::new("model-unselected");
+    make_key(&home.path.join("author.key")).map_err(|e| e.to_string())?;
+    let with_picker = |extra: &str| {
+        let at = MODEL_LAYOUT.rfind("]}]}").unwrap_or(MODEL_LAYOUT.len());
+        format!(r#"{},{{"element":"item-picker","id":"{extra}","type":"org.kick.test.model","maxVersion":1}}{}"#, &MODEL_LAYOUT[..at], &MODEL_LAYOUT[at..])
+    };
+    let (layouts1, layouts2, library) = (home.path.join("layouts-1"), home.path.join("layouts-2"), home.path.join("model-library"));
+    write_file(&layouts1.join("main.json"), &with_picker("gone"))?;
+    write_file(&layouts2.join("main.json"), &with_picker("extra"))?;
+    write_file(&library.join("Types/org.kick.test/model.json"), MODEL_MANIFEST)?;
+    let mut session = Session::new(48_000.0, 512)?;
+    session.set_version_worker(worker);
+    install_model_plugin(&mut session, &home, &sign, &v1, "1", false, &layouts1, &library)?;
+    install_model_plugin(&mut session, &home, &sign, &v2, "2", true, &layouts2, &library)?;
+    let id = save_model(&home, "Unselected")?;
+    session.library_rescan()?;
+    let mut rpc = JsonRpc::new();
+    let params = format!(r#"{{"plugin":{{"format":"clap","id":"{MODEL_PLUGIN}","version":"1"}},"to":"2","scope":{{"items":["{id}"]}}}}"#);
+    let plan_id = u64_of(result(&call(&mut session, &mut rpc, "versions.plan", &params)).member("job"));
+    let plan = poll_until_done(&mut session, &mut rpc, plan_id);
+    let got = job_item(&plan, &id);
+    assert_eq!(str_of(got.member("status")), "movable");
+    assert!(matches!(got.member("models"), Some(Value::Array(models)) if models.is_empty()), "no model entries: {:?}", got.member("models"));
+    Ok(())
+}

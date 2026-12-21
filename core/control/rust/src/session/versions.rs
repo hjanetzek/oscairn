@@ -421,6 +421,9 @@ fn compare_models(
         if old.is_some() && now.is_some() && old == now && before == after {
             continue;
         }
+        if before.is_none() && after.is_none() {
+            continue; // a picker added or removed with nothing chosen changes no model
+        }
         let type_ = now.or(old).cloned().unwrap_or_default();
         let id = before_choice
             .as_ref()
