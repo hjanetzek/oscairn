@@ -6,7 +6,7 @@
 use super::load::{self, Prepared};
 use super::{bad, numeric, SoundSaved};
 use crate::json::{self, Value};
-use crate::session::{ChangeKind, InputKind, Part, PartInput, PartSource, Session, TargetKind, Wire, WireOwner};
+use crate::session::{ChangeKind, InputKind, Macro, Part, PartInput, PartSource, Session, TargetKind, Wire, WireOwner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
@@ -41,22 +41,42 @@ fn replace_member(value: &Value, name: &str, replacement: Value) -> Value {
     Value::Object(out)
 }
 
-fn sound_info(root: &Path) -> Result<super::PerformanceInfo, String> {
+fn sound_info_from_bytes(bytes: &[u8], types: &[crate::files::item_types::ItemType]) -> Result<super::PerformanceInfo, String> {
+    // library.cpp readInfo: the Sound's format, registered version, info and dependencies are all checked.
+    let info = crate::files::info::read_info(bytes, "oscairn.sound", true, types)?;
+    Ok(super::PerformanceInfo {
+        id: info.id,
+        name: info.name,
+        description: info.description,
+        tags: info.tags,
+        color: info.color,
+        revision: info.revision,
+        parent: info.parent,
+        hash: info.hash,
+        origin: super::Origin { library: info.origin.library, item: info.origin.item, hash: info.origin.hash },
+        unsaved: false,
+    })
+}
+
+fn sound_info(root: &Path, types: &[crate::files::item_types::ItemType]) -> Result<super::PerformanceInfo, String> {
     let file = root.join("sound.json");
     let bytes = oscairn_clap_host::state::read(&file, 4 * 1024 * 1024).map_err(|f| f.message)?;
-    if let Some(error) = json::preflight(&bytes, 32) {
-        return Err(bad(error));
-    }
-    let doc = json::parse(&bytes).ok_or_else(|| bad("invalid JSON"))?;
-    load::read_info(&doc)
+    sound_info_from_bytes(&bytes, types)
 }
 
 fn remove_all(path: &Path) -> Result<(), String> {
-    match std::fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    // fs::remove_all removes a stale file as well as a directory, and removes a symlink itself.
+    let result = if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.map_err(|error| error.to_string())
 }
 
 fn next_free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
@@ -80,10 +100,84 @@ fn next_free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     }
 }
 
+struct SoundControlMerge {
+    old_names: BTreeMap<u32, String>,
+    surviving: Vec<Macro>,
+    arriving: Vec<Macro>,
+    next_control: u32,
+    flagged: Vec<String>,
+}
+
+/// The combined control graph, before any graph or part is changed (performance.cpp loadSoundInto).
+fn prepare_sound_controls(
+    controls: &[Macro],
+    next_control: u32,
+    part_id: u32,
+    incoming: &[Macro],
+) -> Result<SoundControlMerge, String> {
+    let old_controls: BTreeSet<u32> = controls.iter().filter(|control| control.part == part_id).map(|control| control.id).collect();
+    let old_names: BTreeMap<u32, String> = controls
+        .iter()
+        .filter(|control| old_controls.contains(&control.id))
+        .map(|control| (control.id, control.name.clone()))
+        .collect();
+    let mut control_ids = BTreeMap::new();
+    let mut next_id = next_control;
+    for control in incoming {
+        control_ids.insert(control.id, next_id);
+        next_id += 1;
+    }
+    let mut arriving = Vec::with_capacity(incoming.len());
+    for control in incoming {
+        let mut control = control.clone();
+        control.part = part_id;
+        control.id = control_ids.get(&control.id).copied().ok_or_else(|| bad("unknown control ID"))?;
+        for target in &mut control.targets {
+            if target.kind == TargetKind::Macro {
+                target.macro_id = control_ids.get(&target.macro_id).copied().ok_or_else(|| bad("control target of an unknown control"))?;
+            }
+        }
+        arriving.push(control);
+    }
+    let mut surviving = Vec::new();
+    let mut flagged = Vec::new();
+    for original in controls {
+        if old_controls.contains(&original.id) {
+            continue;
+        }
+        let mut control = original.clone();
+        for target in &mut control.targets {
+            if target.kind != TargetKind::Macro || !old_controls.contains(&target.macro_id) {
+                continue;
+            }
+            let name = old_names.get(&target.macro_id).cloned().unwrap_or_default();
+            if let Some(same) = arriving.iter().find(|incoming| incoming.name == name) {
+                target.macro_id = same.id;
+            } else {
+                flagged.push(format!("{}: its target {name} is not in the Sound and was removed", control.name));
+                target.macro_id = 0;
+            }
+        }
+        surviving.push(control);
+    }
+    let mut all = surviving.clone();
+    all.extend(arriving.iter().cloned());
+    if super::super::controls::control_paths(&all) > super::super::controls::CONTROL_VISITS {
+        return Err(bad("a control reaches other controls by more than 4096 paths"));
+    }
+    Ok(SoundControlMerge { old_names, surviving, arriving, next_control: next_id, flagged })
+}
+
 impl Session {
     /// A Sound as the one-part Performance document the existing reader understands.
     /// Node keys, state folders and all Sound-owned sections stay as they were on disk.
-    fn sound_performance(&self, d: &Value, target: &Part) -> Result<Value, String> {
+    fn sound_performance(
+        &self,
+        d: &Value,
+        target: &Part,
+        bytes: &[u8],
+        types: &[crate::files::item_types::ItemType],
+    ) -> Result<Value, String> {
         load::fields(
             d,
             &["format", "version", "info", "libraries", "dependencies", "nodes", "wires", "part", "mappings", "controls", "assignments", "lock"],
@@ -96,7 +190,7 @@ impl Session {
             load::field(d, "info")?,
             &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"],
         )?;
-        let info = load::read_info(d)?;
+        let info = sound_info_from_bytes(bytes, types)?;
         let sound_part = load::field(d, "part")?;
         load::fields(sound_part, &["chain", "splits"])?;
         let part_id = target.id;
@@ -116,11 +210,22 @@ impl Session {
         let mut controls = Vec::new();
         for control in load::array(load::field(d, "controls")?, 4096)? {
             load::fields(control, &["id", "part", "name", "value", "targets", "source"])?;
+            // loadSoundInto accepts only parameter and control targets, not the Performance reader's part targets.
+            for target in load::array(load::field(control, "targets")?, 256)? {
+                let kind = load::text(Some(load::field(target, "kind")?))?;
+                if kind != "parameter" && kind != "control" {
+                    return Err(bad("a Sound's control targets only its own plugins and controls"));
+                }
+            }
             controls.push(replace_member(control, "part", number(part_id)));
         }
         let mut assignments = Vec::new();
         for assignment in load::array(load::field(d, "assignments")?, 4096)? {
             load::fields(assignment, &["control", "kind", "node", "param", "id", "part", "passes"])?;
+            let kind = load::text(Some(load::field(assignment, "kind")?))?;
+            if kind != "parameter" && kind != "control" {
+                return Err(bad("a Sound's assignment plays its own plugins and controls"));
+            }
             assignments.push(replace_member(assignment, "part", number(part_id)));
         }
 
@@ -204,7 +309,9 @@ impl Session {
 
     /// Read a Sound's nodes and its one part beside the playing graph, without taking over instances.
     pub(super) fn read_sound(&mut self, root: &Path, part_id: u32) -> Result<Prepared, String> {
-        super::validate_tree(root)?;
+        let root = std::fs::canonicalize(root)
+            .map_err(|e| oscairn_clap_host::state::std_fs_error("canonical", &e, &[root, Path::new("")]).message)?;
+        super::validate_tree(&root)?;
         let file = root.join("sound.json");
         let bytes = oscairn_clap_host::state::read(&file, 4 * 1024 * 1024).map_err(|f| f.message)?;
         if let Some(error) = json::preflight(&bytes, 32) {
@@ -212,11 +319,14 @@ impl Session {
         }
         let doc = json::parse(&bytes).ok_or_else(|| bad("invalid JSON"))?;
         let target = self.find_part(part_id)?.clone();
-        let performance = self.sound_performance(&doc, &target)?;
-        self.read_value(root, &mut [], false, performance)
+        let types = self.library()?.types.clone();
+        let performance = self.sound_performance(&doc, &target, &bytes, &types)?;
+        self.read_value(&root, &mut [], false, performance)
     }
     fn merge_sound(&mut self, part_id: u32, mut p: Prepared) -> Result<Vec<String>, String> {
         let old_part = self.find_part(part_id)?.clone();
+        // Check the existing and incoming controls together before restoring a node or changing a part.
+        let control_merge = prepare_sound_controls(&self.controls.list, self.controls.next, part_id, &p.sections.macros)?;
         let old_nodes = super::super::controls::part_nodes(&old_part);
         let sound_part = p.parts.first().cloned().ok_or_else(|| bad("a Sound has no part"))?;
         let info = p.info.clone();
@@ -321,7 +431,7 @@ impl Session {
                 return Err(error);
             }
         };
-        self.merge_sound_sections(part_id, &old_part, &old_nodes, sections, info, flagged)
+        self.merge_sound_sections(part_id, &old_part, &old_nodes, sections, info, flagged, control_merge)
     }
     #[allow(clippy::too_many_arguments)]
     fn merge_sound_sections(
@@ -329,60 +439,21 @@ impl Session {
         part_id: u32,
         _old_part: &Part,
         old_nodes: &BTreeSet<u32>,
-        mut sections: load::Sections,
+        sections: load::Sections,
         info: super::PerformanceInfo,
         mut flagged: Vec<String>,
+        control_merge: SoundControlMerge,
     ) -> Result<Vec<String>, String> {
-        let old_controls: BTreeSet<u32> = self.controls.list.iter().filter(|m| m.part == part_id).map(|m| m.id).collect();
-        let old_names: BTreeMap<u32, String> = self
-            .controls
-            .list
-            .iter()
-            .filter(|m| old_controls.contains(&m.id))
-            .map(|m| (m.id, m.name.clone()))
-            .collect();
-        let mut control_ids = BTreeMap::new();
-        for control in &sections.macros {
-            let id = self.controls.next;
-            self.controls.next += 1;
-            control_ids.insert(control.id, id);
-        }
-        let mut arriving = std::mem::take(&mut sections.macros);
-        for control in &mut arriving {
-            control.part = part_id;
-            control.id = control_ids.get(&control.id).copied().ok_or_else(|| bad("unknown control ID"))?;
-            for target in &mut control.targets {
-                if target.kind == TargetKind::Macro {
-                    target.macro_id = control_ids.get(&target.macro_id).copied().ok_or_else(|| bad("control target of an unknown control"))?;
-                }
-            }
-        }
-        let mut next = Vec::new();
-        for original in &self.controls.list {
-            if old_controls.contains(&original.id) {
-                continue;
-            }
-            let mut control = original.clone();
-            for target in &mut control.targets {
-                if target.kind != TargetKind::Macro || !old_controls.contains(&target.macro_id) {
-                    continue;
-                }
-                let name = old_names.get(&target.macro_id).cloned().unwrap_or_default();
-                if let Some(same) = arriving.iter().find(|incoming| incoming.name == name) {
-                    target.macro_id = same.id;
-                } else {
-                    flagged.push(format!("{}: its target {name} is not in the Sound and was removed", control.name));
-                    target.macro_id = 0;
-                }
-            }
-            next.push(control);
-        }
-        let mut all = next.clone();
-        all.extend(arriving.iter().cloned());
-        if super::super::controls::control_paths(&all) > super::super::controls::CONTROL_VISITS {
-            return Err(bad("a control reaches other controls by more than 4096 paths"));
-        }
-        self.controls.list = next;
+        let SoundControlMerge {
+            old_names,
+            surviving,
+            arriving,
+            next_control,
+            flagged: control_flagged,
+        } = control_merge;
+        flagged.extend(control_flagged);
+        self.controls.next = next_control;
+        self.controls.list = surviving;
         for control in &mut self.controls.list {
             let targets = std::mem::take(&mut control.targets);
             for target in targets {
@@ -461,7 +532,8 @@ impl Session {
             }
         };
         let mut info = if let Some(item) = &existing {
-            let mut info = sound_info(Path::new(&item.path))?;
+            let types = self.library()?.types.clone();
+            let mut info = sound_info(Path::new(&item.path), &types)?;
             info.revision = part.from.revision.clone();
             info
         } else {
@@ -532,5 +604,73 @@ impl Session {
         })();
         self.end_together();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::item_types::built_in;
+    use crate::session::MacroTarget;
+
+    const VALID_SOUND: &[u8] = br#"{"format":"oscairn.sound","version":9,"info":{"id":"s","name":"S","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[]}"#;
+
+    #[test]
+    fn sound_info_is_strict() {
+        assert!(sound_info_from_bytes(VALID_SOUND, &built_in()).is_ok());
+        let text = String::from_utf8_lossy(VALID_SOUND);
+        for document in [
+            text.replace("\"name\":\"S\"", "\"name\":7"),
+            text.replace("\"id\":\"s\"", "\"id\":\"\""),
+            text.replace("\"tags\":[]", "\"tags\":{}"),
+            text.replace("\"version\":9", "\"version\":8"),
+        ] {
+            assert!(sound_info_from_bytes(document.as_bytes(), &built_in()).is_err(), "{document}");
+        }
+    }
+
+    #[test]
+    fn combined_control_paths_are_checked() -> Result<(), String> {
+        let old: Vec<Macro> = (1..=4096)
+            .map(|id| Macro { id, part: 1, name: format!("C{id}"), ..Macro::default() })
+            .collect();
+        let incoming: Vec<Macro> = old
+            .iter()
+            .map(|control| Macro { id: control.id, name: control.name.clone(), ..Macro::default() })
+            .collect();
+        let mut controls = old;
+        controls.push(Macro {
+            id: 5000,
+            part: 0,
+            name: "External".into(),
+            targets: (1..=4096)
+                .map(|id| MacroTarget { kind: TargetKind::Macro, macro_id: id, ..MacroTarget::default() })
+                .collect(),
+            ..Macro::default()
+        });
+        let error = match prepare_sound_controls(&controls, 6000, 1, &incoming) {
+            Err(error) => error,
+            Ok(_) => return Err("the combined control graph was accepted".into()),
+        };
+        assert!(error.contains("more than 4096 paths"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn remove_all_handles_files_and_directories() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!("oscairn-sounds-remove-{}", std::process::id()));
+        let _ = remove_all(&root);
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let stale = root.join("stale");
+        std::fs::write(&stale, b"stale").map_err(|e| e.to_string())?;
+        remove_all(&stale)?;
+        assert!(!stale.exists());
+        let directory = root.join("directory");
+        std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+        std::fs::write(directory.join("child"), b"child").map_err(|e| e.to_string())?;
+        remove_all(&directory)?;
+        assert!(!directory.exists());
+        remove_all(&root)?;
+        Ok(())
     }
 }

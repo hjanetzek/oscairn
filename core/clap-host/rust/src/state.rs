@@ -156,11 +156,16 @@ pub fn write(path: &Path, data: &[u8]) -> Result<(), Failure> {
     written.map_err(|_| Failure::runtime(format!("Cannot write state file: {}", path.display())))
 }
 pub fn read(path: &Path, limit: u64) -> Result<Vec<u8>, Failure> {
+    use std::io::Read;
     let size = std::fs::metadata(path).map_err(|e| fs_error("file_size", &e, &[path]))?.len();
     if size > limit {
         return Err(Failure::runtime("State file exceeds size limit"));
     }
-    let data = std::fs::read(path).map_err(|_| Failure::runtime(format!("Cannot read state file: {}", path.display())))?;
+    // Take exactly the metadata-sized prefix: a file replaced or grown after metadata cannot make this read unbounded.
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(size).read_to_end(&mut data))
+        .map_err(|_| Failure::runtime(format!("Cannot read state file: {}", path.display())))?;
     if data.len() as u64 != size {
         return Err(Failure::runtime(format!("Cannot read state file: {}", path.display())));
     }
@@ -178,5 +183,20 @@ mod tests {
             super::msvc_message("file_size", system, &[r"D:\t\performance.json".into()]),
             r#"file_size: The system cannot find the file specified.: "D:\t\performance.json""#
         );
+    }
+
+    #[test]
+    fn read_enforces_the_size_limit() -> Result<(), String> {
+        let path = std::env::temp_dir().join(format!("oscairn-state-read-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, b"12345").map_err(|e| e.to_string())?;
+        assert_eq!(super::read(&path, 5).map_err(|e| e.message)?, b"12345");
+        let error = match super::read(&path, 4) {
+            Err(error) => error.message,
+            Ok(_) => return Err("an over-limit state file was read".into()),
+        };
+        assert_eq!(error, "State file exceeds size limit");
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
