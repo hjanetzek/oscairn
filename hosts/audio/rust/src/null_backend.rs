@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `hosts/audio/NullBackend.h`: deterministic audio and MIDI devices for tests.
 //!
-//! The stream buffers are allocated when a stream opens. `render` only fills those buffers, calls the
-//! sink and increments an atomic counter; it never allocates or takes a lock. A paced stream moves its
-//! buffers to its own thread, so there is no shared mutable audio buffer and no `unsafe`.
+//! The stream buffers are allocated when a stream opens. `StreamData::render` only fills those
+//! buffers, calls the sink and increments an atomic counter; it never allocates or takes a lock.
+//! A paced thread owns the buffers while running and returns them after stopping. Ownership
+//! handoff uses a mutex; the paced callback loop does not take that mutex.
 
+use crate::channel_map::MAX_AUDIO_CHANNELS;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -81,7 +83,8 @@ impl Default for Device {
 }
 
 /// The engine-side audio callback. Each vector is one preallocated channel of `frames` samples.
-/// Implementations must not resize the vectors; this keeps the null stream's render path allocation-free.
+/// Implementations must not resize the vectors, allocate, or take a lock in `process`:
+/// `AudioBackend.h:52-56` requires the device thread's callback to be real-time safe.
 pub trait AudioSink: Send + Sync + 'static {
     fn process(&self, inputs: &[Vec<f32>], outputs: &mut [Vec<f32>], frames: u32);
 }
@@ -231,10 +234,13 @@ impl NullBackend {
         lock_unpoison(&self.inner.state).sent.clone()
     }
 
-    /// The started stream's control handle, or `None` after its stream is dropped.
+    /// The started stream's render/output-capable handle, or `None` after its stream is dropped.
+    /// The handle retains recovered buffers until it is dropped; use either it or `NullStream`
+    /// for rendering, not both concurrently.
     pub fn playing(&self) -> Option<PlayingStream> {
-        let control = lock_unpoison(&self.inner.playing).as_ref().and_then(Weak::upgrade);
-        control.map(|control| PlayingStream { control })
+        let control = lock_unpoison(&self.inner.playing).as_ref().and_then(Weak::upgrade)?;
+        let data = control.take_data();
+        Some(PlayingStream { control, data })
     }
 
     /// Opens a stream, returning the C++ backend's error text on failure.
@@ -292,17 +298,34 @@ impl NullBackend {
     }
 }
 
-/// Immutable stream information and atomic control shared with the test's playing handle.
+/// Immutable stream information, atomic control, and the handoff slot for stream buffers.
+/// The paced thread owns `StreamData` directly while running; this slot is used only when
+/// ownership changes between the thread, `NullStream`, and a `PlayingStream` handle.
 struct StreamControl {
     info: StreamInfo,
     callbacks: AtomicU64,
     stopping: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    data: Mutex<Option<StreamData>>,
 }
 
 impl StreamControl {
     fn new(info: StreamInfo) -> Self {
-        StreamControl { info, callbacks: AtomicU64::new(0), stopping: AtomicBool::new(false), thread: Mutex::new(None) }
+        StreamControl {
+            info,
+            callbacks: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            thread: Mutex::new(None),
+            data: Mutex::new(None),
+        }
+    }
+
+    fn take_data(&self) -> Option<StreamData> {
+        lock_unpoison(&self.data).take()
+    }
+
+    fn put_data(&self, data: StreamData) {
+        *lock_unpoison(&self.data) = Some(data);
     }
 
     fn stats(&self) -> StreamStats {
@@ -333,6 +356,12 @@ impl StreamData {
         let frames = usize::try_from(info.frames).map_err(|_| "audio stream buffer is too large".to_string())?;
         let output_channels = usize::try_from(info.output_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
         let input_channels = usize::try_from(info.input_channels).map_err(|_| "audio stream buffer is too large".to_string())?;
+        // AudioConfiguration accepts deviceChannels 1..=256 and channel indices 0..=255
+        // (AudioConfiguration.h:50,61). Reject larger device metadata before reserving any
+        // channel vectors, including when frames is zero and the sample-byte product is zero.
+        if output_channels > MAX_AUDIO_CHANNELS as usize || input_channels > MAX_AUDIO_CHANNELS as usize {
+            return Err("audio stream buffer is too large".to_string());
+        }
         let channels = output_channels.checked_add(input_channels).ok_or_else(|| "audio stream buffer is too large".to_string())?;
         channels
             .checked_mul(frames)
@@ -403,6 +432,10 @@ impl NullStream {
     pub fn start(&mut self) -> String {
         *lock_unpoison(&self.backend.inner.playing) = Some(Arc::downgrade(&self.control));
         if !self.paced {
+            // Let `playing()` take ownership of the same buffers for C++-style callers.
+            if let Some(data) = self.data.take() {
+                self.control.put_data(data);
+            }
             return String::new();
         }
         let Some(data) = self.data.take() else {
@@ -413,6 +446,9 @@ impl NullStream {
         let spawned = thread::Builder::new().name("oscairn-null-audio".to_string()).spawn(move || {
             let mut data = data;
             run_paced(&mut data, &thread_control);
+            // NullStream::stop only joins in C++; it does not clear buffer_. Return the
+            // buffers so render/output remain usable after the paced thread has ended.
+            thread_control.put_data(data);
         });
         match spawned {
             Ok(handle) => {
@@ -426,24 +462,34 @@ impl NullStream {
         }
     }
 
-    /// Plays one unpaced callback. A paced stream has transferred its buffers to its thread; calling
-    /// this after that returns an empty slice rather than panicking or accessing them concurrently.
+    fn recover_data(&mut self) {
+        if self.data.is_none() {
+            self.data = self.control.take_data();
+        }
+    }
+
+    /// Plays one callback when this stream owns the buffers. A paced stream returns an empty
+    /// slice while its thread owns them; after `freeze`, the retained buffers are recovered.
     pub fn render(&mut self) -> &[f32] {
+        self.recover_data();
         match self.data.as_mut() {
             Some(data) => data.render(&self.control),
             None => &[],
         }
     }
 
-    /// An output channel of the last callback, or `None` for an invalid channel or transferred stream.
-    pub fn output(&self, channel: u32) -> Option<&[f32]> {
+    /// An output channel of the last callback, or `None` for an invalid channel or a stream
+    /// whose buffers are currently owned by its paced thread or playing handle.
+    pub fn output(&mut self, channel: u32) -> Option<&[f32]> {
+        self.recover_data();
         let channel = usize::try_from(channel).ok()?;
         self.data.as_ref()?.outputs.get(channel).map(Vec::as_slice)
     }
 
-    /// Stops a paced thread and waits for it, unless called from that thread itself.
-    pub fn freeze(&self) {
+    /// Stops a paced thread, waits for it, and recovers its buffers, unless called from that thread.
+    pub fn freeze(&mut self) {
         self.control.freeze();
+        self.recover_data();
     }
 }
 
@@ -455,8 +501,10 @@ impl Drop for NullStream {
 }
 
 /// A safe handle to the stream currently announced by `NullBackend::playing`.
+/// It exposes the same render/output operations as `NullStream` and retains recovered buffers.
 pub struct PlayingStream {
     control: Arc<StreamControl>,
+    data: Option<StreamData>,
 }
 
 impl PlayingStream {
@@ -468,8 +516,37 @@ impl PlayingStream {
         self.control.stats()
     }
 
-    pub fn freeze(&self) {
+    fn recover_data(&mut self) {
+        if self.data.is_none() {
+            self.data = self.control.take_data();
+        }
+    }
+
+    pub fn freeze(&mut self) {
         self.control.freeze();
+        self.recover_data();
+    }
+
+    pub fn render(&mut self) -> &[f32] {
+        self.recover_data();
+        match self.data.as_mut() {
+            Some(data) => data.render(&self.control),
+            None => &[],
+        }
+    }
+
+    pub fn output(&mut self, channel: u32) -> Option<&[f32]> {
+        self.recover_data();
+        let channel = usize::try_from(channel).ok()?;
+        self.data.as_ref()?.outputs.get(channel).map(Vec::as_slice)
+    }
+}
+
+impl Drop for PlayingStream {
+    fn drop(&mut self) {
+        if let Some(data) = self.data.take() {
+            self.control.put_data(data);
+        }
     }
 }
 
@@ -530,5 +607,35 @@ fn sleep_until(next: Instant, degenerate: bool) {
         Some(remaining) if !remaining.is_zero() => thread::sleep(remaining),
         _ if degenerate => thread::yield_now(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioSink, Device, NullBackend, StreamRequest};
+    use std::sync::Arc;
+
+    struct StateLockSink {
+        backend: NullBackend,
+    }
+
+    impl AudioSink for StateLockSink {
+        fn process(&self, _inputs: &[Vec<f32>], _outputs: &mut [Vec<f32>], _frames: u32) {
+            // If render holds the backend state lock while invoking the sink, this fails.
+            assert!(self.backend.inner.state.try_lock().is_ok(), "audio render took the backend state lock");
+        }
+    }
+
+    #[test]
+    fn render_does_not_take_backend_state_lock() {
+        let backend = NullBackend::new(
+            vec![Device { name: "Locked".to_string(), rates: vec![48000.0], sizes: vec![128], channels: 1 }],
+            Vec::new(),
+            false,
+        );
+        let sink = Arc::new(StateLockSink { backend: backend.clone() });
+        let mut stream = backend.open(&StreamRequest::default(), sink).expect("open lock-guard stream");
+        assert_eq!(stream.start(), "");
+        stream.render();
     }
 }

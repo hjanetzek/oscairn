@@ -10,7 +10,8 @@
 //! - `null_backend`: `NullBackend.h`'s deterministic audio and MIDI test devices;
 //! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
 //!
-//! Audio render paths allocate nothing and take no locks; the audio, MIDI and FIFO paths do not panic on hostile input. The C++
+//! `AudioSink::process` and `StreamData::render` allocate nothing and take no locks; ownership
+//! handoff is outside the paced callback loop. The audio, MIDI and FIFO paths do not panic on hostile input. The C++
 //! headers stay in the engine and are the reference: `tests/` runs the same inputs through both and compares
 //! every output.
 

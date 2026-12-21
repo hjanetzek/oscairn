@@ -5,6 +5,8 @@
 pub const MAX_AUDIO_CHANNELS: u32 = 256;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// Why a channel list or audio configuration is refused (`AudioConfiguration::parseChannels` and `validate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +57,7 @@ pub struct AudioConfiguration {
     pub input_keys: String,
     pub input_key_map: BTreeMap<u16, String>,
     pub profile: String,
-    pub controllers: Vec<String>,
+    pub controllers: Vec<PathBuf>,
     pub null_device: bool,
 }
 
@@ -133,8 +135,18 @@ impl AudioConfiguration {
             "--input-key-map" => self.input_key_map = Self::parse_key_map(value)?,
             "--device-profile" => self.profile = value.to_string(),
             "--controller" => {
-                let path = std::path::absolute(value).map_err(|_| ConfigError::Invalid("Invalid audio controller path"))?;
-                self.controllers.push(path.to_string_lossy().into_owned());
+                // AudioConfiguration.h:49 uses std::filesystem::absolute(value).string():
+                // join a relative path to current_path without normalizing `.` or separators.
+                // PathBuf also retains non-UTF-8 bytes in the current directory on Unix.
+                let path = PathBuf::from(value);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map(|current| current.join(path))
+                        .map_err(|_| ConfigError::Invalid("Invalid audio controller path"))?
+                };
+                self.controllers.push(path);
             }
             "--buffer-frames" => self.buffer_frames = Self::number(value, 16, 8192, "--buffer-frames is 16 to 8192")?,
             "--device-channels" => self.device_channels = Self::number(value, 1, 256, "--device-channels is 1 to 256")?,
@@ -192,53 +204,65 @@ impl AudioConfiguration {
         Ok(())
     }
 
-    /// Revalidates and renders the options in the C++ header's order.
-    pub fn arguments(&self) -> Result<Vec<String>, ConfigError> {
+    /// Revalidates and renders the options in the C++ header's order. Native `OsString`
+    /// arguments preserve the bytes of controller paths, as C++ `std::string` does on POSIX.
+    pub fn arguments(&self) -> Result<Vec<OsString>, ConfigError> {
         self.validate()?;
         let channels = |values: &[u32]| values.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let mut args = Vec::new();
         if self.null_device {
-            args.extend(["--audio".to_string(), "null".to_string()]);
+            args.extend([OsString::from("--audio"), OsString::from("null")]);
         }
         if !self.input_device.is_empty() {
-            args.extend(["--input-device".to_string(), self.input_device.clone()]);
+            args.extend([OsString::from("--input-device"), OsString::from(self.input_device.clone())]);
         }
         if !self.output_device.is_empty() {
-            args.extend(["--output-device".to_string(), self.output_device.clone()]);
+            args.extend([OsString::from("--output-device"), OsString::from(self.output_device.clone())]);
         }
         if !self.inputs.is_empty() {
-            args.extend(["--audio-inputs".to_string(), channels(&self.inputs)]);
+            args.extend([OsString::from("--audio-inputs"), OsString::from(channels(&self.inputs))]);
         }
         if self.explicit_outputs {
-            args.extend(["--audio-outputs".to_string(), channels(&self.outputs)]);
+            args.extend([OsString::from("--audio-outputs"), OsString::from(channels(&self.outputs))]);
         }
         if self.buffer_frames != 0 {
-            args.extend(["--buffer-frames".to_string(), self.buffer_frames.to_string()]);
+            args.extend([OsString::from("--buffer-frames"), OsString::from(self.buffer_frames.to_string())]);
         }
         if self.device_channels != 0 {
-            args.extend(["--device-channels".to_string(), self.device_channels.to_string()]);
+            args.extend([OsString::from("--device-channels"), OsString::from(self.device_channels.to_string())]);
         }
         if self.sample_rate != 0 {
-            args.extend(["--sample-rate".to_string(), self.sample_rate.to_string()]);
+            args.extend([OsString::from("--sample-rate"), OsString::from(self.sample_rate.to_string())]);
         }
         if !self.panel_device.is_empty() {
-            args.extend(["--panel-device".to_string(), self.panel_device.clone(), "--panel-map".to_string(), self.panel_map.clone()]);
+            args.extend([
+                OsString::from("--panel-device"),
+                OsString::from(self.panel_device.clone()),
+                OsString::from("--panel-map"),
+                OsString::from(self.panel_map.clone()),
+            ]);
         }
         if !self.keyboard_device.is_empty() {
-            args.extend(["--keyboard-device".to_string(), self.keyboard_device.clone()]);
+            args.extend([OsString::from("--keyboard-device"), OsString::from(self.keyboard_device.clone())]);
         }
         if self.keyboard_local_off {
-            args.extend(["--keyboard-local".to_string(), "off".to_string()]);
+            args.extend([OsString::from("--keyboard-local"), OsString::from("off")]);
         }
         if !self.input_keys.is_empty() {
             let map = self.input_key_map.iter().map(|(code, function)| format!("{code}={function}")).collect::<Vec<_>>().join(",");
-            args.extend(["--input-keys".to_string(), self.input_keys.clone(), "--input-key-map".to_string(), map]);
+            args.extend([
+                OsString::from("--input-keys"),
+                OsString::from(self.input_keys.clone()),
+                OsString::from("--input-key-map"),
+                OsString::from(map),
+            ]);
         }
         if !self.profile.is_empty() {
-            args.extend(["--device-profile".to_string(), self.profile.clone()]);
+            args.extend([OsString::from("--device-profile"), OsString::from(self.profile.clone())]);
         }
         for controller in &self.controllers {
-            args.extend(["--controller".to_string(), controller.clone()]);
+            args.push(OsString::from("--controller"));
+            args.push(controller.as_os_str().to_os_string());
         }
         Ok(args)
     }
