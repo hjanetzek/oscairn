@@ -205,7 +205,6 @@ impl Session {
     /// `Session::libraryTypes`.
     pub fn library_types(&mut self) -> Result<Vec<LibraryType>, String> {
         let lib = self.library()?;
-        let installed = lib.installed();
         Ok(lib
             .types
             .iter()
@@ -216,7 +215,7 @@ impl Session {
                 plural: t.plural.clone(),
                 storage: t.storage.clone(),
                 owner: t.owner.clone(),
-                read_only: !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner),
+                read_only: !t.owner.is_empty() && !lib.installed_owns(t),
             })
             .collect())
     }

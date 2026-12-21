@@ -11,7 +11,8 @@ use super::info::{dormant_document, managed_content_hash_file, read_bounded, rea
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use oscairn_package::rules::{plain_id, safe_path};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -136,6 +137,69 @@ pub struct InstalledLibrary {
     pub items: u32,
 }
 
+// Format 4's required init library is <package>.init, even with a minimal library.json. Other
+// dotted parts need an explicit safe Types/ declaration; a dependent package with the same prefix
+// but no such declaration is not the owner's library part.
+fn dotted_part<'a>(id: &'a str, owner: &str) -> Option<&'a str> {
+    let part = id.strip_prefix(owner)?.strip_prefix('.')?;
+    (!part.is_empty() && !part.starts_with('.')).then_some(part)
+}
+
+// Hash only each known type's canonical installed manifest. This is bounded by unique types,
+// excludes duplicate files and links, and still matches an archive's original filename in files.
+fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    // A registered type's ID already passed item_types' rules (up to 128 bytes), not the 64-byte package ID rule.
+    for t in types.iter().filter(|t| !t.owner.is_empty() && plain_id(&t.owner)) {
+        let file = home.join("Types").join(&t.owner).join(format!("{}.json", t.id));
+        let Ok(bytes) = read_regular_bounded(&file, 64 * 1024) else { continue };
+        let Ok(parsed) = read_declared_type(types, &bytes, &t.owner) else { continue };
+        if parsed.id == t.id && parsed.owner == t.owner {
+            out.insert(sha256(&bytes), t.id.clone());
+        }
+    }
+    out
+}
+
+fn record_type_declarations(
+    doc: Option<&Value>,
+    id: &str,
+    types: &[ItemType],
+    hashes: &BTreeMap<String, String>,
+    out: &mut HashMap<String, BTreeSet<String>>,
+) {
+    let Some(doc) = doc else { return };
+    let Some(Value::Object(files)) = doc.member("files") else { return };
+    for (path, value) in files {
+        let Value::String(digest) = value else { continue };
+        // The package format's safe_path and SHA-256 rules (core/package/rust/src/rules.rs, lib.rs).
+        if !oscairn_package::is_sha256(digest) || !safe_path(path) || !path.starts_with("Types/") || !path.ends_with(".json") {
+            continue;
+        }
+        let Some((owner, tail)) = path.strip_prefix("Types/").and_then(|rest| rest.split_once('/')) else { continue };
+        let Some(type_id) = hashes.get(digest) else { continue };
+        if tail.contains('/') || !plain_id(owner) || dotted_part(id, owner).is_none() ||
+            !types.iter().any(|t| &t.id == type_id && t.owner == owner)
+        {
+            continue;
+        }
+        out.entry(id.to_owned()).or_default().insert(type_id.clone());
+    }
+}
+
+fn owner_installed(installed: &[InstalledLibrary], declarations: &HashMap<String, BTreeSet<String>>, t: &ItemType) -> bool {
+    if t.owner.is_empty() {
+        return false;
+    }
+    installed.iter().any(|l| {
+        if l.id == t.owner {
+            return true;
+        }
+        let Some(part) = dotted_part(&l.id, &t.owner) else { return false };
+        part == "init" || declarations.get(&l.id).is_some_and(|ids| ids.contains(&t.id))
+    })
+}
+
 /// fs::last_write_time(file).time_since_epoch().count() as each platform's standard library gives
 /// it, so an index the C++ wrote stays good: libc++ counts nanoseconds from 1970, libstdc++
 /// nanoseconds from 2174-01-01, MSVC 100 ns ticks from 1601-01-01.
@@ -194,6 +258,36 @@ fn is_file(path: &Path) -> bool {
 
 fn entries(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+// A directory itself, not a link to one: package folders are never followed out of the data folder.
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+// Package input is never followed through a link or special file, and never read past the caller's
+// format limit (64 KiB for type manifests, MAX_MANIFEST for library.json), even if it grows mid-read.
+fn read_regular_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let cannot = || format!("cannot read {}", file.display());
+    if !std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) {
+        return Err(cannot());
+    }
+    let opened = std::fs::File::open(file).map_err(|_| cannot())?;
+    if !opened.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(cannot());
+    }
+    read_at_most(opened, limit).map_err(|large| if large { format!("{} is too large", file.display()) } else { cannot() })
+}
+
+// Err(true): more than limit bytes; Err(false): a read error.
+fn read_at_most(reader: impl std::io::Read, limit: u64) -> Result<Vec<u8>, bool> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| false)?;
+    if u64::try_from(bytes.len()).map_or(true, |n| n > limit) {
+        return Err(true);
+    }
+    Ok(bytes)
 }
 
 fn parse(text: &[u8]) -> Option<Value> {
@@ -652,6 +746,7 @@ pub struct Library {
     cache: PathBuf,
     scan: String,
     installed: Vec<InstalledLibrary>,
+    installed_type_declarations: HashMap<String, BTreeSet<String>>,
     items: Vec<LibraryItem>,
     all_items: Vec<LibraryItem>,
     favorites: Vec<String>,
@@ -720,6 +815,7 @@ impl Library {
             home,
             scan: scan.to_owned(),
             installed: Vec::new(),
+            installed_type_declarations: HashMap::new(),
             items: Vec::new(),
             all_items: Vec::new(),
             favorites: Vec::new(),
@@ -735,12 +831,16 @@ impl Library {
         l.read_user();
         let _ = std::fs::remove_file(l.cache.join("index.json")); // the index before step 5's
         // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
-        for owner in entries(&l.home.join("Types")) {
+        let types_root = l.home.join("Types");
+        for owner in if real_dir(&types_root) { entries(&types_root) } else { Vec::new() } {
+            if !real_dir(&owner) {
+                continue;
+            }
             for file in entries(&owner) {
                 if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
                     continue;
                 }
-                let added = read_bounded(&file, 64 * 1024).and_then(|text| read_declared_type(&l.types, &text, &name_of(&owner))).and_then(|t| {
+                let added = read_regular_bounded(&file, 64 * 1024).and_then(|text| read_declared_type(&l.types, &text, &name_of(&owner))).and_then(|t| {
                     if item_type(&l.types, &t.id).is_none() {
                         add_item_type(&mut l.types, t)?;
                     }
@@ -782,6 +882,10 @@ impl Library {
     }
     pub fn installed(&self) -> Vec<InstalledLibrary> {
         self.installed.clone()
+    }
+
+    pub fn installed_owns(&self, t: &ItemType) -> bool {
+        owner_installed(&self.installed, &self.installed_type_declarations, t)
     }
     pub fn items(&self) -> &[LibraryItem] {
         &self.items
@@ -881,6 +985,8 @@ impl Library {
         let types: Vec<ItemType> = self.types.iter().filter(|t| t.indexed()).cloned().collect();
         let mut folders: Vec<(PathBuf, &ItemType, String)> = types.iter().map(|t| (self.home.join(&t.folder), t, String::new())).collect();
         self.installed.clear();
+        self.installed_type_declarations.clear();
+        let type_hashes = type_manifest_hashes(&self.home, &self.types);
         // The installed libraries, the newest first: an item whose ID two installed libraries hold
         // is listed once, its first copy before the folders in the scan, so this order's first is
         // the newest installed, and it wins. A user's own item was listed above and keeps its place.
@@ -893,10 +999,10 @@ impl Library {
         let mut listed: Vec<(PathBuf, String, String, Vec<DormantEntry>)> = Vec::new(); // folder, its ID, its name, dormant items
         if is_dir(&self.libraries) {
             for entry in entries(&self.libraries) {
-                if !is_dir(&entry) || hidden(&entry) {
+                if !real_dir(&entry) || hidden(&entry) {
                     continue;
                 }
-                let Ok(doc) = read_bounded(&entry.join("library.json"), MAX_MANIFEST) else { continue };
+                let Ok(doc) = read_regular_bounded(&entry.join("library.json"), MAX_MANIFEST) else { continue };
                 let doc = parse(&doc);
                 let (Ok(id), Ok(name)) = (str(doc.as_ref().and_then(|d| d.member("id"))), str(doc.as_ref().and_then(|d| d.member("name")))) else {
                     continue; // a damaged library: install it again
@@ -916,6 +1022,7 @@ impl Library {
                         }
                     }
                 }
+                record_type_declarations(doc.as_ref(), &id, &self.types, &type_hashes, &mut self.installed_type_declarations);
                 listed.push((entry, id, name, dormant));
             }
         }
@@ -1009,7 +1116,8 @@ impl Library {
         // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
         // whose type is not known yet, is listed read-only.
         let installed = &self.installed;
-        let orphan = |t: &ItemType| !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner);
+        let declarations = &self.installed_type_declarations;
+        let orphan = |t: &ItemType| !t.owner.is_empty() && !owner_installed(installed, declarations, t);
         for item in all_items.iter_mut() {
             let t = self.types.iter().find(|x| x.kind() == item.kind);
             if t.is_none_or(orphan) {
@@ -1274,7 +1382,7 @@ impl Library {
         let gone: Vec<ItemType> = self
             .types
             .iter()
-            .filter(|t| !t.owner.is_empty() && !self.installed.iter().any(|l| l.id == t.owner) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
+            .filter(|t| !t.owner.is_empty() && !owner_installed(&self.installed, &self.installed_type_declarations, t) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
             .cloned()
             .collect();
         for t in gone {
@@ -1449,5 +1557,17 @@ mod tests {
     fn an_extractor_that_fails_costs_the_file_its_fields_and_identity_only() {
         let item = listed_by("fails", "#!/bin/sh\necho oops >&2\nexit 1\n").expect("listed");
         assert_eq!((item.id, item.fields.len()), (sha256(item.path.as_bytes()), 0));
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::read_at_most;
+
+    #[test]
+    fn a_read_past_the_limit_is_refused() {
+        // A file that grew after its size was checked: the read itself stops past the limit.
+        assert_eq!(read_at_most(&b"12345"[..], 5), Ok(b"12345".to_vec()));
+        assert_eq!(read_at_most(&b"123456"[..], 5), Err(true));
     }
 }

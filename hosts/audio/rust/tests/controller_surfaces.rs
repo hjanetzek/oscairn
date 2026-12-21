@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Unit tests for `ControllerSurfaces.cpp`, with an in-memory session and no MIDI device.
+
+use oscairn_audio_host::control_surface::{Assignment, GraphState, LiveValues, Part, SurfaceView};
+use oscairn_audio_host::controller_ports::ControlGroup;
+use oscairn_audio_host::controller_surfaces::{Bank, ControllerSurfaces, Key, ParamInfo, ResolvedControl, Session, SessionError};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+#[derive(Default)]
+struct State {
+    graph: GraphState,
+    view: SurfaceView,
+    live: LiveValues,
+    playing: bool,
+    parameters: BTreeMap<(u32, u32), (ParamInfo, f64)>,
+    commits: usize,
+    all_off: bool,
+    banks: Vec<Bank>,
+    resolved: Vec<ResolvedControl>,
+}
+#[derive(Clone, Default)]
+struct TestSession(Rc<RefCell<State>>);
+impl TestSession {
+    fn with_part() -> Self {
+        let session = Self::default();
+        session.0.borrow_mut().graph.parts.push(Part { id: 1, name: "A".into(), level: 1.0, ..Part::default() });
+        session
+    }
+}
+impl Session for TestSession {
+    fn live_values(&self) -> LiveValues {
+        self.0.borrow().live.clone()
+    }
+    fn graph_state(&self) -> GraphState {
+        self.0.borrow().graph.clone()
+    }
+    fn controller_surface(&self) -> SurfaceView {
+        self.0.borrow().view.clone()
+    }
+    fn transport_playing(&self) -> bool {
+        self.0.borrow().playing
+    }
+    fn set_playing(&mut self, playing: bool) {
+        self.0.borrow_mut().playing = playing;
+    }
+    fn set_part_solo(&mut self, id: u32, on: bool) -> Result<(), SessionError> {
+        let mut state = self.0.borrow_mut();
+        let part = state.graph.parts.iter_mut().find(|part| part.id == id).ok_or(SessionError)?;
+        part.solo = on;
+        Ok(())
+    }
+    fn commit(&mut self) {
+        self.0.borrow_mut().commits += 1;
+    }
+    fn has_parameter(&self, node: u32, param: u32) -> bool {
+        self.0.borrow().parameters.contains_key(&(node, param))
+    }
+    fn parameter_info(&self, node: u32, param: u32) -> ParamInfo {
+        self.0.borrow().parameters.get(&(node, param)).map_or(ParamInfo::default(), |value| value.0)
+    }
+    fn parameter(&self, node: u32, param: u32) -> f64 {
+        self.0.borrow().parameters.get(&(node, param)).map_or(0.0, |value| value.1)
+    }
+    fn set_parameter(&mut self, node: u32, param: u32, value: f64) -> Result<(), SessionError> {
+        let mut state = self.0.borrow_mut();
+        let parameter = state.parameters.get_mut(&(node, param)).ok_or(SessionError)?;
+        parameter.1 = value;
+        Ok(())
+    }
+    fn set_macro(&mut self, id: u32, value: f64) -> Result<(), SessionError> {
+        let mut state = self.0.borrow_mut();
+        let mac = state.graph.macros.iter_mut().find(|mac| mac.id == id).ok_or(SessionError)?;
+        mac.value = value;
+        Ok(())
+    }
+    fn set_part_level(&mut self, id: u32, level: f64, mute: bool) -> Result<(), SessionError> {
+        let mut state = self.0.borrow_mut();
+        let part = state.graph.parts.iter_mut().find(|part| part.id == id).ok_or(SessionError)?;
+        part.level = level;
+        part.mute = mute;
+        Ok(())
+    }
+    fn select_scene(&mut self, scene: u32) -> Result<(), SessionError> {
+        self.0.borrow_mut().graph.scene = scene;
+        Ok(())
+    }
+    fn all_notes_off(&mut self) {
+        self.0.borrow_mut().all_off = true;
+    }
+    fn knob_banks(&self, _part: u32, _width: u32) -> Vec<Bank> {
+        self.0.borrow().banks.clone()
+    }
+    fn resolved_controls(&self, _view: &SurfaceView) -> Vec<ResolvedControl> {
+        self.0.borrow().resolved.clone()
+    }
+}
+
+fn send<S: Session>(surfaces: &mut ControllerSurfaces<'_, S>, source: u8, bytes: &[u8], sent: &mut Vec<(Key, Vec<u8>)>) {
+    surfaces.midi(source, bytes);
+    surfaces.service(|key, bytes| sent.push((key.clone(), bytes.to_vec())));
+}
+
+#[test]
+fn cpp_controller_surfaces_reference_flow() {
+    let mut session = TestSession::with_part();
+    let state = session.0.clone();
+    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let port = Key::new("mcu", 1);
+    surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), true)]), true);
+    let mut sent = Vec::new();
+    send(&mut surfaces, 6, &[0x90, 0x10, 127], &mut sent);
+    assert!(!state.borrow().graph.parts[0].mute);
+    send(&mut surfaces, 5, &[0xe0, 0x00, 0x40], &mut sent);
+    assert!((state.borrow().graph.parts[0].level - 8192.0 / 16383.0).abs() < 0.01);
+    send(&mut surfaces, 5, &[0x90, 0x10, 127], &mut sent);
+    assert!(state.borrow().graph.parts[0].mute);
+    send(&mut surfaces, 5, &[0x90, 0x08, 127], &mut sent);
+    assert!(state.borrow().graph.parts[0].solo);
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|(key, _)| key == &port));
+    surfaces.bind(BTreeMap::new(), BTreeMap::new(), false);
+    sent.clear();
+    send(&mut surfaces, 5, &[0x90, 0x10, 127], &mut sent);
+    assert!(state.borrow().graph.parts[0].mute);
+    assert!(sent.is_empty());
+}
+
+#[test]
+fn hostile_messages_and_queue_limit_do_not_panic() {
+    let mut session = TestSession::with_part();
+    let state = session.0.clone();
+    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let port = Key::new("mcu", 1);
+    surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
+    surfaces.midi(5, &[]);
+    surfaces.midi(5, &[0x90, 0x10, 127, 0]);
+    surfaces.midi(6, &[0x90, 0x10, 127]);
+    for _ in 0..1024 {
+        surfaces.midi(5, &[0x90, 0x54, 0]);
+    }
+    surfaces.midi(5, &[0x90, 0x10, 127]);
+    let mut sent = Vec::new();
+    surfaces.service(|key, bytes| sent.push((key.clone(), bytes.to_vec())));
+    assert!(sent.is_empty());
+    assert!(!state.borrow().graph.parts[0].mute);
+}
+
+#[test]
+fn transport_and_note_release_paths() {
+    let mut session = TestSession::with_part();
+    let state = session.0.clone();
+    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let port = Key::new("mcu", 1);
+    surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
+    let mut sent = Vec::new();
+    send(&mut surfaces, 5, &[0x90, 0x5e, 127], &mut sent);
+    assert!(state.borrow().playing);
+    send(&mut surfaces, 5, &[0x90, 0x5e, 0], &mut sent);
+    assert!(state.borrow().playing);
+    send(&mut surfaces, 5, &[0x80, 0x5e, 127], &mut sent);
+    assert!(state.borrow().playing);
+    send(&mut surfaces, 5, &[0x90, 0x5d, 127], &mut sent);
+    assert!(!state.borrow().playing);
+}
+
+#[test]
+fn parameter_and_scene_assignments_use_session_ranges() {
+    let mut session = TestSession::with_part();
+    let state = session.0.clone();
+    state.borrow_mut().parameters.insert((11, 7), (ParamInfo { minimum: 10.0, maximum: 20.0 }, 15.0));
+    state.borrow_mut().view.groups.push(ControlGroup::default());
+    let mut surfaces = ControllerSurfaces::new(&mut session);
+    let port = Key::new("mcu", 1);
+    surfaces.bind(BTreeMap::from([(5, port.clone())]), BTreeMap::from([(port.clone(), false)]), false);
+    state.borrow_mut().banks.push(Bank { slots: vec![Assignment::parameter(11, 7), Assignment::default()] });
+    let mut sent = Vec::new();
+    send(&mut surfaces, 5, &[0xb0, 0x10, 3], &mut sent);
+    assert!((state.borrow().parameters[&(11, 7)].1 - (10.0 + (0.5 + 3.0 / 127.0) * 10.0)).abs() < 1e-9);
+}

@@ -561,9 +561,9 @@ namespace
 
 // Device B: the archive installed fresh, the plugin found in the store. The pathHint is made
 // to miss (plugin, when it is here) so the store is what opens it. Returns its render.
-std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home, const std::string& plugin, bool synth, const std::vector<double>* savedValues)
+std::vector<float> installAndOpen(const fs::path& archive, const fs::path& home, const std::string& plugin, bool synth, const std::vector<double>* savedValues, bool checkPackage = false)
 {
-    checkPackageLayouts(archive);
+    if(checkPackage) checkPackageLayouts(archive);
     device(home);
     Session b(rate, block, {}, stereoIn, mode);
     midiOutput(b);
@@ -738,7 +738,7 @@ int main(int argc, char** argv)
 {
     if(argc == 4 && std::string(argv[1]) == "--install")
     {
-        try { state_files::TemporaryDirectory temp; installAndOpen(fs::absolute(argv[2]), temp.path / "b", {}, std::string(argv[3]) == "synth", nullptr); }
+        try { state_files::TemporaryDirectory temp; installAndOpen(fs::absolute(argv[2]), temp.path / "b", {}, std::string(argv[3]) == "synth", nullptr, true); }
         catch(const std::exception& e) { check(false, e.what()); }
         std::printf("%s\n", failures ? "FAILED" : "PASSED");
         return failures ? 1 : 0;
