@@ -106,7 +106,8 @@ impl ControllerPorts {
 
     /// Constructs from already parsed profiles. This is useful for embedders which read profiles
     /// themselves; file-based construction remains `new`/`with_folders`.
-    pub fn from_profiles(profiles: Vec<Profile>, data_home: &Path, configuration_home: &Path) -> Result<Self, ControllerPortsError> {
+    pub fn from_profiles(mut profiles: Vec<Profile>, data_home: &Path, configuration_home: &Path) -> Result<Self, ControllerPortsError> {
+        profiles.sort_by(|a, b| a.id.cmp(&b.id));
         let mut state = State::default();
         let kept = data_home.join("controllers.json");
         if kept.exists() {

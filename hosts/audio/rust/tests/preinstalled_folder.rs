@@ -66,5 +66,7 @@ fn missing_shipped_folder_and_empty_parent_match() {
     check(&bin.join("Oscairn"));
     check(Path::new(""));
     check(Path::new("Oscairn"));
+    check(Path::new("/"));
+    check(Path::new("/Oscairn"));
     std::fs::remove_dir_all(root).unwrap();
 }
