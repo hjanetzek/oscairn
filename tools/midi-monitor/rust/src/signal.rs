@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[cfg(any(windows, test))]
 /// Whether a Ctrl-C/CTRL_BREAK handler has requested the wait to end.
 pub fn stopped() -> bool {
     STOP.load(Ordering::SeqCst)
