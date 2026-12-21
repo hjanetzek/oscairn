@@ -694,6 +694,7 @@ std::vector<Control::RemovalWarning> removalWarnings(Library& l,assets::Store& a
             saved.push_back(std::move(item));
         }catch(const std::exception&){}
     }
+    std::sort(saved.begin(),saved.end(),[](const auto& a,const auto& b){return std::tie(a.kind,a.id,a.path,a.name)<std::tie(b.kind,b.id,b.path,b.name);});
     std::vector<Control::RemovalWarning> out;
     std::set<std::tuple<std::string,std::string,std::string>> seen;
     for(const auto& item:saved)try{
