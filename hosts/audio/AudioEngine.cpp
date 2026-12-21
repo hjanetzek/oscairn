@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include "DeviceSelection.h"
 #include "AudioEngine.h"
 #include "NullBackend.h"
 #include "CpalBackend.h"
@@ -70,7 +71,7 @@ namespace oscairn::host
         const auto& config=channelMap_.configuration();
         controllers_=std::make_unique<ControllerPorts>(config.controllers); // a bad profile file refuses to start before any device opens
         // A channel map names one device's channels: the profile's, the only one. --audio null is the only one too, and no choice of the user's applies to it.
-        fixed_=config.explicitOutputs || config.nullDevice;
+        fixed_=deviceFixed( config );
         auto choice=config.nullDevice?Control::AudioSetting{}:readChoice();
         if(fixed_){choice.output.reset();choice.input.reset();}
         DeviceSetup preferred;
@@ -89,14 +90,7 @@ namespace oscairn::host
             devices=std::make_unique<NullBackend>(std::vector<NullBackend::Device>{device},inputs?std::vector<NullBackend::Device>{input}:std::vector<NullBackend::Device>{},true);
         }
         backend_=devices?std::move(devices):makeCpalBackend();
-        // The user's choice, then the profile's device (or the options'), then the default; each passed over is noted.
-        const auto& inputName=config.inputDevice,&outputName=config.outputDevice;
-        struct Candidate { std::string output, input, source; };
-        std::vector<Candidate> candidates;
-        if(choice.output || (choice.input && inputs)) candidates.push_back({choice.output.value_or(outputName),inputs?choice.input.value_or(inputName):std::string(),"user"});
-        if(!outputName.empty() || !inputName.empty()) candidates.push_back({outputName,inputName,"profile"});
-        if(!fixed_ || candidates.empty()) candidates.push_back({{},{},"default"});
-        if(config.nullDevice) candidates={{"null",inputs?"null":"","null"}};
+        const auto candidates = deviceCandidates( config, choice );
         for(const auto& c:candidates)
         {
             DeviceSetup setup=preferred;setup.input=c.input;setup.output=c.output;
@@ -295,14 +289,7 @@ namespace oscairn::host
         if( mode != Open::Keeping ) closeStream(); // a hardware device takes one open at a time; the silent stand-in can stay until the real one is there
         auto& backend = mode == Open::StandIn ? *standIn_ : *backend_;
         const auto& config = channelMap_.configuration();
-        StreamRequest request;
-        request.output = setup.output;
-        request.input = setup.input;
-        request.inputChannels = config.inputs.empty() ? 0 : std::max( ChannelMap::required( config.inputs ), config.deviceChannels );
-        request.outputChannels = std::max( ChannelMap::required( config.outputs ), config.deviceChannels );
-        request.exactChannels = config.explicitOutputs || config.deviceChannels > 0; // a profile's channel map names the device's own channels
-        request.rate = setup.rate;
-        request.frames = setup.frames;
+        StreamRequest request = makeStreamRequest( config, setup.output, setup.input, setup.rate, setup.frames );
         // What the devices offer, asked before they are opened: some (ALSA's hardware ones) take one open at a time.
         auto outputCaps = mode == Open::StandIn ? std::nullopt : backend.describe( setup.output, false );
         auto inputCaps = request.inputChannels && mode != Open::StandIn ? backend.describe( setup.input, true ) : std::nullopt;
@@ -377,21 +364,7 @@ namespace oscairn::host
     Control::AudioDevices AudioEngine::setDevice( const Control::AudioSetting& s )
     {
         const auto now = listDevices();
-        if( fixed_ && ( ( s.output && *s.output != now.output ) || ( s.input && *s.input != now.input ) ) )
-            throw std::invalid_argument( ( channelMap_.configuration().nullDevice ? "--audio null fixes the audio device: " : "The device profile fixes the audio device: " ) + now.output );
-        if( s.input && channelMap_.configuration().inputs.empty() ) throw std::invalid_argument( "This engine opens no audio input" );
-        auto find = []( const std::vector<Control::AudioDevice>& list, const std::string& name, const char* what ) {
-            const auto at = std::find_if( list.begin(), list.end(), [&]( const auto& a ) { return a.name == name; } );
-            if( at == list.end() ) throw std::invalid_argument( std::string( "No audio " ) + what + " is named " + name );
-            return *at;
-        };
-        const auto output = find( now.outputs, s.output.value_or( now.output ), "output" );
-        if( s.input ) find( now.inputs, *s.input, "input" );
-        auto offered = []( const auto& values ) { std::string out; for( auto v : values ) out += ( out.empty() ? "" : ", " ) + std::to_string( int64_t( v ) ); return out; };
-        if( s.sampleRate && std::none_of( output.sampleRates.begin(), output.sampleRates.end(), [&]( double r ) { return std::abs( r - *s.sampleRate ) < .5; } ) )
-            throw std::invalid_argument( std::to_string( int64_t( *s.sampleRate ) ) + " Hz is not a sample rate " + output.name + " offers (" + offered( output.sampleRates ) + ")" );
-        if( s.bufferSize && std::find( output.bufferSizes.begin(), output.bufferSizes.end(), *s.bufferSize ) == output.bufferSizes.end() )
-            throw std::invalid_argument( std::to_string( *s.bufferSize ) + " is not a buffer size " + output.name + " offers (" + offered( output.bufferSizes ) + ")" );
+        validateDeviceSetting( now, s, channelMap_.configuration(), fixed_ );
 
         const auto previous = setup_;
         auto next = previous;
