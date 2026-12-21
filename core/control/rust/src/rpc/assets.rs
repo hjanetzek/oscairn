@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `assets.*` RPCs (`core/control/src/json_rpc.cpp` RFC 0009):
-//! `assets.register`, `assets.import`, `assets.libraries`, `assets.uninstall`, `assets.collect`, and `assets.items`.
+//! `assets.register`, `assets.import`, `assets.libraries`, `assets.uninstall`, `assets.collect`, and `assets.items`;
+//! RFC 0052's item pickers, `assets.chosen` and `assets.choose`.
 
 use super::{fields, invalid, join, string, Failure, Result};
 use crate::json::{self, Value};
-use crate::session::Session;
+use crate::session::{ChoiceError, Session};
 
 fn failed(message: String) -> Failure {
     Failure::new(-32005, message)
@@ -47,6 +48,42 @@ pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result
                 })
                 .collect();
             Ok(format!(r#"{{"items":{},"truncated":{}}}"#, join(&items), r.truncated))
+        }
+        // RFC 0052: the host-drawn item pickers of a node's layout, and a choice for one (an edit).
+        "assets.chosen" => {
+            fields(p, &["node"])?;
+            let n = super::node(session, p.member("node"))?;
+            let list = session.chosen_items(n).map_err(|e| match e {
+                ChoiceError::Invalid(m) => invalid(&m),
+                ChoiceError::Failed(m) => failed(m),
+            })?;
+            let out: Vec<String> = list
+                .iter()
+                .map(|x| {
+                    format!(
+                        r#"{{"picker":{},"type":{},"id":{},"sha256":{},"name":{},"builtIn":{},"state":{}{}}}"#,
+                        json::quote(&x.picker),
+                        json::quote(&x.kind),
+                        json::quote(&x.id),
+                        json::quote(&x.sha256),
+                        json::quote(&x.name),
+                        x.built_in,
+                        json::quote(&x.state),
+                        x.filter_value.map_or(String::new(), |v| format!(r#","filterValue":{v}"#))
+                    )
+                })
+                .collect();
+            Ok(format!(r#"{{"choices":{}}}"#, join(&out)))
+        }
+        "assets.choose" => {
+            fields(p, &["node", "picker", "id", "sha256"])?;
+            let n = super::node(session, p.member("node"))?;
+            let (picker, id, sha256) = (string(p.member("picker"))?, string(p.member("id"))?, string(p.member("sha256"))?);
+            session.choose_item(n, picker, id, sha256).map_err(|e| match e {
+                ChoiceError::Invalid(m) => invalid(&m),
+                ChoiceError::Failed(m) => Failure::new(-32003, m),
+            })?;
+            Ok(r#"{"accepted":true}"#.to_owned())
         }
         "assets.register" => {
             fields(p, &["folder"])?;

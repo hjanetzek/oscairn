@@ -28,6 +28,7 @@ mod controller_input;
 mod controls;
 mod export;
 mod hosts;
+mod item_choice;
 mod meters;
 pub use meters::{PartMeter, WireMeter};
 pub mod timing;
@@ -53,6 +54,7 @@ mod versions;
 mod workers;
 pub use workers::{EngineTiming, InstanceTiming, WorkerFailure, WorkerStatus, WorkerTimingReport};
 pub use assets::{AssetCollection, AssetFolder, AssetLibrary, ImportedAsset};
+pub use item_choice::{ChoiceError, ItemChoice};
 
 /// Native effect-context resource counters (oscairn_effect_resources_t).
 pub struct EffectResources {
@@ -653,6 +655,13 @@ pub struct Session {
     host_audio: HostAudio,
     // RFC 0016's node roles.
     roles: BTreeMap<u32, String>,
+    // RFC 0052's item pickers (item_choice.rs): each node's itemChoices; its layout's pickers, read once per instance (by
+    // its host's address); what the load rule found for a picker ("changed", "missing"; absent: ok); each filter
+    // parameter's value as last sent, with the frames processed then.
+    item_choices: BTreeMap<u32, Vec<item_choice::StoredChoice>>,
+    pickers: BTreeMap<u32, (usize, Vec<item_choice::LayoutPicker>)>,
+    choice_states: BTreeMap<(u32, String), String>,
+    modes: BTreeMap<(u32, String), item_choice::ModeSeen>,
     // RFC 0033's key, the Performance's.
     key: parts::MusicalKey,
     // RFC 0020's recording and capture buffer state (recording.rs).
@@ -946,6 +955,10 @@ impl Session {
             midi_outputs: Vec::new(),
             host_audio: HostAudio::default(),
             roles: BTreeMap::new(),
+            item_choices: BTreeMap::new(),
+            pickers: BTreeMap::new(),
+            choice_states: BTreeMap::new(),
+            modes: BTreeMap::new(),
             key: parts::MusicalKey::default(),
             scenes: scenes::Scenes::default(),
             master_level: 1.0,
@@ -1124,6 +1137,10 @@ impl Session {
         self.nodes.remove(&node);
         self.roles.remove(&node);
         self.off_modes.remove(&node);
+        self.item_choices.remove(&node);
+        self.pickers.remove(&node);
+        self.choice_states.retain(|(n, _), _| *n != node);
+        self.modes.retain(|(n, _), _| *n != node);
         self.disabled.remove(&node);
         self.rung_out.remove(&node);
         self.output_drops.remove(&node);
@@ -1639,6 +1656,7 @@ impl Session {
             }
         }
         self.send_parameters();
+        self.watch_modes(); // RFC 0052: a picker's filter value sent at an earlier tick, once a block has played it
         self.meter();
         self.measure();
         self.poll_pressure();

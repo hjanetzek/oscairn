@@ -113,7 +113,7 @@ namespace oscairn
 
     Session::Model Session::model() const
     {
-        Model m{parts_, wires_, scenes_, untouched_, macros_, padMap_, assignments_, graph_.mappings(), {}, disabled_, offModes_, key_, {masterLevel_, masterPan_}, roles_, unlinked_, momentary_, polyAftertouch_.load(), controls_.load()};
+        Model m{parts_, wires_, scenes_, untouched_, macros_, padMap_, assignments_, graph_.mappings(), {}, disabled_, offModes_, key_, {masterLevel_, masterPan_}, roles_, unlinked_, momentary_, polyAftertouch_.load(), controls_.load(), itemChoices_};
         for(const auto& [id, name] : nodes_) m.nodes.emplace(id, std::pair{name, graph_.node(id)});
         return m;
     }
@@ -127,7 +127,7 @@ namespace oscairn
         const auto& b = *baseline_;
         const bool same = b.parts == now->parts && userWires(b.wires) == userWires(now->wires) && partWires(b.wires) == partWires(now->wires) &&
                           b.scenes == now->scenes && b.untouched == now->untouched && sameMacros(b.macros, now->macros) &&
-                          b.pads == now->pads && b.assignments == now->assignments && b.unlinked == now->unlinked && b.momentary == now->momentary && b.polyAftertouch == now->polyAftertouch && b.controls == now->controls && sameMappings(b.mappings, now->mappings) && sameNodes(b.nodes, now->nodes) && b.disabled == now->disabled && b.offModes == now->offModes && b.key == now->key && b.master == now->master && b.roles == now->roles;
+                          b.pads == now->pads && b.assignments == now->assignments && b.unlinked == now->unlinked && b.momentary == now->momentary && b.polyAftertouch == now->polyAftertouch && b.controls == now->controls && sameMappings(b.mappings, now->mappings) && sameNodes(b.nodes, now->nodes) && b.disabled == now->disabled && b.offModes == now->offModes && b.key == now->key && b.master == now->master && b.roles == now->roles && b.itemChoices == now->itemChoices;
         if(!same)
         {
             Step step;
@@ -307,7 +307,9 @@ namespace oscairn
         if(undo_.empty()) return false;
         auto step = std::move(undo_.back()); undo_.pop_back();
         mergeable_ = false;
-        if(step.before) apply(*step.after, *step.before);
+        if(step.choice && !applyChoice(*step.choice, true)) { undo_.push_back(std::move(step)); return false; } // refused: the history stays
+        if(step.choice) {}
+        else if(step.before) apply(*step.after, *step.before);
         else if(!step.changes.empty()) { for(auto c = step.changes.rbegin(); c != step.changes.rend(); ++c) if(graph_.contains(c->node)) applyParameter(c->node, c->param, c->from); }
         else if(graph_.contains(step.node)) applyParameter(step.node, step.param, step.from);
         redo_.push_back(std::move(step));
@@ -320,7 +322,9 @@ namespace oscairn
         if(redo_.empty()) return false;
         auto step = std::move(redo_.back()); redo_.pop_back();
         mergeable_ = false;
-        if(step.before) apply(*step.before, *step.after);
+        if(step.choice && !applyChoice(*step.choice, false)) { redo_.push_back(std::move(step)); return false; }
+        if(step.choice) {}
+        else if(step.before) apply(*step.before, *step.after);
         else if(!step.changes.empty()) { for(const auto& c : step.changes) if(graph_.contains(c.node)) applyParameter(c.node, c.param, c.to); }
         else if(graph_.contains(step.node)) applyParameter(step.node, step.param, step.to);
         undo_.push_back(std::move(step));
@@ -403,6 +407,7 @@ namespace oscairn
             if(from.master != to.master) std::tie(masterLevel_, masterPan_) = to.master;
             if(from.roles != to.roles) { roles_.clear(); for(const auto& [n, r] : to.roles) if(nodes_.count(n)) roles_[n] = r; }
             if(from.offModes != to.offModes) { offModes_.clear(); for(const auto& [n, m] : to.offModes) if(nodes_.count(n)) offModes_[n] = m; }
+            if(from.itemChoices != to.itemChoices) { itemChoices_.clear(); for(const auto& [n, c] : to.itemChoices) if(nodes_.count(n)) itemChoices_[n] = c; }
             if(from.assignments != to.assignments) assignments_ = to.assignments;
             if(from.unlinked != to.unlinked) { unlinked_ = to.unlinked; controllers_->setUnlinked({unlinked_.begin(), unlinked_.end()}); }
             if(from.momentary != to.momentary) { momentary_ = to.momentary; controllers_->invalidate(); }
@@ -531,6 +536,7 @@ namespace oscairn
             if(a.master != b.master) return {"Master", "master"};
             if(a.roles != b.roles) return {"Node role", ""};
             if(a.offModes != b.offModes) return {"Node off mode", ""};
+            if(a.itemChoices != b.itemChoices) return {"Item choices", ""};
             if(a.assignments != b.assignments || a.unlinked != b.unlinked || a.momentary != b.momentary) return {"Physical controls", ""};
             if(a.polyAftertouch != b.polyAftertouch) return {"Aftertouch", ""};
             if(a.controls != b.controls) { if(a.controls) return {"Controls off", ""}; return {"Controls on", ""}; }

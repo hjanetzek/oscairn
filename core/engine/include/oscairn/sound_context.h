@@ -111,6 +111,9 @@ namespace oscairn
         bool honorsVolume() const noexcept override { return engine_->host->honorsVolume(); }
         void setAssets(kick::clap::AssetResolver* assets) noexcept override { engine_->host->setAssets(assets); }
         std::vector<kick::clap::AssetReference> assetDependencies() const override { return engine_->host->assetDependencies(); }
+        bool hasItemChoice() const noexcept override { return engine_->host->hasItemChoice(); }
+        void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override { engine_->host->setItem(picker, type, item); }
+        std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override { return engine_->host->getItem(picker); }
         std::vector<PresetInfo> presets() override { return engine_->host->presets(); }
         const kick::clap::Descriptor& descriptor() const noexcept override { return engine_->host->descriptor(); }
         const std::vector<kick::clap::Parameter>& parameters() const noexcept override { return engine_->host->parameters(); }

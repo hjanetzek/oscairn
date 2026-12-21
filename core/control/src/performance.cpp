@@ -607,6 +607,28 @@ std::string itemDependenciesJson(std::vector<ItemDependency> items){
     return "{\"items\":"+join(out)+"}";
 }
 bool duplicatedDependencyKey(V v,std::string_view key);
+// RFC 0052's itemChoices: a node's last choice per picker and filter value, at most 64, each a dependencies.items entry.
+bool lowerWord(const std::string& s){return !s.empty() && s.size()<=32 && std::all_of(s.begin(),s.end(),[](char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';});}
+std::vector<Session::StoredChoice> itemChoicesOf(V node){
+    std::vector<Session::StoredChoice> out;
+    if(!member(node,"itemChoices"))return out;
+    if(duplicatedDependencyKey(node,"itemChoices"))bad("unknown or duplicate field");
+    for(auto c:array(field(node,"itemChoices"),64)){
+        fields(c,{"picker","value","type","id","sha256"});
+        const auto value=number(field(c,"value"));
+        if(std::abs(value)>9007199254740992.0 || value!=std::floor(value))bad("invalid item choice");
+        Session::StoredChoice x{text(field(c,"picker")),int64_t(value),text(field(c,"type")),text(field(c,"id")),text(field(c,"sha256"))};
+        if(!lowerWord(x.picker) || !validItemReference(x.type,x.id) || !validItemHash(x.sha256))bad("invalid item choice");
+        if(std::any_of(out.begin(),out.end(),[&](const auto& o){return o.picker==x.picker && o.value==x.value;}))bad("an item choice given twice");
+        out.push_back(std::move(x));
+    }
+    return out;
+}
+std::string itemChoicesJson(const std::vector<Session::StoredChoice>& list){
+    std::vector<std::string> out;
+    for(const auto& c:list)out.push_back("{\"picker\":"+quote(c.picker)+",\"value\":"+std::to_string(c.value)+",\"type\":"+quote(c.type)+",\"id\":"+quote(c.id)+",\"sha256\":"+quote(c.sha256)+'}');
+    return join(out);
+}
 std::vector<ItemDependency> itemDependenciesOf(V document){
     std::vector<ItemDependency> out;
     for(auto node:array(field(document,"nodes"),256)){
@@ -619,6 +641,7 @@ std::vector<ItemDependency> itemDependenciesOf(V document){
                 if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
             }
         }
+        for(const auto& c:itemChoicesOf(node))out.push_back({c.type,c.id,c.sha256});
     }
     return normalizedItemDependencies(std::move(out));
 }
@@ -679,6 +702,7 @@ std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wante
 }
 
 void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
+std::string detail::documentDependenciesJson(const json_value_s* document){ return itemDependenciesJson(itemDependenciesOf(document)); }
 
 void Session::savePerformance(const std::string& directory) {
     info_=writeDocument(directory,info_,nullptr,nullptr);
@@ -1124,9 +1148,12 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
             libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');
             if(const auto item=itemDependency(a.library,a.path,a.sha256,a.optional))itemDependencies.push_back(*item);
         }
+        const auto choices=itemChoices_.find(n.id);
+        if(choices!=itemChoices_.end())for(const auto& c:choices->second)itemDependencies.push_back({c.type,c.id,c.sha256});
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());
         nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(offModes_.count(n.id)?",\"offMode\":"+quote(offModeNames[size_t(offModes_.at(n.id))]):std::string())+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
+            +(choices!=itemChoices_.end() && !choices->second.empty()?",\"itemChoices\":"+itemChoicesJson(choices->second):std::string())
             +",\"sound\":"+(shared && !alone?"{\"channel\":"+std::to_string(shared->channel())+",\"bus\":"+std::to_string(shared->bus())+'}':std::string("null"))+'}');
     }
     // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.
@@ -1778,9 +1805,10 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     std::set<NodeId> disabled; // off plugins: they never sounded here, so they have rung out
     std::map<NodeId,OffMode> offModes; // each node's stored mode when off (issue 477)
     std::map<NodeId,std::string> roles; // RFC 0016
+    std::map<NodeId,std::vector<StoredChoice>> itemChoices; // RFC 0052
     auto next=graph_.prepareReplacement();std::map<std::string,NodeId> ids{{"input",graphInput},{"output",graphOutput}};std::map<NodeId,std::string> names;std::set<std::string> usedNames;
     std::map<std::string,V> definitions;const auto nodes=array(field(d,"nodes"),256);
-    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","offMode","role","sound"});const auto key=text(field(node,"key"));
+    for(auto node:nodes){fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","offMode","role","sound","itemChoices"});const auto key=text(field(node,"key"));
         if(key.size()<6 || key.size()>12 || key.substr(0,5)!="node-" || !std::all_of(key.begin()+5,key.end(),[](char c){return c>='0' && c<='9';}) || !definitions.emplace(key,node).second)bad("invalid or duplicate node key");
         const auto name=text(field(node,"name"));if(!name.empty() && !usedNames.insert(name).second)bad("duplicate node name");}
     // RFC 0021: the nodes sharing one engine become contexts of an engine of that plugin playing
@@ -2085,6 +2113,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             if(!boolean(field(node,"enabled")))disabled.insert(runtime);
             if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles[runtime]=role;
+            if(auto c=itemChoicesOf(node);!c.empty())itemChoices[runtime]=std::move(c);
         }catch(const std::exception& e){bad("cannot restore "+name+" ("+id+"): "+e.what());}
     }
     // A split engine's first node keeps its own sound alone.
@@ -2352,6 +2381,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     for(const auto& s:saved)if(std::find(taken.begin(),taken.end(),s.node)==taken.end())putBack(s); // let go for a fresh one: it plays on
     auto prepared=std::make_unique<Prepared>(Prepared{root,stamp(root),std::move(next),pads,info,std::move(lock),tempo,clock=="internal"?Transport::ClockSource::Internal:Transport::ClockSource::MidiClock,
         std::move(disabled),std::move(offModes),std::move(names),std::move(wires),std::move(parts),nextPart,nextWire,std::move(scenes),std::move(untouched),nextScene,selectedScene,mappingScene,std::move(macros),nextMacro,std::move(assignments),key,master.first,master.second,std::move(roles),std::move(notices),std::move(taken),std::move(warm),std::move(origins),reused,kept,{}});
+    prepared->itemChoices=std::move(itemChoices);
     prepared->unlinked=std::move(unlinked);prepared->momentary=std::move(momentary);prepared->polyAftertouch=polyAftertouch;prepared->controls=controls;
     prepared->beside=std::move(beside);prepared->claimed.contexts.swap(onPlaying.contexts);prepared->claimed.sounds.swap(onPlaying.sounds);prepared->held=std::move(held);
     // RFC 0025: the saved state each node opened with, which measure() ties to the key its figures are kept under (estimate).
@@ -2449,7 +2479,7 @@ void Session::open(Prepared& p,bool seamless,bool fades,const std::set<NodeId>& 
         for(auto& c:p.claimed.contexts)try{if(!c->select())std::fprintf(stderr,"oscairn: an incoming shared sound not selected: the plugin's queue is full\n");}
             catch(const std::exception& e){std::fprintf(stderr,"oscairn: an incoming shared sound not selected: %s\n",e.what());}
         p.claimed.sounds.clear();
-        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
+        nodes_.swap(p.names);stateOf_.swap(p.states);observed_.swap(observed);parts_.swap(p.parts);wires_.swap(wires);disabled_.swap(disabled);offModes_.swap(p.offModes);rungOut_.swap(rungOut);leaving_.swap(leaving);nextPart_=p.nextPart;nextWire_=p.nextWire;padMap_=p.pads;key_=p.key;masterLevel_=p.masterLevel;masterPan_=p.masterPan;roles_.swap(p.roles);itemChoices_.swap(p.itemChoices);pickers_.clear();choiceStates_.clear();modes_.clear();notices_.swap(p.notices);heldPads_={};scenes_.swap(p.scenes);untouched_.swap(p.untouched);scene_=p.selectedScene;mappingScene_=p.mappingScene;transition_.reset();pendingScene_.reset();nextScene_=p.nextScene;macros_.swap(p.macros);assignments_.swap(p.assignments);unlinked_=p.unlinked;syncUnlinked();momentary_=p.momentary;polyAftertouch_.store(p.polyAftertouch);controls_.store(p.controls);nextMacro_=p.nextMacro;edited_.clear();pending_.clear();commandCount_=0;outputDrops_.clear();parameterRevisions_.clear();valueRevisions_.clear();staged_=false;
         // The Performance's tempo is the default; with keep-tempo (issue #471) a switch keeps the tempo now.
         tempo_.store(keepTempo_ ? tempo_.load() : p.tempo);clockSource_.store(p.clock);playing_.store(false);loaded_.swap(loaded);reused_+=p.reused;keptStates_+=p.kept;
         ++revision_;sequence_+=2;history_.swap(history);
@@ -2574,7 +2604,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
     try{
         for(bool siblings:{false,true})for(auto node:nodes){
             if(!wanted(node))continue;
-            fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","role","sound"});
+            fields(node,{"key","name","plugin","engine","inputs","outputs","noteInputs","noteOutputs","assets","enabled","role","sound","itemChoices"});
             const auto key=text(field(node,"key")),engine=text(field(node,"engine"));if((key!=engine)!=siblings)continue;
             const PlacementScope placement(placed[key]);
             if(key.size()<6 || key.size()>12 || key.substr(0,5)!="node-" || ids.count(key))bad("invalid or duplicate node key");
@@ -2617,6 +2647,7 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
             if(!boolean(field(node,"enabled"))){disabled_.insert(runtime);rungOut_.insert(runtime);} // off, and never sounded here
             if(const auto mode=member(node,"offMode")){const auto m=text(mode);if(!validOffMode(m))bad("invalid off mode");offModes_[runtime]=offModeNamed(m);}
             if(const auto role=roleFrom(node);!role.empty())roles_[runtime]=role;
+            if(auto c=itemChoicesOf(node);!c.empty())itemChoices_[runtime]=std::move(c);
             ids.emplace(key,runtime);
         }
     }catch(...){for(const auto n:added)dropNode(n);added.clear();graph_.commit();staged_=false;throw;}

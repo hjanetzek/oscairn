@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <set>
 #include <initializer_list>
 #include <memory>
@@ -771,5 +773,118 @@ namespace oscairn
         for(const char c : source) if(c == '/') parts.emplace_back(); else parts.back() += c;
         if(parts.size() < 2 || parts.front() != "widgets" || !std::all_of(parts.begin(), parts.end(), plainName)) return {};
         return folder / std::filesystem::path(source);
+    }
+}
+
+namespace oscairn
+{
+    namespace
+    {
+        bool pickerWord(const std::string& s) { return !s.empty() && s.size() <= 32 && std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }); }
+        bool pickerType(const std::string& id)
+        {
+            if(id.size() > 128 || id.find('.') == std::string::npos || id.rfind("oscairn.", 0) == 0) return false;
+            size_t at = 0;
+            for(;;)
+            {
+                const auto end = id.find('.', at);
+                const auto word = id.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                if(word.empty() || !std::all_of(word.begin(), word.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; })) return false;
+                if(end == std::string::npos) return true;
+                at = end + 1;
+            }
+        }
+        std::optional<std::string> pickerText(const json_value_s* v)
+        {
+            if(!v || v->type != json_type_string) return std::nullopt;
+            const auto* s = static_cast<const json_string_s*>(v->payload);
+            return std::string(s->string, s->string_size);
+        }
+        std::optional<uint32_t> pickerWhole(const json_value_s* v)
+        {
+            if(!v || v->type != json_type_number) return std::nullopt;
+            const auto* n = static_cast<const json_number_s*>(v->payload);
+            const std::string text(n->number, n->number_size);
+            char* end = nullptr;
+            const double d = std::strtod(text.c_str(), &end);
+            if(end != text.c_str() + text.size() || !(d >= 0) || d > double(UINT32_MAX) || std::floor(d) != d) return std::nullopt;
+            return uint32_t(d);
+        }
+        // An item-picker element as the layout check passes it, or nothing.
+        std::optional<LayoutPicker> pickerOf(const json_value_s* el)
+        {
+            LayoutPicker p;
+            const auto id = pickerText(detail::member(el, "id")), type = pickerText(detail::member(el, "type"));
+            if(!id || !pickerWord(*id) || !type || !pickerType(*type)) return std::nullopt;
+            p.id = *id; p.type = *type;
+            if(const auto* none = detail::member(el, "none"))
+            {
+                const auto n = pickerText(none);
+                if(!n || n->empty() || n->size() > 32) return std::nullopt;
+                p.none = *n;
+            }
+            if(const auto* label = detail::member(el, "label"))
+            {
+                const auto l = pickerText(label);
+                if(!l) return std::nullopt;
+                p.label = *l;
+            }
+            if(const auto* v = detail::member(el, "maxVersion"))
+            {
+                const auto m = pickerWhole(v);
+                if(!m) return std::nullopt;
+                p.maxVersion = *m;
+            }
+            if(const auto* f = detail::member(el, "filter"))
+            {
+                if(f->type != json_type_object) return std::nullopt;
+                const auto field = pickerText(detail::member(f, "field"));
+                const auto param = pickerWhole(detail::member(f, "param"));
+                if(!field || !pickerWord(*field) || !param) return std::nullopt;
+                p.field = *field; p.param = *param;
+            }
+            return p;
+        }
+        void collectPickers(const json_value_s* v, std::vector<LayoutPicker>& out)
+        {
+            if(!v || out.size() >= 64) return;
+            if(v->type == json_type_array)
+                for(auto* e = static_cast<const json_array_s*>(v->payload)->start; e; e = e->next) collectPickers(e->value, out);
+            if(v->type != json_type_object) return;
+            if(const auto element = pickerText(detail::member(v, "element")); element && *element == "item-picker")
+            {
+                if(const auto p = pickerOf(v); p && std::none_of(out.begin(), out.end(), [&](const LayoutPicker& x) { return x.id == p->id; })) out.push_back(*p);
+                return;
+            }
+            for(auto* m = static_cast<const json_object_s*>(v->payload)->start; m; m = m->next) collectPickers(m->value, out);
+        }
+    }
+
+    std::vector<LayoutPicker> layoutPickers(const std::filesystem::path& build, const std::string& id)
+    {
+        namespace fs = std::filesystem;
+        std::vector<LayoutPicker> out;
+        if(build.empty()) return out;
+        const auto folder = layoutFolder(build, id);
+        std::error_code e;
+        std::vector<fs::path> files;
+        for(fs::directory_iterator it(folder, e), end; !e && it != end; it.increment(e))
+            if(it->symlink_status(e).type() == fs::file_type::regular && it->path().extension() == ".json") files.push_back(it->path());
+        std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) { return a.filename().string() < b.filename().string(); });
+        if(files.size() > 64) files.resize(64); // a plugin's layouts are a few screen modes
+        for(const auto& file : files)
+        {
+            if(out.size() >= 64) break;
+            std::error_code se;
+            const auto size = fs::file_size(file, se);
+            if(se || size > 1024 * 1024) continue;
+            std::ifstream in(file, std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if(!in.good() && !in.eof()) continue;
+            if(!detail::jsonPreflight(text, 64).empty()) continue;
+            const std::unique_ptr<json_value_s, decltype(&std::free)> doc{json_parse(text.data(), text.size()), &std::free};
+            collectPickers(doc.get(), out);
+        }
+        return out;
     }
 }

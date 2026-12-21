@@ -1,7 +1,7 @@
 # RFC 0041 step 4: the control library, its JSON layer and the control socket build with MSVC too, with the tests below
 # that need no plugin worker and nothing else still POSIX's; those that do stay behind OSCAIRN_POSIX_HOST.
 set(oscairn_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")
-add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
+add_library(oscairn_control STATIC src/session.cpp src/performance.cpp src/parts.cpp src/pads.cpp src/physical_controls.cpp src/controller_mapping.cpp src/controller_input.cpp src/control_surface.cpp src/undo.cpp src/item_choice.cpp src/library.cpp src/item_types.cpp src/setlist.cpp src/package.cpp src/package4.cpp src/libraries.cpp src/repository.cpp src/packages.cpp src/preinstall.cpp src/budget.cpp src/audition.cpp src/versions.cpp src/signing.cpp src/trust.cpp src/layout.cpp third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c)
 set_source_files_properties(third_party/miniz/miniz.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w") # vendored, unmodified
 # The library's index (RFC 0023 step 5): no extensions loaded, double-quoted strings refused.
 set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "SQLITE_OMIT_LOAD_EXTENSION;SQLITE_DQS=0")
@@ -226,7 +226,8 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
 set(control_posix_transcripts "")
@@ -245,7 +246,22 @@ if(OSCAIRN_POSIX_HOST)
     endif()
 endif()
 set(control_replay_driver $<TARGET_FILE:oscairn-replay>)
+# RFC 0052's item pickers (item-picker.txt): the stepped fixture in folders of its own, each beside a layout of its pickers
+# (version 2's drops one), so no other test reads them.
+set(item_picker_dir "${CMAKE_CURRENT_BINARY_DIR}/item-picker")
+set(item_picker_source "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/item-picker")
+add_custom_target(oscairn-item-picker-fixtures ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${item_picker_source}/v1/Layouts" "${item_picker_dir}/v1/Layouts"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${item_picker_source}/v2/Layouts" "${item_picker_dir}/v2/Layouts"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kick-clap-fixture-normal> "${item_picker_dir}/v1/$<TARGET_FILE_NAME:kick-clap-fixture-normal>"
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kick-clap-fixture-v2> "${item_picker_dir}/v2/$<TARGET_FILE_NAME:kick-clap-fixture-v2>"
+    VERBATIM)
+add_dependencies(oscairn-item-picker-fixtures kick-clap-fixture-normal kick-clap-fixture-v2)
 set(control_items_fixtures
+    --fixture picker=${item_picker_dir}/v1/$<TARGET_FILE_NAME:kick-clap-fixture-normal>
+    --fixture picker_v2=${item_picker_dir}/v2/$<TARGET_FILE_NAME:kick-clap-fixture-v2>
+    --fixture models=${item_picker_source}/models.olib
+    --fixture warm=${item_picker_source}/warm.olib
     --fixture empty=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/empty.olib
     --fixture one=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib
     --fixture two=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib

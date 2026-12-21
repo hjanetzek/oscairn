@@ -237,6 +237,9 @@ impl Session {
             if let Some(role) = p.roles.get(&id) {
                 self.roles.insert(id, role.clone());
             }
+            if let Some(choices) = p.item_choices.get(&id) {
+                self.item_choices.insert(id, choices.clone());
+            }
             if let Some(mode) = p.off_modes.get(&id) {
                 self.off_modes.insert(id, *mode);
             }

@@ -742,6 +742,7 @@ namespace oscairn
     {
         graph_.remove(node);
         nodes_.erase(node); roles_.erase(node); offModes_.erase(node);
+        itemChoices_.erase(node); pickers_.erase(node); std::erase_if(choiceStates_, [&](const auto& c) { return c.first.first == node; }); std::erase_if(modes_, [&](const auto& m) { return m.first.first == node; });
         disabled_.erase(node); rungOut_.erase(node); loadedBytes_.erase(node);
         std::erase_if(untouched_, [&](const SceneParameter& at) { return at.node == node; });
         outputDrops_.erase(node); parameterRevisions_.erase(node); valueRevisions_.erase(node);
@@ -970,6 +971,7 @@ namespace oscairn
             }
         }
         sendParameters();
+        watchModes(); // RFC 0052: a picker's filter value sent at an earlier tick, once a block has played it
     }
 
     // A stop: each plugin of this Performance whose notes a note wire takes on to another node

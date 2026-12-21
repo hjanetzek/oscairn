@@ -91,6 +91,62 @@ namespace oscairn
         int64_t stamp(const fs::path& file) { return int64_t(fs::last_write_time(file).time_since_epoch().count()); }
         std::string randomId() { std::random_device random; constexpr char hex[] = "0123456789abcdef"; std::string id; for(int i = 0; i < 16; ++i) id += hex[random() & 15]; return id; }
         std::string lower(std::string s) { for(auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c))); return s; }
+        // RFC 0052's fits field and filter field: 1 to 32 bytes of lowercase letters, digits and '-'.
+        bool fitsField(const std::string& f) { return !f.empty() && f.size() <= 32 && std::all_of(f.begin(), f.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }); }
+        int64_t fitsValue(V v)
+        {
+            if(!v || v->type != json_type_number) throw std::runtime_error("invalid fits");
+            const auto* n = static_cast<const json_number_s*>(v->payload);
+            int64_t out = 0;
+            const auto parsed = std::from_chars(n->number, n->number + n->number_size, out);
+            if(parsed.ec != std::errc{} || parsed.ptr != n->number + n->number_size) throw std::runtime_error("invalid fits"); // a whole number, no fraction or exponent
+            return out;
+        }
+        // An info block's "fits" (RFC 0052, models for some modes): an object of at most 32 fields, each a whole number or a list
+        // of 1 to 64; canonical JSON, fields by name and each one's values sorted once ({"mode":[2,3]}), or empty when absent.
+        std::string fitsOf(V info)
+        {
+            const V f = detail::member(info, "fits");
+            if(!f) return {};
+            if(f->type != json_type_object) throw std::runtime_error("invalid fits");
+            std::map<std::string, std::set<int64_t>> fields;
+            size_t count = 0;
+            for(auto* m = static_cast<const json_object_s*>(f->payload)->start; m; m = m->next)
+            {
+                std::string key(m->name->string, m->name->string_size);
+                if(++count > 32 || !fitsField(key) || fields.count(key)) throw std::runtime_error("invalid fits");
+                auto& values = fields[key];
+                if(m->value->type == json_type_array)
+                {
+                    size_t n = 0;
+                    for(auto* e = static_cast<const json_array_s*>(m->value->payload)->start; e; e = e->next)
+                        if(++n > 64) throw std::runtime_error("invalid fits");
+                        else values.insert(fitsValue(e->value));
+                    if(!n) throw std::runtime_error("invalid fits");
+                }
+                else values.insert(fitsValue(m->value));
+            }
+            if(fields.empty()) return "{}";
+            std::string out;
+            for(const auto& [k, values] : fields)
+            {
+                std::string list;
+                for(const auto v : values) list += (list.empty() ? "" : ",") + std::to_string(v);
+                out += (out.empty() ? "{" : ",") + detail::quote(k) + ":[" + list + ']';
+            }
+            return out + '}';
+        }
+        // Whether an item's canonical fits keep it for a filter value: without the field it fits every value.
+        bool fitsKeep(const std::string& fits, const std::string& field, int64_t value)
+        {
+            if(fits.empty()) return true;
+            const auto doc = parse(fits);
+            const V values = detail::member(doc.get(), field.c_str());
+            if(!values || values->type != json_type_array) return true;
+            for(auto* e = static_cast<const json_array_s*>(values->payload)->start; e; e = e->next)
+                try { if(fitsValue(e->value) == value) return true; } catch(const std::exception&) {}
+            return false;
+        }
 
         // An extractor's run (RFC 0023 step 4): a fresh process per file, ended at these.
         constexpr uint32_t extractTimeoutMs = 10000;
@@ -253,7 +309,7 @@ namespace oscairn
         {
             Rows rows;
             sqlite3_stmt* select = nullptr;
-            if(!db || sqlite3_prepare_v2(db, "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version FROM items", -1, &select, nullptr) != SQLITE_OK) return rows;
+            if(!db || sqlite3_prepare_v2(db, "SELECT path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version,fits FROM items", -1, &select, nullptr) != SQLITE_OK) return rows;
             auto text = [&](int c) {
                 const auto* t = reinterpret_cast<const char*>(sqlite3_column_text(select, c));
                 if(!t || sqlite3_column_type(select, c) != SQLITE_TEXT) throw std::runtime_error("not text");
@@ -273,6 +329,7 @@ namespace oscairn
                     const auto documentVersion = sqlite3_column_int64(select, 14);
                     if(documentVersion < 0 || documentVersion > UINT32_MAX) continue;
                     item.version = uint32_t(documentVersion);
+                    item.fits = text(15); // "?": a row from before fits were kept, read again
                     const auto tags = parse(text(6)), fields = parse(text(13));
                     item.tags = strings(tags.get());
                     if(!fields || fields->type != json_type_object) continue;
@@ -282,7 +339,7 @@ namespace oscairn
                     if(item.id.empty() || !small(item.id, 64) || !small(item.name, 1024) || !small(item.description, 4096) || !validColor(item.color) || !itemType(item.kind) ||
                        !small(item.revision, 128) || !small(item.hash, 128) || !small(item.origin.library, 128) || !small(item.origin.item, 128) || !small(item.origin.hash, 128) ||
                        item.tags.size() > maxTags || std::any_of(item.tags.begin(), item.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }) ||
-                       item.fields.size() > 32 || std::any_of(item.fields.begin(), item.fields.end(), [](const auto& f) { return f.second.size() > 256; }))
+                       item.fields.size() > 32 || std::any_of(item.fields.begin(), item.fields.end(), [](const auto& f) { return f.second.size() > 256; }) || !small(item.fits, 32 * (34 + 64 * 21)))
                         continue;
                     rows.emplace(path, std::pair{time, std::move(item)});
                 }
@@ -305,6 +362,7 @@ namespace oscairn
                 sqlite3_bind_text(insert, column++, v.data(), int(v.size()), SQLITE_TRANSIENT);
             }
             sqlite3_bind_int64(insert, 15, item.version);
+            sqlite3_bind_text(insert, 16, item.fits.data(), int(item.fits.size()), SQLITE_TRANSIENT);
             sqlite3_step(insert); // a cache: a row not written is read again from its file
             sqlite3_reset(insert);
         }
@@ -344,13 +402,15 @@ namespace oscairn
             const auto version = single("PRAGMA user_version");
             if(version == "0" && sqlite3_exec(db, "CREATE TABLE items(path TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, modified INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,"
                                                   " description TEXT NOT NULL, tags TEXT NOT NULL, color TEXT NOT NULL, revision TEXT NOT NULL, hash TEXT NOT NULL, origin_library TEXT NOT NULL,"
-                                                  " origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=2",
+                                                  " origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL, fits TEXT NOT NULL) WITHOUT ROWID; PRAGMA user_version=3",
                                               nullptr, nullptr, nullptr) != SQLITE_OK)
                 return false;
-            if(version == "1" && sqlite3_exec(db, "ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=2", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
-            if(version != "0" && version != "1" && version != "2") return false;
+            if(version == "1" && sqlite3_exec(db, "ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+            // RFC 0052: each item's fits; "?" in a row from before, so its file is read again.
+            if((version == "1" || version == "2") && sqlite3_exec(db, "ALTER TABLE items ADD COLUMN fits TEXT NOT NULL DEFAULT '?'; PRAGMA user_version=3", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+            if(version != "0" && version != "1" && version != "2" && version != "3") return false;
             sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
-            return sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", -1, &insert, nullptr) == SQLITE_OK &&
+            return sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", -1, &insert, nullptr) == SQLITE_OK &&
                    sqlite3_prepare_v2(db, "DELETE FROM items WHERE path=?1", -1, &remove, nullptr) == SQLITE_OK;
         }
         void close()
@@ -536,7 +596,8 @@ namespace oscairn
         const auto& o = info.origin;
         return "{\"id\":" + detail::quote(info.id) + ",\"name\":" + detail::quote(info.name) + ",\"description\":" + detail::quote(info.description) + ",\"tags\":" + list(info.tags) +
                ",\"color\":" + detail::quote(info.color) + ",\"revision\":" + detail::quote(info.revision) + ",\"parent\":" + detail::quote(info.parent) + ",\"hash\":" + detail::quote(info.hash) +
-               ",\"origin\":" + (o.library.empty() ? std::string("null") : "{\"library\":" + detail::quote(o.library) + ",\"item\":" + detail::quote(o.item) + ",\"hash\":" + detail::quote(o.hash) + '}') + '}';
+               ",\"origin\":" + (o.library.empty() ? std::string("null") : "{\"library\":" + detail::quote(o.library) + ",\"item\":" + detail::quote(o.item) + ",\"hash\":" + detail::quote(o.hash) + '}') +
+               (info.fits.empty() ? std::string() : ",\"fits\":" + info.fits) + '}';
     }
 
     void writeInfo(const fs::path& file, const Control::PerformanceInfo& info)
@@ -578,6 +639,7 @@ namespace oscairn
         if((needId && out.id.empty()) || out.id.size() > 64 || !validColor(out.color) || out.name.size() > 256 || out.description.size() > 4096 || out.tags.size() > maxTags ||
            std::any_of(out.tags.begin(), out.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }))
             throw std::runtime_error("invalid info");
+        out.fits = fitsOf(info);
         if(format=="oscairn.performance" || format=="oscairn.sound") detail::checkDocumentDependencies(d);
         return out;
     }
@@ -610,6 +672,7 @@ namespace oscairn
         if(out.id.empty() || out.id.size() > 64 || !validColor(out.color) || out.name.size() > 256 || out.description.size() > 4096 || out.tags.size() > maxTags ||
            std::any_of(out.tags.begin(), out.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }))
             throw std::runtime_error("invalid info");
+        out.fits = fitsOf(info);
         return out;
     }
 
@@ -700,11 +763,11 @@ namespace oscairn
                     {
                         item->readOnly = false; // reset in case a dormant item's declaring package arrived
                         const auto manifest = fs::path(item->path) / t->document;
-                        const bool migrated = item->version == 0;
+                        const bool migrated = item->version == 0 || item->fits == "?";
                         if(migrated)
                         {
                             const auto info = readInfo(manifest, t->format);
-                            item->version = info.version;
+                            item->version = info.version; item->fits = info.fits;
                         }
                         // A manifest timestamp does not cover auxiliary files in the item folder.
                         const auto hash = managedContentHash(manifest);
@@ -782,7 +845,7 @@ namespace oscairn
                         const auto info = readInfo(manifest, type.format);
                         Control::LibraryItem item;
                         item.kind = type.kind(); item.id = info.id; item.name = info.name; item.description = info.description; item.tags = info.tags; item.color = info.color; item.revision = info.revision; item.path = path;
-                        item.version = info.version;
+                        item.version = info.version; item.fits = info.fits;
                         item.hash = managedContentHash(manifest);
                         item.origin = info.origin;
                         return item;
@@ -814,7 +877,7 @@ namespace oscairn
                         Control::LibraryItem item;
                         item.kind = d.kind; item.id = info.id; item.name = info.name.empty() ? d.name : info.name;
                         item.description = info.description; item.tags = info.tags; item.color = info.color;
-                        item.revision = info.revision; item.path = path; item.version = info.version;
+                        item.revision = info.revision; item.path = path; item.version = info.version; item.fits = info.fits;
                         item.hash = managedContentHash(*manifest); item.origin = info.origin; item.readOnly = true;
                         return item;
                     }
@@ -936,6 +999,8 @@ namespace oscairn
             if(!q.id.empty() && item.id != q.id) continue;
             if(!q.source.empty() && item.library != source) continue;
             if(q.recent && !rank) continue;
+            if(q.maxVersion && item.version > q.maxVersion) continue;
+            if(q.fits && !fitsKeep(item.fits, q.fits->first, q.fits->second)) continue;
             if(!text.empty())
             {
                 hay = lower(item.name + ' ' + item.description);
@@ -962,6 +1027,8 @@ namespace oscairn
         }
         return result;
     }
+
+    bool itemFits(const std::string& fits, const std::string& field, int64_t value) { return fitsKeep(fits, field, value); }
 
     std::vector<Control::InstalledLibrary> Library::installed() const { return installed_; }
 
