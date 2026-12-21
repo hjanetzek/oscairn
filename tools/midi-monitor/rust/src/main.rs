@@ -60,8 +60,20 @@ fn wait_for_enter() {
     wait_for_enter_fd(libc::STDIN_FILENO);
     #[cfg(windows)]
     {
-        let mut ignored = String::new();
-        let _ = io::stdin().read_line(&mut ignored);
+        // The stdin reader can remain blocked in ReadConsoleW after Ctrl-C.
+        // Wait on its notification with a timeout so the shared stop flag wins.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut ignored = String::new();
+            let _ = io::stdin().read_line(&mut ignored);
+            let _ = sender.send(());
+        });
+        while !signal::stopped() {
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
     }
 }
 
@@ -209,5 +221,6 @@ mod tests {
             libc::close(write_fd);
         }
         assert!(interrupted, "SIGINT did not wake the Enter wait");
+        assert!(super::signal::stopped(), "SIGINT did not set the shared stop flag");
     }
 }
