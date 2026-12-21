@@ -105,20 +105,23 @@ fn zero_and_extreme_ticks_do_not_panic() {
 fn a_stall_skips_ahead_instead_of_bursting_ticks() {
     let control = ControlLoop::new();
     let completed = Cell::new(0usize);
-    let times = RefCell::new(Vec::<Instant>::new());
+    let first_end = Cell::new(None);
+    let second_start = Cell::new(None);
     control.run(
         || completed.get() >= 2,
         Duration::from_millis(5),
         || {},
         || {
-            times.borrow_mut().push(Instant::now());
             completed.set(completed.get() + 1);
             if completed.get() == 1 {
                 std::thread::sleep(Duration::from_millis(50));
+                first_end.set(Some(Instant::now()));
+            } else {
+                second_start.set(Some(Instant::now()));
             }
         },
     );
-    let times = times.into_inner();
-    assert_eq!(times.len(), 2);
-    assert!(times[1].duration_since(times[0]) >= Duration::from_millis(20), "ticks burst after a stall: {:?}", times);
+    assert_eq!(completed.get(), 2);
+    let gap = second_start.get().expect("second tick").duration_since(first_end.get().expect("first tick ended"));
+    assert!(gap >= Duration::from_millis(2), "ticks burst after a stall: {gap:?}");
 }
