@@ -158,7 +158,14 @@ impl ControllerPorts {
                     }
                     // The app's old file is left untouched. Like the C++ constructor's catch block,
                     // failure to migrate is not a profile refusal.
-                    let _ = write_state(&state, data);
+                    match write_state(&state, data) {
+                        Ok(()) => eprintln!(
+                            "oscairn: the controller profiles chosen for {} ports, taken over from {}",
+                            state.choices.len(),
+                            old.display()
+                        ),
+                        Err(why) => eprintln!("oscairn: the controller profiles chosen are not read: {why}"),
+                    }
                 }
             }
         }
@@ -380,7 +387,12 @@ fn write_atomically(file: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = file.file_name().ok_or_else(failed)?.to_string_lossy();
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let temporary = folder.join(format!(".{name}.{}.{serial}.tmp", std::process::id()));
-    let written = std::fs::File::create(&temporary).and_then(|mut output| {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    // 0644 under every umask, as the C++ writeAtomically opens it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    let written = options.open(&temporary).and_then(|mut output| {
         output.write_all(bytes)?;
         output.sync_all()
     });
