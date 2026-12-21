@@ -82,9 +82,15 @@ impl Screen {
             let value = if on { format!("✓ {count}").trim_end().to_string() } else { count };
             (side, SettingData { label: label.into(), value: value.into(), count: bubble.into(), kind: 2, on, fluid: true, tint: tint.unwrap_or_default(), tinted: tint.is_some(), ..Default::default() })
         };
-        let mut out = vec![line(Side::Favorites, "Favorites", String::new(), self.filters.favorites, None, String::new()), line(Side::Recent, "Recent", String::new(), self.filters.recent, None, String::new()), head(0, "Libraries")];
+        let picking = self.pick.is_some();
+        let mut out = if picking {
+            // RFC 0052: a picker offers makers and tags, not the Library's Favorites and Recent filters.
+            vec![head(0, "Libraries")]
+        } else {
+            vec![line(Side::Favorites, "Favorites", String::new(), self.filters.favorites, None, String::new()), line(Side::Recent, "Recent", String::new(), self.filters.recent, None, String::new()), head(0, "Libraries")]
+        };
         for (i, (id, name, items)) in self.filters.sources(&self.libraries).into_iter().enumerate().filter(|_| !self.folded[0]) {
-            let name = if id.is_empty() { "All".to_string() } else { name };
+            let name = if id.is_empty() { "All".to_string() } else if picking && id == "mine" { "Mine".to_string() } else { name };
             let n = items.map(|n| n.to_string()).unwrap_or_default();
             let bubble = if id == self.filters.source { format!("✓ {n}").trim_end().to_string() } else { n.clone() };
             out.push(line(Side::Source(i), &name, n, id == self.filters.source, None, bubble));
