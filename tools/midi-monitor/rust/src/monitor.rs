@@ -5,12 +5,16 @@ use oscairn_audio_host::midi_stream::MidiStream;
 use std::io::{self, Write};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+/// Device data is hostile: a SysEx longer than this is dropped, as `MidiStream` drops one past its limit.
+pub const MAX_MONITOR_SYSEX: usize = 1 << 20;
+
 /// The CLI's message framer. SysEx is reassembled separately from the
 /// engine's fixed-size `MidiStream`, whose limit is for real-time audio.
 #[derive(Default)]
 pub struct MonitorStream {
     stream: MidiStream,
     sysex: Vec<u8>,
+    overflow: bool,
 }
 
 impl MonitorStream {
@@ -27,9 +31,12 @@ impl MonitorStream {
                     continue;
                 }
                 if byte == 0xF7 {
-                    self.sysex.push(byte);
-                    message(&self.sysex);
+                    if !self.overflow {
+                        self.sysex.push(byte);
+                        message(&self.sysex);
+                    }
                     self.sysex.clear();
+                    self.overflow = false;
                     // SysEx cancels running status; do not reuse the old framer state.
                     self.stream = MidiStream::new();
                     continue;
@@ -37,6 +44,7 @@ impl MonitorStream {
                 if byte >= 0x80 {
                     // A new non-realtime status abandons an unterminated SysEx.
                     self.sysex.clear();
+                    self.overflow = false;
                     self.stream = MidiStream::new();
                     if byte == 0xF0 {
                         self.sysex.push(byte);
@@ -45,7 +53,12 @@ impl MonitorStream {
                     }
                     continue;
                 }
-                self.sysex.push(byte);
+                // Keep one byte under the limit for the closing F7.
+                if self.sysex.len() + 1 < MAX_MONITOR_SYSEX {
+                    self.sysex.push(byte);
+                } else {
+                    self.overflow = true;
+                }
                 continue;
             }
             if byte == 0xF0 {
@@ -132,7 +145,7 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Monitor, MonitorStream};
+    use super::{Monitor, MonitorStream, MAX_MONITOR_SYSEX};
     use oscairn_audio_host::midi_stream::MAX_SYSEX;
 
     #[test]
@@ -153,6 +166,22 @@ mod tests {
         stream.feed(&[0xB0, 1, 2], |message| messages.push(message.to_vec()));
         assert_eq!(messages.len(), 2, "the stream did not recover after SysEx");
         assert_eq!(messages[1].as_slice(), &[0xB0, 1, 2]);
+    }
+
+    #[test]
+    fn sysex_past_the_limit_is_dropped_and_the_stream_recovers() {
+        let mut stream = MonitorStream::new();
+        let mut messages = Vec::new();
+        let mut bytes = vec![0xF0];
+        bytes.resize(MAX_MONITOR_SYSEX - 1, 1);
+        bytes.push(0xF7);
+        stream.feed(&bytes, |message| messages.push(message.len()));
+        assert_eq!(messages, [MAX_MONITOR_SYSEX], "a SysEx at the limit is kept");
+        bytes.insert(1, 1);
+        stream.feed(&bytes, |message| messages.push(message.len()));
+        assert_eq!(messages.len(), 1, "a SysEx past the limit was kept");
+        stream.feed(&[0xB0, 1, 2], |message| messages.push(message.len()));
+        assert_eq!(messages, [MAX_MONITOR_SYSEX, 3]);
     }
 
     #[test]
