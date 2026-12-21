@@ -902,6 +902,51 @@ unsafe fn report(message: *mut c_char, capacity: u32, text: &str) -> bool {
     }
     false
 }
+
+/// The RFC 0052 model-reference grammar, shared with the control layer's validItemType/validItemHash.
+fn valid_model_reference(type_: &str, id: &str, sha256: &str) -> bool {
+    if type_.len() > 128 || !type_.contains('.') || id.is_empty() || id.len() > 64 || sha256.len() != 64 {
+        return false;
+    }
+    type_.split('.').all(|word| !word.is_empty() && word.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+        && sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// RFC 0052's model-item resolve rule, over the embedder's draft-5 list. `None` means an
+/// ordinary sound asset; `Some` is the resolved document or the reason it cannot resolve.
+fn model_asset(
+    assets: &crate::bindings::oscairn_clap_assets,
+    library: &str,
+    path: &str,
+    sha256: &str,
+) -> Option<Result<String, String>> {
+    if !library.is_empty() {
+        return None;
+    }
+    let (type_, id) = path.split_once(':')?;
+    if !valid_model_reference(type_, id, sha256) {
+        return None;
+    }
+    let Some(items) = assets.items else {
+        return Some(Err(format!("{path} not installed or its hash does not match")));
+    };
+    let Ok(type_c) = CString::new(type_) else { return Some(Err("invalid asset reference".into())) };
+    let mut listed = vec![oscairn_item_t::default(); OSCAIRN_ITEMS_MAX as usize];
+    // SAFETY: the embedder's table and its buffer of `OSCAIRN_ITEMS_MAX` items.
+    let count = unsafe { items(assets.items_context, type_c.as_ptr(), 0, listed.as_mut_ptr(), OSCAIRN_ITEMS_MAX) }.min(OSCAIRN_ITEMS_MAX);
+    for step in 1..=2u32 {
+        for item in listed.iter().take(count as usize) {
+            let item_id = field(&item.id);
+            let item_hash = field(&item.sha256);
+            if (step == 1 && item_id.as_bytes() == id.as_bytes() && item_hash.as_bytes() == sha256.as_bytes())
+                || (step == 2 && item_hash.as_bytes() == sha256.as_bytes())
+            {
+                return Some(Ok(field(&item.path).to_string_lossy().into_owned()));
+            }
+        }
+    }
+    Some(Err(format!("{path} not installed or its hash does not match")))
+}
 /// assets::Store::resolve for the host's own callers (a Performance's assets checked before it loads): the file's path, or
 /// why it does not resolve. A reference too long for the plugin interface's fields does not resolve.
 pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, library: &str, path: &str, sha256: &str) -> Result<String, String> {
@@ -921,6 +966,9 @@ pub fn resolve_store_asset(assets: &crate::bindings::oscairn_clap_assets, librar
             return Err("invalid asset reference".into());
         }
         return Err(format!("{path}: asset reference too long"));
+    }
+    if let Some(result) = model_asset(assets, library, path, sha256) {
+        return result;
     }
     let Some(resolve) = assets.resolve else { return Err("this host has no sound asset store".into()) };
     let (mut out, mut message) = (vec![0 as c_char; 4096], vec![0 as c_char; 1024]);
@@ -951,6 +999,37 @@ unsafe extern "C" fn resolve_asset(
     if r.is_null() || path.is_null() || capacity == 0 {
         // SAFETY: as above.
         return unsafe { report(message, size, "invalid asset request") };
+    }
+    if let Some(assets) = s.assets.get() {
+        // SAFETY: `r` was checked above and remains alive for this call.
+        let (library, relative, hash) = unsafe {
+            (
+                field(&(*r).library).to_string_lossy().into_owned(),
+                field(&(*r).path).to_string_lossy().into_owned(),
+                field(&(*r).sha256).to_string_lossy().into_owned(),
+            )
+        };
+        if let Some(result) = model_asset(&assets, &library, &relative, &hash) {
+            return match result {
+                Ok(file) => {
+                    if file.len() + 1 > capacity as usize {
+                        // SAFETY: the plugin's message buffer.
+                        unsafe { report(message, size, "asset path too long") }
+                    } else {
+                        // SAFETY: `path` has `capacity` writable bytes, checked above; the file has no NUL.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(file.as_ptr(), path.cast::<u8>(), file.len());
+                            *path.add(file.len()) = 0;
+                        }
+                        true
+                    }
+                }
+                Err(why) => {
+                    // SAFETY: the plugin's message buffer.
+                    unsafe { report(message, size, &why) }
+                }
+            };
+        }
     }
     match s.assets.get() {
         // SAFETY: as above.
@@ -3256,6 +3335,30 @@ mod asset_reference_tests {
         true
     }
 
+    unsafe extern "C" fn no_items(
+        _context: *mut c_void,
+        _type: *const c_char,
+        _max_version: u32,
+        _items: *mut oscairn_item_t,
+        _capacity: u32,
+    ) -> u32 {
+        0
+    }
+
+    #[test]
+    fn ordinary_dotted_colon_path_falls_through() {
+        let assets = oscairn_clap_assets {
+            context: null_mut(),
+            resolve: Some(resolve),
+            library_root: None,
+            create: None,
+            resolve_sample: None,
+            items_context: null_mut(),
+            items: Some(no_items),
+        };
+        let result = resolve_store_asset(&assets, "", "samples/folder.name/file:part", &"0".repeat(64));
+        assert!(result.is_ok(), "{result:?}");
+    }
     #[test]
     fn nul_asset_reference_is_refused_before_store() {
         let assets = oscairn_clap_assets {

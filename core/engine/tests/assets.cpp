@@ -23,6 +23,7 @@ int main() { try {
     write(piano / "piano.sfz", "<region> sample=samples/C4.wav\n"); write(piano / "samples/C4.wav", "C4 audio"); write(temp.path / "outside.wav", "outside");
     fs::create_symlink(temp.path / "outside.wav", piano / "samples/escape.wav");
     assets::Store store(temp.path / "store");
+    store.items = [](const char*, uint32_t, oscairn_item_t*, uint32_t) -> uint32_t { return 0; };
     const auto id = store.registerFolder(piano);
     check(store.registerFolder(piano) == id, "re-registering a folder keeps its ID");
     auto libraries = store.libraries();
@@ -33,6 +34,10 @@ int main() { try {
 
     assets::Ref ref{id, "samples/C4.wav", ""};
     check(store.resolve(ref) == fs::canonical(piano / "samples/C4.wav") && ref.sha256 == assets::sha256(std::string_view("C4 audio")), "resolve fills in the content hash");
+    write(piano / "samples/folder.name/file:part", "colon");
+    store.registerFolder(piano);
+    auto colon = assets::Ref{"", "samples/folder.name/file:part", assets::sha256("colon")};
+    check(store.resolve(colon) == fs::canonical(piano / "samples/folder.name/file:part"), "an ordinary dotted-colon asset path still resolves");
     const auto saved = ref;
     check(failure(store, {id, "../outside.wav", ""}).find("invalid asset path") != std::string::npos, "paths cannot leave the library");
     check(failure(store, {id, "samples/escape.wav", ""}).find("outside library") != std::string::npos, "links cannot leave the library");
