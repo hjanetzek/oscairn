@@ -168,9 +168,13 @@ impl Session {
         check_item_dependencies(d)?;
         // shortcut: the whole document's model items, even for chosen parts; narrow to their nodes' if a partial import reports too much.
         let wanted = saved_item_dependencies(d)?;
+        self.performance.notices.clear(); // an import's notices replace the last load's, even with no model items
         if !wanted.is_empty() {
-            let lib = self.library()?;
-            self.performance.notices = item_load_notices(d, &lib.types, lib.all_items())?;
+            let notices = {
+                let lib = self.library()?;
+                item_load_notices(d, &lib.types, lib.all_items())?
+            };
+            self.performance.notices.extend(notices);
         }
         fields(field(d, "info")?, &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"])?;
 
