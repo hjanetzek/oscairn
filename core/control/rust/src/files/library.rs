@@ -117,6 +117,7 @@ pub struct InstalledLibrary {
     pub items: u32,
 }
 
+// Same ASCII ID rule as package4.cpp's plainId and packages_install.rs's plain_id.
 fn plain_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -126,7 +127,8 @@ fn plain_id(id: &str) -> bool {
 }
 
 // The bytes a package listed are the bytes installed under Types/. Hashing the actual manifests
-// also handles install_type's rename from an archive name to <type ID>.json.
+// also handles install_type's rename from an archive name to <type ID>.json. The 64 KiB read
+// limit is read_declared_type's manifest limit (item_types.rs).
 fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for owner in entries(&home.join("Types")) {
@@ -135,6 +137,7 @@ fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, Str
             if file.extension().is_none_or(|x| x != "json") || hidden(&file) {
                 continue;
             }
+            // 64 KiB is read_declared_type's manifest limit (item_types.rs).
             let Ok(bytes) = read_bounded(&file, 64 * 1024) else { continue };
             let Ok(t) = read_declared_type(types, &bytes, &owner_id) else { continue };
             if !types.iter().any(|known| known.id == t.id && known.owner == t.owner) {
