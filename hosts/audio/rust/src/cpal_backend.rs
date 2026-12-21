@@ -94,4 +94,13 @@ mod tests {
         raw.rate_count = 0;
         assert!(raw.into_caps().rates.is_empty());
     }
+
+    #[test]
+    fn huge_listing_is_bounded_without_panicking() {
+        let mut buffer = vec![b'x'; super::DEVICE_LIST_BUFFER_BYTES + 1];
+        buffer.push(b'\n');
+        let names = parse_device_list(&buffer, i32::MAX);
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].len(), super::DEVICE_LIST_BUFFER_BYTES);
+    }
 }
