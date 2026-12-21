@@ -121,8 +121,7 @@ impl Summary {
         for ((port, channel, event_type, number), stats) in &self.rows {
             let number = if *number < 0 { "-".to_string() } else { number.to_string() };
             let port = pad_bytes(port, 28);
-            let row =
-                display_buffer(format!("{} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}", port, channel, event_type, number, stats.count, stats.low, stats.high));
+            let row = display_buffer(format!("{} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}", port, channel, event_type, number, stats.count, stats.low, stats.high));
             out.push_str(&row);
             for (shown, value) in stats.values.iter().enumerate() {
                 // `midi_monitor.cpp:79` shows 24 sorted values, then ` ...`.
