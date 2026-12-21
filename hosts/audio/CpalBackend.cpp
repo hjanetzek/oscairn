@@ -73,21 +73,13 @@ namespace oscairn::host
             {
                 std::string buffer( 64 * 1024, '\0' );
                 const auto count = api_.list( input, buffer.data(), buffer.size() );
-                std::vector<std::string> names;
-                std::istringstream lines( buffer.c_str() );
-                for( std::string line; count > 0 && std::getline( lines, line ); ) if( !line.empty() ) names.push_back( line );
-                return names;
+                return parseDeviceList( buffer, count );
             }
             std::optional<AudioCaps> describe( const std::string& name, bool input ) override
             {
                 OscairnAudioCaps c{};
                 if( api_.describe( name.c_str(), input, &c ) != 0 ) return std::nullopt;
-                AudioCaps caps;
-                caps.channels = c.maxChannels;
-                for( uint32_t i = 0; i < c.rateCount && i < 16; ++i ) caps.rates.push_back( c.rates[i] );
-                // The common block sizes the device's range takes, and the ends it reports; one that cannot say takes the common ones.
-                caps.bufferSizes = commonBufferSizes( c.bufferMin, c.bufferMax );
-                return caps;
+                return audioCaps( c );
             }
             uint64_t generation() override { return api_.generation(); }
             std::vector<MidiPortInfo> midiPorts( bool input ) override
