@@ -85,8 +85,8 @@ if(OSCAIRN_STANDALONE OR OSCAIRN_ENGINE)
     add_subdirectory(audio)
     add_subdirectory(engine)
     # A MIDI monitor, to read what a controller sends (RFC 0024's controller profiles).
-    # The Rust CLI uses oscairn-audio-host directly and midir for device I/O; keep
-    # the target name and test; the imported runtime target resolves Cargo's output for install/test.
+    # The Rust CLI uses oscairn-audio-host directly and midir for device I/O.
+    # Keep the original executable target for file API/install/test consumers.
     set(midi_monitor_crate "${PROJECT_SOURCE_DIR}/tools/midi-monitor/rust")
     set(midi_monitor_dir "${CMAKE_BINARY_DIR}/midi-monitor-cargo")
     set(midi_monitor_options --release --locked)
@@ -116,18 +116,22 @@ if(OSCAIRN_STANDALONE OR OSCAIRN_ENGINE)
     else()
         set(midi_monitor_executable "${midi_monitor_dir}/release/oscairn-midi-monitor${CMAKE_EXECUTABLE_SUFFIX}")
     endif()
-    add_custom_target(oscairn_midi_monitor ALL
+    add_custom_target(oscairn_midi_monitor_rust ALL
         COMMAND ${CMAKE_COMMAND} -E env ${midi_monitor_env} ${SAMPLEPACK_CARGO} build ${midi_monitor_options}
             --bin oscairn-midi-monitor --target-dir "${midi_monitor_dir}"
         BYPRODUCTS "${midi_monitor_executable}"
         WORKING_DIRECTORY "${midi_monitor_crate}"
         COMMENT "cargo build oscairn-midi-monitor"
         VERBATIM COMMAND_EXPAND_LISTS)
-    add_executable(oscairn_midi_monitor_runtime IMPORTED GLOBAL)
-    set_target_properties(oscairn_midi_monitor_runtime PROPERTIES IMPORTED_LOCATION "${midi_monitor_executable}")
-    add_dependencies(oscairn_midi_monitor_runtime oscairn_midi_monitor)
-    install(IMPORTED_RUNTIME_ARTIFACTS oscairn_midi_monitor_runtime RUNTIME DESTINATION bin)
-    add_test(NAME midi-monitor COMMAND oscairn_midi_monitor_runtime --self-test)
+    add_executable(oscairn_midi_monitor IMPORTED GLOBAL)
+    set_target_properties(oscairn_midi_monitor PROPERTIES IMPORTED_LOCATION "${midi_monitor_executable}")
+    add_dependencies(oscairn_midi_monitor oscairn_midi_monitor_rust)
+    install(IMPORTED_RUNTIME_ARTIFACTS oscairn_midi_monitor RUNTIME DESTINATION bin)
+    add_test(NAME midi-monitor COMMAND oscairn_midi_monitor --self-test)
+    # Preserve the original executable target's file API during configure/generate.
+    file(GENERATE
+        OUTPUT "${CMAKE_BINARY_DIR}/midi-monitor-target-file.txt"
+        CONTENT "executable=$<TARGET_FILE:oscairn_midi_monitor>\ndirectory=$<TARGET_FILE_DIR:oscairn_midi_monitor>\n")
 endif()
 
 if(OSCAIRN_STANDALONE)
