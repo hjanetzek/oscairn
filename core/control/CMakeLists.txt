@@ -214,6 +214,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_load_sections.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/performance_sounds.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sounds_parts.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/control_edit_steps.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/import_whole.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/split_paths.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/bus_paths.txt"
