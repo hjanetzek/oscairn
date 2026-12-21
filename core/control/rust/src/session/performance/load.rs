@@ -149,6 +149,7 @@ pub(in crate::session) struct Prepared {
     key: MusicalKey,
     master: (f64, f64),
     pub(super) roles: BTreeMap<u32, String>,
+    pub(super) item_choices: BTreeMap<u32, Vec<super::super::item_choice::StoredChoice>>, // RFC 0052
     pub(super) sections: Sections,
     pub(super) notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
     stats: super::super::timing::Open, // engine.timing's open: its counts and the read's times
@@ -1226,7 +1227,7 @@ impl Session {
         for node in nodes {
             fields(
                 node,
-                &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+                &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound", "itemChoices"],
             )?;
             let key = text(node.member("key"))?;
             let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
@@ -1269,6 +1270,7 @@ impl Session {
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
         let (mut off_modes, mut roles, mut disabled) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        let mut item_choices = BTreeMap::new();
         let mut holders = BTreeSet::new();
         if take_playing {
             for node in nodes {
@@ -1494,6 +1496,10 @@ impl Session {
                                 return Err(bad("invalid node role"));
                             }
                             roles.insert(n, role.to_owned());
+                        }
+                        let choices = super::item_choices_of(node)?;
+                        if !choices.is_empty() {
+                            item_choices.insert(n, choices);
                         }
                         Ok(n)
                     })
@@ -1828,6 +1834,7 @@ impl Session {
             key,
             master,
             roles,
+            item_choices,
             stats: open,
             sections,
             notices,
@@ -2474,6 +2481,8 @@ impl Session {
         (self.master_level, self.master_pan) = p.master;
         self.key = p.key;
         self.roles = std::mem::take(&mut p.roles);
+        self.item_choices = std::mem::take(&mut p.item_choices);
+        (self.pickers, self.choice_states, self.modes) = Default::default();
         self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
         self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();

@@ -643,10 +643,12 @@ namespace oscairn
         impl_->call("performance.setInfo","{\"name\":"+quote(info.name)+",\"description\":"+quote(info.description)+",\"tags\":"+quoted(info.tags)+",\"color\":"+quote(info.color)+'}');
     }
     Control::LibraryResult RemoteControl::libraryQuery(const LibraryQuery& q) {
-        auto d=impl_->call("library.query","{\"text\":"+quote(q.text)+",\"tags\":"+quoted(q.tags)+",\"favorites\":"+(q.favorites?"true":"false")+",\"recent\":"+(q.recent?"true":"false")+",\"limit\":"+std::to_string(q.limit)+(q.kind.empty()?std::string():",\"kind\":"+quote(q.kind))+(q.source.empty()?std::string():",\"source\":"+quote(q.source))+(q.id.empty()?std::string():",\"id\":"+quote(q.id))+(q.types.empty()?std::string():",\"type\":"+quoted(q.types))+'}');
+        auto d=impl_->call("library.query","{\"text\":"+quote(q.text)+",\"tags\":"+quoted(q.tags)+",\"favorites\":"+(q.favorites?"true":"false")+",\"recent\":"+(q.recent?"true":"false")+",\"limit\":"+std::to_string(q.limit)+(q.kind.empty()?std::string():",\"kind\":"+quote(q.kind))+(q.source.empty()?std::string():",\"source\":"+quote(q.source))+(q.id.empty()?std::string():",\"id\":"+quote(q.id))+(q.types.empty()?std::string():",\"type\":"+quoted(q.types))
+                            +(q.maxVersion?",\"maxVersion\":"+std::to_string(q.maxVersion):std::string())+(q.fits?",\"fits\":{\"field\":"+quote(q.fits->first)+",\"value\":"+std::to_string(q.fits->second)+'}':std::string())+'}');
         auto r=field(d.get(),"result");LibraryResult result;
         for(auto i:array(field(r,"items"))){result.items.push_back({string(field(i,"id")),string(field(i,"kind")),string(field(i,"name")),string(field(i,"description")),string(field(i,"path")),strings(field(i,"tags")),boolean(field(i,"favorite")),static_cast<uint32_t>(integer(field(i,"recent"))),string(field(i,"color")),string(field(i,"revision")),string(field(i,"hash")),string(field(i,"library")),{},detail::member(i,"unfit")?string(detail::member(i,"unfit")):std::string(),
                                          detail::member(i,"readOnly") && boolean(detail::member(i,"readOnly")),detail::member(i,"inPlace") && boolean(detail::member(i,"inPlace")),detail::member(i,"missing") && boolean(detail::member(i,"missing"))});
+            if(V v=detail::member(i,"version"))result.items.back().version=uint32_t(integer(v));
             if(V f=detail::member(i,"fields");f && f->type==json_type_object) // RFC 0023 step 4
                 for(auto* m=static_cast<const json_object_s*>(f->payload)->start;m;m=m->next)result.items.back().fields.emplace_back(std::string(m->name->string,m->name->string_size),string(m->value));}
         for(auto t:array(field(r,"tags")))result.tags.emplace_back(string(field(t,"tag")),static_cast<uint32_t>(integer(field(t,"count"))));
@@ -1037,6 +1039,19 @@ namespace oscairn
         }
         return out;
     }
+    std::vector<Control::ItemChoice> RemoteControl::chosenItems(NodeId node)
+    {
+        auto doc=impl_->call("assets.chosen","{\"node\":"+std::to_string(node)+'}');std::vector<ItemChoice> out;
+        for(auto v:array(field(field(doc.get(),"result"),"choices")))
+        {
+            ItemChoice c{string(field(v,"picker")),string(field(v,"type")),string(field(v,"id")),string(field(v,"sha256")),string(field(v,"name")),boolean(field(v,"builtIn")),string(field(v,"state"))};
+            if(V f=detail::member(v,"filterValue"))c.filterValue=int64_t(number(f)); // a plain value may be negative
+            out.push_back(std::move(c));
+        }
+        return out;
+    }
+    void RemoteControl::chooseItem(NodeId node,const std::string& picker,const std::string& id,const std::string& sha256)
+    {impl_->call("assets.choose","{\"node\":"+std::to_string(node)+",\"picker\":"+quote(picker)+",\"id\":"+quote(id)+",\"sha256\":"+quote(sha256)+'}',60000);}
     std::vector<Control::AssetLibrary> RemoteControl::assetLibraries() const
     {
         auto doc=impl_->call("assets.libraries");std::vector<AssetLibrary> result;

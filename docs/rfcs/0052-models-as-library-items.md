@@ -74,7 +74,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       block on, nothing is allocated in `process()`
       (`core/clap-host/tests/AllocationGuard.h`), a refusal changes nothing and returns its message, and NULL gives the
       built-in. Docs: `docs/plugin-porting.md`.
-- [ ] 10. **`assets.chosen`, `assets.choose`, `itemChoices` and `library.query`'s `maxVersion` and
+- [x] 10. **`assets.chosen`, `assets.choose`, `itemChoices` and `library.query`'s `maxVersion` and
       `fits`** (judgment: the mode rule's threads and the file format). Both layers, the choice an edit with
       its undo and redo ([below](#both-control-layers)), `itemChoices` in Performance version 14 and Sound
       version 9 with slice 3, in a transcript `core/control/tests/transcripts/item-picker.txt`: the

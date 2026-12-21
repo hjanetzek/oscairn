@@ -1250,7 +1250,7 @@ fn fresh_id() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let seed = format!("{}-{nanos}-{seq}", std::process::id());
-    oscairn_package::sha256(seed.as_bytes()).get(..32).unwrap_or(&seed).to_owned()
+    oscairn_package::sha256(seed.as_bytes()).get(..16).unwrap_or(&seed).to_owned() // 16 hex digits, as library.cpp's randomId
 }
 
 fn as_listed(item: &Item, folder: &Path, files: &BTreeMap<String, String>) -> bool {

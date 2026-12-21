@@ -1871,6 +1871,7 @@ mod controls;
 mod panel;
 mod layout;
 mod plugin_layout;
+mod item_picker;
 mod drawbars;
 mod plugin_pages;
 mod widgets;
