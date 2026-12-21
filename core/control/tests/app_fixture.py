@@ -37,7 +37,8 @@ with tempfile.TemporaryDirectory(prefix="app-fixture-", dir=out.parent) as tempo
                 "builds": {platform: "bin/gig"},
                 "permissions": ["library"],
             }
-            (folder / "app.json").write_text(json.dumps(manifest))
+            # Padded to the longest platform name, so the host's installed size is the same on every host.
+            (folder / "app.json").write_text(json.dumps(manifest) + " " * (len(max(platforms, key=len)) - len(platform)))
             program = folder / "bin" / "gig"
             program.write_bytes(b"#!/bin/sh\nexit 0\n")
             program.chmod(0o755)
