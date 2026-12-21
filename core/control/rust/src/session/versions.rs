@@ -342,10 +342,35 @@ fn open_host(t: &Target, build: &Path) -> Result<oscairn_engine_core::graph::Hos
 }
 
 fn whole(v: Option<&Value>) -> u32 {
-    match v {
-        Some(Value::Number(n)) => n.parse().unwrap_or(0),
-        _ => 0,
+    let Some(Value::Number(number)) = v else { return 0; };
+    // Match versions.cpp:64: strtoul's base-10 prefix, then the uint32_t cast.
+    let bytes = number.as_bytes();
+    let (at, negative) = match bytes.first() {
+        Some(b'-') => (1, true),
+        Some(b'+') => (1, false),
+        _ => (0, false),
+    };
+    let mut value = 0u64;
+    let mut digits = false;
+    let mut overflow = false;
+    for &byte in bytes.iter().skip(at) {
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        digits = true;
+        let Some(next) = value.checked_mul(10).and_then(|n| n.checked_add(u64::from(byte - b'0'))) else {
+            overflow = true;
+            break;
+        };
+        value = next;
     }
+    if !digits {
+        return 0;
+    }
+    if overflow {
+        return u32::MAX;
+    }
+    if negative { value.wrapping_neg() as u32 } else { value as u32 }
 }
 
 fn same_ports(list: Option<&Value>, ports: Vec<(u32, u32, u32)>) -> bool {
@@ -1432,6 +1457,20 @@ mod tests {
             thread: Mutex::new(None),
         });
         session.versions.work = Some(work);
+    }
+
+    #[test]
+    fn whole_matches_the_cpp_strtoul_prefix() {
+        let number = |text: &str| whole(Some(&Value::Number(text.to_owned())));
+        assert_eq!(number("0"), 0);
+        assert_eq!(number("1"), 1);
+        assert_eq!(number("4294967295"), u32::MAX);
+        assert_eq!(number("4294967296"), 0);
+        assert_eq!(number("4294967301"), 5);
+        assert_eq!(number("1.5"), 1);
+        assert_eq!(number("-1"), u32::MAX);
+        assert_eq!(number("18446744073709551616"), u32::MAX);
+        assert_eq!(whole(None), 0);
     }
 
     #[test]
