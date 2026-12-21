@@ -513,6 +513,52 @@ uint64_t Session::listRepository(const std::string& source){
     return packageJobs_;
 }
 
+std::vector<Control::FoundItem> Session::findItem(const std::string& type,const std::string& sha256,const std::string& id){
+    const auto clean=[](const std::string& s,size_t max){return !s.empty() && s.size()<=max && std::none_of(s.begin(),s.end(),[](unsigned char c){return c<0x20 || c==0x7f;});};
+    const auto hex=[](char c){return (c>='0'&&c<='9') || (c>='a'&&c<='f');};
+    if(!clean(type,128) || sha256.size()!=64 || !std::all_of(sha256.begin(),sha256.end(),hex) || (!id.empty() && (id.size()>64 || !repository::plainId(id))))
+        throw std::invalid_argument("packages.findItem takes a type, a SHA-256 and an optional plain item ID");
+    std::vector<std::string> trusted,revoked;keys(trustedKeys(),trusted,revoked);
+    const auto known=repositories(),ships=shipped();
+    std::vector<Control::FoundItem> out;
+    for(const auto& r:known){
+        if(!r.enabled)continue;
+        auto from=sourceFor(r.address,nullptr);
+        const auto expected=recordedKeys(known,ships,r.address,preinstallFolder_);
+        std::string rootKey,name;
+        const auto index=repository::open(*from,trusted,revoked,rootKey,name,kept(),expected);
+        see(index.rootKey,index.repository,index.serial,trusted);
+        keepRevocations(index);
+        for(const auto& p:index.packages)for(const auto& v:p.versions){
+            if(!v.yanked.empty() || (!v.channel.empty() && v.channel!="stable"))continue; // stable, non-yanked catalog releases
+            for(const auto& q:v.parts){
+                if(q.kind!="library")continue;
+                for(const auto& item:q.typed){
+                    if(item.type!=type)continue;
+                    const bool exact=item.sha256==sha256;
+                    if(!exact && (id.empty() || item.id!=id))continue;
+                    out.push_back({r.address,p.id,v.version,q.id,item.id,item.sha256,exact});
+                }
+            }
+        }
+    }
+    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){
+        if(a.exact!=b.exact)return a.exact>b.exact; // RFC 0052: hash matches, then same-ID inexact matches
+        if(a.release!=b.release){
+            if(repository::older(a.release,b.release))return false;
+            if(repository::older(b.release,a.release))return true;
+        }
+        if(a.repository!=b.repository)return a.repository<b.repository;
+        if(a.package!=b.package)return a.package<b.package;
+        if(a.release!=b.release)return a.release<b.release;
+        if(a.part!=b.part)return a.part<b.part;
+        if(a.id!=b.id)return a.id<b.id;
+        return a.sha256<b.sha256;
+    });
+    if(out.size()>16)out.resize(16); // RFC 0052's result cap
+    return out;
+}
+
 uint64_t Session::installFromRepository(const std::string& source,const std::string& id,const std::string& version,bool acceptUnsignedCode,bool replace,const std::optional<std::vector<std::string>>& optional){
     if(packageWork_ && packageJob(packageWork_->id).state=="running")throw std::logic_error("a package job is running; wait for it to finish");
     if(id.empty())throw std::invalid_argument("which package?");

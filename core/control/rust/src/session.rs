@@ -73,7 +73,8 @@ pub use controller_input::{
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
 pub use packages_install::{
-    AppConsent, CodeRefused, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
+    AppConsent, CodeRefused, FindItemError, FoundItem, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion,
+    RepositoryPackage,
 };
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};

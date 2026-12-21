@@ -6,7 +6,7 @@ use super::packages_read::{parts_json, withdrawn_json};
 use super::packages_uninstall::signer_json;
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
-use crate::session::{AppConsent, InstallError, ItemDependency, ModelsFor, PackageJobError, Session, Signer};
+use crate::session::{AppConsent, FindItemError, InstallError, ItemDependency, ModelsFor, PackageJobError, Session, Signer};
 use std::collections::BTreeMap;
 
 fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
@@ -130,6 +130,36 @@ pub(super) fn packages_list(session: &mut Session, p: &Value) -> Result<String> 
     let result = session.list_repository(source);
     session.confirm_apps(BTreeMap::new());
     map_job_result(result)
+}
+
+pub(super) fn packages_find_item(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["type", "sha256", "id"])?;
+    let item_type = string(p.member("type"))?;
+    let sha256 = string(p.member("sha256"))?;
+    let id = match p.member("id") {
+        Some(v) => string(Some(v))?,
+        None => "",
+    };
+    let matches = session.find_item(item_type, sha256, id).map_err(|e| match e {
+        FindItemError::Invalid(message) => invalid(&message),
+        FindItemError::Failed(message) => Failure::new(-32005, message),
+    })?;
+    let out: Vec<String> = matches
+        .iter()
+        .map(|x| {
+            format!(
+                r#"{{"repository":{},"package":{},"release":{},"part":{},"id":{},"sha256":{},"exact":{}}}"#,
+                quote(&x.repository),
+                quote(&x.package),
+                quote(&x.release),
+                quote(&x.part),
+                quote(&x.id),
+                quote(&x.sha256),
+                x.exact
+            )
+        })
+        .collect();
+    Ok(format!("{{\"matches\":{}}}", join(&out)))
 }
 
 pub(super) fn packages_install(session: &mut Session, p: &Value) -> Result<String> {
