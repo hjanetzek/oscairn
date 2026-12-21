@@ -254,6 +254,11 @@ set(control_items_fixtures
 file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
 list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
 list(APPEND control_replay_transcripts ${control_posix_transcripts})
+# Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
+# (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
+# Define it before control_rust_env expands ${package_sign} for the Rust version-move test.
+set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
+
 if(NOT CMAKE_CROSSCOMPILING)
     # Compiled with the build, as the package reader's tests are, so ctest only runs them, offline.
     set(control_cargo_dir "${CMAKE_BINARY_DIR}/control-cargo")
@@ -278,11 +283,6 @@ if(NOT CMAKE_CROSSCOMPILING)
         BYPRODUCTS "${oscairn_replay_rust}" ${control_lib} WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust"
         COMMENT "cargo build the Rust control layer and its tests" VERBATIM)
     # A fixture plugin for tests/held_removed.rs; not under ThreadSanitizer, where the Rust cannot load it (above).
-    # Package format 4 (RFC 0050): the Rust oscairn-sign (core/package/rust), beside the C++ one until the cutover
-    # (#541), built by cargo as the package tests are (core/CMakeLists.txt); the tests that make packages use it.
-    # Define it before control_rust_env expands ${package_sign} for the Rust version-move test.
-    set(package_sign "${CMAKE_BINARY_DIR}/package-cargo/release/oscairn-sign${CMAKE_EXECUTABLE_SUFFIX}")
-
     set(control_rust_env "")
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         set(control_rust_env ${CMAKE_COMMAND} -E env OSCAIRN_TEST_PLUGIN=$<TARGET_FILE:oscairn_basic_synth> OSCAIRN_TEST_EFFECT=$<TARGET_FILE:oscairn_delay>)
