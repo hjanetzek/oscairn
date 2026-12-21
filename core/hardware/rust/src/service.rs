@@ -7,7 +7,7 @@
 use crate::capabilities::{Accelerator, Capabilities, Evidence};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 pub const OSCAIRN_HARDWARE_OK: i32 = 0;
 pub const OSCAIRN_HARDWARE_PENDING: i32 = 1;
@@ -866,28 +866,28 @@ pub fn g17(x: f64) -> String {
     out
 }
 
+static CPU: LazyLock<Service> = LazyLock::new(|| Service::new(Capabilities::default(), Vec::new(), 0));
 static CURRENT: AtomicPtr<Service> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The process's service: CPU-only (no accelerators) until set.
 pub fn current() -> &'static Service {
-    static CPU: OnceLock<Service> = OnceLock::new();
     let s = CURRENT.load(Ordering::SeqCst);
     if s.is_null() {
-        CPU.get_or_init(|| Service::new(Capabilities::default(), Vec::new(), 0))
+        &CPU
     } else {
-        // SAFETY: `set_current` stores a pointer whose pointee the caller keeps alive until it is
-        // cleared (the same contract as the C++ `current()`/`setCurrent(Service*)`).
+        // SAFETY: every non-null pointer comes from a `&'static Service` passed to `set_current`.
         unsafe { &*s }
     }
 }
 
-/// Set the process's service, as `setCurrent(Service*)` does. The host offering it to plugins is
-/// the caller's; this crate has no host dependency. A null pointer restores the CPU-only service.
-///
-/// # Safety
-/// If `service` is non-null, it must point to a valid `Service` that remains alive and pinned for
-/// as long as any thread may hold the `&'static Service` returned by [`current`] (i.e. until after
-/// clearing with `set_current(std::ptr::null())` and ensuring no reference remains in use).
-pub unsafe fn set_current(service: *const Service) {
-    CURRENT.store(service as *mut Service, Ordering::SeqCst);
+/// Set the process's service for Rust callers. The reference is static, so replacing or clearing the
+/// process-wide pointer cannot invalidate a service another thread is using. The host offering the
+/// service to plugins remains the caller's; this crate has no host dependency.
+pub fn set_current(service: &'static Service) {
+    CURRENT.store(service as *const Service as *mut Service, Ordering::SeqCst);
+}
+
+/// Restore the CPU-only service.
+pub fn clear_current() {
+    CURRENT.store(std::ptr::null_mut(), Ordering::SeqCst);
 }

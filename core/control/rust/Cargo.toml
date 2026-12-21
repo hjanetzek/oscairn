@@ -16,6 +16,8 @@ oscairn-engine-core = { path = "../../engine/rust", features = ["package"] }
 oscairn-clap-host = { path = "../../clap-host/rust" }
 clap-sys = { path = "../../clap-host/rust/vendor/clap-sys-0.5.0" }
 oscairn-clap-sys = { path = "../../clap-host/rust/vendor/oscairn-clap-sys" } # oscairn.assets draft 5's item (session/library.rs)
+# The hardware service and its process-wide current service, called directly by hardware.capabilities.
+oscairn-hardware-timeline = { path = "../../hardware/rust" }
 # DeviceRule's regex match (parts.cpp's std::regex, ECMAScript): bytes and ASCII case, no Unicode tables (session/parts.rs).
 regex = { version = "1", default-features = false, features = ["std"] }
 # JSON as the C++ reads it (src/json.rs moved there) and the layout reader, shared with the UI workspace.
