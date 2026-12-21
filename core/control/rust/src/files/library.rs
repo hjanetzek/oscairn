@@ -149,7 +149,8 @@ fn dotted_part<'a>(id: &'a str, owner: &str) -> Option<&'a str> {
 // excludes duplicate files and links, and still matches an archive's original filename in files.
 fn type_manifest_hashes(home: &Path, types: &[ItemType]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for t in types.iter().filter(|t| !t.owner.is_empty() && plain_id(&t.owner) && plain_id(&t.id)) {
+    // A registered type's ID already passed item_types' rules (up to 128 bytes), not the 64-byte package ID rule.
+    for t in types.iter().filter(|t| !t.owner.is_empty() && plain_id(&t.owner)) {
         let file = home.join("Types").join(&t.owner).join(format!("{}.json", t.id));
         let Ok(bytes) = read_regular_bounded(&file, 64 * 1024) else { continue };
         let Ok(parsed) = read_declared_type(types, &bytes, &t.owner) else { continue };
@@ -259,14 +260,34 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(folder).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default()
 }
 
-// Package input is never followed through a link or special file. The caller supplies the existing
-// format's limit (64 KiB for type manifests, MAX_MANIFEST for library.json).
+// A directory itself, not a link to one: package folders are never followed out of the data folder.
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+// Package input is never followed through a link or special file, and never read past the caller's
+// format limit (64 KiB for type manifests, MAX_MANIFEST for library.json), even if it grows mid-read.
 fn read_regular_bounded(file: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::symlink_metadata(file).map_err(|_| format!("cannot read {}", file.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("cannot read {}", file.display()));
+    let cannot = || format!("cannot read {}", file.display());
+    if !std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) {
+        return Err(cannot());
     }
-    read_bounded(file, limit)
+    let opened = std::fs::File::open(file).map_err(|_| cannot())?;
+    if !opened.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(cannot());
+    }
+    read_at_most(opened, limit).map_err(|large| if large { format!("{} is too large", file.display()) } else { cannot() })
+}
+
+// Err(true): more than limit bytes; Err(false): a read error.
+fn read_at_most(reader: impl std::io::Read, limit: u64) -> Result<Vec<u8>, bool> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| false)?;
+    if u64::try_from(bytes.len()).map_or(true, |n| n > limit) {
+        return Err(true);
+    }
+    Ok(bytes)
 }
 
 fn parse(text: &[u8]) -> Option<Value> {
@@ -810,8 +831,9 @@ impl Library {
         l.read_user();
         let _ = std::fs::remove_file(l.cache.join("index.json")); // the index before step 5's
         // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
-        for owner in entries(&l.home.join("Types")) {
-            if !std::fs::symlink_metadata(&owner).is_ok_and(|m| m.is_dir()) {
+        let types_root = l.home.join("Types");
+        for owner in if real_dir(&types_root) { entries(&types_root) } else { Vec::new() } {
+            if !real_dir(&owner) {
                 continue;
             }
             for file in entries(&owner) {
@@ -977,7 +999,7 @@ impl Library {
         let mut listed: Vec<(PathBuf, String, String, Vec<DormantEntry>)> = Vec::new(); // folder, its ID, its name, dormant items
         if is_dir(&self.libraries) {
             for entry in entries(&self.libraries) {
-                if !is_dir(&entry) || hidden(&entry) {
+                if !real_dir(&entry) || hidden(&entry) {
                     continue;
                 }
                 let Ok(doc) = read_regular_bounded(&entry.join("library.json"), MAX_MANIFEST) else { continue };
@@ -1535,5 +1557,17 @@ mod tests {
     fn an_extractor_that_fails_costs_the_file_its_fields_and_identity_only() {
         let item = listed_by("fails", "#!/bin/sh\necho oops >&2\nexit 1\n").expect("listed");
         assert_eq!((item.id, item.fields.len()), (sha256(item.path.as_bytes()), 0));
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::read_at_most;
+
+    #[test]
+    fn a_read_past_the_limit_is_refused() {
+        // A file that grew after its size was checked: the read itself stops past the limit.
+        assert_eq!(read_at_most(&b"12345"[..], 5), Ok(b"12345".to_vec()));
+        assert_eq!(read_at_most(&b"123456"[..], 5), Err(true));
     }
 }

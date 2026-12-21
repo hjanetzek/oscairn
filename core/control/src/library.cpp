@@ -150,7 +150,8 @@ namespace oscairn
             TypeHashes out;
             for(const auto& t : types)
             {
-                if(t.owner.empty() || !plainId(t.owner) || !plainId(t.id)) continue;
+                // A registered type's ID already passed the item type rules (up to 128 bytes), not the 64-byte package ID rule.
+                if(t.owner.empty() || !plainId(t.owner)) continue;
                 const auto file = home / "Types" / t.owner / (t.id + ".json");
                 try
                 {
@@ -186,7 +187,6 @@ namespace oscairn
                 out[id].insert(type->id);
             }
         }
-
 
         std::vector<std::string> strings(V v)
         {
@@ -823,7 +823,10 @@ namespace oscairn
         readUser();
         fs::remove(cache_ / "index.json", error); // the index before step 5's
         // The item types packages installed here (RFC 0023 step 3), Types/<package ID>/<type ID>.json.
-        for(const auto& owner : fs::directory_iterator(home / "Types", error))
+        // Package folders are never followed through a link, the Types folder included.
+        std::error_code typesError;
+        const bool typesReal = fs::is_directory(fs::symlink_status(home / "Types", typesError)) && !typesError;
+        if(typesReal) for(const auto& owner : fs::directory_iterator(home / "Types", error))
         {
             std::error_code ownerError;
             if(ownerError || !fs::is_directory(fs::symlink_status(owner.path(), ownerError)) || ownerError) continue;
@@ -922,7 +925,8 @@ namespace oscairn
         if(fs::is_directory(libraries_, error))
             for(const auto& entry : fs::directory_iterator(libraries_, error))
             {
-                if(!entry.is_directory() || entry.path().filename().string().starts_with(".")) continue;
+                std::error_code entryError;
+                if(!fs::is_directory(entry.symlink_status(entryError)) || entryError || entry.path().filename().string().starts_with(".")) continue;
                 try
                 {
                     const auto doc = parse(slurpRegular(entry.path() / "library.json", maxManifestBytes));
