@@ -2,19 +2,42 @@
 //! The engine shell's pure audio, MIDI and FIFO utilities, ported from `hosts/audio/` in #23 stage 7:
 //!
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
-//! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and the `AudioConfiguration` channel rules it uses;
+//! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and `AudioConfiguration.h`'s complete options;
+//! - `control_loop`: `ControlLoop.h`'s wake-and-tick main-thread loop;
+//! - `controller_ports`: `ControllerPorts.{h,cpp}`'s profiles, choices and MIDI ports;
+//! - `control_surface`: pure Mackie Control mapping and feedback;
+//! - `controller_surfaces`: `ControllerSurfaces.{h,cpp}`'s session and MIDI queue;
+//! - `cpal_backend`: `CpalBackend.cpp`'s pure listing and capability conversion;
+//! - `device_selection`: `DeviceSelection.h`'s device and channel selection rules;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
+//! - `midi_monitor`: the C++ monitor's event display and allocating summary table;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
-//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation.
+//! - `null_backend`: `NullBackend.h`'s deterministic audio and MIDI test devices;
+//! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
+//! - `preinstalled_folder`: `PreinstalledFolder.h`'s release package folder.
 //!
-//! The audio, MIDI and FIFO paths allocate nothing, take no locks and do not panic on hostile input. The C++
-//! headers stay in the engine and are the reference: `tests/` runs the same inputs through both and compares
-//! every output.
+//! `AudioSink::process` and `StreamData::render` allocate nothing and take no locks; ownership
+//! handoff is outside the paced callback loop. The audio, MIDI and FIFO paths do not panic on hostile input.
+//! `midi_monitor` is presentation/summary logic: its formatting and table allocate, and its CLI mutex is on MIDI input threads.
+//! The controller registry and surface queue synchronize their input and control threads; no test opens a
+//! device. The C++ headers stay in the engine and are the reference: `tests/` runs the same inputs through
+//! both and compares every output.
 
 pub mod buffer_sizes;
 pub mod channel_map;
+pub mod control_loop;
+pub mod control_surface;
+pub mod controller_ports;
+pub mod controller_surfaces;
+pub mod cpal_backend;
+pub mod device_selection;
 pub mod fifo;
+mod json;
 pub mod midi_block;
+pub mod midi_monitor;
 pub mod midi_stream;
+pub mod null_backend;
+pub mod preinstalled_folder;
+pub mod profile;
 pub mod raw_midi;

@@ -36,7 +36,7 @@ endif()
 # The core's JSON parser, for the profile and app manifest readers (Json.h).
 target_include_directories(oscairn_audio_host SYSTEM PUBLIC ${PROJECT_SOURCE_DIR}/core/control/third_party)
 target_compile_definitions(oscairn_audio_host PRIVATE OSCAIRN_AUDIO_BUFFER_FRAMES=${OSCAIRN_AUDIO_BUFFER_FRAMES} OSCAIRN_AUDIO_DEVICE_LIB_PATH="${OSCAIRN_AUDIO_DEVICE_LIBRARY}")
-target_include_directories(oscairn_audio_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../audio-device/include)
+target_include_directories(oscairn_audio_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../audio-device/include) # CpalBackend.h includes its C table
 add_dependencies(oscairn_audio_host oscairn_audio_device)
 target_link_libraries(oscairn_audio_host PUBLIC oscairn_control oscairn_hardware PRIVATE oscairn_standalone_profiles ${CMAKE_DL_LIBS})
 target_compile_options(oscairn_audio_host PRIVATE "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4,-Wall;-Wextra>")

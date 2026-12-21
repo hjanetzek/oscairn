@@ -512,10 +512,10 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
             }
             Ok(r#"{"accepted":true}"#.to_owned())
         }
-        // shortcut: only tests set a hardware service (hardware::setCurrent), so this is the CPU-only one's answer; port core/hardware when a product sets one.
+        // The Rust hardware service is a direct Rust dependency; no C++ hardware face is needed here.
         "hardware.capabilities" => {
             fields(p, &[])?;
-            Ok(r#"{"accelerators":[],"clocks":[],"cpuFallback":{"micros":0,"reserved":0},"failures":[]}"#.to_owned())
+            Ok(oscairn_hardware_timeline::service::current().json())
         }
         "audio.devices" | "audio.set" => {
             let mut setting = crate::session::AudioSetting::default();

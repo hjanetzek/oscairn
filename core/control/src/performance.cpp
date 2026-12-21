@@ -4877,10 +4877,10 @@ std::string Session::saveSetlist(const Setlist& given) {
     return s.info.id;
 }
 std::vector<Control::LibraryType> Session::libraryTypes() {
-    const auto installed=library().installed();
+    const auto& lib=library();
     std::vector<LibraryType> out;
     for(const auto& t:itemTypes())
-        out.push_back({t.id,t.kind(),t.name,t.plural,t.storage,t.owner,!t.owner.empty() && std::none_of(installed.begin(),installed.end(),[&](const auto& l){return l.id==t.owner;})});
+        out.push_back({t.id,t.kind(),t.name,t.plural,t.storage,t.owner,!t.owner.empty() && !lib.installedOwns(t)});
     return out;
 }
 
