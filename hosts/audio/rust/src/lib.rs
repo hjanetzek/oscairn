@@ -2,7 +2,7 @@
 //! The engine shell's pure audio, MIDI and FIFO utilities, ported from `hosts/audio/` in #23 stage 7:
 //!
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
-//! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and the `AudioConfiguration` channel rules it uses;
+//! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and `AudioConfiguration.h`'s complete options;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
