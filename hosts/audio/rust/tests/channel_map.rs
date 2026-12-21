@@ -325,20 +325,20 @@ fn required_and_configuration_validation_match_the_cpp() {
     }
     let configs: Vec<(AudioConfiguration, u32)> = vec![
         (AudioConfiguration::default(), 37),
-        (AudioConfiguration { inputs: vec![4, 1], outputs: vec![5, 2], explicit_outputs: true, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![], explicit_outputs: false, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![1, 1], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![1, 1], explicit_outputs: true, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![256], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![256], explicit_outputs: true, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![2, 1], explicit_outputs: false, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: true, device_channels: 0 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![15, 16], explicit_outputs: true, device_channels: 16 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16 }, 128),
-        (AudioConfiguration { inputs: vec![0], outputs: vec![0, 1], explicit_outputs: false, device_channels: 1 }, 37),
-        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }, 0),
-        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }, 1),
-        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 }, 512),
+        (AudioConfiguration { inputs: vec![4, 1], outputs: vec![5, 2], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![1, 1], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![1, 1], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![256], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![256], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![2, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![15, 16], explicit_outputs: true, device_channels: 16, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16, ..AudioConfiguration::default() }, 128),
+        (AudioConfiguration { inputs: vec![0], outputs: vec![0, 1], explicit_outputs: false, device_channels: 1, ..AudioConfiguration::default() }, 37),
+        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 0),
+        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 1),
+        (AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() }, 512),
     ];
     for (config, max_frames) in &configs {
         s.config(config, *max_frames);
@@ -349,7 +349,8 @@ fn required_and_configuration_validation_match_the_cpp() {
 #[test]
 fn process_matches_the_cpp_on_reference_boundaries_and_hostile_inputs() {
     let mut s = Script::new();
-    let stereo_map = AudioConfiguration { inputs: vec![4, 1], outputs: vec![5, 2], explicit_outputs: true, device_channels: 0 };
+    let stereo_map =
+        AudioConfiguration { inputs: vec![4, 1], outputs: vec![5, 2], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() };
     s.config(&stereo_map, 37);
     // hosts/audio/channel_map_test.cpp's mapped rendering: six device channels, 100 frames in 37-frame blocks.
     s.call(&Call { in_array: true, in_present: present_all(6), out_array: true, out_present: present_all(6), frames: 100, mode: 0 });
@@ -385,24 +386,25 @@ fn process_matches_the_cpp_on_reference_boundaries_and_hostile_inputs() {
     s.config(&default, 37);
     s.call(&Call { in_array: true, in_present: vec![], out_array: true, out_present: present_all(1), frames: 100, mode: 2 });
     s.call(&Call { in_array: true, in_present: vec![], out_array: true, out_present: present_all(2), frames: 100, mode: 2 });
-    let explicit_stereo = AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: true, device_channels: 0 };
+    let explicit_stereo =
+        AudioConfiguration { inputs: vec![], outputs: vec![0, 1], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() };
     s.config(&explicit_stereo, 37);
     s.call(&Call { in_array: true, in_present: vec![], out_array: true, out_present: present_all(1), frames: 100, mode: 2 });
 
     // A profile's 16-channel device (RFC 0024): main left and right on the mapped slots, other slots silent.
     for slots in [vec![0u32, 1], vec![7, 6]] {
-        let tdm = AudioConfiguration { inputs: vec![], outputs: slots, explicit_outputs: true, device_channels: 16 };
+        let tdm = AudioConfiguration { inputs: vec![], outputs: slots, explicit_outputs: true, device_channels: 16, ..AudioConfiguration::default() };
         s.config(&tdm, 128);
         s.call(&Call { in_array: true, in_present: vec![], out_array: true, out_present: present_all(16), frames: 128, mode: 2 });
     }
 
     // Boundaries: ni/no = 256, one mapped input at channel 255, one mapped output at channel 255.
-    let max_in = AudioConfiguration { inputs: vec![255], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0 };
+    let max_in = AudioConfiguration { inputs: vec![255], outputs: vec![0, 1], explicit_outputs: false, device_channels: 0, ..AudioConfiguration::default() };
     s.config(&max_in, 64);
     let mut in_present = vec![false; 256];
     in_present[255] = true;
     s.call(&Call { in_array: true, in_present, out_array: true, out_present: present_all(2), frames: 2, mode: 0 });
-    let max_out = AudioConfiguration { inputs: vec![], outputs: vec![0, 255], explicit_outputs: true, device_channels: 0 };
+    let max_out = AudioConfiguration { inputs: vec![], outputs: vec![0, 255], explicit_outputs: true, device_channels: 0, ..AudioConfiguration::default() };
     s.config(&max_out, 64);
     let mut out_present = vec![false; 256];
     out_present[0] = true;
@@ -463,7 +465,7 @@ fn process_matches_the_cpp_on_randomized_cases() {
             }
         }
         let explicit = next(2) == 0;
-        let config = AudioConfiguration { inputs, outputs, explicit_outputs: explicit, device_channels: 0 };
+        let config = AudioConfiguration { inputs, outputs, explicit_outputs: explicit, device_channels: 0, ..AudioConfiguration::default() };
         let max_frames = 1 + next(64);
         s.config(&config, max_frames);
         for _ in 0..(1 + next(2)) {
