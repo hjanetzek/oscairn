@@ -44,10 +44,27 @@ fn wait_timed(seconds: u64) {
 #[cfg(unix)]
 fn wait_for_enter_fd(fd: libc::c_int) {
     let mut byte = [0_u8; 1];
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     loop {
+        if signal::stopped() {
+            return;
+        }
+        // SAFETY: `pollfd` points to one initialized pollfd for 20 milliseconds.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 20) };
+        if ready < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return;
+        }
+        if ready == 0 {
+            continue;
+        }
         // SAFETY: `byte` is a valid writable buffer of `byte.len()` bytes.
-        // A direct read returns EINTR to the SIGINT handler instead of the
-        // retrying loop in std's Stdin::read_line (C++ getline returns here).
         let result = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), byte.len()) };
         if result != 1 || byte[0] == b'\n' {
             return;
@@ -180,47 +197,84 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    struct RestoreHandler(libc::sigaction);
+
+    impl Drop for RestoreHandler {
+        fn drop(&mut self) {
+            // SAFETY: `previous` is the action returned by sigaction above.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+            }
+        }
+    }
+
     #[test]
-    fn sigint_interrupts_the_enter_wait() {
+    fn process_sigint_interrupts_the_enter_wait() {
+        // SAFETY: zero is a valid initial sigaction value for the output parameter.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null action queries the current handler into `previous`.
+        let action_result =
+            unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut previous) };
+        assert_eq!(action_result, 0);
+        let _restore = RestoreHandler(previous);
         let mut fds = [0; 2];
         // SAFETY: `fds` points to two writable file descriptors.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pipe_result = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(pipe_result, 0);
         let (read_fd, write_fd) = (fds[0], fds[1]);
         super::signal::install();
-        let (id_tx, id_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let reader = thread::spawn(move || {
-            // SAFETY: pthread_self returns the calling thread's identifier.
-            let id = unsafe { libc::pthread_self() };
-            id_tx.send(id).unwrap();
+            // SAFETY: zero is a valid initial sigset_t value.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is initialized and the mask is valid for this thread.
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGINT);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                    0
+                );
+            }
+            ready_tx.send(()).unwrap();
             wait_for_enter_fd(read_fd);
             done_tx.send(()).unwrap();
         });
-        let id = id_rx.recv().unwrap();
+        ready_rx.recv().unwrap();
+        let (active_stop_tx, active_stop_rx) = mpsc::channel();
+        let active = thread::spawn(move || {
+            while active_stop_rx.try_recv().is_err() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
         let mut interrupted = false;
         for _ in 0..5 {
             thread::sleep(Duration::from_millis(20));
-            // SAFETY: `id` is the reader thread; SIGINT has the installed handler.
-            assert_eq!(unsafe { libc::pthread_kill(id, libc::SIGINT) }, 0);
+            // SAFETY: this process has the installed SIGINT handler; another thread is active.
+            assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
             if done_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
                 interrupted = true;
                 break;
             }
         }
         if !interrupted {
-            // Release a broken retrying wait so this test can fail and join.
+            // Release a broken wait so the test can join instead of hanging.
             let byte = [b'\n'];
             // SAFETY: `byte` is a valid one-byte buffer and write_fd is open.
-            assert_eq!(unsafe { libc::write(write_fd, byte.as_ptr().cast(), 1) }, 1);
+            let write_result = unsafe { libc::write(write_fd, byte.as_ptr().cast(), 1) };
+            assert_eq!(write_result, 1);
             let _ = done_rx.recv_timeout(Duration::from_secs(1));
         }
+        active_stop_tx.send(()).unwrap();
+        active.join().unwrap();
         reader.join().unwrap();
         // SAFETY: both descriptors were created above and are closed once.
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
         }
-        assert!(interrupted, "SIGINT did not wake the Enter wait");
+        assert!(interrupted, "process-directed SIGINT did not wake the Enter wait");
         assert!(super::signal::stopped(), "SIGINT did not set the shared stop flag");
     }
 }
