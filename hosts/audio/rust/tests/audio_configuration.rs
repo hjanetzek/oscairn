@@ -194,6 +194,22 @@ fn options_validation_and_arguments_match_the_cpp() {
     script.dump();
     script.validate();
     script.args();
+    script.reset();
+    for (name, value) in
+        [("--audio-inputs", "255"), ("--audio-outputs", "255"), ("--buffer-frames", "8192"), ("--device-channels", "256"), ("--sample-rate", "384000")]
+    {
+        script.option(name, value);
+    }
+    script.dump();
+    script.validate();
+    script.args();
+    script.reset();
+    for (name, value) in [("--audio-inputs", "0"), ("--audio-outputs", "0"), ("--buffer-frames", "16"), ("--device-channels", "1"), ("--sample-rate", "8000")] {
+        script.option(name, value);
+    }
+    script.dump();
+    script.validate();
+    script.args();
 
     for (name, value) in [
         ("--audio-inputs", ""),
