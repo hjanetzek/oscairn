@@ -535,6 +535,26 @@ int main(int argc, char** argv)
         const auto state = slurp(pathOf(s, a.performance) / "nodes/node-1/0/state/state.clap");
         check(state.find(changedHash) != std::string::npos, "the moved state names the resolved model hash");
     }
+    // A picker only one build's layout has, with nothing chosen, changes no model: no {before: null, after: null} entry.
+    {
+        home("models-unselected");
+        Session s(rate, frames);
+        const auto layouts1 = temp / "unselected-layouts-1", layouts2 = temp / "unselected-layouts-2", library = temp / "unselected-library";
+        const auto withPicker = [&](const std::string& extra) {
+            auto layout = modelLayout;
+            layout.insert(layout.rfind("]}]}"), R"(,{"element":"item-picker","id":")" + extra + R"(","type":"org.kick.test.model","maxVersion":1})");
+            return layout;
+        };
+        writeFile(layouts1 / "main.json", withPicker("gone"));
+        writeFile(layouts2 / "main.json", withPicker("extra"));
+        writeFile(library / "Types/org.kick.test/model.json", modelManifest);
+        installModel(s, fixture, "1", false, layouts1, library);
+        installModel(s, v2, "2", true, layouts2, library);
+        const auto a = save(s, "Unselected", modelPlugin);
+        auto plan = wait(s, s.planVersionMove({"clap", modelPlugin, "1"}, "2", {.items = {a.performance}}));
+        const auto* got = item(plan, a.performance);
+        check(got && got->status == "movable" && got->models.empty(), "a removed and an added picker, neither chosen, report no model: " + status(plan, a.performance));
+    }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }
