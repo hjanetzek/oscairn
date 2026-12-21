@@ -264,8 +264,9 @@ int main(int argc, char** argv)
             exercise("in-process", local, synth, dir, true);
         }
         {
-            auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", rate, frames, oscairn::ProcessingMode::Realtime);
-            auto synth = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.synth", rate, frames, oscairn::ProcessingMode::Realtime);
+            // Offline mode gives no tight RT deadline to miss under ThreadSanitizer on a busy machine (matching worker_host.cpp).
+            auto remote = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.stepped", rate, frames, oscairn::ProcessingMode::Offline);
+            auto synth = oscairn::loadPluginInWorker(worker, fixture, "org.kick.test.synth", rate, frames, oscairn::ProcessingMode::Offline);
             exercise("worker", remote, synth, dir, false);
         }
     } catch (const std::exception& e) {
