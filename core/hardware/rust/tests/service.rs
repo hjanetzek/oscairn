@@ -10,7 +10,7 @@ use oscairn_hardware_timeline::service::*;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 static ORACLE: LazyLock<PathBuf> = LazyLock::new(|| {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -509,17 +509,15 @@ fn script(caps: &Capabilities, out: &mut String) {
         let s = Service::new(styled, Vec::new(), 0);
         json("styled.json", &s.json(), out);
     }
-    // Process-wide current.
+    // Process-wide current. Runtime input keeps this in a OnceLock; no allocation is leaked.
     {
+        static SERVICE: OnceLock<Service> = OnceLock::new();
         let (drivers, _drv) = sim();
-        let s = Service::new(caps.clone(), drivers, 0);
-        // SAFETY: `s` stays alive and pinned on this stack frame until cleared with null below;
-        // this test is single-threaded and drops no reference returned by `current()` after clear.
-        unsafe { set_current(&s as *const Service) };
+        let s = SERVICE.get_or_init(|| Service::new(caps.clone(), drivers, 0));
+        set_current(s);
         out.push_str(&format!("current.count {}\n", current().count()));
         json("current.json", &current().json(), out);
-        // SAFETY: restores the CPU-only default before `s` is dropped.
-        unsafe { set_current(std::ptr::null()) };
+        clear_current();
         out.push_str(&format!("current.restored {}\n", current().count()));
     }
 }
