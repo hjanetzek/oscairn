@@ -114,3 +114,22 @@
 < {"jsonrpc":"2.0","id":46,"result":{"parts":[2],"notes":[],"missingItems":[]}}
 > {"jsonrpc":"2.0","id":47,"method":"session.status"}
 < {"jsonrpc":"2.0","id":47,"result":{"audioReady":true,"audioInputs":[],"audioOutputs":[],"audioDevice":"","midiInputs":[],"midiOutputs":[],"sampleRate":48000,"bufferSize":512,"cpuLoad":0,"deadlineMisses":0,"lateBlocks":0,"silentBlocks":0,"badOutputBlocks":0,"audioUnderruns":0,"audioDeviceList":0,"midiPortList":0,"refusedLoads":0,"refusal":"","mixedVersions":[],"ringOut":{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0},"graphEventDrops":0,"midiEventDrops":0,"failures":[],"notices":[],"workers":[],"heldNotes":[]}}
+# A partial import reports only the nodes it takes: both parts name a missing model, and only Pad's is said.
+> {"jsonrpc":"2.0","id":48,"method":"performance.load","params":{"directory":"<data>/p5"}}
+< {"jsonrpc":"2.0","id":48,"result":{"loaded":true}}
+> {"jsonrpc":"2.0","id":49,"method":"graph.add","params":{"name":"pad","path":"<basic_synth>"}}
+< {"jsonrpc":"2.0","id":49,"result":{"node":17}}
+> {"jsonrpc":"2.0","id":50,"method":"parts.add","params":{"name":"Pad"}}
+< {"jsonrpc":"2.0","id":50,"result":{"part":2}}
+> {"jsonrpc":"2.0","id":51,"method":"parts.insert","params":{"part":2,"index":0,"node":"pad"}}
+< {"jsonrpc":"2.0","id":51,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":52,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":52,"result":{"revision":21}}
+> {"jsonrpc":"2.0","id":53,"method":"performance.save","params":{"directory":"<data>/p6"}}
+< {"jsonrpc":"2.0","id":53,"result":{"saved":true}}
+! replace <data>/p6/performance.json "assets":[] "assets":[{"library":"","path":"com.example.models.model:missing-id","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true}]
+! replace <data>/p6/performance.json "dependencies":{"items":[]} "dependencies":{"items":[{"type":"com.example.models.model","id":"missing-id","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}
+> {"jsonrpc":"2.0","id":54,"method":"performance.import","params":{"directory":"<data>/p6","parts":[2]}}
+< {"jsonrpc":"2.0","id":54,"result":{"parts":[3],"notes":[],"missingItems":[{"type":"com.example.models.model","id":"missing-id","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}}
+> {"jsonrpc":"2.0","id":55,"method":"session.status"}
+< {"jsonrpc":"2.0","id":55,"result":{"audioReady":true,"audioInputs":[],"audioOutputs":[],"audioDevice":"","midiInputs":[],"midiOutputs":[],"sampleRate":48000,"bufferSize":512,"cpuLoad":0,"deadlineMisses":0,"lateBlocks":0,"silentBlocks":0,"badOutputBlocks":0,"audioUnderruns":0,"audioDeviceList":0,"midiPortList":0,"refusedLoads":0,"refusal":"","mixedVersions":[],"ringOut":{"cut":0,"faded":0,"chokedOlder":0,"partial":0,"panicEnded":0,"limitEnded":0,"fadeEnded":0,"kept":0,"releasedSilent":0,"releasedFaded":0},"graphEventDrops":0,"midiEventDrops":0,"failures":[],"notices":["pad: org.oscairn.basic-synth's Model 'missing-id' is not installed; Oscairn plays"],"workers":[],"heldNotes":[]}}
