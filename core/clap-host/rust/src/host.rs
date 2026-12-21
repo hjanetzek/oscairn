@@ -903,6 +903,15 @@ unsafe fn report(message: *mut c_char, capacity: u32, text: &str) -> bool {
     false
 }
 
+/// The RFC 0052 model-reference grammar, shared with the control layer's validItemType/validItemHash.
+fn valid_model_reference(type_: &str, id: &str, sha256: &str) -> bool {
+    if type_.len() > 128 || !type_.contains('.') || id.is_empty() || id.len() > 64 || sha256.len() != 64 {
+        return false;
+    }
+    type_.split('.').all(|word| !word.is_empty() && word.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'))
+        && sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 /// RFC 0052's model-item resolve rule, over the embedder's draft-5 list. `None` means an
 /// ordinary sound asset; `Some` is the resolved document or the reason it cannot resolve.
 fn model_asset(
@@ -915,7 +924,7 @@ fn model_asset(
         return None;
     }
     let (type_, id) = path.split_once(':')?;
-    if !type_.contains('.') || matches!(type_, "sample" | "waveform") {
+    if !valid_model_reference(type_, id, sha256) {
         return None;
     }
     let Some(items) = assets.items else {
@@ -3326,6 +3335,30 @@ mod asset_reference_tests {
         true
     }
 
+    unsafe extern "C" fn no_items(
+        _context: *mut c_void,
+        _type: *const c_char,
+        _max_version: u32,
+        _items: *mut oscairn_item_t,
+        _capacity: u32,
+    ) -> u32 {
+        0
+    }
+
+    #[test]
+    fn ordinary_dotted_colon_path_falls_through() {
+        let assets = oscairn_clap_assets {
+            context: null_mut(),
+            resolve: Some(resolve),
+            library_root: None,
+            create: None,
+            resolve_sample: None,
+            items_context: null_mut(),
+            items: Some(no_items),
+        };
+        let result = resolve_store_asset(&assets, "", "samples/folder.name/file:part", &"0".repeat(64));
+        assert!(result.is_ok(), "{result:?}");
+    }
     #[test]
     fn nul_asset_reference_is_refused_before_store() {
         let assets = oscairn_clap_assets {
