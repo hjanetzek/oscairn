@@ -2,10 +2,25 @@
 //! Unit tests for `ControllerPorts`, following `controller_ports_test.cpp` without opening MIDI.
 
 use oscairn_audio_host::controller_ports::{control_groups, read_profile, ControllerPorts};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in self.0.drain(..) {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+}
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
@@ -155,4 +170,22 @@ fn matching_is_case_insensitive_and_rounds_repeated_devices() {
     assert_eq!(listed[1].use_, "mackie");
     assert_eq!(listed[2].use_, "controls");
     assert_eq!(ports.surfaces()[0].port, 2);
+}
+
+#[test]
+fn missing_home_disables_persistence_without_panicking() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    const KEYS: &[&str] = &["OSCAIRN_DATA_HOME", "OSCAIRN_CONFIG_HOME", "HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE"];
+    let _restore = EnvRestore(
+        KEYS.iter()
+            .map(|key| {
+                let value = std::env::var_os(key);
+                std::env::remove_var(key);
+                (*key, value)
+            })
+            .collect(),
+    );
+    let ports = ControllerPorts::new(&[]).unwrap();
+    assert!(ports.ignore("IAC Bus 1", true).is_err());
+    assert_eq!(ports.changes(), 0);
 }
