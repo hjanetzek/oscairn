@@ -1422,12 +1422,14 @@ namespace oscairn
                 Control::VersionJob j;
                 try{j=c.versionJob(integer(member(p,"job")));}catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 auto value=[](const std::optional<double>& v){return v?encode(*v):std::string("null");};
+                auto modelValue=[](const std::optional<std::string>& v){return v?quote(*v):std::string("null");};
                 std::vector<std::string> items;
                 for(const auto& i:j.items){
-                    std::vector<std::string> changes;
+                    std::vector<std::string> changes, models;
                     for(const auto& x:i.changes)changes.push_back("{\"node\":"+quote(x.node)+",\"param\":"+std::to_string(x.param)+",\"name\":"+quote(x.name)+",\"before\":"+value(x.before)+",\"after\":"+value(x.after)+'}');
+                    for(const auto& x:i.models)models.push_back("{\"node\":"+quote(x.node)+",\"picker\":"+quote(x.picker)+",\"type\":"+quote(x.type)+",\"id\":"+quote(x.id)+",\"before\":"+modelValue(x.before)+",\"after\":"+modelValue(x.after)+'}');
                     items.push_back("{\"id\":"+quote(i.id)+",\"name\":"+quote(i.name)+",\"kind\":"+quote(i.kind)+",\"status\":"+quote(i.status)+",\"locked\":"+(i.locked?"true":"false")+
-                                    ",\"nodes\":"+std::to_string(i.nodes)+",\"changes\":"+join(changes)+",\"reason\":"+quote(i.reason)+'}');
+                                    ",\"nodes\":"+std::to_string(i.nodes)+",\"changes\":"+join(changes)+",\"models\":"+join(models)+",\"reason\":"+quote(i.reason)+'}');
                 }
                 const auto claim=j.claim?"{\"opensStateFrom\":"+quote(j.claim->opensStateFrom)+",\"soundChanges\":"+(j.claim->soundChanges.empty()?std::string("null"):quote(j.claim->soundChanges))+",\"key\":"+quote(j.claim->key)+",\"checked\":"+(j.claim->checked?"true":"false")+'}':std::string("null");
                 return "{\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"checked\":"+std::to_string(j.checked)+",\"total\":"+std::to_string(j.total)+",\"items\":"+join(items)+",\"claim\":"+claim+

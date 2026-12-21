@@ -606,10 +606,13 @@ namespace oscairn
         // A parameter that reads differently in the new version: before is the old build's value,
         // after the new one's; an absent value is a parameter gone (after) or new (before).
         struct VersionChange { std::string node, name; uint32_t param = 0; std::optional<double> before, after; };
-        // status: movable, changed (changes say how), locked (a locked library's), noClaim (would move,
+        // A model whose hash, or whose picker's presence, changes in the new version (RFC 0052). before/after are
+        // SHA-256 values; a null side is a built-in choice or a picker absent from that version's layout.
+        struct VersionModel { std::string node, picker, type, id; std::optional<std::string> before, after; };
+        // status: movable, changed (changes or models say how), locked (a locked library's), noClaim (would move,
         // but the publisher does not claim the new version opens it), refused (reason), moved, savedSince
         // (saved while the move ran, left as it was).
-        struct VersionItem { std::string id, name, kind, status, reason; bool locked = false; uint32_t nodes = 0; std::vector<VersionChange> changes; };
+        struct VersionItem { std::string id, name, kind, status, reason; bool locked = false; uint32_t nodes = 0; std::vector<VersionChange> changes; std::vector<VersionModel> models; };
         struct VersionClaim { std::string opensStateFrom, soundChanges, key; bool checked = false; };
         // state: running, done or failed (error); move: the kept move's ID once a move is done.
         struct VersionJob { uint64_t id = 0; std::string state, error, move; uint32_t checked = 0, total = 0; std::vector<VersionItem> items; std::optional<VersionClaim> claim; };
