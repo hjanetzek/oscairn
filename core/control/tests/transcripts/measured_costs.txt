@@ -6,6 +6,7 @@
 ! fixture measurements <measurements>
 ! fixture voices <voices>
 ! env OSCAIRN_AUDIO_CORES 1
+! env OSCAIRN_LOAD_GUARD off
 ! session 48000 128
 > {"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"name":"Voices","path":"<voices>"}}
 < {"jsonrpc":"2.0","id":1,"result":{"node":1}}
