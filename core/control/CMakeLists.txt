@@ -503,11 +503,19 @@ endif()
 # For third-party plugins (tested here on two of ours): a plugin through the library, an archive and the store.
 add_executable(oscairn-plugin-check tests/plugin_check.cpp)
 target_link_libraries(oscairn-plugin-check PRIVATE oscairn_control)
+target_include_directories(oscairn-plugin-check SYSTEM PRIVATE third_party src)
 target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_SAMPLE_TYPES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/types/org.oscairn.sample-types")
 # Its widget checker (RFC 0051, #625): the UI this build makes, when it is built with widgets (ui/CMakeLists.txt).
 if(OSCAIRN_UI AND OSCAIRN_UI_WIDGETS AND NOT CMAKE_CROSSCOMPILING)
     target_compile_definitions(oscairn-plugin-check PRIVATE OSCAIRN_UI_BINARY="${CMAKE_BINARY_DIR}/ui-cargo/release/oscairn-ui${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
+
+# RFC 0052 slice 11b: refused packages for the package type, extension and set_item(NULL) rules.
+add_executable(oscairn-plugin-check-package-test tests/plugin_check_package.cpp)
+target_link_libraries(oscairn-plugin-check-package-test PRIVATE oscairn_control)
+add_dependencies(oscairn-plugin-check-package-test oscairn-plugin-check kick-clap-fixture-normal)
+add_test(NAME control-plugin-check COMMAND oscairn-plugin-check-package-test $<TARGET_FILE:oscairn-plugin-check> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(control-plugin-check PROPERTIES TIMEOUT 120)
 # A note effect is checked for the notes it sends, an audio effect for sound.
 add_test(NAME control-plugin-check-note-effect COMMAND oscairn-plugin-check $<TARGET_FILE:oscairn_transpose> org.oscairn.transpose effect)
 # A note effect's edit is checked by the notes it sends (here transposed a fourth), as it makes no sound.
