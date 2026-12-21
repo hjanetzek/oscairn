@@ -607,6 +607,27 @@ namespace oscairn::assets
                 if(!samples().find(sample)) fail("waveform " + id + " names sample " + sample + ", which is not installed");
             return file;
         }
+
+        // RFC 0052's resolve rule: a model reference resolves to its document only at steps 1 and 2.
+        // Step 3 is a reported change for the plugin's chooser, never a silent resolve to another hash.
+        const auto colon=ref.path.find(':');
+        if(ref.library.empty() && colon!=std::string::npos){
+            const auto type=ref.path.substr(0,colon),id=ref.path.substr(colon+1);
+            if(type.find('.')!=std::string::npos && type!="sample" && type!="waveform"){
+                if(items){
+                    std::vector<oscairn_item_t> listed(OSCAIRN_ITEMS_MAX);
+                    const auto count=std::min<uint32_t>(items(type.c_str(),0,listed.data(),static_cast<uint32_t>(listed.size())),OSCAIRN_ITEMS_MAX);
+                    for(int step=1;step<=2;++step)for(uint32_t n=0;n<count;++n){
+                        const auto& item=listed[n];
+                        const auto itemId=std::string(item.id,strnlen(item.id,sizeof item.id));
+                        const auto itemHash=std::string(item.sha256,strnlen(item.sha256,sizeof item.sha256));
+                        if((step==1 && itemId==id && itemHash==ref.sha256) || (step==2 && itemHash==ref.sha256))
+                            return fs::path(std::string(item.path,strnlen(item.path,sizeof item.path)));
+                    }
+                }
+                fail(ref.path+" not installed or its hash does not match");
+            }
+        }
         std::lock_guard lock(mutex_); load();
         checkRelative(ref.path);
         if(!libraries_.count(ref.library)) { loaded_ = false; load(); } // registered by another process since

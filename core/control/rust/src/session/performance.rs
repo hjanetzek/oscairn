@@ -340,6 +340,49 @@ pub(crate) fn pick_item(d: &ItemDependency, types: &[crate::files::item_types::I
     None
 }
 
+/// RFC 0052's host-side report at a load or import. The plugin chooses from its list;
+/// here the saved dependencies get the same four steps, without treating a model as a sound file.
+pub(crate) fn item_load_notices(
+    document: &json::Value,
+    types: &[crate::files::item_types::ItemType],
+    all: &[crate::files::library::LibraryItem],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for node in load::array(load::field(document, "nodes")?, 256)? {
+        let Some(assets) = node.member("assets") else { continue };
+        let part = load::text(Some(load::field(node, "name")?))?;
+        let plugin = load::text(Some(load::field(load::field(node, "plugin")?, "id")?))?;
+        for asset in load::array(assets, 65536)? {
+            load::fields(asset, &["library", "path", "sha256", "optional"])?;
+            let optional = asset.member("optional").map(load::boolean).transpose()?.unwrap_or(false);
+            let Some(d) = item_dependency(
+                load::text(Some(load::field(asset, "library")?))?,
+                load::text(Some(load::field(asset, "path")?))?,
+                load::text(Some(load::field(asset, "sha256")?))?,
+                optional,
+            )?
+            else {
+                continue;
+            };
+            let type_name = types
+                .iter()
+                .find(|t| t.id == d.kind)
+                .map(|t| t.name.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&d.kind);
+            match pick_item(&d, types, all) {
+                Some((3, pick)) => out.push(format!(
+                    "{part}: {plugin}'s {type_name} '{}' has changed since this was saved; the installed one plays",
+                    pick.name
+                )),
+                Some(_) => {}
+                None => out.push(format!("{part}: {plugin}'s {type_name} '{}' is not installed; Oscairn plays", d.id)),
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
 pub(crate) fn missing_items_of(mut wanted: Vec<ItemDependency>, types: &[crate::files::item_types::ItemType], all: &[crate::files::library::LibraryItem]) -> Vec<ItemDependency> {
     wanted.sort();
