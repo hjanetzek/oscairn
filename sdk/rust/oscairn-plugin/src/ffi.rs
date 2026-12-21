@@ -364,19 +364,46 @@ unsafe fn channel(b: &clap_audio_buffer, c: usize) -> Option<*mut f32> {
     (!p.is_null()).then_some(p)
 }
 
+// Test-only scan work units: one per four-sample chunk, or one for a final remainder.
+#[cfg(test)]
+static PREFILL_SCAN_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+static PREFILL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Before the first run: whether every input sample is zero; then each input port copied into the output port of the
 /// same index, and every output channel without an input zeroed.
 ///
 /// # Safety
 /// The buffers are the host's for this block, each channel `frames` long.
 unsafe fn prefill(inputs: &[clap_audio_buffer], outputs: &[clap_audio_buffer], frames: usize) -> bool {
+    if frames == 0 {
+        return true;
+    }
     let mut silent = true;
     for b in inputs {
         for c in 0..b.channel_count as usize {
             // SAFETY: the caller's.
             if let Some(p) = unsafe { channel(b, c) } {
-                // SAFETY: the caller's: a channel of `frames` samples.
-                silent &= unsafe { std::slice::from_raw_parts(p, frames) }.iter().all(|&x| x == 0.0);
+                if silent {
+                    // SAFETY: the caller's channel; f32 and u32 have the same size and alignment.
+                    let bits = unsafe { std::slice::from_raw_parts(p.cast::<u32>(), frames) };
+                    let mut raw_any = 0u32;
+                    let mut chunks = bits.chunks_exact(4);
+                    for chunk in &mut chunks {
+                        #[cfg(test)]
+                        PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
+                        raw_any |= chunk.iter().fold(0u32, |any, &x| any | x);
+                    }
+                    let remainder = chunks.remainder();
+                    if !remainder.is_empty() {
+                        #[cfg(test)]
+                        PREFILL_SCAN_CALLS.fetch_add(1, Relaxed);
+                        raw_any |= remainder.iter().fold(0u32, |any, &x| any | x);
+                    }
+                    // IEEE 754 binary32: masking the sign bit makes exactly +0 and -0 silent, including NaNs as sound.
+                    silent = raw_any & 0x7fff_ffff == 0;
+                }
             }
         }
     }
@@ -1073,4 +1100,72 @@ unsafe extern "C" fn budget_importance<P: Plugin>(p: *const clap_plugin, out: *m
     // SAFETY: the host's array of `capacity` contexts, ours to write during this call.
     let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
     s.guarded(0, || s.try_lock().and_then(|g| g.plugin.as_ref().map(|p| p.voice_importance(out))).unwrap_or(0)).min(capacity as usize) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_skips_a_zero_frame_block() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
+        let mut sample = 1.0f32;
+        let mut channels = [&mut sample as *mut f32];
+        let input = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        // SAFETY: `sample` is live for the requested frames; there are no output buffers.
+        assert!(unsafe { prefill(inputs, &[], 0) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 0, "an empty block must not scan");
+        // SAFETY: `sample` is live for one frame; there are no output buffers.
+        assert!(!unsafe { prefill(inputs, &[], 1) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 1, "a real sample is scanned");
+    }
+    #[test]
+    fn prefill_scans_128_frame_silence_in_chunks() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
+        let mut samples = [0.0f32; 128];
+        let mut channels = [samples.as_mut_ptr()];
+        let input = clap_audio_buffer { data32: channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        // SAFETY: `samples` is live for 128 frames; there are no output buffers.
+        assert!(unsafe { prefill(inputs, &[], 128) });
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 32, "a silent 128-frame block must use 32 chunk work units");
+    }
+    #[test]
+    fn prefill_preserves_bits_and_counts_partial_chunks() {
+        let _guard = PREFILL_TEST_LOCK.lock().expect("prefill test lock");
+        let mut input = [0.0f32, -0.0, f32::NAN, f32::INFINITY, 1.0];
+        let mut output = [1.0f32; 5];
+        let mut in_channels = [input.as_mut_ptr()];
+        let mut out_channels = [output.as_mut_ptr()];
+        let input_buffer = clap_audio_buffer { data32: in_channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let output_buffer = clap_audio_buffer { data32: out_channels.as_mut_ptr(), data64: null_mut(), channel_count: 1, latency: 0, constant_mask: 0 };
+        let inputs = std::slice::from_ref(&input_buffer);
+        let outputs = std::slice::from_ref(&output_buffer);
+        // SAFETY: both arrays are live for five frames and have one channel each.
+        let run = || unsafe { prefill(inputs, outputs, 5) };
+        let expected = input.map(f32::to_bits);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(!run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2, "five frames need two work units");
+        assert_eq!(output.map(f32::to_bits), expected);
+
+        input.fill(0.0);
+        input[0] = -0.0;
+        let expected = input.map(f32::to_bits);
+        output.fill(1.0);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2);
+        assert_eq!(output.map(f32::to_bits), expected);
+
+        input.fill(0.0);
+        output.fill(1.0);
+        PREFILL_SCAN_CALLS.store(0, Relaxed);
+        assert!(run());
+        assert_eq!(PREFILL_SCAN_CALLS.load(Relaxed), 2);
+        assert!(output.iter().all(|x| x.to_bits() == 0));
+    }
 }

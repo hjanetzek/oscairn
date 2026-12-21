@@ -65,7 +65,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       name the saved Performances and Sounds whose `dependencies.items` an item they remove satisfies
       ([below](#removing-a-model)). Tests in `control-package` and the Rust package tests.
 
-- [ ] 9. **`oscairn.item-choice/draft-1`** (judgment: ABI and threads). The plugin extension
+- [x] 9. **`oscairn.item-choice/draft-1`** (judgment: ABI and threads). The plugin extension
       ([below](#how-the-plugin-receives-the-choice)) in `assets.h`, `tools/check-clap-ext.py`, the bindings
       regenerated, the host's call and the worker's forwarding. `core/clap-host/tests/Fixture.cpp` implements
       it with two pickers of one type, one with a mode filter, and the one-slot mailboxes; a test calls

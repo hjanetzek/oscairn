@@ -138,12 +138,16 @@ impl StandIn {
 impl Instance {
     /// oscairn::loadPlugin for a CLAP plugin in this process (rust_clap_new).
     pub fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<Instance, Failure> {
+        Self::load_with_assets(path, id, rate, frames, offline, memory_room, None)
+    }
+    /// As load, with the asset table wired into the host before create_plugin() and plugin->init().
+    pub fn load_with_assets(path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: Option<oscairn_clap_assets>) -> Result<Instance, Failure> {
         note_plugin_load();
         if path.contains('\0') || id.contains('\0') {
             return Err(Failure::invalid("Plugin path and ID must not contain NUL bytes"));
         }
         let id = CString::new(id).unwrap_or_default();
-        crate::load_plugin(path.to_owned(), &id, rate, frames, offline, memory_room).map(|h| Instance(h, None))
+        crate::load_plugin(path.to_owned(), &id, rate, frames, offline, memory_room, assets).map(|h| Instance(h, None))
     }
     /// A native effect context made from this instance (rust_clap_effect_context).
     pub fn effect_context(&self) -> Result<Instance, Failure> {
@@ -228,6 +232,9 @@ impl Instance {
     }
     pub fn honors_volume(&self) -> bool {
         self.0.honors_volume.get()
+    }
+    pub fn has_item_choice(&self) -> bool {
+        self.0.item_choice().is_some()
     }
     pub fn wants_events(&self) -> u32 {
         wants_events(&self.0)
@@ -380,6 +387,18 @@ impl Instance {
         let s = |c: &std::ffi::CStr| c.to_string_lossy().into_owned();
         more::asset_dependencies(&self.0, |l, p, h, o| all.push((s(l), s(p), s(h), o)))?;
         Ok(all)
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_item_t>) -> Result<(), Failure> {
+        if self.1.is_some() {
+            return Err(Failure::invalid("Plugin is unavailable"));
+        }
+        more::set_item(&self.0, picker, type_, item)
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        if self.1.is_some() {
+            return Ok(None);
+        }
+        more::get_item(&self.0, picker)
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         more::sound_contexts(&self.0)

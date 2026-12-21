@@ -564,6 +564,10 @@ impl Process {
         self.start_file.store(os::resident_file_bytes(&os::proc_text(self.pid.load(Relaxed), "status")), SeqCst); // initialized, no plugin yet
         Ok(())
     }
+    pub(super) fn set_assets(&self, assets: Option<oscairn_clap_host::oscairn_clap_assets>) {
+        self.assets.store(assets.map_or(std::ptr::null_mut(), |a| a.context), SeqCst);
+        *lock(&self.items) = Items(assets.and_then(|a| a.items), assets.map_or(std::ptr::null_mut(), |a| a.items_context));
+    }
     /// Loads a plugin into the worker. The reply is its node's index and description; the caller then attaches it. A load
     /// gets the full 30 s, whatever the requests' timeout. Under control.
     pub fn load(&self, path: &[u8], id: &[u8], memory_room: u64) -> R<Reader> {
@@ -1538,6 +1542,7 @@ pub(crate) fn load_plugin(
     memory_limit: u64,
     memory_room: u64,
     place: &Placement,
+    assets: Option<oscairn_clap_host::oscairn_clap_assets>,
 ) -> R<Box<Node>> {
     let mut process: Option<Arc<Process>> = None;
     if !offline && (place.hosts != 0 || place.chain) && !place.own && !pool::crashed(id) {
@@ -1572,6 +1577,9 @@ pub(crate) fn load_plugin(
         }
         if !pooled && !ahead {
             process.start()?;
+        }
+        if assets.is_some() {
+            process.set_assets(assets);
         }
         let r = process.load(path, id, memory_room)?;
         let engine = Arc::new(Engine { path: path.to_vec(), id: id.to_vec(), description: r.data.get(r.at + 4..).unwrap_or_default().to_vec() });

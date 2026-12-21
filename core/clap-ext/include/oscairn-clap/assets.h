@@ -106,6 +106,24 @@ typedef struct oscairn_plugin_asset_dependencies {
     bool (CLAP_ABI *optional)(const clap_plugin_t*, uint32_t index); /* draft 2 only; null: every asset required */
 } oscairn_plugin_asset_dependencies_t;
 
+/* Plugin extension: the host's model picker (docs/rfcs/0052-models-as-library-items.md). Main thread
+ * only, never while the host is inside another call to this plugin. picker is an item-picker's id in
+ * the plugin's layout, type that picker's type.
+ * set_item: item is a draft-5 item the host resolved (its path read-only, its sha256 the host's), or
+ * NULL for the plugin's built-in model, Oscairn. Returns true when the plugin has read and checked the
+ * item, plays it for that picker from one of its next process blocks and its state names
+ * {picker, type, id, sha256}; it then calls clap_host_state.mark_dirty. Returns false to refuse (a picker
+ * or type it does not have, a version above what it reads, a malformed document): nothing changes, and
+ * a reason of at most message_capacity bytes, UTF-8, is written to message. NULL is never refused.
+ * get_item: copies the picker's current choice into id and sha256 (each 65 bytes, NUL-terminated) and
+ * returns true; false for the built-in model or a picker it does not have. */
+static const char OSCAIRN_EXT_ITEM_CHOICE[] = "oscairn.item-choice/draft-1";
+typedef struct oscairn_plugin_item_choice {
+    bool (CLAP_ABI *set_item)(const clap_plugin_t*, const char* picker, const char* type,
+                              const oscairn_item_t* item, char* message, uint32_t message_capacity);
+    bool (CLAP_ABI *get_item)(const clap_plugin_t*, const char* picker, char* id, char* sha256);
+} oscairn_plugin_item_choice_t;
+
 #ifdef __cplusplus
 }
 #endif

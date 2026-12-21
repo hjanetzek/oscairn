@@ -1157,7 +1157,7 @@ impl<const H: u8> Worker<H> {
             }
             let (path, id, room) = (r.str().map_err(failure)?, r.str().map_err(failure)?, r.u64().map_err(failure)?);
             self.serving(self.vacant());
-            let host = load(&path, &id, self.rate, self.frames, self.offline, room)?;
+            let host = load(&path, &id, self.rate, self.frames, self.offline, room, Some(self.assets()))?;
             self.attach(host)?;
             return Ok(false);
         }
@@ -1368,6 +1368,42 @@ impl<const H: u8> Worker<H> {
                     w.str(library.as_bytes()).str(path.as_bytes()).str(sha256.as_bytes()).u8(u8::from(*optional));
                 });
             }
+            HAS_ITEM_CHOICE => {
+                w.u8(u8::from(host.has_item_choice()));
+            }
+            SET_ITEM => {
+                let picker = r.str().map_err(f)?;
+                let type_ = r.str().map_err(f)?;
+                let has_item = r.u8().map_err(f)? != 0;
+                let item = if has_item {
+                    let fields = (0..6).map(|_| r.raw()).collect::<Result<Vec<_>, _>>().map_err(f)?;
+                    let version = r.u32().map_err(f)?;
+                    let mut it = oscairn_clap_sys::oscairn_item_t::default();
+                    let slots: [&mut [c_char]; 6] = [&mut it.type_, &mut it.id, &mut it.name, &mut it.sha256, &mut it.library, &mut it.path];
+                    if fields.iter().zip(&slots).any(|(v, slot)| v.len() >= slot.len() || v.contains(&0)) {
+                        return Err(Failure::invalid("Invalid item choice field"));
+                    }
+                    for (v, slot) in fields.iter().zip(slots) {
+                        put(slot.as_mut_ptr(), slot.len(), v);
+                    }
+                    it.version = version;
+                    Some(it)
+                } else {
+                    None
+                };
+                host.set_item(&picker, &type_, item.as_ref())?;
+            }
+            GET_ITEM => {
+                let picker = r.str().map_err(f)?;
+                match host.get_item(&picker)? {
+                    Some((id, sha256)) => {
+                        w.u8(1).str(id.as_bytes()).str(sha256.as_bytes());
+                    }
+                    None => {
+                        w.u8(0);
+                    }
+                }
+            }
             MEMORY => {
                 let declared = host.declared_memory();
                 w.u8(u8::from(declared.is_some()));
@@ -1400,7 +1436,7 @@ impl<const H: u8> Worker<H> {
 static WINDOWS: AtomicBool = AtomicBool::new(false);
 
 /// oscairn::loadPlugin in a worker, which hosts the plugin itself.
-fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64) -> Result<Instance, Failure> {
+fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64, assets: Option<oscairn_clap_host::oscairn_clap_assets>) -> Result<Instance, Failure> {
     if path.contains('\0') || id.contains('\0') {
         return Err(Failure::invalid("Plugin path and ID must not contain NUL bytes"));
     }
@@ -1409,7 +1445,7 @@ fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, room: u64) 
         // LV2 plugins load in the engine's process (oscairn::loadPlugin never places one in a worker).
         return Err(Failure::runtime("LV2 support is disabled; build with -DOSCAIRN_LV2=ON"));
     }
-    Instance::load(path, id, rate, frames, offline, room)
+    Instance::load_with_assets(path, id, rate, frames, offline, room, assets)
 }
 
 /// Serves the engine on `socket` until it shuts the worker down or the connection ends (Worker.cpp's run).

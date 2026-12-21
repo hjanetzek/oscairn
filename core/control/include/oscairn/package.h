@@ -178,6 +178,7 @@ namespace oscairn
         struct Plugin { std::string format, id, version, name, opensStateFrom, soundChanges; std::vector<Package::Dependency> assets; };
         std::string id, name, release, license, sourceUrl, sourceRevision;
         std::vector<Package::Dependency> dependencies; // dependencies.packages
+        std::optional<Package::Dependency> modelsFor; // RFC 0052: soft relation to the plugin package (id, optional least version)
         std::vector<Plugin> plugins;
         std::vector<Part> parts;
         signing::Signature signature; // library.sig, verified over the manifest; an empty key for none

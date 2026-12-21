@@ -55,6 +55,32 @@ pub struct Held {
     pub ticked: bool,
 }
 
+/// Soft relation to the plugin package a model package belongs to (`library.contents`' `modelsFor`, RFC 0052).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelsFor {
+    pub id: String,
+    pub version: String,
+    pub installed: bool,
+    pub warning: String,
+    pub repository: String,
+    pub repository_name: String,
+}
+
+impl ModelsFor {
+    pub fn from_json(v: &Value) -> Option<ModelsFor> {
+        let obj = v.as_object()?;
+        let text = |k: &str| obj.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        Some(ModelsFor {
+            id: text("id"),
+            version: text("version"),
+            installed: obj.get("installed").and_then(|x| x.as_bool()).unwrap_or(false),
+            warning: text("warning"),
+            repository: text("repository"),
+            repository_name: text("repositoryName"),
+        })
+    }
+}
+
 /// An archive's contents and the choices made so far.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Install {
@@ -68,6 +94,8 @@ pub struct Install {
     pub signer: Signer,
     pub license: String,
     pub source: Option<(String, String)>,
+    /// RFC 0052: soft relation to the plugin package when this archive is a model package.
+    pub models_for: Option<ModelsFor>,
     /// Into the user's own Sounds and Performances (else a locked library).
     pub own: bool,
     /// Installing says yes to code from an unknown source.
@@ -111,6 +139,7 @@ impl Install {
             signer: Signer::from_json(&v["signer"]),
             license: v["license"].as_str().unwrap_or_default().into(),
             source: v["source"].as_object().map(|s| (s.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string(), s.get("revision").and_then(|v| v.as_str()).unwrap_or_default().to_string())),
+            models_for: ModelsFor::from_json(&v["modelsFor"]),
             asks,
         }
     }
@@ -150,6 +179,17 @@ impl Install {
         let name = clean(&self.name);
         let mut lines = vec![head(&format!("Install {}", if name.is_empty() { "an archive" } else { &name }))];
         lines.extend(wrap(&describe_signer(&self.signer), INFO_WIDTH).into_iter().map(line));
+        if let Some(mf) = self.models_for.as_ref().filter(|m| !m.installed) {
+            let text = clean(&mf.warning);
+            if !text.is_empty() {
+                lines.extend(wrap(&text, INFO_WIDTH).into_iter().map(warn));
+            }
+            let repo = clean(&mf.repository);
+            if !repo.is_empty() {
+                let link = format!("Plugin package: {} ({repo})", clean(&mf.id));
+                lines.extend(wrap(&link, INFO_WIDTH).into_iter().map(line));
+            }
+        }
         if !self.package() {
             lines.extend(wrap("Into my own: your own Sounds and Performances, to edit. As a locked library: a library of its own, which Save does not change.", INFO_WIDTH).into_iter().map(line));
         }
@@ -454,5 +494,39 @@ mod tests {
         assert_eq!(info[0], "Install Pack Evil");
         assert!(info.iter().any(|t| t.contains("Plug In 1.0")), "{info:?}");
         assert!(info.iter().all(|t| !t.contains('\u{202E}') && !t.contains('\u{E0041}') && !t.contains('\u{3164}') && !t.contains('\n')), "{info:?}");
+    }
+
+    #[test]
+    fn models_for_shows_warning_and_link_only_when_not_installed() {
+        let missing = Install::from_json("hammond.olib".into(), &json!({
+            "kind": "package",
+            "name": "Hammond Models",
+            "modelsFor": {
+                "id": "org.oscairn.organ",
+                "version": "1.0.0",
+                "installed": false,
+                "warning": "These models are for org.oscairn.organ 1.0.0 or later, which is not installed (available from Oscairn)",
+                "repository": "https://packages.oscairn.org",
+                "repositoryName": "Oscairn"
+            }
+        }));
+        let info = missing.info();
+        assert!(info.iter().any(|l| l.failed && l.text.contains("org.oscairn.organ")), "missing plugin warning shown: {info:?}");
+        assert!(info.iter().any(|l| !l.failed && l.text.contains("https://packages.oscairn.org")), "repository link shown: {info:?}");
+
+        let present = Install::from_json("hammond.olib".into(), &json!({
+            "kind": "package",
+            "name": "Hammond Models",
+            "modelsFor": {
+                "id": "org.oscairn.organ",
+                "version": "1.0.0",
+                "installed": true,
+                "warning": "",
+                "repository": "",
+                "repositoryName": ""
+            }
+        }));
+        let info_ok = present.info();
+        assert!(info_ok.iter().all(|l| !l.failed), "no warning when plugin is already installed: {info_ok:?}");
     }
 }

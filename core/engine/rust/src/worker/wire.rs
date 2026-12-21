@@ -35,6 +35,9 @@ pub const RECONFIGURE: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_RE
 pub const LOAD: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_LOAD as u8;
 pub const ACTIVE_OUTPUTS: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_ACTIVE_OUTPUTS as u8;
 pub const EVENT: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_EVENT as u8;
+pub const SET_ITEM: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_SET_ITEM as u8;
+pub const GET_ITEM: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_GET_ITEM as u8;
+pub const HAS_ITEM_CHOICE: u8 = crate::bindings::oscairn_worker_op_OSCAIRN_WORKER_HAS_ITEM_CHOICE as u8;
 // Replies, and the worker's requests to the engine (enum oscairn_worker_reply).
 pub const FAILED: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_FAILED as u8;
 pub const DONE: u8 = crate::bindings::oscairn_worker_reply_OSCAIRN_WORKER_DONE as u8;

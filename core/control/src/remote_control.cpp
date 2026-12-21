@@ -669,6 +669,11 @@ namespace oscairn
             }
             return out;
         }
+        std::optional<Control::ModelsFor> modelsForOf(V v) {
+            if(!v || v->type != json_type_object) return std::nullopt;
+            return Control::ModelsFor{string(field(v,"id")),string(field(v,"version")),boolean(field(v,"installed")),
+                                      string(field(v,"warning")),string(field(v,"repository")),string(field(v,"repositoryName"))};
+        }
     }
     // A rescan, save or load reads or writes every Performance file, so allow time.
     Control::Archive RemoteControl::archiveContents(const std::string& file) {
@@ -678,12 +683,15 @@ namespace oscairn
         a.license=string(field(r,"license"));
         if(const auto* s=field(r,"source");s && s->type==json_type_object){a.sourceUrl=string(field(s,"url"));a.sourceRevision=string(field(s,"revision"));}
         if(detail::member(r,"format")){a.format=uint32_t(integer(field(r,"format")));a.release=string(field(r,"release"));a.parts=partsOf(field(r,"parts"));}
+        a.modelsFor=modelsForOf(detail::member(r,"modelsFor"));
         return a;
     }
     Control::Installed RemoteControl::installArchive(const std::string& file,bool asLibrary,const std::vector<std::string>& items,bool acceptUnsignedCode,const std::optional<std::vector<std::string>>& optional) {
         auto d=impl_->call("library.install","{\"file\":"+quote(file)+",\"asLibrary\":"+(asLibrary?"true":"false")+",\"items\":"+quoted(items)+",\"acceptUnsignedCode\":"+(acceptUnsignedCode?"true":"false")+
                                              (optional?",\"optional\":"+quoted(*optional):std::string())+'}',120000);auto r=field(d.get(),"result");
-        return {static_cast<uint32_t>(integer(field(r,"added"))),static_cast<uint32_t>(integer(field(r,"skipped"))),strings(field(r,"notes")),signers(field(r,"code"))};
+        Installed out{static_cast<uint32_t>(integer(field(r,"added"))),static_cast<uint32_t>(integer(field(r,"skipped"))),strings(field(r,"notes")),signers(field(r,"code"))};
+        out.modelsFor=modelsForOf(detail::member(r,"modelsFor"));
+        return out;
     }
     std::vector<Control::InstalledLibrary> RemoteControl::libraries() {
         auto d=impl_->call("library.libraries","{}");std::vector<InstalledLibrary> out;
@@ -845,6 +853,7 @@ namespace oscairn
                     for(auto* m=static_cast<const json_object_s*>(types->payload)->start;m;m=m->next)version.types.push_back({std::string(m->name->string,m->name->string_size),integer(m->value)});
                 for(auto d:array(field(v,"dependencies")))version.dependencies.push_back({string(field(d,"id")),string(field(d,"version"))});
                 if(detail::member(v,"parts"))version.parts=partsOf(field(v,"parts"));
+                version.modelsFor=modelsForOf(detail::member(v,"modelsFor"));
                 p.versions.push_back(std::move(version));
             }
             j.packages.push_back(std::move(p));
@@ -852,6 +861,7 @@ namespace oscairn
         const auto installed=field(r,"installed");
         j.installed={static_cast<uint32_t>(integer(field(installed,"added"))),static_cast<uint32_t>(integer(field(installed,"skipped"))),strings(field(installed,"notes")),signers(field(installed,"code"))};
         for(auto d:array(field(installed,"dependencies")))j.installed.dependencies.push_back({string(field(d,"id")),string(field(d,"version"))});
+        j.installed.modelsFor=modelsForOf(detail::member(installed,"modelsFor"));
         return j;
     }
     void RemoteControl::uninstallLibrary(const std::string& id) { impl_->call("library.uninstall","{\"library\":"+quote(id)+'}',30000); }

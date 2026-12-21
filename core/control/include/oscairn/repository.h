@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +57,7 @@ namespace oscairn::repository
         uint64_t size = 0, installed = 0;               // on this platform: download, and installed
         std::vector<std::pair<std::string, uint64_t>> types;          // items of each type and plugins by format, as the index counts them
         std::vector<std::pair<std::string, std::string>> dependencies; // requires.packages: each package ID and the least version
+        std::optional<std::pair<std::string, std::string>> modelsFor;  // RFC 0052: soft relation to a plugin package (id, optional least version)
         // The platforms with a ready-made archive (RFC 0031): each in `platforms` the index's
         // noExport leaves; one empty name for a package with no builds whose archive exists.
         std::vector<std::string> exports;

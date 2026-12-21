@@ -267,7 +267,7 @@ namespace oscairn
     {
         if(nextId_>=graphInput)throw std::overflow_error("Graph node IDs exhausted");
         Node node;
-        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_,memoryRoom);
+        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_,memoryRoom,assets_);
         node.host = preparedInstrument(std::move(loaded),sampleRate_,maxFrames_,mode_,lv2Buffers_);node.host->setAssets(assets_); // a pool passes it on to the instances it loads later
         node.audioInputs=countChannels(node.host->inputPorts());
         node.audioOutputs=countChannels(node.host->outputPorts());
@@ -380,7 +380,7 @@ namespace oscairn
         for(const auto& [from,to]:paramTargets_)
             if(from.first==id || to.first==id)throw std::invalid_argument("Remove parameter mappings on this node before replacing its plugin");
         Node next;
-        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_);loaded->setAssets(assets_);
+        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_,0,assets_);loaded->setAssets(assets_);
         if(!preset.empty())loaded->loadPreset(preset);
         next.host=preparedInstrument(std::move(loaded),sampleRate_,maxFrames_,mode_,lv2Buffers_);next.host->setAssets(assets_);
         next.audioInputs=countChannels(next.host->inputPorts());next.audioOutputs=countChannels(next.host->outputPorts());
@@ -564,7 +564,7 @@ namespace oscairn
     void Graph::reload( NodeId id, const std::string& path, const std::string& pluginId, uint64_t memoryRoom )
     {
         auto node=this->node(id);
-        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_,memoryRoom);
+        auto loaded=loadPlugin(path,pluginId,sampleRate_,maxFrames_,mode_,lv2Buffers_,memoryRoom,assets_);
         node.host=preparedInstrument(std::move(loaded),sampleRate_,maxFrames_,mode_,lv2Buffers_);node.host->setAssets(assets_);
         node.audioInputs=countChannels(node.host->inputPorts());node.audioOutputs=countChannels(node.host->outputPorts());
         put(id,node);

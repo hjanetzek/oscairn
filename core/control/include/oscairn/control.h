@@ -539,9 +539,13 @@ namespace oscairn
         // parts). status, an app part's: how its publisher was judged when installed ("trusted",
         // "unknown" or "unsigned"; empty when not judged or recorded before it was kept).
         struct PackagePartInfo { std::string kind, role, id = {}, version = {}, name = {}, platform = {}; uint32_t items = 0; uint64_t size = 0, installed = 0; bool here = true; std::string status = {}; };
+        // RFC 0052: soft relation of a model package to the plugin package it provides models for.
+        // Never fetches the plugin package; when not installed, carries a warning and a trusted
+        // repository link if one has it.
+        struct ModelsFor { std::string id, version; bool installed = false; std::string warning = {}, repository = {}, repositoryName = {}; };
         // format: the archive's version (3, or 4 for a package with parts); release and parts: a
         // format 4 package's own version and its parts, which installArchive's `optional` chooses from.
-        struct Archive { std::string id, name, kind; std::vector<LibraryItem> items; std::vector<Signer> code; Signer signer; std::string license, sourceUrl, sourceRevision; uint32_t format = 3; std::string release = {}; std::vector<PackagePartInfo> parts = {}; }; // items: kind, id, name
+        struct Archive { std::string id, name, kind; std::vector<LibraryItem> items; std::vector<Signer> code; Signer signer; std::string license, sourceUrl, sourceRevision; uint32_t format = 3; std::string release = {}; std::vector<PackagePartInfo> parts = {}; std::optional<ModelsFor> modelsFor = std::nullopt; }; // items: kind, id, name
         virtual Archive archiveContents(const std::string& file) = 0;
         // Installs an archive, all of it or the chosen items (IDs), with the samples they use.
         // asLibrary: locked, under its name and its items' IDs; installing again puts back what
@@ -557,7 +561,7 @@ namespace oscairn
         // signer of each build installed or refused. otherBuild: a different build of one of its
         // plugins was here already and kept (said in notes; not sent on its own). dependencies: a
         // repository install's packages it installed first because the package needs them, each ID and version.
-        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; };
+        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
         // A format 4 package (RFC 0050) installs every required part (this device's builds), and
         // the optional parts named in `optional` (their IDs), every one the archive holds when it
         // is not given; its library parts go in as locked libraries unless !asLibrary. Its asset
@@ -675,7 +679,7 @@ namespace oscairn
         // platform. exports: each ready-made archive (RFC 0031), its platform (empty for a package with no
         // builds) and its address under the repository's web address; none from a folder no web address is known for.
         struct RepositoryVersion { std::string version, channel, yanked, incompatible, sha256; uint64_t size = 0, installed = 0; std::vector<std::pair<std::string, uint64_t>> types; std::vector<std::pair<std::string, std::string>> dependencies; Withdrawal withdrawn;
-                                   std::vector<std::pair<std::string, std::string>> exports = {}; std::vector<PackagePartInfo> parts = {}; }; // parts: a format 4 package's assets and library parts (RFC 0050)
+                                   std::vector<std::pair<std::string, std::string>> exports = {}; std::vector<PackagePartInfo> parts = {}; std::optional<ModelsFor> modelsFor = std::nullopt; }; // parts: a format 4 package's assets and library parts (RFC 0050)
         struct RepositoryPackage { std::string id, name, summary, license, publisher, publisherKey; std::vector<std::string> tags; std::vector<RepositoryVersion> versions; };
         // state: "running", "done" or "failed" (error says why). rootKey: the repository's root key
         // once read. name: this device's name for the repository read (repositories(), by the

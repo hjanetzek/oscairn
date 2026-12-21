@@ -13,6 +13,7 @@ pub const MAX_LISTING: u64 = 64 << 20;
 pub const MAX_PARTS: usize = 4096;
 pub const MAX_PLUGINS: usize = 1024;
 pub const MAX_BUILDS_PER_PART: usize = 64;
+pub const MAX_ITEMS_PER_PART: usize = 65_536;
 pub const MAX_DEPENDENCIES: usize = 256;
 pub const MAX_INSTALLED: u64 = 256 << 30;
 const DEPTH: usize = 16;
@@ -118,6 +119,13 @@ pub struct Part {
     pub signatures: Vec<Signature>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsFor {
+    pub id: String,
+    /// Optional least version of the plugin's package; empty for none.
+    pub version: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {
     pub id: String,
@@ -128,6 +136,8 @@ pub struct Manifest {
     pub source_url: String,
     pub source_revision: String,
     pub dependencies: Vec<Dependency>,
+    /// Soft relation to the plugin package whose models this package carries (RFC 0052).
+    pub models_for: Option<ModelsFor>,
     pub plugins: Vec<Plugin>,
     pub parts: Vec<Part>,
 }
@@ -143,7 +153,7 @@ impl Manifest {
             return Err(refused("the manifest is over 16 MiB"));
         }
         let v = crate::json::parse(bytes, DEPTH).map_err(|e| refused(format!("the manifest is not valid JSON: {e}")))?;
-        let d = Obj::new(&v, "the manifest", &["format", "version", "id", "name", "release", "license", "source", "dependencies", "plugins", "parts"])?;
+        let d = Obj::new(&v, "the manifest", &["format", "version", "id", "name", "release", "license", "source", "dependencies", "modelsFor", "plugins", "parts"])?;
         // The format first, so that another format's manifest is named as such, not as a missing field.
         if d.get("format") != Some(&Value::String("oscairn.package".into())) {
             if d.get("format") == Some(&Value::String("oscairn.library".into())) {
@@ -162,6 +172,7 @@ impl Manifest {
             source_url: String::new(),
             source_revision: String::new(),
             dependencies: Vec::new(),
+            models_for: None,
             plugins: Vec::new(),
             parts: Vec::new(),
         };
@@ -195,6 +206,9 @@ impl Manifest {
                     return Err(refused("it names more than 256 package dependencies"));
                 }
             }
+        }
+        if let Some(mf) = d.get("modelsFor").filter(|v| **v != Value::Null) {
+            m.models_for = Some(models_for_of(mf, &m.id)?);
         }
         let plugins = d.array("plugins")?;
         if plugins.len() > MAX_PLUGINS {
@@ -449,8 +463,12 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
                     return Err(refused(format!("an assets part names no license, or one too long: {}", p.id)));
                 }
             } else {
+                let items = o.array("items")?;
+                if items.len() > MAX_ITEMS_PER_PART {
+                    return Err(refused("a library part lists more than 65,536 items"));
+                }
                 let mut ids = BTreeSet::new();
-                for i in o.array("items")? {
+                for i in items {
                     let item = item(i)?;
                     if !ids.insert(item.id.clone()) {
                         return Err(refused(format!("an item twice in the library {}: {}", p.id, item.id)));
@@ -484,6 +502,29 @@ fn part(e: &Value, plugins: &[Plugin]) -> Result<Part> {
         Kind::Licenses => {}
     }
     Ok(p)
+}
+
+/// Soft relation to the plugin package whose models this package carries (RFC 0052):
+/// either a package ID string or `{"id": "<package ID>", "version": "<optional least version>"}`.
+fn models_for_of(v: &Value, self_id: &str) -> Result<ModelsFor> {
+    let (id, version, has_version) = match v {
+        Value::String(s) => (s.clone(), String::new(), false),
+        Value::Object(_) => {
+            let o = Obj::new(v, "modelsFor", &["id", "version"])?;
+            let id = o.str("id")?.to_owned();
+            let has_version = o.get("version").is_some();
+            let version = o.opt_str("version")?.unwrap_or_default().to_owned();
+            (id, version, has_version)
+        }
+        _ => return Err(refused("modelsFor is not a package ID or {id, version}")),
+    };
+    if !plain_id(&id) || id == self_id {
+        return Err(refused(format!("modelsFor package ID is wrong or the package itself: {id}")));
+    }
+    if has_version && !plain_id(&version) {
+        return Err(refused(format!("modelsFor version is wrong: {version}")));
+    }
+    Ok(ModelsFor { id, version })
 }
 
 /// A source as the manifest and its parts state it: an https:// address and a commit or tag.
