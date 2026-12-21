@@ -390,36 +390,9 @@ fn values(host: &oscairn_engine_core::graph::Host) -> BTreeMap<u32, (String, f64
     })
 }
 
-fn find_pickers(v: &Value, out: &mut BTreeMap<String, String>) {
-    match v {
-        Value::Object(members) => {
-            if fv::text(v.member("element")) == "item-picker" {
-                let id = fv::text(v.member("id"));
-                let type_ = fv::text(v.member("type"));
-                if !id.is_empty() && !type_.is_empty() {
-                    out.insert(id, type_);
-                }
-            }
-            for (_, child) in members {
-                find_pickers(child, out);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                find_pickers(child, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn layout_pickers(build: &Path, plugin: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    for file in oscairn_layout::files(build, plugin) {
-        let doc = fv::parse(&fv::slurp(&file)?)?;
-        find_pickers(&doc, &mut out);
-    }
-    Ok(out)
+/// Picker ID to item type, from oscairn::layoutPickers' reading of the build's layouts (as the C++ pickerTypes).
+fn picker_types(build: &Path, plugin: &str) -> BTreeMap<String, String> {
+    super::item_choice::layout_pickers(build, plugin).into_iter().map(|p| (p.id, p.kind)).collect()
 }
 
 fn compare_models(
@@ -555,11 +528,11 @@ fn check_item(item: &LibraryItem, t: &Target, copy: &Path, cancel: &AtomicBool) 
             copy_dir_recursive(&folder, copy)?;
         }
         let new_pickers = match &t.old {
-            Some(_) => layout_pickers(&t.build, &t.plugin.id)?,
+            Some(_) => picker_types(&t.build, &t.plugin.id),
             None => BTreeMap::new(),
         };
         let old_pickers = match &t.old {
-            Some(old) => layout_pickers(old, &t.plugin.id)?,
+            Some(old) => picker_types(old, &t.plugin.id),
             None => BTreeMap::new(),
         };
         let mut with: BTreeMap<usize, String> = BTreeMap::new();
