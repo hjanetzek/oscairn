@@ -79,7 +79,7 @@ fn stream_requests_and_channel_picking_cover_device_channel_rules() {
     assert_eq!((request.input_channels, request.output_channels, request.exact_channels), (0, 2, false));
     assert_eq!((request.output.as_str(), request.rate, request.frames), ("Studio", 48000.0, 256));
 
-    let config = AudioConfiguration { inputs: vec![4, 1], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16 };
+    let config = AudioConfiguration { inputs: vec![4, 1], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16, ..AudioConfiguration::default() };
     let request = make_stream_request(&config, "Interface", "Mic", 96000.0, 128);
     assert_eq!((request.input_channels, request.output_channels, request.exact_channels), (16, 16, true));
 
@@ -110,6 +110,11 @@ fn setting_validation_matches_device_selection_refusals() {
     assert_eq!(
         validate_device_setting(&now, &setting(None, Some(12345.0), None), &config, &settings, false).unwrap_err(),
         "12345 Hz is not a sample rate Studio offers (44100, 48000, 96000)"
+    );
+    // The rate is checked against the requested output (Headphones), not the current one (Studio offers 96000).
+    assert_eq!(
+        validate_device_setting(&now, &setting(Some("Headphones"), Some(96000.0), None), &config, &settings, false).unwrap_err(),
+        "96000 Hz is not a sample rate Headphones offers (48000)"
     );
     assert_eq!(
         validate_device_setting(&now, &setting(None, None, Some(100)), &config, &settings, false).unwrap_err(),
