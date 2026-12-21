@@ -15,14 +15,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-fn input_ports(midi: &MidiInput) -> Vec<(MidiInputPort, String)> {
-    midi.ports()
+fn collect_ports<P, E, F>(ports: Vec<P>, mut name: F) -> Result<Vec<(P, String)>, E>
+where
+    F: FnMut(&P) -> Result<String, E>,
+{
+    ports
         .into_iter()
-        .filter_map(|port| {
-            let name = midi.port_name(&port).ok()?;
-            Some((port, name))
+        .map(|port| {
+            let name = name(&port)?;
+            Ok((port, name))
         })
         .collect()
+}
+
+fn input_ports(midi: &MidiInput) -> Result<Vec<(MidiInputPort, String)>, midir::PortInfoError> {
+    collect_ports(midi.ports(), |port| midi.port_name(port))
 }
 
 fn print_inputs(ports: &[(MidiInputPort, String)]) {
@@ -98,7 +105,7 @@ fn run(mode: Mode) -> Result<(), String> {
     // main prints the error on stderr and exits 1 instead of showing (none).
     let mut midi = MidiInput::new("oscairn-midi-monitor").map_err(|error| error.to_string())?;
     midi.ignore(Ignore::None);
-    let ports = input_ports(&midi);
+    let ports = input_ports(&midi).map_err(|error| error.to_string())?;
     print_inputs(&ports);
     if mode == Mode::List {
         return Ok(());
@@ -186,6 +193,23 @@ fn main() -> ExitCode {
             eprintln!("oscairn-midi-monitor: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::collect_ports;
+
+    #[test]
+    fn naming_errors_are_returned() {
+        let result = collect_ports(vec![1, 2], |port| {
+            if *port == 2 {
+                Err("name failed")
+            } else {
+                Ok(format!("port {port}"))
+            }
+        });
+        assert_eq!(result, Err("name failed"));
     }
 }
 
