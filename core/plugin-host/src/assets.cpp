@@ -108,6 +108,18 @@ namespace oscairn::assets
                 at = end + 1;
             }
         }
+        // RFC 0052's model-reference grammar, shared with performance.cpp's validItemType/validItemHash.
+        bool validModelReference(const std::string& type,const std::string& id,const std::string& hash){
+            if(type.size()>128 || type.find('.')==std::string::npos || id.empty() || id.size()>64 || hash.size()!=64)return false;
+            for(size_t at=0;;){
+                const auto end=type.find('.',at);
+                const auto word=type.substr(at,end==std::string::npos?std::string::npos:end-at);
+                if(word.empty() || !std::all_of(word.begin(),word.end(),[](char c){return (c>='a'&&c<='z') || (c>='0'&&c<='9') || c=='-';}))return false;
+                if(end==std::string::npos)break;
+                at=end+1;
+            }
+            return std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0'&&c<='9') || (c>='a'&&c<='f');});
+        }
         int64_t modified(const fs::path& file) { return int64_t(fs::last_write_time(file).time_since_epoch().count()); }
         fs::path defaultRoot()
         {
@@ -613,7 +625,7 @@ namespace oscairn::assets
         const auto colon=ref.path.find(':');
         if(ref.library.empty() && colon!=std::string::npos){
             const auto type=ref.path.substr(0,colon),id=ref.path.substr(colon+1);
-            if(type.find('.')!=std::string::npos && type!="sample" && type!="waveform"){
+            if(validModelReference(type,id,ref.sha256)){
                 if(items){
                     std::vector<oscairn_item_t> listed(OSCAIRN_ITEMS_MAX);
                     const auto count=std::min<uint32_t>(items(type.c_str(),0,listed.data(),static_cast<uint32_t>(listed.size())),OSCAIRN_ITEMS_MAX);
