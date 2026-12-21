@@ -581,6 +581,8 @@ namespace oscairn
         // missingItems (RFC 0052): each model item the installed Performances and Sounds name that
         // neither the archive nor the device has with that hash, {type, id, sha256}, sorted.
         struct ItemRef { std::string type, id, sha256; };
+        // RFC 0052 slice 8: a saved Performance or Sound whose removed model is the load rule's step 1 or 2 pick.
+        struct RemovalWarning { std::string kind, id = {}, name = {}; };
         struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::vector<ItemRef> missingItems = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
         // A format 4 package (RFC 0050) installs every required part (this device's builds), and
         // the optional parts named in `optional` (their IDs), every one the archive holds when it
@@ -593,7 +595,7 @@ namespace oscairn
         struct InstalledLibrary { std::string id, name; uint32_t items = 0; };
         virtual std::vector<InstalledLibrary> libraries() = 0;
         virtual void uninstallLibrary(const std::string& library) = 0; // its items go; Performances keep their parts, copies, and samples
-        virtual void deleteLibraryItem(const std::string& item) = 0;   // a locked library's comes back when it is installed again
+        virtual std::vector<RemovalWarning> deleteLibraryItem(const std::string& item) = 0;   // a locked library's comes back when it is installed again
         // The plugin store (RFC 0006): the plugin builds installed from archives or added, by
         // platform, with their size on disk, the library items that use the plugin (names), and
         // whether the open Performance plays this device's build from the store. license: the SPDX
@@ -727,7 +729,7 @@ namespace oscairn
         // fetching only that part (a job, as installFromRepository's), or removed alone, its locked
         // library going and the user's copies staying. The choice is remembered for updates.
         virtual uint64_t addPackagePart(const std::string& id, const std::string& part) = 0;
-        virtual void removePackagePart(const std::string& id, const std::string& part) = 0;
+        virtual std::vector<RemovalWarning> removePackagePart(const std::string& id, const std::string& part) = 0;
         virtual PackageJob packageJob(uint64_t id) = 0;
         // The packages installed here (RFC 0031), each version once: its ID, version, kind
         // ("plugin", "asset" or "library") and the repository's address it came from. Each install
@@ -759,7 +761,7 @@ namespace oscairn
         // after what used it. version empty: every installed version of the ID.
         struct PackagePart { std::string id, version, kind, name; uint64_t bytes = 0; };
         struct PackageDependent { std::string kind, id = {}, name = {}, version = {}; uint32_t items = 0; std::vector<std::string> examples = {}; };
-        struct PackageRemoval { PackagePart package; std::vector<PackageDependent> dependents; std::vector<PackagePart> unused; };
+        struct PackageRemoval { PackagePart package; std::vector<PackageDependent> dependents; std::vector<PackagePart> unused; std::vector<RemovalWarning> warnings; };
         virtual PackageRemoval packageRemoval(const std::string& id, const std::string& version = {}) = 0;
         // Removes it by its kind's removal (packages.uninstall), with those of `unused` named in
         // withUnused (or all), reckoned again now; refused, nothing removed, while it has

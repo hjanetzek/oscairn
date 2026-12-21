@@ -8,7 +8,7 @@ use super::packages_read::{
     settle_apps, store_folder, stored_builds, stored_identity, write_recorded, InstalledPackage, PackagePart, PackagePartInfo, Recorded,
     RECORDED_MUTEX,
 };
-use super::Session;
+use super::{RemovalWarning, Session};
 use crate::files::data_home;
 use crate::json::{self, Value};
 use oscairn_package::container::Container;
@@ -359,7 +359,7 @@ impl Session {
 
     /// `Session::removePackagePart` (`performance.cpp`): remove an optional library part of an
     /// installed format 4 package.
-    pub fn remove_package_part(&mut self, id: &str, part: &str) -> Result<(), String> {
+    pub fn remove_package_part(&mut self, id: &str, part: &str) -> Result<Vec<RemovalWarning>, String> {
         let _lock = RECORDED_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut all, _) = read_recorded()?;
         let Some(r) = all.iter_mut().find(|x| x.package.id == id && x.package.kind == "package") else {
@@ -370,6 +370,9 @@ impl Session {
             return Err(refuse(format!("{part} is not an optional part of {id} installed here")));
         };
         let mut lib = open_library()?;
+        lib.rescan();
+        let removed: Vec<_> = lib.all_items().iter().filter(|item| item.library == part).cloned().collect();
+        let warnings = super::library::removal_warnings(&lib, &data_home()?.join("assets"), &removed);
         let _ = fs::remove_dir_all(lib.libraries().join(part));
         if idx < r.grants.len() {
             r.grants.remove(idx);
@@ -387,7 +390,7 @@ impl Session {
         lib.forget_orphans();
         self.library = None;
         self.item_listing.forget();
-        Ok(())
+        Ok(warnings)
     }
 
     /// `refuseDependents` (`performance.cpp`): refuse removal when another installed package depends on it.

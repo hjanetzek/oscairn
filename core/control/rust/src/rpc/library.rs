@@ -4,7 +4,15 @@
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result};
 use crate::files::library::{fields_json, LibraryQuery};
 use crate::json::{quote, Value};
-use crate::session::{LibraryError, PerformanceInfo, Session};
+use crate::session::{LibraryError, PerformanceInfo, RemovalWarning, Session};
+
+pub(super) fn warnings_json(warnings: &[RemovalWarning]) -> String {
+    warnings
+        .iter()
+        .map(|w| format!(r#"{{"kind":{},"id":{},"name":{}}}"#, quote(&w.kind), quote(&w.id), quote(&w.name)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn map_error(err: LibraryError) -> Failure {
     match err {
@@ -109,8 +117,9 @@ pub(super) fn handle(session: &mut Session, method: &str, p: &Value) -> Result<S
         "library.delete" => {
             fields(p, &["id"])?;
             let id = string(p.member("id"))?;
-            session.delete_library_item(id).map_err(failed)?;
-            Ok(r#"{"accepted":true}"#.to_owned())
+            let warnings = session.delete_library_item(id).map_err(failed)?;
+            let extra = if warnings.is_empty() { String::new() } else { format!(",\"warnings\":[{}]", warnings_json(&warnings)) };
+            Ok(format!(r#"{{"accepted":true{extra}}}"#))
         }
         _ => Err(Failure::new(-32601, "Method not found")),
     }

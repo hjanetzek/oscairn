@@ -720,6 +720,42 @@ std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wante
     for(const auto& d:wanted)if(const auto step=pickItem(d,all,pick);(step==0 || step==3) && out.size()<4096)out.push_back(d);
     return out;
 }
+
+// RFC 0052 slice 8: saved Performances and Sounds whose dependencies are satisfied by an item being
+// removed at load-rule steps 1 or 2. A different remaining copy is the pick and is not warned about.
+std::vector<Control::RemovalWarning> removalWarnings(Library& l,assets::Store& assets,const std::vector<Control::LibraryItem>& removed){
+    std::vector<Control::LibraryItem> saved;
+    for(const auto& item:l.allItems())if(item.kind=="performance" || item.kind=="sound")saved.push_back(item);
+    std::error_code e;
+    for(const auto& [folder,refs]:assets.roots())for(const auto* kind:{"performance","sound"}){
+        const auto document=folder/documentOf(kind);if(!fs::exists(document,e))continue;
+        try{
+            const auto bytes=state_files::read(document,4*1024*1024);
+            const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+            if(!doc)continue;
+            Control::LibraryItem item;item.kind=kind;item.path=folder.string();
+            item.id=text(field(field(doc.get(),"info"),"id"));item.name=text(field(field(doc.get(),"info"),"name"));
+            saved.push_back(std::move(item));
+        }catch(const std::exception&){}
+    }
+    std::sort(saved.begin(),saved.end(),[](const auto& a,const auto& b){return std::tie(a.kind,a.id,a.path,a.name)<std::tie(b.kind,b.id,b.path,b.name);});
+    std::vector<Control::RemovalWarning> out;
+    std::set<std::tuple<std::string,std::string,std::string>> seen;
+    for(const auto& item:saved)try{
+        const auto bytes=state_files::read(fs::path(item.path)/documentOf(item.kind),4*1024*1024);
+        const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+        if(!doc)continue;
+        for(const auto& d:savedItemDependencies(doc.get())){
+            Control::LibraryItem pick;const auto step=pickItem(d,l.allItems(),pick);
+            if(step!=1 && step!=2)continue;
+            const auto gone=std::find_if(removed.begin(),removed.end(),[&](const auto& r){return fs::path(r.path)==fs::path(pick.path);});
+            if(gone==removed.end())continue;
+            if(seen.insert({item.kind,item.id,item.path}).second)out.push_back({item.kind,item.id,item.name.empty()?"Untitled":item.name});
+        }
+    }catch(const std::exception&){} // an unreadable saved document cannot be named as a dependent
+    std::sort(out.begin(),out.end(),[](const auto& a,const auto& b){return std::tie(a.kind,a.id,a.name)<std::tie(b.kind,b.id,b.name);});
+    return out;
+}
 }
 
 void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
@@ -4228,23 +4264,28 @@ std::vector<std::pair<Control::InstalledPackage,std::vector<std::string>>> Sessi
     return out;
 }
 
-void Session::removePackagePart(const std::string& id,const std::string& part) {
+std::vector<Control::RemovalWarning> Session::removePackagePart(const std::string& id,const std::string& part) {
     std::lock_guard lock(recordedMutex);
     auto all=readRecorded();
     const auto r=std::find_if(all.begin(),all.end(),[&](const auto& x){return x.package.id==id && x.package.kind=="package";});
     if(r==all.end())refuse("no package "+id+" with parts is installed");
     const auto q=std::find_if(r->package.parts.begin(),r->package.parts.end(),[&](const auto& x){return x.id==part && x.kind=="library";});
     if(q==r->package.parts.end() || q->role!="optional")refuse(part+" is not an optional part of "+id+" installed here");
+    auto& l=library();l.rescan();
+    std::vector<Control::LibraryItem> removed;
+    for(const auto& item:l.allItems())if(item.library==part)removed.push_back(item);
+    const auto warnings=removalWarnings(l,assets_,removed);
     // Only that library goes: items the user copied or edited are the user's (RFC 0050, "Part roles").
     std::error_code e;
-    fs::remove_all(library().libraries()/part,e);
+    fs::remove_all(l.libraries()/part,e);
     if(size_t(q-r->package.parts.begin())<r->grants.size())r->grants.erase(r->grants.begin()+(q-r->package.parts.begin()));
     if(size_t(q-r->package.parts.begin())<r->partBuilds.size())r->partBuilds.erase(r->partBuilds.begin()+(q-r->package.parts.begin()));
     r->listings.erase(r->listings.begin()+(q-r->package.parts.begin()));
     r->package.parts.erase(q);
     std::erase(r->optional,part);
     writeRecorded(all);
-    library().rescan();library().forgetOrphans();
+    l.rescan();l.forgetOrphans();
+    return warnings;
 }
 
 void Session::forgetRemoved() {
@@ -4617,6 +4658,11 @@ Control::PackageRemoval Session::packageRemoval(const std::string& id,const std:
             for(const auto& u:units)if(u.listed && u.part.id==c){out.unused.push_back(u.part);out.unused.back().bytes=sized(u);here=true;}
             if(here){going.push_back({c,{}});more=true;}
         }
+    std::set<std::string> removedLibraries;
+    for(const auto& u:units)if(u.listed && among({target},u))for(const auto& library:u.libraryIds)removedLibraries.insert(library);
+    std::vector<Control::LibraryItem> removed;
+    for(const auto& item:l.allItems())if(removedLibraries.count(item.library))removed.push_back(item);
+    out.warnings=removalWarnings(l,assets_,removed);
     return out;
 }
 
@@ -4749,13 +4795,16 @@ void Session::addPluginBuild(const std::string& format,const std::string& id,con
     storeBuild(format,id,version,name,forPlatform,build,buildSignatures(build,format,id,version,forPlatform,bundleDigest(build)));
 }
 
-void Session::deleteLibraryItem(const std::string& id) {
+std::vector<Control::RemovalWarning> Session::deleteLibraryItem(const std::string& id) {
     auto& l=library();
     const auto* item=l.find(id);
     if(!item)bad("no such library item");
     if(item->inPlace)bad("an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead");
-    fs::remove_all(item->path);
+    const auto removed=*item;
+    const auto warnings=removalWarnings(l,assets_,{removed});
+    fs::remove_all(removed.path);
     l.rescan();l.forgetOrphans();
+    return warnings;
 }
 
 void Session::libraryEdit(const std::string& id,const PerformanceInfo& edit) {
