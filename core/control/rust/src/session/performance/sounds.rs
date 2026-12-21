@@ -333,7 +333,15 @@ impl Session {
         self.performance.notices = std::mem::take(&mut p.notices); // this Sound's notices replace the last load's
         let old_part = self.find_part(part_id)?.clone();
         // Check the existing and incoming controls together before restoring a node or changing a part.
-        let control_merge = prepare_sound_controls(&self.controls.list, self.controls.next, part_id, &p.sections.macros)?;
+        // The C++ numbers the Sound's controls when it parses them and does not take the numbers back on a
+        // later failure (performance.cpp loadSoundInto), so a refusal from here on still uses them.
+        let control_merge = match prepare_sound_controls(&self.controls.list, self.controls.next, part_id, &p.sections.macros) {
+            Ok(merge) => merge,
+            Err(error) => {
+                self.controls.next = self.controls.next.saturating_add(u32::try_from(p.sections.macros.len()).unwrap_or(u32::MAX));
+                return Err(error);
+            }
+        };
         let old_nodes = super::super::controls::part_nodes(&old_part);
         let sound_part = p.parts.first().cloned().ok_or_else(|| bad("a Sound has no part"))?;
         let info = p.info.clone();
@@ -438,6 +446,7 @@ impl Session {
                     self.performance.loaded.remove(&node);
                 }
                 let _ = self.sync_wires();
+                self.controls.next = control_merge.next_control;
                 return Err(error);
             }
         };
