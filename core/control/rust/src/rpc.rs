@@ -270,6 +270,8 @@ const GRANTS: &[(&str, u32)] = &[
     ("assets.uninstall", LIBRARY),
     ("assets.collect", LIBRARY),
     ("assets.items", LIBRARY),
+    ("assets.chosen", LIBRARY),
+    ("assets.choose", EDIT),
     ("record.start", LIBRARY),
     ("record.stop", LIBRARY),
     ("record.retro", LIBRARY),
@@ -1114,7 +1116,9 @@ fn invoke(session: &mut Session, client: &mut JsonRpc, relay: Option<&mut (dyn A
         "versions.plan" | "versions.move" | "versions.job" | "versions.moves" | "versions.undo" | "versions.forget" | "parts.useVersion" => {
             versions::dispatch(session, method, p)
         }
-        "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" | "assets.items" => assets::dispatch(session, method, p),
+        "assets.register" | "assets.import" | "assets.libraries" | "assets.uninstall" | "assets.collect" | "assets.items" | "assets.chosen" | "assets.choose" => {
+            assets::dispatch(session, method, p)
+        }
         "packages.repositories" => repositories::repositories(session, p),
         "packages.addRepository" | "packages.removeRepository" | "packages.enableRepository" | "packages.setDeviceRepositories" => {
             repositories::mutate(session, method, p)
@@ -2040,6 +2044,14 @@ fn integer(v: Option<&Value>, maximum: u32) -> Result<u32> {
         return Err(invalid("Integer outside permitted range"));
     }
     Ok(n as u32)
+}
+/// A whole number of either sign, exact in a double (json_rpc.cpp's whole: RFC 0052's plain values of a stepped parameter).
+fn whole(v: Option<&Value>) -> Result<i64> {
+    let n = number(v)?;
+    if n.abs() > 9_007_199_254_740_992.0 || n.floor() != n {
+        return Err(invalid("Integer outside permitted range"));
+    }
+    Ok(n as i64)
 }
 fn boolean(v: Option<&Value>) -> Result<bool> {
     match v {

@@ -75,6 +75,7 @@ const char* effect[]{CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, nullptr};
 // v2_hang never returns from a state load (two minutes), v2_hog takes 1 GiB in one (a version move's worker limits).
 #if defined(FIXTURE_v2) || defined(FIXTURE_v2_changed) || defined(FIXTURE_v2_ports) || defined(FIXTURE_v2_sound) || defined(FIXTURE_v2_added) || defined(FIXTURE_v2_added_loud) || defined(FIXTURE_v2_hang) || defined(FIXTURE_v2_hog)
 #define FIXTURE_VERSION "2"
+#define FIXTURE_RESOLVES_MODELS 1
 #else
 #define FIXTURE_VERSION "1"
 #endif
@@ -183,6 +184,131 @@ struct Plugin {
     static Plugin& get(const clap_plugin_t* p) { return *static_cast<Plugin*>(p->plugin_data); }
     void main() const { if (!check || !check->is_main_thread(host)) ++threadErrors; }
     void audio() const { if (!check || !check->is_audio_thread(host)) ++threadErrors; }
+    bool setItem(const char* picker, const char* type, const oscairn_item_t* item, char* message, uint32_t message_capacity) {
+        main();
+        auto fail = [&](const char* reason) {
+            if (message && message_capacity > 0) std::snprintf(message, message_capacity, "%s", reason);
+            return false;
+        };
+        if (!picker) return fail("Unknown picker");
+        Picker* slot = nullptr;
+        for (auto& pk : pickers) if (!std::strcmp(pk.id, picker)) slot = &pk;
+        if (!slot) return fail("Unknown picker");
+        if (!type || std::strcmp(type, "org.kick.test.model") != 0) return fail("Unsupported item type");
+        auto publish = [&](Model* next) {
+            slot->reclaim();
+            if (!active) {
+                delete slot->active;
+                slot->active = next;
+                if (Model* stale = slot->pending.exchange(nullptr, std::memory_order_acq_rel))
+                    if (stale != clearModelSentinel()) delete stale;
+            } else {
+                Model* token = next ? next : clearModelSentinel();
+                if (Model* stale = slot->pending.exchange(token, std::memory_order_acq_rel))
+                    if (stale != clearModelSentinel()) delete stale;
+            }
+            if (auto* hostState = static_cast<const clap_host_state_t*>(host->get_extension(host, CLAP_EXT_STATE)))
+                if (hostState->mark_dirty) hostState->mark_dirty(host);
+        };
+        if (!item) {
+            slot->chosenId.clear();
+            slot->chosenSha256.clear();
+            publish(nullptr);
+            return true;
+        }
+        if (std::strcmp(item->type, "org.kick.test.model") != 0) return fail("Item type mismatch");
+        if (item->version > 1) return fail("Unsupported model version");
+        if (!item->id[0] || !item->sha256[0] || !item->path[0]) return fail("Incomplete item");
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(item->path, ec);
+        if (ec || size == 0 || size > (4u << 20)) return fail("Cannot read model file");
+        std::ifstream f(item->path, std::ios::binary);
+        if (!f) return fail("Cannot read model file");
+        std::string doc(size_t(size), '\0');
+        if (!f.read(doc.data(), std::streamsize(doc.size()))) return fail("Cannot read model file");
+        Model parsed{};
+        const auto scaleKey = doc.find("\"scale\"");
+        if (scaleKey == std::string::npos) return fail("Malformed model document");
+        const auto colon = doc.find(':', scaleKey + 7);
+        if (colon == std::string::npos) return fail("Malformed model document");
+        char* end = nullptr;
+        const float scale = std::strtof(doc.c_str() + colon + 1, &end);
+        if (!end || end == doc.c_str() + colon + 1 || !std::isfinite(scale) || scale <= 0.f || scale > 4.f)
+            return fail("Malformed model document");
+        parsed.scale = scale;
+        const auto fitsKey = doc.find("\"fits\"");
+        if (fitsKey != std::string::npos) {
+            const auto fc = doc.find(':', fitsKey + 6);
+            if (fc == std::string::npos) return fail("Malformed model document");
+            size_t pos = fc + 1;
+            auto blanks = [&] { while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n')) ++pos; };
+            blanks();
+            bool every = false; // RFC 0052's info.fits names its field: {"mode": 2}; without "mode" it fits every mode
+            if (pos < doc.size() && doc[pos] == '{') {
+                const auto close = doc.find('}', pos), key = doc.find("\"mode\"", pos);
+                if (key == std::string::npos || key > close) every = true;
+                else if (const auto c = doc.find(':', key + 6); c == std::string::npos) return fail("Malformed model document");
+                else { pos = c + 1; blanks(); }
+            }
+            parsed.fitsMask = every ? 0x1Fu : 0;
+            if (every) {}
+            else if (pos < doc.size() && doc[pos] == '[') {
+                ++pos;
+                int count = 0;
+                while (pos < doc.size()) {
+                    while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n' || doc[pos] == ',')) ++pos;
+                    if (pos < doc.size() && doc[pos] == ']') { ++pos; break; }
+                    char* ne = nullptr;
+                    const long v = std::strtol(doc.c_str() + pos, &ne, 10);
+                    if (!ne || ne == doc.c_str() + pos || v < 0 || v > 4 || ++count > 64) return fail("Malformed model document");
+                    parsed.fitsMask |= (1u << v);
+                    pos = size_t(ne - doc.c_str());
+                }
+                if (count == 0) return fail("Malformed model document");
+            } else {
+                char* ne = nullptr;
+                const long v = std::strtol(doc.c_str() + pos, &ne, 10);
+                if (!ne || ne == doc.c_str() + pos || v < 0 || v > 4) return fail("Malformed model document");
+                parsed.fitsMask = (1u << v);
+            }
+        }
+        if (slot->modeFiltered) {
+            const int curMode = int(std::lround(mode.load(std::memory_order_acquire)));
+            if (curMode < 0 || curMode >= 32 || !(parsed.fitsMask & (1u << curMode)))
+                return fail("Model does not fit the current mode");
+        }
+        slot->chosenId = item->id;
+        slot->chosenSha256 = item->sha256;
+        publish(new Model(parsed));
+        return true;
+    }
+    // Restore a state's {picker,type,id,sha256}. v1 keeps the saved hash for the move comparison;
+    // v2 resolves it through draft-5 by RFC 0052's four steps, falling back to the built-in.
+    bool restore(const std::string& picker, const std::string& type, const std::string& id, const std::string& sha256, bool resolve) {
+        Picker* slot = nullptr;
+        for (auto& pk : pickers) if (pk.id == picker) slot = &pk;
+        if (!slot) return true; // a picker absent from this version's layout is not a load failure
+        if (type != "org.kick.test.model" || id.empty() || sha256.size() != 64) return false;
+        if (!resolve) {
+            slot->chosenId = id;
+            slot->chosenSha256 = sha256;
+            return true;
+        }
+        const auto* assets = static_cast<const oscairn_host_assets_t*>(host->get_extension(host, OSCAIRN_EXT_ASSETS));
+        if (!assets || !assets->item_count || !assets->item_get) return setItem(picker.c_str(), type.c_str(), nullptr, nullptr, 0);
+        const uint32_t n = assets->item_count(host, type.c_str(), 1); // this fixture reads model document version 1
+        oscairn_item_t exact{}, byHash{}, byId{};
+        bool haveExact = false, haveHash = false, haveId = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            oscairn_item_t item{};
+            if (!assets->item_get(host, i, &item)) return false;
+            if (!haveExact && id == item.id && sha256 == item.sha256) { exact = item; haveExact = true; break; }
+            if (!haveHash && sha256 == item.sha256) { byHash = item; haveHash = true; }
+            if (!haveId && id == item.id) { byId = item; haveId = true; }
+        }
+        const oscairn_item_t* chosen = haveExact ? &exact : haveHash ? &byHash : haveId ? &byId : nullptr;
+        return setItem(picker.c_str(), type.c_str(), chosen, nullptr, 0);
+    }
     Plugin(const clap_host_t* h, int k) : host(h), check(nullptr), kind(k) {
         pickers[0].id = "primary"; pickers[0].modeFiltered = false;
         pickers[1].id = "filtered"; pickers[1].modeFiltered = true;
@@ -217,6 +343,13 @@ struct Plugin {
                         }
                     }
                 }
+            }
+            // Test hook: choose a saved reference at init so the fixture can write a state naming a model.
+            if (const char* pick = std::getenv("KICK_FIXTURE_PICK_ON_INIT")) {
+                const std::string spec(pick);
+                const auto first = spec.find(':'), second = spec.find(':', first + 1), third = spec.find(':', second + 1);
+                if (first == std::string::npos || second == std::string::npos || third == std::string::npos || spec.find(':', third + 1) != std::string::npos) return false;
+                if (!s.restore(spec.substr(0, first), spec.substr(first + 1, second - first - 1), spec.substr(second + 1, third - second - 1), spec.substr(third + 1), true)) return false;
             }
             return true;
         };
@@ -492,6 +625,14 @@ struct Plugin {
                 for (size_t i = 0; i < sizeof(value); ++i) if (out->write(out, bytes + i, 1) != 1) return false;
                 auto asset = get(p).asset;
                 if (!asset.empty() && asset[0] == '\x03') asset += "process " + std::to_string(get(p).processCount.load()) + ' ' + std::to_string(get(p).processGot.load()) + '\n';
+                std::string choices;
+                for (const auto& pk : get(p).pickers) if (!pk.chosenId.empty()) {
+                    choices += pk.id; choices.push_back('\0');
+                    choices += "org.kick.test.model"; choices.push_back('\0');
+                    choices += pk.chosenId; choices.push_back('\0');
+                    choices += pk.chosenSha256; choices.push_back('\0');
+                }
+                if (!choices.empty()) asset = '\x06' + choices + (asset.empty() ? std::string() : '\x07' + asset);
                 if (!asset.empty() && out->write(out, asset.data(), asset.size()) != int64_t(asset.size())) return false;
                 return !(get(p).kind == 10 && value > .65);
             },
@@ -531,6 +672,31 @@ struct Plugin {
                 // sampler's state with a library reference must (RFC 0009).
                 std::string asset; char chunk[256]; int64_t got;
                 while ((got = in->read(in, chunk, sizeof chunk)) > 0) asset.append(chunk, size_t(got));
+                // A private picker block: four NUL-ended fields per choice, then an optional old asset after \x07.
+                if (!asset.empty() && asset[0] == '\x06') {
+#ifdef FIXTURE_RESOLVES_MODELS
+                    const bool resolve = true;
+#else
+                    const bool resolve = false;
+#endif
+                    size_t cursor = 1;
+                    auto field = [&](size_t& at, std::string& out) {
+                        if (at >= asset.size()) return false;
+                        const auto end = asset.find('\0', at);
+                        if (end == std::string::npos) return false;
+                        out = asset.substr(at, end - at);
+                        at = end + 1;
+                        return true;
+                    };
+                    while (cursor < asset.size() && asset[cursor] != '\x07') {
+                        std::string picker, type, id, sha256;
+                        if (!field(cursor, picker) || !field(cursor, type) || !field(cursor, id) || !field(cursor, sha256) ||
+                            picker.empty() || type.empty() || id.empty() || sha256.empty()) return false;
+                        if (!s.restore(picker, type, id, sha256, resolve)) return false;
+                    }
+                    if (cursor < asset.size() && asset[cursor] == '\x07') ++cursor;
+                    asset = asset.substr(cursor);
+                }
                 // Or "\x01" and a file's absolute path: a file it made, kept through oscairn.assets
                 // draft 3's create, its state naming the reference from then on.
                 if (asset.size() > 1 && asset[0] == '\x01') {
@@ -701,93 +867,7 @@ struct Plugin {
         if (!std::strcmp(id, CLAP_EXT_GUI)) return get(plugin).kind == 1 ? &gui : nullptr;
         static const oscairn_plugin_item_choice_t itemChoice{
             [](const clap_plugin_t* p, const char* picker, const char* type, const oscairn_item_t* item, char* message, uint32_t message_capacity) -> bool {
-                auto& s = get(p); s.main();
-                auto fail = [&](const char* reason) {
-                    if (message && message_capacity > 0) std::snprintf(message, message_capacity, "%s", reason);
-                    return false;
-                };
-                if (!picker) return fail("Unknown picker");
-                Picker* slot = nullptr;
-                for (auto& pk : s.pickers) if (!std::strcmp(pk.id, picker)) slot = &pk;
-                if (!slot) return fail("Unknown picker");
-                if (!type || std::strcmp(type, "org.kick.test.model") != 0) return fail("Unsupported item type");
-                auto publish = [&](Model* next) {
-                    slot->reclaim();
-                    if (!s.active) {
-                        delete slot->active;
-                        slot->active = next;
-                        if (Model* stale = slot->pending.exchange(nullptr, std::memory_order_acq_rel))
-                            if (stale != clearModelSentinel()) delete stale;
-                    } else {
-                        Model* token = next ? next : clearModelSentinel();
-                        if (Model* stale = slot->pending.exchange(token, std::memory_order_acq_rel))
-                            if (stale != clearModelSentinel()) delete stale;
-                    }
-                    if (auto* hostState = static_cast<const clap_host_state_t*>(s.host->get_extension(s.host, CLAP_EXT_STATE)))
-                        if (hostState->mark_dirty) hostState->mark_dirty(s.host);
-                };
-                if (!item) {
-                    slot->chosenId.clear();
-                    slot->chosenSha256.clear();
-                    publish(nullptr);
-                    return true;
-                }
-                if (std::strcmp(item->type, "org.kick.test.model") != 0) return fail("Item type mismatch");
-                if (item->version > 1) return fail("Unsupported model version");
-                if (!item->id[0] || !item->sha256[0] || !item->path[0]) return fail("Incomplete item");
-                std::error_code ec;
-                const auto size = std::filesystem::file_size(item->path, ec);
-                if (ec || size == 0 || size > (4u << 20)) return fail("Cannot read model file");
-                std::ifstream f(item->path, std::ios::binary);
-                if (!f) return fail("Cannot read model file");
-                std::string doc(size_t(size), '\0');
-                if (!f.read(doc.data(), std::streamsize(doc.size()))) return fail("Cannot read model file");
-                Model parsed{};
-                const auto scaleKey = doc.find("\"scale\"");
-                if (scaleKey == std::string::npos) return fail("Malformed model document");
-                const auto colon = doc.find(':', scaleKey + 7);
-                if (colon == std::string::npos) return fail("Malformed model document");
-                char* end = nullptr;
-                const float scale = std::strtof(doc.c_str() + colon + 1, &end);
-                if (!end || end == doc.c_str() + colon + 1 || !std::isfinite(scale) || scale <= 0.f || scale > 4.f)
-                    return fail("Malformed model document");
-                parsed.scale = scale;
-                const auto fitsKey = doc.find("\"fits\"");
-                if (fitsKey != std::string::npos) {
-                    const auto fc = doc.find(':', fitsKey + 6);
-                    if (fc == std::string::npos) return fail("Malformed model document");
-                    size_t pos = fc + 1;
-                    while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n')) ++pos;
-                    parsed.fitsMask = 0;
-                    if (pos < doc.size() && doc[pos] == '[') {
-                        ++pos;
-                        int count = 0;
-                        while (pos < doc.size()) {
-                            while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n' || doc[pos] == ',')) ++pos;
-                            if (pos < doc.size() && doc[pos] == ']') { ++pos; break; }
-                            char* ne = nullptr;
-                            const long v = std::strtol(doc.c_str() + pos, &ne, 10);
-                            if (!ne || ne == doc.c_str() + pos || v < 0 || v > 4 || ++count > 64) return fail("Malformed model document");
-                            parsed.fitsMask |= (1u << v);
-                            pos = size_t(ne - doc.c_str());
-                        }
-                        if (count == 0) return fail("Malformed model document");
-                    } else {
-                        char* ne = nullptr;
-                        const long v = std::strtol(doc.c_str() + pos, &ne, 10);
-                        if (!ne || ne == doc.c_str() + pos || v < 0 || v > 4) return fail("Malformed model document");
-                        parsed.fitsMask = (1u << v);
-                    }
-                }
-                if (slot->modeFiltered) {
-                    const int curMode = int(std::lround(s.mode.load(std::memory_order_acquire)));
-                    if (curMode < 0 || curMode >= 32 || !(parsed.fitsMask & (1u << curMode)))
-                        return fail("Model does not fit the current mode");
-                }
-                slot->chosenId = item->id;
-                slot->chosenSha256 = item->sha256;
-                publish(new Model(parsed));
-                return true;
+                return get(p).setItem(picker, type, item, message, message_capacity);
             },
             [](const clap_plugin_t* p, const char* picker, char* id, char* sha256) -> bool {
                 auto& s = get(p); s.main();

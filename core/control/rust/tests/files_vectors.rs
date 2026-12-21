@@ -1062,6 +1062,7 @@ fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                         kind: text_of(a.and_then(|a| a.member("kind"))),
                         source: text_of(a.and_then(|a| a.member("source"))),
                         id: text_of(a.and_then(|a| a.member("id"))),
+                        ..LibraryQuery::default()
                     };
                     let r = l.query(&q);
                     let mut o = format!("total {}", r.total);
@@ -1715,7 +1716,7 @@ fn layouts_drawn(folder: &Path, cases: &[(String, Vec<u8>)], sets: &HashMap<Stri
             (false, Ok(l)) => {
                 // What version 2 added is empty in every file the old reader drew (no nested pages, no tabs block, no widgets, no
                 // selections).
-                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", widgets: []", "").replace(", places: [-1, -1, -1]", "").replace(", selections: []", "").replace(" }, None)", " })");
+                let new = format!("{l:?}").replace(", tab: None", "").replace(", tabs: [], groups: []", "").replace(", widgets: []", "").replace(", places: [-1, -1, -1]", "").replace(", selections: []", "").replace(", pickers: []", "").replace(" }, None)", " })");
                 if new == old {
                     continue;
                 }

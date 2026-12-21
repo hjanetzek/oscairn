@@ -3,6 +3,7 @@
 //! matching core/control/src/json_rpc.cpp.
 
 use super::packages_install::models_for_json;
+use super::library::warnings_json;
 use super::packages_read::{part_json, parts_json};
 use super::{array, boolean, fields, join, string, Failure, Result};
 use crate::json::{quote, Value};
@@ -77,8 +78,9 @@ pub(super) fn remove_part(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &["id", "part"])?;
     let id = string(p.member("id"))?;
     let part = string(p.member("part"))?;
-    session.remove_package_part(id, part).map_err(|e| Failure::new(-32005, e))?;
-    Ok(r#"{"accepted":true}"#.to_owned())
+    let warnings = session.remove_package_part(id, part).map_err(|e| Failure::new(-32005, e))?;
+    let extra = if warnings.is_empty() { String::new() } else { format!(",\"warnings\":[{}]", warnings_json(&warnings)) };
+    Ok(format!(r#"{{"accepted":true{extra}}}"#))
 }
 
 pub(super) fn uninstall(session: &mut Session, p: &Value) -> Result<String> {

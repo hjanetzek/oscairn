@@ -61,7 +61,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
 - [ ] 7. **Version moves report model changes** (bounded). `versions.job`'s items gain `models`, and an
       item whose models differ is `changed` ([below](#version-moves)). Tests: `control-version-moves` and the
       Rust move tests, with a fixture plugin whose state names a model.
-- [ ] 8. **Removal warnings** (bounded). `packages.removal`, `packages.removePart` and `library.delete`
+- [x] 8. **Removal warnings** (bounded). `packages.removal`, `packages.removePart` and `library.delete`
       name the saved Performances and Sounds whose `dependencies.items` an item they remove satisfies
       ([below](#removing-a-model)). Tests in `control-package` and the Rust package tests.
 
@@ -74,7 +74,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       block on, nothing is allocated in `process()`
       (`core/clap-host/tests/AllocationGuard.h`), a refusal changes nothing and returns its message, and NULL gives the
       built-in. Docs: `docs/plugin-porting.md`.
-- [ ] 10. **`assets.chosen`, `assets.choose`, `itemChoices` and `library.query`'s `maxVersion` and
+- [x] 10. **`assets.chosen`, `assets.choose`, `itemChoices` and `library.query`'s `maxVersion` and
       `fits`** (judgment: the mode rule's threads and the file format). Both layers, the choice an edit with
       its undo and redo ([below](#both-control-layers)), `itemChoices` in Performance version 14 and Sound
       version 9 with slice 3, in a transcript `core/control/tests/transcripts/item-picker.txt`: the

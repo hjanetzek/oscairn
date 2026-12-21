@@ -93,6 +93,13 @@ namespace oscairn
             if( n < 0 || n > maximum || std::floor( n ) != n ) invalid( "Integer outside permitted range" );
             return static_cast<uint32_t>( n );
         }
+        // A whole number of either sign, exact in a double (RFC 0052's plain values of a stepped parameter).
+        int64_t whole( Value v )
+        {
+            const auto n = number( v );
+            if( std::abs( n ) > 9007199254740992.0 || std::floor( n ) != n ) invalid( "Integer outside permitted range" );
+            return static_cast<int64_t>( n );
+        }
         // A byte count: exact in a double up to 2^53 (a device with 4 GiB or more is not a 32-bit number).
         uint64_t bytes( Value v )
         {
@@ -655,7 +662,7 @@ namespace oscairn
                 {"performance.save",Library},{"performance.load",Library},{"performance.reload",Library},{"performance.prepare",Library},{"performance.warmth",Library},{"performance.export",Library},{"performance.info",Library},
                 {"performance.setInfo",Library},{"performance.contents",Library},{"performance.import",Library},{"budget.estimate",Library},
                 {"audition.start",Library},{"audition.stop",Library},{"audition.switch",Library},{"audition.get",Library},
-                {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},{"assets.items",Library},
+                {"assets.register",Library},{"assets.import",Library},{"assets.libraries",Library},{"assets.uninstall",Library},{"assets.collect",Library},{"assets.items",Library},{"assets.chosen",Library},{"assets.choose",Edit},
                 {"record.start",Library},{"record.stop",Library},{"record.retro",Library},{"record.get",Library},{"record.takes",Library},{"record.delete",Library},
                 {"record.rename",Library},{"record.play",Library},{"record.storage",Library},{"record.export",Library},{"record.exportJob",Library},{"record.exportCancel",Library},{"record",Library},
                 {"packages.list",System},{"packages.findItem",System},{"packages.install",System},{"packages.addPart",System},{"packages.removePart",System},{"packages.job",System},{"packages.installed",System},{"packages.removal",System},{"packages.uninstall",System},{"packages.preinstalled",System},{"packages.repositories",System},{"packages.addRepository",System},
@@ -1251,7 +1258,7 @@ namespace oscairn
                 return "{\"id\":"+quote(i.id)+",\"name\":"+quote(i.name)+",\"description\":"+quote(i.description)+",\"tags\":"+tags(i.tags)+",\"color\":"+quote(i.color)+",\"unsaved\":"+(i.unsaved?"true":"false")+'}';
             }
             if(method=="library.query") {
-                fields(p,{"text","tags","favorites","recent","limit","kind","type","source","id"});Control::LibraryQuery q;
+                fields(p,{"text","tags","favorites","recent","limit","kind","type","source","id","maxVersion","fits"});Control::LibraryQuery q;
                 // Item types the library indexes (RFC 0023), by kind or by ID.
                 auto indexed=[](const std::string& t){const auto type=itemType(t);return type && type->indexed();};
                 if(member(p,"id")){q.id=std::string(string(member(p,"id")));if(q.id.empty())invalid("Empty library ID");}
@@ -1267,6 +1274,11 @@ namespace oscairn
                 if(member(p,"favorites"))q.favorites=boolean(member(p,"favorites"));
                 if(member(p,"recent"))q.recent=boolean(member(p,"recent"));
                 if(member(p,"limit")){q.limit=integer(member(p,"limit"));if(!q.limit || q.limit>1000)invalid("Invalid limit");}
+                // RFC 0052: a picker's document version and its filter's plain value.
+                if(member(p,"maxVersion"))q.maxVersion=integer(member(p,"maxVersion"));
+                if(const auto f=member(p,"fits")){fields(f,{"field","value"});const auto field=std::string(string(member(f,"field")));
+                    if(field.empty() || field.size()>32 || !std::all_of(field.begin(),field.end(),[](char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';}))invalid("Invalid fits field");
+                    q.fits=std::pair<std::string,int64_t>{field,whole(member(f,"value"))};}
                 Control::LibraryResult r;
                 try{r=c.libraryQuery(q);}catch(const std::exception& e){throw Failure{-32005,e.what()};}
                 std::vector<std::string> items,counts;
@@ -1274,7 +1286,7 @@ namespace oscairn
                     const auto type=itemType(i.kind);
                     std::string fields; // what its extractor read (RFC 0023 step 4)
                     for(const auto& [k,v]:i.fields)fields+=std::string(fields.empty()?"":",")+quote(k)+':'+quote(v);
-                    items.push_back("{\"id\":"+quote(i.id)+",\"kind\":"+quote(i.kind)+",\"type\":"+quote(type?type->id:i.kind)+",\"name\":"+quote(i.name)+",\"description\":"+quote(i.description)+",\"path\":"+quote(i.path)+",\"tags\":"+join(t)+",\"favorite\":"+(i.favorite?"true":"false")+",\"recent\":"+std::to_string(i.recent)+",\"color\":"+quote(i.color)+",\"revision\":"+quote(i.revision)+",\"hash\":"+quote(i.hash)+",\"library\":"+quote(i.library)+(i.unfit.empty()?std::string():",\"unfit\":"+quote(i.unfit))+(i.missing?",\"missing\":true":"")+(i.readOnly?",\"readOnly\":true":"")+(i.inPlace?",\"inPlace\":true":"")+(fields.empty()?std::string():",\"fields\":{"+fields+'}')+'}');}
+                    items.push_back("{\"id\":"+quote(i.id)+",\"kind\":"+quote(i.kind)+",\"type\":"+quote(type?type->id:i.kind)+",\"name\":"+quote(i.name)+",\"description\":"+quote(i.description)+",\"path\":"+quote(i.path)+",\"tags\":"+join(t)+",\"favorite\":"+(i.favorite?"true":"false")+",\"recent\":"+std::to_string(i.recent)+",\"color\":"+quote(i.color)+",\"revision\":"+quote(i.revision)+",\"hash\":"+quote(i.hash)+",\"version\":"+std::to_string(i.version)+",\"library\":"+quote(i.library)+(i.unfit.empty()?std::string():",\"unfit\":"+quote(i.unfit))+(i.missing?",\"missing\":true":"")+(i.readOnly?",\"readOnly\":true":"")+(i.inPlace?",\"inPlace\":true":"")+(fields.empty()?std::string():",\"fields\":{"+fields+'}')+'}');}
                 for(const auto& [tag,n]:r.tags)counts.push_back("{\"tag\":"+quote(tag)+",\"count\":"+std::to_string(n)+'}');
                 std::vector<std::string> colors,hidden;
                 for(const auto& [tag,color]:r.tagColors)colors.push_back("{\"tag\":"+quote(tag)+",\"color\":"+quote(color)+'}');
@@ -1290,6 +1302,7 @@ namespace oscairn
             auto partsJson=[](const std::vector<Control::PackagePartInfo>& list){std::vector<std::string> out;for(const auto& q:list)out.push_back("{\"kind\":"+quote(q.kind)+",\"role\":"+quote(q.role)+",\"id\":"+quote(q.id)+
                 ",\"version\":"+quote(q.version)+",\"name\":"+quote(q.name)+",\"platform\":"+quote(q.platform)+",\"items\":"+std::to_string(q.items)+",\"size\":"+std::to_string(q.size)+",\"installed\":"+std::to_string(q.installed)+",\"here\":"+(q.here?"true":"false")+
                 (q.kind=="app"?",\"status\":"+quote(q.status):std::string())+'}');return join(out);};
+            auto warningsJson=[](const std::vector<Control::RemovalWarning>& list){std::vector<std::string> out;for(const auto& w:list)out.push_back("{\"kind\":"+quote(w.kind)+",\"id\":"+quote(w.id)+",\"name\":"+quote(w.name)+'}');return join(out);};
             auto optionalOf=[&](Value v){std::optional<std::vector<std::string>> out;if(const auto o=member(v,"optional")){out.emplace();for(auto t:array(o,4096,0))out->push_back(std::string(string(t)));}return out;};
             // Libraries from archives (RFC 0021).
             if(method=="library.contents" || method=="library.install") {
@@ -1326,9 +1339,10 @@ namespace oscairn
             if(method=="library.uninstall" || method=="library.delete") {
                 const bool uninstall=method=="library.uninstall";
                 fields(p,{uninstall?"library":"id"});const auto id=std::string(string(member(p,uninstall?"library":"id")));
-                try{if(uninstall)c.uninstallLibrary(id);else c.deleteLibraryItem(id);}
+                std::vector<Control::RemovalWarning> warnings;
+                try{if(uninstall)c.uninstallLibrary(id);else warnings=c.deleteLibraryItem(id);}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
-                return R"({"accepted":true})";
+                return std::string(R"({"accepted":true)")+(warnings.empty()?"":",\"warnings\":"+warningsJson(warnings))+'}';
             }
             // The plugin store (RFC 0006).
             if(method=="plugins.list") {
@@ -1422,12 +1436,14 @@ namespace oscairn
                 Control::VersionJob j;
                 try{j=c.versionJob(integer(member(p,"job")));}catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 auto value=[](const std::optional<double>& v){return v?encode(*v):std::string("null");};
+                auto modelValue=[](const std::optional<std::string>& v){return v?quote(*v):std::string("null");};
                 std::vector<std::string> items;
                 for(const auto& i:j.items){
-                    std::vector<std::string> changes;
+                    std::vector<std::string> changes, models;
                     for(const auto& x:i.changes)changes.push_back("{\"node\":"+quote(x.node)+",\"param\":"+std::to_string(x.param)+",\"name\":"+quote(x.name)+",\"before\":"+value(x.before)+",\"after\":"+value(x.after)+'}');
+                    for(const auto& x:i.models)models.push_back("{\"node\":"+quote(x.node)+",\"picker\":"+quote(x.picker)+",\"type\":"+quote(x.type)+",\"id\":"+quote(x.id)+",\"before\":"+modelValue(x.before)+",\"after\":"+modelValue(x.after)+'}');
                     items.push_back("{\"id\":"+quote(i.id)+",\"name\":"+quote(i.name)+",\"kind\":"+quote(i.kind)+",\"status\":"+quote(i.status)+",\"locked\":"+(i.locked?"true":"false")+
-                                    ",\"nodes\":"+std::to_string(i.nodes)+",\"changes\":"+join(changes)+",\"reason\":"+quote(i.reason)+'}');
+                                    ",\"nodes\":"+std::to_string(i.nodes)+",\"changes\":"+join(changes)+",\"models\":"+join(models)+",\"reason\":"+quote(i.reason)+'}');
                 }
                 const auto claim=j.claim?"{\"opensStateFrom\":"+quote(j.claim->opensStateFrom)+",\"soundChanges\":"+(j.claim->soundChanges.empty()?std::string("null"):quote(j.claim->soundChanges))+",\"key\":"+quote(j.claim->key)+",\"checked\":"+(j.claim->checked?"true":"false")+'}':std::string("null");
                 return "{\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"checked\":"+std::to_string(j.checked)+",\"total\":"+std::to_string(j.total)+",\"items\":"+join(items)+",\"claim\":"+claim+
@@ -1512,7 +1528,8 @@ namespace oscairn
                 struct Clear { Control& c; bool active; ~Clear() { if(active)c.confirmApps({}); } } clear{c,add};
                 try{
                     if(add)return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
-                    c.removePackagePart(id,part);return R"({"accepted":true})";
+                    const auto warnings=c.removePackagePart(id,part);
+                    return std::string(R"({"accepted":true)")+(warnings.empty()?"":",\"warnings\":"+warningsJson(warnings))+'}';
                 }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::logic_error& e){throw Failure{-32007,e.what(),R"({"reason":"busy"})"};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
@@ -1547,7 +1564,7 @@ namespace oscairn
                         dependents.push_back("{\"kind\":"+quote(d.kind)+",\"id\":"+quote(d.id)+",\"name\":"+quote(d.name)+",\"version\":"+quote(d.version)+",\"items\":"+std::to_string(d.items)+(d.kind=="own"?",\"examples\":"+join(examples):"")+'}');
                     }
                     for(const auto& u:r.unused)unused.push_back(part(u,true));
-                    return "{\"package\":"+part(r.package,true)+",\"dependents\":"+join(dependents)+",\"unused\":"+join(unused)+'}';
+                    return "{\"package\":"+part(r.package,true)+",\"dependents\":"+join(dependents)+",\"unused\":"+join(unused)+(r.warnings.empty()?"":",\"warnings\":"+warningsJson(r.warnings))+'}';
                 }catch(const std::exception& e){throw Failure{-32005,e.what()};}
             }
             // The packages that come with this release, and how installing them goes (RFC 0031).
@@ -1762,6 +1779,32 @@ namespace oscairn
                 }
                 catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::runtime_error& e){throw Failure{-32005,e.what()};}
+            }
+            // RFC 0052: the host-drawn item pickers of a node's layout, and a choice for one (an edit).
+            if(method=="assets.chosen")
+            {
+                fields(p,{"node"});
+                const auto n=node(c,member(p,"node"));
+                std::vector<std::string> out;
+                try
+                {
+                    for(const auto& x:c.chosenItems(n))
+                        out.push_back("{\"picker\":"+quote(x.picker)+",\"type\":"+quote(x.type)+",\"id\":"+quote(x.id)+",\"sha256\":"+quote(x.sha256)+",\"name\":"+quote(x.name)+
+                                      ",\"builtIn\":"+(x.builtIn?"true":"false")+",\"state\":"+quote(x.state)+(x.filterValue?",\"filterValue\":"+std::to_string(*x.filterValue):std::string())+'}');
+                }
+                catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
+                catch(const std::runtime_error& e){throw Failure{-32005,e.what()};}
+                return "{\"choices\":"+join(out)+'}';
+            }
+            if(method=="assets.choose")
+            {
+                fields(p,{"node","picker","id","sha256"});
+                const auto n=node(c,member(p,"node"));
+                const auto picker=std::string(string(member(p,"picker"))),id=std::string(string(member(p,"id"))),sha256=std::string(string(member(p,"sha256")));
+                try{c.chooseItem(n,picker,id,sha256);}
+                catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
+                catch(const std::runtime_error& e){throw Failure{-32003,e.what()};}
+                return R"({"accepted":true})";
             }
             if(method=="assets.register")
             {

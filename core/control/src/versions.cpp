@@ -13,7 +13,10 @@
 #include "oscairn/session.h"
 #include "oscairn/assets.h"
 #include "oscairn/library.h"
+#include "oscairn/layout.h"
+#include "dependencies.h"
 #include "oscairn/package.h"
+#include "oscairn/layout.h"
 #include "oscairn/setlist.h"
 #include "oscairn/signing.h"
 #include "../../engine/src/PreparedInstrument.h"
@@ -205,6 +208,7 @@ namespace oscairn
             bool claimed = false, move = false;
             double rate = 48000; uint32_t frames = 512;
             fs::path assets;                    // the asset store's root, for plugins whose state names samples
+            std::function<uint32_t(const char*, uint32_t, oscairn_item_t*, uint32_t)> items; // draft-5's list, copied from the session
             std::string worker;                 // the plugin worker program (isolatedWorker)
             Watch* watch = nullptr;             // the job's, while it runs; none on the control thread
         };
@@ -266,7 +270,37 @@ namespace oscairn
             for(const auto& p : h.parameters()) out[p.id] = {p.name, h.parameterValue(p.id)};
             return out;
         }
-
+        using Pickers = std::map<std::string, std::string>; // picker ID -> item type
+        Pickers pickerTypes(const fs::path& build, const std::string& plugin)
+        {
+            Pickers out;
+            for(const auto& p : layoutPickers(build, plugin)) out[p.id] = p.type;
+            return out;
+        }
+        void compareModels(const PluginHost& older, const PluginHost& newer, const std::string& node,
+                           const Pickers& oldPickers, const Pickers& newPickers, std::vector<Control::VersionModel>& out)
+        {
+            std::set<std::string> ids;
+            for(const auto& [picker, type] : oldPickers) ids.insert(picker);
+            for(const auto& [picker, type] : newPickers) ids.insert(picker);
+            for(const auto& picker : ids)
+            {
+                const auto old = oldPickers.find(picker), now = newPickers.find(picker);
+                const bool hasOld = old != oldPickers.end(), hasNew = now != newPickers.end();
+                std::optional<std::pair<std::string, std::string>> beforeChoice, afterChoice;
+                if(hasOld) beforeChoice = older.getItem(picker);
+                if(hasNew) afterChoice = newer.getItem(picker);
+                std::optional<std::string> before, after;
+                if(beforeChoice) before = beforeChoice->second;
+                if(afterChoice) after = afterChoice->second;
+                // The same contents under another id are the same model (RFC 0052's load rule, step 2).
+                if(hasOld && hasNew && old->second == now->second && before == after) continue;
+                if(!before && !after) continue; // a picker added or removed with nothing chosen changes no model
+                const std::string type = hasNew ? now->second : old->second;
+                const std::string id = beforeChoice ? beforeChoice->first : afterChoice ? afterChoice->first : std::string();
+                out.push_back({node, picker, type, id, before, after});
+            }
+        }
         // An item opened with the new version, node by node; for a move, its copy rewritten. Returns
         // nothing for an item that does not use the plugin at the old version.
         std::optional<Checked> check(const Control::LibraryItem& item, const Target& t, const fs::path& copy, assets::Store& assets)
@@ -309,7 +343,12 @@ namespace oscairn
                 out.was = readInfo(std::string_view(source), type->format).revision;
                 const auto base = t.move ? copy : folder;
                 if(t.move) fs::copy(folder, copy, fs::copy_options::recursive);
+                const auto newPickers = t.old.empty() ? Pickers{} : pickerTypes(t.build, t.plugin.id);
+                const auto oldPickers = t.old.empty() ? Pickers{} : pickerTypes(t.old, t.plugin.id);
                 std::map<V, std::string> with;
+                // RFC 0052: the pickers the new version's layouts still have, whose itemChoices the move keeps.
+                const auto pickers = t.move ? layoutPickers(t.build, t.plugin.id) : std::vector<LayoutPicker>{};
+                bool choicesDropped = false;
                 for(const auto node : using_)
                 {
                     const auto key = text(detail::member(node, "key"));
@@ -338,6 +377,7 @@ namespace oscairn
                                 try { older->loadSnapshot(dir.string()); }
                                 catch(const std::exception& e) { throw std::runtime_error(name + ": " + t.plugin.version + " itself does not open its saved state (" + e.what() + ")"); }
                                 before = values(*older.host);
+                                compareModels(*older.host, *opened.host, key, oldPickers, newPickers, r.models);
                             }
                             for(const auto& [id, v] : before)
                             {
@@ -347,6 +387,29 @@ namespace oscairn
                             }
                             for(const auto& [id, v] : after) if(!before.count(id)) r.changes.push_back({key, v.first, id, std::nullopt, v.second});
                         }
+                        if(t.move)
+                            if(const V choices = detail::member(node, "itemChoices"))
+                            {
+                                // Kept for a picker the new version has, of the same type, at a value its filter parameter still takes.
+                                std::string kept;
+                                for(const auto c : elements(choices))
+                                {
+                                    const auto picker = std::find_if(pickers.begin(), pickers.end(), [&](const LayoutPicker& p) { return p.id == text(detail::member(c, "picker")); });
+                                    bool keep = picker != pickers.end() && picker->type == text(detail::member(c, "type"));
+                                    if(keep && picker->param != CLAP_INVALID_ID)
+                                    {
+                                        const auto ps = opened->parameters();
+                                        const auto info = std::find_if(ps.begin(), ps.end(), [&](const auto& p) { return p.id == picker->param; });
+                                        const V value = detail::member(c, "value");
+                                        const double v = value && value->type == json_type_number ? std::strtod(std::string(static_cast<const json_number_s*>(value->payload)->number, static_cast<const json_number_s*>(value->payload)->number_size).c_str(), nullptr) : NAN;
+                                        keep = info != ps.end() && v >= info->minimum && v <= info->maximum;
+                                    }
+                                    if(!keep) { choicesDropped = true; continue; }
+                                    if(!kept.empty()) kept += ',';
+                                    write(kept, c, {});
+                                }
+                                with[choices] = '[' + kept + ']';
+                            }
                         if(t.move)
                         {
                             // The state as the new version writes it, in place of the old one's in the copy.
@@ -359,7 +422,7 @@ namespace oscairn
                     }
                     with[detail::member(node, "plugin")] = "{\"format\":" + detail::quote(t.plugin.format) + ",\"id\":" + detail::quote(t.plugin.id) + ",\"version\":" + detail::quote(t.to) + ",\"pathHint\":" + detail::quote(t.build.string()) + '}';
                 }
-                r.status = !t.claimed ? "noClaim" : r.changes.empty() ? "movable" : "changed";
+                r.status = !t.claimed ? "noClaim" : r.changes.empty() && r.models.empty() ? "movable" : "changed";
                 if(!t.move) return out;
                 // The lock: this plugin's entries for the old version and the new go, the new version's builds here come in.
                 const V lock = detail::member(doc.get(), "lock");
@@ -375,6 +438,16 @@ namespace oscairn
                 if(lock) with[lock] = "{\"plugins\":[" + entries + "]}";
                 std::string rewritten;
                 write(rewritten, doc.get(), with);
+                if(choicesDropped)
+                    if(const V dependencies = detail::member(doc.get(), "dependencies"))
+                    {
+                        // dependencies.items holds the nodes' itemChoices (RFC 0052): written again from what the move kept.
+                        const std::unique_ptr<json_value_s, decltype(&std::free)> moved{json_parse(rewritten.data(), rewritten.size()), &std::free};
+                        if(!moved) throw std::runtime_error("the moved document does not read back");
+                        with[dependencies] = detail::documentDependenciesJson(moved.get());
+                        rewritten.clear();
+                        write(rewritten, doc.get(), with);
+                    }
                 const auto file = copy / type->document;
                 writeAtomically(file, rewritten + '\n');
                 // A new revision, its parent the one moved, and the content hash of what it holds now.
@@ -387,7 +460,7 @@ namespace oscairn
             }
             catch(const std::exception& e)
             {
-                r.status = "refused"; r.reason = e.what(); r.changes.clear();
+                r.status = "refused"; r.reason = e.what(); r.changes.clear(); r.models.clear();
                 std::error_code ignored; if(t.move) fs::remove_all(copy, ignored);
                 out.copy.clear();
             }
@@ -449,7 +522,7 @@ namespace oscairn
         if(!assets::older(plugin.version, to)) throw std::invalid_argument("only a newer version than " + plugin.version + " can be moved to; going back is undoing the move");
         if(items.size() + unknown.size() > mostItems) throw std::invalid_argument("at most " + std::to_string(mostItems) + " items at once");
         Target t;
-        t.plugin = plugin; t.to = to; t.move = move; t.rate = sampleRate_; t.frames = maxFrames_; t.assets = assets_.root();
+        t.plugin = plugin; t.to = to; t.move = move; t.rate = sampleRate_; t.frames = maxFrames_; t.assets = assets_.root(); t.items = assets_.items;
         t.worker = isolatedWorker();
         if(t.worker.empty()) throw std::runtime_error("no plugin worker program was found to open plugins in, apart from the engine");
         const auto builds = storedBuilds(plugin.format, plugin.id, to);
@@ -469,11 +542,11 @@ namespace oscairn
         auto work = std::make_shared<VersionWork>();
         work->id = work->job.id = ++versionJobs_;
         work->job.state = "running"; work->job.total = uint32_t(items.size()); work->job.claim = claim;
-        for(const auto& id : unknown) work->job.items.push_back({id, {}, {}, "refused", "not in the library"});
+        for(const auto& id : unknown) work->job.items.push_back({id, {}, {}, "refused", "not in the library", false, 0, {}, {}});
         // The open Performance's own item: saving it would write the old versions over the moved item.
         std::erase_if(items, [&](const LibraryItem& i) {
             if(info_.id.empty() || i.id != info_.id || !i.library.empty()) return false;
-            work->job.items.push_back({i.id, i.name, i.kind, "refused", "it is the open Performance: move its parts with parts.useVersion and save it, or open another first"});
+            work->job.items.push_back({i.id, i.name, i.kind, "refused", "it is the open Performance: move its parts with parts.useVersion and save it, or open another first", false, 0, {}, {}});
             return true;
         });
         work->job.total = uint32_t(items.size());
@@ -486,11 +559,12 @@ namespace oscairn
             try
             {
                 assets::Store assets(w->target.assets);
+                assets.items = w->target.items;
                 for(size_t n = 0; n < items.size() && !w->watch.cancel; ++n)
                 {
                     std::optional<Checked> c;
                     try { c = check(items[n], w->target, w->stage / std::to_string(n), assets); }
-                    catch(const std::exception& e) { c = Checked{{items[n].id, items[n].name, items[n].kind, "refused", e.what()}}; }
+                    catch(const std::exception& e) { c = Checked{Control::VersionItem{items[n].id, items[n].name, items[n].kind, "refused", e.what(), false, 0, {}, {}}, {}, "", "", {}, ""}; }
                     std::lock_guard lock(w->mutex);
                     ++w->job.checked;
                     if(c) { w->job.items.push_back(c->item); if(!c->copy.empty()) w->checked.push_back(std::move(*c)); }
@@ -705,7 +779,7 @@ namespace oscairn
             for(auto& c : w.checked)
             {
                 const auto* now = l.find(c.item.id);
-                if(!now || now->revision != c.was || fs::path(now->path) != fs::path(c.path)) { status(c.item.id).status = "savedSince"; status(c.item.id).changes.clear(); }
+                if(!now || now->revision != c.was || fs::path(now->path) != fs::path(c.path)) { status(c.item.id).status = "savedSince"; status(c.item.id).changes.clear(); status(c.item.id).models.clear(); }
                 else ready.push_back(&c);
             }
             if(!ready.empty())
@@ -747,7 +821,7 @@ namespace oscairn
         std::set<std::string> moved;
         for(const auto& i : j.items) moved.insert(i.id);
         for(auto& c : w.checked)
-            if(auto& r = status(c.item.id); r.status == "moved" && !moved.count(c.item.id)) { r.status = "refused"; r.reason = error.empty() ? "it was not put in place" : "it could not be put in place: " + error; r.changes.clear(); }
+            if(auto& r = status(c.item.id); r.status == "moved" && !moved.count(c.item.id)) { r.status = "refused"; r.reason = error.empty() ? "it was not put in place" : "it could not be put in place: " + error; r.changes.clear(); r.models.clear(); }
         try { if(!j.items.empty()) l.rescan(); } catch(const std::exception& e) { if(error.empty()) error = e.what(); }
         std::error_code e; fs::remove_all(w.stage, e);
         lock.lock();

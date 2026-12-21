@@ -165,6 +165,8 @@ pub enum Control {
     Button = 10,
     /// A widget's focus stop (RFC 0051): the widget draws it, the tile is its cursor and accessible node.
     Stop = 11,
+    /// A layout's `item-picker` (RFC 0052): the Library's item row, its label and what it plays; a press opens the picker.
+    Picker = 12,
 }
 
 /// Off and On (or 0 and 1, a plugin without names for them): a switch, not two buttons.
@@ -191,6 +193,7 @@ pub fn control(p: &Param, labels: &[String], params: &[Param]) -> Control {
         "buttons" | "list" => Control::Slider,
         "switch" => Control::Switch,
         "range" => Control::Range,
+        "picker" => Control::Picker,
         _ if (2..=MAX_CHOICES).contains(&count) && !(count == 2 && labels.len() == 2 && on_off(&labels[0], &labels[1])) && !(count == 2 && labels.len() < 2) => Control::Buttons,
         _ if count == 2 => Control::Switch,
         _ if count > 2 && count <= MAX_LISTED => Control::List,

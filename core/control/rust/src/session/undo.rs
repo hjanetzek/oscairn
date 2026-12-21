@@ -11,6 +11,7 @@
 
 use super::assignments::AssignmentOverride;
 use super::controls::{part_nodes, same_macros, Macro};
+use super::item_choice::{ChoiceStep, StoredChoice};
 use super::{ChangeKind, MusicalKey, OffMode, PadMap, Part, Scene, Session, SplitKind, Wire, WireKind, WireOwner};
 use oscairn_engine_core::graph::{Hosted, Mapping};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,7 @@ pub(super) struct Model {
     pub(super) nodes: BTreeMap<u32, (String, Hosted)>,
     pub(super) disabled: BTreeSet<u32>,
     off_modes: BTreeMap<u32, OffMode>,
+    item_choices: BTreeMap<u32, Vec<StoredChoice>>, // RFC 0052
 }
 
 #[derive(Clone, Copy)]
@@ -67,12 +69,13 @@ pub(super) struct Step {
     from: f64,
     to: f64,
     changes: Vec<ParameterChange>, // undone last to first
+    choice: Option<Arc<ChoiceStep>>, // else an item picker's choice (RFC 0052)
     pub(super) serial: u64,        // the state it leaves (Session::state)
 }
 
 impl Step {
     fn new(label: String, key: String) -> Step {
-        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new(), serial: 0 }
+        Step { label, key, when: Instant::now(), before: None, after: None, node: 0, param: 0, from: 0.0, to: 0.0, changes: Vec::new(), choice: None, serial: 0 }
     }
 
     pub(super) fn held_paths(&self, into: &mut BTreeSet<String>) {
@@ -157,6 +160,7 @@ impl Session {
             nodes,
             disabled: self.disabled.clone(),
             off_modes: self.off_modes.clone(),
+            item_choices: self.item_choices.clone(),
         }
     }
 
@@ -185,7 +189,8 @@ impl Session {
             && (b.poly_aftertouch, b.controls) == (now.poly_aftertouch, now.controls)
             && same_nodes(&b.nodes, &now.nodes)
             && b.disabled == now.disabled
-            && b.off_modes == now.off_modes;
+            && b.off_modes == now.off_modes
+            && b.item_choices == now.item_choices;
         if !same {
             let (label, key) = summarize(&b, &now);
             let mut step = Step::new(label, key);
@@ -236,7 +241,7 @@ impl Session {
 
     /// Session::markEdited(node): a parameter of a part's plugin set marks the part; not a change of its own, so the
     /// baseline takes it too and no extra step follows.
-    fn mark_edited_node(&mut self, node: u32) {
+    pub(super) fn mark_edited_node(&mut self, node: u32) {
         let ids: Vec<u32> =
             self.parts.iter().filter(|p| !p.from.sound.is_empty() && !p.from.modified && part_nodes(p).contains(&node)).map(|p| p.id).collect();
         for id in ids {
@@ -291,6 +296,14 @@ impl Session {
             return a.unsaved(); // an audition is no edit
         }
         self.state() != self.saved
+    }
+
+    /// An item picker's choice as a step of its own (RFC 0052), the map it changed part of it, not a step of its own.
+    pub(super) fn push_choice(&mut self, label: String, choice: ChoiceStep) {
+        let mut step = Step::new(label, String::new());
+        step.choice = Some(Arc::new(choice));
+        self.push(step);
+        self.baseline = Some(Arc::new(self.model()));
     }
 
     /// Session::push: a step, merged into the last when they change the same thing within the merge window.
@@ -442,7 +455,12 @@ impl Session {
         self.record();
         let Some(step) = self.undo.pop() else { return Ok(false) };
         self.mergeable = false;
-        if let (Some(before), Some(after)) = (&step.before, &step.after) {
+        if let Some(choice) = step.choice.clone() {
+            if !self.apply_choice(&choice, true) {
+                self.undo.push(step); // refused: the history stays
+                return Ok(false);
+            }
+        } else if let (Some(before), Some(after)) = (&step.before, &step.after) {
             self.apply(after, before)?;
         } else if !step.changes.is_empty() {
             for c in step.changes.iter().rev() {
@@ -462,7 +480,12 @@ impl Session {
         self.record();
         let Some(step) = self.redo.pop() else { return Ok(false) };
         self.mergeable = false;
-        if let (Some(before), Some(after)) = (&step.before, &step.after) {
+        if let Some(choice) = step.choice.clone() {
+            if !self.apply_choice(&choice, false) {
+                self.redo.push(step);
+                return Ok(false);
+            }
+        } else if let (Some(before), Some(after)) = (&step.before, &step.after) {
             self.apply(before, after)?;
         } else if !step.changes.is_empty() {
             for c in &step.changes {
@@ -589,6 +612,9 @@ impl Session {
         }
         if from.roles != to.roles {
             self.roles = to.roles.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, r)| (n, r.clone())).collect();
+        }
+        if from.item_choices != to.item_choices {
+            self.item_choices = to.item_choices.iter().filter(|(n, _)| self.nodes.contains_key(n)).map(|(&n, c)| (n, c.clone())).collect();
         }
         if from.assignments != to.assignments {
             self.physical.assignments.clone_from(&to.assignments);
@@ -777,6 +803,9 @@ fn summarize(a: &Model, b: &Model) -> (String, String) {
     }
     if a.off_modes != b.off_modes {
         return plain("Node off mode".to_owned());
+    }
+    if a.item_choices != b.item_choices {
+        return plain("Item choices".to_owned());
     }
     if (&a.assignments, &a.unlinked, &a.momentary) != (&b.assignments, &b.unlinked, &b.momentary) {
         return plain("Physical controls".to_owned());

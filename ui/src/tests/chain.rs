@@ -71,7 +71,7 @@ fn chain_mv(ui: &Shell, target: usize, mover: &mut impl FnMut(&str, i64), guard:
 
 /// From the chain's List, the dial onto `plugin_row`, a press into its actions, the dial onto the
 /// action `label`, a press. Every step is a panel move; no tap anywhere.
-fn chain_press(ui: &Shell, plugin_row: usize, label: &str, mover: &mut impl FnMut(&str, i64)) {
+pub(super) fn chain_press(ui: &Shell, plugin_row: usize, label: &str, mover: &mut impl FnMut(&str, i64)) {
     chain_to_list(ui, mover, 8);
     chain_mv(ui, plugin_row, mover, 40);
     mover("confirm", 1);

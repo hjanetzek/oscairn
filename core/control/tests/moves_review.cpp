@@ -331,5 +331,42 @@ int main(int argc, char** argv)
             check(!fs::exists(at / "Moves" / "2026-11-28-copies") && fs::is_directory(at / "Moves" / "2026-11-28-other" / "someone-else"), "a folder of copies only is cleaned, one with anything else kept");
         }
     }
+    // RFC 0052: a move keeps a node's itemChoices only for the pickers the new version's layout still has, at values its
+    // filter parameter still takes, and writes dependencies.items again from what it kept.
+    {
+        home("pickers");
+        Session s(rate, frames);
+        install(s, fixture, "1", false);
+        install(s, v2, "2", true, true);
+        auto layout = [&](const std::string& version, const std::string& pickers) {
+            const auto folder = stored(version).parent_path() / "Layouts" / id;
+            fs::create_directories(folder);
+            std::ofstream(folder / "pickers.json") << R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":960,"height":560}},"pages":[{"id":"p","title":"P","elements":[)" << pickers << "]}]}";
+        };
+        const std::string primary = R"({"element":"item-picker","id":"primary","type":"org.kick.test.model","filter":{"field":"mode","param":7}})";
+        layout("1", primary + R"(,{"element":"item-picker","id":"filtered","type":"org.kick.test.model","filter":{"field":"mode","param":7}})");
+        layout("2", primary); // version 2 drops "filtered"
+        const auto a = save(s, "Pickers");
+        const auto file = pathOf(s, a) / "performance.json";
+        auto text = slurp(file);
+        const auto choice = [](const char* picker, int value, const char* item, char hash) {
+            return std::string(R"({"picker":")") + picker + R"(","value":)" + std::to_string(value) + R"(,"type":"org.kick.test.model","id":")" + item + R"(","sha256":")" + std::string(64, hash) + "\"}";
+        };
+        const auto node = text.find(R"("sound":null})");
+        check(node != std::string::npos && text.find(R"("dependencies":{"items":[]})") != std::string::npos, "the saved node and its dependencies are found");
+        text.replace(node, 13, R"("sound":null,"itemChoices":[)" + choice("filtered", 1, "three", 'c') + "," + choice("primary", 0, "one", 'a') + "," + choice("primary", 5, "two", 'b') + "]}");
+        const auto deps = text.find(R"("dependencies":{"items":[]})");
+        text.replace(deps, 27, R"("dependencies":{"items":[{"type":"org.kick.test.model","id":"one","sha256":")" + std::string(64, 'a') +
+                                   R"("},{"type":"org.kick.test.model","id":"three","sha256":")" + std::string(64, 'c') + R"("},{"type":"org.kick.test.model","id":"two","sha256":")" + std::string(64, 'b') + "\"}]}");
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+        s.libraryRescan();
+        check(readInfo(file, "oscairn.performance").id == a, "the edited Performance reads");
+        wait(s, s.moveVersions(v1, "2", {a}));
+        check(versionOf(s, a) == "2", "the Performance moved to version 2");
+        const auto moved = slurp(pathOf(s, a) / "performance.json");
+        check(moved.find(R"("itemChoices":[)" + choice("primary", 0, "one", 'a') + "]") != std::string::npos, "only primary's choice at a value its filter takes is kept: " + moved);
+        check(moved.find(R"("dependencies":{"items":[{"type":"org.kick.test.model","id":"one","sha256":")" + std::string(64, 'a') + "\"}]}") != std::string::npos, "dependencies.items keeps only what the choices kept");
+        check(readInfo(pathOf(s, a) / "performance.json", "oscairn.performance").id == a, "the moved Performance reads");
+    }
     return failures ? 1 : 0;
 }

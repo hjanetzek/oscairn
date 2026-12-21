@@ -960,6 +960,23 @@ Sound assets are files that sounds use without copying them into a Performance
 
 `assets.items` uses the library index's computed content hash, not the document's claimed `info.hash`, and keeps its document `version`. Items with the same ID remain separate entries. The request needs the `library` permission, like the other `assets.*` requests.
 
+RFC 0052's host-drawn item pickers: a layout's `item-picker` elements ([layout files](layout-file.md#item-pickers)), read
+from the node's plugin's layouts, by the picker's `id`.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `assets.chosen` | `node` | `choices`: each picker of the node's layouts, `{picker, type, id, sha256, name, builtIn, state, filterValue}`: what the plugin plays for it (`get_item`), its name from the library (its ID when the item is not installed); the built-in choice has `id` and `sha256` empty, `builtIn` true and `name` the picker's `none` name (`Oscairn` by default). `state`: `ok`, or `changed` or `missing` as the load rule found it at an undo or a mode change. `filterValue`: the filter parameter's plain value, only for a picker with a filter. Permission `library` |
+| `assets.choose` | `node`, `picker`, `id` and `sha256` (both empty: the built-in) | `{"accepted":true}` once the plugin's `set_item` took it. The item is found among the installed items of the picker's type up to its `maxVersion` by the load rule's steps 1 and 2 (same id and hash, else same hash); none is `-32602`, as is a picker the layout lacks or an `id` without a `sha256`. The plugin's refusal is `-32003` with its message, and nothing changes. An edit: one step, `<node>: <picker label> '<item name>'`, undone and redone with `edit.undo` and `edit.redo`. Permission `edit` |
+
+For a picker with a `filter`, a choice is kept for the filter parameter's value then (the node's `itemChoices`, saved
+with the Performance or Sound, [format](performance-format.md)). When that parameter moves (by `params.set`, a scene, a
+control or the plugin itself) and a block has played the new value, the host hands the plugin the value's kept choice,
+found by steps 1 and 2 (none: the built-in, and `state` `missing` with a notice), or, with none kept, the built-in when
+the item playing does not fit the new value (its info block's `fits`). An undo hands back the item before by steps 1 to
+4: one changed since is `changed`, one removed since plays the built-in, `missing`; each says so in `session.status`'s
+`notices` (`<part>: <plugin>'s <type name> '<id>' is not installed; Oscairn plays`). An undo the plugin refuses leaves
+the history where it was, with a notice.
+
 What uses an asset library, for `assets.uninstall` and `assets.collect`, is reckoned from
 explicit roots ([removal](library-archive.md#asset-packages)): library items, the open
 Performance, Performances saved by `performance.save` (each folder recorded as it is saved) and
@@ -1355,7 +1372,10 @@ is listed.
   [RFC 0023](rfcs/0023-item-types.md): one, such as `oscairn.performance`, or a list of up to 32,
   any of them; every type when absent; an ID the device does not know is invalid), `source`
   (`mine` for the user's own items, or an installed library's ID), `id` (that
-  item only) and `limit` (1–1000, default 200). It returns `{items,tags,total}`: items with `id`,
+  item only), `limit` (1–1000, default 200), and RFC 0052's `maxVersion` (items whose document version is above
+  it are left out; 0 or absent: any) and `fits` (`{field, value}`, `field` 1 to 32 bytes of lowercase letters, digits
+  and `-`, `value` a whole number: items whose info block's `fits.<field>` lacks `value` are left out; an item without
+  that field is kept). It returns `{items,tags,total}`: items with `id`,
   `kind`, `type` (its type's ID), `name`, `description`, `path`, `tags`, `favorite`, `recent` (1 is the most recent,
   0 none) and `color`, sorted by name or, with `recent`, most recent first; `tags` counts each
   tag over every match but those the user hid, and `total` counts matches before the limit;
@@ -1405,7 +1425,7 @@ fader or name in the Performance, nor wires to or from the rest of the graph.
   wires and mappings inside it or its own controls, or a parameter of one of its plugins (as
   a graph change, so clients refresh); undoing a model step clears it again. Preset and state
   loads, which are not undoable steps yet, do not set it. Its seat (input, output, sends,
-  fader) is not the Sound's and does not. `library.query` items carry their `revision` and content `hash` (as recorded at their last save).
+  fader) is not the Sound's and does not. `library.query` items carry their `revision` and content `hash` (as recorded at their last save), and `version`, their document's version (RFC 0052).
 - `performance.contents` takes `{directory}` and returns `{parts,scenes}`: each part of that
   Performance folder with its `id` there, `name` and `bus`, and each scene's `id` and `name`.
   `performance.import` takes `{directory}` and optional `parts` and `scenes` (IDs from
@@ -1959,6 +1979,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   and edits stay, and the choice is remembered for updates. Removing the package (`packages.uninstall`)
   removes its libraries and builds, and each asset library it carries unless another package carries it
   or something uses it.
+  Its answer is `{accepted:true,warnings?}`. `warnings` names each saved Performance or Sound whose
+  `dependencies.items` is satisfied at load-rule steps 1 or 2 by an item in the removed part, each
+  `{kind,id,name}` with `kind` `performance` or `sound`. Nothing is refused; another remaining copy
+  that is the load-rule pick suppresses the warning.
 - **Apps in packages** ([RFC 0022](rfcs/0022-apps-and-requests.md#packaging), #156). An `app` part
   installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
   data folder, the program its `app.json` names for this platform made runnable and nothing else (a
@@ -2036,8 +2060,9 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   | `files` | Files | read your library's files, and drives and folders you choose |
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
-  `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
-  several are meant; `bytes` its size on disk). `dependents` is what needs it, each
+  `{package,dependents,unused,warnings?}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
+  several are meant; `bytes` its size on disk). `warnings` has the same meaning as for `packages.removePart`,
+  over the target package's library items; it is omitted when empty. `dependents` is what needs it, each
   `{kind,id,name,version,items}`: `library`, an installed library whose dependencies name it or whose
   items use its plugins or files, with `items` the number that do (0 when only its dependencies name
   it); `plugin` or `asset`, another package that needs it (an asset library's plugin package; `items`
@@ -2122,7 +2147,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `hideOfficial`: the app sets them from its profile at each start; they are not kept. With
   `hideOfficial` (heavily discouraged) the official repository is off until turned on; it is
   never removed; and the official publisher's key is not built in (`trust.list`). Each of these four returns `{"accepted":true}`.
-- `library.uninstall` takes `{library}`; `library.delete` takes `{id}`, any item's.
+- `library.uninstall` takes `{library}`; `library.delete` takes `{id}`, any item's. Its answer is
+  `{accepted:true,warnings?}`, with the same saved-Performance/Sound warnings as `packages.removePart`.
 - `library.query` items carry `library`: the installed library holding them, locked, or empty
   for the user's own, and, with a budget set, `unfit` when it does not fit this device: why, from
   its plugins' estimates ([RFC 0025](rfcs/0025-resource-budgets.md#status)); absent when it fits.

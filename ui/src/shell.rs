@@ -1014,6 +1014,9 @@ impl App {
                 "graph.changed" => {
                     self.wake_meters();
                     self.ask_performance();
+                    if self.screen == Screen::Params {
+                        self.on_params(params::Screen::ask_chosen); // a choice made or undone: what each picker plays
+                    }
                     self.on_library(library::Screen::changed);
                     if has_actions(self.screen) {
                         self.ask(Request::History, "edit.history"); // an edit: what undo names changed
@@ -1028,6 +1031,10 @@ impl App {
                 }
                 "params.changed" => {
                     self.on_params(|p| p.changed(&params));
+                    // An open item picker lists again when its filter's parameter moves (RFC 0052).
+                    if let Some(v) = self.library.picking().and_then(|k| self.params.fits_now(&k.picker)) {
+                        self.on_library(|l| l.refit(v));
+                    }
                     self.on_play(|p| p.params_changed(&params)); // the knob row's values
                     // A value set by a client is an edit the engine can undo, and no graph.changed
                     // follows it: what undo names is asked here.
@@ -1271,7 +1278,7 @@ impl App {
             Request::Params(r) => {
                 // A value this UI set is an edit the engine can undo, and the engine does not always say so with a
                 // params.changed of its own: what undo names is asked when the set is answered.
-                let set = matches!(r, params::Request::Set) && result.is_ok();
+                let set = matches!(r, params::Request::Set | params::Request::Choose(_)) && result.is_ok();
                 if self.on_params(|c| c.reply(r, result)) {
                     self.ask_performance();
                 }
@@ -2626,6 +2633,11 @@ impl App {
         for (request, method, params) in std::mem::take(&mut self.params.out) {
             self.send(Request::Params(request), method, params);
         }
+        // A press on an item picker: the Library's list for its type over the page (library/pick.rs).
+        if let Some(pick) = self.params.take_pick() {
+            self.library.pick(pick);
+            self.go(Screen::Library);
+        }
         if self.screen == Screen::Params {
             // A layout file picked or left (read, the window resized, the view toggled): the knobs play or navigate.
             if lists != self.params.lists() {
@@ -3001,8 +3013,9 @@ impl App {
     }
 
     fn go(&mut self, screen: Screen) {
-        // Multi-window mode: another app's screen shows in that app's window.
-        if crate::windows::elsewhere(self.id, screen) {
+        // Multi-window mode: another app's screen shows in that app's window (a plugin's item picker stays over its page).
+        let picker = screen == Screen::Library && self.library.picking().is_some();
+        if !picker && crate::windows::elsewhere(self.id, screen) {
             return;
         }
         self.close_piano();
@@ -3069,7 +3082,10 @@ impl App {
             }
             if self.screen == Screen::Params {
                 self.on_params(params::Screen::hidden);
-                self.send(Request::Subscribe, "unsubscribe", json!({"topics": ["params.changed"]}));
+                // An item picker over the page still hears its filter's parameter move.
+                if !picker {
+                    self.send(Request::Subscribe, "unsubscribe", json!({"topics": ["params.changed"]}));
+                }
             }
             if !follows(screen, self.popup_on) {
                 self.set_controls_subscription(false, false);
@@ -3151,6 +3167,7 @@ impl App {
         if screen == Screen::Params {
             self.send(Request::Subscribe, "subscribe", json!({"topics": ["params.changed"]}));
             self.on_params(params::Screen::shown);
+            self.on_params(params::Screen::ask_chosen);
         }
         if screen == Screen::Part {
             self.ask_performance();

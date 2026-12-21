@@ -4,11 +4,65 @@
 //! `libraryFavorite`, `libraryTag`, `libraryEdit`, `libraryCopy`, `deleteLibraryItem`), ported
 //! from `core/control/src/performance.cpp`, `budget.cpp` and `session.h`.
 
-use super::performance::{bad, check_info_fields};
-use super::{PerformanceInfo, Session};
+use super::performance::{bad, check_info_fields, pick_item, saved_item_dependencies};
+use super::{PerformanceInfo, RemovalWarning, Session};
 use crate::files::{info, item_types, library};
+use crate::files::library::{Library, LibraryItem};
 use crate::json::{self, Value};
+use std::collections::BTreeSet;
 use std::path::Path;
+
+/// RFC 0052 slice 8's removal warnings, over the same saved documents and load rule as `pick_item`.
+pub(crate) fn removal_warnings(lib: &Library, assets: &Path, removed: &[LibraryItem]) -> Vec<RemovalWarning> {
+    let mut saved: Vec<LibraryItem> = lib.all_items().iter().filter(|item| matches!(item.kind.as_str(), "performance" | "sound")).cloned().collect();
+    for (folder, _) in super::packages_read::asset_roots(assets) {
+        for kind in ["performance", "sound"] {
+            let document = folder.join(if kind == "performance" { "performance.json" } else { "sound.json" });
+            let Ok(bytes) = info::read_bounded(&document, info::MAX_FILE) else { continue };
+            let Some(doc) = json::parse(&bytes) else { continue };
+            let Some(info_doc) = doc.member("info") else { continue };
+            let (Some(Value::String(id)), Some(Value::String(name))) = (info_doc.member("id"), info_doc.member("name")) else { continue };
+            if id.len() > 4096 || name.len() > 4096 || id.contains('\0') || name.contains('\0') {
+                continue;
+            }
+            let item = LibraryItem {
+                kind: kind.to_owned(),
+                path: folder.to_string_lossy().into_owned(),
+                id: id.clone(),
+                name: name.clone(),
+                ..Default::default()
+            };
+            saved.push(item);
+        }
+    }
+    saved.sort_by(|a, b| (&a.kind, &a.id, &a.path, &a.name).cmp(&(&b.kind, &b.id, &b.path, &b.name)));
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut visit = |item: &LibraryItem| {
+        let Ok(bytes) = info::read_bounded(&Path::new(&item.path).join(if item.kind == "performance" { "performance.json" } else { "sound.json" }), info::MAX_FILE) else { return };
+        let Some(doc) = json::parse(&bytes) else { return };
+        let Ok(dependencies) = saved_item_dependencies(&doc) else { return };
+        for dependency in dependencies {
+            let Some((step, pick)) = pick_item(&dependency, &lib.types, lib.all_items()) else { continue };
+            if !matches!(step, 1 | 2) || !removed.iter().any(|r| Path::new(&r.path) == Path::new(&pick.path)) {
+                continue;
+            }
+            if seen.insert((item.kind.clone(), item.id.clone(), item.path.clone())) {
+                out.push(RemovalWarning {
+                    kind: item.kind.clone(),
+                    id: item.id.clone(),
+                    name: if item.name.is_empty() { "Untitled".into() } else { item.name.clone() },
+                });
+            }
+        }
+    };
+    for item in &saved {
+        visit(item);
+    }
+    // The closure's borrow ends after the loop; sort the completed warnings.
+    out.sort_by(|a, b| (&a.kind, &a.id, &a.name).cmp(&(&b.kind, &b.id, &b.name)));
+    out
+}
 
 /// Errors returned by library methods that distinguish invalid arguments (`-32602`) from failures (`-32005`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,16 +372,16 @@ impl Session {
     }
 
     /// `Session::deleteLibraryItem`.
-    pub fn delete_library_item(&mut self, id: &str) -> Result<(), String> {
+    pub fn delete_library_item(&mut self, id: &str) -> Result<Vec<RemovalWarning>, String> {
         let lib = self.library()?;
-        let item = lib.find(id).ok_or_else(|| bad("no such library item"))?;
+        let item = lib.find(id).ok_or_else(|| bad("no such library item"))?.clone();
         if item.in_place {
             return Err(bad("an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead"));
         }
-        let path = item.path.clone();
-        std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
+        let warnings = removal_warnings(lib, &crate::files::data_home()?.join("assets"), std::slice::from_ref(&item));
+        std::fs::remove_dir_all(&item.path).map_err(|e| e.to_string())?;
         lib.rescan();
         lib.forget_orphans();
-        Ok(())
+        Ok(warnings)
     }
 }

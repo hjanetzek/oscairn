@@ -593,6 +593,29 @@ impl Host {
         }
     }
 
+    /// The host's item pickers (RFC 0052): the sound that plays now is the one a picker shows and changes.
+    pub fn has_item_choice(&self) -> bool {
+        match self {
+            Host::Direct(h) => h.has_item_choice(),
+            Host::Pool(p) => p.selected_host().has_item_choice(),
+            Host::Context(c) => c.engine.host.has_item_choice(),
+        }
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_clap_sys::oscairn_item_t>) -> Result<(), Failure> {
+        match self {
+            Host::Direct(h) => h.set_item(picker, type_, item),
+            Host::Pool(p) => p.selected_host().set_item(picker, type_, item),
+            Host::Context(c) => c.engine.host.set_item(picker, type_, item),
+        }
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        match self {
+            Host::Direct(h) => h.get_item(picker),
+            Host::Pool(p) => p.selected_host().get_item(picker),
+            Host::Context(c) => c.engine.host.get_item(picker),
+        }
+    }
+
     pub fn load_state(&self, path: &str) -> Result<(), Failure> {
         match self {
             Host::Direct(h) => h.load_state(path),

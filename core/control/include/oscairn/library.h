@@ -99,6 +99,8 @@ namespace oscairn
     // assets.items and the list call over a library's items: those of `type` at most maxVersion (0: any) whose fields fit
     // oscairn_item_t, in its order, at most OSCAIRN_ITEMS_MAX. Throws std::invalid_argument for a type not known.
     Control::AssetItems assetItemsOf(const std::string& type, uint32_t maxVersion, const std::vector<Control::LibraryItem>& all);
+    // RFC 0052: whether an item's fits (LibraryItem::fits) keep it for a filter field's plain value; without the field, every value.
+    bool itemFits(const std::string& fits, const std::string& field, int64_t value);
 
     // What an extractor answered (RFC 0023 step 4), checked as the untrusted text it is: one JSON
     // object, its identity a SHA-256 in lowercase hex (required for a payload identity), its fields

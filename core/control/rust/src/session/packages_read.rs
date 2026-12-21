@@ -3,7 +3,7 @@
 //! packages.removal and packages.preinstalled (performance.cpp, packages.cpp, preinstall.cpp).
 
 use super::performance::{self, AssetRef, Origin};
-use super::Session;
+use super::{RemovalWarning, Session};
 use crate::files::item_types;
 use crate::files::library::{InstalledLibrary, Library};
 use crate::files::packages::{self, Lists, Withdrawal};
@@ -82,6 +82,7 @@ pub struct PackageRemoval {
     pub package: PackagePart,
     pub dependents: Vec<PackageDependent>,
     pub unused: Vec<PackagePart>,
+    pub warnings: Vec<RemovalWarning>,
 }
 
 /// One package in `packages.preinstalled` (`Control::PreinstalledPackage`).
@@ -1376,6 +1377,12 @@ impl Session {
                 break;
             }
         }
+        let mut removed_libraries = BTreeSet::new();
+        for u in units.iter().filter(|u| u.listed && among(&target, u)) {
+            removed_libraries.extend(u.library_ids.iter().cloned());
+        }
+        let removed: Vec<_> = l.all_items().iter().filter(|item| removed_libraries.contains(&item.library)).cloned().collect();
+        out.warnings = super::library::removal_warnings(&l, &assets, &removed);
 
         Ok(out)
     }

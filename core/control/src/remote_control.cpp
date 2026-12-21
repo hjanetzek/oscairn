@@ -643,10 +643,12 @@ namespace oscairn
         impl_->call("performance.setInfo","{\"name\":"+quote(info.name)+",\"description\":"+quote(info.description)+",\"tags\":"+quoted(info.tags)+",\"color\":"+quote(info.color)+'}');
     }
     Control::LibraryResult RemoteControl::libraryQuery(const LibraryQuery& q) {
-        auto d=impl_->call("library.query","{\"text\":"+quote(q.text)+",\"tags\":"+quoted(q.tags)+",\"favorites\":"+(q.favorites?"true":"false")+",\"recent\":"+(q.recent?"true":"false")+",\"limit\":"+std::to_string(q.limit)+(q.kind.empty()?std::string():",\"kind\":"+quote(q.kind))+(q.source.empty()?std::string():",\"source\":"+quote(q.source))+(q.id.empty()?std::string():",\"id\":"+quote(q.id))+(q.types.empty()?std::string():",\"type\":"+quoted(q.types))+'}');
+        auto d=impl_->call("library.query","{\"text\":"+quote(q.text)+",\"tags\":"+quoted(q.tags)+",\"favorites\":"+(q.favorites?"true":"false")+",\"recent\":"+(q.recent?"true":"false")+",\"limit\":"+std::to_string(q.limit)+(q.kind.empty()?std::string():",\"kind\":"+quote(q.kind))+(q.source.empty()?std::string():",\"source\":"+quote(q.source))+(q.id.empty()?std::string():",\"id\":"+quote(q.id))+(q.types.empty()?std::string():",\"type\":"+quoted(q.types))
+                            +(q.maxVersion?",\"maxVersion\":"+std::to_string(q.maxVersion):std::string())+(q.fits?",\"fits\":{\"field\":"+quote(q.fits->first)+",\"value\":"+std::to_string(q.fits->second)+'}':std::string())+'}');
         auto r=field(d.get(),"result");LibraryResult result;
         for(auto i:array(field(r,"items"))){result.items.push_back({string(field(i,"id")),string(field(i,"kind")),string(field(i,"name")),string(field(i,"description")),string(field(i,"path")),strings(field(i,"tags")),boolean(field(i,"favorite")),static_cast<uint32_t>(integer(field(i,"recent"))),string(field(i,"color")),string(field(i,"revision")),string(field(i,"hash")),string(field(i,"library")),{},detail::member(i,"unfit")?string(detail::member(i,"unfit")):std::string(),
                                          detail::member(i,"readOnly") && boolean(detail::member(i,"readOnly")),detail::member(i,"inPlace") && boolean(detail::member(i,"inPlace")),detail::member(i,"missing") && boolean(detail::member(i,"missing"))});
+            if(V v=detail::member(i,"version"))result.items.back().version=uint32_t(integer(v));
             if(V f=detail::member(i,"fields");f && f->type==json_type_object) // RFC 0023 step 4
                 for(auto* m=static_cast<const json_object_s*>(f->payload)->start;m;m=m->next)result.items.back().fields.emplace_back(std::string(m->name->string,m->name->string_size),string(m->value));}
         for(auto t:array(field(r,"tags")))result.tags.emplace_back(string(field(t,"tag")),static_cast<uint32_t>(integer(field(t,"count"))));
@@ -722,11 +724,13 @@ namespace oscairn
     Control::VersionJob RemoteControl::versionJob(uint64_t id) {
         auto d=impl_->call("versions.job","{\"job\":"+std::to_string(id)+'}',120000);auto r=field(d.get(),"result");
         auto value=[](V v){return v->type==json_type_null?std::optional<double>():std::optional<double>(number(v));};
+        auto modelValue=[](V v){return v->type==json_type_null?std::optional<std::string>():std::optional<std::string>(string(v));};
         VersionJob j;j.id=id;j.state=string(field(r,"state"));j.error=string(field(r,"error"));j.checked=uint32_t(integer(field(r,"checked")));j.total=uint32_t(integer(field(r,"total")));
         if(const auto m=field(r,"move");m->type!=json_type_null)j.move=string(m);
         for(auto i:array(field(r,"items"))){
-            VersionItem item{string(field(i,"id")),string(field(i,"name")),string(field(i,"kind")),string(field(i,"status")),string(field(i,"reason")),boolean(field(i,"locked")),uint32_t(integer(field(i,"nodes"))),{}};
+            VersionItem item{string(field(i,"id")),string(field(i,"name")),string(field(i,"kind")),string(field(i,"status")),string(field(i,"reason")),boolean(field(i,"locked")),uint32_t(integer(field(i,"nodes"))),{}, {}};
             for(auto x:array(field(i,"changes")))item.changes.push_back({string(field(x,"node")),string(field(x,"name")),uint32_t(integer(field(x,"param"))),value(field(x,"before")),value(field(x,"after"))});
+            for(auto x:array(field(i,"models")))item.models.push_back({string(field(x,"node")),string(field(x,"picker")),string(field(x,"type")),string(field(x,"id")),modelValue(field(x,"before")),modelValue(field(x,"after"))});
             j.items.push_back(std::move(item));
         }
         if(const auto c=field(r,"claim");c->type!=json_type_null)j.claim=VersionClaim{string(field(c,"opensStateFrom")),field(c,"soundChanges")->type==json_type_null?std::string():string(field(c,"soundChanges")),string(field(c,"key")),boolean(field(c,"checked"))};
@@ -800,7 +804,12 @@ namespace oscairn
         auto d=impl_->call("packages.addPart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}');
         return uint64_t(integer(field(field(d.get(),"result"),"job")));
     }
-    void RemoteControl::removePackagePart(const std::string& id,const std::string& part) { impl_->call("packages.removePart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}',60000); }
+    std::vector<Control::RemovalWarning> RemoteControl::removePackagePart(const std::string& id,const std::string& part) {
+        auto d=impl_->call("packages.removePart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}',60000);
+        std::vector<Control::RemovalWarning> out;
+        if(const auto w=detail::member(field(d.get(),"result"),"warnings"))for(auto x:array(w))out.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
+        return out;
+    }
     namespace { Control::Withdrawal withdrawal(V x){V w=detail::member(x,"withdrawn");return w && w->type==json_type_object?Control::Withdrawal{string(field(w,"repository")),string(field(w,"reason")),string(field(w,"date"))}:Control::Withdrawal{};} }
     std::vector<Control::InstalledPackage> RemoteControl::installedPackages() {
         auto d=impl_->call("packages.installed","{}");std::vector<InstalledPackage> out;
@@ -811,9 +820,10 @@ namespace oscairn
     namespace { Control::PackagePart part(V x){V b=detail::member(x,"bytes");return {string(field(x,"id")),string(field(x,"version")),string(field(x,"kind")),string(field(x,"name")),b?uint64_t(integer(b)):0};} }
     Control::PackageRemoval RemoteControl::packageRemoval(const std::string& id,const std::string& version) {
         auto d=impl_->call("packages.removal","{\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+'}',60000);auto r=field(d.get(),"result");
-        PackageRemoval out{part(field(r,"package")),{},{}};
+        PackageRemoval out{part(field(r,"package")),{},{},{}};
         for(auto x:array(field(r,"dependents")))out.dependents.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name")),string(field(x,"version")),uint32_t(integer(field(x,"items"))),detail::member(x,"examples")?strings(field(x,"examples")):std::vector<std::string>()});
         for(auto x:array(field(r,"unused")))out.unused.push_back(part(x));
+        if(const auto w=detail::member(r,"warnings"))for(auto x:array(w))out.warnings.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
         return out;
     }
     std::vector<Control::PackagePart> RemoteControl::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed,bool withData) {
@@ -928,7 +938,12 @@ namespace oscairn
     std::string RemoteControl::libraryCopy(const std::string& id) {
         auto d=impl_->call("library.copy","{\"id\":"+quote(id)+'}',30000);return string(field(field(d.get(),"result"),"id"));
     }
-    void RemoteControl::deleteLibraryItem(const std::string& id) { impl_->call("library.delete","{\"id\":"+quote(id)+'}',30000); }
+    std::vector<Control::RemovalWarning> RemoteControl::deleteLibraryItem(const std::string& id) {
+        auto d=impl_->call("library.delete","{\"id\":"+quote(id)+'}',30000);
+        std::vector<Control::RemovalWarning> out;
+        if(const auto w=detail::member(field(d.get(),"result"),"warnings"))for(auto x:array(w))out.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
+        return out;
+    }
     uint32_t RemoteControl::libraryRescan() {
         auto d=impl_->call("library.rescan","{}",30000);return static_cast<uint32_t>(integer(field(field(d.get(),"result"),"items")));
     }
@@ -1037,6 +1052,19 @@ namespace oscairn
         }
         return out;
     }
+    std::vector<Control::ItemChoice> RemoteControl::chosenItems(NodeId node)
+    {
+        auto doc=impl_->call("assets.chosen","{\"node\":"+std::to_string(node)+'}');std::vector<ItemChoice> out;
+        for(auto v:array(field(field(doc.get(),"result"),"choices")))
+        {
+            ItemChoice c{string(field(v,"picker")),string(field(v,"type")),string(field(v,"id")),string(field(v,"sha256")),string(field(v,"name")),boolean(field(v,"builtIn")),string(field(v,"state"))};
+            if(V f=detail::member(v,"filterValue"))c.filterValue=int64_t(number(f)); // a plain value may be negative
+            out.push_back(std::move(c));
+        }
+        return out;
+    }
+    void RemoteControl::chooseItem(NodeId node,const std::string& picker,const std::string& id,const std::string& sha256)
+    {impl_->call("assets.choose","{\"node\":"+std::to_string(node)+",\"picker\":"+quote(picker)+",\"id\":"+quote(id)+",\"sha256\":"+quote(sha256)+'}',60000);}
     std::vector<Control::AssetLibrary> RemoteControl::assetLibraries() const
     {
         auto doc=impl_->call("assets.libraries");std::vector<AssetLibrary> result;

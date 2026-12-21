@@ -21,7 +21,7 @@ use super::super::{
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
-use super::{bad, check_item_dependencies, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
+use super::{bad, check_item_dependencies, check_info, item_dependency, item_load_notices, lv2_path, saved_item_dependencies, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
 use crate::transport::ClockSource;
@@ -149,6 +149,7 @@ pub(in crate::session) struct Prepared {
     key: MusicalKey,
     master: (f64, f64),
     pub(super) roles: BTreeMap<u32, String>,
+    pub(super) item_choices: BTreeMap<u32, Vec<super::super::item_choice::StoredChoice>>, // RFC 0052
     pub(super) sections: Sections,
     pub(super) notices: Vec<String>, // said once it opens: plugins whose worker had stopped, loaded afresh
     stats: super::super::timing::Open, // engine.timing's open: its counts and the read's times
@@ -239,15 +240,6 @@ pub(super) fn integer(v: &Value, max: u32) -> Result<u32, String> {
 /// A section the Rust Session does not hold yet: refused unless it is empty (or what the C++ writes for none).
 pub(super) fn unheld(what: &str) -> String {
     bad(format!("{what}: not in the Rust control layer yet"))
-}
-pub(super) fn empty(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(Value::Object(o)) => o.is_empty(),
-        Some(Value::Number(n)) => n.parse::<f64>().is_ok_and(|n| n == 0.0),
-        _ => false,
-    }
 }
 /// zonesFrom: RFC 0011 note zones as the document writes them, every field there.
 pub(super) fn zones_from(v: &Value) -> Result<Vec<NoteZone>, String> {
@@ -1174,6 +1166,10 @@ impl Session {
         // Every required sound asset must resolve before any plugin loads; report all that do not. An optional one missing
         // is a notice: the plugin loads, its resolve failing.
         let mut notices = Vec::new();
+        if !saved_item_dependencies(d)?.is_empty() {
+            let lib = self.library()?;
+            notices.extend(item_load_notices(d, &lib.types, lib.all_items(), None)?);
+        }
         {
             let mut library_names: BTreeMap<String, String> = BTreeMap::new();
             if let Some(l) = d.member("libraries") {
@@ -1192,6 +1188,10 @@ impl Session {
                     total += 1;
                     let (library, path, sha256) = (text(Some(field(a, "library")?))?, text(Some(field(a, "path")?))?, text(Some(field(a, "sha256")?))?);
                     let optional = a.member("optional").is_some() && boolean(field(a, "optional")?)?;
+                    if item_dependency(library, path, sha256, optional)?.is_some() {
+                        total -= 1;
+                        continue; // the load rule reports model items, not sound-file resolution
+                    }
                     if let Err(e) = self.resolve_asset(library, path, sha256) {
                         if optional {
                             notices.push(format!("{}: optional {path} unavailable, so it plays without it: {e}", text(Some(field(node, "name")?))?));
@@ -1226,7 +1226,7 @@ impl Session {
         for node in nodes {
             fields(
                 node,
-                &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+                &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound", "itemChoices"],
             )?;
             let key = text(node.member("key"))?;
             let digits = key.get(5..).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit()));
@@ -1269,6 +1269,7 @@ impl Session {
                                                                // Issue 330 (A): by node key, the open nodes whose instance holds its saved state as it is.
         let mut holds: BTreeMap<String, u32> = BTreeMap::new();
         let (mut off_modes, mut roles, mut disabled) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        let mut item_choices = BTreeMap::new();
         let mut holders = BTreeSet::new();
         if take_playing {
             for node in nodes {
@@ -1494,6 +1495,10 @@ impl Session {
                                 return Err(bad("invalid node role"));
                             }
                             roles.insert(n, role.to_owned());
+                        }
+                        let choices = super::item_choices_of(node)?;
+                        if !choices.is_empty() {
+                            item_choices.insert(n, choices);
                         }
                         Ok(n)
                     })
@@ -1828,6 +1833,7 @@ impl Session {
             key,
             master,
             roles,
+            item_choices,
             stats: open,
             sections,
             notices,
@@ -2474,6 +2480,8 @@ impl Session {
         (self.master_level, self.master_pan) = p.master;
         self.key = p.key;
         self.roles = std::mem::take(&mut p.roles);
+        self.item_choices = std::mem::take(&mut p.item_choices);
+        (self.pickers, self.choice_states, self.modes) = Default::default();
         self.physical = super::super::assignments::Physical { assignments: x.assignments, unlinked: x.unlinked, momentary: x.momentary };
         self.controller.set_unlinked(&self.physical.unlinked);
         self.controller.invalidate();

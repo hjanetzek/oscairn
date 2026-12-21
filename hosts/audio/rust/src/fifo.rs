@@ -32,7 +32,7 @@ impl Drop for Scope<'_> {
         let counter = if self.writing { &fifo.written } else { &fifo.read };
         // Fifo.h: a relaxed load of this side's own counter (only this side writes it), then a release store.
         // The release publishes the slots' contents to the other side, which reads the counter with Acquire.
-        counter.store(counter.load(Ordering::Relaxed) + self.count as usize, Ordering::Release);
+        counter.store(counter.load(Ordering::Relaxed).wrapping_add(self.count as usize), Ordering::Release);
     }
 }
 

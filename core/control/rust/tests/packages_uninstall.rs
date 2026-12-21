@@ -96,6 +96,17 @@ fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
     fs::write(path, content).map_err(|e| e.to_string())
 }
 
+fn saved_model_document(format: &str, version: u32, id: &str, name: &str, kind: &str, item_id: &str, hash: &str) -> String {
+    r#"{"format":"@FORMAT@","version":@VERSION@,"info":{"id":"@ID@","name":"@NAME@","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[{"type":"@KIND@","id":"@ITEM_ID@","sha256":"@HASH@"}]},"nodes":[{"key":"node-1","name":"organ","plugin":{"format":"clap","id":"org.test.organ","version":"1.0.0","pathHint":""},"inputs":[],"outputs":[],"noteInputs":1,"noteOutputs":0,"sound":null,"assets":[{"library":"","path":"@KIND@:@ITEM_ID@","sha256":"@HASH@","optional":true}]}],"parts":[],"lock":{"plugins":[]}}"#
+        .replace("@FORMAT@", format)
+        .replace("@VERSION@", &version.to_string())
+        .replace("@ID@", id)
+        .replace("@NAME@", name)
+        .replace("@KIND@", kind)
+        .replace("@ITEM_ID@", item_id)
+        .replace("@HASH@", hash)
+}
+
 fn seed_library(home: &Path, id: &str, name: &str) -> Result<(), String> {
     let dir = home.join("Libraries").join(id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -467,5 +478,221 @@ fn packages_uninstall_even_if_used_selective_and_symlink_appdata() -> Result<(),
     let forced = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"dep-y","evenIfUsed":true}"#)?;
     assert_eq!(as_array(forced.member("result").and_then(|r| r.member("removed")))?.len(), 1);
     assert!(!home.path.join("Libraries/dep-y").exists());
+    Ok(())
+}
+
+#[test]
+fn library_delete_warns_for_saved_model_users() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("delete-warning")?;
+    let kind = "org.example.model";
+    let item_id = "model-one";
+    write_file(
+        &home.path.join("Types/org.example/org.example.model.json"),
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/library.json"),
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
+    )?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
+    let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+    let hash = as_str(items.first().and_then(|i| i.member("sha256")))?.to_owned();
+    assert!(!hash.is_empty(), "the real managed item hash is listed");
+    write_file(
+        &home.path.join("Performances/Saved.oscairn/performance.json"),
+        saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, "other-id", &hash).as_bytes(), // step 2: same hash, another ID
+    )?;
+    write_file(
+        &home.path.join("Sounds/Saved.osound/sound.json"),
+        saved_model_document("oscairn.sound", 9, "bbbbbbbbbbbbbbbb", "Saved Sound", kind, item_id, &hash).as_bytes(),
+    )?;
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let deleted = call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{item_id}"}}"#))?;
+    let result = deleted.member("result").ok_or("missing delete result")?;
+    let warnings = as_array(result.member("warnings"))?;
+    assert_eq!(warnings.len(), 2, "both saved document kinds are named: {warnings:?}");
+    assert!(warnings.iter().any(|w| {
+        as_str(w.member("kind")).ok() == Some("performance")
+            && as_str(w.member("id")).ok() == Some("aaaaaaaaaaaaaaaa")
+            && as_str(w.member("name")).ok() == Some("Saved Performance")
+    }));
+    assert!(warnings.iter().any(|w| {
+        as_str(w.member("kind")).ok() == Some("sound")
+            && as_str(w.member("id")).ok() == Some("bbbbbbbbbbbbbbbb")
+            && as_str(w.member("name")).ok() == Some("Saved Sound")
+    }));
+    Ok(())
+}
+
+#[test]
+fn package_and_part_removal_warn_for_saved_model_users() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("package-warning")?;
+    let kind = "org.example.model";
+    let item_id = "model-one";
+    write_file(
+        &home.path.join("Types/org.example/org.example.model.json"),
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/library.json"),
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
+    )?;
+    write_packages_json(
+        &home.path,
+        r#"{"id":"suite","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Suite","parts":[{"kind":"library","role":"optional","id":"models","version":"1.0.0","platform":"","name":"Models","items":1,"installed":10,"listing":"aaaa"}],"optional":["models"]}"#,
+    )?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
+    let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+    let hash = as_str(items.first().and_then(|i| i.member("sha256")))?.to_owned();
+    write_file(
+        &home.path.join("Performances/Saved.oscairn/performance.json"),
+        saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, item_id, &hash).as_bytes(),
+    )?;
+    write_file(
+        &home.path.join("Sounds/Saved.osound/sound.json"),
+        saved_model_document("oscairn.sound", 9, "bbbbbbbbbbbbbbbb", "Saved Sound", kind, item_id, &hash).as_bytes(),
+    )?;
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let preview = call(&mut rpc, &mut session, "packages.removal", r#"{"id":"suite"}"#)?;
+    let preview_warnings = as_array(preview.member("result").and_then(|r| r.member("warnings")))?;
+    assert_eq!(preview_warnings.len(), 2, "packages.removal names both saved users: {preview_warnings:?}");
+    let removed = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"models"}"#)?;
+    let warnings = as_array(removed.member("result").and_then(|r| r.member("warnings")))?;
+    assert_eq!(warnings.len(), 2, "packages.removePart names both saved users: {warnings:?}");
+    assert!(warnings.iter().any(|w| as_str(w.member("kind")).ok() == Some("performance") && as_str(w.member("name")).ok() == Some("Saved Performance")));
+    assert!(warnings.iter().any(|w| as_str(w.member("kind")).ok() == Some("sound") && as_str(w.member("name")).ok() == Some("Saved Sound")));
+    assert!(!home.path.join("Libraries/models").exists(), "the optional part was actually removed");
+    Ok(())
+}
+
+#[test]
+fn another_exact_copy_suppresses_removal_warnings() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("copy-warning")?;
+    let kind = "org.example.model";
+    let item_id = "model-one";
+    write_file(
+        &home.path.join("Types/org.example/org.example.model.json"),
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )?;
+    for (library, name, folder) in [("models-a", "Z target", "Z"), ("models-b", "A first", "A")] {
+        write_file(
+            &home.path.join(format!("Libraries/{library}/library.json")),
+            format!(r#"{{"format":"oscairn.library","version":1,"id":"{library}","name":"{library}","items":[{{"kind":"{kind}","id":"{item_id}","name":"{name}","path":"Models/{folder}.omodel","signatures":[]}}]}}"#).as_bytes(),
+        )?;
+        write_file(
+            &home.path.join(format!("Libraries/{library}/Models/{folder}.omodel/model.json")),
+            format!(r#"{{"format":"{kind}","version":1,"info":{{"id":"{item_id}","name":"{name}","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}},"payload":"same"}}"#).as_bytes(),
+        )?;
+    }
+    write_packages_json(
+        &home.path,
+        r#"{"id":"suite","version":"1.0.0","kind":"package","repository":"","plugins":[],"sha256":"","signers":[],"otherBuild":false,"needs":[],"name":"Suite","parts":[{"kind":"library","role":"optional","id":"models-a","version":"1.0.0","platform":"","name":"Models A","items":1,"installed":10,"listing":"aaaa"}],"optional":["models-a"]}"#,
+    )?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
+    let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+    assert_eq!(items.len(), 2);
+    let first = items.first().ok_or("missing first item")?;
+    let second = items.get(1).ok_or("missing second item")?;
+    assert_eq!(as_str(first.member("name"))?, "A first");
+    let hash = as_str(first.member("sha256"))?.to_owned();
+    assert_eq!(hash, as_str(second.member("sha256"))?);
+    write_file(
+        &home.path.join("Performances/Saved.oscairn/performance.json"),
+        saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, item_id, &hash).as_bytes(),
+    )?;
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let no_warnings = |reply: &Value| match reply.member("result").and_then(|r| r.member("warnings")) {
+        None => true,
+        Some(Value::Array(warnings)) => warnings.is_empty(),
+        _ => false,
+    };
+    let preview = call(&mut rpc, &mut session, "packages.removal", r#"{"id":"suite"}"#)?;
+    assert!(no_warnings(&preview), "the remaining exact copy is the load-rule pick");
+    let removed = call(&mut rpc, &mut session, "packages.removePart", r#"{"id":"suite","part":"models-a"}"#)?;
+    assert!(no_warnings(&removed), "the remaining exact copy still satisfies the saved reference");
+    assert!(home.path.join("Libraries/models-b/Models/A.omodel/model.json").exists());
+    Ok(())
+}
+
+#[test]
+fn external_info_names_over_limits_and_nul_are_skipped() -> Result<(), String> {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = TempHome::new("external-info-warning")?;
+    let kind = "org.example.model";
+    let item_id = "model-one";
+    write_file(
+        &home.path.join("Types/org.example/org.example.model.json"),
+        br#"{"format":"oscairn.type","version":1,"id":"org.example.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.example.model"},"storage":"managed","folder":"Models","identity":"id"}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/library.json"),
+        br#"{"format":"oscairn.library","version":1,"id":"models","name":"Models","items":[{"kind":"org.example.model","id":"model-one","name":"One","path":"Models/One.omodel","signatures":[]}]}"#,
+    )?;
+    write_file(
+        &home.path.join("Libraries/models/Models/One.omodel/model.json"),
+        br#"{"format":"org.example.model","version":1,"info":{"id":"model-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"payload":"one"}"#,
+    )?;
+    let mut session = Session::new(48000.0, 256)?;
+    let mut rpc = JsonRpc::new();
+    let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
+    let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
+    let hash = as_str(items.first().and_then(|i| i.member("sha256")))?.to_owned();
+    assert!(!hash.is_empty(), "the real managed item hash is listed");
+
+    let invalid = home.path.join("InvalidExternal");
+    let valid = home.path.join("ValidExternal");
+    let overlong_name = "x".repeat(4097);
+    write_file(
+        &invalid.join("performance.json"),
+        saved_model_document("oscairn.performance", 14, "cccccccccccccccc", &overlong_name, kind, item_id, &hash).as_bytes(),
+    )?;
+    write_file(
+        &invalid.join("sound.json"),
+        saved_model_document("oscairn.sound", 9, "dddddddddddddddd", "bad\\u0000name", kind, item_id, &hash).as_bytes(),
+    )?;
+    let boundary_name = "v".repeat(4096);
+    write_file(
+        &valid.join("performance.json"),
+        saved_model_document("oscairn.performance", 14, "eeeeeeeeeeeeeeee", &boundary_name, kind, item_id, &hash).as_bytes(),
+    )?;
+    write_file(
+        &home.path.join("assets/roots.tsv"),
+        format!(
+            "{}\torg.test.manual\t0000\ttone.wav\n{}\torg.test.manual\t0000\ttone.wav\n",
+            invalid.display(),
+            valid.display()
+        )
+        .as_bytes(),
+    )?;
+    let _ = call(&mut rpc, &mut session, "library.rescan", "{}")?;
+    let deleted = call(&mut rpc, &mut session, "library.delete", &format!(r#"{{"id":"{item_id}"}}"#))?;
+    let result = deleted.member("result").ok_or("missing delete result")?;
+    assert!(as_bool(result.member("accepted"))?);
+    let warnings = as_array(result.member("warnings"))?;
+    assert_eq!(warnings.len(), 1, "only the valid external document warns: {warnings:?}");
+    let warning = warnings.first().ok_or("missing valid external warning")?;
+    assert_eq!(as_str(warning.member("kind"))?, "performance");
+    assert_eq!(as_str(warning.member("id"))?, "eeeeeeeeeeeeeeee");
+    let name = as_str(warning.member("name"))?;
+    assert_eq!(name.len(), 4096, "C++ text() accepts exactly 4096 bytes");
+    assert!(name.bytes().all(|b| b == b'v'));
+    assert!(!home.path.join("Libraries/models/Models/One.omodel").exists());
     Ok(())
 }

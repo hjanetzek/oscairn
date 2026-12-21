@@ -247,7 +247,12 @@ processing (the host neither deactivates nor stops it):
   65 bytes, NUL-terminated) and returns `true`, or `false` for the built-in choice or an unknown picker.
 - **Mode filters.** For a mode-filtered picker, `process()` plays the built-in model from the exact block
   the mode changes to one the current model does not fit, without waiting for the host; `set_item` also
-  refuses an item that does not fit the current mode.
+  refuses an item that does not fit the current mode. The host follows a few blocks behind: once a block has
+  played the new mode it calls `set_item` with NULL when the item does not fit, or with the item last chosen
+  for that mode (it keeps one per picker and mode value in the Performance, `itemChoices`), so a plugin sees
+  the new mode in `process()` before the host's `set_item` for it.
+- **The layout** names the pickers the host calls: their `id` and `type` (and `filter` and `maxVersion`) are
+  what `set_item` receives, so keep picker IDs and mode values from version to version, as parameter IDs.
 - **In a worker** each `set_item` and `get_item` is one exchange with the worker's main thread; the path is
   the same file on the same filesystem (`item-choice` tests both in-process and in a worker, with
   `AllocationGuard.h` checking zero allocations in `process()`).
