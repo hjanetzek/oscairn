@@ -2,8 +2,9 @@
 //
 // NullBackend against hosts/audio/NullBackend.h. The same in-memory scenario is run through both;
 // capabilities, errors, stream info, statistics, MIDI and every rendered float are compared.
+use oscairn_audio_host::channel_map::MAX_AUDIO_CHANNELS;
 use oscairn_audio_host::null_backend::{
-    AudioCaps, AudioSink, Device, MidiPortInfo, MidiReceive, NullBackend, NullStream, StreamInfo, StreamRequest, StreamStats,
+    AudioCaps, AudioSink, Device, MidiPortInfo, MidiReceive, NullBackend, NullStream, PlayingStream, StreamInfo, StreamRequest, StreamStats,
 };
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -101,6 +102,20 @@ fn print_render(out: &mut String, stream: &mut NullStream) {
     print_stats(out, stream.stats());
 }
 
+fn print_playing_render(out: &mut String, stream: &mut PlayingStream) {
+    let info = stream.info();
+    stream.render();
+    for channel in 0..info.output_channels {
+        write!(out, "out {channel}").unwrap();
+        let output = stream.output(channel).expect("the opened output channel");
+        for value in output.iter().take(info.frames as usize) {
+            write!(out, " {}", value.to_bits()).unwrap();
+        }
+        out.push('\n');
+    }
+    print_stats(out, stream.stats());
+}
+
 fn open(backend: &NullBackend, request: &StreamRequest, sink: Arc<dyn AudioSink>, out: &mut String) -> Option<NullStream> {
     match backend.open(request, sink) {
         Ok(stream) => {
@@ -150,9 +165,11 @@ fn null_backend_matches_the_cpp() {
     let mut stream = open(&backend, &request, sink.clone(), &mut out);
     if let Some(null) = stream.as_mut() {
         let started = null.start();
-        writeln!(out, "start {} {}", hex_encode(started.as_bytes()), u8::from(backend.playing().is_some())).unwrap();
-        print_render(&mut out, null);
-        print_render(&mut out, null);
+        let playing = backend.playing();
+        writeln!(out, "start {} {}", hex_encode(started.as_bytes()), u8::from(playing.is_some())).unwrap();
+        let mut playing = playing.expect("started stream is announced");
+        print_playing_render(&mut out, &mut playing);
+        print_playing_render(&mut out, &mut playing);
     }
     drop(stream);
     writeln!(out, "playing {}", u8::from(backend.playing().is_some())).unwrap();
@@ -231,6 +248,20 @@ fn null_backend_matches_the_cpp() {
     }
     request.output = "NoChannels".to_string();
     drop(open(&degenerate, &request, sink, &mut out));
+    let paced = NullBackend::new(vec![device("Paced", &[48000.0], &[2], 1)], Vec::new(), true);
+    request = StreamRequest { output: "Paced".to_string(), ..StreamRequest::default() };
+    let mut paced_stream = paced.open(&request, Arc::new(Sink)).expect("paced differential stream opens");
+    assert_eq!(paced_stream.start(), "");
+    let mut playing = paced.playing().expect("started stream is announced");
+    playing.freeze();
+    playing.render();
+    write!(out, "paced-freeze").unwrap();
+    let info = playing.info();
+    for frame in 0..info.frames {
+        let output = playing.output(0).expect("frozen output channel");
+        write!(out, " {}", output.get(frame as usize).expect("requested frame").to_bits()).unwrap();
+    }
+    out.push('\n');
     assert_eq!(out, run_oracle(), "null backend differential");
 }
 
@@ -270,13 +301,37 @@ fn degenerate_streams_and_allocation_overflow_do_not_panic() {
 }
 
 #[test]
+fn channel_count_bound_precedes_zero_frame_reservations() {
+    let sink: Arc<dyn AudioSink> = Arc::new(Sink);
+    // The first case is small enough to mutation-test without allocating huge metadata;
+    // u32::MAX proves the zero-frame case is rejected before either reservation or loop.
+    for channels in [MAX_AUDIO_CHANNELS + 1, u32::MAX] {
+        let backend = NullBackend::new(
+            vec![Device { name: "Hostile".to_string(), rates: vec![48000.0], sizes: vec![0], channels }],
+            Vec::new(),
+            false,
+        );
+        let request = StreamRequest { output: "Hostile".to_string(), ..StreamRequest::default() };
+        assert!(backend.open(&request, sink.clone()).is_err(), "accepted {channels} output channels");
+    }
+
+    let backend = NullBackend::new(
+        vec![Device { name: "No output".to_string(), rates: vec![48000.0], sizes: vec![0], channels: 0 }],
+        vec![Device { name: "Hostile input".to_string(), rates: vec![48000.0], sizes: vec![0], channels: u32::MAX }],
+        false,
+    );
+    let request = StreamRequest { input_channels: u32::MAX, ..StreamRequest::default() };
+    assert!(backend.open(&request, sink).is_err(), "accepted u32::MAX input channels");
+}
+
+#[test]
 fn paced_stream_runs_and_freezes_without_sharing_buffers() {
     let backend = NullBackend::new(vec![Device { name: "Paced".to_string(), rates: vec![48000.0], sizes: vec![1], channels: 1 }], Vec::new(), true);
     let sink: Arc<dyn AudioSink> = Arc::new(Sink);
     let request = StreamRequest { output: "Paced".to_string(), ..StreamRequest::default() };
     let mut stream = backend.open(&request, sink).expect("paced stream opens");
     assert_eq!(stream.start(), "");
-    let playing = backend.playing().expect("started stream is announced");
+    let mut playing = backend.playing().expect("started stream is announced");
     for _ in 0..100 {
         if playing.stats().callbacks != 0 {
             break;
@@ -285,8 +340,13 @@ fn paced_stream_runs_and_freezes_without_sharing_buffers() {
     }
     playing.freeze();
     assert!(playing.stats().callbacks > 0);
-    assert!(stream.render().is_empty());
+    let callbacks = playing.stats().callbacks;
+    assert!(!playing.render().is_empty());
+    assert_eq!(playing.output(0).expect("retained output channel"), &[0.0]);
+    assert_eq!(playing.stats().callbacks, callbacks + 1);
     drop(playing);
+    // Dropping the handle returns the same buffers to the original stream as well.
+    assert_eq!(stream.render(), &[0.0]);
     drop(stream);
     assert!(backend.playing().is_none());
 

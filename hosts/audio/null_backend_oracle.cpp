@@ -154,8 +154,8 @@ int main()
     {
         auto* null = dynamic_cast<NullStream*>( stream.get() );
         std::cout << "start " << hexEncode( null->start() ) << ' ' << ( backend.playing() != nullptr ) << '\n';
-        printRender( *null );
-        printRender( *null );
+        printRender( *backend.playing() );
+        printRender( *backend.playing() );
         stream.reset();
         std::cout << "playing " << ( backend.playing() != nullptr ) << '\n';
     }
@@ -228,5 +228,22 @@ int main()
     if( zeroRate ) printRender( *dynamic_cast<NullStream*>( zeroRate.get() ) );
     request.output = "NoChannels";
     open( degenerate, request, sink );
+    NullBackend paced( std::vector<Device>{ { "Paced", { 48000 }, { 2 }, 1 } }, std::vector<Device>{}, true );
+    request = StreamRequest{};
+    request.output = "Paced";
+    std::string pacedError;
+    auto pacedStream = paced.open( request, sink, pacedError );
+    if( pacedStream )
+    {
+        auto* pacedNull = dynamic_cast<NullStream*>( pacedStream.get() );
+        pacedNull->start();
+        auto* playing = paced.playing();
+        playing->freeze();
+        playing->render();
+        std::cout << "paced-freeze";
+        for( uint32_t frame = 0; frame < playing->info().frames; ++frame )
+            std::cout << ' ' << floatBits( playing->output( 0 )[frame] );
+        std::cout << '\n';
+    }
     return 0;
 }

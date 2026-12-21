@@ -3,6 +3,7 @@
 // AudioConfiguration against hosts/audio/AudioConfiguration.h. The C++ oracle is built once;
 // every option, validation result, argument and dumped field is compared.
 use oscairn_audio_host::channel_map::{AudioConfiguration, ConfigError};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -44,6 +45,18 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn os_hex(value: &OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        hex_encode(value.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        hex_encode(value.to_string_lossy().as_bytes())
+    }
+}
+
 struct Script {
     oracle_input: String,
     rust_output: String,
@@ -83,7 +96,7 @@ impl Script {
             Ok(arguments) => {
                 self.rust_output.push_str("args");
                 for argument in arguments {
-                    write!(self.rust_output, " {}", hex_encode(argument.as_bytes())).unwrap();
+                    write!(self.rust_output, " {}", os_hex(argument.as_os_str())).unwrap();
                 }
                 self.rust_output.push('\n');
             }
@@ -114,7 +127,7 @@ impl Script {
         write!(self.rust_output, " {}", hex_encode(config.profile.as_bytes())).unwrap();
         write!(self.rust_output, " {}", config.controllers.len()).unwrap();
         for controller in &config.controllers {
-            write!(self.rust_output, " {}", hex_encode(controller.as_bytes())).unwrap();
+            write!(self.rust_output, " {}", os_hex(controller.as_os_str())).unwrap();
         }
         writeln!(self.rust_output, " {}", u8::from(config.null_device)).unwrap();
     }
@@ -242,6 +255,19 @@ fn options_validation_and_arguments_match_the_cpp() {
         script.args();
     }
     script.compare("options, validation and arguments");
+}
+
+#[test]
+fn controller_paths_match_the_cpp_lexically() {
+    let mut script = Script::new();
+    for value in ["./controller.json", "relative//controller.json", "../controller.json", "/tmp//./controller.json"] {
+        script.reset();
+        script.option("--controller", value);
+        script.dump();
+        script.validate();
+        script.args();
+    }
+    script.compare("controller paths preserve C++ lexical components and separators");
 }
 
 #[test]
