@@ -172,6 +172,7 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/trust_keys_setlists.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/items.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_export.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"

@@ -690,6 +690,27 @@ int pickItem(const Control::ItemRef& d,const std::vector<Control::LibraryItem>& 
         if(step==1?i.id==d.id && i.hash==d.sha256:step==2?i.hash==d.sha256:i.id==d.id){pick=i;pick.path=fs::path(i.path).parent_path().string();return step;}
     return 0;
 }
+
+// RFC 0052's host-side report at a load or import. The plugin chooses from its list;
+// here the saved dependencies get the same four steps, without treating a model as a sound file.
+std::vector<std::string> itemLoadNotices(V document,const std::vector<Control::LibraryItem>& all){
+    std::vector<std::string> out;
+    for(auto node:array(field(document,"nodes"),256)){
+        if(!member(node,"assets"))continue;
+        const auto part=text(field(node,"name")),plugin=text(field(field(node,"plugin"),"id"));
+        for(auto a:array(field(node,"assets"),65536)){
+            fields(a,{"library","path","sha256","optional"});
+            const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+            const auto ref=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional);
+            if(!ref)continue;
+            Control::LibraryItem pick;const Control::ItemRef saved{ref->type,ref->id,ref->sha256};const auto step=pickItem(saved,all,pick);
+            const auto type=itemType(ref->type);const auto typeName=type && !type->name.empty()?type->name:ref->type;
+            if(step==3)out.push_back(part+": "+plugin+"'s "+typeName+" '"+pick.name+"' has changed since this was saved; the installed one plays");
+            else if(step==0)out.push_back(part+": "+plugin+"'s "+typeName+" '"+ref->id+"' is not installed; Oscairn plays");
+        }
+    }
+    return out;
+}
 // RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
 std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wanted,const std::vector<Control::LibraryItem>& all){
     const auto key=[](const Control::ItemRef& r){return std::tie(r.type,r.id,r.sha256);};
@@ -1784,6 +1805,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
     // Every required sound asset must resolve before any plugin loads; report all that do not. An
     // optional one missing is a notice: the plugin loads, its resolve failing.
     std::vector<std::string> notices;
+    if(!savedItemDependencies(d).empty())for(auto& notice:itemLoadNotices(d,library().allItems()))notices.push_back(std::move(notice));
     if(!sharing.notice.empty()){notices.push_back("Opened with "+sharing.notice);std::fprintf(stderr,"oscairn: %s\n",notices.back().c_str());}
     {
         std::map<std::string,std::string> names;
@@ -1794,6 +1816,7 @@ std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vecto
             std::map<std::string,std::pair<size_t,std::string>> unavailable;size_t total=0;
             for(auto a:array(field(node,"assets"),65536)){fields(a,{"library","path","sha256","optional"});++total;
                 assets::Ref ref{text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))};const auto library=ref.library;const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+                if(itemDependency(ref.library,ref.path,ref.sha256,optional)){--total;continue;} // the load rule reports model items, not sound-file resolution
                 try{assets_.resolve(ref);}catch(const std::exception& e){
                     if(optional){notices.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
                     auto& u=unavailable[library];if(!u.first++)u.second=e.what();}}
@@ -2580,6 +2603,7 @@ NodeId Session::adopt(const std::string& name,std::shared_ptr<PluginHost> host) 
 std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,const fs::path& root,std::vector<NodeId>& added,const std::set<std::string>* only) {
     const auto nodes=array(field(document,"nodes"),256);
     notices_.clear(); // a Sound's or an import's notices take the place of the last ones
+    if(!savedItemDependencies(document).empty())for(auto& notice:itemLoadNotices(document,library().allItems()))notices_.push_back(std::move(notice));
     auto refs=parameterRefs(document);
     std::set<std::string> keep;
     if(only){keep=*only;for(auto node:nodes){const auto key=text(field(node,"key"));if(keep.count(key))keep.insert(text(field(node,"engine")));}}
@@ -2587,8 +2611,10 @@ std::map<std::string,NodeId> Session::addNodes(const json_value_s* document,cons
     for(auto node:nodes)if(wanted(node) && member(node,"assets"))for(auto a:array(field(node,"assets"),65536)){
         fields(a,{"library","path","sha256","optional"});
         assets::Ref ref{text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256"))};
+        const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+        if(itemDependency(ref.library,ref.path,ref.sha256,optional))continue; // the load rule reports model items
         try{assets_.resolve(ref);}catch(const std::exception& e){
-            if(member(a,"optional") && boolean(field(a,"optional"))){notices_.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
+            if(optional){notices_.push_back(text(field(node,"name"))+": optional "+ref.path+" unavailable, so it plays without it: "+e.what());continue;}
             bad("missing sound asset: "+std::string(e.what()));}}
     std::map<std::string,NodeId> ids;
     const auto wireList=array(field(document,"wires"),Graph::maxAudioConnections);
