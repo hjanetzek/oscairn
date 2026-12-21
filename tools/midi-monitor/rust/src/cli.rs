@@ -10,11 +10,13 @@ pub enum Mode {
 /// Parses the C++ monitor's command line. Zero is the Enter/Ctrl-C mode;
 /// timed mode accepts the source's 1 through 3600 second range.
 /// `midi_monitor.cpp:139` rejects nonpositive values and values above 3600.
+/// The source returns before validating trailing arguments for `--self-test` and `--list`
+/// (`midi_monitor.cpp:135-145`), so those arguments are ignored.
 pub fn parse(args: &[String]) -> Result<Mode, ()> {
     match args {
         [] => Ok(Mode::Listen(0)),
-        [option] if option == "--self-test" => Ok(Mode::SelfTest),
-        [option] if option == "--list" => Ok(Mode::List),
+        [option, ..] if option == "--self-test" => Ok(Mode::SelfTest),
+        [option, ..] if option == "--list" => Ok(Mode::List),
         [option, value] if option == "--seconds" => {
             let seconds = value.parse::<u64>().map_err(|_| ())?;
             if (1..=3600).contains(&seconds) {
@@ -43,7 +45,9 @@ mod tests {
     fn accepts_the_source_options_and_boundaries() {
         assert_eq!(parse(&args(&[])), Ok(Mode::Listen(0)));
         assert_eq!(parse(&args(&["--list"])), Ok(Mode::List));
+        assert_eq!(parse(&args(&["--list", "extra"])), Ok(Mode::List));
         assert_eq!(parse(&args(&["--self-test"])), Ok(Mode::SelfTest));
+        assert_eq!(parse(&args(&["--self-test", "extra"])), Ok(Mode::SelfTest));
         assert_eq!(parse(&args(&["--seconds", "1"])), Ok(Mode::Listen(1)));
         assert_eq!(parse(&args(&["--seconds", "3600"])), Ok(Mode::Listen(3600)));
     }
@@ -56,7 +60,6 @@ mod tests {
             &["--seconds"][..],
             &["--seconds", "not-a-number"][..],
             &["--LIST"][..],
-            &["--self-test", "extra"][..],
             &["unknown"][..],
         ] {
             assert_eq!(parse(&args(values)), Err(()), "{values:?}");
