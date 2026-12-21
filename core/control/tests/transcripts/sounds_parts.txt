@@ -259,6 +259,9 @@
 < {"jsonrpc":"2.0","id":353,"error":{"code":-32001,"message":"Unknown node","data":null}}
 > {"jsonrpc":"2.0","id":354,"method":"edit.history"}
 < {"jsonrpc":"2.0","id":354,"result":{"undo":"Edit Lead","redo":""}}
+# The refused load still used its controls' numbers, as the C++ numbers them when it parses them.
+> {"jsonrpc":"2.0","id":355,"method":"controls.add","params":{"name":"After a refused load"}}
+< {"jsonrpc":"2.0","id":355,"result":{"control":32}}
 > {"jsonrpc":"2.0","id":398,"method":"parts.fromSound","params":{"id":"2222222222222222"}}
 < {"jsonrpc":"2.0","id":398,"result":{"part":5}}
 
