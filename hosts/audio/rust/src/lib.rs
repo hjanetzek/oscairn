@@ -16,5 +16,6 @@ pub mod buffer_sizes;
 pub mod channel_map;
 pub mod fifo;
 pub mod midi_block;
+pub mod midi_monitor;
 pub mod midi_stream;
 pub mod raw_midi;
