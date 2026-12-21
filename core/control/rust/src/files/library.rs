@@ -53,6 +53,8 @@ pub struct LibraryItem {
     pub read_only: bool,
     pub in_place: bool,
     pub fields: Fields,
+    /// Its info block's fits (RFC 0052), canonical JSON as `Info::fits` holds it; "?" in an index row from before them.
+    pub fits: String,
 }
 
 impl Default for LibraryItem {
@@ -75,6 +77,7 @@ impl Default for LibraryItem {
             read_only: false,
             in_place: false,
             fields: Vec::new(),
+            fits: String::new(),
         }
     }
 }
@@ -92,11 +95,27 @@ pub struct LibraryQuery {
     pub source: String,
     pub id: String,
     pub types: Vec<String>,
+    /// RFC 0052: items whose document version is above it are left out (0: any).
+    pub max_version: u32,
+    /// RFC 0052: {field, value}: items whose fits name the field without the value are left out.
+    pub fits: Option<(String, i64)>,
 }
 
 impl Default for LibraryQuery {
     fn default() -> Self {
-        LibraryQuery { text: String::new(), tags: Vec::new(), favorites: false, recent: false, limit: 200, kind: String::new(), source: String::new(), id: String::new(), types: Vec::new() }
+        LibraryQuery {
+            text: String::new(),
+            tags: Vec::new(),
+            favorites: false,
+            recent: false,
+            limit: 200,
+            kind: String::new(),
+            source: String::new(),
+            id: String::new(),
+            types: Vec::new(),
+            max_version: 0,
+            fits: None,
+        }
     }
 }
 
@@ -384,8 +403,8 @@ fn extract(helper: &str, s: &Shared) {
 
 type Rows = HashMap<String, (i64, LibraryItem)>;
 
-const COLUMNS: &str = "path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version";
-const INSERT: &str = "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)";
+const COLUMNS: &str = "path,kind,modified,id,name,description,tags,color,revision,hash,origin_library,origin_item,origin_hash,fields,document_version,fits";
+const INSERT: &str = "INSERT OR REPLACE INTO items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)";
 const REMOVE: &str = "DELETE FROM items WHERE path=?1";
 
 /// The index (RFC 0023 step 5): what was read of each file, by path, with the file's time, in
@@ -449,16 +468,20 @@ impl Index {
                 .execute_batch(
                     "CREATE TABLE items(path TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL, modified INTEGER NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, \
                      description TEXT NOT NULL, tags TEXT NOT NULL, color TEXT NOT NULL, revision TEXT NOT NULL, hash TEXT NOT NULL, origin_library TEXT NOT NULL, \
-                     origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=2",
+                     origin_item TEXT NOT NULL, origin_hash TEXT NOT NULL, fields TEXT NOT NULL, document_version INTEGER NOT NULL, fits TEXT NOT NULL) WITHOUT ROWID; PRAGMA user_version=3",
                 )
                 .is_err()
         {
             return false;
         }
-        if version == "1" && db.execute_batch("ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=2").is_err() {
+        if version == "1" && db.execute_batch("ALTER TABLE items ADD COLUMN document_version INTEGER NOT NULL DEFAULT 0").is_err() {
             return false;
         }
-        if version != "0" && version != "1" && version != "2" {
+        // RFC 0052: each item's fits; "?" in a row from before, so its file is read again.
+        if (version == "1" || version == "2") && db.execute_batch("ALTER TABLE items ADD COLUMN fits TEXT NOT NULL DEFAULT '?'; PRAGMA user_version=3").is_err() {
+            return false;
+        }
+        if version != "0" && version != "1" && version != "2" && version != "3" {
             return false;
         }
         let _ = db.pragma_update(None, "journal_mode", "WAL");
@@ -508,6 +531,7 @@ impl Index {
                         _ => return Err("not a document version".into()),
                     },
                     origin: Origin { library: text(10)?, item: text(11)?, hash: text(12)? },
+                    fits: text(15)?,
                     ..LibraryItem::default()
                 };
                 let (tags, fields) = (parse(text(6)?.as_bytes()), parse(text(13)?.as_bytes()));
@@ -537,6 +561,7 @@ impl Index {
                 || item.tags.iter().any(|t| t.is_empty() || t.len() > MAX_TAG)
                 || item.fields.len() > 32
                 || item.fields.iter().any(|(_, v)| v.len() > 256)
+                || !small(&item.fits, 32 * (34 + 64 * 21))
             {
                 continue;
             }
@@ -580,7 +605,8 @@ impl Index {
             item.origin.item,
             item.origin.hash,
             fields_json(&item.fields),
-            item.version
+            item.version,
+            item.fits
         ];
         // a cache: a row not written is read again from its file
         let _ = db.prepare_cached(INSERT).and_then(|mut s| s.execute(values));
@@ -814,10 +840,11 @@ impl Library {
                         item.read_only = false; // reset in case a dormant item's declaring package arrived
                         let metadata = (|| -> Option<()> {
                             let manifest = Path::new(&item.path).join(&t.document);
-                            let migrated = item.version == 0;
+                            let migrated = item.version == 0 || item.fits == "?";
                             if migrated {
                                 let info = read_info_file(&manifest, &t.format, known_types).ok()?;
                                 item.version = info.version;
+                                item.fits = info.fits;
                             }
                             // A manifest timestamp does not cover auxiliary files in the item folder.
                             let hash = managed_content_hash_file(&manifest).ok()?;
@@ -928,6 +955,7 @@ impl Library {
                         version: info.version,
                         path: path.clone(),
                         origin: info.origin,
+                        fits: info.fits,
                         ..LibraryItem::default()
                     })
                 };
@@ -964,6 +992,7 @@ impl Library {
                         version: info.version,
                         path: path.clone(),
                         origin: info.origin,
+                        fits: info.fits,
                         read_only: true,
                         ..LibraryItem::default()
                     })
@@ -1072,6 +1101,8 @@ impl Library {
                 || (!q.id.is_empty() && item.id != q.id)
                 || (!q.source.is_empty() && item.library != source)
                 || (q.recent && rank == 0)
+                || (q.max_version != 0 && item.version > q.max_version)
+                || q.fits.as_ref().is_some_and(|(field, value)| !super::info::item_fits(&item.fits, field, *value))
             {
                 continue;
             }

@@ -1062,6 +1062,7 @@ fn library_run(input: &[u8], scratch: &Path) -> Vec<u8> {
                         kind: text_of(a.and_then(|a| a.member("kind"))),
                         source: text_of(a.and_then(|a| a.member("source"))),
                         id: text_of(a.and_then(|a| a.member("id"))),
+                        ..LibraryQuery::default()
                     };
                     let r = l.query(&q);
                     let mut o = format!("total {}", r.total);

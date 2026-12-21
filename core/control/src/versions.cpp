@@ -13,6 +13,8 @@
 #include "oscairn/session.h"
 #include "oscairn/assets.h"
 #include "oscairn/library.h"
+#include "oscairn/layout.h"
+#include "dependencies.h"
 #include "oscairn/package.h"
 #include "oscairn/setlist.h"
 #include "oscairn/signing.h"
@@ -310,6 +312,9 @@ namespace oscairn
                 const auto base = t.move ? copy : folder;
                 if(t.move) fs::copy(folder, copy, fs::copy_options::recursive);
                 std::map<V, std::string> with;
+                // RFC 0052: the pickers the new version's layouts still have, whose itemChoices the move keeps.
+                const auto pickers = t.move ? layoutPickers(t.build, t.plugin.id) : std::vector<LayoutPicker>{};
+                bool choicesDropped = false;
                 for(const auto node : using_)
                 {
                     const auto key = text(detail::member(node, "key"));
@@ -348,6 +353,29 @@ namespace oscairn
                             for(const auto& [id, v] : after) if(!before.count(id)) r.changes.push_back({key, v.first, id, std::nullopt, v.second});
                         }
                         if(t.move)
+                            if(const V choices = detail::member(node, "itemChoices"))
+                            {
+                                // Kept for a picker the new version has, of the same type, at a value its filter parameter still takes.
+                                std::string kept;
+                                for(const auto c : elements(choices))
+                                {
+                                    const auto picker = std::find_if(pickers.begin(), pickers.end(), [&](const LayoutPicker& p) { return p.id == text(detail::member(c, "picker")); });
+                                    bool keep = picker != pickers.end() && picker->type == text(detail::member(c, "type"));
+                                    if(keep && picker->param != CLAP_INVALID_ID)
+                                    {
+                                        const auto ps = opened->parameters();
+                                        const auto info = std::find_if(ps.begin(), ps.end(), [&](const auto& p) { return p.id == picker->param; });
+                                        const V value = detail::member(c, "value");
+                                        const double v = value && value->type == json_type_number ? std::strtod(std::string(static_cast<const json_number_s*>(value->payload)->number, static_cast<const json_number_s*>(value->payload)->number_size).c_str(), nullptr) : NAN;
+                                        keep = info != ps.end() && v >= info->minimum && v <= info->maximum;
+                                    }
+                                    if(!keep) { choicesDropped = true; continue; }
+                                    if(!kept.empty()) kept += ',';
+                                    write(kept, c, {});
+                                }
+                                with[choices] = '[' + kept + ']';
+                            }
+                        if(t.move)
                         {
                             // The state as the new version writes it, in place of the old one's in the copy.
                             const auto written = dir.parent_path() / ("." + dir.filename().string() + ".moved");
@@ -375,6 +403,16 @@ namespace oscairn
                 if(lock) with[lock] = "{\"plugins\":[" + entries + "]}";
                 std::string rewritten;
                 write(rewritten, doc.get(), with);
+                if(choicesDropped)
+                    if(const V dependencies = detail::member(doc.get(), "dependencies"))
+                    {
+                        // dependencies.items holds the nodes' itemChoices (RFC 0052): written again from what the move kept.
+                        const std::unique_ptr<json_value_s, decltype(&std::free)> moved{json_parse(rewritten.data(), rewritten.size()), &std::free};
+                        if(!moved) throw std::runtime_error("the moved document does not read back");
+                        with[dependencies] = detail::documentDependenciesJson(moved.get());
+                        rewritten.clear();
+                        write(rewritten, doc.get(), with);
+                    }
                 const auto file = copy / type->document;
                 writeAtomically(file, rewritten + '\n');
                 // A new revision, its parent the one moved, and the content hash of what it holds now.

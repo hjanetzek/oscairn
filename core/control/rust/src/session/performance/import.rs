@@ -400,7 +400,7 @@ impl Session {
                 for node in nodes {
                     fields(
                         node,
-                        &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound"],
+                        &["key", "name", "plugin", "engine", "inputs", "outputs", "noteInputs", "noteOutputs", "assets", "enabled", "offMode", "role", "sound", "itemChoices"],
                     )?;
                     let key = text(node.member("key"))?;
                     let engine = text(node.member("engine"))?;
@@ -539,6 +539,10 @@ impl Session {
                             return Err(bad("invalid node role"));
                         }
                         self.roles.insert(n, role.to_owned());
+                    }
+                    let choices = super::item_choices_of(node)?;
+                    if !choices.is_empty() {
+                        self.item_choices.insert(n, choices);
                     }
                     if let Some(hosted) = self.graph.node(n) {
                         let values: Vec<_> = hosted.host.parameters(|ps| ps.iter().map(|p| ((n, p.id), hosted.host.parameter_value(p.id))).collect());

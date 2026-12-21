@@ -138,6 +138,21 @@ pub enum Request {
     Text(u32, u64),
     /// controllers.view: the page shown, for the screen knobs.
     View,
+    /// assets.chosen: what each item picker of the layout plays (RFC 0052).
+    Chosen,
+    /// assets.choose for a picker, by its id: its refusal is said.
+    Choose(String),
+}
+
+/// What `assets.chosen` says a picker plays: its name, whether it is the built-in, and the load rule's state (`changed`
+/// or `missing` mark the element).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chosen {
+    pub picker: String,
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub filter_value: Option<i64>,
 }
 
 pub type Out = (Request, &'static str, Value);
@@ -281,6 +296,9 @@ pub struct Screen {
     local: bool,
     /// The host page's parameters that differ from their reference (the part's sound): its edited marks.
     edited: std::collections::HashSet<u32>,
+    /// What each item picker of the layout plays (`assets.chosen`), and the picker a press opened, for the shell to show.
+    chosen: Vec<Chosen>,
+    pick: Option<crate::library::Pick>,
     /// The plugin's id and version and its `Layouts` folder: a widget's file and its compiled definition's key (RFC 0051).
     plugin: (String, String, Option<std::path::PathBuf>),
     /// Each widget of the page drawn (`LayoutPage::widgets` order): its stops when it is drawn, None while its fallback is.
@@ -419,6 +437,8 @@ impl Screen {
             declared: None,
             local: false,
             edited: Default::default(),
+            chosen: vec![],
+            pick: None,
             plugin: Default::default(),
             stops: vec![],
             widget_note: String::new(),
@@ -585,6 +605,54 @@ impl Screen {
         self.layouts.get(self.picked?)?.selections.get(k)
     }
 
+    /// The layout's item picker a parameter of the host's own stands for (RFC 0052): after the selections.
+    fn picker_of(&self, id: u32) -> Option<&plugin_layout::Picker> {
+        let l = self.layouts.get(self.picked?)?;
+        let k = self.params.get(self.own..)?.iter().position(|p| p.id == id)?;
+        l.pickers.get(k.checked_sub(l.selections.len())?)
+    }
+
+    /// The pickers of the layout drawn.
+    fn pickers(&self) -> &[plugin_layout::Picker] {
+        self.picked.and_then(|k| self.layouts.get(k)).map_or(&[], |l| &l.pickers[..])
+    }
+
+    /// What a picker plays, as `assets.chosen` said.
+    fn chosen_of(&self, picker: &str) -> Option<&Chosen> {
+        self.chosen.iter().find(|c| c.picker == picker)
+    }
+
+    /// `assets.chosen` asked again (the page entered, a choice made or undone, a filter's parameter moved), when the
+    /// layout drawn has pickers and the question is not already out.
+    pub fn ask_chosen(&mut self) {
+        if !self.pickers().is_empty() && !self.local && !self.out.iter().any(|o| o.0 == Request::Chosen) {
+            self.out.push((Request::Chosen, "assets.chosen", json!({"node": self.node})));
+        }
+    }
+
+    /// The picker a press opened, for the shell to show (the Library's list for its type, library/pick.rs).
+    pub fn take_pick(&mut self) -> Option<crate::library::Pick> {
+        self.pick.take()
+    }
+
+    /// The picker's choice: one `assets.choose`; the element's name follows when `assets.chosen` answers again.
+    pub fn choose_item(&mut self, picker: &str, id: &str, sha256: &str) {
+        self.message.clear();
+        self.out.push((Request::Choose(picker.into()), "assets.choose", json!({"node": self.node, "picker": picker, "id": id, "sha256": sha256})));
+    }
+
+    /// The filter parameter's value of picker `p` now: the page's value, else what `assets.chosen` said.
+    fn filter_value(&self, p: &plugin_layout::Picker) -> Option<(String, i64)> {
+        let (field, param) = p.filter.clone()?;
+        let value = self.values.get(&param).map(|v| v.round() as i64).or_else(|| self.chosen_of(&p.id)?.filter_value)?;
+        Some((field, value))
+    }
+
+    /// The value the open picker filters by, when `param` is its filter's parameter.
+    pub fn fits_now(&self, picker: &str) -> Option<i64> {
+        self.pickers().iter().find(|p| p.id == picker).and_then(|p| self.filter_value(p)).map(|f| f.1)
+    }
+
     /// Whether a parameter is the host's own (a selection's), which the engine never hears of.
     fn host_param(&self, id: u32) -> bool {
         self.params.get(self.own..).is_some_and(|ps| ps.iter().any(|p| p.id == id))
@@ -663,6 +731,11 @@ impl Screen {
         for s in selections {
             let Some(id) = free.next() else { break };
             self.params.push(Param { id, name: s.name, min: 1., max: s.count as f64, default: 1., stepped: true, widget: "buttons".into(), ..Param::default() });
+        }
+        // Then its item pickers (RFC 0052), each one focus stop that opens the picker.
+        for p in pick.map_or(vec![], |k| self.layouts[k].pickers.clone()) {
+            let Some(id) = free.next() else { break };
+            self.params.push(Param { id, name: p.label, widget: "picker".into(), ..Param::default() });
         }
         if let Some(k) = pick {
             for item in self.layouts[k].pages.iter().flat_map(|p| &p.items) {
@@ -802,7 +875,7 @@ impl Screen {
             let need = match self.control(param) {
                 Control::Knob => grid::TILE + grid::KNOB_EXTRA,
                 Control::Drawbar => 2. * grid::TILE,
-                Control::Button | Control::Value => grid::LINE,
+                Control::Button | Control::Value | Control::Picker => grid::LINE,
                 _ => grid::TILE,
             } / at.h as f32;
             for r in &mut row_h[at.y as usize..(at.y + at.h) as usize] {
@@ -827,7 +900,7 @@ impl Screen {
             let on: Vec<_> = placed.iter().filter(|(_, at)| (at.y as usize..(at.y + at.h) as usize).contains(&r)).collect();
             let tall = on.iter().any(|&&(param, at)| at.h > 1 || matches!(self.control(param), Control::Knob | Control::Drawbar | Control::VSlider))
                 || widgets.iter().any(|w| (w.place.y as usize..(w.place.y + w.place.h) as usize).contains(&r));
-            let short = on.iter().all(|&&(param, _)| matches!(self.control(param), Control::Button | Control::Value));
+            let short = on.iter().all(|&&(param, _)| matches!(self.control(param), Control::Button | Control::Value | Control::Picker));
             if !tall && !on.is_empty() && (squeeze || short) {
                 *h = grid::LINE.max(if headed[r] { grid::HEADING } else { 0. });
                 lined[r] = true;
@@ -1149,6 +1222,7 @@ impl Screen {
         self.entry = 0;
         self.relayout();
         self.ask_values();
+        self.ask_chosen();
     }
 
     pub fn reply(&mut self, request: Request, result: Result<Value, crate::client::Error>) -> bool {
@@ -1183,7 +1257,13 @@ impl Screen {
                     }
                 }
             }
-            (Request::Set | Request::List, Err(e)) if e.code != 0 => {
+            (Request::Chosen, Ok(r)) => {
+                let text = |c: &Value, k: &str| c[k].as_str().unwrap_or_default().to_string();
+                self.chosen = r["choices"].as_array().into_iter().flatten().map(|c| Chosen { picker: text(c, "picker"), id: text(c, "id"), name: text(c, "name"), state: text(c, "state"), filter_value: c["filterValue"].as_i64() }).collect();
+            }
+            // A choice taken: what plays is asked again (a graph.changed may not come before the frame does).
+            (Request::Choose(_), Ok(_)) => self.ask_chosen(),
+            (Request::Set | Request::List | Request::Choose(_), Err(e)) if e.code != 0 => {
                 self.message = crate::client::refusal(&e);
                 self.show();
                 return true;
@@ -1235,6 +1315,10 @@ impl Screen {
                     if self.values.get(&(p as u32)) != Some(&v) {
                         self.value_arrived(p as u32, v);
                         moved = true;
+                        // A picker's filter moved: the host may have reset its choice (RFC 0052 "On a mode change").
+                        if self.pickers().iter().any(|k| k.filter.as_ref().is_some_and(|f| f.1 == p as u32)) {
+                            self.ask_chosen();
+                        }
                     }
                 }
             }
@@ -1254,6 +1338,10 @@ impl Screen {
     fn value_text(&self, p: &Param) -> String {
         if let Some(s) = self.selection_of(p.id) {
             return self.selected_row(&s.id).to_string();
+        }
+        // A picker says what it plays: the item's name, or its built-in name until `assets.chosen` says otherwise.
+        if let Some(k) = self.picker_of(p.id) {
+            return self.chosen_of(&k.id).map_or_else(|| k.none.clone(), |c| c.name.clone());
         }
         match self.values.get(&p.id) {
             Some(v) => self.texts.get(&(p.id, v.to_bits())).cloned().unwrap_or_else(|| tidy(*v)),
@@ -1311,7 +1399,15 @@ impl Screen {
         }
         // A button says its element's text (empty: its icon alone), else its value's text.
         let item = self.picked.and_then(|k| self.layouts[k].pages.get(self.entries.get(self.entry)?.page)?.items.iter().find(|x| x.param == t.param));
-        let symbol = item.filter(|_| t.control == Control::Button).map_or(0, |x| x.icon);
+        let mut symbol = item.filter(|_| t.control == Control::Button).map_or(0, |x| x.icon);
+        // A picker's mark: 1 the load rule found a different item (changed), 2 none (missing: the built-in plays).
+        if t.control == Control::Picker {
+            symbol = self.picker_of(p.id).and_then(|k| self.chosen_of(&k.id)).map_or(0, |c| match c.state.as_str() {
+                "changed" => 1,
+                "missing" => 2,
+                _ => 0,
+            });
+        }
         if let Some(text) = item.filter(|_| t.control == Control::Button).and_then(|x| x.text.clone()) {
             value = text;
         }
@@ -1661,6 +1757,10 @@ impl Screen {
             self.choose_entry(&id, to.round().max(1.) as u64);
             return;
         }
+        // A picker has no value to set: it is chosen in its picker.
+        if self.host_param(p.id) {
+            return;
+        }
         self.values.insert(p.id, to);
         self.message.clear();
         self.out.push((Request::Set, "params.set", json!({"values": [{"node": self.node, "param": p.id, "value": to}]})));
@@ -1713,6 +1813,14 @@ impl Screen {
         }
         match t.control {
             Control::Value => {}
+            // An item picker opens its picker over the page (the shell shows it); nothing changes until a choice there.
+            Control::Picker => {
+                if let Some(k) = self.picker_of(p.id).cloned() {
+                    let chosen = self.chosen_of(&k.id).map(|c| c.id.clone()).unwrap_or_default();
+                    let fits = self.filter_value(&k);
+                    self.pick = Some(crate::library::Pick { node: self.node, picker: k.id, item_type: k.item_type, label: k.label, none: k.none, max_version: k.max_version, fits, chosen });
+                }
+            }
             Control::Switch | Control::Button => {
                 let to = if self.value(&p) > p.min { p.min } else { p.max };
                 self.set_once(&p, to);

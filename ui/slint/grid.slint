@@ -16,7 +16,8 @@ export struct GridTile {
     w: length,
     h: length,
     kind: int, // 0 slider, 1 knob, 2 buttons, 3 switch, 4 list, 5 range, 6 value, 7 upright slider, 8 drawbar, 9 stepper, 10 button,
-              // 11 a widget's focus stop (the widget draws it: the tile is its cursor and its accessible node)
+              // 11 a widget's focus stop (the widget draws it: the tile is its cursor and its accessible node),
+              // 12 an item picker (the Library's item row: its label and what it plays; `symbol` its mark)
     name: string,
     value: string,
     norm: float, // the value from 0 to 1 (a range's low end)
@@ -33,7 +34,7 @@ export struct GridTile {
     part: int, // a range being changed: 0 its low end, 1 its high end
     linked: bool,
     line: bool, // a layout's control on one line (src/grid.rs `LINE`): its name at the left, the control beside it
-    symbol: int, // a button's icon: 0 none, 1 power, 2 edit (src/plugin_layout.rs `ICONS`)
+    symbol: int, // a button's icon: 0 none, 1 power, 2 edit (src/plugin_layout.rs `ICONS`); an item picker's mark: 1 changed, 2 missing
     default: bool, // the value differs from the parameter's reported default (`params.list` `defaultValue`): a marker on a list row (#511)
     ghost: float, // where a physical control waiting to pick the value up sits, 0 to 1 as `norm` (-1: none): a hollow handle (#545)
 }
@@ -435,7 +436,7 @@ component Tile inherits Rectangle {
     // On one line (a layout's row that would not fit as tiles): the name at the left as wide as it needs (at most 45%,
     // 60% beside a switch or a stepper, whose value is short),
     // the control beside it, a slider's or range's value at the right; a button has no name line either way.
-    property <bool> line: data.line && data.kind != 10;
+    property <bool> line: data.line && data.kind != 10 && data.kind != 12;
     property <length> name-w: root.line ? min(name-measure.preferred-width, self.width * (data.kind == 3 || data.kind == 9 ? 0.6 : 0.45)) : 0px;
     property <length> value-w: root.line && (data.kind == 0 || data.kind == 5) ? min(value-measure.preferred-width, self.width * 0.3) + Theme.pad-narrow : 0px;
     property <length> pad: Theme.pad;
@@ -478,7 +479,7 @@ component Tile inherits Rectangle {
     // the value says.
     property <length> beside-w: max(self.width - 2 * root.pad - name-measure.preferred-width - Theme.pad-narrow, min(root.value-room, (self.width - 2 * root.pad) * 0.45));
     // A tile alone is a section; one in a run is drawn by its card.
-    if !data.linked && data.kind != 10 && data.kind != 11: Section {
+    if !data.linked && data.kind != 10 && data.kind != 11 && data.kind != 12: Section {
         width: parent.width;
         height: parent.height;
     }
@@ -506,7 +507,7 @@ component Tile inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
     }
-    if !root.line && data.kind != 10 && data.kind != 11: Text {
+    if !root.line && data.kind != 10 && data.kind != 11 && data.kind != 12: Text {
         x: root.pad;
         y: root.name-y;
         width: (data.kind == 2 && !root.says) || data.kind == 3 || data.kind == 4 || data.kind == 9 || root.upright || root.stacked ? parent.width - 2 * root.pad : parent.width - 2 * root.pad - root.beside-w;
@@ -518,7 +519,7 @@ component Tile inherits Rectangle {
         overflow: elide;
     }
     // The value as the plugin writes it (the control says it for lists, switches and buttons).
-    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11) || root.says) && !root.line && !root.upright && !root.stacked: Text {
+    if ((data.kind != 2 && data.kind != 3 && data.kind != 4 && data.kind != 9 && data.kind != 10 && data.kind != 11 && data.kind != 12) || root.says) && !root.line && !root.upright && !root.stacked: Text {
         x: parent.width - root.pad - root.beside-w;
         y: root.name-y;
         width: root.beside-w;
@@ -714,6 +715,22 @@ component Tile inherits Rectangle {
             }
         }
     }
+    // An item picker (RFC 0052): drawn as the Library draws an item, not as a parameter, since a press opens a list; its
+    // label, what it plays, and a mark when the load rule found a different item or none.
+    if data.kind == 12: Row {
+        y: (parent.height - self.height) / 2;
+        height: min(Theme.touch, parent.height);
+        data: {
+            label: data.name,
+            value: data.value,
+            kind: 2,
+            fluid: true,
+            warn: data.symbol > 0,
+            detail: data.symbol == 1 ? "Changed" : data.symbol == 2 ? "Missing" : "",
+            reason: data.symbol == 1 ? "a different version plays" : data.symbol == 2 ? "not installed, the built-in plays" : "",
+        };
+        tapped => { root.tap(root.index, -1); }
+    }
     if data.ghost >= 0 && (data.kind == 2 || data.kind == 3 || data.kind == 4): GhostStrip {
         x: root.pad;
         y: min(root.control-y + root.control-h + Theme.pad-tight, parent.height - self.height - Theme.hair);
@@ -723,7 +740,7 @@ component Tile inherits Rectangle {
     }
     // Touch: drag on knobs and sliders (a range takes the nearer end), tap on switches and dropdowns; a stepper's
     // minus and plus take their own taps.
-    if data.kind != 2 && data.kind != 6 && data.kind != 9 && data.kind != 11: TouchArea {
+    if data.kind != 2 && data.kind != 6 && data.kind != 9 && data.kind != 11 && data.kind != 12: TouchArea {
         property <float> start;
         property <int> end;
         property <float> across: (self.mouse-x - root.cx - root.reach) / max(1px, root.cw - 2 * root.reach);
