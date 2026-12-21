@@ -11,7 +11,6 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
-
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
