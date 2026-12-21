@@ -3,6 +3,7 @@
 //!
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
 //! - `cpal_backend`: `CpalBackend.cpp`'s pure listing and capability conversion;
+//! - `device_selection`: `DeviceSelection.h`'s device and channel selection rules;
 //! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and the `AudioConfiguration` channel rules it uses;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
@@ -15,6 +16,7 @@
 
 pub mod buffer_sizes;
 pub mod cpal_backend;
+pub mod device_selection;
 pub mod channel_map;
 pub mod fifo;
 pub mod midi_block;
