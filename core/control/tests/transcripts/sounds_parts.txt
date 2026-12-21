@@ -313,3 +313,15 @@
 < {"jsonrpc":"2.0","id":416,"error":{"code":-32005,"message":"Performance: invalid Sound name","data":null}}
 > {"jsonrpc":"2.0","id":417,"method":"parts.saveSound","params":{"part":5,"name":"\u0000","new":true}}
 < {"jsonrpc":"2.0","id":417,"error":{"code":-32005,"message":"Performance: invalid Sound name","data":null}}
+# A load reports removed wires and control targets in C++ order: wire first, then each
+# surviving control's targets in their original order (performance.cpp loadSoundInto).
+> {"jsonrpc":"2.0","id":600,"method":"parts.insert","params":{"part":1,"index":1,"node":"left outside"}}
+< {"jsonrpc":"2.0","id":600,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":601,"method":"graph.connect","params":{"kind":"audio","from":"left outside","to":"left inside"}}
+< {"jsonrpc":"2.0","id":601,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":602,"method":"controls.targets","params":{"control":16,"targets":[{"kind":"parameter","node":"left outside","param":1},{"kind":"control","control":1}]}}
+< {"jsonrpc":"2.0","id":602,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":603,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":603,"result":{"revision":54}}
+> {"jsonrpc":"2.0","id":604,"method":"parts.loadSound","params":{"part":1,"id":"0123456789abcdef"}}
+< {"jsonrpc":"2.0","id":604,"result":{"accepted":true,"flagged":["the wire from left outside to left inside was removed","External: a target on the old plugins was removed","External: its target C1 is not in the Sound and was removed"]}}
