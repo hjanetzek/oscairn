@@ -1256,7 +1256,7 @@ impl Session {
                         r.models.clear();
                     }
                 }
-        }
+            }
         }
         if !journal.items.is_empty() {
             match self.library() {
