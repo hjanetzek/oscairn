@@ -86,16 +86,18 @@ struct State {
 /// rather than turning a hostile caller into a panic.
 pub struct ControllerPorts {
     profiles: Vec<Profile>,
-    data_home: PathBuf,
+    data_home: Option<PathBuf>,
     state: Mutex<State>,
 }
 
 impl ControllerPorts {
     /// Loads the built-in controllers and replacement profile files, then reads the kept choices.
+    /// An unavailable home folder disables persistence, as the C++ constructor's catch block does.
     pub fn new(files: &[String]) -> Result<Self, ControllerPortsError> {
-        let data = data_home().map_err(error)?;
-        let configuration = configuration_folder().map_err(error)?;
-        Self::with_folders(files, &data, &configuration)
+        let profiles = profile::controller_profiles(files).map_err(error)?;
+        let data = data_home().ok();
+        let configuration = configuration_folder().ok();
+        Self::from_profiles_optional(profiles, data.as_deref(), configuration.as_deref())
     }
 
     /// Same as `new`, with explicit folders for an isolated engine or test.
@@ -106,50 +108,58 @@ impl ControllerPorts {
 
     /// Constructs from already parsed profiles. This is useful for embedders which read profiles
     /// themselves; file-based construction remains `new`/`with_folders`.
-    pub fn from_profiles(mut profiles: Vec<Profile>, data_home: &Path, configuration_home: &Path) -> Result<Self, ControllerPortsError> {
+    pub fn from_profiles(profiles: Vec<Profile>, data_home: &Path, configuration_home: &Path) -> Result<Self, ControllerPortsError> {
+        Self::from_profiles_optional(profiles, Some(data_home), Some(configuration_home))
+    }
+
+    fn from_profiles_optional(mut profiles: Vec<Profile>, data_home: Option<&Path>, configuration_home: Option<&Path>) -> Result<Self, ControllerPortsError> {
         profiles.sort_by(|a, b| a.id.cmp(&b.id));
         let mut state = State::default();
-        let kept = data_home.join("controllers.json");
-        if kept.exists() {
-            if let Ok(text) = std::fs::read_to_string(&kept) {
-                if let Some(value) = json::parse(&text) {
-                    if value.get("format").and_then(Value::as_str) == Some("oscairn.controllers") {
-                        if let Some(choices) = value.get("choices").and_then(Value::as_object) {
-                            for (port, ids) in choices {
-                                if let Some(ids) = ids.as_array() {
-                                    state.choices.insert(port.clone(), ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
+        if let Some(data) = data_home {
+            let kept = data.join("controllers.json");
+            if kept.exists() {
+                if let Ok(text) = std::fs::read_to_string(&kept) {
+                    if let Some(value) = json::parse(&text) {
+                        if value.get("format").and_then(Value::as_str) == Some("oscairn.controllers") {
+                            if let Some(choices) = value.get("choices").and_then(Value::as_object) {
+                                for (port, ids) in choices {
+                                    if let Some(ids) = ids.as_array() {
+                                        state.choices.insert(port.clone(), ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                                    }
                                 }
                             }
-                        }
-                        if let Some(ignored) = value.get("ignored").and_then(Value::as_array) {
-                            state.ignored = ignored.iter().filter_map(Value::as_str).map(str::to_string).collect();
-                        }
-                    }
-                }
-            }
-            return Ok(Self { profiles, data_home: data_home.to_path_buf(), state: Mutex::new(state) });
-        }
-        let old = configuration_home.join("controller-profiles.json");
-        if old.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&old) {
-                if let Some(value) = json::parse(&text) {
-                    if let Some(choices) = value.as_object() {
-                        for (port, ids) in choices {
-                            if let Some(ids) = ids.as_array() {
-                                let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
-                                if !ids.is_empty() {
-                                    state.choices.insert(port.clone(), ids);
-                                }
+                            if let Some(ignored) = value.get("ignored").and_then(Value::as_array) {
+                                state.ignored = ignored.iter().filter_map(Value::as_str).map(str::to_string).collect();
                             }
                         }
                     }
                 }
+                return Ok(Self { profiles, data_home: Some(data.to_path_buf()), state: Mutex::new(state) });
             }
-            // The app's old file is left untouched. Like the C++ constructor's catch block,
-            // failure to migrate is not a profile refusal.
-            let _ = write_state(&state, data_home);
+            if let Some(configuration) = configuration_home {
+                let old = configuration.join("controller-profiles.json");
+                if old.is_file() {
+                    if let Ok(text) = std::fs::read_to_string(&old) {
+                        if let Some(value) = json::parse(&text) {
+                            if let Some(choices) = value.as_object() {
+                                for (port, ids) in choices {
+                                    if let Some(ids) = ids.as_array() {
+                                        let ids: Vec<String> = ids.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                                        if !ids.is_empty() {
+                                            state.choices.insert(port.clone(), ids);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // The app's old file is left untouched. Like the C++ constructor's catch block,
+                    // failure to migrate is not a profile refusal.
+                    let _ = write_state(&state, data);
+                }
+            }
         }
-        Ok(Self { profiles, data_home: data_home.to_path_buf(), state: Mutex::new(state) })
+        Ok(Self { profiles, data_home: data_home.map(Path::to_path_buf), state: Mutex::new(state) })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -169,7 +179,10 @@ impl ControllerPorts {
     }
 
     fn write(&self, state: &State) -> Result<(), ControllerPortsError> {
-        write_state(state, &self.data_home)
+        let Some(data) = &self.data_home else {
+            return Err(error("cannot write controllers.json"));
+        };
+        write_state(state, data)
     }
 
     pub fn choose(&self, input: &str, profiles: Option<Vec<String>>) -> Result<Vec<MidiPort>, ControllerPortsError> {
