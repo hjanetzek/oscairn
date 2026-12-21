@@ -226,7 +226,7 @@ fn startup_candidates_match_the_cpp() {
 #[test]
 fn stream_requests_match_the_cpp_at_boundaries() {
     check_request(AudioConfiguration::default(), "Studio", "", 48000.0, 256);
-    let tdm = AudioConfiguration { inputs: vec![4, 1], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16 };
+    let tdm = AudioConfiguration { inputs: vec![4, 1], outputs: vec![7, 6], explicit_outputs: true, device_channels: 16, ..AudioConfiguration::default() };
     check_request(tdm, "Interface", "Mic", 96000.0, 128);
     let wrapped = AudioConfiguration { outputs: vec![u32::MAX], explicit_outputs: true, ..AudioConfiguration::default() };
     check_request(wrapped, "", "", 0.0, 0);
@@ -278,6 +278,7 @@ fn check_validation(current_output: Option<&str>, current_input: &str, inputs: &
 fn setting_validation_matches_the_cpp() {
     check_validation(Some("Studio"), "", &[], false, false, AudioSetting { output: Some("Headphones".into()), sample_rate: Some(48000.0), buffer_size: Some(256), ..AudioSetting::default() });
     check_validation(Some("Studio"), "", &[], false, false, AudioSetting { sample_rate: Some(12345.0), ..AudioSetting::default() });
+    check_validation(Some("Studio"), "", &[], false, false, AudioSetting { output: Some("Headphones".into()), sample_rate: Some(96000.0), ..AudioSetting::default() });
     check_validation(Some("Studio"), "", &[], false, false, AudioSetting { buffer_size: Some(100), ..AudioSetting::default() });
     check_validation(Some("Studio"), "", &[], false, false, AudioSetting { output: Some("Nowhere".into()), ..AudioSetting::default() });
     check_validation(Some("Studio"), "", &[], false, false, AudioSetting { input: Some("Microphone".into()), ..AudioSetting::default() });
