@@ -4,6 +4,8 @@
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
 //! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and the `AudioConfiguration` channel rules it uses;
 //! - `controller_ports`: `ControllerPorts.{h,cpp}`'s profiles, choices and MIDI ports;
+//! - `control_surface`: pure Mackie Control mapping and feedback;
+//! - `controller_surfaces`: `ControllerSurfaces.{h,cpp}`'s session and MIDI queue;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
@@ -16,11 +18,13 @@
 
 pub mod buffer_sizes;
 pub mod channel_map;
+pub mod control_surface;
 pub mod controller_ports;
+pub mod controller_surfaces;
 pub mod fifo;
 mod json;
 pub mod midi_block;
 pub mod midi_stream;
 pub mod preinstalled_folder;
-mod profile;
+pub mod profile;
 pub mod raw_midi;

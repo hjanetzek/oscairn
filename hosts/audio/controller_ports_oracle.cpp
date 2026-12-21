@@ -4,6 +4,7 @@
 #include "ControllerPorts.h"
 #include "oscairn/library.h"
 #include "../common/SessionSetup.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
