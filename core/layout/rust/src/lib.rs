@@ -16,7 +16,7 @@
 pub mod json;
 
 use json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A parameter as the reader needs it: what `params.list` gives (docs/control-protocol.md), its oscairn.ui `field` by
 /// name ("" for none).
@@ -325,14 +325,19 @@ fn missing(file: &str, path: &str, key: &str) -> String {
     problem(file, path, &format!("needs a \"{key}\""))
 }
 
-/// A JSON string member, or the problem with {file}{path}.
-fn string_member<'a>(obj: &'a Value, key: &str, file: &str, path: &str) -> Check<&'a str> {
+/// A JSON string member with a byte limit, or the problem with {file}{path}.
+fn string_member_limit<'a>(obj: &'a Value, key: &str, file: &str, path: &str, limit: usize) -> Check<&'a str> {
     let v = obj.member(key).ok_or_else(|| missing(file, path, key))?;
     let Value::String(s) = v else { return Err(problem(file, path, &format!("\"{key}\" is not a string"))) };
-    if s.len() > 256 {
+    if s.len() > limit {
         return Err(problem(file, path, &format!("\"{key}\" is too long")));
     }
     Ok(s)
+}
+
+/// A JSON string member, or the problem with {file}{path}.
+fn string_member<'a>(obj: &'a Value, key: &str, file: &str, path: &str) -> Check<&'a str> {
+    string_member_limit(obj, key, file, path, 256)
 }
 
 /// strtod over a JSON number's text: Rust's parse is correctly rounded as strtod is.
@@ -515,6 +520,78 @@ fn kind_of(p: &Param) -> u8 {
 /// A page's tables: id, row count (as the C++'s first pass reads it).
 type Tables = Vec<(String, i64)>;
 
+/// RFC 0052's picker id and filter field: 1 to 32 bytes of lowercase letters, digits and '-'.
+fn lower_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// RFC 0023's reverse-DNS item type ID (the C++ reader's reverseDns), with RFC 0052's ban on
+/// Oscairn's own oscairn. types. The 128-byte bound is the type manifest's bound.
+fn item_type_id(id: &str) -> bool {
+    if id.len() > 128 || !id.contains('.') || id.starts_with("oscairn.") {
+        return false;
+    }
+    id.split('.').all(|word| {
+        !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// An item-picker (RFC 0052): its id, item type, built-in name, document version and optional
+/// stepped-parameter mode filter. The caller owns the set so ids are unique across all layouts.
+fn item_picker(el: &Value, file: &str, here: &str, ps: &[Param], pickers: &mut HashSet<String>) -> Check {
+    let id = string_member_limit(el, "id", file, &format!("{here}/id"), 32)?;
+    if !lower_word(id) {
+        return Err(problem(file, &format!("{here}/id"), "is not 1 to 32 bytes of lowercase letters, digits and '-'"));
+    }
+    if pickers.contains(id) {
+        return Err(problem(file, &format!("{here}/id"), &format!("uses id \"{id}\" twice")));
+    }
+    let type_id = string_member_limit(el, "type", file, &format!("{here}/type"), 128)?;
+    if !item_type_id(type_id) {
+        return Err(problem(file, &format!("{here}/type"), "is not an item type's ID"));
+    }
+    if el.member("none").is_some() {
+        let name = string_member_limit(el, "none", file, &format!("{here}/none"), 32)?;
+        if name.is_empty() {
+            return Err(problem(file, &format!("{here}/none"), "is not a string of 1 to 32 bytes"));
+        }
+    }
+    if el.member("maxVersion").is_some() {
+        let n = whole_member(el, "maxVersion", file, here)?;
+        // The draft-5 list call and control-protocol.schema.json bound maxVersion to uint32_t.
+        if !(0..=i64::from(u32::MAX)).contains(&n) {
+            return Err(problem(file, &format!("{here}/maxVersion"), "is not a whole number from 0 to 4294967295"));
+        }
+    }
+    if let Some(filter) = el.member("filter") {
+        if !matches!(filter, Value::Object(_)) {
+            return Err(problem(file, &format!("{here}/filter"), "is not an object"));
+        }
+        only_keys(filter, &["field", "param"], file, &format!("{here}/filter"))?;
+        let field = string_member_limit(filter, "field", file, &format!("{here}/filter"), 32)?;
+        if !lower_word(field) {
+            return Err(problem(file, &format!("{here}/filter/field"), "is not 1 to 32 bytes of lowercase letters, digits and '-'"));
+        }
+        let param = whole_member(filter, "param", file, &format!("{here}/filter"))?;
+        if !(0..=i64::from(u32::MAX)).contains(&param) {
+            return Err(problem(file, &format!("{here}/filter/param"), "is not a parameter id"));
+        }
+        let Ok(param_id) = u32::try_from(param) else {
+            return Err(problem(file, &format!("{here}/filter/param"), "is not a parameter id"));
+        };
+        let Some(p) = ps.iter().find(|p| p.id == param_id) else {
+            return Err(problem(file, &format!("{here}/filter/param"), &format!("resolves to no parameter with id {param}")));
+        };
+        if !p.stepped {
+            return Err(problem(file, &format!("{here}/filter/param"), "names a parameter that is not stepped"));
+        }
+    }
+    pickers.insert(id.to_owned());
+    Ok(())
+}
+
 /// A visibility rule, one of two forms: a parameter's value (`parameter`, `value`), or the selected row of one of the
 /// page's tables (`table`, `rows`: the row numbers it shows for).
 fn visible(v: Option<&Value>, file: &str, path: &str, ps: &[Param], tables: &Tables) -> Check {
@@ -554,7 +631,7 @@ const CONTROLS: [&str; 7] = ["knob", "slider", "drawbar", "switch", "list", "ste
 
 /// The walk's state: the parameters, the page's tables, the grid, and each detail's answer once worked out (a detail
 /// inside a detail checks the same for every row of the outer one, so it is checked once).
-struct Walk<'a> {
+struct Walk<'a, 'p> {
     /// A version 2 file: it may have widgets.
     two: bool,
     file: &'a str,
@@ -562,9 +639,10 @@ struct Walk<'a> {
     tables: Tables,
     grid: Grid,
     details: HashMap<*const Value, Check>,
+    pickers: &'p mut HashSet<String>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     /// A page's elements. `rows` is none for a page proper and set to a row while walking a table's or a detail's
     /// children, so "{i}" expands to it.
     fn elements(&mut self, list: &Value, path: &str, rows: Option<i64>) -> Check {
@@ -607,6 +685,7 @@ impl Walk<'_> {
                 "view" => allowed.push("name"),
                 "table" => allowed.extend(["rows", "columns"]),
                 "detail" => allowed.extend(["from", "elements"]),
+                "item-picker" => allowed.extend(["type", "none", "maxVersion", "filter"]),
                 "widget" if self.two => allowed.extend(["source", "component", "api", "parameters", "knobs", "data", "selection", "fallback"]),
                 "widget" => return Err(problem(file, &here, "is a widget, which needs format version 2")),
                 "selection" if self.two => allowed.push("count"),
@@ -705,6 +784,7 @@ impl Walk<'_> {
                     }
                 }
                 "image" if !matches!(el.member("source"), Some(Value::String(s)) if !s.is_empty()) => return Err(missing(file, &here, "source")),
+                "item-picker" => item_picker(el, file, &here, self.ps, self.pickers)?,
                 "widget" => self.widget(el, &here, rows)?,
                 _ => {} // a label, or an image with its source
             }
@@ -820,7 +900,19 @@ impl Walk<'_> {
 /// parameter reference (a binding, a table's rows, a detail's bindings and a visibility rule's condition) resolving to
 /// one parameter the plugin declares. The first problem, as "<file><path> <problem>", the plugin check's words.
 pub fn check(text: &[u8], file: &str, ps: &[Param]) -> Result<(), String> {
-    checked(text, file, ps).map(|_| ())
+    let mut pickers = HashSet::new();
+    check_with_pickers(text, file, ps, &mut pickers)
+}
+
+/// The same check with picker IDs shared across a plugin's layout files (RFC 0052). The set is
+/// updated only when this file is valid, as the C++ `layoutError` overload does.
+pub fn check_with_pickers(text: &[u8], file: &str, ps: &[Param], pickers: &mut HashSet<String>) -> Result<(), String> {
+    let mut next = pickers.clone();
+    let result = checked(text, file, ps, &mut next).map(|_| ());
+    if result.is_ok() {
+        *pickers = next;
+    }
+    result
 }
 
 /// The first object in `v` (in document order, an object before what it holds) with a key given twice: its path and
@@ -845,7 +937,7 @@ pub fn key_twice(text: &[u8]) -> Option<String> {
 }
 
 /// The document `check` passed, and its grid.
-fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
+fn checked(text: &[u8], file: &str, ps: &[Param], pickers: &mut HashSet<String>) -> Check<(Value, Grid)> {
     let fail = |path: &str, what: &str| problem(file, path, what);
     if let Some(e) = json::preflight(text, 40) {
         return Err(fail("", &format!("is not valid JSON: {e}")));
@@ -903,7 +995,7 @@ fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
         levels = tabs_block(tabs, file)?;
     }
     let mut depth = 0;
-    pages_of(root.member("pages"), file, "/pages", 1, &mut depth, ps, grid, two)?;
+    pages_of(root.member("pages"), file, "/pages", 1, &mut depth, ps, grid, two, pickers)?;
     if levels > depth {
         return Err(fail("/tabs/levels", &format!("has {levels} levels; the pages have {depth}")));
     }
@@ -913,7 +1005,7 @@ fn checked(text: &[u8], file: &str, ps: &[Param]) -> Check<(Value, Grid)> {
 /// A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above the
 /// third level and in a version 2 file (`nesting`), of pages. `depth` is the deepest level found.
 #[allow(clippy::too_many_arguments)]
-fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: &mut usize, ps: &[Param], grid: Grid, nesting: bool) -> Check {
+fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: &mut usize, ps: &[Param], grid: Grid, nesting: bool, pickers: &mut HashSet<String>) -> Check {
     let Some(Value::Array(list)) = pages else { return Err(problem(file, path, "is missing")) };
     if list.is_empty() {
         return Err(problem(file, path, "needs at least one page"));
@@ -939,11 +1031,11 @@ fn pages_of(pages: Option<&Value>, file: &str, path: &str, level: usize, depth: 
             if level == LEVELS {
                 return Err(problem(file, &format!("{here}/pages"), "is a fourth level of pages (three at most)"));
             }
-            pages_of(kids, file, &format!("{here}/pages"), level + 1, depth, ps, grid, nesting)?;
+            pages_of(kids, file, &format!("{here}/pages"), level + 1, depth, ps, grid, nesting, pickers)?;
             continue;
         }
         let Some(elements @ Value::Array(_)) = elements else { return Err(problem(file, &format!("{here}/elements"), "is missing")) };
-        let mut walk = Walk { two: nesting, file, ps, tables: vec![], grid, details: HashMap::new() };
+        let mut walk = Walk { two: nesting, file, ps, tables: vec![], grid, details: HashMap::new(), pickers };
         walk.elements(elements, &format!("{here}/elements"), None)?;
     }
     Ok(())
@@ -982,7 +1074,8 @@ fn tabs_block(tabs: &Value, file: &str) -> Check<usize> {
 /// A layout file read against the editor's parameters: what `check` refuses, with its words, else what the screen
 /// draws (`file` names it in the words).
 pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
-    let (doc, grid) = checked(text, file, ps)?;
+    let mut pickers = HashSet::new();
+    let (doc, grid) = checked(text, file, ps, &mut pickers)?;
     let mut drawn = Drawn { ps, count: 0, file, selections: vec![] };
     let screen = doc.member("screen");
     let min = screen.and_then(|s| s.member("min"));

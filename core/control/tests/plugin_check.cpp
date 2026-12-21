@@ -58,6 +58,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <thread>
 #include <limits>
 #include <chrono>
@@ -392,9 +393,10 @@ namespace
             }
         std::sort(files.begin(), files.end());
         const auto parameters = s.parameters(node);
+        std::set<std::string> pickerIds; // RFC 0052: unique across all of this plugin's layout files.
         for(const auto& file : files)
         {
-            const std::string problem = layoutError(read(file), fs::path(file).filename().string(), parameters);
+            const std::string problem = layoutError(read(file), fs::path(file).filename().string(), parameters, pickerIds);
             check(problem.empty(), "layout " + file + (problem.empty() ? " is valid" : ": " + problem));
             // Its widgets (RFC 0051), once the file is valid: a file naming none is not run.
             if(problem.empty() && read(file).find("\"widget\"") != std::string::npos) widgetCheck(file);

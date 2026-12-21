@@ -1,4 +1,4 @@
-# Performance format, version 13
+# Performance format, version 14
 
 A Performance saves the graph, all prepared sounds and their MIDI-channel assignments,
 plugin settings/state, its wires and parts ([RFC 0011](rfcs/0011-performance-ui-and-editors.md)),
@@ -52,8 +52,9 @@ Required top-level fields:
 
 | Field | Meaning |
 | --- | --- |
-| `format`, `version` | Exactly `oscairn.performance` and integer `13` (version 6 added `assignments`; version 7 names controls by their device groups, `fader:N` replacing `slider:N`; version 8 adds each assignment's `part`, for a Sound's own; version 9 adds each part's `midiOut`; version 10 adds the `key` and each part's `key`; version 11 sums controls on one destination around its `base`, adds the `db` and `power` curves, the `aftertouch:N` and `breath:N` controls, the switches' fixed `button:N`, the `master` level and pan, each node's optional `role`, an asset's `optional`, and the `panic` assignment; version 12 adds each node's `sound`; version 13 gives a node sharing an instance its instance's main output port's ID whatever its bus, and lets a node saved with `"sound":null` share an instance as it is read; earlier versions are refused) |
+| `format`, `version` | Exactly `oscairn.performance` and integer `14` (version 6 added `assignments`; version 7 names controls by their device groups, `fader:N` replacing `slider:N`; version 8 adds each assignment's `part`, for a Sound's own; version 9 adds each part's `midiOut`; version 10 adds the `key` and each part's `key`; version 11 sums controls on one destination around its `base`, adds the `db` and `power` curves, the `aftertouch:N` and `breath:N` controls, the switches' fixed `button:N`, the `master` level and pan, each node's optional `role`, an asset's `optional`, and the `panic` assignment; version 12 adds each node's `sound`; version 13 gives a node sharing an instance its instance's main output port's ID whatever its bus, and lets a node saved with `"sound":null` share an instance as it is read; version 14 adds `dependencies.items`, the nodes' model item references without repeats, sorted by type, id and sha256, at most 4096; earlier versions are refused) |
 | `info` | What the library shows ([RFC 0021](rfcs/0021-sounds-performances-and-library.md)): `id` (made at the first save, kept by every later one), `name` (the folder's name when none is set), `description`, up to 32 free `tags`, `color` (`#rrggbb`, or empty for none), and `revision` (made at every save) and `parent` (the revision it was saved over; empty for the first), and `hash`: SHA-256 of the contents, over the document without its info block followed by each file under `nodes/` by path with its own SHA-256, in path order. Names, tags and revisions are not contents. Equal hashes mean equal contents; the ID stays the identifier. `origin`: for an item imported into the user's own storage from a [library archive](library-archive.md), the archive's ID, the item's ID there and this copy's content hash as imported; `null` otherwise |
+| `dependencies` | The nodes' item references as `{type, id, sha256}`, without repeats and sorted by type, id and sha256, at most 4096 ([RFC 0052](rfcs/0052-models-as-library-items.md)). A save writes it; a reader refuses a missing list or one that differs from the nodes' item references |
 | `transport` | Tempo and `internal` or `midi` clock source |
 | `audioInputs`, `audioOutputs` | Required logical graph ports: ID, channels, flags |
 | `nodes` | Local key, display name, plugin identity/version, path hint, shared engine key, expected audio/note ports, and `enabled` (false: switched off, as scenes do; it takes no notes and no sound), and optionally its `offMode` (`bypassTrails`, `bypassNoTrails` or `silent`: what it does when off, absent: the default where it is placed, `bypassTrails` in a series chain and `silent` in a split lane, on a bus or send, or on a user wire branch) and its `role` ([RFC 0016's node roles](rfcs/0016-effects-suite.md#where-the-effects-go): `insertion-a`, `insertion-b`, `part-eq`, `reverb`, `variation`, `master-effect`, `master-eq` or `arpeggiator`; absent: none), and its `sound` (below: `null`, or its `channel` and `bus` on a shared instance), in a Sound too |
@@ -203,7 +204,7 @@ also send CC 1 to the part's instruments (without it the wheel's CC 1 no longer 
 instrument, as a MODX box on the wheel takes it). A bipolar box of ratio +32 on the same switch
 would be `"start": 0.25, "end": 0.75`; a ratio of −64, `"start": 0.5, "end": -0.5`.
 
-Version: the table kind and the wider start and end came in without a version change (still 13,
+Version: the table kind and the wider start and end came in without a version change (then 13,
 the Sound's 8): a file using them is refused by a host from before them ("invalid curve", "invalid
 control target range"), and every older file reads as it did.
 
@@ -211,7 +212,7 @@ control target range"), and every older file reads as it did.
 
 Specified 2026-11-11 for Performance version 14 and Sound version 9
 ([RFC 0031](rfcs/0031-package-repository-and-distribution.md#the-repository-hint)). **Not built:**
-no reader takes it yet, and the version 13 reader refuses a document that has it, as it refuses
+no reader takes it yet, and the version 14/9 readers refuse a document that has it, as they refuse
 any field it does not know. So it is not among the schema's properties yet; its shape is
 `$defs/PluginRepositories` in [performance.schema.json](performance.schema.json).
 
@@ -269,11 +270,12 @@ Unknown versions are rejected, preserving the current session and original folde
 
 A Sound ([RFC 0021](rfcs/0021-sounds-performances-and-library.md)) is a part saved without its
 seat, in a folder with the same layout: `sound.json` and `nodes/`. It uses the same objects
-and limits as a Performance, with `format` `oscairn.sound` and version 8 (version 6 added `assignments`; version 7 sums controls and adds the `db` and `power` curves, as a Performance's version 11; version 8 adds each node's `sound`, as version 12; earlier versions are refused):
+and limits as a Performance, with `format` `oscairn.sound` and version 9 (version 6 added `assignments`; version 7 sums controls and adds the `db` and `power` curves, as a Performance's version 11; version 8 adds each node's `sound`, as version 12; version 9 adds `dependencies.items`; earlier versions are refused):
 
 | Field | Meaning |
 | --- | --- |
 | `format`, `version`, `info`, `libraries`, `lock` | As in a Performance |
+| `dependencies` | As in a Performance: the part's nodes' item references, written and checked exactly |
 | `pluginRepositories` | Not built (version 9): as in a Performance ([where plugins are published](#where-plugins-are-published)) |
 | `nodes` | The part's plugins only, keyed `node-1` onwards; none may share an engine of effect contexts with a plugin outside the part; an instrument sharing an instance is saved on its own (above) |
 | `wires` | The wires with both ends among those nodes: user wires, and the part's own wires for their Mix (the part's wires are rebuilt from its chain on load, taking those settings) |

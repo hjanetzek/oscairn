@@ -1257,6 +1257,9 @@ impl Session {
             *m = Measurement { memory: m.memory, declared: m.declared, ..Measurement::default() };
         }
         self.budget.learning.clear();
+        for &node in self.nodes.keys() {
+            self.graph.seed_note_cost(node, 0.0, 0.0);
+        }
         self.budget.measurements_changed = true;
         self.save_measurements();
     }
@@ -1450,10 +1453,11 @@ impl Session {
         if self.budget.budget.cpu <= 0.0 {
             return;
         }
-        let frames = self.frames;
+        let frames = self.shared.block_frames.load(std::sync::atomic::Ordering::Relaxed);
         if frames == 0 {
             return;
         }
+        let block_us = f64::from(frames) / self.rate * 1e6;
         self.budget.measure_ticks = self.budget.measure_ticks.saturating_add(1);
         let memory_now = self.budget.measure_ticks.is_multiple_of(200);
         let quiet_frames = (QUIET_SECONDS * self.rate) as u64;
@@ -1473,10 +1477,18 @@ impl Session {
                 silent: self.graph.silent(node, quiet_frames),
                 sounds: host.sound_contexts().len() as u32,
             };
-            let m = self.budget.measured.entry(key.clone()).or_default();
-            let learning = self.budget.learning.entry(node).or_default();
-            if record_sample(m, learning, sample, rate, frames, today) {
-                self.budget.measurements_changed = true;
+            let (rest, voice, voices, cpu) = {
+                let m = self.budget.measured.entry(key.clone()).or_default();
+                let learning = self.budget.learning.entry(node).or_default();
+                if record_sample(m, learning, sample, rate, frames, today) {
+                    self.budget.measurements_changed = true;
+                }
+                (m.rest, m.voice, m.voices, m.cpu)
+            };
+            if voices != 0 {
+                self.graph.seed_note_cost(node, rest * block_us, voice * block_us);
+            } else if host.note_input_ports() == 0 && cpu > 0.0 {
+                self.graph.seed_note_cost(node, cpu * block_us, -1.0);
             }
             if memory_now {
                 if let Some(state) = self.budget.state_of.get(&node).filter(|s| !s.is_empty()).cloned() {
@@ -1892,13 +1904,79 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 
-    fn test_session() -> Result<Session, String> {
+    fn test_session_at(rate: f64) -> Result<Session, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut s = Session::new(48000.0, 512)?;
+        let mut s = Session::new(rate, 512)?;
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         s.set_measurements_path(std::env::temp_dir().join(format!("oscairn-budget-test-{}-{n}.json", std::process::id())));
         Ok(s)
+    }
+
+    fn test_session() -> Result<Session, String> {
+        test_session_at(48000.0)
+    }
+
+    #[test]
+    fn measure_seeds_saved_note_costs() -> Result<(), String> {
+        use oscairn_clap_host::{Descriptor, Instance, StandInPlugin};
+        use oscairn_engine_core::graph::Host;
+        use std::ffi::CString;
+
+        let direct = |id: &str, note_inputs: u32| -> Result<Host, String> {
+            Ok(Host::direct(Instance::stand_in(StandInPlugin {
+                descriptor: Descriptor {
+                    id: CString::new(id).map_err(|e| e.to_string())?,
+                    version: CString::new("1.0.0").map_err(|e| e.to_string())?,
+                    ..Descriptor::default()
+                },
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                note_inputs,
+                note_outputs: 0,
+                parameters: Vec::new(),
+                reason: "budget test".into(),
+            })))
+        };
+        for rate in [44100.0, 48000.0, 96000.0] {
+            let mut s = test_session_at(rate)?;
+            let synth = s.graph.add_host(Arc::new(direct("org.test.synth", 1)?))?;
+            let effect = s.graph.add_host(Arc::new(direct("org.test.effect", 0)?))?;
+            s.nodes.insert(synth, "synth".into());
+            s.nodes.insert(effect, "effect".into());
+            let path = s.resolve_measurements_file().ok_or("no measurements path")?;
+            std::fs::write(
+                &path,
+                r#"{"version":6,"plugins":{"org.test.synth@1.0.0":{"cpu":0.2,"rest":0.01,"voice":0.02,"voices":4,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0},"org.test.effect@1.0.0":{"cpu":0.2,"rest":0,"voice":0,"voices":0,"memory":0,"samples":9000,"declared":0,"contexts":0,"perContext":0,"sounds":1,"day":0}},"states":{}}"#,
+            )
+            .map_err(|e| e.to_string())?;
+            s.set_budget(Budget { cpu: 0.75, ..Budget::default() })?;
+            s.measure();
+            assert_eq!(s.graph.seeded_note_cost(synth), Some((-1.0, -1.0)), "a zero-frame block must not seed");
+
+            let mut audio = s.take_audio().ok_or("no audio")?;
+            let (mut left, mut right) = ([0.0f32; 128], [0.0f32; 128]);
+            assert!(audio.process(&[left.as_mut_ptr(), right.as_mut_ptr()], 128));
+            s.measure();
+
+            // budget.cpp:769,840-842: the last block's shares become microseconds; an effect uses its CPU share.
+            let block_us = 128.0 / rate * 1e6;
+            let synth_seed = s.graph.seeded_note_cost(synth).ok_or("missing synth")?;
+            assert!((synth_seed.0 - 0.01 * block_us as f32).abs() < 1e-3, "rest seed at {rate}: {synth_seed:?}");
+            assert!((synth_seed.1 - 0.02 * block_us as f32).abs() < 1e-3, "note seed at {rate}: {synth_seed:?}");
+            let effect_seed = s.graph.seeded_note_cost(effect).ok_or("missing effect")?;
+            assert!((effect_seed.0 - 0.2 * block_us as f32).abs() < 1e-3, "effect rest seed at {rate}: {effect_seed:?}");
+            assert_eq!(effect_seed.1, -1.0, "an effect has no per-note cost");
+            let live = s.graph.note_cost(synth).ok_or("missing synth")?;
+            assert_eq!(live.rest, -1.0, "live rest must remain unmeasured");
+            assert_eq!(live.per_note, -1.0, "live per-note must remain unmeasured");
+
+            s.forget_measurements();
+            assert_eq!(s.graph.seeded_note_cost(synth), Some((0.0, 0.0)));
+            assert_eq!(s.graph.seeded_note_cost(effect), Some((0.0, 0.0)));
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
     }
 
     #[test]
@@ -2123,7 +2201,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oscairn-budget-prepared-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let doc = r#"{"format":"oscairn.performance","version":13,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
+        let doc = r#"{"format":"oscairn.performance","version":14,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"dependencies":{"items":[]},"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
         let bank = format!("[{}]", vec![pad; 16].join(","));
         let banks = format!("[{}]", vec![bank; 8].join(","));

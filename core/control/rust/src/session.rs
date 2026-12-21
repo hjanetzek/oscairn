@@ -40,7 +40,7 @@ pub use hosts::{
 mod packages_read;
 mod packages_uninstall;
 mod parts;
-mod performance;
+pub(crate) mod performance;
 mod plugins;
 mod recording;
 mod repositories;
@@ -73,7 +73,8 @@ pub use controller_input::{
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
 pub use packages_install::{
-    AppConsent, CodeRefused, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
+    AppConsent, CodeRefused, FindItemError, FoundItem, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion,
+    RepositoryPackage,
 };
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
@@ -83,7 +84,7 @@ pub use parts::{
 };
 pub(crate) use library::asset_items_of;
 pub use library::{AssetItems, LibraryError, LibraryQueryItem, LibraryQueryResult, LibraryType};
-pub use performance::{info_span, numeric, sha256_file, Imported, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
+pub use performance::{info_span, numeric, sha256_file, Imported, ItemDependency, LockEntry, Origin, PartEntry, PerformanceContents, PerformanceInfo, SceneEntry, SoundSaved};
 pub use plugins::{InstalledPlugin, KeptBy, UnusedPlugin};
 pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, RecordWhen, Take, TapKind};
 pub use repositories::RepoError;
@@ -570,6 +571,8 @@ pub struct Session {
     pub rate: f64,
     pub frames: u32,
     graph: Graph,
+    // The host's AudioLayout port names, kept beside the engine core's nameless ports.
+    output_names: Vec<String>,
     audio: Option<SessionAudio>,
     shared: Arc<Shared>,
     nodes: BTreeMap<u32, String>,
@@ -806,10 +809,23 @@ impl Session {
 
     /// Session::Session with an AudioLayout: the hardware's input ports (sent from GRAPH_INPUT) and output ports.
     pub fn with_layout(rate: f64, frames: u32, inputs: Vec<oscairn_engine_core::graph::Port>, outputs: Vec<oscairn_engine_core::graph::Port>) -> Result<Session, String> {
+        let output_names = outputs.iter().map(|_| "Main".to_owned()).collect();
+        Self::with_layout_named(rate, frames, inputs, outputs, output_names)
+    }
+
+    /// The same layout with the host's output port names, as ChannelMap::layout supplies them to the C++ Session.
+    pub(crate) fn with_layout_named(
+        rate: f64,
+        frames: u32,
+        inputs: Vec<oscairn_engine_core::graph::Port>,
+        outputs: Vec<oscairn_engine_core::graph::Port>,
+        output_names: Vec<String>,
+    ) -> Result<Session, String> {
         if !rate.is_finite() || rate <= 0.0 || frames == 0 {
             return Err("session needs a positive sample rate and block size".into());
         }
         let _ = timing::now(); // initialize the monotonic origin before the audio thread starts
+        let output_names: Vec<String> = (0..outputs.len()).map(|i| output_names.get(i).cloned().unwrap_or_else(|| "Main".to_owned())).collect();
         let (graph, graph_audio) = Graph::with_layout(rate, frames, inputs, outputs).map_err(|r| r.0.to_owned())?;
         let shared = Arc::new(Shared {
             rate: AtomicF64::new(rate),
@@ -872,6 +888,7 @@ impl Session {
             rate,
             frames,
             graph,
+            output_names,
             audio: Some(audio),
             shared,
             nodes: BTreeMap::new(),
@@ -1006,6 +1023,12 @@ impl Session {
 
     pub fn graph(&self) -> &Graph {
         &self.graph
+    }
+
+    /// The host's name for an audio layout output port, as graph.get and recording report it.
+    pub(crate) fn output_port_name(&self, port: u32) -> Option<&str> {
+        let index = self.graph.output_ports().iter().position(|p| p.id == port)?;
+        self.output_names.get(index).map(String::as_str)
     }
     /// The last Performance's nodes still ringing out in the graph, which are not this one's (RFC 0021).
     pub fn leaving(&self) -> &BTreeSet<u32> {

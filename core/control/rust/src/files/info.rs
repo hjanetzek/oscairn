@@ -269,6 +269,9 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
     {
         return Err("invalid info".to_owned());
     }
+    if matches!(format, "oscairn.performance" | "oscairn.sound") {
+        crate::session::performance::check_item_dependencies(&d)?;
+    }
     Ok(out)
 }
 
@@ -359,4 +362,33 @@ pub fn dormant_document(folder: &Path, expected_id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::item_types::built_in;
+
+    #[test]
+    fn sound_info_checks_item_dependencies() -> Result<(), String> {
+        let document = br#"{"format":"oscairn.sound","version":9,"info":{"id":"s","name":"S","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}]}"#;
+        let types = built_in();
+        let error = read_info(document, "oscairn.sound", true, &types)
+            .err()
+            .ok_or_else(|| "a Sound with mismatched dependencies.items was accepted".to_owned())?;
+        assert!(error.contains("dependencies.items"), "{error}");
+        let valid = String::from_utf8_lossy(document).replace(
+            r#""dependencies":{"items":[]}"#,
+            r#""dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]}"#,
+        );
+        assert!(read_info(valid.as_bytes(), "oscairn.sound", true, &types).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn library_reader_refuses_duplicate_dependency_keys() -> Result<(), String> {
+        let document = br#"{"format":"oscairn.sound","version":9,"info":{"id":"s","name":"S","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[],"nodes":[{"assets":[{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true}]}]}"#;
+        assert!(read_info(document, "oscairn.sound", true, &built_in()).is_err(), "library reader accepted duplicate nodes");
+        Ok(())
+    }
 }

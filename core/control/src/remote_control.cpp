@@ -619,6 +619,8 @@ namespace oscairn
         // An export's sign member, when it signs anything.
         Control::Signer signer(V s){return {string(field(s,"kind")),string(field(s,"name")),string(field(s,"version")),string(field(s,"platform")),string(field(s,"status")),string(field(s,"key")),string(field(s,"keyName")),string(field(s,"publicKey"))};}
         std::vector<Control::Signer> signers(V list){std::vector<Control::Signer> out;for(auto s:array(list))out.push_back(signer(s));return out;}
+        // An answer's missingItems (RFC 0052); none from a server that does not send them.
+        std::vector<Control::ItemRef> itemRefs(V result){std::vector<Control::ItemRef> out;if(const V list=detail::member(result,"missingItems"))for(auto i:array(list))out.push_back({string(field(i,"type")),string(field(i,"id")),string(field(i,"sha256"))});return out;}
         std::string signing(const Control::ExportSigning& s){return s.items || s.archive?",\"sign\":{\"key\":"+quote(s.key)+",\"items\":"+(s.items?"true":"false")+",\"archive\":"+(s.archive?"true":"false")+'}':std::string();}
     }
     std::vector<bool> RemoteControl::preparePerformances(const std::vector<std::string>& directories) {
@@ -690,6 +692,7 @@ namespace oscairn
         auto d=impl_->call("library.install","{\"file\":"+quote(file)+",\"asLibrary\":"+(asLibrary?"true":"false")+",\"items\":"+quoted(items)+",\"acceptUnsignedCode\":"+(acceptUnsignedCode?"true":"false")+
                                              (optional?",\"optional\":"+quoted(*optional):std::string())+'}',120000);auto r=field(d.get(),"result");
         Installed out{static_cast<uint32_t>(integer(field(r,"added"))),static_cast<uint32_t>(integer(field(r,"skipped"))),strings(field(r,"notes")),signers(field(r,"code"))};
+        out.missingItems=itemRefs(r);
         out.modelsFor=modelsForOf(detail::member(r,"modelsFor"));
         return out;
     }
@@ -780,6 +783,13 @@ namespace oscairn
     void RemoteControl::removeTrustedKey(const std::string& id) { impl_->call("trust.remove","{\"id\":"+quote(id)+'}'); }
     uint64_t RemoteControl::listRepository(const std::string& source) {
         auto d=impl_->call("packages.list","{\"source\":"+quote(source)+'}');return uint64_t(integer(field(field(d.get(),"result"),"job")));
+    }
+
+    std::vector<Control::FoundItem> RemoteControl::findItem(const std::string& type,const std::string& sha256,const std::string& id) {
+        auto d=impl_->call("packages.findItem","{\"type\":"+quote(type)+",\"sha256\":"+quote(sha256)+(id.empty()?std::string():",\"id\":"+quote(id))+'}');
+        std::vector<FoundItem> out;
+        for(auto x:array(field(field(d.get(),"result"),"matches")))out.push_back({string(field(x,"repository")),string(field(x,"package")),string(field(x,"release")),string(field(x,"part")),string(field(x,"id")),string(field(x,"sha256")),boolean(field(x,"exact"))});
+        return out;
     }
     uint64_t RemoteControl::installFromRepository(const std::string& source,const std::string& id,const std::string& version,bool acceptUnsignedCode,bool replace,const std::optional<std::vector<std::string>>& optional) {
         auto d=impl_->call("packages.install","{\"source\":"+quote(source)+",\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+",\"acceptUnsignedCode\":"+(acceptUnsignedCode?"true":"false")+
@@ -945,6 +955,7 @@ namespace oscairn
         auto r=field(d.get(),"result");Imported out;
         for(auto x:array(field(r,"parts")))out.parts.push_back(static_cast<uint32_t>(integer(x)));
         out.notes=strings(field(r,"notes"));
+        out.missingItems=itemRefs(r);
         return out;
     }
     uint32_t RemoteControl::partFromSound(const std::string& id) {

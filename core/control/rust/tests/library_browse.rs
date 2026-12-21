@@ -73,7 +73,7 @@ fn array_field<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 fn write_perf(dir: &Path, id: &str, name: &str, desc: &str, tags: &str, color: &str, nodes: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let doc = format!(
-        r#"{{"format":"oscairn.performance","version":13,"info":{{"id":"{id}","name":"{name}","description":"{desc}","tags":{tags},"color":"{color}","revision":"rev1","parent":"","hash":"h1","origin":null}},"nodes":{nodes}}}"#
+        r#"{{"format":"oscairn.performance","version":14,"info":{{"id":"{id}","name":"{name}","description":"{desc}","tags":{tags},"color":"{color}","revision":"rev1","parent":"","hash":"h1","origin":null}},"dependencies":{{"items":[]}},"nodes":{nodes}}}"#
     );
     std::fs::write(dir.join("performance.json"), doc).unwrap();
 }

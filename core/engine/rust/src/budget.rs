@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 #[repr(transparent)]
 pub struct F32(AtomicU32);
 impl F32 {
+    pub fn new(v: f32) -> Self {
+        Self(AtomicU32::new(v.to_bits()))
+    }
     pub fn get(&self) -> f32 {
         f32::from_bits(self.0.load(Relaxed))
     }
@@ -27,7 +30,6 @@ impl F32 {
 
 /// Graph::Activity (graph.h), field for field (oscairn_activity): every field an atomic, as other
 /// threads read them and the C++ writes some on this thread too.
-#[derive(Default)]
 #[repr(C)]
 pub struct Activity {
     pub sounding: AtomicU32,
@@ -57,6 +59,41 @@ pub struct Activity {
     pub unfit: AtomicU64,
     pub importance_mismatch: AtomicU64,
     pub held_off: AtomicU64,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            sounding: AtomicU32::new(0),
+            quiet: AtomicU64::new(0),
+            age: AtomicU64::new(0),
+            asleep: AtomicBool::new(false),
+            // graph.h's Activity: live and saved costs are unknown until measured (-1).
+            rest: F32::new(-1.0),
+            per_note: F32::new(-1.0),
+            seed_rest: F32::new(-1.0),
+            seed_note: F32::new(-1.0),
+            stolen: AtomicU64::new(0),
+            hard_chokes: AtomicU64::new(0),
+            stolen_for_device: AtomicU64::new(0),
+            lane_limit: F32::new(0.0),
+            lane_took: F32::new(0.0),
+            bad_output: AtomicU64::new(0),
+            bad_run: AtomicU32::new(0),
+            stranded: AtomicBool::new(false),
+            own_voices: AtomicBool::new(false),
+            honors_volume: AtomicBool::new(false),
+            per_note_scale: F32::new(1.0),
+            voice_limit: AtomicU32::new(0),
+            over_limit: AtomicU32::new(0),
+            faded_for_loss: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            faded_for_deadline: AtomicU64::new(0),
+            unfit: AtomicU64::new(0),
+            importance_mismatch: AtomicU64::new(0),
+            held_off: AtomicU64::new(0),
+        }
+    }
 }
 
 /// The blocks a plugin that gives up its own voices may sound more than its limit before its notes

@@ -518,6 +518,14 @@ pub struct Version {
     pub parts: Vec<Part>,
 }
 
+/// One RFC 0052 catalog entry: a type, a plain item ID and the content SHA-256.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TypedItem {
+    pub r#type: String,
+    pub id: String,
+    pub sha256: String,
+}
+
 /// Index version 2's part of a release (RFC 0050): kind, role, ID, version, items (a library's), size and installed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Part {
@@ -528,6 +536,8 @@ pub struct Part {
     pub items: u64,
     pub size: u64,
     pub installed: u64,
+    /// RFC 0052's catalog entries, at most 4096 per part.
+    pub typed: Vec<TypedItem>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -901,6 +911,35 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
                 }
                 for q in each(member(v, "parts")) {
                     let q = Some(q);
+                    let typed = match member(q, "typed") {
+                        None => Vec::new(),
+                        Some(Value::Array(items)) => {
+                            if items.len() > 4096 {
+                                return Err(bad("a library part has more than 4096 typed items"));
+                            }
+                            items
+                                .iter()
+                                .map(|item| {
+                                    if !matches!(item, Value::Object(_)) {
+                                        return Err(bad("a typed item is not {type,id,sha256} with a plain ID and SHA-256"));
+                                    }
+                                    let item_type = required(member(Some(item), "type"), "parts.typed.type")?;
+                                    let id = required(member(Some(item), "id"), "parts.typed.id")?;
+                                    let sha256 = required(member(Some(item), "sha256"), "parts.typed.sha256")?;
+                                    let clean = |s: &str, max: usize| {
+                                        !s.is_empty()
+                                            && s.len() <= max
+                                            && !s.bytes().any(|c| c < 0x20 || c == 0x7f)
+                                    };
+                                    if !clean(&item_type, 128) || !clean(&id, 64) || !plain_id(&id) || !hex(&sha256, 64) {
+                                        return Err(bad("a typed item is not {type,id,sha256} with a plain ID and SHA-256"));
+                                    }
+                                    Ok(TypedItem { r#type: item_type, id, sha256 })
+                                })
+                                .collect::<Result<Vec<_>, String>>()?
+                        }
+                        Some(_) => return Err(bad("`parts.typed` is not an array")),
+                    };
                     version.parts.push(Part {
                         kind: required(member(q, "kind"), "parts.kind")?,
                         role: required(member(q, "role"), "parts.role")?,
@@ -909,6 +948,7 @@ pub fn open(source: &mut dyn Source, trusted: &[String], revoked: &[String], see
                         items: if member(q, "items").is_some() { number(member(q, "items"), "parts.items")? } else { 0 },
                         size: number(member(q, "size"), "parts.size")?,
                         installed: number(member(q, "installed"), "parts.installed")?,
+                        typed,
                     });
                 }
             } else {

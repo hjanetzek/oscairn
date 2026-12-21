@@ -21,7 +21,7 @@ use super::super::{
     SceneCurve, Session, TargetKind, Wire, WireKind, WireMix, WireOwner, WireRef, GRAPH_INPUT, GRAPH_OUTPUT, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES,
 };
 use super::super::parts::{bus_ways, split_paths, BUS_VISITS, SPLIT_VISITS};
-use super::{bad, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
+use super::{bad, check_item_dependencies, check_info, lv2_path, validate_tree, LockEntry, PerformanceInfo};
 use crate::json::{self, Value};
 use crate::rpc;
 use crate::transport::ClockSource;
@@ -1128,6 +1128,7 @@ impl Session {
                 "version",
                 "info",
                 "libraries",
+                "dependencies",
                 "transport",
                 "audioInputs",
                 "audioOutputs",
@@ -1152,9 +1153,10 @@ impl Session {
         let pads = rpc::pads_from(Some(field(d, "pads")?)).map_err(|f| bad(f.message))?;
         let key = key_from(field(d, "key")?)?;
         let master = master_from(field(d, "master")?)?;
-        if text(Some(field(d, "format")?))? != "oscairn.performance" || integer(field(d, "version")?, u32::MAX)? != 13 {
+        if text(Some(field(d, "format")?))? != "oscairn.performance" || integer(field(d, "version")?, u32::MAX)? != 14 {
             return Err(bad("unsupported format version"));
         }
+        check_item_dependencies(d)?;
         fields(field(d, "info")?, &["id", "name", "description", "tags", "color", "revision", "parent", "hash", "origin"])?;
         let info = read_info(d)?;
         let lock = read_lock(d)?;
@@ -2681,7 +2683,7 @@ impl Session {
 mod tests {
     use super::*;
 
-    const EMPTY: &str = r#"{"format":"oscairn.performance","version":13,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
+    const EMPTY: &str = r#"{"format":"oscairn.performance","version":14,"info":{"id":"0123456789abcdef","name":"e","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"libraries":[],"dependencies":{"items":[]},"transport":{"tempo":120,"clockSource":"internal"},"audioInputs":[],"audioOutputs":[{"id":0,"channels":2,"flags":0}],"nodes":[],"wires":[],"parts":[],"mappings":[],"pads":{"bank":0,"banks":[[],[],[],[],[],[],[],[]]},"key":{"root":0,"scale":[0,2,4,5,7,9,11]},"master":{"level":1,"pan":0},"scenes":[],"sceneUntouched":[],"scene":0,"controls":[],"assignments":[],"lock":{"plugins":[]}}"#;
 
     fn pads() -> String {
         let pad = r#"{"note":36,"channel":-1,"velocity":0,"pressure":"none"}"#;
@@ -2949,5 +2951,44 @@ mod tests {
         let warm = report.instances.iter().find(|instance| !instance.in_use).ok_or("no warm instance")?;
         assert!(warm.idle > 0.0);
         Ok(())
+    }
+
+    #[test]
+    fn dependency_validation_runs_through_public_load_import_and_contents() {
+        let folder = TemporaryDirectory::new().unwrap();
+        let file = folder.path.join("performance.json");
+        let empty = EMPTY.replace(r#"{"bank":0,"banks":[[],[],[],[],[],[],[],[]]}"#, &pads());
+        let mismatch = empty.replace(
+            r#""dependencies":{"items":[]}"#,
+            r#""dependencies":{"items":[{"type":"org.example.model","id":"one","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}"#,
+        );
+        let missing = empty.replace(r#","dependencies":{"items":[]}"#, "");
+        for document in [mismatch, missing] {
+            std::fs::write(&file, &document).unwrap();
+            let mut loader = Session::new(48000.0, 256).unwrap();
+            let error = loader.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+            assert!(error.contains("dependencies") || error.contains("nodes"), "{error}");
+            let mut importer = Session::new(48000.0, 256).unwrap();
+            let error = importer.import_performance(&folder.path.to_string_lossy(), &[], &[]).unwrap_err();
+            assert!(error.contains("dependencies") || error.contains("nodes"), "{error}");
+        }
+        let entries = (0..4097)
+            .map(|i| format!(r#"{{"type":"org.example.model","id":"{i}","sha256":"{}"}}"#, "0".repeat(64)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let cap = empty.replace(
+            r#""dependencies":{"items":[]}"#,
+            &format!(r#""dependencies":{{"items":[{entries}]}}"#),
+        );
+        std::fs::write(&file, cap).unwrap();
+        let session = Session::new(48000.0, 256).unwrap();
+        let error = session.performance_contents(&folder.path.to_string_lossy()).err().unwrap();
+        assert!(error.contains("too many entries"), "{error}");
+        let mut loader = Session::new(48000.0, 256).unwrap();
+        let error = loader.load_performance(&folder.path.to_string_lossy(), false).unwrap_err();
+        assert!(error.contains("too many entries"), "{error}");
+        let mut importer = Session::new(48000.0, 256).unwrap();
+        let error = importer.import_performance(&folder.path.to_string_lossy(), &[], &[]).unwrap_err();
+        assert!(error.contains("too many entries"), "{error}");
     }
 }

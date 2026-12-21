@@ -248,7 +248,7 @@ impl Session {
             let mut offset = 0_u32;
             for p in self.graph.output_ports() {
                 if p.id == port {
-                    return Some((offset, p.channels, "Main".to_owned()));
+                    return Some((offset, p.channels, self.output_port_name(port).unwrap_or("Main").to_owned()));
                 }
                 offset = offset.saturating_add(p.channels);
             }

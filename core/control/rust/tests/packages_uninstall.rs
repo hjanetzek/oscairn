@@ -332,7 +332,7 @@ fn library_contents_format4_and_hostile_inputs() -> Result<(), String> {
 
     // Valid signed format 4 .olib with a library part and an app part for this platform.
     let src_lib = home.path.join("src-lib");
-    write_file(&src_lib.join("Sounds/Lead/sound.json"), br#"{"format":"oscairn.sound","version":1}"#)?;
+    write_file(&src_lib.join("Sounds/Lead/sound.json"), br#"{"format":"oscairn.sound","version":9,"dependencies":{"items":[]}}"#)?;
     let src_app = home.path.join("src-app");
     write_file(&src_app.join("app.json"), br#"{"format":"oscairn.app","version":1,"id":"com.example.demo","versionName":"1.0.0","name":"Demo","entry":"index.html","permissions":[]}"#)?;
     write_file(&src_app.join("index.html"), b"<h1>hi</h1>")?;

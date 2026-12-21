@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -192,6 +193,73 @@ namespace oscairn
             return 0;
         }
 
+        // RFC 0052's picker id and filter field: 1 to 32 bytes of lowercase letters, digits and '-'.
+        bool lowerWord(const std::string& s)
+        {
+            return !s.empty() && s.size() <= 32 && std::all_of(s.begin(), s.end(), [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+            });
+        }
+        // RFC 0023's reverse-DNS item type ID (item_types.cpp's reverseDns), with RFC 0052's ban on
+        // Oscairn's own oscairn. types. The 128-byte bound is the type manifest's bound.
+        bool itemTypeId(const std::string& id)
+        {
+            if(id.size() > 128 || id.find('.') == std::string::npos || id.starts_with("oscairn.")) return false;
+            for(std::size_t at = 0;;)
+            {
+                const auto end = id.find('.', at);
+                const auto word = id.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                if(word.empty() || !std::all_of(word.begin(), word.end(), [](char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                })) return false;
+                if(end == std::string::npos) return true;
+                at = end + 1;
+            }
+        }
+
+        // An item-picker (RFC 0052): its id, item type, built-in name, document version and optional
+        // stepped-parameter mode filter. The caller owns the set so ids are unique across all layouts.
+        Opt itemPicker(V el, const std::string& file, const std::string& here, const std::vector<Control::ParamInfo>& ps,
+                       std::set<std::string>& pickerIds)
+        {
+            std::string id;
+            if(auto e = stringMember(el, "id", file, here + "/id", id, 32); e) return e;
+            if(!lowerWord(id)) return problem(file, here + "/id", "is not 1 to 32 bytes of lowercase letters, digits and '-'");
+            if(pickerIds.find(id) != pickerIds.end()) return problem(file, here + "/id", "uses id \"" + id + "\" twice");
+            std::string type;
+            if(auto e = stringMember(el, "type", file, here + "/type", type, 128); e) return e;
+            if(!itemTypeId(type)) return problem(file, here + "/type", "is not an item type's ID");
+            if(detail::member(el, "none"))
+            {
+                std::string name;
+                if(auto e = stringMember(el, "none", file, here + "/none", name, 32); e) return e;
+                if(name.empty()) return problem(file, here + "/none", "is not a string of 1 to 32 bytes");
+            }
+            if(detail::member(el, "maxVersion"))
+            {
+                long long n = 0;
+                if(auto e = wholeMember(el, "maxVersion", file, here, n); e) return e;
+                // The draft-5 list call and control-protocol.schema.json bound maxVersion to uint32_t.
+                if(n < 0 || n > 0xFFFFFFFFll) return problem(file, here + "/maxVersion", "is not a whole number from 0 to 4294967295");
+            }
+            if(const V filter = detail::member(el, "filter"))
+            {
+                if(filter->type != json_type_object) return problem(file, here + "/filter", "is not an object");
+                if(auto e = onlyKeys(filter, {"field", "param"}, file, here + "/filter"); e) return e;
+                std::string field;
+                if(auto e = stringMember(filter, "field", file, here + "/filter", field, 32); e) return e;
+                if(!lowerWord(field)) return problem(file, here + "/filter/field", "is not 1 to 32 bytes of lowercase letters, digits and '-'");
+                long long param = 0;
+                if(auto e = wholeMember(filter, "param", file, here + "/filter", param); e) return e;
+                if(param < 0 || param > 0xFFFFFFFFll) return problem(file, here + "/filter/param", "is not a parameter id");
+                const auto p = std::find_if(ps.begin(), ps.end(), [&](const Control::ParamInfo& q) { return q.id == uint32_t(param); });
+                if(p == ps.end()) return problem(file, here + "/filter/param", "resolves to no parameter with id " + std::to_string(param));
+                if(!p->stepped) return problem(file, here + "/filter/param", "names a parameter that is not stepped");
+            }
+            pickerIds.insert(id);
+            return {};
+        }
+
         // A visibility rule, one of two forms: a parameter's value (`parameter`, `value`), or the
         // selected row of one of the page's tables (`table`, `rows`: the row numbers it shows for).
         Opt visible(V v, const std::string& file, const std::string& path, const std::vector<Control::ParamInfo>& ps,
@@ -232,7 +300,7 @@ namespace oscairn
         // walking a table's or a detail's children, so "{i}" expands over that range. `tables`
         // holds each page table's id and row count, so a detail's {i} spells its range.
         Opt elements(V list, const std::string& file, const std::string& path, const std::optional<long long>& rows, const std::vector<Control::ParamInfo>& ps,
-                     std::vector<std::pair<std::string, long long>>& tables, const Grid& grid, bool two)
+                     std::vector<std::pair<std::string, long long>>& tables, const Grid& grid, bool two, std::set<std::string>& pickerIds)
         {
             if(!list || list->type != json_type_array) return problem(file, path, "is not an array of elements");
             std::vector<const json_value_s*> raw;
@@ -272,6 +340,7 @@ namespace oscairn
                     else if(kind == "view") allowed.push_back("name");
                     else if(kind == "table") allowed.insert(allowed.end(), {"rows", "columns"});
                     else if(kind == "detail") allowed.insert(allowed.end(), {"from", "elements"});
+                    else if(kind == "item-picker") allowed.insert(allowed.end(), {"type", "none", "maxVersion", "filter"});
                     else if(kind == "widget" && two) allowed.insert(allowed.end(), {"source", "component", "api", "parameters", "knobs", "data", "selection", "fallback"});
                     else if(kind == "selection" && two) allowed.push_back("count");
                     else if(kind == "selection") return problem(file, here, "is a selection, which needs format version 2");
@@ -329,7 +398,7 @@ namespace oscairn
                     const V kids = detail::member(el, "elements");
                     if(!kids || kids->type != json_type_array) return missing(file, here, "elements");
                     for(long long k = 1; k <= table->second; ++k)
-                        if(auto e = elements(kids, file, here + "/elements", {k}, ps, tables, grid, two); e) return e;
+                        if(auto e = elements(kids, file, here + "/elements", {k}, ps, tables, grid, two, pickerIds); e) return e;
                 }
                 else
                 {
@@ -475,7 +544,11 @@ namespace oscairn
                         json_array_element_s one{const_cast<json_value_s*>(fallback), nullptr};
                         json_array_s list{&one, 1};
                         json_value_s wrapped{&list, json_type_array};
-                        if(auto e = elements(&wrapped, file, here + "/fallback", rows, ps, tables, grid, two); e) return e;
+                        if(auto e = elements(&wrapped, file, here + "/fallback", rows, ps, tables, grid, two, pickerIds); e) return e;
+                    }
+                    else if(kind == "item-picker")
+                    {
+                        if(auto e = itemPicker(el, file, here, ps, pickerIds); e) return e;
                     }
                     else if(kind == "label" || kind == "image")
                     {
@@ -493,7 +566,7 @@ namespace oscairn
 
         // A list of pages at `level` (1 to 3, docs/layout-file.md "Pages"): one to 16, each a page of elements or, above
         // the third level, of pages. `depth` is the deepest level found.
-        Opt pagesOf(V pages, const std::string& file, const std::string& path, int level, int& depth, const std::vector<Control::ParamInfo>& ps, const Grid& grid, bool nesting)
+        Opt pagesOf(V pages, const std::string& file, const std::string& path, int level, int& depth, const std::vector<Control::ParamInfo>& ps, const Grid& grid, bool nesting, std::set<std::string>& pickerIds)
         {
             if(!pages || pages->type != json_type_array) return problem(file, path, "is missing");
             const auto* list = static_cast<const json_array_s*>(pages->payload);
@@ -513,12 +586,12 @@ namespace oscairn
                 {
                     if(!nesting) return problem(file, here + "/pages", "needs format version 2");
                     if(level == 3) return problem(file, here + "/pages", "is a fourth level of pages (three at most)");
-                    if(auto e = pagesOf(kids, file, here + "/pages", level + 1, depth, ps, grid, nesting); e) return e;
+                    if(auto e = pagesOf(kids, file, here + "/pages", level + 1, depth, ps, grid, nesting, pickerIds); e) return e;
                     continue;
                 }
                 std::vector<std::pair<std::string, long long>> tables; // this page's tables, for its details
                 if(!els || els->type != json_type_array) return problem(file, here + "/elements", "is missing");
-                if(auto e = elements(els, file, here + "/elements", {}, ps, tables, grid, nesting); e) return e;
+                if(auto e = elements(els, file, here + "/elements", {}, ps, tables, grid, nesting, pickerIds); e) return e;
             }
             return {};
         }
@@ -572,7 +645,7 @@ namespace oscairn
         }
     }
 
-    std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters)
+    static std::string layoutErrorImpl(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters, std::set<std::string>& pickerIds)
     {
         const auto fail = [&](const std::string& path, const std::string& what) { return file + path + " " + what; };
         if(const auto e = detail::jsonPreflight(text, 40); !e.empty()) return fail("", "is not valid JSON: " + std::string(e));
@@ -623,9 +696,23 @@ namespace oscairn
             if(auto e = tabsBlock(tabs, file, levels); e) return *e;
         }
         int depth = 0;
-        if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid, two); e) return *e;
+        if(auto e = pagesOf(detail::member(root, "pages"), file, "/pages", 1, depth, parameters, grid, two, pickerIds); e) return *e;
         if(levels > std::size_t(depth)) return fail("/tabs/levels", "has " + std::to_string(levels) + " levels; the pages have " + std::to_string(depth));
         return {};
+    }
+
+    std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters)
+    {
+        std::set<std::string> pickerIds;
+        return layoutErrorImpl(text, file, parameters, pickerIds);
+    }
+
+    std::string layoutError(const std::string& text, const std::string& file, const std::vector<Control::ParamInfo>& parameters, std::set<std::string>& pickerIds)
+    {
+        auto next = pickerIds;
+        const auto error = layoutErrorImpl(text, file, parameters, next);
+        if(error.empty()) pickerIds.swap(next);
+        return error;
     }
 
     namespace
