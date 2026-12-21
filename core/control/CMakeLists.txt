@@ -176,6 +176,7 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_install.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/find_item.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
@@ -248,7 +249,8 @@ set(control_items_fixtures
     --fixture empty=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/empty.olib
     --fixture one=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib
     --fixture two=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib
-    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib)
+    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib
+    --fixture catalog=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/catalog-repo)
 file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
 list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
 list(APPEND control_replay_transcripts ${control_posix_transcripts})

@@ -54,7 +54,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
       `missingItems`. C++ `core/control/src/performance.cpp` and `library.cpp`, Rust
       `core/control/rust/src/session/export.rs` and `assets.rs`. Tests: `control-archives` (export, then
       install on a second home with and without the model), `docs/library-archive.md`.
-- [ ] 6. **Catalog lookup by hash** (judgment for the index; the request is bounded). The index's
+- [x] 6. **Catalog lookup by hash** (judgment for the index; the request is bounded). The index's
       library parts gain `typed` ([below](#the-catalog-lookup-by-hash)), written and checked by
       the template's `build-index.py` (`tools/package-repository/test_build_index_v4.py`); `packages.findItem` in both
       layers, in a transcript against a folder repository.

@@ -120,6 +120,30 @@ pub struct PackageVersion {
     pub models_for: Option<ModelsFor>,
 }
 
+/// One RFC 0052 catalog match, with the repository address needed by `packages.install`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundItem {
+    pub repository: String,
+    pub package: String,
+    pub release: String,
+    pub part: String,
+    pub id: String,
+    pub sha256: String,
+    pub exact: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FindItemError {
+    Invalid(String),
+    Failed(String),
+}
+
+impl From<String> for FindItemError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
 /// One package listed by a repository in `packages.job` (`Control::RepositoryPackage`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepositoryPackage {
@@ -2916,6 +2940,90 @@ impl Session {
             return Err(InstallError::Failed("not a usable Oscairn archive: it is not a zip archive".to_owned()));
         }
         Err(InstallError::Failed("not a usable Oscairn archive: format 3 archives are not supported by the Rust session yet".to_owned()))
+    }
+
+    /// RFC 0052's catalog lookup by type and hash, with optional same-ID inexact matches.
+    pub fn find_item(&mut self, item_type: &str, sha256: &str, id: &str) -> Result<Vec<FoundItem>, FindItemError> {
+        let clean = |s: &str, max: usize| {
+            !s.is_empty() && s.len() <= max && !s.bytes().any(|c| c < 0x20 || c == 0x7f)
+        };
+        if !clean(item_type, 128)
+            || sha256.len() != 64
+            || !sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || (!id.is_empty() && (id.len() > 64 || !repository::plain_id(id)))
+        {
+            return Err(FindItemError::Invalid(
+                "packages.findItem takes a type, a SHA-256 and an optional plain item ID".into(),
+            ));
+        }
+        let all_keys = self.trusted_keys().map_err(|e| match e {
+            super::trust::TrustError::Invalid(message) => FindItemError::Invalid(message),
+            super::trust::TrustError::Failed(message) => FindItemError::Failed(message),
+        })?;
+        let (trusted, revoked) = extract_trust_keys(&all_keys);
+        let known = self.repositories().map_err(|e| FindItemError::Failed(e.to_string()))?;
+        let ships = self.shipped_repositories();
+        let kept_dir = data_home().map_err(FindItemError::Failed)?.join("Repositories");
+        let mut out = Vec::new();
+        for r in known.iter().filter(|r| r.enabled) {
+            let mut from = open_source(&r.address, Arc::new(AtomicBool::new(false)))?;
+            let expected = packages::recorded_keys(&known, &ships, &r.address, &self.packages_install.preinstall_folder);
+            let mut seen = Seen::default();
+            let index = repository::open(from.as_mut(), &trusted, &revoked, &mut seen, Some(&kept_dir), &expected)?;
+            packages::see(&index.root_key, &index.repository, index.serial, &trusted)?;
+            packages::keep_revocations(&index)?;
+            for p in &index.packages {
+                for v in &p.versions {
+                    if !v.yanked.is_empty() || (!v.channel.is_empty() && v.channel != "stable") {
+                        continue;
+                    }
+                    for q in &v.parts {
+                        if q.kind != "library" {
+                            continue;
+                        }
+                        for item in &q.typed {
+                            if item.r#type != item_type {
+                                continue;
+                            }
+                            let exact = item.sha256 == sha256;
+                            if !exact && (id.is_empty() || item.id != id) {
+                                continue;
+                            }
+                            out.push(FoundItem {
+                                repository: r.address.clone(),
+                                package: p.id.clone(),
+                                release: v.version.clone(),
+                                part: q.id.clone(),
+                                id: item.id.clone(),
+                                sha256: item.sha256.clone(),
+                                exact,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.exact.cmp(&a.exact).then_with(|| {
+                if a.release != b.release {
+                    if repository::older(&a.release, &b.release) {
+                        return std::cmp::Ordering::Greater;
+                    }
+                    if repository::older(&b.release, &a.release) {
+                        return std::cmp::Ordering::Less;
+                    }
+                }
+                a.repository
+                    .cmp(&b.repository)
+                    .then_with(|| a.package.cmp(&b.package))
+                    .then_with(|| a.release.cmp(&b.release))
+                    .then_with(|| a.part.cmp(&b.part))
+                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.sha256.cmp(&b.sha256))
+            })
+        });
+        out.truncate(16); // RFC 0052's result cap
+        Ok(out)
     }
 
     /// `Session::listRepository` (`packages.cpp:457`).
