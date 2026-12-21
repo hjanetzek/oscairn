@@ -442,7 +442,9 @@ namespace oscairn
         struct Origin { std::string library, item, hash; bool operator==(const Origin&) const = default; };
         // unsaved: read only; it has changes since it was last saved or opened that a save would
         // write: undoable edits (back to where it was saved reads as none) and its info.
-        struct PerformanceInfo { std::string id, name, description; std::vector<std::string> tags; std::string color, revision, parent, hash; Origin origin; bool unsaved = false; uint32_t version = 0; };
+        // fits (RFC 0052, models for some modes): the info block's "fits", each field with its whole
+        // numbers, as canonical JSON ({"mode":[2,3]}); empty when it has none, so it fits every mode.
+        struct PerformanceInfo { std::string id, name, description; std::vector<std::string> tags; std::string color, revision, parent, hash; Origin origin; bool unsaved = false; uint32_t version = 0; std::string fits = {}; };
         virtual PerformanceInfo performanceInfo() const = 0;
         virtual void setPerformanceInfo(const PerformanceInfo& info) = 0; // the ID is kept as it is
         // The library (RFC 0021): the device's Performances, by tags, text, favorites and
@@ -457,12 +459,16 @@ namespace oscairn
                              bool readOnly = false, inPlace = false; bool missing = false;
                              // missing: a plugin (or package) a version it needs is not installed,
                              // so the item opens with a stand-in; absent (false) when all are here.
-                             std::vector<std::pair<std::string, std::string>> fields = {}; uint32_t version = 0; };
+                             std::vector<std::pair<std::string, std::string>> fields = {}; uint32_t version = 0;
+                             std::string fits = {}; }; // PerformanceInfo's fits
         // kind: one item type's kind ("performance", "sound"...); empty for every type. types: item
         // types by ID or kind (RFC 0023), any of them; empty for every type. source: "mine" for the
         // user's own items, an installed library's ID for its items, empty for all. id: that item
         // only, empty for any.
-        struct LibraryQuery { std::string text; std::vector<std::string> tags; bool favorites = false, recent = false; uint32_t limit = 200; std::string kind, source, id; std::vector<std::string> types = {}; };
+        // maxVersion (RFC 0052): items whose document version is above it are left out (0: any).
+        // fits: {field, value}: items whose fits name the field without the value are left out.
+        struct LibraryQuery { std::string text; std::vector<std::string> tags; bool favorites = false, recent = false; uint32_t limit = 200; std::string kind, source, id; std::vector<std::string> types = {};
+                              uint32_t maxVersion = 0; std::optional<std::pair<std::string, int64_t>> fits = std::nullopt; };
         // tags: each tag over every match with its count, but those the user hid from the tag list;
         // tagColors: the colors the user gave tags; hiddenTags: every tag the user hid.
         struct LibraryResult { std::vector<LibraryItem> items; std::vector<std::pair<std::string, uint32_t>> tags; uint32_t total = 0;
@@ -470,6 +476,17 @@ namespace oscairn
         // RFC 0052's assets.items answer: the first 1024 items in the request's order.
         struct AssetItems { std::vector<LibraryItem> items; bool truncated = false; };
         virtual AssetItems assetItems(const std::string& type, uint32_t maxVersion) = 0;
+        // RFC 0052's host-drawn item pickers (assets.chosen, assets.choose): each item-picker of the
+        // node's layout with what its plugin plays for it. builtIn: its built-in choice (id and
+        // sha256 empty, name the picker's none name); state "ok", "changed" or "missing" as the load
+        // rule found it; filterValue: its filter parameter's plain value, when it has a filter.
+        struct ItemChoice { std::string picker, type, id, sha256, name; bool builtIn = true; std::string state = "ok"; std::optional<int64_t> filterValue = std::nullopt; };
+        virtual std::vector<ItemChoice> chosenItems(NodeId node) = 0;
+        // Hands the picker an installed item of its type (found by the load rule's steps 1 and 2),
+        // or its built-in choice with id and sha256 empty: an edit, undone with undo. Throws
+        // invalid_argument for a picker the layout lacks or an item not installed, runtime_error
+        // with the plugin's message when it refuses.
+        virtual void chooseItem(NodeId node, const std::string& picker, const std::string& id, const std::string& sha256) = 0;
         virtual LibraryResult libraryQuery(const LibraryQuery& query) = 0;
         virtual void libraryFavorite(const std::string& id, bool favorite) = 0;
         // A tag as the user sees it (RFC 0021): hidden from the tag list (a search typed in full still

@@ -757,9 +757,18 @@ struct Plugin {
                     const auto fc = doc.find(':', fitsKey + 6);
                     if (fc == std::string::npos) return fail("Malformed model document");
                     size_t pos = fc + 1;
-                    while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n')) ++pos;
-                    parsed.fitsMask = 0;
-                    if (pos < doc.size() && doc[pos] == '[') {
+                    auto blanks = [&] { while (pos < doc.size() && (doc[pos] == ' ' || doc[pos] == '\t' || doc[pos] == '\r' || doc[pos] == '\n')) ++pos; };
+                    blanks();
+                    bool every = false; // RFC 0052's info.fits names its field: {"mode": 2}; without "mode" it fits every mode
+                    if (pos < doc.size() && doc[pos] == '{') {
+                        const auto close = doc.find('}', pos), key = doc.find("\"mode\"", pos);
+                        if (key == std::string::npos || key > close) every = true;
+                        else if (const auto c = doc.find(':', key + 6); c == std::string::npos) return fail("Malformed model document");
+                        else { pos = c + 1; blanks(); }
+                    }
+                    parsed.fitsMask = every ? 0x1Fu : 0;
+                    if (every) {}
+                    else if (pos < doc.size() && doc[pos] == '[') {
                         ++pos;
                         int count = 0;
                         while (pos < doc.size()) {

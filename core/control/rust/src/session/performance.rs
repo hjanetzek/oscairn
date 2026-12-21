@@ -10,6 +10,7 @@
 
 use super::{AssignmentKind, Curve, MacroTarget, Part, Scene, Session, TargetKind, Wire, WireKind, WireOwner, WireRef};
 use super::{CURVE_KINDS, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
+use super::item_choice::StoredChoice;
 use super::{GRAPH_INPUT, GRAPH_OUTPUT, SPLIT_MARK};
 use crate::json;
 use crate::transport::TempoCurve;
@@ -191,7 +192,7 @@ pub struct ItemDependency {
 }
 
 /// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
-fn valid_item_hash(hash: &str) -> bool {
+pub(super) fn valid_item_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -201,7 +202,7 @@ fn valid_item_type(kind: &str) -> bool {
         !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
 }
-fn valid_item_reference(kind: &str, id: &str) -> bool {
+pub(super) fn valid_item_reference(kind: &str, id: &str) -> bool {
     valid_item_type(kind) && !id.is_empty() && id.len() <= 64
 }
 
@@ -248,9 +249,11 @@ fn item_dependencies_json(items: Vec<ItemDependency>) -> Result<String, String> 
 fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, String> {
     let mut out = Vec::new();
     for node in load::array(load::field(document, "nodes")?, 256)? {
-        let Some(assets) = node.member("assets") else { continue };
-        let assets = load::array(assets, 65536)?;
-        if duplicate_dependency_key(node, "assets") {
+        let assets = match node.member("assets") {
+            Some(assets) => load::array(assets, 65536)?,
+            None => &[],
+        };
+        if node.member("assets").is_some() && duplicate_dependency_key(node, "assets") {
             return Err(bad("unknown or duplicate field"));
         }
         for asset in assets {
@@ -265,8 +268,54 @@ fn item_dependencies_of(document: &json::Value) -> Result<Vec<ItemDependency>, S
                 out.push(item);
             }
         }
+        for c in item_choices_of(node)? {
+            out.push(ItemDependency { kind: c.kind, id: c.id, sha256: c.sha256 });
+        }
     }
     normalized_item_dependencies(out)
+}
+
+// RFC 0052's itemChoices: a node's last choice per picker and filter value, at most 64, each a dependencies.items entry.
+/// A node's saved itemChoices (performance.cpp's itemChoicesOf): at most 64, each a whole value, a lowercase picker
+/// word and an item reference, no picker and value twice.
+pub(crate) fn item_choices_of(node: &json::Value) -> Result<Vec<StoredChoice>, String> {
+    let mut out: Vec<StoredChoice> = Vec::new();
+    let Some(list) = node.member("itemChoices") else { return Ok(out) };
+    if let json::Value::Object(members) = node {
+        if members.iter().filter(|(k, _)| k == "itemChoices").count() > 1 {
+            return Err(bad("unknown or duplicate field"));
+        }
+    }
+    for c in load::array(list, 64)? {
+        load::fields(c, &["picker", "value", "type", "id", "sha256"])?;
+        let value = load::number(load::field(c, "value")?)?;
+        if value.abs() > 9_007_199_254_740_992.0 || value.floor() != value {
+            return Err(bad("invalid item choice"));
+        }
+        let x = StoredChoice {
+            picker: load::text(Some(load::field(c, "picker")?))?.to_owned(),
+            value: value as i64,
+            kind: load::text(Some(load::field(c, "type")?))?.to_owned(),
+            id: load::text(Some(load::field(c, "id")?))?.to_owned(),
+            sha256: load::text(Some(load::field(c, "sha256")?))?.to_owned(),
+        };
+        if !super::item_choice::picker_word(&x.picker) || !valid_item_reference(&x.kind, &x.id) || !valid_item_hash(&x.sha256) {
+            return Err(bad("invalid item choice"));
+        }
+        if out.iter().any(|o| o.picker == x.picker && o.value == x.value) {
+            return Err(bad("an item choice given twice"));
+        }
+        out.push(x);
+    }
+    Ok(out)
+}
+
+pub(crate) fn item_choices_json(list: &[StoredChoice]) -> String {
+    let out: Vec<String> = list
+        .iter()
+        .map(|c| format!(r#"{{"picker":{},"value":{},"type":{},"id":{},"sha256":{}}}"#, json::quote(&c.picker), c.value, json::quote(&c.kind), json::quote(&c.id), json::quote(&c.sha256)))
+        .collect();
+    format!("[{}]", out.join(","))
 }
 
 /// Dependency readers must not choose the first of duplicate `nodes`, `assets`, or `dependencies`
@@ -841,10 +890,14 @@ impl Session {
                 libraries.insert(library.clone());
                 assets.push(AssetRef { library, path, sha256 });
             }
+            let choices = self.item_choices.get(&id).filter(|c| !c.is_empty()).cloned();
+            for c in choices.iter().flatten() {
+                item_dependencies.push(ItemDependency { kind: c.kind.clone(), id: c.id.clone(), sha256: c.sha256.clone() });
+            }
             let format = if lv2_path(&path) { "lv2" } else { "clap" };
             self.lock_plugin(&mut lock, format, &plugin_id, &version, &path, !host.failure().is_empty());
             nodes.push(format!(
-                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":{}{}{},"sound":null}}"#,
+                r#"{{"key":{},"name":{},"plugin":{{"format":{},"id":{},"version":{},"pathHint":{}}},"engine":{},"inputs":{},"outputs":{},"noteInputs":{},"noteOutputs":{},"assets":{},"enabled":{}{}{}{},"sound":null}}"#,
                 quote(&k)?,
                 quote(&name)?,
                 quote(format)?,
@@ -863,7 +916,8 @@ impl Session {
                 match self.roles.get(&id) {
                     Some(r) => format!(r#","role":{}"#, quote(r)?),
                     None => String::new(),
-                }
+                },
+                choices.as_ref().map_or(String::new(), |c| format!(r#","itemChoices":{}"#, item_choices_json(c)))
             ));
         }
         // RFC 0011: wires with their owners and Mix settings, and the parts; graph routes follow from them.

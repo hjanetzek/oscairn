@@ -716,6 +716,23 @@
           "$ref": "#/$defs/NodeRole",
           "description": "Optional; absent: none"
         },
+        "itemChoices": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "RFC 0052: optional, absent when empty. For each item picker with a filter, its last choice per value of the filter parameter: switching back to that value hands the plugin that item again. Each entry is a dependencies.items entry; no picker and value twice",
+          "items": {
+            "type": "object",
+            "properties": {
+              "picker": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
+              "value": { "type": "integer", "minimum": -9007199254740992, "maximum": 9007199254740992, "description": "The filter parameter's plain value" },
+              "type": { "type": "string", "maxLength": 128 },
+              "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            },
+            "required": ["picker", "value", "type", "id", "sha256"],
+            "additionalProperties": false
+          }
+        },
         "sound": {
           "description": "RFC 0021 slice 3: null for a node with an instance of its own (which, for a plugin that can share, may play a sound of a shared instance once read); for a node playing one sound of an instance it shares with the other nodes of its engine, its MIDI channel there (0 to 15, the one that selects its sound) and the output bus its sound plays on (the index of the instance's output port, 0 the main one; the node's one output port keeps the main port's ID). The engine's first node's folder also holds the instance's state, in engine/",
           "oneOf": [

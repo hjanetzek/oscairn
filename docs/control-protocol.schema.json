@@ -2781,6 +2781,32 @@
                 "id": {
                   "type": "string",
                   "minLength": 1
+                },
+                "maxVersion": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295,
+                  "description": "RFC 0052: items whose document version is above it are left out; 0 or absent means any"
+                },
+                "fits": {
+                  "type": "object",
+                  "description": "RFC 0052: items whose info block's fits.<field> lacks value are left out; an item without the field is kept",
+                  "properties": {
+                    "field": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9-]{1,32}$"
+                    },
+                    "value": {
+                      "type": "integer",
+                      "minimum": -9007199254740992,
+                      "maximum": 9007199254740992
+                    }
+                  },
+                  "required": [
+                    "field",
+                    "value"
+                  ],
+                  "additionalProperties": false
                 }
               },
               "required": [],
@@ -5728,6 +5754,106 @@
               },
               "required": [
                 "type"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "assets.chosen"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "description": "A node by its ID or name",
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 4294967295
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "node"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "jsonrpc",
+            "method",
+            "params"
+          ],
+          "additionalProperties": true
+        },
+        {
+          "type": "object",
+          "properties": {
+            "jsonrpc": {
+              "const": "2.0"
+            },
+            "id": {
+              "$ref": "#/$defs/Id"
+            },
+            "method": {
+              "const": "assets.choose"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "node": {
+                  "description": "A node by its ID or name",
+                  "oneOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 4294967295
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ]
+                },
+                "picker": {
+                  "type": "string",
+                  "description": "An item-picker's id in the node's layout"
+                },
+                "id": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "description": "The item's id; empty with sha256 empty: the built-in choice"
+                },
+                "sha256": {
+                  "type": "string",
+                  "description": "The item's content hash, 64 lowercase hex digits; empty with id empty: the built-in choice"
+                }
+              },
+              "required": [
+                "node",
+                "picker",
+                "id",
+                "sha256"
               ],
               "additionalProperties": false
             }

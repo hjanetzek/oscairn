@@ -7,6 +7,7 @@
 #include "oscairn/parts.h"
 #include "oscairn/physical_controls.h" // ControlInput
 #include "oscairn/library.h"
+#include "oscairn/layout.h"
 #include "oscairn/signing.h"
 #include "oscairn/sound_context.h"
 
@@ -89,6 +90,10 @@ namespace oscairn
         std::string saveSetlist(const Setlist& setlist) override;
         std::vector<LibraryType> libraryTypes() override;
         Control::AssetItems assetItems(const std::string& type, uint32_t maxVersion) override;
+        std::vector<ItemChoice> chosenItems(NodeId node) override;
+        void chooseItem(NodeId node, const std::string& picker, const std::string& id, const std::string& sha256) override;
+        // RFC 0052's itemChoices: a picker's last choice per value of its filter parameter, saved with the node.
+        struct StoredChoice { std::string picker; int64_t value = 0; std::string type, id, sha256; bool operator==(const StoredChoice&) const = default; };
         std::vector<std::string> libraryFolders() override;
         void addLibraryFolder(const std::string& folder) override;
         void removeLibraryFolder(const std::string& folder) override;
@@ -652,7 +657,10 @@ namespace oscairn
             std::vector<std::string> momentary;
             bool polyAftertouch = true;
             bool controls = true; // the Performance's `input.controls`: on lets assignable controls reach the parts
+            std::map<NodeId, std::vector<StoredChoice>> itemChoices; // RFC 0052
         };
+        // An item picker's choice (RFC 0052): the picker's item before and after ({id, sha256}, empty for the built-in), and its node's itemChoices.
+        struct ChoiceStep { NodeId node = 0; std::string picker, type; std::pair<std::string, std::string> before, after; std::vector<StoredChoice> mapBefore, mapAfter; };
         struct ParameterChange { NodeId node; uint32_t param; double from, to; };
         struct Step
         {
@@ -661,6 +669,7 @@ namespace oscairn
             std::shared_ptr<const Model> before, after; // a model step; otherwise a parameter step:
             NodeId node = 0; uint32_t param = 0; double from = 0, to = 0;
             std::vector<ParameterChange> changes; // else several values of one request: undone last to first
+            std::shared_ptr<const ChoiceStep> choice; // else an item picker's choice
             uint64_t serial = 0; // the state it leads to, new at each change of it
         };
         // Changes made while one is alive are not edits (switching scenes, moving controls).
@@ -853,6 +862,21 @@ namespace oscairn
         double masterLevel_ = 1, masterPan_ = 0; // the Performance's main output
         std::map<NodeId, std::string> roles_;   // RFC 0016's node roles
         std::vector<std::string> notices_;      // SessionStatus::notices
+        // RFC 0052's item pickers (item_choice.cpp): each node's item-picker elements, read from its plugin's layouts once per
+        // instance; its itemChoices; what the load rule found for a picker ("changed", "missing"; absent: ok); and each filter
+        // parameter's value as last sent, with the frames processed then: the mode rule runs once a block has played it.
+        std::map<NodeId, std::pair<const PluginHost*, std::vector<LayoutPicker>>> pickers_;
+        std::map<NodeId, std::vector<StoredChoice>> itemChoices_;
+        std::map<std::pair<NodeId, std::string>, std::string> choiceStates_;
+        struct ModeSeen { double value = 0; uint64_t frames = 0; bool pending = false; };
+        std::map<std::pair<NodeId, std::string>, ModeSeen> modes_;
+        const std::vector<LayoutPicker>& pickersOf(NodeId node);
+        void watchModes();                                   // at each control tick
+        void applyMode(NodeId node, const LayoutPicker& picker, int64_t value);
+        // Hands the picker the item {id, sha256} names by the load rule's steps 1 and 2 (or 3 and 4 when `fallback`), the
+        // built-in when empty; returns the state it found ("ok", "changed", "missing"). Throws what the plugin's refusal says.
+        std::string handItem(NodeId node, const LayoutPicker& picker, const std::pair<std::string, std::string>& item, bool fallback);
+        bool applyChoice(const ChoiceStep& step, bool undoing); // false: refused, the history stays
         uint64_t refusedLoads_ = 0; std::string refusal_; // SessionStatus::refusedLoads and refusal
         SessionStatus::RingOut ringOut_;          // SessionStatus::ringOut
         void tailNotice(const std::string& notice); // a notice in session.status and the log
@@ -989,6 +1013,7 @@ namespace oscairn
             bool controls = true;                 // its `input.controls` lets assignable controls reach the parts (on, the default, so too when left out)
             std::map<NodeId,std::string> states;  // each node's saved state (stateDigest), with a budget
             std::vector<std::pair<NodeId,NodeId>> held; // the playing graph's nodes whose instance its node keeps as it is (holding), and that node
+            std::map<NodeId,std::vector<StoredChoice>> itemChoices; // RFC 0052
         };
         // A loaded instance a Performance being read may take over: kept warm (node 0), or a free one
         // of the playing graph (its node), whose state is loaded last.
