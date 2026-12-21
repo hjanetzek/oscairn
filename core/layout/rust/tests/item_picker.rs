@@ -72,3 +72,28 @@ fn item_picker_ids_are_shared_transactionally() {
     assert!(check_with_pickers(bad.as_bytes(), "bad.json", &ps, &mut untouched).is_err());
     assert!(untouched.is_empty());
 }
+
+/// The reader draws each picker as a host-own focus stop after the selections, with what the host's picker needs.
+#[test]
+fn read_numbers_pickers_after_the_selections() {
+    use oscairn_layout::{read, Picker};
+    let ps = params();
+    let sel = r#"{"element":"selection","id":"bank","count":2}"#;
+    let one = picker(r#""id":"reverb","type":"org.oscairn.effects.reverb-model","label":"Model","maxVersion":3,"filter":{"field":"mode","param":300}"#);
+    let two = picker(r#""id":"wave","type":"org.example.wave","none":"None""#);
+    let knob = r#"{"element":"knob","parameter":{"id":1}}"#;
+    let text = layout(&format!("{one},{sel},{knob},{two}")).replace(r#""version":1"#, r#""version":2"#);
+    let l = read(text.as_bytes(), "pickers.json", &ps);
+    assert!(l.is_ok(), "{l:?}");
+    let Ok(l) = l else { return };
+    let drawn: Vec<(usize, &str)> = l.pages.iter().flat_map(|p| &p.items).map(|i| (i.param, i.widget)).collect();
+    // Two plugin parameters, one selection (index 2), then the pickers (3 and 4).
+    assert_eq!(drawn, [(3, "picker"), (2, "buttons"), (0, "knob"), (4, "picker")]);
+    assert_eq!(
+        l.pickers,
+        [
+            Picker { id: "reverb".into(), item_type: "org.oscairn.effects.reverb-model".into(), label: "Model".into(), none: "Oscairn".into(), max_version: 3, filter: Some(("mode".into(), 300)) },
+            Picker { id: "wave".into(), item_type: "org.example.wave".into(), label: "wave".into(), none: "None".into(), max_version: 0, filter: None },
+        ]
+    );
+}

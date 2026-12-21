@@ -46,6 +46,21 @@ pub struct Layout {
     /// The `selection` elements, in the file's order (RFC 0051, #716). Selection `k`'s own control is the item whose
     /// `param` is the plugin's parameter count plus `k`: the host draws it with a choice of its own, never a plugin's.
     pub selections: Vec<Selection>,
+    /// The `item-picker` elements, in the file's order (RFC 0052). Picker `k`'s focus stop is the item whose `param` is
+    /// the plugin's parameter count plus the selections' plus `k`: the host draws it and opens its picker on a press.
+    pub pickers: Vec<Picker>,
+}
+
+/// An `item-picker` element as the host draws it: its id, item type, label (its `label`, else its id), built-in name
+/// (its `none`, `Oscairn` by default), `maxVersion` (0: any) and filter (its field and the stepped parameter's CLAP id).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picker {
+    pub id: String,
+    pub item_type: String,
+    pub label: String,
+    pub none: String,
+    pub max_version: u32,
+    pub filter: Option<(String, u32)>,
 }
 
 /// A `selection` element: its id (shared with the page's tables: details, rules and widgets name either), how many
@@ -1076,7 +1091,7 @@ fn tabs_block(tabs: &Value, file: &str) -> Check<usize> {
 pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
     let mut pickers = HashSet::new();
     let (doc, grid) = checked(text, file, ps, &mut pickers)?;
-    let mut drawn = Drawn { ps, count: 0, file, selections: vec![] };
+    let mut drawn = Drawn { ps, count: 0, file, selections: vec![], pickers: vec![] };
     let screen = doc.member("screen");
     let min = screen.and_then(|s| s.member("min"));
     let size = |k: &str| min.and_then(|m| m.member(k)).and_then(as_number).unwrap_or(0.) as f32;
@@ -1094,8 +1109,13 @@ pub fn read(text: &[u8], file: &str, ps: &[Param]) -> Result<Layout, String> {
             *to = PLACES.iter().find(|p| p.0 == name).map_or(-1, |p| p.1);
         }
     }
+    // A picker's item was numbered among the pickers alone: its focus stop goes after every selection.
+    let own = ps.len() + drawn.selections.len();
+    for item in pages.iter_mut().flat_map(|p| p.items.iter_mut()).filter(|i| i.widget == "picker") {
+        item.param += own;
+    }
     let cells = |n: i64| u32::try_from(n).unwrap_or(0);
-    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places, selections: drawn.selections })
+    Ok(Layout { mode, min: (size("width"), size("height")), grid: (cells(grid.columns), cells(grid.rows)), pages, places, selections: drawn.selections, pickers: drawn.pickers })
 }
 
 fn as_str(v: &Value) -> Option<&str> {
@@ -1139,6 +1159,7 @@ struct Drawn<'a> {
     count: usize,
     file: &'a str,
     selections: Vec<Selection>,
+    pickers: Vec<Picker>,
 }
 
 impl Drawn<'_> {
@@ -1349,6 +1370,35 @@ impl Drawn<'_> {
                     };
                     self.push(&mut out.items, item)?;
                     self.selections.push(Selection { id, count, name });
+                }
+                "item-picker" => {
+                    let id = text_of(e, "id").unwrap_or_default().to_owned();
+                    let label = label_of(e).unwrap_or_else(|| id.clone());
+                    let filter = e.member("filter").and_then(|f| Some((text_of(f, "field")?.to_owned(), u32::try_from(f.member("param").and_then(as_number)? as i64).ok()?)));
+                    let item = Item {
+                        heading: heading.clone(),
+                        param: self.pickers.len(), // numbered after the selections once all are read (`read`)
+                        high: None,
+                        widget: "picker",
+                        visible,
+                        rows,
+                        table: None,
+                        detail: None,
+                        label: Some(label.clone()),
+                        place: at,
+                        text: None,
+                        icon: 0,
+                        tab: None,
+                    };
+                    self.push(&mut out.items, item)?;
+                    self.pickers.push(Picker {
+                        id,
+                        item_type: text_of(e, "type").unwrap_or_default().to_owned(),
+                        label,
+                        none: text_of(e, "none").unwrap_or("Oscairn").to_owned(),
+                        max_version: e.member("maxVersion").and_then(as_number).map_or(0, |n| n as u32),
+                        filter,
+                    });
                 }
                 "detail" => {
                     let from = text_of(e, "from").unwrap_or_default();
