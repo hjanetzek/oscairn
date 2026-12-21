@@ -608,9 +608,11 @@ fn another_exact_copy_suppresses_removal_warnings() -> Result<(), String> {
     let listed = call(&mut rpc, &mut session, "assets.items", &format!(r#"{{"type":"{kind}"}}"#))?;
     let items = as_array(listed.member("result").and_then(|r| r.member("items")))?;
     assert_eq!(items.len(), 2);
-    assert_eq!(as_str(items[0].member("name"))?, "A first");
-    let hash = as_str(items[0].member("sha256"))?.to_owned();
-    assert_eq!(hash, as_str(items[1].member("sha256"))?);
+    let first = items.first().ok_or("missing first item")?;
+    let second = items.get(1).ok_or("missing second item")?;
+    assert_eq!(as_str(first.member("name"))?, "A first");
+    let hash = as_str(first.member("sha256"))?.to_owned();
+    assert_eq!(hash, as_str(second.member("sha256"))?);
     write_file(
         &home.path.join("Performances/Saved.oscairn/performance.json"),
         saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, item_id, &hash).as_bytes(),
