@@ -139,3 +139,189 @@
 < {"jsonrpc":"2.0","id":142,"result":{"revision":36}}
 > {"jsonrpc":"2.0","id":143,"method":"parts.saveSound","params":{"part":4,"name":"Left notice","new":true}}
 < {"jsonrpc":"2.0","id":143,"result":{"id":"cd6005dbe0b9e29c","revision":"a664dc3d1e720813","left":["the output to left inside"]}}
+# A staged graph edit must be committed before a Sound load (performance.cpp loadSoundInto).
+> {"jsonrpc":"2.0","id":200,"method":"graph.disconnect","params":{"kind":"audio","from":"left outside","to":"left inside"}}
+< {"jsonrpc":"2.0","id":200,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":201,"method":"parts.loadSound","params":{"part":4,"id":"0123456789abcdef"}}
+< {"jsonrpc":"2.0","id":201,"error":{"code":-32005,"message":"Performance: commit staged graph edits before loading a Sound","data":null}}
+> {"jsonrpc":"2.0","id":202,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":202,"result":{"revision":38}}
+
+# A Sound whose own control graph is within 4096 paths, but which combines with an external control past it.
+> {"jsonrpc":"2.0","id":300,"method":"controls.add","params":{"name":"C1","part":1}}
+< {"jsonrpc":"2.0","id":300,"result":{"control":1}}
+> {"jsonrpc":"2.0","id":301,"method":"controls.add","params":{"name":"C2","part":1}}
+< {"jsonrpc":"2.0","id":301,"result":{"control":2}}
+> {"jsonrpc":"2.0","id":302,"method":"controls.add","params":{"name":"C3","part":1}}
+< {"jsonrpc":"2.0","id":302,"result":{"control":3}}
+> {"jsonrpc":"2.0","id":303,"method":"controls.add","params":{"name":"C4","part":1}}
+< {"jsonrpc":"2.0","id":303,"result":{"control":4}}
+> {"jsonrpc":"2.0","id":304,"method":"controls.add","params":{"name":"C5","part":1}}
+< {"jsonrpc":"2.0","id":304,"result":{"control":5}}
+> {"jsonrpc":"2.0","id":305,"method":"controls.add","params":{"name":"C6","part":1}}
+< {"jsonrpc":"2.0","id":305,"result":{"control":6}}
+> {"jsonrpc":"2.0","id":306,"method":"controls.add","params":{"name":"C7","part":1}}
+< {"jsonrpc":"2.0","id":306,"result":{"control":7}}
+> {"jsonrpc":"2.0","id":307,"method":"controls.add","params":{"name":"C8","part":1}}
+< {"jsonrpc":"2.0","id":307,"result":{"control":8}}
+> {"jsonrpc":"2.0","id":308,"method":"controls.add","params":{"name":"C9","part":1}}
+< {"jsonrpc":"2.0","id":308,"result":{"control":9}}
+> {"jsonrpc":"2.0","id":309,"method":"controls.add","params":{"name":"C10","part":1}}
+< {"jsonrpc":"2.0","id":309,"result":{"control":10}}
+> {"jsonrpc":"2.0","id":310,"method":"controls.add","params":{"name":"C11","part":1}}
+< {"jsonrpc":"2.0","id":310,"result":{"control":11}}
+> {"jsonrpc":"2.0","id":311,"method":"controls.add","params":{"name":"C12","part":1}}
+< {"jsonrpc":"2.0","id":311,"result":{"control":12}}
+> {"jsonrpc":"2.0","id":312,"method":"controls.add","params":{"name":"C13","part":1}}
+< {"jsonrpc":"2.0","id":312,"result":{"control":13}}
+> {"jsonrpc":"2.0","id":313,"method":"controls.add","params":{"name":"C14","part":1}}
+< {"jsonrpc":"2.0","id":313,"result":{"control":14}}
+> {"jsonrpc":"2.0","id":314,"method":"controls.add","params":{"name":"C15","part":1}}
+< {"jsonrpc":"2.0","id":314,"result":{"control":15}}
+> {"jsonrpc":"2.0","id":315,"method":"controls.targets","params":{"control":1,"targets":[{"kind":"control","control":2},{"kind":"control","control":3}]}}
+< {"jsonrpc":"2.0","id":315,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":316,"method":"controls.targets","params":{"control":2,"targets":[{"kind":"control","control":3},{"kind":"control","control":4}]}}
+< {"jsonrpc":"2.0","id":316,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":317,"method":"controls.targets","params":{"control":3,"targets":[{"kind":"control","control":4},{"kind":"control","control":5}]}}
+< {"jsonrpc":"2.0","id":317,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":318,"method":"controls.targets","params":{"control":4,"targets":[{"kind":"control","control":5},{"kind":"control","control":6}]}}
+< {"jsonrpc":"2.0","id":318,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":319,"method":"controls.targets","params":{"control":5,"targets":[{"kind":"control","control":6},{"kind":"control","control":7}]}}
+< {"jsonrpc":"2.0","id":319,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":320,"method":"controls.targets","params":{"control":6,"targets":[{"kind":"control","control":7},{"kind":"control","control":8}]}}
+< {"jsonrpc":"2.0","id":320,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":321,"method":"controls.targets","params":{"control":7,"targets":[{"kind":"control","control":8},{"kind":"control","control":9}]}}
+< {"jsonrpc":"2.0","id":321,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":322,"method":"controls.targets","params":{"control":8,"targets":[{"kind":"control","control":9},{"kind":"control","control":10}]}}
+< {"jsonrpc":"2.0","id":322,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":323,"method":"controls.targets","params":{"control":9,"targets":[{"kind":"control","control":10},{"kind":"control","control":11}]}}
+< {"jsonrpc":"2.0","id":323,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":324,"method":"controls.targets","params":{"control":10,"targets":[{"kind":"control","control":11},{"kind":"control","control":12}]}}
+< {"jsonrpc":"2.0","id":324,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":325,"method":"controls.targets","params":{"control":11,"targets":[{"kind":"control","control":12},{"kind":"control","control":13}]}}
+< {"jsonrpc":"2.0","id":325,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":326,"method":"controls.targets","params":{"control":12,"targets":[{"kind":"control","control":13},{"kind":"control","control":14}]}}
+< {"jsonrpc":"2.0","id":326,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":327,"method":"controls.targets","params":{"control":13,"targets":[{"kind":"control","control":14},{"kind":"control","control":15}]}}
+< {"jsonrpc":"2.0","id":327,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":328,"method":"controls.targets","params":{"control":14,"targets":[{"kind":"control","control":15}]}}
+< {"jsonrpc":"2.0","id":328,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":329,"method":"controls.targets","params":{"control":15,"targets":[]}}
+< {"jsonrpc":"2.0","id":329,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":330,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":330,"result":{"revision":39}}
+> {"jsonrpc":"2.0","id":331,"method":"parts.saveSound","params":{"part":1,"name":"Paths","new":true}}
+< {"jsonrpc":"2.0","id":331,"result":{"id":"3329e25ec8bdc5d9","revision":"2d53e9997a46981b","left":[]}}
+! sound-id <data>/Sounds/Paths.osound/sound.json 2222222222222222
+> {"jsonrpc":"2.0","id":332,"method":"library.rescan"}
+< {"jsonrpc":"2.0","id":332,"result":{"items":5}}
+> {"jsonrpc":"2.0","id":333,"method":"controls.targets","params":{"control":1,"targets":[]}}
+< {"jsonrpc":"2.0","id":333,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":334,"method":"controls.targets","params":{"control":2,"targets":[]}}
+< {"jsonrpc":"2.0","id":334,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":335,"method":"controls.targets","params":{"control":3,"targets":[]}}
+< {"jsonrpc":"2.0","id":335,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":336,"method":"controls.targets","params":{"control":4,"targets":[]}}
+< {"jsonrpc":"2.0","id":336,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":337,"method":"controls.targets","params":{"control":5,"targets":[]}}
+< {"jsonrpc":"2.0","id":337,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":338,"method":"controls.targets","params":{"control":6,"targets":[]}}
+< {"jsonrpc":"2.0","id":338,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":339,"method":"controls.targets","params":{"control":7,"targets":[]}}
+< {"jsonrpc":"2.0","id":339,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":340,"method":"controls.targets","params":{"control":8,"targets":[]}}
+< {"jsonrpc":"2.0","id":340,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":341,"method":"controls.targets","params":{"control":9,"targets":[]}}
+< {"jsonrpc":"2.0","id":341,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":342,"method":"controls.targets","params":{"control":10,"targets":[]}}
+< {"jsonrpc":"2.0","id":342,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":343,"method":"controls.targets","params":{"control":11,"targets":[]}}
+< {"jsonrpc":"2.0","id":343,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":344,"method":"controls.targets","params":{"control":12,"targets":[]}}
+< {"jsonrpc":"2.0","id":344,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":345,"method":"controls.targets","params":{"control":13,"targets":[]}}
+< {"jsonrpc":"2.0","id":345,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":346,"method":"controls.targets","params":{"control":14,"targets":[]}}
+< {"jsonrpc":"2.0","id":346,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":347,"method":"controls.targets","params":{"control":15,"targets":[]}}
+< {"jsonrpc":"2.0","id":347,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":348,"method":"controls.add","params":{"name":"External"}}
+< {"jsonrpc":"2.0","id":348,"result":{"control":16}}
+> {"jsonrpc":"2.0","id":349,"method":"controls.targets","params":{"control":16,"targets":[{"kind":"control","control":1},{"kind":"control","control":2},{"kind":"control","control":3},{"kind":"control","control":4},{"kind":"control","control":5},{"kind":"control","control":6},{"kind":"control","control":7},{"kind":"control","control":8},{"kind":"control","control":9},{"kind":"control","control":10},{"kind":"control","control":11},{"kind":"control","control":12},{"kind":"control","control":13},{"kind":"control","control":14},{"kind":"control","control":15}]}}
+< {"jsonrpc":"2.0","id":349,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":350,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":350,"result":{"revision":41}}
+> {"jsonrpc":"2.0","id":351,"method":"parts.loadSound","params":{"part":1,"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":351,"error":{"code":-32005,"message":"Performance: a control reaches other controls by more than 4096 paths","data":null}}
+> {"jsonrpc":"2.0","id":352,"method":"params.get","params":{"values":[{"node":"synth 3","param":1}]}}
+< {"jsonrpc":"2.0","id":352,"result":{"values":[{"node":4,"param":1,"value":1}]}}
+> {"jsonrpc":"2.0","id":353,"method":"params.get","params":{"values":[{"node":"synth 4","param":1}]}}
+< {"jsonrpc":"2.0","id":353,"error":{"code":-32001,"message":"Unknown node","data":null}}
+> {"jsonrpc":"2.0","id":354,"method":"edit.history"}
+< {"jsonrpc":"2.0","id":354,"result":{"undo":"Edit Lead","redo":""}}
+> {"jsonrpc":"2.0","id":398,"method":"parts.fromSound","params":{"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":398,"result":{"part":5}}
+
+# Hostile Sound documents are refused by the same strict readers as the C++ library.
+> {"jsonrpc":"2.0","id":400,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":400,"result":{"revision":44}}
+! replace <data>/Sounds/Paths.osound/sound.json "name":"Paths" "name":7
+> {"jsonrpc":"2.0","id":401,"method":"parts.loadSound","params":{"part":5,"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":401,"error":{"code":-32005,"message":"expected a string","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "name":7 "name":"Paths"
+> {"jsonrpc":"2.0","id":402,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":402,"result":{"revision":45}}
+! replace <data>/Sounds/Paths.osound/sound.json "id":"2222222222222222" "id":""
+> {"jsonrpc":"2.0","id":403,"method":"parts.fromSound","params":{"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":403,"error":{"code":-32005,"message":"invalid info","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "id":"" "id":"2222222222222222"
+> {"jsonrpc":"2.0","id":404,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":404,"result":{"revision":48}}
+> {"jsonrpc":"2.0","id":405,"method":"edit.history"}
+< {"jsonrpc":"2.0","id":405,"result":{"undo":"Add Paths","redo":""}}
+! replace <data>/Sounds/Paths.osound/sound.json "tags":[] "tags":{}
+> {"jsonrpc":"2.0","id":406,"method":"parts.loadSound","params":{"part":5,"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":406,"error":{"code":-32005,"message":"expected a list","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "tags":{} "tags":[]
+> {"jsonrpc":"2.0","id":407,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":407,"result":{"revision":49}}
+! replace <data>/Sounds/Paths.osound/sound.json "version":9 "version":8
+> {"jsonrpc":"2.0","id":408,"method":"parts.saveSound","params":{"part":5,"name":"","new":false}}
+< {"jsonrpc":"2.0","id":408,"error":{"code":-32005,"message":"unsupported version","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "version":8 "version":9
+> {"jsonrpc":"2.0","id":409,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":409,"result":{"revision":50}}
+! replace <data>/Sounds/Paths.osound/sound.json "dependencies":{"items":[]} "dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]}
+> {"jsonrpc":"2.0","id":410,"method":"parts.saveSound","params":{"part":5,"name":"","new":false}}
+< {"jsonrpc":"2.0","id":410,"error":{"code":-32005,"message":"Performance: dependencies.items does not match the nodes' item references","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]} "dependencies":{"items":[]}
+> {"jsonrpc":"2.0","id":411,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":411,"result":{"revision":51}}
+! replace <data>/Sounds/Paths.osound/sound.json "kind":"control" "kind":"partLevel"
+> {"jsonrpc":"2.0","id":412,"method":"parts.loadSound","params":{"part":5,"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":412,"error":{"code":-32005,"message":"Performance: a Sound's control targets only its own plugins and controls","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "kind":"partLevel" "kind":"control"
+> {"jsonrpc":"2.0","id":413,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":413,"result":{"revision":52}}
+! replace <data>/Sounds/Paths.osound/sound.json "assignments":[] "assignments":[{"control":"knob:1","kind":"partLevel","id":1,"part":1}]
+> {"jsonrpc":"2.0","id":414,"method":"parts.loadSound","params":{"part":5,"id":"2222222222222222"}}
+< {"jsonrpc":"2.0","id":414,"error":{"code":-32005,"message":"Performance: a Sound's assignment plays its own plugins and controls","data":null}}
+! replace <data>/Sounds/Paths.osound/sound.json "assignments":[{"control":"knob:1","kind":"partLevel","id":1,"part":1}] "assignments":[]
+> {"jsonrpc":"2.0","id":415,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":415,"result":{"revision":53}}
+> {"jsonrpc":"2.0","id":416,"method":"parts.saveSound","params":{"part":5,"name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","new":true}}
+< {"jsonrpc":"2.0","id":416,"error":{"code":-32005,"message":"Performance: invalid Sound name","data":null}}
+> {"jsonrpc":"2.0","id":417,"method":"parts.saveSound","params":{"part":5,"name":"\u0000","new":true}}
+< {"jsonrpc":"2.0","id":417,"error":{"code":-32005,"message":"Performance: invalid Sound name","data":null}}
+# A load reports removed wires and control targets in C++ order: wire first, then each
+# surviving control's targets in their original order (performance.cpp loadSoundInto).
+> {"jsonrpc":"2.0","id":600,"method":"parts.insert","params":{"part":1,"index":1,"node":"left outside"}}
+< {"jsonrpc":"2.0","id":600,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":601,"method":"graph.connect","params":{"kind":"audio","from":"left outside","to":"left inside"}}
+< {"jsonrpc":"2.0","id":601,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":602,"method":"controls.targets","params":{"control":16,"targets":[{"kind":"parameter","node":"left outside","param":1},{"kind":"control","control":1}]}}
+< {"jsonrpc":"2.0","id":602,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":603,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":603,"result":{"revision":54}}
+> {"jsonrpc":"2.0","id":604,"method":"parts.loadSound","params":{"part":1,"id":"0123456789abcdef"}}
+< {"jsonrpc":"2.0","id":604,"result":{"accepted":true,"flagged":["the wire from left outside to left inside was removed","External: a target on the old plugins was removed","External: its target C1 is not in the Sound and was removed"]}}
