@@ -86,7 +86,7 @@ if(OSCAIRN_STANDALONE OR OSCAIRN_ENGINE)
     add_subdirectory(engine)
     # A MIDI monitor, to read what a controller sends (RFC 0024's controller profiles).
     # The Rust CLI uses oscairn-audio-host directly and midir for device I/O; keep
-    # the target name and test so existing build and install callers do not change.
+    # the target name and test; the imported runtime target resolves Cargo's output for install/test.
     set(midi_monitor_crate "${PROJECT_SOURCE_DIR}/tools/midi-monitor/rust")
     set(midi_monitor_dir "${CMAKE_BINARY_DIR}/midi-monitor-cargo")
     set(midi_monitor_options --release --locked)
