@@ -23,7 +23,7 @@ namespace oscairn::test
         return out + '"';
     }
 
-    inline void writeLibrary4(const std::filesystem::path& archive, const Package& p, const std::filesystem::path& root, const signing::Key* key = nullptr, const std::string& version = "1")
+    inline void writeLibrary4(const std::filesystem::path& archive, const Package& p, const std::filesystem::path& root, const signing::Key* key = nullptr, const std::string& version = "1", const std::string& partId = "")
     {
         std::string items, needs;
         for(const auto& i : p.items)
@@ -37,7 +37,7 @@ namespace oscairn::test
         // The listing and installed size are placeholders: the writer fills them in from the folder.
         const auto manifest = "{\"format\":\"oscairn.package\",\"version\":4,\"id\":" + jsonText(p.id) + ",\"name\":" + jsonText(p.name) + ",\"release\":" + jsonText(version) +
                               (needs.empty() ? "" : ",\"dependencies\":{\"packages\":[" + needs + "]}") + ",\"plugins\":[],\"parts\":[{\"kind\":\"library\",\"role\":\"required\",\"id\":" +
-                              jsonText(p.id) + ",\"version\":" + jsonText(version) + ",\"name\":" + jsonText(p.name) + ",\"listing\":{\"sha256\":\"" + std::string(63, '0') + "1\",\"size\":1},\"installed\":1,\"items\":[" + items + "]}]}";
+                              jsonText(partId.empty() ? p.id : partId) + ",\"version\":" + jsonText(version) + ",\"name\":" + jsonText(p.name) + ",\"listing\":{\"sha256\":\"" + std::string(63, '0') + "1\",\"size\":1},\"installed\":1,\"items\":[" + items + "]}]}";
         writePackage4(archive, manifest, {root}, key);
     }
 }

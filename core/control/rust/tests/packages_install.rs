@@ -804,7 +804,7 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
             concat!(
                 r#"{{"format":"oscairn.package","version":4,"id":"org.oscairn.organ","name":"Organ","release":"1.2.0","license":"MIT","#,
                 r#""dependencies":{{"packages":[]}},"plugins":[],"#,
-                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ","version":"1.2.0","name":"Organ","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[]}}]}}"#,
+                r#""parts":[{{"kind":"library","role":"required","id":"org.oscairn.organ.init","version":"1.2.0","name":"Organ","listing":{{"sha256":"{z}","size":1}},"installed":1,"items":[]}}]}}"#,
             ),
             z = z,
         );
@@ -876,6 +876,9 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
             &format!(r#"{{"file":{},"asLibrary":true}}"#, json::quote(&plugin_olib.to_string_lossy())),
         )?;
         assert!(pi.member("result").is_some(), "plugin install failed: {pi:?}");
+        assert!(home.path.join("Libraries/org.oscairn.organ.init").is_dir(), "the Format 4 init part was not installed");
+        let types_with_init = session.library_types()?;
+        assert!(types_with_init.iter().any(|t| t.id == "org.oscairn.organ.voicing" && !t.read_only), "libraryTypes locks the init part's type");
         let q2 = call(&mut rpc, &mut session, "library.query", "{}")?;
         let items2 = q2.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
         let active = items2.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("active item missing")?;
@@ -887,6 +890,7 @@ fn model_packages_install_orders_and_dormant_limits() -> Result<(), String> {
         // Remove plugin package after both: item becomes read-only again (RFC 0052:179: read-only items stay listed).
         let un = call(&mut rpc, &mut session, "packages.uninstall", r#"{"id":"org.oscairn.organ"}"#)?;
         assert!(un.member("result").is_some(), "uninstall failed: {un:?}");
+        assert!(!home.path.join("Libraries/org.oscairn.organ.init").exists(), "uninstall left the Format 4 init part installed");
         let q3 = call(&mut rpc, &mut session, "library.query", "{}")?;
         let items3 = q3.member("result").and_then(|r| r.member("items")).and_then(|v| match v { Value::Array(a) => Some(a.as_slice()), _ => None }).unwrap_or_default();
         let dormant_again = items3.iter().find(|i| as_str(i.member("id")).ok() == Some("b3-1958")).ok_or("dormant item missing after uninstall")?;
