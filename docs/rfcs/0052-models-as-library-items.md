@@ -61,7 +61,7 @@ a local model can take with this text as its brief; **judgment** marks one that 
 - [ ] 7. **Version moves report model changes** (bounded). `versions.job`'s items gain `models`, and an
       item whose models differ is `changed` ([below](#version-moves)). Tests: `control-version-moves` and the
       Rust move tests, with a fixture plugin whose state names a model.
-- [ ] 8. **Removal warnings** (bounded). `packages.removal`, `packages.removePart` and `library.delete`
+- [x] 8. **Removal warnings** (bounded). `packages.removal`, `packages.removePart` and `library.delete`
       name the saved Performances and Sounds whose `dependencies.items` an item they remove satisfies
       ([below](#removing-a-model)). Tests in `control-package` and the Rust package tests.
 

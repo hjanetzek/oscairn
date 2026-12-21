@@ -91,7 +91,7 @@ namespace oscairn
         Installed installArchive(const std::string& file, bool asLibrary, const std::vector<std::string>& items = {}, bool acceptUnsignedCode = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
         std::vector<InstalledLibrary> libraries() override;
         void uninstallLibrary(const std::string& library) override;
-        void deleteLibraryItem(const std::string& item) override;
+        std::vector<Control::RemovalWarning> deleteLibraryItem(const std::string& item) override;
         std::vector<InstalledPlugin> installedPlugins() override;
         uint64_t planVersionMove(const PluginVersion& plugin, const std::string& to, const VersionScope& scope) override;
         uint64_t moveVersions(const PluginVersion& plugin, const std::string& to, const std::vector<std::string>& items, bool withoutClaim = false) override;
@@ -111,7 +111,7 @@ namespace oscairn
         std::vector<FoundItem> findItem(const std::string& type, const std::string& sha256, const std::string& id = {}) override;
         uint64_t installFromRepository(const std::string& source, const std::string& id, const std::string& version = {}, bool acceptUnsignedCode = false, bool replace = false, const std::optional<std::vector<std::string>>& optional = std::nullopt) override;
         uint64_t addPackagePart(const std::string& id, const std::string& part) override;
-        void removePackagePart(const std::string& id, const std::string& part) override;
+        std::vector<Control::RemovalWarning> removePackagePart(const std::string& id, const std::string& part) override;
         PackageJob packageJob(uint64_t id) override;
         Preinstall preinstalled() override;
         std::vector<InstalledPackage> installedPackages() override;
