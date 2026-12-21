@@ -45,8 +45,8 @@ namespace oscairn::worker
             // port (RFC 0041 step 7) needs events. Whole milliseconds, rounded up, so a short wait is not a busy loop.
             WaitOnAddress(&word, &value, sizeof(uint32_t), DWORD(std::min<uint64_t>((ns + 999'999) / 1'000'000, INFINITE - 1)));
 #elif defined(__APPLE__)
-            // Apple's os_sync_wait_on_address_with_timeout takes timeout_ns in nanoseconds, not Mach ticks.
-            os_sync_wait_on_address_with_timeout(&word, value, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+            mach_timebase_info_data_t base; mach_timebase_info(&base);
+            os_sync_wait_on_address_with_timeout(&word, value, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME, ns * base.denom / base.numer);
 #else
             timespec t{time_t(ns / 1000000000u), long(ns % 1000000000u)};
             syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word), FUTEX_WAIT, value, &t, nullptr, 0);
