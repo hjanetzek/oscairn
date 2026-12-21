@@ -445,17 +445,32 @@ namespace
                 if(e.is_regular_file()) files.push_back(e.path().string());
             }
         std::sort(files.begin(), files.end());
-        std::set<std::string> pickerIds; // RFC 0052: unique across all of this plugin's layout files.
+        std::map<std::string, std::string> seenPickers;
         std::vector<Picker> pickers;
         for(const auto& file : files)
         {
             const auto text = read(file);
-            const std::string problem = layoutError(text, fs::path(file).filename().string(), parameters, pickerIds);
+            // Each layout file is an alternative screen-size layout for this plugin (e.g. organ.json and
+            // organ-compact.json), so picker IDs must be unique within a file, not across screen-size files.
+            const std::string problem = layoutError(text, fs::path(file).filename().string(), parameters);
             check(problem.empty(), "layout " + file + (problem.empty() ? " is valid" : ": " + problem));
             if(problem.empty())
             {
                 const auto found = pickersIn(text);
-                pickers.insert(pickers.end(), found.begin(), found.end());
+                for(const auto& picker : found)
+                {
+                    if(const auto it = seenPickers.find(picker.id); it != seenPickers.end())
+                    {
+                        if(it->second != picker.type)
+                            check(false, "layout " + file + ": item-picker \"" + picker.id + "\" uses type \"" + picker.type +
+                                  "\" but another layout file uses \"" + it->second + "\"");
+                    }
+                    else
+                    {
+                        seenPickers.emplace(picker.id, picker.type);
+                        pickers.push_back(picker);
+                    }
+                }
                 if(declaredTypes) for(const auto& picker : found)
                     if(!declaredTypes->count(picker.type))
                         check(false, "layout " + file + ": item-picker \"" + picker.id + "\" type \"" + picker.type +
@@ -466,7 +481,7 @@ namespace
         }
         if(pickers.empty()) return;
         // RFC 0052: a picker needs draft 1, and NULL must select its built-in without a refusal.
-        auto choice = host ? host : loadPlugin(build, id, rate, block, mode);
+        auto choice = host ? host : loadPlugin(build.string(), id, rate, block, mode);
         const bool itemChoice = choice->hasItemChoice();
         check(itemChoice, "layout " + build.string() + (itemChoice ? " answers oscairn.item-choice/draft-1" : " has an item-picker but does not answer oscairn.item-choice/draft-1"));
         if(!itemChoice) return;
@@ -502,7 +517,7 @@ namespace
     {
         const auto checkBuild = [&](const fs::path& build, const std::string& id, const std::set<std::string>& declared) {
             if(!hasLayoutFiles(build, id)) return; // no plugin instance is needed without layouts
-            auto host = loadPlugin(build, id, rate, block, mode);
+            auto host = loadPlugin(build.string(), id, rate, block, mode);
             const int before = failures;
             layoutCheck(parametersOf(*host), build, id, &declared, host);
             if(failures != before) throw std::runtime_error("package item-picker check refused " + id);
