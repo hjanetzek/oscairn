@@ -506,6 +506,9 @@ fn set_fixture_env(name: &std::ffi::CStr, name_str: &str, value: Option<&str>) {
 
 #[test]
 fn version_moves_report_named_models() -> Result<(), String> {
+    if let Some(value) = std::env::var_os("OSCAIRN_TEST_SIGN") {
+        assert!(!value.is_empty(), "OSCAIRN_TEST_SIGN is empty in control-rust");
+    }
     let var = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
     let (Some(v1), Some(v2), Some(sign), Some(worker)) =
         (var("OSCAIRN_TEST_FIXTURE_V1"), var("OSCAIRN_TEST_FIXTURE_V2"), var("OSCAIRN_TEST_SIGN"), var("OSCAIRN_VERSIONS_WORKER"))
