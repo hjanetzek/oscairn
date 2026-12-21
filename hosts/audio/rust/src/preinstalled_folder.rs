@@ -9,11 +9,18 @@ use std::path::{Path, PathBuf};
 /// The source checks the shipped folder with a non-throwing `std::error_code` overload;
 /// Rust's `Path::is_dir` has the same fallback behavior for missing and inaccessible paths.
 pub fn preinstalled_folder(executable: &Path) -> PathBuf {
-    let here = executable.parent().unwrap_or_else(|| Path::new(""));
-    let shipped = here.parent().unwrap_or_else(|| Path::new("")).join("Resources").join("Preinstalled");
+    let here = parent(executable);
+    let shipped = parent(here).join("Resources").join("Preinstalled");
     if shipped.is_dir() {
         shipped
     } else {
         here.join("Preinstalled")
     }
+}
+
+/// `std::filesystem::path::parent_path` also returns the root for a root path; Rust's
+/// `Path::parent` returns `None` there. Empty and relative single-component paths have an
+/// empty parent in both implementations.
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| if path.has_root() { path } else { Path::new("") })
 }

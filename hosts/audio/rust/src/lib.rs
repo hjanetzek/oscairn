@@ -12,9 +12,10 @@
 //! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
 //! - `preinstalled_folder`: `PreinstalledFolder.h`'s release package folder.
 //!
-//! The audio, MIDI and FIFO paths allocate nothing, take no locks and do not panic on hostile input. The C++
-//! headers stay in the engine and are the reference: `tests/` runs the same inputs through both and compares
-//! every output.
+//! The real-time audio, MIDI-stream and FIFO paths allocate nothing and take no locks. The controller
+//! registry and surface queue synchronize their input and control threads; no test opens a device.
+//! The C++ headers stay in the engine and are the reference: `tests/` runs the same inputs through both
+//! and compares every output.
 
 pub mod buffer_sizes;
 pub mod channel_map;
