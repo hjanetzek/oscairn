@@ -73,7 +73,7 @@ pub use controller_input::{
 pub use controls::{Curve, LiveValues, Macro, MacroTarget, TargetKind, CURVE_KINDS};
 pub use export::ExportSigning;
 pub use packages_install::{
-    AppConsent, CodeRefused, InstallError, Installed, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
+    AppConsent, CodeRefused, InstallError, Installed, ModelsFor, PackageJob, PackageJobError, PackageVersion, RepositoryPackage,
 };
 pub use packages_read::{InstalledPackage, PackageDependent, PackagePart, PackagePartInfo, PackageRemoval, Preinstall, PreinstalledPackage};
 pub use packages_uninstall::{Archive, ArchiveItem, Signer};
@@ -2174,7 +2174,7 @@ impl Session {
         let old_main_in = graph::main_ports(&old_host, true);
         let old_main_out = graph::main_ports(&old_host, false);
 
-        let instance = oscairn_clap_host::Instance::load(path, plugin_id, self.rate, self.frames, false, 0).map_err(|f| ReplaceError::Failed(f.message))?;
+        let instance = oscairn_clap_host::Instance::load_with_assets(path, plugin_id, self.rate, self.frames, false, 0, self.graph.assets()).map_err(|f| ReplaceError::Failed(f.message))?;
         let next_host = Arc::new(oscairn_engine_core::pool::Host::wrap(instance, self.rate, self.frames));
         next_host.set_assets(self.graph.assets());
         if !preset.is_empty() {

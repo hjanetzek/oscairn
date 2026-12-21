@@ -309,11 +309,21 @@ pub struct WorkerPlugin {
 }
 
 /// loadPluginInWorker: the policy's plugin hosts and chains, its own-host list, and this thread's group.
-pub fn load_in_worker(policy: &PlacementPolicy, path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<WorkerPlugin, Failure> {
+#[allow(clippy::too_many_arguments)]
+pub fn load_in_worker(
+    policy: &PlacementPolicy,
+    path: &str,
+    id: &str,
+    rate: f64,
+    frames: u32,
+    offline: bool,
+    memory_room: u64,
+    assets: Option<oscairn_clap_host::oscairn_clap_assets>,
+) -> Result<WorkerPlugin, Failure> {
     init();
     let group = placement_group();
     let place = Placement { hosts: policy.hosts, chain: policy.chain, own: policy.is_own_host(id), group: group.key.as_bytes(), alone: group.alone };
-    let node = super::load_plugin(&policy.worker, path.as_bytes(), id.as_bytes(), rate, frames, offline, policy.memory_limit, memory_room, &place)
+    let node = super::load_plugin(&policy.worker, path.as_bytes(), id.as_bytes(), rate, frames, offline, policy.memory_limit, memory_room, &place, assets)
         .map_err(failure)?;
     WorkerPlugin::new(node).map_err(failure)
 }
@@ -542,6 +552,16 @@ impl WorkerPlugin {
     pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
         let s = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         Ok(self.node.asset_dependencies().map_err(failure)?.into_iter().map(|(l, p, h, o)| (s(l), s(p), s(h), o)).collect())
+    }
+    pub fn has_item_choice(&self) -> bool {
+        self.node.has_item_choice()
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_clap_sys::oscairn_item_t>) -> Result<(), Failure> {
+        self.node.set_item(picker.as_bytes(), type_.as_bytes(), item).map_err(failure)
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        let s = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+        Ok(self.node.get_item(picker.as_bytes()).map_err(failure)?.map(|(i, h)| (s(i), s(h))))
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         self.node.sound_contexts().unwrap_or_default()

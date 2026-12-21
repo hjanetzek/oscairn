@@ -581,7 +581,7 @@ impl Graph {
         if self.next_id >= GRAPH_INPUT {
             return Err("Graph node IDs exhausted".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets); // a pool passes it on to the instances it loads later
         let (audio_inputs, audio_outputs) = (count_channels(&host, true).map_err(|r| r.0)?, count_channels(&host, false).map_err(|r| r.0)?);
@@ -633,7 +633,7 @@ impl Graph {
         if !self.hosts.contains_key(&id) {
             return Err("no such graph node".into());
         }
-        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0).map_err(|f| f.message)?;
+        let instance = Plugin::load(path, plugin_id, self.rate, self.max_frames, false, 0, self.assets).map_err(|f| f.message)?;
         let host = Host::wrap(instance, self.rate, self.max_frames);
         host.set_assets(self.assets);
         self.set_host(id, Arc::new(host))

@@ -227,6 +227,64 @@ fn field_c(p: &[c_char]) -> CString {
     CString::new(p.iter().take_while(|&&c| c != 0).map(|&c| char_byte(c)).collect::<Vec<u8>>()).unwrap_or_default()
 }
 
+/// oscairn.item-choice/draft-1's set_item (RFC 0052): main thread only, while the plugin may be processing.
+/// `item` is None for the plugin's built-in choice (NULL). Refusal returns Err(Failure::runtime(reason)).
+pub fn set_item(s: &Host, picker: &str, type_: &str, item: Option<&oscairn_item_t>) -> Result<(), Failure> {
+    if !main(s) || s.plugin.get().is_null() {
+        return Err(Failure::runtime("Item choice requires the main thread"));
+    }
+    let Some(x) = s.item_choice() else {
+        return Err(Failure::invalid("Plugin does not support item choice"));
+    };
+    if picker.is_empty() || picker.len() > 128 || type_.is_empty() || type_.len() > 128 {
+        return Err(Failure::invalid("Invalid item choice picker or type"));
+    }
+    let picker_c = CString::new(picker).map_err(|_| Failure::invalid("Invalid item choice picker"))?;
+    let type_c = CString::new(type_).map_err(|_| Failure::invalid("Invalid item choice type"))?;
+    // Copy with guaranteed NUL terminators in case a C caller passed an unterminated buffer.
+    let clean = item.map(|src| {
+        let mut dst = *src;
+        dst.type_[dst.type_.len() - 1] = 0;
+        dst.id[dst.id.len() - 1] = 0;
+        dst.name[dst.name.len() - 1] = 0;
+        dst.sha256[dst.sha256.len() - 1] = 0;
+        dst.library[dst.library.len() - 1] = 0;
+        dst.path[dst.path.len() - 1] = 0;
+        dst
+    });
+    let mut message = [0 as c_char; 512];
+    let ptr = clean.as_ref().map_or(null(), std::ptr::from_ref);
+    if !s.live().call(x.set_item, (picker_c.as_ptr(), type_c.as_ptr(), ptr, message.as_mut_ptr(), message.len() as u32)) {
+        message[message.len() - 1] = 0;
+        let text = message_text(&message);
+        return Err(Failure::runtime(if text.is_empty() { "Plugin refused the item choice".into() } else { text }));
+    }
+    Ok(())
+}
+
+/// oscairn.item-choice/draft-1's get_item (RFC 0052): main thread only. Returns None for the built-in choice,
+/// an unknown picker, or a plugin without the extension.
+pub fn get_item(s: &Host, picker: &str) -> Result<Option<(String, String)>, Failure> {
+    if !main(s) || s.plugin.get().is_null() {
+        return Err(Failure::runtime("Item choice requires the main thread"));
+    }
+    let Some(x) = s.item_choice() else { return Ok(None) };
+    if picker.is_empty() || picker.len() > 128 {
+        return Ok(None);
+    }
+    let Ok(picker_c) = CString::new(picker) else { return Ok(None) };
+    let mut id = [0 as c_char; 65];
+    let mut sha256 = [0 as c_char; 65];
+    if !s.live().call(x.get_item, (picker_c.as_ptr(), id.as_mut_ptr(), sha256.as_mut_ptr())) {
+        return Ok(None);
+    }
+    id[64] = 0;
+    sha256[64] = 0;
+    let id_s = CStr::from_bytes_until_nul(&id.map(char_byte)).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    let sha_s = CStr::from_bytes_until_nul(&sha256.map(char_byte)).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Some((id_s, sha_s)))
+}
+
 /// Host::loadPreset.
 pub fn load_preset(s: H, kind: u32, location: &CStr, key: &CStr) -> bool {
     if !main(&s) || s.plugin.get().is_null() {

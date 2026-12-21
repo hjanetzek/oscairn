@@ -18,6 +18,8 @@
 //     the pedal, then a new key every 40 blocks, the lane rising from 70 % to some 90 % of its limit: no voice given up while
 //     the lane's measured time stays within its limit. Then with a real overload (a spike past the limit) in the middle: the
 //     limit comes back after it, so the keys struck after it sound.
+// The unit's 43-keys claim also requires the intended chord's rest + per-note estimate to stay within
+// the lane limit: admission uses that estimate before the block's median laneTook is measured, and TSan can inflate it.
 // In every case no part goes silent and every plugin keeps to its caps. A claim a slow machine could fail by itself is
 // checked only when the guard counted no lost block on the part it is about; that the piano loses nothing for the lead's lane
 // counts only the voices the rules that take across lanes gave up (the device's, the losses', the deadline's), not those its
@@ -57,7 +59,7 @@ enum class Case { SameThread, Device, OwnLane, NoReport, Held, Unit, UnitOverloa
 struct Seen
 {
     uint32_t pianoBefore=0,pianoLeft=0,leadLeft=0,fewestPiano=UINT32_MAX,fewestLead=UINT32_MAX;
-    uint64_t pianoGave=0,leadGave=0,heldOff=0,mismatch=0,pianoLost=0,leadLost=0,pianoDeadline=0,leadDeadline=0,pianoAcross=0,pianoOwn=0,pianoHeld=0,leadHeld=0; bool apart=false;
+    uint64_t pianoGave=0,leadGave=0,heldOff=0,mismatch=0,pianoLost=0,leadLost=0,pianoDeadline=0,leadDeadline=0,pianoAcross=0,pianoOwn=0,pianoHeld=0,leadHeld=0; bool apart=false,estimateOver=false;
     double laneMost=0,laneLimit=0; uint32_t pianoAfter=0; // the unit's take: the lane's largest measured time; the piano's voices after the overload
     bool calm() const { return pianoLost+leadLost+pianoDeadline+leadDeadline==0; } // the machine lost no block on either part
 };
@@ -105,20 +107,35 @@ Seen run(const char* fixture,const char* worker,Mode mode,Case c){
             std::vector<float> left(frames),right(frames);float* out[]{left.data(),right.data()};
             const auto period=std::chrono::microseconds(frames*1'000'000/48000);
             auto next=std::chrono::steady_clock::now();
+            uint32_t intended=0;
             for(uint32_t b=0;b<blocks;++b){
                 std::vector<Event> e;
                 // The pedal down; 30 piano notes struck and let go, one each two blocks, softer as they go.
                 if(b==10)e.push_back(Event::midi(0xb0,64,127));
-                if(b>=20 && b<80 && b%2==0)e.push_back(Event::note(true,30+int(b-20)/2,.9-.01*(b-20)/2,0,0));
+                if(b>=20 && b<80 && b%2==0){
+                    e.push_back(Event::note(true,30+int(b-20)/2,.9-.01*(b-20)/2,0,0));
+                    if(unit)++intended;
+                }
                 if(!unit && b>=21 && b<81 && b%2==1)e.push_back(Event::note(false,30+int(b-21)/2,0,0,0));
                 if(unit){
-                    if(b>=100 && b<=580 && b%40==20)e.push_back(Event::note(true,70+int(b-100)/40,.6,0,0)); // never let go
+                    if(b>=100 && b<=580 && b%40==20){
+                        e.push_back(Event::note(true,70+int(b-100)/40,.6,0,0)); // never let go
+                        ++intended;
+                    }
                     // The callback's deadline, as the audio device gives it: the core measures its slack, which a lowered
                     // limit's way back reads (without it a voice comes back only after 10 s healthy).
                     worker::callbackDeadline=std::chrono::steady_clock::now()+std::chrono::nanoseconds(int64_t(double(std::chrono::nanoseconds(period).count())*(1-worker::mixingReserve)));
+                    // Admission uses the intended count, including this block's note-on, before this block is measured.
+                    if(intended){
+                        const auto before=g.noteCost(piano);
+                        if(before.rest>=0 && before.perNote>=0 && before.laneLimit>0)
+                            seen.estimateOver=seen.estimateOver || before.rest+before.perNote*intended>before.laneLimit;
+                    }
                     g.process(out,frames,nullptr,e.data(),uint32_t(e.size()));
                     worker::callbackDeadline={};
                     const auto cost=g.noteCost(piano);seen.laneMost=std::max(seen.laneMost,cost.laneTook);seen.laneLimit=cost.laneLimit;
+                    if(intended && cost.rest>=0 && cost.perNote>=0 && cost.laneLimit>0)
+                        seen.estimateOver=seen.estimateOver || cost.rest+cost.perNote*intended>cost.laneLimit;
                     if(b==460)seen.pianoAfter=voices(g,piano);
                     if(b>=30)seen.fewestPiano=std::min(seen.fewestPiano,voices(g,piano));
                     seen.fewestLead=1; // no lead in this take
@@ -196,7 +213,10 @@ int main(int argc,char** argv){try{
     {
         const auto u=measure(Mode::Plugin,Case::Unit,"the unit's take");
         std::printf("  the unit's take: lane at most %.0f of %.0f us, piano %u voices at the end, %llu given up\n",u.laneMost,u.laneLimit,u.pianoLeft,(unsigned long long)u.pianoGave);
-        premised(u.calm() && u.laneMost<=u.laneLimit,u.pianoGave==0 && u.pianoLeft==43,"the unit's take: nothing given up with the lane within its limit, all 43 keys sound");
+        // A note-on's admission uses the intended chord's rest + per-note estimate, which TSan can inflate
+        // while the median laneTook is still within the limit. Check the 43-keys claim only when that
+        // estimate and the measured lane are both within it (and the guard saw no losses or deadline steals).
+        premised(u.calm() && !u.estimateOver && u.laneMost<=u.laneLimit,u.pianoGave==0 && u.pianoLeft==43,"the unit's take: nothing given up with the lane within its limit, all 43 keys sound");
         const auto o=measure(Mode::Plugin,Case::UnitOverload,"the unit's take, overload");
         std::printf("  overload: piano %u voices after it, %u at the end, %llu given up\n",o.pianoAfter,o.pianoLeft,(unsigned long long)o.pianoGave);
         check(o.pianoGave>=1,"the unit's take, overload: the overload gives piano voices up");

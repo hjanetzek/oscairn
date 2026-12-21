@@ -1275,6 +1275,11 @@ namespace oscairn
                 return "{\"items\":"+join(items)+",\"tags\":"+join(counts)+",\"total\":"+std::to_string(r.total)+",\"tagColors\":"+join(colors)+",\"hiddenTags\":"+join(hidden)+'}';
             }
             // A package's parts (RFC 0050), and the optional ones an install names (absent: the default).
+            auto modelsForJson=[](const std::optional<Control::ModelsFor>& mf){
+                if(!mf)return std::string();
+                return ",\"modelsFor\":{\"id\":"+quote(mf->id)+",\"version\":"+quote(mf->version)+",\"installed\":"+(mf->installed?"true":"false")+
+                       ",\"warning\":"+quote(mf->warning)+",\"repository\":"+quote(mf->repository)+",\"repositoryName\":"+quote(mf->repositoryName)+'}';
+            };
             auto partsJson=[](const std::vector<Control::PackagePartInfo>& list){std::vector<std::string> out;for(const auto& q:list)out.push_back("{\"kind\":"+quote(q.kind)+",\"role\":"+quote(q.role)+",\"id\":"+quote(q.id)+
                 ",\"version\":"+quote(q.version)+",\"name\":"+quote(q.name)+",\"platform\":"+quote(q.platform)+",\"items\":"+std::to_string(q.items)+",\"size\":"+std::to_string(q.size)+",\"installed\":"+std::to_string(q.installed)+",\"here\":"+(q.here?"true":"false")+
                 (q.kind=="app"?",\"status\":"+quote(q.status):std::string())+'}');return join(out);};
@@ -1294,14 +1299,14 @@ namespace oscairn
                         for(const auto& i:a.items)items.push_back("{\"kind\":"+quote(i.kind)+",\"id\":"+quote(i.id)+",\"name\":"+quote(i.name)+'}');
                         const auto source=a.sourceUrl.empty()?std::string("null"):"{\"url\":"+quote(a.sourceUrl)+",\"revision\":"+quote(a.sourceRevision)+'}';
                         return "{\"id\":"+quote(a.id)+",\"name\":"+quote(a.name)+",\"kind\":"+quote(a.kind)+",\"items\":"+join(items)+",\"code\":"+code(a.code)+",\"signer\":"+signer(a.signer)+
-                               ",\"license\":"+quote(a.license)+",\"source\":"+source+",\"format\":"+std::to_string(a.format)+",\"release\":"+quote(a.release)+",\"parts\":"+partsJson(a.parts)+'}';
+                               ",\"license\":"+quote(a.license)+",\"source\":"+source+",\"format\":"+std::to_string(a.format)+",\"release\":"+quote(a.release)+",\"parts\":"+partsJson(a.parts)+modelsForJson(a.modelsFor)+'}';
                     }
                     c.confirmApps(grantOf(p));
                     struct Clear { Control& c; ~Clear() { c.confirmApps({}); } } clear{c};
                     const auto r=c.installArchive(file,member(p,"asLibrary") && boolean(member(p,"asLibrary")),chosen,member(p,"acceptUnsignedCode") && boolean(member(p,"acceptUnsignedCode")),optionalOf(p));
                     std::vector<std::string> notes;
                     for(const auto& n:r.notes)notes.push_back(quote(n));
-                    return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+'}';
+                    return "{\"added\":"+std::to_string(r.added)+",\"skipped\":"+std::to_string(r.skipped)+",\"notes\":"+join(notes)+",\"code\":"+code(r.code)+modelsForJson(r.modelsFor)+'}';
                 }catch(const Control::CodeRefused& e){throw Failure{-32005,e.what(),"{\"reason\":"+quote(e.reason)+",\"code\":"+code(e.code)+'}'};} // its signers, to trust or to confirm
                 catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
@@ -1576,7 +1581,7 @@ namespace oscairn
                         for(const auto& [platform,address]:v.exports)exports.push_back("{\"platform\":"+quote(platform)+",\"address\":"+quote(address)+'}');
                         versions.push_back("{\"version\":"+quote(v.version)+",\"channel\":"+quote(v.channel)+",\"yanked\":"+quote(v.yanked)+",\"incompatible\":"+quote(v.incompatible)+",\"sha256\":"+quote(v.sha256)+
                                            ",\"size\":"+std::to_string(v.size)+",\"installed\":"+std::to_string(v.installed)+",\"types\":{"+types+"},\"dependencies\":"+join(needs)+",\"withdrawn\":"+withdrawn(v.withdrawn)+
-                                           ",\"exports\":"+join(exports)+(v.parts.empty()?std::string():",\"parts\":"+partsJson(v.parts))+'}');
+                                           ",\"exports\":"+join(exports)+(v.parts.empty()?std::string():",\"parts\":"+partsJson(v.parts))+modelsForJson(v.modelsFor)+'}');
                     }
                     packages.push_back("{\"id\":"+quote(x.id)+",\"name\":"+quote(x.name)+",\"summary\":"+quote(x.summary)+",\"license\":"+quote(x.license)+",\"publisher\":"+quote(x.publisher)+
                                        ",\"publisherKey\":"+quote(x.publisherKey)+",\"tags\":"+join(tags)+",\"versions\":"+join(versions)+'}');
@@ -1586,7 +1591,7 @@ namespace oscairn
                 for(const auto& s:j.installed.code)code.push_back(signerJson(s));
                 return "{\"job\":"+std::to_string(j.id)+",\"state\":"+quote(j.state)+",\"error\":"+quote(j.error)+",\"reason\":"+quote(j.reason)+",\"repository\":"+quote(j.repository)+",\"name\":"+quote(j.name)+",\"claimedName\":"+quote(j.claimedName)+
                        ",\"rootKey\":"+quote(j.rootKey)+",\"serial\":"+std::to_string(j.serial)+",\"packages\":"+join(packages)+",\"package\":"+quote(j.package)+",\"version\":"+quote(j.version)+
-                       ",\"installed\":{\"added\":"+std::to_string(j.installed.added)+",\"skipped\":"+std::to_string(j.installed.skipped)+",\"notes\":"+join(notes)+",\"code\":"+join(code)+",\"dependencies\":"+join(dependencies)+"}}";
+                       ",\"installed\":{\"added\":"+std::to_string(j.installed.added)+",\"skipped\":"+std::to_string(j.installed.skipped)+",\"notes\":"+join(notes)+",\"code\":"+join(code)+",\"dependencies\":"+join(dependencies)+modelsForJson(j.installed.modelsFor)+"}}";
             }
             // Signing keys: names, IDs and public keys, never the private key.
             if(method=="keys.list" || method=="keys.make") {

@@ -3015,6 +3015,7 @@ Control::Archive Session::archiveContents(const std::string& file) {
         std::string kind="package";
         for(const auto& part:p.parts)if(part.kind=="library" && part.id==p.id && !part.items.empty() && part.items[0].id==p.id)kind=part.items[0].kind;
         Archive out{p.id,p.name,kind,{},{},judge("archive",p.signature.key.empty()?std::vector<signing::Signature>{}:std::vector<signing::Signature>{p.signature}),p.license,p.sourceUrl,p.sourceRevision,4,p.release,{}};
+        if(p.modelsFor)out.modelsFor=describeModelsFor(p.modelsFor->id,p.modelsFor->version);
         for(const auto& part:p.parts){
             const bool here=part.root!="-";
             out.parts.push_back({part.kind,part.optional?"optional":"required",part.id,part.version,part.name,part.platform,uint32_t(part.items.size()),0,part.installed,here});
@@ -3113,8 +3114,13 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
         // only once it installs: a check, a refusal or a failure forgets them again.
         struct Declared{std::vector<std::string> ids;bool keep=false;~Declared(){if(!keep)for(const auto& id:ids)removeItemType(id);}} declared;
         for(const auto& t:p.types)if(!itemType(t.id)){addItemType(t);declared.ids.push_back(t.id);}
-        auto typeFor=[&](const std::string& kind){for(const auto& t:p.types)if(t.kind()==kind)return t;return typeOf(kind);};
-        auto manifest=[&](const Package::Item& i){return into/i.path/typeFor(i.kind).document;};
+        auto typeFor=[&](const std::string& kind) -> std::optional<ItemType> {for(const auto& t:p.types)if(t.kind()==kind)return t;return itemType(kind);};
+        auto manifest=[&](const Package::Item& i) -> fs::path {
+            if(const auto t=typeFor(i.kind);t && t->indexed())return into/i.path/t->document;
+            if(!asLibrary)bad("no item type "+i.kind+" in the library");
+            if(const auto doc=dormantDocument(into/i.path,i.id))return *doc;
+            bad("a dormant item has no valid document matching its ID: "+i.path);
+        };
         // A setlist chosen brings the Performances its slots name (readPackage: all in the archive).
         for(size_t n=0;n<items.size();++n)if(items[n].kind=="setlist"){
             const auto bytes=state_files::read(manifest(items[n]),1024*1024);
@@ -3123,7 +3129,11 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
                     if(const auto at=std::find_if(p.items.begin(),p.items.end(),[&](const auto& i){return i.id==id;});at!=p.items.end())items.push_back(*at);
         }
         // Each item is what it says it is.
-        for(const auto& i:items){const auto info=readInfo(manifest(i),typeFor(i.kind).format);if(info.id!=i.id)bad("the item "+i.name+" is not the one its archive lists");}
+        for(const auto& i:items){
+            const auto t=typeFor(i.kind);
+            const auto info=(t && t->indexed())?readInfo(manifest(i),t->format):readDormantInfo(manifest(i));
+            if(info.id!=i.id)bad("the item "+i.name+" is not the one its archive lists");
+        }
         // The plugins they use, and who signed each build that would go into the store (RFC 0006),
         // before anything is installed: code unsigned or by an unknown key only when the user said
         // yes, a revoked key's never. Apps join this when archives carry them (RFC 0022 step 2).
@@ -3299,9 +3309,11 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             }catch(const std::exception&){} // none, or unreadable: nothing it listed is known, so nothing goes
             for(const auto& path:listed){
                 if(std::any_of(p.items.begin(),p.items.end(),[&](const auto& i){return i.path==path;}))continue;
-                // Only an item folder of this library's, as readPackage allowed it: <type folder>/<name> (RFC 0023).
+                // Only an item folder of this library's, as readPackage allowed it: <type folder>/<name> (RFC 0023, RFC 0052 dormant items).
                 const auto gone=root/path;const auto name=gone.filename().string();
-                if(const auto types=itemTypes();std::none_of(types.begin(),types.end(),[&](const ItemType& t){return t.indexed() && gone.parent_path()==root/t.folder;}) || name.empty() || name.front()=='.' || !fs::is_directory(fs::symlink_status(gone)))continue;
+                const auto top=gone.parent_path().filename().string();
+                const bool knownOrDormant=gone.parent_path().parent_path()==root && !top.empty() && top.front()!='.' && top!="Types" && top!="Assets";
+                if(!knownOrDormant || name.empty() || name.front()=='.' || !fs::is_directory(fs::symlink_status(gone)))continue;
                 const auto old=gone.parent_path()/("."+name+".old");
                 fs::remove_all(old);fs::rename(gone,old);aside.push_back({gone,old});
             }
@@ -3919,6 +3931,11 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             out.notes.push_back(q.name+" needs the asset library "+d.id+" "+d.version+" or later, which is not installed"+(assets_.libraryVersion(d.id).empty()?"":" (this device has "+assets_.libraryVersion(d.id)+")"));
     for(const auto& d:p.dependencies)
         if(!packageInstalled(d.id,d.version))out.notes.push_back(p.name+" needs the package "+d.id+" "+d.version+" or later, which is not installed");
+    if(p.modelsFor && (!recordAs || recordAs->empty())){
+        const auto mf=describeModelsFor(p.modelsFor->id,p.modelsFor->version);
+        if(!mf.installed && !mf.warning.empty())out.notes.push_back(mf.warning);
+        out.modelsFor=mf;
+    }
     for(const auto& q:p.plugins)
         if(std::none_of(p.parts.begin(),p.parts.end(),[&](const auto& part){return part.kind=="build" && part.platform==platform() && std::any_of(part.builds.begin(),part.builds.end(),[&](const auto& b){return b.format==q.format && b.id==q.id && b.version==q.version;});}))
             out.notes.push_back(q.name+" "+q.version+" has no build for this device in the package");

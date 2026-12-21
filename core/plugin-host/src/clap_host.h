@@ -144,6 +144,8 @@ const char* rust_clap_error(int* kind);
 /* Life: new does what loading a CLAP plugin in this process did (its library inspected, the plugin with id loaded,
  * its audio layout locked, its first service run); effect_context makes one from a loaded instance; free unloads. */
 oscairn_clap_host* rust_clap_new(const char* path, const char* id, double rate, uint32_t frames, bool offline, uint64_t memory_room);
+oscairn_clap_host* rust_clap_new_with_assets(const char* path, const char* id, double rate, uint32_t frames, bool offline, uint64_t memory_room,
+                                             const oscairn_clap_assets* assets); /* copied; null: none */
 oscairn_clap_host* rust_clap_effect_context(oscairn_clap_host* source);
 void rust_clap_free(oscairn_clap_host* host);
 /* Description: changes only when revision does (a rescan, a restart). */
@@ -169,6 +171,9 @@ void rust_clap_set_memory_room(oscairn_clap_host* host, uint64_t bytes);
 void rust_clap_set_active_outputs(oscairn_clap_host* host, uint64_t ports);
 void rust_clap_set_assets(oscairn_clap_host* host, const oscairn_clap_assets* assets); /* copied; null: none */
 bool rust_clap_asset_dependencies(const oscairn_clap_host* host, void (*each)(void* context, const oscairn_clap_asset* asset), void* context);
+bool rust_clap_has_item_choice(const oscairn_clap_host* host);
+bool rust_clap_set_item(oscairn_clap_host* host, const char* picker, const char* type, const oscairn_item_t* item);
+int rust_clap_get_item(const oscairn_clap_host* host, const char* picker, char id[65], char sha256[65]);
 bool rust_clap_show_window(oscairn_clap_host* host, bool show, const char* title);
 bool rust_clap_presets(oscairn_clap_host* host, void (*each)(void* context, const oscairn_clap_preset* preset), void* context);
 bool rust_clap_load_preset(oscairn_clap_host* host, const oscairn_clap_preset* preset);

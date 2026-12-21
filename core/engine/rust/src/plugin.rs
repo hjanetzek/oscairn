@@ -36,7 +36,7 @@ macro_rules! each {
 impl Plugin {
     /// loadPlugin: a CLAP plugin in a worker where the placement policy says (its worker set, the plugin placed there),
     /// else in this process; an LV2 bundle always here.
-    pub fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<Plugin, Failure> {
+    pub fn load(path: &str, id: &str, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: Option<oscairn_clap_assets>) -> Result<Plugin, Failure> {
         if path.contains('\0') || id.contains('\0') {
             oscairn_clap_host::note_plugin_load();
             return Err(Failure::invalid("Plugin path and ID must not contain NUL bytes"));
@@ -46,14 +46,14 @@ impl Plugin {
             source.pop();
         }
         if source.extension().is_some_and(|e| e == "lv2") {
-            return Instance::load(path, id, rate, frames, offline, memory_room).map(Plugin::Clap);
+            return Instance::load_with_assets(path, id, rate, frames, offline, memory_room, assets).map(Plugin::Clap);
         }
         let policy = placement_policy();
         if !policy.worker.is_empty() && policy.placement(id) == PlacementMode::Worker {
             oscairn_clap_host::note_plugin_load();
-            return load_in_worker(&policy, path, id, rate, frames, offline, memory_room).map(|w| Plugin::Worker(Box::new(w)));
+            return load_in_worker(&policy, path, id, rate, frames, offline, memory_room, assets).map(|w| Plugin::Worker(Box::new(w)));
         }
-        Instance::load(path, id, rate, frames, offline, memory_room).map(Plugin::Clap)
+        Instance::load_with_assets(path, id, rate, frames, offline, memory_room, assets).map(Plugin::Clap)
     }
     pub fn worker(&self) -> Option<&WorkerPlugin> {
         match self {
@@ -203,6 +203,15 @@ impl Plugin {
     }
     pub fn asset_dependencies(&self) -> Result<Vec<(String, String, String, bool)>, Failure> {
         each!(self, h => h.asset_dependencies())
+    }
+    pub fn has_item_choice(&self) -> bool {
+        each!(self, h => h.has_item_choice())
+    }
+    pub fn set_item(&self, picker: &str, type_: &str, item: Option<&oscairn_clap_sys::oscairn_item_t>) -> Result<(), Failure> {
+        each!(self, h => h.set_item(picker, type_, item))
+    }
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        each!(self, h => h.get_item(picker))
     }
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         each!(self, h => h.sound_contexts())

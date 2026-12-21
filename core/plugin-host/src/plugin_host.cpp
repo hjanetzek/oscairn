@@ -187,6 +187,15 @@ namespace oscairn
                 checked(rust_clap_asset_dependencies(host,[](void* to,const oscairn_clap_asset* a){static_cast<std::vector<kick::clap::AssetReference>*>(to)->push_back({a->library,a->path,a->sha256,a->optional});},&r));
                 return r;
             }
+            bool hasItemChoice() const noexcept override { return rust_clap_has_item_choice(host); }
+            void setItem(const std::string& picker, const std::string& type, const oscairn_item_t* item) override {
+                checked(rust_clap_set_item(host, picker.c_str(), type.c_str(), item));
+            }
+            std::optional<std::pair<std::string, std::string>> getItem(const std::string& picker) const override {
+                char id[65]{}, sha256[65]{};
+                if (!checked(rust_clap_get_item(host, picker.c_str(), id, sha256))) return {};
+                return std::pair<std::string, std::string>{id, sha256};
+            }
             void saveSnapshot(const std::string& directory) override {
                 if(soundContextCapacity() && !rust_clap_supports_sound_snapshot(host))throw std::runtime_error("Native engine has no complete sound-context snapshot interface");
                 PluginHost::saveSnapshot(directory);
@@ -605,7 +614,7 @@ namespace oscairn
 
     namespace { std::atomic<uint64_t> instancesLoaded{0}; }
     uint64_t pluginInstancesLoaded() noexcept { return instancesLoaded.load(std::memory_order_relaxed); }
-    std::shared_ptr<PluginHost> loadPlugin(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits lv2Buffers,uint64_t memoryRoom)
+    std::shared_ptr<PluginHost> loadPlugin(const std::string& path,const std::string& id,double rate,uint32_t frames,ProcessingMode mode,Lv2BufferLimits lv2Buffers,uint64_t memoryRoom,kick::clap::AssetResolver* assets)
     {
         (void)lv2Buffers; // LV2-only resource policy.
         instancesLoaded.fetch_add(1,std::memory_order_relaxed);
@@ -624,7 +633,8 @@ namespace oscairn
         const auto& policy=placementPolicy();
         const auto placement=policy.plugins.find(id);
         if(!policy.worker.empty() && (placement==policy.plugins.end()?policy.standard:placement->second)==Placement::Worker)
-            return loadPluginInWorker(policy.worker,path,id,rate,frames,mode,policy.memoryLimit,memoryRoom);
-        return std::make_shared<ClapHost>(checked(rust_clap_new(path.c_str(),id.c_str(),rate,frames,mode==ProcessingMode::Offline,memoryRoom)));
+            return loadPluginInWorker(policy.worker,path,id,rate,frames,mode,policy.memoryLimit,memoryRoom,assets);
+        const auto table=oscairn_clap_assets_of(assets);
+        return std::make_shared<ClapHost>(checked(rust_clap_new_with_assets(path.c_str(),id.c_str(),rate,frames,mode==ProcessingMode::Offline,memoryRoom,assets?&table:nullptr)));
     }
 }

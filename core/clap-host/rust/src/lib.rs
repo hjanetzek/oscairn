@@ -47,7 +47,7 @@ unsafe fn arg<'a>(p: *const c_char) -> &'a str {
 }
 
 /// What loading a CLAP plugin in this process did (clap_host_cpp.cpp's cpp_clap_new): its host, else why not.
-fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, memory_room: u64) -> Result<H, host::Failure> {
+fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: Option<oscairn_clap_assets>) -> Result<H, host::Failure> {
     let scan = discovery::inspect(std::path::Path::new(&path), false, None);
     let wanted = id.to_string_lossy();
     let Some(found) = scan.plugins.into_iter().find(|p| wanted.is_empty() || p.id == wanted) else {
@@ -59,6 +59,7 @@ fn load_plugin(path: String, id: &CStr, rate: f64, frames: u32, offline: bool, m
     let host = Host::create();
     host.memory_room.set(memory_room);
     host.offline.set(offline);
+    host.assets.set(assets);
     if !load(host, &path, &found, rate, frames) {
         let message = format!("Cannot load {}: {}", found.to_string_lossy(), host.message.with(|m| m.clone()));
         // SAFETY: Host::create's, closed, reached by nothing now.
@@ -133,7 +134,12 @@ exports! {
     raw fn rust_clap_new(path: *const c_char, id: *const c_char, rate: f64, frames: u32, offline: bool, memory_room: u64) -> *mut Host {
         // SAFETY: the caller's NUL-terminated strings.
         let (path, id) = unsafe { (CStr::from_ptr(path).to_string_lossy().into_owned(), CStr::from_ptr(id)) };
-        load_plugin(path, id, rate, frames, offline, memory_room).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
+        load_plugin(path, id, rate, frames, offline, memory_room, None).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
+    }
+    raw fn rust_clap_new_with_assets(path: *const c_char, id: *const c_char, rate: f64, frames: u32, offline: bool, memory_room: u64, assets: *const oscairn_clap_assets) -> *mut Host {
+        // SAFETY: the caller's NUL-terminated strings and optional asset table (copied).
+        let (path, id, assets) = unsafe { (CStr::from_ptr(path).to_string_lossy().into_owned(), CStr::from_ptr(id), assets.as_ref().copied()) };
+        load_plugin(path, id, rate, frames, offline, memory_room, assets).map_or_else(|e| fail_with(e, null_mut()), H::ptr)
     }
     raw fn rust_clap_free(host: *mut Host) -> () {
         if host.is_null() {
@@ -359,6 +365,34 @@ exports! {
         for (l, p, s, o) in &all { unsafe { each.unwrap()(context, &oscairn_clap_asset { library: l.as_ptr(), path: p.as_ptr(), sha256: s.as_ptr(), optional: *o }) } }
         true
     }
+    fn rust_clap_has_item_choice(h) -> bool { h.item_choice().is_some() }
+    fn rust_clap_set_item(h, picker: *const c_char, type_: *const c_char, item: *const oscairn_clap_sys::oscairn_item_t) -> bool {
+        // SAFETY: the caller's NUL-terminated strings and optional item.
+        let (picker, type_, item) = unsafe { (arg(picker), arg(type_), item.as_ref()) };
+        more::set_item(&h, picker, type_, item).map_or_else(|e| fail_with(e, false), |()| true)
+    }
+    fn rust_clap_get_item(h, picker: *const c_char, id: *mut c_char, sha256: *mut c_char) -> c_int {
+        if id.is_null() || sha256.is_null() { return fail_with(crate::host::Failure::invalid("Null output buffer"), -1) }
+        // SAFETY: the caller's NUL-terminated picker, and 65-byte writable id and sha256 buffers.
+        let picker = unsafe { arg(picker) };
+        match more::get_item(&h, picker) {
+            Ok(Some((i, s))) => {
+                let copy = |dst: *mut c_char, src: &str| {
+                    let n = src.len().min(64);
+                    // SAFETY: dst is a 65-byte writable buffer checked non-null above.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr().cast::<c_char>(), dst, n);
+                        *dst.add(n) = 0;
+                    }
+                };
+                copy(id, &i);
+                copy(sha256, &s);
+                1
+            }
+            Ok(None) => 0,
+            Err(e) => fail_with(e, -1),
+        }
+    }
     fn rust_clap_sound_contexts(h, each: Option<unsafe extern "C" fn(*mut c_void, *const oscairn_clap_sys::oscairn_sound_context_info_t)>, context: *mut c_void) -> bool {
         // SAFETY: as above.
         for c in more::sound_contexts(&h) { unsafe { each.unwrap()(context, &c) } }
@@ -428,7 +462,7 @@ mod tests {
         names.sort();
         let fnv = names.iter().flat_map(|p| std::fs::read(p).unwrap()).filter(|&b| b != b'\r').fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
         assert_eq!(
-            fnv, 0xc63d_6733_3574_3a74,
+            fnv, 0x44c2_2dd9_5796_21d3,
             "core/clap-ext/include/oscairn-clap changed: re-vendor oscairn-clap-sys (vendor/README.md) and update this hash"
         );
     }

@@ -241,7 +241,7 @@ namespace oscairn
         {
             if(t.worker.empty()) throw std::runtime_error("no plugin worker program was found to open plugins in, apart from the engine");
             if(t.watch && t.watch->cancel) throw std::runtime_error("canceled");
-            Opened out{loadPluginInWorker(t.worker, build.string(), id, t.rate, t.frames, ProcessingMode::Offline, placementPolicy().memoryLimit), t.watch};
+            Opened out{loadPluginInWorker(t.worker, build.string(), id, t.rate, t.frames, ProcessingMode::Offline, placementPolicy().memoryLimit, 0, &assets), t.watch};
             out.pid = out.host->workerPid();
             if(t.watch) { std::lock_guard lock(t.watch->mutex); t.watch->pids.insert(out.pid); if(t.watch->cancel) ::kill(out.pid, SIGKILL); }
             auto& host = out.host;

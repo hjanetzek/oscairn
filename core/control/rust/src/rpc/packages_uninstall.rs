@@ -2,6 +2,7 @@
 //! library.contents, library.uninstall, packages.removePart and packages.uninstall,
 //! matching core/control/src/json_rpc.cpp.
 
+use super::packages_install::models_for_json;
 use super::packages_read::{part_json, parts_json};
 use super::{array, boolean, fields, join, string, Failure, Result};
 use crate::json::{quote, Value};
@@ -49,8 +50,9 @@ pub(super) fn library_contents(session: &Session, p: &Value) -> Result<String> {
     } else {
         format!(r#"{{"url":{},"revision":{}}}"#, quote(&a.source_url), quote(&a.source_revision))
     };
+    let mf = models_for_json(a.models_for.as_ref());
     Ok(format!(
-        r#"{{"id":{},"name":{},"kind":{},"items":{},"code":{},"signer":{},"license":{},"source":{source},"format":{},"release":{},"parts":{}}}"#,
+        r#"{{"id":{},"name":{},"kind":{},"items":{},"code":{},"signer":{},"license":{},"source":{source},"format":{},"release":{},"parts":{}{mf}}}"#,
         quote(&a.id),
         quote(&a.name),
         quote(&a.kind),

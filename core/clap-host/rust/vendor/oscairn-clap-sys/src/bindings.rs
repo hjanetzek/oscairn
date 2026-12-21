@@ -208,6 +208,41 @@ const _: () = {
         [::std::mem::offset_of!(oscairn_plugin_asset_dependencies, optional) - 16usize];
 };
 pub type oscairn_plugin_asset_dependencies_t = oscairn_plugin_asset_dependencies;
+pub const OSCAIRN_EXT_ITEM_CHOICE: &[u8; 28] = b"oscairn.item-choice/draft-1\0";
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct oscairn_plugin_item_choice {
+    pub set_item: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *const clap_plugin_t,
+            picker: *const ::std::os::raw::c_char,
+            type_: *const ::std::os::raw::c_char,
+            item: *const oscairn_item_t,
+            message: *mut ::std::os::raw::c_char,
+            message_capacity: u32,
+        ) -> bool,
+    >,
+    pub get_item: ::std::option::Option<
+        unsafe extern "C" fn(
+            arg1: *const clap_plugin_t,
+            picker: *const ::std::os::raw::c_char,
+            id: *mut ::std::os::raw::c_char,
+            sha256: *mut ::std::os::raw::c_char,
+        ) -> bool,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of oscairn_plugin_item_choice"]
+        [::std::mem::size_of::<oscairn_plugin_item_choice>() - 16usize];
+    ["Alignment of oscairn_plugin_item_choice"]
+        [::std::mem::align_of::<oscairn_plugin_item_choice>() - 8usize];
+    ["Offset of field: oscairn_plugin_item_choice::set_item"]
+        [::std::mem::offset_of!(oscairn_plugin_item_choice, set_item) - 0usize];
+    ["Offset of field: oscairn_plugin_item_choice::get_item"]
+        [::std::mem::offset_of!(oscairn_plugin_item_choice, get_item) - 8usize];
+};
+pub type oscairn_plugin_item_choice_t = oscairn_plugin_item_choice;
 pub const OSCAIRN_EVENT_SPACE_BEAT: &[u8; 13] = b"oscairn.beat\0";
 pub const OSCAIRN_EVENT_BEAT: _bindgen_ty_21 = 0;
 pub type _bindgen_ty_21 = ::std::os::raw::c_uint;
@@ -1440,6 +1475,7 @@ pub mod ids {
     pub const OSCAIRN_EXT_ASSETS_DRAFT_1: &CStr = crate::id(crate::OSCAIRN_EXT_ASSETS_DRAFT_1);
     pub const OSCAIRN_EXT_ASSET_DEPENDENCIES: &CStr = crate::id(crate::OSCAIRN_EXT_ASSET_DEPENDENCIES);
     pub const OSCAIRN_EXT_ASSET_DEPENDENCIES_DRAFT_1: &CStr = crate::id(crate::OSCAIRN_EXT_ASSET_DEPENDENCIES_DRAFT_1);
+    pub const OSCAIRN_EXT_ITEM_CHOICE: &CStr = crate::id(crate::OSCAIRN_EXT_ITEM_CHOICE);
     pub const OSCAIRN_EVENT_SPACE_BEAT: &CStr = crate::id(crate::OSCAIRN_EVENT_SPACE_BEAT);
     pub const OSCAIRN_EXT_EFFECT_CONTEXTS: &CStr = crate::id(crate::OSCAIRN_EXT_EFFECT_CONTEXTS);
     pub const OSCAIRN_EXT_HARDWARE: &CStr = crate::id(crate::OSCAIRN_EXT_HARDWARE);

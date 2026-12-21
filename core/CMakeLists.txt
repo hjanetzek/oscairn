@@ -513,6 +513,11 @@ target_link_libraries(oscairn-audio-fixture PRIVATE oscairn_clap_headers)
 set_target_properties(oscairn-audio-fixture PROPERTIES PREFIX "" SUFFIX ".clap")
 add_executable(oscairn-worker-host-test engine/tests/worker_host.cpp)
 target_link_libraries(oscairn-worker-host-test PRIVATE oscairn_plugin_host)
+add_executable(oscairn-item-choice-test engine/tests/item_choice.cpp)
+target_include_directories(oscairn-item-choice-test PRIVATE clap-host/tests)
+target_link_libraries(oscairn-item-choice-test PRIVATE oscairn_plugin_host)
+add_test(NAME item-choice COMMAND oscairn-item-choice-test $<TARGET_FILE:oscairn-plugin-worker> $<TARGET_FILE:kick-clap-fixture-normal>)
+set_tests_properties(item-choice PROPERTIES TIMEOUT 30)
 # A worker writing huge sizes into the shared block: the engine keeps its own.
 oscairn_rust_worker(oscairn-size-hostile-worker oscairn_size_hostile_worker_main)
 add_test(NAME worker-host COMMAND oscairn-worker-host-test $<TARGET_FILE:oscairn-plugin-worker>

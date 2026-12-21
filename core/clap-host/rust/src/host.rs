@@ -424,6 +424,7 @@ pub struct Host {
     pub honors_volume: Owned<bool>,
     asset_dependencies: Ext<oscairn_plugin_asset_dependencies_t>,
     asset_optional: Owned<bool>,
+    item_choice: Ext<oscairn_plugin_item_choice_t>,
     pub assets: Owned<Option<crate::bindings::oscairn_clap_assets>>,
     items: Owned<Vec<oscairn_item_t>>, // oscairn.assets draft 5's snapshot, this instance's own (RFC 0052)
     window: Owned<*mut crate::window::Window>,
@@ -1380,6 +1381,7 @@ pub fn close(s: H) {
     s.state.set(null());
     s.sounds.set(null());
     s.asset_dependencies.set(null());
+    s.item_choice.set(null());
     s.plugin_latency.set(null());
     s.timer_support.set(null());
     s.fd_support.set(null());
@@ -1561,6 +1563,12 @@ pub fn initialize(s: H, rate: f64, frames: u32) -> R<()> {
     }
     // draft 2 without optional: every asset required (Host.cpp reads the table only when asset_optional is set)
     s.asset_optional.set(s.asset_optional.get() && dependencies.is_some_and(|x| x.optional.is_some()));
+    s.item_choice.set(ext(&s, ids::OSCAIRN_EXT_ITEM_CHOICE));
+    if let Some(x) = s.item_choice.get() {
+        if x.set_item.is_none() || x.get_item.is_none() {
+            return Err("Incomplete item-choice interface".into());
+        }
+    }
     s.plugin_latency.set(ext(&s, CLAP_EXT_LATENCY));
     s.timer_support.set(ext(&s, CLAP_EXT_TIMER_SUPPORT));
     s.fd_support.set(ext(&s, CLAP_EXT_POSIX_FD_SUPPORT));
@@ -3161,6 +3169,9 @@ impl Host {
     }
     pub fn asset_optional(&self) -> bool {
         self.asset_optional.get()
+    }
+    pub fn item_choice(&self) -> Option<&oscairn_plugin_item_choice_t> {
+        self.item_choice.get()
     }
     pub fn timing(&self) -> (f64, u32) {
         (self.sample_rate.get(), self.max_frames.get())

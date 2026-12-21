@@ -271,3 +271,92 @@ pub fn read_info(document: &[u8], format: &str, need_id: bool, types: &[ItemType
     }
     Ok(out)
 }
+
+/// RFC 0052: reads a dormant item document's info block without requiring a registered `ItemType`.
+pub fn read_dormant_info_file(file: &Path) -> Result<Info, String> {
+    let document = read_bounded(file, MAX_FILE)?;
+    if document.len() as u64 > MAX_FILE {
+        return Err("the document is too large".to_owned());
+    }
+    let doc = if json::preflight(&document, 32).is_none() { json::parse(&document) } else { None };
+    let Some(d @ Value::Object(_)) = doc else { return Err("not a JSON object".to_owned()) };
+    let format = str(d.member("format"))?;
+    if format.is_empty() || format.len() > 128 {
+        return Err("missing format".to_owned());
+    }
+    let document_version = match d.member("version") {
+        Some(Value::Number(n)) => {
+            let v = n.parse::<u32>().map_err(|_| "unsupported version".to_owned())?;
+            if v == 0 {
+                return Err("unsupported version".to_owned());
+            }
+            v
+        }
+        _ => return Err("unsupported version".to_owned()),
+    };
+    let info = match d.member("info") {
+        Some(i @ Value::Object(_)) => i,
+        _ => return Err("no info block".to_owned()),
+    };
+    let mut out = Info {
+        id: str(info.member("id"))?,
+        name: str(info.member("name"))?,
+        description: str(info.member("description"))?,
+        tags: strings(info.member("tags"))?,
+        color: str(info.member("color"))?,
+        revision: str(info.member("revision"))?,
+        parent: str(info.member("parent"))?,
+        hash: str(info.member("hash"))?,
+        version: document_version,
+        origin: Origin::default(),
+    };
+    let o = info.member("origin");
+    if o != Some(&Value::Null) {
+        out.origin = Origin {
+            library: str(o.and_then(|o| o.member("library")))?,
+            item: str(o.and_then(|o| o.member("item")))?,
+            hash: str(o.and_then(|o| o.member("hash")))?,
+        };
+    }
+    if out.id.is_empty()
+        || out.id.len() > 64
+        || !valid_color(&out.color)
+        || out.name.len() > 256
+        || out.description.len() > 4096
+        || out.tags.len() > MAX_TAGS
+        || out.tags.iter().any(|t| t.is_empty() || t.len() > MAX_TAG)
+    {
+        return Err("invalid info".to_owned());
+    }
+    Ok(out)
+}
+
+/// RFC 0052: finds the direct `.json` document in a dormant item's folder whose `info.id` matches
+/// `expected_id` (when non-empty).
+pub fn dormant_document(folder: &Path, expected_id: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(folder).ok()?;
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_file() {
+                return None;
+            }
+            let path = e.path();
+            let name = path.file_name()?.to_string_lossy();
+            if name.is_empty() || name.starts_with('.') || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                return None;
+            }
+            Some(path)
+        })
+        .collect();
+    candidates.sort();
+    for file in candidates {
+        if let Ok(info) = read_dormant_info_file(&file) {
+            if expected_id.is_empty() || info.id == expected_id {
+                return Some(file);
+            }
+        }
+    }
+    None
+}

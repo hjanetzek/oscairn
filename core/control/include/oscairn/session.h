@@ -1121,6 +1121,9 @@ namespace oscairn
         void markWithdrawn(std::vector<InstalledPackage>& packages); // each one's withdrawal, by the revocation lists last read (packages.cpp)
         std::string revokedFile(const Package& package); // an archive from a file against those lists of the repositories on: the refusal, or empty (packages.cpp)
         std::string revokedFile(const Package4& package);
+        // RFC 0052: describes a model package's soft `modelsFor` relation: whether the target package
+        // is installed, and when not, a short warning and a trusted repository link if one has it.
+        ModelsFor describeModelsFor(const std::string& id, const std::string& version, const std::string& repoAddress = {}, const std::string& repoName = {}, bool repoHasIt = false);
         // Publisher keys trusted without being in trust.json, as the shipped root keys are
         // (trust.cpp): the official publisher's, unless the profile hides the official repository.
         // withBuiltIn: these after trust.json's `keys`, but for a key trust.json has an entry for.

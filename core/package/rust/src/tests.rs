@@ -130,6 +130,7 @@ fn valid(t: &Path, big: bool, signed: bool) -> PathBuf {
         source_url: "https://example.com/test".into(),
         source_revision: "v1.2.0".into(),
         dependencies: Vec::new(),
+        models_for: None,
         plugins: vec![Plugin {
             format: "clap".into(),
             id: "org.example.test".into(),
@@ -1093,6 +1094,7 @@ fn app_package_as(t: &Path, id: &str, says: (&str, &str)) -> PathBuf {
         source_url: String::new(),
         source_revision: String::new(),
         dependencies: Vec::new(),
+        models_for: None,
         plugins: Vec::new(),
         parts,
     };
@@ -1263,4 +1265,80 @@ fn every_app_part_rule_refuses() {
     copy_tree(&base, &f);
     fs::remove_file(blob_path(&f, original["parts"][0]["listing"]["sha256"].as_str().unwrap())).unwrap();
     refused(&f, &t.0, &sel, "it has no macos-arm64 part of the app com.example.stepper");
+}
+
+/// RFC 0052 (#785): `modelsFor` is a soft relation (a well-formed package ID with an optional least version),
+/// library-only model packages with unknown item kinds parse cleanly, and malformed `modelsFor` or oversized
+/// item lists are refused.
+#[test]
+fn models_for_manifest_rules_and_item_limits() {
+    use crate::manifest::ModelsFor;
+    let t = Temp::new();
+    let src = t.0.join("src");
+    put(&src, "Voicings/B3/voicing.json", br#"{"format":"org.oscairn.organ.voicing","version":1,"info":{"id":"b3-1958","name":"1958 B3","description":"","tags":[],"color":"","revision":"r1","parent":"","hash":"","origin":null}}"#);
+    let mut lib = part(Kind::Library);
+    (lib.id, lib.version, lib.name) = ("org.oscairn.organ.hammond".into(), "1.0.0".into(), "Hammond Models".into());
+    lib.items.push(item("org.oscairn.organ.voicing", "b3-1958", "Voicings/B3"));
+    let m = Manifest {
+        id: "org.oscairn.organ.hammond".into(),
+        name: "Hammond Models".into(),
+        release: "1.0.0".into(),
+        license: "CC0-1.0".into(),
+        source_url: String::new(),
+        source_revision: String::new(),
+        dependencies: Vec::new(),
+        models_for: Some(ModelsFor { id: "org.oscairn.organ".into(), version: "1.2.0".into() }),
+        plugins: Vec::new(),
+        parts: vec![lib],
+    };
+    let out = t.0.join("hammond.olib");
+    let raw = write(&out, &m, &[src], None).unwrap();
+    let parsed = Manifest::parse(&raw).unwrap();
+    assert_eq!(parsed.models_for, Some(ModelsFor { id: "org.oscairn.organ".into(), version: "1.2.0".into() }));
+    assert!(parsed.dependencies.is_empty());
+    assert!(parsed.plugins.is_empty());
+
+    // Read whole container back: stages the unknown-type item folder cleanly.
+    let c = Container::open(&out).unwrap();
+    let pkg = read(&c, &t.0.join("stage"), &Selection::default()).unwrap();
+    assert_eq!(pkg.manifest.models_for, Some(ModelsFor { id: "org.oscairn.organ".into(), version: "1.2.0".into() }));
+
+    // String shorthand, object without version, and null are all accepted.
+    let base: Value = serde_json::from_slice(&raw).unwrap();
+    for (val, expected) in [
+        (json!("org.oscairn.organ"), Some(ModelsFor { id: "org.oscairn.organ".into(), version: String::new() })),
+        (json!({"id": "org.oscairn.organ"}), Some(ModelsFor { id: "org.oscairn.organ".into(), version: String::new() })),
+        (json!({"id": "org.oscairn.organ", "version": "2.0.0"}), Some(ModelsFor { id: "org.oscairn.organ".into(), version: "2.0.0".into() })),
+        (Value::Null, None),
+    ] {
+        let mut edited = base.clone();
+        edited["modelsFor"] = val;
+        let got = Manifest::parse(edited.to_string().as_bytes()).unwrap();
+        assert_eq!(got.models_for, expected);
+    }
+
+    // Hostile / invalid modelsFor values are refused.
+    for (bad, needle) in [
+        (json!(""), "modelsFor package ID is wrong"),
+        (json!("../evil"), "modelsFor package ID is wrong"),
+        (json!("org.oscairn.organ.hammond"), "or the package itself"),
+        (json!({"id": "org.oscairn.organ", "version": ""}), "modelsFor version is wrong"),
+        (json!({"id": "org.oscairn.organ", "version": "../1.0"}), "modelsFor version is wrong"),
+        (json!({"id": "org.oscairn.organ", "extra": 1}), "field the format does not have"),
+        (json!(42), "modelsFor is not a package ID"),
+        (json!(["org.oscairn.organ"]), "modelsFor is not a package ID"),
+    ] {
+        let mut edited = base.clone();
+        edited["modelsFor"] = bad;
+        let err = Manifest::parse(edited.to_string().as_bytes()).unwrap_err().to_string();
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+    }
+
+    // Exceeding MAX_ITEMS_PER_PART is refused.
+    let mut too_many = base.clone();
+    let count = crate::manifest::MAX_ITEMS_PER_PART + 1;
+    let items: Vec<Value> = (0..count).map(|i| json!({"kind": "org.oscairn.organ.voicing", "id": format!("i{i}"), "name": "X", "path": format!("Voicings/X{i}"), "signatures": []})).collect();
+    too_many["parts"][0]["items"] = Value::Array(items);
+    let err = Manifest::parse(too_many.to_string().as_bytes()).unwrap_err().to_string();
+    assert!(err.contains("more than 65,536 items"), "unexpected error: {err}");
 }
