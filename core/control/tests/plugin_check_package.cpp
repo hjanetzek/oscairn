@@ -29,7 +29,11 @@ namespace
     }
     int run(const std::string& command, std::string& output, const fs::path& log)
     {
-        const int status = std::system((command + " > \"" + log.string() + "\" 2>&1").c_str());
+        std::string full = command + " > \"" + log.string() + "\" 2>&1";
+#ifdef _WIN32
+        full = "\"" + full + "\""; // cmd.exe strips outer quotes when the command starts and ends with quotes
+#endif
+        const int status = std::system(full.c_str());
         std::ifstream in(log);
         std::ostringstream text;
         text << in.rdbuf();
