@@ -65,7 +65,7 @@ pub(super) fn import(session: &mut Session, p: &Value) -> Result<String> {
     let r = session.import_performance(dir, &chosen, &scenes).map_err(|e| Failure::new(-32005, e))?;
     let parts: Vec<String> = r.parts.iter().map(u32::to_string).collect();
     let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
-    Ok(format!(r#"{{"parts":{},"notes":{}}}"#, join(&parts), join(&notes)))
+    Ok(format!(r#"{{"parts":{},"notes":{},"missingItems":{}}}"#, join(&parts), join(&notes), super::packages_install::item_refs_json(&r.missing_items)))
 }
 
 pub(super) fn reopen(session: &mut Session, p: &Value) -> Result<String> {

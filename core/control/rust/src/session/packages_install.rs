@@ -13,6 +13,7 @@ use super::packages_read::{
     InstalledPackage, PackagePartInfo, PluginKey, Recorded, RECORDED_MUTEX,
 };
 use super::packages_uninstall::{format_package4_error, looks_like_zip, open_package4, refuse, OpenedPackage4, Signer};
+use super::performance::{missing_items_of, saved_item_dependencies, ItemDependency};
 use super::Session;
 use crate::files::info::{self, Origin};
 use crate::files::item_types::{self, ItemType};
@@ -95,6 +96,9 @@ pub struct Installed {
     pub notes: Vec<String>,
     pub code: Vec<Signer>,
     pub dependencies: Vec<(String, String)>,
+    /// RFC 0052's missingItems: each model item the installed Performances and Sounds name that neither the
+    /// archive nor the device has with that hash, sorted.
+    pub missing_items: Vec<ItemDependency>,
     pub models_for: Option<ModelsFor>,
 }
 
@@ -1316,6 +1320,7 @@ fn add_installed(out: &mut Installed, i: Installed) {
     out.other_build = out.other_build || i.other_build;
     out.notes.extend(i.notes);
     out.code.extend(i.code);
+    out.missing_items.extend(i.missing_items);
 }
 
 fn package_installed(id: &str, min_version: &str) -> Result<bool, String> {
@@ -2090,6 +2095,13 @@ impl Session {
                 items.push(i);
             }
         }
+        // The model items they name, for install_archive's missing_items once everything is in (RFC 0052).
+        for i in items.iter().filter(|i| i.kind == "performance" || i.kind == "sound") {
+            let Some(t) = item_types::item_type(&all_types, &i.kind) else { continue };
+            let bytes = read_bounded(&unit.root.join(&i.path).join(&t.document), 4 * 1024 * 1024)?;
+            let doc = json::parse(&bytes).ok_or_else(|| bad(format!("invalid JSON in {}", i.path)))?;
+            out.missing_items.extend(saved_item_dependencies(&doc)?);
+        }
         if as_library {
             let root = lib.libraries().join(&part.id);
             let fresh_root = !root.exists();
@@ -2696,11 +2708,20 @@ impl Session {
                 let as_library = as_library_own || part.id != p.manifest.id;
                 let root = libraries_dir.join(&part.id);
                 if as_library && !root.exists() {
-                    undo_paths.push(root);
+                    undo_paths.push(root.clone());
                 } else if as_library {
                     backup_folder(&root, &aside, &mut kept)?;
                 }
                 add_installed(&mut out, self.install_library_unit(p, part, u, as_library, &items)?);
+                // A locked library keeps its package's license texts, which an export of its items carries (RFC 0052).
+                if as_library {
+                    for (q, state) in p.manifest.parts.iter().zip(&p.parts) {
+                        if let (Kind::Licenses, PartState::Read { root: texts, .. }) = (q.kind, state) {
+                            let _ = fs::remove_dir_all(root.join("Licenses"));
+                            copy_recursive(texts, &root.join("Licenses"))?;
+                        }
+                    }
+                }
                 if as_library && recorded_listing(&records, "library", &part.id, &part.version).is_empty() {
                     owner_kept("library", &part.id, &part.version, &signer, &libraries_dir)?;
                 }
@@ -2884,7 +2905,10 @@ impl Session {
                 self.install_staged_parts(&pkg, &staged, as_library, chosen, &picked, accept_unsigned, false, false, Some(""), &consent)
             })();
             let _ = fs::remove_dir_all(&into);
-            return result;
+            let mut out = result?;
+            let lib = open_library()?;
+            out.missing_items = missing_items_of(std::mem::take(&mut out.missing_items), &lib.types, lib.all_items());
+            return Ok(out);
         }
         // shortcut: legacy format 3 archive install (package.cpp's readPackage) is not ported to Rust yet.
         let is_dir = fs::metadata(path).is_ok_and(|m| m.is_dir());

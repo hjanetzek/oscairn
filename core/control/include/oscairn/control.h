@@ -561,7 +561,10 @@ namespace oscairn
         // signer of each build installed or refused. otherBuild: a different build of one of its
         // plugins was here already and kept (said in notes; not sent on its own). dependencies: a
         // repository install's packages it installed first because the package needs them, each ID and version.
-        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
+        // missingItems (RFC 0052): each model item the installed Performances and Sounds name that
+        // neither the archive nor the device has with that hash, {type, id, sha256}, sorted.
+        struct ItemRef { std::string type, id, sha256; };
+        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::vector<ItemRef> missingItems = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
         // A format 4 package (RFC 0050) installs every required part (this device's builds), and
         // the optional parts named in `optional` (their IDs), every one the archive holds when it
         // is not given; its library parts go in as locked libraries unless !asLibrary. Its asset
@@ -828,7 +831,7 @@ namespace oscairn
         virtual PerformanceContents performanceContents(const std::string& directory) = 0;
         // parts, scenes: IDs in that file; both empty for all of it. Returns the new parts' IDs,
         // and notes on what changed on the way (renamed scenes and controls, missing ports).
-        struct Imported { std::vector<uint32_t> parts; std::vector<std::string> notes; };
+        struct Imported { std::vector<uint32_t> parts; std::vector<std::string> notes; std::vector<ItemRef> missingItems = {}; }; // missingItems as Installed's
         virtual Imported importPerformance(const std::string& directory, const std::vector<uint32_t>& parts = {}, const std::vector<uint32_t>& scenes = {}) = 0;
         // Per-node export saves the selected channel-0 instance of a hosted pool.
         virtual bool supportsState(NodeId node) const = 0;

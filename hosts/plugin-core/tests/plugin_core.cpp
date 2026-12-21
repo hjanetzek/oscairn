@@ -234,7 +234,7 @@ int main(int argc, char** argv)
         // A Performance that does not open (here: a format version this build does not read) leaves the one
         // before it playing, and the state is given back as it came.
         auto broken = saved;
-        const std::string from = "\"version\":13", to = "\"version\":99";
+        const std::string from = "\"version\":14", to = "\"version\":99";
         const auto at = std::search(broken.begin(), broken.end(), from.begin(), from.end());
         check(at != broken.end(), "the state holds the Performance's document");
         if(at != broken.end()) std::copy(to.begin(), to.end(), at);
