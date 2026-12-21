@@ -21,11 +21,13 @@ pub(crate) fn removal_warnings(lib: &Library, assets: &Path, removed: &[LibraryI
             let Ok(bytes) = info::read_bounded(&document, info::MAX_FILE) else { continue };
             let Some(doc) = json::parse(&bytes) else { continue };
             let Some(info_doc) = doc.member("info") else { continue };
-            let mut item = LibraryItem::default();
-            item.kind = kind.to_owned();
-            item.path = folder.to_string_lossy().into_owned();
-            item.id = match info_doc.member("id") { Some(Value::String(s)) => s.clone(), _ => String::new() };
-            item.name = match info_doc.member("name") { Some(Value::String(s)) => s.clone(), _ => String::new() };
+            let item = LibraryItem {
+                kind: kind.to_owned(),
+                path: folder.to_string_lossy().into_owned(),
+                id: match info_doc.member("id") { Some(Value::String(s)) => s.clone(), _ => String::new() },
+                name: match info_doc.member("name") { Some(Value::String(s)) => s.clone(), _ => String::new() },
+                ..Default::default()
+            };
             saved.push(item);
         }
     }
@@ -52,7 +54,7 @@ pub(crate) fn removal_warnings(lib: &Library, assets: &Path, removed: &[LibraryI
     for item in &saved {
         visit(item);
     }
-    drop(visit);
+    // The closure's borrow ends after the loop; sort the completed warnings.
     out.sort_by(|a, b| (&a.kind, &a.id, &a.name).cmp(&(&b.kind, &b.id, &b.name)));
     out
 }
@@ -371,7 +373,7 @@ impl Session {
         if item.in_place {
             return Err(bad("an item indexed in place is a file of your own: the library never removes it; take its folder out of the library instead"));
         }
-        let warnings = removal_warnings(&lib, &crate::files::data_home()?.join("assets"), std::slice::from_ref(&item));
+        let warnings = removal_warnings(lib, &crate::files::data_home()?.join("assets"), std::slice::from_ref(&item));
         std::fs::remove_dir_all(&item.path).map_err(|e| e.to_string())?;
         lib.rescan();
         lib.forget_orphans();
