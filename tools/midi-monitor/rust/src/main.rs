@@ -41,20 +41,34 @@ fn wait_timed(seconds: u64) {
     thread::sleep(Duration::from_secs(seconds));
 }
 
+#[cfg(unix)]
+fn wait_for_enter_fd(fd: libc::c_int) {
+    let mut byte = [0_u8; 1];
+    loop {
+        // SAFETY: `byte` is a valid writable buffer of `byte.len()` bytes.
+        // A direct read returns EINTR to the SIGINT handler instead of the
+        // retrying loop in std's Stdin::read_line (C++ getline returns here).
+        let result = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), byte.len()) };
+        if result != 1 || byte[0] == b'\n' {
+            return;
+        }
+    }
+}
+
 fn wait_for_enter() {
-    let mut ignored = String::new();
-    let _ = io::stdin().read_line(&mut ignored);
+    #[cfg(unix)]
+    wait_for_enter_fd(libc::STDIN_FILENO);
+    #[cfg(windows)]
+    {
+        let mut ignored = String::new();
+        let _ = io::stdin().read_line(&mut ignored);
+    }
 }
 
 fn run(mode: Mode) -> Result<(), String> {
-    let mut midi = match MidiInput::new("oscairn-midi-monitor") {
-        Ok(midi) => midi,
-        Err(_) if mode == Mode::List => {
-            print_inputs(&[]);
-            return Ok(());
-        }
-        Err(error) => return Err(error.to_string()),
-    };
+    // Initialization failure is a real fault in List mode too: return it so
+    // main prints the error on stderr and exits 1 instead of showing (none).
+    let mut midi = MidiInput::new("oscairn-midi-monitor").map_err(|error| error.to_string())?;
     midi.ignore(Ignore::None);
     let ports = input_ports(&midi);
     print_inputs(&ports);
@@ -107,7 +121,8 @@ fn run(mode: Mode) -> Result<(), String> {
         wait_for_enter();
     }
     drop(connections);
-    println!("\n{}", monitor.table());
+    print!("\n{}", monitor.table());
+    let _ = io::stdout().flush();
     Ok(())
 }
 
@@ -143,5 +158,56 @@ fn main() -> ExitCode {
             eprintln!("oscairn-midi-monitor: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::wait_for_enter_fd;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn sigint_interrupts_the_enter_wait() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` points to two writable file descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        super::signal::install();
+        let (id_tx, id_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            // SAFETY: pthread_self returns the calling thread's identifier.
+            let id = unsafe { libc::pthread_self() };
+            id_tx.send(id).unwrap();
+            wait_for_enter_fd(read_fd);
+            done_tx.send(()).unwrap();
+        });
+        let id = id_rx.recv().unwrap();
+        let mut interrupted = false;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(20));
+            // SAFETY: `id` is the reader thread; SIGINT has the installed handler.
+            assert_eq!(unsafe { libc::pthread_kill(id, libc::SIGINT) }, 0);
+            if done_rx.recv_timeout(Duration::from_millis(20)).is_ok() {
+                interrupted = true;
+                break;
+            }
+        }
+        if !interrupted {
+            // Release a broken retrying wait so this test can fail and join.
+            let byte = [b'\n'];
+            // SAFETY: `byte` is a valid one-byte buffer and write_fd is open.
+            assert_eq!(unsafe { libc::write(write_fd, byte.as_ptr().cast(), 1) }, 1);
+            let _ = done_rx.recv_timeout(Duration::from_secs(1));
+        }
+        reader.join().unwrap();
+        // SAFETY: both descriptors were created above and are closed once.
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        assert!(interrupted, "SIGINT did not wake the Enter wait");
     }
 }

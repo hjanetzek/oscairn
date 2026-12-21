@@ -127,34 +127,33 @@ impl Summary {
 
 /// Runs the C++ monitor's `--self-test` checks without opening a MIDI device.
 pub fn self_test() -> Result<(), String> {
-    let cc = describe("SMK37 Elite", &[0xB0, 74, 65]).ok_or_else(|| "a CC's line".to_string())?;
-    if line(&cc) != "SMK37 Elite                  ch 1  cc            74   65" {
-        return Err("a CC's line".into());
-    }
-    let bend = describe("SMK37 Elite", &[0xE0, ((8192 + 100) & 0x7F) as u8, ((8192 + 100) >> 7) as u8]).ok_or_else(|| "pitch bend".to_string())?;
-    if bend.event_type != "pitch-bend" || bend.value != 100 || bend.number != -1 {
-        return Err("pitch bend, centered on 0".into());
-    }
-    let pad = describe("SMK37 Elite", &[0x99, 36, 100]).ok_or_else(|| "a pad's note".to_string())?;
-    if pad.event_type != "note-on" || pad.channel != 10 || pad.number != 36 || pad.value != 100 {
-        return Err("a pad's note".into());
-    }
-    if describe("SMK37 Elite", &[0xF8]).is_some() {
-        return Err("clock is left out".into());
-    }
-    let off = describe("SMK37 Elite", &[0x90, 36, 0]).ok_or_else(|| "a note release".to_string())?;
-    if off.event_type != "note-off" {
-        return Err("a note on with no velocity is a note off".into());
-    }
+    let mut failures = Vec::new();
+    let mut check = |ok: bool, what: &str| {
+        if !ok {
+            failures.push(what.to_string());
+        }
+    };
+    let cc = describe("SMK37 Elite", &[0xB0, 74, 65]);
+    check(cc.as_ref().is_some_and(|event| line(event) == "SMK37 Elite                  ch 1  cc            74   65"), "a CC's line");
+    let bend = describe("SMK37 Elite", &[0xE0, ((8192 + 100) & 0x7F) as u8, ((8192 + 100) >> 7) as u8]);
+    check(bend.as_ref().is_some_and(|event| event.event_type == "pitch-bend" && event.value == 100 && event.number == -1), "pitch bend, centered on 0");
+    let pad = describe("SMK37 Elite", &[0x99, 36, 100]);
+    check(pad.as_ref().is_some_and(|event| event.event_type == "note-on" && event.channel == 10 && event.number == 36 && event.value == 100), "a pad's note");
+    check(describe("SMK37 Elite", &[0xF8]).is_none(), "clock is left out");
+    let off = describe("SMK37 Elite", &[0x90, 36, 0]);
+    check(off.as_ref().is_some_and(|event| event.event_type == "note-off"), "a note on with no velocity is a note off");
     let mut summary = Summary::default();
     for value in [1, 1, 65, 69] {
-        let event = describe("SMK37 Elite", &[0xB0, 19, value]).ok_or_else(|| "a control".to_string())?;
-        summary.add(&event);
+        summary.add(&Event::new("SMK37 Elite", 1, "cc", 19, value));
     }
-    if !summary.table().contains("SMK37 Elite                  1  cc            19   4      1    69   1 65 69") {
-        return Err("a control's row: count, low, high, values".into());
+    check(summary.table().contains("SMK37 Elite                  1  cc            19   4      1    69   1 65 69"), "a control's row: count, low, high, values");
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        // main prefixes the first item; the joined string supplies the rest,
+        // matching the C++ self-test's one `FAIL:` line per failed check.
+        Err(failures.join("\nFAIL: "))
     }
-    Ok(())
 }
 
 #[cfg(test)]
