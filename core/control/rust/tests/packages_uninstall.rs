@@ -507,7 +507,7 @@ fn library_delete_warns_for_saved_model_users() -> Result<(), String> {
     assert!(!hash.is_empty(), "the real managed item hash is listed");
     write_file(
         &home.path.join("Performances/Saved.oscairn/performance.json"),
-        saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, item_id, &hash).as_bytes(),
+        saved_model_document("oscairn.performance", 14, "aaaaaaaaaaaaaaaa", "Saved Performance", kind, "other-id", &hash).as_bytes(), // step 2: same hash, another ID
     )?;
     write_file(
         &home.path.join("Sounds/Saved.osound/sound.json"),

@@ -500,16 +500,16 @@ int main()
                 if(models.size() == 1)
                 {
                     const auto hash = models[0].hash;
-                    auto saved = [&](const fs::path& folder, const std::string& file, const std::string& format, const std::string& version, const std::string& id, const std::string& name) {
+                    auto saved = [&](const fs::path& folder, const std::string& file, const std::string& format, const std::string& version, const std::string& id, const std::string& name, const std::string& dependency) {
                         write(folder / file,
                               "{\"format\":\"" + format + "\",\"version\":" + version +
                               ",\"info\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"\",\"origin\":null},"
-                              "\"dependencies\":{\"items\":[{\"type\":\"org.oscairn.organ.voicing\",\"id\":\"b3-1958\",\"sha256\":\"" + hash + "\"}]},"
-                              "\"nodes\":[{\"key\":\"node-1\",\"name\":\"organ\",\"plugin\":{\"format\":\"clap\",\"id\":\"org.test.organ\",\"version\":\"1.0.0\",\"pathHint\":\"\"},\"inputs\":[],\"outputs\":[],\"noteInputs\":1,\"noteOutputs\":0,\"sound\":null,\"assets\":[{\"library\":\"\",\"path\":\"org.oscairn.organ.voicing:b3-1958\",\"sha256\":\"" + hash + "\",\"optional\":true}]}],"
+                              "\"dependencies\":{\"items\":[{\"type\":\"org.oscairn.organ.voicing\",\"id\":\"" + dependency + "\",\"sha256\":\"" + hash + "\"}]},"
+                              "\"nodes\":[{\"key\":\"node-1\",\"name\":\"organ\",\"plugin\":{\"format\":\"clap\",\"id\":\"org.test.organ\",\"version\":\"1.0.0\",\"pathHint\":\"\"},\"inputs\":[],\"outputs\":[],\"noteInputs\":1,\"noteOutputs\":0,\"sound\":null,\"assets\":[{\"library\":\"\",\"path\":\"org.oscairn.organ.voicing:" + dependency + "\",\"sha256\":\"" + hash + "\",\"optional\":true}]}],"
                               "\"parts\":[],\"lock\":{\"plugins\":[]}}");
                     };
-                    saved(h / "Performances/Saved.oscairn", "performance.json", "oscairn.performance", "14", "aaaaaaaaaaaaaaaa", "Saved Performance");
-                    saved(h / "Sounds/Saved.osound", "sound.json", "oscairn.sound", "9", "bbbbbbbbbbbbbbbb", "Saved Sound");
+                    saved(h / "Performances/Saved.oscairn", "performance.json", "oscairn.performance", "14", "aaaaaaaaaaaaaaaa", "Saved Performance", "other-id"); // step 2: same hash, another ID
+                    saved(h / "Sounds/Saved.osound", "sound.json", "oscairn.sound", "9", "bbbbbbbbbbbbbbbb", "Saved Sound", "b3-1958"); // step 1: exact ID and hash
                     s.libraryRescan();
                     const auto warnings = s.deleteLibraryItem(models[0].id);
                     check(warnings.size() == 2 &&
