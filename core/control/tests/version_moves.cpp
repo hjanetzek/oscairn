@@ -18,6 +18,7 @@
 #include "oscairn/package.h"
 #include "oscairn/assets.h"
 #include "../../plugin-host/src/StateFiles.h"
+#include "library_package4.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -45,6 +46,11 @@ namespace
     std::string shell(const fs::path& p) { return "'" + p.string() + "'"; }
     int run(const std::string& command) { return std::system((command + " >/dev/null 2>&1").c_str()); }
     std::string slurp(const fs::path& f) { std::ifstream in(f, std::ios::binary); std::ostringstream out; out << in.rdbuf(); return out.str(); }
+    void writeFile(const fs::path& file, const std::string& text)
+    {
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+    }
     // Every file in a folder by its path, with its bytes.
     std::map<std::string, std::string> tree(const fs::path& folder)
     {
@@ -69,15 +75,15 @@ namespace
         // A claim counts only under a key the trust store trusts for plugins, as the publisher's would be.
         if(claim) for(const auto& p : s.installedPlugins()) if(p.version == version && !p.claimKey.empty()) s.setTrustedKey({"", p.claimKey, "Author", {"plugins"}});
     }
-    fs::path stored(const std::string& version) { return fs::path(std::getenv("OSCAIRN_DATA_HOME")) / "Plugins" / "clap" / (id + "@" + version) / platform() / "Synth.clap"; }
+    fs::path stored(const std::string& version, const std::string& pluginId = id) { return fs::path(std::getenv("OSCAIRN_DATA_HOME")) / "Plugins" / "clap" / (pluginId + "@" + version) / platform() / "Synth.clap"; }
     struct Saved { std::string performance, sound; };
     // A part playing version 1 at gain .8, saved as a Performance and a Sound.
-    Saved save(Session& s, const std::string& name)
+    Saved save(Session& s, const std::string& name, const std::string& pluginId = id, const std::string& version = "1")
     {
         Saved out;
         {
             Session t(rate, frames);
-            const auto n = t.add("synth", stored("1").string(), id);
+            const auto n = t.add("synth", stored(version, pluginId).string(), pluginId);
             const auto p = t.addPart(name); t.insertIntoPart(p, 0, n); t.commit();
             t.setParameter(n, 7, .8); t.service();
             out.sound = t.savePartAsSound(p, name + " Sound", true).id;
@@ -85,6 +91,31 @@ namespace
         }
         s.libraryRescan();
         return out;
+    }
+    const std::string modelPlugin = "org.kick.test.stepped", modelType = "org.kick.test.model";
+    const std::string modelLayout = R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[{"element":"item-picker","id":"primary","type":"org.kick.test.model","maxVersion":1}]}]})";
+    const std::string modelManifest = R"({"format":"oscairn.type","version":1,"id":"org.kick.test.model","name":"Model","plural":"Models","recognize":{"folder":".omodel","document":"model.json","format":"org.kick.test.model"},"storage":"managed","folder":"Models","identity":"id"})";
+    std::string modelDocument(const char* scale)
+    {
+        return std::string(R"({"format":"org.kick.test.model","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null},"scale":)") + scale + "}\n";
+    }
+    // A real package with the stepped build, its picker layout, and a required library declaring the type and one model.
+    void installModel(Session& s, const char* fixture, const std::string& version, bool claim, const fs::path& layouts, const fs::path& library)
+    {
+        const auto folder = temp / ("model-build-" + version + "-" + std::to_string(std::rand()));
+        fs::create_directories(folder);
+        const auto build = folder / "Synth.clap";
+        fs::copy_file(fixture, build);
+        check(run(sign + " build " + shell(temp / "author.key") + " clap " + modelPlugin + " " + version + " " + platform() + " " + shell(build)) == 0, "the model build is signed");
+        const auto archive = folder / "Stepped.olib";
+        const auto command = sign + " package --license MIT --key " + shell(temp / "author.key") + " --id org.kick.test --name Models --release " + version +
+                             " --plugin " + modelPlugin + "@" + version + " Stepped --build " + platform() + "=" + shell(build) +
+                             " --layouts " + shell(layouts) + " --library org.kick.test " + version + " Types " + shell(library) +
+                             (claim ? " --opens-state-from " + modelPlugin + " 1" : std::string()) + " " + shell(archive);
+        check(run(command) == 0, "the model package is packed");
+        s.installArchive(archive.string(), true, {}, true);
+        if(claim) for(const auto& p : s.installedPlugins()) if(p.id == modelPlugin && p.version == version && !p.claimKey.empty()) s.setTrustedKey({"", p.claimKey, "Author", {"plugins"}});
+        s.libraryRescan();
     }
     Control::VersionJob wait(Session& s, uint64_t job)
     {
@@ -452,6 +483,57 @@ int main(int argc, char** argv)
         check(why.find("comparing Alpha Sound with " + id + " 1 and 2") != std::string::npos && why.find("MiB more than is free") != std::string::npos && chain() == own && s.audition().id.empty(),
               "over the budget, refused naming both, nothing changed: " + why);
         s.setBudget({});
+    }
+    // RFC 0052 slice 7: a state naming a model is unchanged when the hash is unchanged, and changed when
+    // the installed model with that id has a new hash. The old build keeps the saved hash; v2 resolves it.
+    {
+        home("models");
+        Session s(rate, frames);
+        const auto layouts = temp / "model-layouts", library = temp / "model-library";
+        writeFile(layouts / "main.json", modelLayout);
+        writeFile(library / "Types/org.kick.test/model.json", modelManifest);
+        installModel(s, fixture, "1", false, layouts, library);
+        installModel(s, v2, "2", true, layouts, library);
+        state_files::TemporaryDirectory modelStage;
+        writeFile(modelStage.path / "Models/One.omodel/model.json", modelDocument("0.5"));
+        const auto modelArchive = temp / "models.olib";
+        Package modelPackage;
+        modelPackage.id = "org.kick.test.models";
+        modelPackage.name = "Models";
+        modelPackage.kind = "library";
+        modelPackage.items = {{"org.kick.test.model", "one", "One", "Models/One.omodel"}};
+        test::writeLibrary4(modelArchive, modelPackage, modelStage.path);
+        s.installArchive(modelArchive.string(), true, {}, true);
+        s.libraryRescan();
+        const auto listed = s.assetItems(modelType, 0).items;
+        check(listed.size() == 1, "the model package declares and lists one model");
+        const std::string originalHash = listed.empty() ? std::string() : listed[0].hash;
+        const fs::path originalPath = listed.empty() ? fs::path() : fs::path(listed[0].path);
+        ::setenv("KICK_FIXTURE_PICK_ON_INIT", ("primary:" + modelType + ":one:" + originalHash).c_str(), 1);
+        const auto a = save(s, "Model", modelPlugin);
+        ::unsetenv("KICK_FIXTURE_PICK_ON_INIT");
+        const Control::PluginVersion from{"clap", modelPlugin, "1"};
+        auto unchanged = wait(s, s.planVersionMove(from, "2", {.items = {a.performance}}));
+        const auto* same = item(unchanged, a.performance);
+        check(same && same->status == "movable" && same->models.empty(), "an unchanged named model is movable with no model changes: " + status(unchanged, a.performance));
+        writeFile(originalPath, modelDocument("1.5"));
+        s.libraryRescan();
+        const auto changedListed = s.assetItems(modelType, 0).items;
+        check(changedListed.size() == 1 && changedListed[0].hash != originalHash, "editing the installed model changes its computed hash");
+        const std::string changedHash = changedListed.empty() ? std::string() : changedListed[0].hash;
+        auto changed = wait(s, s.planVersionMove(from, "2", {.items = {a.performance}}));
+        const auto* different = item(changed, a.performance);
+        check(different && different->status == "changed" && different->models.size() == 1 &&
+                  different->models[0].node == "node-1" && different->models[0].picker == "primary" && different->models[0].type == modelType &&
+                  different->models[0].id == "one" && different->models[0].before && *different->models[0].before == originalHash &&
+                  different->models[0].after && *different->models[0].after == changedHash,
+              "the plan reports the named model's old and new hashes: " + status(changed, a.performance));
+        auto moved = wait(s, s.moveVersions(from, "2", {a.performance}));
+        const auto* movedItem = item(moved, a.performance);
+        check(movedItem && movedItem->status == "moved" && movedItem->models.size() == 1 && movedItem->models[0].after && *movedItem->models[0].after == changedHash,
+              "the move keeps the model report: " + status(moved, a.performance));
+        const auto state = slurp(pathOf(s, a.performance) / "nodes/node-1/0/state/state.clap");
+        check(state.find(changedHash) != std::string::npos, "the moved state names the resolved model hash");
     }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

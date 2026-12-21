@@ -90,7 +90,7 @@ pub use recording::{Overrun, RecordError, RecordFrom, RecordTap, RecordUntil, Re
 pub use repositories::RepoError;
 pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireRef, SCENE_CURVES, SCENE_KINDS, SCENE_LAUNCHES};
 pub use trust::{SigningKey, TrustError, TrustedKey};
-pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionMove, VersionScope, VersionUndone, VersionUsed};
+pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionModel, VersionMove, VersionScope, VersionUndone, VersionUsed};
 
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]

@@ -625,6 +625,15 @@ impl Host {
         }
     }
 
+    /// The base plugin's current picker choice, including through a prepared instrument pool.
+    pub fn get_item(&self, picker: &str) -> Result<Option<(String, String)>, Failure> {
+        match self {
+            Host::Direct(h) => h.get_item(picker),
+            Host::Pool(p) => p.base().get_item(picker),
+            Host::Context(c) => c.engine.host.get_item(picker),
+        }
+    }
+
     pub fn sound_contexts(&self) -> Vec<oscairn_sound_context_info_t> {
         match self {
             Host::Direct(h) => h.sound_contexts(),

@@ -36,6 +36,10 @@ fn opt_f64(v: Option<f64>) -> String {
     v.map_or_else(|| "null".to_owned(), encode)
 }
 
+fn opt_string(v: Option<&String>) -> String {
+    v.map_or_else(|| "null".to_owned(), |s| quote(s))
+}
+
 pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result<String> {
     match method {
         "parts.useVersion" => {
@@ -135,8 +139,23 @@ pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result
                             )
                         })
                         .collect();
+                    let models: Vec<String> = i
+                        .models
+                        .iter()
+                        .map(|x| {
+                            format!(
+                                r#"{{"node":{},"picker":{},"type":{},"id":{},"before":{},"after":{}}}"#,
+                                quote(&x.node),
+                                quote(&x.picker),
+                                quote(&x.type_),
+                                quote(&x.id),
+                                opt_string(x.before.as_ref()),
+                                opt_string(x.after.as_ref())
+                            )
+                        })
+                        .collect();
                     format!(
-                        r#"{{"id":{},"name":{},"kind":{},"status":{},"locked":{},"nodes":{},"changes":{},"reason":{}}}"#,
+                        r#"{{"id":{},"name":{},"kind":{},"status":{},"locked":{},"nodes":{},"changes":{},"models":{},"reason":{}}}"#,
                         quote(&i.id),
                         quote(&i.name),
                         quote(&i.kind),
@@ -144,6 +163,7 @@ pub(super) fn dispatch(session: &mut Session, method: &str, p: &Value) -> Result
                         if i.locked { "true" } else { "false" },
                         i.nodes,
                         join(&changes),
+                        join(&models),
                         quote(&i.reason)
                     )
                 })
