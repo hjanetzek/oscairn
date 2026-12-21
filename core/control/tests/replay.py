@@ -207,7 +207,7 @@ def canonical(value, audio, names, render=False, messages=False):
                        for k, v in members]
         out = []
         for k, v in members:
-            if k in MASKED or (render and k in MACHINE and not audio):
+            if k in MASKED or (k == 'platform' and not audio) or (render and k in MACHINE and not audio):
                 out.append((k, ('masked',)))
             elif k in RENAMED and not isinstance(v, (Pairs, list)):
                 out.append((k, ('renamed', names.setdefault((k, v), len(names)))))
