@@ -75,6 +75,23 @@ namespace oscairn
             const auto* s = static_cast<const json_string_s*>(v->payload);
             return {s->string, s->string_size};
         }
+
+        void recordTypeOwners(V doc, const std::string& id, std::map<std::string, std::set<std::string>>& out)
+        {
+            if(!doc) return;
+            const V files = detail::member(doc, "files");
+            if(!files || files->type != json_type_object) return;
+            for(auto* e = static_cast<const json_object_s*>(files->payload)->start; e; e = e->next)
+            {
+                const std::string_view path(e->name->string, e->name->string_size);
+                if(!path.starts_with("Types/") || !path.ends_with(".json")) continue;
+                const auto rest = path.substr(6);
+                const auto slash = rest.find('/');
+                if(slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size() || rest.find('/', slash + 1) != std::string_view::npos) continue;
+                out[id].insert(std::string(rest.substr(0, slash)));
+            }
+        }
+
         std::vector<std::string> strings(V v)
         {
             std::vector<std::string> out;
@@ -730,6 +747,7 @@ namespace oscairn
         std::vector<std::tuple<fs::path, ItemType, std::string>> folders;
         for(const auto& t : types) folders.push_back({home_ / t.folder, t, ""});
         installed_.clear();
+        installed_type_owners_.clear();
         // The installed libraries, the newest first: an item whose ID two installed libraries
         // hold (a Performance's, shared by a newer conversion of a library) is listed once, its
         // first copy before the folders in the scan, so this order's first is the newest
@@ -745,6 +763,7 @@ namespace oscairn
                     const auto doc = parse(slurp(entry.path() / "library.json", maxManifestBytes));
                     const auto id = str(detail::member(doc.get(), "id")), name = str(detail::member(doc.get(), "name"));
                     if(id != entry.path().filename().string()) continue; // not where it was installed
+                    recordTypeOwners(doc.get(), id, installed_type_owners_);
                     std::vector<DormantEntry> dormant;
                     if(const V list = detail::member(doc.get(), "items"); list && list->type == json_type_array)
                         for(auto* e = static_cast<const json_array_s*>(list->payload)->start; e; e = e->next)
@@ -828,7 +847,7 @@ namespace oscairn
         // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
         // whose type is not known yet, is listed read-only.
         const auto all = itemTypes();
-        auto orphan = [&](const ItemType& t) { return !t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }); };
+        auto orphan = [&](const ItemType& t) { return !t.owner.empty() && !installedOwns(t); };
         for(auto& item : allItems_)
         {
             const auto t = std::find_if(all.begin(), all.end(), [&](const ItemType& x) { return x.kind() == item.kind; });
@@ -965,6 +984,21 @@ namespace oscairn
 
     std::vector<Control::InstalledLibrary> Library::installed() const { return installed_; }
 
+    bool Library::installedOwns(const ItemType& t) const
+    {
+        if(t.owner.empty()) return false;
+        return std::any_of(installed_.begin(), installed_.end(), [&](const auto& l) {
+            const std::string_view id(l.id), owner(t.owner);
+            if(!id.starts_with(owner)) return false;
+            const auto rest = id.substr(owner.size());
+            // import-release.py's required init part is <package>.init, even with a minimal library.json.
+            if(rest.empty() || rest == ".init") return true;
+            if(!rest.starts_with('.')) return false;
+            const auto owners = installed_type_owners_.find(l.id);
+            return owners != installed_type_owners_.end() && owners->second.count(t.owner) != 0;
+        });
+    }
+
     const Control::LibraryItem* Library::find(const std::string& id) const
     {
         const auto it = std::find_if(items_.begin(), items_.end(), [&](const auto& i) { return i.id == id; });
@@ -1063,7 +1097,7 @@ namespace oscairn
             return false;
         };
         for(const auto& t : itemTypes())
-            if(!t.owner.empty() && std::none_of(installed_.begin(), installed_.end(), [&](const auto& l) { return l.id == t.owner; }) &&
+            if(!t.owner.empty() && !installedOwns(t) &&
                std::none_of(allItems_.begin(), allItems_.end(), [&](const auto& i) { return i.kind == t.kind(); }) && !stored(t))
             {
                 std::error_code ignored;

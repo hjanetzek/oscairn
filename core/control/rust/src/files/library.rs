@@ -11,7 +11,7 @@ use super::info::{dormant_document, managed_content_hash_file, read_bounded, rea
 use super::item_types::{add_item_type, item_type, read_declared_type, remove_item_type, ItemType};
 use super::setlist::{setlist_from_version_1, write_setlist};
 use crate::json::{self, quote, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -115,6 +115,36 @@ pub struct InstalledLibrary {
     pub id: String,
     pub name: String,
     pub items: u32,
+}
+
+fn record_type_owners(doc: Option<&Value>, id: &str, out: &mut HashMap<String, BTreeSet<String>>) {
+    let Some(doc) = doc else { return };
+    let Some(Value::Object(files)) = doc.member("files") else { return };
+    for (path, _) in files {
+        let Some(rest) = path.strip_prefix("Types/") else { continue };
+        if !path.ends_with(".json") {
+            continue;
+        }
+        let Some((owner, tail)) = rest.split_once('/') else { continue };
+        if owner.is_empty() || tail.is_empty() || tail.contains('/') {
+            continue;
+        }
+        out.entry(id.to_owned()).or_default().insert(owner.to_owned());
+    }
+}
+
+fn owner_installed(installed: &[InstalledLibrary], type_owners: &HashMap<String, BTreeSet<String>>, t: &ItemType) -> bool {
+    if t.owner.is_empty() {
+        return false;
+    }
+    installed.iter().any(|l| {
+        let Some(rest) = l.id.strip_prefix(t.owner.as_str()) else { return false };
+        // import-release.py's required init part is <package>.init, even with a minimal library.json.
+        if rest.is_empty() || rest == ".init" {
+            return true;
+        }
+        rest.starts_with('.') && type_owners.get(&l.id).is_some_and(|owners| owners.contains(&t.owner))
+    })
 }
 
 /// fs::last_write_time(file).time_since_epoch().count() as each platform's standard library gives
@@ -626,6 +656,8 @@ pub struct Library {
     cache: PathBuf,
     scan: String,
     installed: Vec<InstalledLibrary>,
+    // Library IDs to the owners of the Types/ manifests in their installed library.json files map.
+    installed_type_owners: HashMap<String, BTreeSet<String>>,
     items: Vec<LibraryItem>,
     all_items: Vec<LibraryItem>,
     favorites: Vec<String>,
@@ -694,6 +726,7 @@ impl Library {
             home,
             scan: scan.to_owned(),
             installed: Vec::new(),
+            installed_type_owners: HashMap::new(),
             items: Vec::new(),
             all_items: Vec::new(),
             favorites: Vec::new(),
@@ -756,6 +789,10 @@ impl Library {
     }
     pub fn installed(&self) -> Vec<InstalledLibrary> {
         self.installed.clone()
+    }
+
+    pub fn installed_owns(&self, t: &ItemType) -> bool {
+        owner_installed(&self.installed, &self.installed_type_owners, t)
     }
     pub fn items(&self) -> &[LibraryItem] {
         &self.items
@@ -854,6 +891,7 @@ impl Library {
         let types: Vec<ItemType> = self.types.iter().filter(|t| t.indexed()).cloned().collect();
         let mut folders: Vec<(PathBuf, &ItemType, String)> = types.iter().map(|t| (self.home.join(&t.folder), t, String::new())).collect();
         self.installed.clear();
+        self.installed_type_owners.clear();
         // The installed libraries, the newest first: an item whose ID two installed libraries hold
         // is listed once, its first copy before the folders in the scan, so this order's first is
         // the newest installed, and it wins. A user's own item was listed above and keeps its place.
@@ -889,6 +927,7 @@ impl Library {
                         }
                     }
                 }
+                record_type_owners(doc.as_ref(), &id, &mut self.installed_type_owners);
                 listed.push((entry, id, name, dormant));
             }
         }
@@ -980,7 +1019,8 @@ impl Library {
         // RFC 0023 step 3 & RFC 0052: a type whose package is not installed here, or a dormant item
         // whose type is not known yet, is listed read-only.
         let installed = &self.installed;
-        let orphan = |t: &ItemType| !t.owner.is_empty() && !installed.iter().any(|l| l.id == t.owner);
+        let type_owners = &self.installed_type_owners;
+        let orphan = |t: &ItemType| !t.owner.is_empty() && !owner_installed(installed, type_owners, t);
         for item in all_items.iter_mut() {
             let t = self.types.iter().find(|x| x.kind() == item.kind);
             if t.is_none_or(orphan) {
@@ -1243,7 +1283,7 @@ impl Library {
         let gone: Vec<ItemType> = self
             .types
             .iter()
-            .filter(|t| !t.owner.is_empty() && !self.installed.iter().any(|l| l.id == t.owner) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
+            .filter(|t| !t.owner.is_empty() && !owner_installed(&self.installed, &self.installed_type_owners, t) && !self.all_items.iter().any(|i| i.kind == t.kind()) && !stored(t))
             .cloned()
             .collect();
         for t in gone {

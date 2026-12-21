@@ -207,6 +207,55 @@ int main()
             const auto items = s.assetItems(newId, 0);
             check(type && !type->readOnly && items.items.empty() && !items.truncated, "a Types-only required library part installs and its type is known");
         }
+        // Format 4 installs the required init library as <package>.init. Its declared type is
+        // owned by the package, not by that library part, and must survive until the part goes.
+        {
+            const std::string typeId = "org.example.organ.voicing";
+            const std::string voicing = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"})";
+            const auto home = temp.path / "format4-orphans";
+            const auto manifest = home / "Types/org.example.organ/org.example.organ.voicing.json";
+            auto seed = [&](const std::string& library, bool declares) {
+                std::string manifestJson = "{\"id\":\"" + library + "\",\"name\":\"Example\"";
+                if(declares) manifestJson += ",\"files\":{\"Types/org.example.organ/org.example.organ.voicing.json\":\"hash\"}";
+                manifestJson += "}";
+                write(home / "Libraries" / library / "library.json", manifestJson);
+                write(manifest, voicing);
+            };
+            removeItemType(typeId);
+            seed("org.example.organ.init", false);
+            {
+                Library library(home);
+                library.forgetOrphans();
+                check(fs::exists(manifest) && itemType(typeId).has_value(), "a Format 4 init library keeps its owner's type manifest and registration");
+            }
+            fs::remove_all(home / "Libraries/org.example.organ.init");
+            {
+                Library library(home);
+                library.forgetOrphans();
+                check(!fs::exists(manifest) && !itemType(typeId).has_value(), "with the init library gone and no items, the orphan type is forgotten");
+            }
+            seed("org.example.organ.examples", true);
+            {
+                Library library(home);
+                library.forgetOrphans();
+                check(fs::exists(manifest) && itemType(typeId).has_value(), "a non-init Format 4 part with a Types/ manifest keeps the owner type");
+            }
+            fs::remove_all(home / "Libraries/org.example.organ.examples");
+            {
+                Library library(home);
+                library.forgetOrphans();
+                check(!fs::exists(manifest) && !itemType(typeId).has_value(), "removing that part forgets the orphan type");
+            }
+            removeItemType(typeId);
+            seed("org.example.organ-extra", false);
+            {
+                Library library(home);
+                library.forgetOrphans();
+                check(!fs::exists(manifest) && !itemType(typeId).has_value(), "a library ID sharing only a prefix without a dot does not keep the type alive");
+            }
+            removeItemType(typeId);
+        }
+
         // Device C: a type stored in place indexes the folders chosen, where they are.
         {
             device(temp.path / "c");
