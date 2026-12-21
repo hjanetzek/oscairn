@@ -3,6 +3,7 @@
 //!
 //! - `buffer_sizes`: `BufferSizes.h`'s `commonBufferSizes`;
 //! - `channel_map`: `ChannelMap.h`'s `ChannelMap` and `AudioConfiguration.h`'s complete options;
+//! - `control_loop`: `ControlLoop.h`'s wake-and-tick main-thread loop;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
@@ -15,6 +16,7 @@
 
 pub mod buffer_sizes;
 pub mod channel_map;
+pub mod control_loop;
 pub mod fifo;
 pub mod midi_block;
 pub mod midi_stream;
