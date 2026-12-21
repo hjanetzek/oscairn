@@ -255,6 +255,7 @@ fn degenerate_streams_and_allocation_overflow_do_not_panic() {
         assert_eq!(info.output_channels, outputs);
         assert!(stream.render().is_empty());
         assert_eq!(stream.stats().callbacks, 1);
+        assert_eq!(stream.last_error(), "");
         assert!(stream.output(u32::MAX).is_none());
         assert_eq!(stream.start(), "");
         assert!(backend.playing().is_some());

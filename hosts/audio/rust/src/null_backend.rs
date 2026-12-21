@@ -394,6 +394,11 @@ impl NullStream {
         self.control.stats()
     }
 
+    /// The inherited `AudioStream::lastError` default: the null stream has no device error.
+    pub fn last_error(&self) -> String {
+        String::new()
+    }
+
     /// Starts callbacks. The returned string is empty on success, like `AudioStream::start`.
     pub fn start(&mut self) -> String {
         *lock_unpoison(&self.backend.inner.playing) = Some(Arc::downgrade(&self.control));
