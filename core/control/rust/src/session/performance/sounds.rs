@@ -105,7 +105,7 @@ struct SoundControlMerge {
     surviving: Vec<Macro>,
     arriving: Vec<Macro>,
     next_control: u32,
-    flagged: Vec<String>,
+    dropped_macro_targets: BTreeMap<(u32, usize), String>,
 }
 
 /// The combined control graph, before any graph or part is changed (performance.cpp loadSoundInto).
@@ -140,13 +140,13 @@ fn prepare_sound_controls(
         arriving.push(control);
     }
     let mut surviving = Vec::new();
-    let mut flagged = Vec::new();
+    let mut dropped_macro_targets = BTreeMap::new();
     for original in controls {
         if old_controls.contains(&original.id) {
             continue;
         }
         let mut control = original.clone();
-        for target in &mut control.targets {
+        for (target_index, target) in control.targets.iter_mut().enumerate() {
             if target.kind != TargetKind::Macro || !old_controls.contains(&target.macro_id) {
                 continue;
             }
@@ -154,7 +154,7 @@ fn prepare_sound_controls(
             if let Some(same) = arriving.iter().find(|incoming| incoming.name == name) {
                 target.macro_id = same.id;
             } else {
-                flagged.push(format!("{}: its target {name} is not in the Sound and was removed", control.name));
+                dropped_macro_targets.insert((original.id, target_index), format!("{}: its target {name} is not in the Sound and was removed", control.name));
                 target.macro_id = 0;
             }
         }
@@ -165,7 +165,13 @@ fn prepare_sound_controls(
     if super::super::controls::control_paths(&all) > super::super::controls::CONTROL_VISITS {
         return Err(bad("a control reaches other controls by more than 4096 paths"));
     }
-    Ok(SoundControlMerge { old_names, surviving, arriving, next_control: next_id, flagged })
+    Ok(SoundControlMerge {
+        old_names,
+        surviving,
+        arriving,
+        next_control: next_id,
+        dropped_macro_targets,
+    })
 }
 
 impl Session {
@@ -449,14 +455,16 @@ impl Session {
             surviving,
             arriving,
             next_control,
-            flagged: control_flagged,
+            dropped_macro_targets,
         } = control_merge;
-        flagged.extend(control_flagged);
         self.controls.next = next_control;
         self.controls.list = surviving;
         for control in &mut self.controls.list {
             let targets = std::mem::take(&mut control.targets);
-            for target in targets {
+            for (target_index, target) in targets.into_iter().enumerate() {
+                if let Some(flag) = dropped_macro_targets.get(&(control.id, target_index)) {
+                    flagged.push(flag.clone());
+                }
                 if target.kind == TargetKind::Parameter && old_nodes.contains(&target.node) {
                     flagged.push(format!("{}: a target on the old plugins was removed", control.name));
                     continue;
