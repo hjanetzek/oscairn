@@ -15,6 +15,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#ifndef _WIN32
+#include <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <functional>
 #include <iomanip>
 #include <sstream>
@@ -49,12 +54,12 @@ namespace
                ",\"info\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"claimed\",\"origin\":null},\"payload\":\"" + payload + "\"}\n";
     }
     // A library package of `id` holding `files` (path -> text) and listing `items`.
-    void pack(const fs::path& archive, const std::string& id, const std::vector<std::pair<std::string, std::string>>& files, const std::vector<Package::Item>& items)
+    void pack(const fs::path& archive, const std::string& id, const std::vector<std::pair<std::string, std::string>>& files, const std::vector<Package::Item>& items, const std::string& partId = {})
     {
         state_files::TemporaryDirectory stage;
         for(const auto& [path, text] : files) write(stage.path / path, text);
         Package p; p.id = id; p.name = id; p.kind = "library"; p.items = items;
-        test::writeLibrary4(archive, p, stage.path);
+        test::writeLibrary4(archive, p, stage.path, nullptr, "1", partId);
     }
 }
 
@@ -198,38 +203,36 @@ int main()
                   "assets.items uses the every-file hash for an Oscairn managed type");
         }
 
-        // A required library part holding only Types/ installs and makes its type known, with no items.
+        // A required .init library part holding only Types/ installs and makes its type known, with no items.
         {
-            device(temp.path / "types-only");
-            const std::string oldId = "com.example.grooves.pattern", newId = "com.example.typesonly.pattern";
+            const auto home = temp.path / "types-only";
+            device(home);
+            const std::string oldId = "com.example.grooves.pattern", newId = "com.example.typesonly.pattern", initId = "com.example.typesonly.init";
             std::string manifest = patternType;
             for(size_t at = 0; (at = manifest.find(oldId, at)) != std::string::npos; at += newId.size()) manifest.replace(at, oldId.size(), newId);
-            pack(temp.path / "TypesOnly.olib", "com.example.typesonly", {{"Types/com.example.typesonly/pattern.json", manifest}}, {});
+            pack(temp.path / "TypesOnly.olib", "com.example.typesonly", {{"Types/com.example.typesonly/pattern.json", manifest}}, {}, initId);
             Session s(48000, 64);
             s.installArchive((temp.path / "TypesOnly.olib").string(), true);
             const auto type = known(s, newId);
             const auto items = s.assetItems(newId, 0);
-            check(type && !type->readOnly && items.items.empty() && !items.truncated, "a Types-only required library part installs and its type is known");
+            const auto libraries = s.libraries();
+            const bool initInstalled = std::any_of(libraries.begin(), libraries.end(), [&](const auto& l) { return l.id == initId; });
+            check(initInstalled && type && !type->readOnly && items.items.empty() && !items.truncated, "a Types-only .init library part installs and its type is known");
+            s.uninstallLibrary(initId);
+            check(!known(s, newId) && !fs::exists(home / "Types/com.example.typesonly/com.example.typesonly.pattern.json"), "uninstalling .init forgets the orphan type and manifest");
         }
-        // Format 4 parts declare exact type IDs through their files map. The archive filename
-        // can differ from the installed <type ID>.json name; the manifest hash is the identity.
+        // Format 4 installs the required init library as <package>.init, even with a minimal
+        // library.json. Any dotted part keeps its owner's types until the last part goes.
         {
-            struct Declaration { std::string archive, id, manifest; };
             const std::string owner = "org.example.organ", typeId = "org.example.organ.voicing", otherTypeId = "org.example.organ.registration";
             const std::string voicing = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.voicing","name":"Voicing","plural":"Voicings","recognize":{"folder":".ovoicing","document":"voicing.json","format":"org.example.organ.voicing"},"storage":"managed","folder":"Voicings","identity":"id"})";
             const std::string registration = R"({"format":"oscairn.type","version":1,"id":"org.example.organ.registration","name":"Registration","plural":"Registrations","recognize":{"folder":".oregistration","document":"registration.json","format":"org.example.organ.registration"},"storage":"managed","folder":"Registrations","identity":"id"})";
             const auto home = temp.path / "format4-orphans";
             const auto voicingManifest = home / "Types" / owner / (typeId + ".json");
             const auto registrationManifest = home / "Types" / owner / (otherTypeId + ".json");
-            auto seed = [&](const std::string& library, const std::vector<Declaration>& declarations, const std::string& items) {
-                std::string files;
-                for(const auto& d : declarations)
-                {
-                    write(home / "Types" / owner / (d.id + ".json"), d.manifest);
-                    if(!files.empty()) files += ',';
-                    files += quote("Types/" + owner + "/" + d.archive) + ":" + quote(assets::sha256(d.manifest));
-                }
-                write(home / "Libraries" / library / "library.json", "{\"id\":\"" + library + "\",\"name\":\"Example\",\"files\":{" + files + "},\"items\":" + items + "}");
+            auto seed = [&](const std::string& library, const std::string& id, const std::string& manifest) {
+                write(home / "Libraries" / library / "library.json", "{\"id\":\"" + library + "\",\"name\":\"Example\"}");
+                write(home / "Types" / owner / (id + ".json"), manifest);
             };
             auto owns = [&](Library& library, const std::string& id) {
                 const auto type = itemType(id);
@@ -237,11 +240,11 @@ int main()
             };
             removeItemType(typeId);
             removeItemType(otherTypeId);
-            seed("org.example.organ.init", {{"voicing.json", typeId, voicing}}, "[]");
+            seed("org.example.organ.init", typeId, voicing);
             {
                 Library library(home);
                 library.forgetOrphans();
-                check(fs::exists(voicingManifest) && itemType(typeId) && owns(library, typeId), "a Format 4 init declaration keeps and unlocks its type");
+                check(fs::exists(voicingManifest) && itemType(typeId) && owns(library, typeId), "a minimal Format 4 init library keeps and unlocks its type");
             }
             fs::remove_all(home / "Libraries/org.example.organ.init");
             {
@@ -250,24 +253,71 @@ int main()
                 check(!fs::exists(voicingManifest) && !itemType(typeId), "with the init part gone and no items, the orphan type is forgotten");
             }
 
-            seed("org.example.organ.init", {{"voicing.json", typeId, voicing}}, "[]");
-            seed("org.example.organ.examples", {{"registration.json", otherTypeId, registration}}, "[]");
+            seed("org.example.organ.init", typeId, voicing);
+            seed("org.example.organ.examples", otherTypeId, registration);
             {
                 Library library(home);
-                check(itemType(typeId) && itemType(otherTypeId) && owns(library, typeId) && owns(library, otherTypeId), "two parts register and unlock their distinct types");
+                check(itemType(typeId) && itemType(otherTypeId) && owns(library, typeId) && owns(library, otherTypeId), "dotted parts register and unlock their owner's types");
                 fs::remove_all(home / "Libraries/org.example.organ.examples");
                 library.rescan();
                 library.forgetOrphans();
-                check(fs::exists(voicingManifest) && itemType(typeId) && owns(library, typeId), "removing one part damages another part's type");
-                check(!fs::exists(registrationManifest) && !itemType(otherTypeId), "the init part keeps another part's type alive");
+                check(fs::exists(voicingManifest) && fs::exists(registrationManifest) && itemType(typeId) && itemType(otherTypeId), "one dotted part damaged another part's type");
                 fs::remove_all(home / "Libraries/org.example.organ.init");
                 library.rescan();
                 library.forgetOrphans();
-                check(!fs::exists(voicingManifest) && !itemType(typeId), "the last declaring part's orphan type remains");
+                check(!fs::exists(voicingManifest) && !fs::exists(registrationManifest) && !itemType(typeId) && !itemType(otherTypeId), "the last dotted part's orphan types remain");
             }
 
-            // The same exact declaration controls item read-only state in both cores.
-            seed("org.example.organ.init", {{"voicing.json", typeId, voicing}}, "[]");
+            // A non-init dotted part needs a safe Types/ declaration; a dependent package with
+            // the same prefix but no such declaration is not the owner's library part.
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            write(voicingManifest, voicing);
+            write(home / "Libraries/org.example.organ.examples/library.json", "{\"id\":\"org.example.organ.examples\",\"name\":\"Examples\",\"files\":{\"Types/org.example.organ/voicing.json\":\"" + assets::sha256(voicing) + "\"}}");
+            {
+                Library library(home);
+                check(fs::exists(voicingManifest) && itemType(typeId) && owns(library, typeId), "a safe non-init declaration did not retain the type");
+            }
+            fs::remove_all(home / "Libraries/org.example.organ.examples");
+            {
+                Library library(home);
+                check(!fs::exists(voicingManifest) && !itemType(typeId), "the declared part's removal left an orphan");
+            }
+            write(voicingManifest, voicing);
+            write(home / "Libraries/org.example.organ.hammond/library.json", "{\"id\":\"org.example.organ.hammond\",\"name\":\"Models\",\"files\":{\"Voicings/One.ovoicing/voicing.json\":\"hash\"}}");
+            {
+                Library library(home);
+                check(!fs::exists(voicingManifest) && !itemType(typeId), "a same-prefix dependent package without a Types declaration kept the type");
+            }
+            removeItemType(typeId);
+
+            // Declarations are per type, not per owner: one part cannot keep its sibling alive.
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            removeItemType(typeId);
+            removeItemType(otherTypeId);
+            write(voicingManifest, voicing);
+            write(registrationManifest, registration);
+            write(home / "Libraries/org.example.organ.examples/library.json", "{\"id\":\"org.example.organ.examples\",\"name\":\"Examples\",\"files\":{\"Types/org.example.organ/voicing.json\":\"" + assets::sha256(voicing) + "\"}}");
+            {
+                Library library(home);
+                check(itemType(typeId) && owns(library, typeId) && !itemType(otherTypeId) && !fs::exists(registrationManifest), "one declaration kept another type alive");
+            }
+            removeItemType(typeId);
+            removeItemType(otherTypeId);
+
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            seed("org.example.organ-extra", typeId, voicing);
+            {
+                Library library(home);
+                check(!fs::exists(voicingManifest) && !itemType(typeId), "a library ID sharing only a prefix without a dot keeps the type alive");
+            }
+
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            fs::remove_all(home / "Voicings");
+            seed("org.example.organ.init", typeId, voicing);
             write(home / "Voicings/One.ovoicing/voicing.json", R"({"format":"org.example.organ.voicing","version":1,"info":{"id":"one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"","origin":null}})");
             {
                 Library library(home);
@@ -275,51 +325,98 @@ int main()
                     for(const auto& item : library.items()) if(item.id == "one") return &item;
                     return nullptr;
                 };
-                check(one() && !one()->readOnly, "the declaring part's item is read-only");
+                check(one() && !one()->readOnly, "the init part's item is read-only");
                 fs::remove_all(home / "Libraries/org.example.organ.init");
                 library.rescan();
                 check(one() && one()->readOnly && itemType(typeId), "the orphan item is editable or its type was forgotten too early");
                 fs::remove_all(home / "Voicings/One.ovoicing");
                 library.rescan();
                 library.forgetOrphans();
-                check(!itemType(typeId), "the type remains after its last item and declaring part are gone");
-            }
-            fs::remove_all(home / "Libraries");
-            fs::remove_all(home / "Voicings");
-
-            // A malformed items entry skips only that entry in both implementations.
-            seed("org.example.organ.init", {{"voicing.json", typeId, voicing}}, R"([{"kind":1}])");
-            {
-                Library library(home);
-                check(fs::exists(voicingManifest) && itemType(typeId) && owns(library, typeId), "a damaged items entry rejected the whole library");
+                check(!itemType(typeId), "the type remains after its last item and part are gone");
             }
 
-            // Invalid paths, owners and hashes, even in quantity, are not declarations.
+            // Hostile metadata, duplicate manifests and oversized files do not create ownership.
             fs::remove_all(home / "Libraries");
-            std::string files;
-            auto add = [&](const std::string& path, const std::string& hash) {
-                if(!files.empty()) files += ',';
-                files += quote(path) + ":" + quote(hash);
-            };
-            for(int n = 0; n < 256; ++n) add("Types/" + owner + "/bad" + std::to_string(n) + ".json", "hash");
-            add("/Types/" + owner + "/voicing.json", assets::sha256(voicing));
-            add("Types/" + owner + "/nested/voicing.json", assets::sha256(voicing));
-            add("Types/org.example.organ-extra/voicing.json", assets::sha256(voicing));
-            add("Types/" + owner + "/voicing.json", "hash");
-            write(home / "Libraries/org.example.organ.examples/library.json", "{\"id\":\"org.example.organ.examples\",\"name\":\"Example\",\"files\":{" + files + "},\"items\":[]}");
+            fs::remove_all(home / "Types");
             write(voicingManifest, voicing);
+            write(home / "Types" / owner / "duplicate.json", voicing);
+            write(home / "Types" / owner / "oversized.json", std::string(64 * 1024 + 1, 'x'));
+            const std::string digest = assets::sha256(voicing);
+            std::string files;
+            auto add = [&](const std::string& path) {
+                if(!files.empty()) files += ',';
+                files += quote(path) + ":" + quote(digest);
+            };
+            files += quote("Types/" + owner + "/voicing.json") + ":" + quote(std::string(64, '0'));
+            // A safe key with a wrong digest and unsafe keys with the right one must not create an owner.
+            add("Types/" + owner + "/../escape.json");
+            add("Types/" + owner + "/.voicing.json");
+            add("Types/" + owner + "/foo\\bar.json");
+            add("Types/" + owner + "/C:.json");
+            write(home / "Libraries/org.example.organ.examples/library.json", "{\"id\":\"org.example.organ.examples\",\"name\":\"Example\",\"files\":{" + files + "}}");
             {
                 Library library(home);
-                check(!fs::exists(voicingManifest) && !itemType(typeId), "hostile files metadata kept an orphan alive");
+                check(!fs::exists(voicingManifest) && !itemType(typeId), "hostile metadata or a duplicate kept an orphan alive");
             }
 
-            // A valid declaration cannot make a different, non-dot package own the type.
+            // A valid manifest beyond the 64 KiB limit is not accepted.
             fs::remove_all(home / "Libraries");
-            seed("org.example.organ-extra", {{"voicing.json", typeId, voicing}}, "[]");
+            fs::remove_all(home / "Types");
+            removeItemType(typeId);
+            write(home / "Libraries/org.example.organ.init/library.json", "{\"id\":\"org.example.organ.init\",\"name\":\"Example\"}");
+            write(voicingManifest, voicing + std::string(64 * 1024, ' '));
             {
                 Library library(home);
-                check(!fs::exists(voicingManifest) && !itemType(typeId), "org.example.organ-extra kept the owner type alive");
+                check(!itemType(typeId), "an oversized manifest was accepted");
             }
+            removeItemType(typeId);
+
+#ifndef _WIN32
+            // A FIFO is rejected before open; the watchdog bounds a regression to a failure.
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            removeItemType(typeId);
+            write(home / "Libraries/org.example.organ.init/library.json", "{\"id\":\"org.example.organ.init\",\"name\":\"Example\"}");
+            const auto fifo = home / "Types" / owner / "fifo.json";
+            fs::create_directories(fifo.parent_path());
+            ::mkfifo(fifo.c_str(), 0600);
+            ::alarm(5);
+            {
+                Library library(home);
+                ::alarm(0);
+                check(!itemType(typeId), "a FIFO was opened as a type manifest");
+            }
+            ::alarm(0);
+            removeItemType(typeId);
+            // A link under Types/ cannot supply an external manifest.
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            write(home / "external.json", voicing);
+            fs::create_directories(voicingManifest.parent_path());
+            fs::create_symlink(home / "external.json", voicingManifest);
+            write(home / "Libraries/org.example.organ.init/library.json", "{\"id\":\"org.example.organ.init\",\"name\":\"Example\"}");
+            {
+                Library library(home);
+                check(!itemType(typeId), "a symlink supplied an external type manifest");
+            }
+#endif
+
+            // Session::libraryTypes uses the same ownership rule before and after removal.
+            fs::remove_all(home / "Libraries");
+            fs::remove_all(home / "Types");
+            removeItemType(typeId);
+            seed("org.example.organ.init", typeId, voicing);
+            device(home);
+            {
+                Session session(48000, 64);
+                const auto active = known(session, typeId);
+                check(active && !active->readOnly, "libraryTypes does not unlock the init part's type");
+                fs::remove_all(home / "Libraries/org.example.organ.init");
+                session.libraryRescan();
+                const auto orphan = known(session, typeId);
+                check(orphan && orphan->readOnly, "libraryTypes does not lock the orphan type");
+            }
+            fs::remove_all(home);
             removeItemType(typeId);
             removeItemType(otherTypeId);
         }
