@@ -97,6 +97,13 @@ impl App {
     /// A navigation action or tap for the Library, and where it takes the shell.
     pub(super) fn library_act(&mut self, f: impl FnOnce(&mut library::Screen) -> library::Outcome) {
         match self.on_library(f) {
+            // An item picker closes onto its plugin's page: Back with nothing changed, a choice with one assets.choose.
+            library::Outcome::Back if self.library.picking().is_some() => self.go(Screen::Params),
+            library::Outcome::Picked(id, sha256) => {
+                let picker = self.library.picking().map(|p| p.picker.clone()).unwrap_or_default();
+                self.go(Screen::Params);
+                self.on_params(|p| p.choose_item(&picker, &id, &sha256));
+            }
             library::Outcome::Back => self.go(Screen::Home),
             library::Outcome::Prompt(title, text) => self.open_keyboard(Screen::Library, &title, &text),
             library::Outcome::Stay => {}
