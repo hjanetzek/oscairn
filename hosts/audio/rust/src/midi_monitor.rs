@@ -28,6 +28,7 @@ impl Event {
 /// Describes one complete MIDI message, or returns `None` for real-time and
 /// other messages the monitor does not show. Missing data bytes have the same
 /// zero value as the C++ monitor's `one` and `two` locals.
+/// The status cases and the 8192 pitch-bend center are `midi_monitor.cpp:39-46`.
 pub fn describe(port: &str, bytes: &[u8]) -> Option<Event> {
     let status = *bytes.first()?;
     let kind = status & 0xF0;
@@ -71,10 +72,7 @@ fn display_buffer(mut text: String) -> String {
 /// Formats one event exactly as the monitor's line, for ordinary UTF-8 names.
 pub fn line(event: &Event) -> String {
     let number = if event.number < 0 { "-".to_string() } else { event.number.to_string() };
-    display_buffer(format!(
-        "{:<28} ch {:<2} {:<13} {:<4} {}",
-        event.port, event.channel, event.event_type, number, event.value
-    ))
+    display_buffer(format!("{:<28} ch {:<2} {:<13} {:<4} {}", event.port, event.channel, event.event_type, number, event.value))
 }
 
 #[derive(Default)]
@@ -109,12 +107,11 @@ impl Summary {
         let mut out = String::from("port                         ch type          num  count  low  high values\n");
         for ((port, channel, event_type, number), stats) in &self.rows {
             let number = if *number < 0 { "-".to_string() } else { number.to_string() };
-            let row = display_buffer(format!(
-                "{:<28} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}",
-                port, channel, event_type, number, stats.count, stats.low, stats.high
-            ));
+            let row =
+                display_buffer(format!("{:<28} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}", port, channel, event_type, number, stats.count, stats.low, stats.high));
             out.push_str(&row);
             for (shown, value) in stats.values.iter().enumerate() {
+                // `midi_monitor.cpp:79` shows 24 sorted values, then ` ...`.
                 if shown == 24 {
                     out.push_str(" ...");
                     break;
@@ -134,7 +131,7 @@ pub fn self_test() -> Result<(), String> {
     if line(&cc) != "SMK37 Elite                  ch 1  cc            74   65" {
         return Err("a CC's line".into());
     }
-    let bend = describe("SMK37 Elite", &[0xE0, (8292 & 0x7F) as u8, (8292 >> 7) as u8]).ok_or_else(|| "pitch bend".to_string())?;
+    let bend = describe("SMK37 Elite", &[0xE0, ((8192 + 100) & 0x7F) as u8, ((8192 + 100) >> 7) as u8]).ok_or_else(|| "pitch bend".to_string())?;
     if bend.event_type != "pitch-bend" || bend.value != 100 || bend.number != -1 {
         return Err("pitch bend, centered on 0".into());
     }
@@ -168,13 +165,19 @@ mod tests {
     fn cpp_reference_messages() {
         let cc = describe("SMK37 Elite", &[0xB0, 74, 65]).expect("CC");
         assert_eq!(line(&cc), "SMK37 Elite                  ch 1  cc            74   65");
-        let bend = describe("SMK37 Elite", &[0xE0, (8292 & 0x7F) as u8, (8292 >> 7) as u8]).expect("bend");
+        let bend = describe("SMK37 Elite", &[0xE0, ((8192 + 100) & 0x7F) as u8, ((8192 + 100) >> 7) as u8]).expect("bend");
         assert_eq!((bend.event_type, bend.value, bend.number), ("pitch-bend", 100, -1));
         let pad = describe("SMK37 Elite", &[0x99, 36, 100]).expect("pad");
         assert_eq!((pad.event_type, pad.channel, pad.number, pad.value), ("note-on", 10, 36, 100));
         assert!(describe("SMK37 Elite", &[0xF8]).is_none());
         let off = describe("SMK37 Elite", &[0x90, 36, 0]).expect("release");
         assert_eq!(off.event_type, "note-off");
+        let low_bend = describe("p", &[0xE0, 0, 0]).expect("low bend");
+        assert_eq!(low_bend.value, -8192);
+        let high_bend = describe("p", &[0xE0, 127, 127]).expect("high bend");
+        assert_eq!(high_bend.value, 8191);
+        let explicit_off = describe("p", &[0x80, 36, 127]).expect("explicit release");
+        assert_eq!((explicit_off.event_type, explicit_off.value), ("note-off", 127));
     }
 
     #[test]
@@ -200,6 +203,14 @@ mod tests {
         assert_eq!((sysex.channel, sysex.value), (0, 2));
         let unterminated = describe("p", &[0xF0, 1]).expect("unterminated SysEx");
         assert_eq!(unterminated.value, 1);
+        let poly = describe("p", &[0xA0, 36, 127]).expect("poly pressure");
+        assert_eq!((poly.event_type, poly.number, poly.value), ("poly-pressure", 36, 127));
+        let pressure = describe("p", &[0xD0, 127]).expect("channel pressure");
+        assert_eq!((pressure.event_type, pressure.value), ("pressure", 127));
+        let program = describe("p", &[0xC0, 127]).expect("program");
+        assert_eq!((program.event_type, program.number), ("program", 127));
+        let cc_zero = describe("p", &[0xB0, 0, 0]).expect("zero CC");
+        assert_eq!((cc_zero.number, cc_zero.value), (0, 0));
     }
 
     #[test]

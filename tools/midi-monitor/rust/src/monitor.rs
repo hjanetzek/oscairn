@@ -13,8 +13,13 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn received(&self, port: &str, bytes: &[u8]) {
-        let Some(event) = describe(port, bytes) else { return };
-        let mut summary = self.summary.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(event) = describe(port, bytes) else {
+            return;
+        };
+        let mut summary = self
+            .summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{}", line(&event));
         let _ = stdout.flush();
@@ -22,6 +27,9 @@ impl Monitor {
     }
 
     pub fn table(&self) -> String {
-        self.summary.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).table()
+        self.summary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .table()
     }
 }
