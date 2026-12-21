@@ -85,13 +85,53 @@ if(OSCAIRN_STANDALONE OR OSCAIRN_ENGINE)
     add_subdirectory(audio)
     add_subdirectory(engine)
     # A MIDI monitor, to read what a controller sends (RFC 0024's controller profiles).
-    add_executable(oscairn_midi_monitor)
-    set_target_properties(oscairn_midi_monitor PROPERTIES OUTPUT_NAME "oscairn-midi-monitor")
-    target_sources(oscairn_midi_monitor PRIVATE ${PROJECT_SOURCE_DIR}/tools/midi-monitor/midi_monitor.cpp)
-    target_include_directories(oscairn_midi_monitor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/audio)
-    target_link_libraries(oscairn_midi_monitor PRIVATE oscairn_audio_host)
-    install(TARGETS oscairn_midi_monitor RUNTIME DESTINATION bin)
+    # The Rust CLI uses oscairn-audio-host directly and midir for device I/O.
+    # Keep the original executable target for file API/install/test consumers.
+    set(midi_monitor_crate "${PROJECT_SOURCE_DIR}/tools/midi-monitor/rust")
+    set(midi_monitor_dir "${CMAKE_BINARY_DIR}/midi-monitor-cargo")
+    set(midi_monitor_options --release --locked)
+    set(midi_monitor_env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION})
+    set(midi_monitor_home "$ENV{HOME}")
+    if(WIN32 AND midi_monitor_home STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{USERPROFILE}" midi_monitor_home)
+    endif()
+    if(NOT "$ENV{CARGO_HOME}" STREQUAL "")
+        list(APPEND midi_monitor_env "CARGO_HOME=$ENV{CARGO_HOME}")
+    else()
+        list(APPEND midi_monitor_env "CARGO_HOME=${midi_monitor_home}/.cargo")
+    endif()
+    if(NOT "$ENV{RUSTUP_HOME}" STREQUAL "")
+        list(APPEND midi_monitor_env "RUSTUP_HOME=$ENV{RUSTUP_HOME}")
+    else()
+        list(APPEND midi_monitor_env "RUSTUP_HOME=${midi_monitor_home}/.rustup")
+    endif()
+    if(OSCAIRN_UI_VENDOR)
+        list(APPEND midi_monitor_options --offline --config "source.crates-io.replace-with='oscairn-vendor'" --config "source.oscairn-vendor.directory='${OSCAIRN_UI_VENDOR}'")
+    endif()
+    if(CMAKE_CROSSCOMPILING)
+        set(midi_monitor_triple "${CMAKE_SYSTEM_PROCESSOR}-unknown-linux-gnu")
+        list(APPEND midi_monitor_options --target "${midi_monitor_triple}")
+        list(APPEND midi_monitor_env "CARGO_ENCODED_RUSTFLAGS=-Clinker=${CMAKE_C_COMPILER}" PKG_CONFIG_ALLOW_CROSS=1)
+        set(midi_monitor_executable "${midi_monitor_dir}/${midi_monitor_triple}/release/oscairn-midi-monitor${CMAKE_EXECUTABLE_SUFFIX}")
+    else()
+        set(midi_monitor_executable "${midi_monitor_dir}/release/oscairn-midi-monitor${CMAKE_EXECUTABLE_SUFFIX}")
+    endif()
+    add_custom_target(oscairn_midi_monitor_rust ALL
+        COMMAND ${CMAKE_COMMAND} -E env ${midi_monitor_env} ${SAMPLEPACK_CARGO} build ${midi_monitor_options}
+            --bin oscairn-midi-monitor --target-dir "${midi_monitor_dir}"
+        BYPRODUCTS "${midi_monitor_executable}"
+        WORKING_DIRECTORY "${midi_monitor_crate}"
+        COMMENT "cargo build oscairn-midi-monitor"
+        VERBATIM COMMAND_EXPAND_LISTS)
+    add_executable(oscairn_midi_monitor IMPORTED GLOBAL)
+    set_target_properties(oscairn_midi_monitor PROPERTIES IMPORTED_LOCATION "${midi_monitor_executable}")
+    add_dependencies(oscairn_midi_monitor oscairn_midi_monitor_rust)
+    install(IMPORTED_RUNTIME_ARTIFACTS oscairn_midi_monitor RUNTIME DESTINATION bin)
     add_test(NAME midi-monitor COMMAND oscairn_midi_monitor --self-test)
+    # Preserve the original executable target's file API during configure/generate.
+    file(GENERATE
+        OUTPUT "${CMAKE_BINARY_DIR}/midi-monitor-target-file.txt"
+        CONTENT "executable=$<TARGET_FILE:oscairn_midi_monitor>\ndirectory=$<TARGET_FILE_DIR:oscairn_midi_monitor>\n")
 endif()
 
 if(OSCAIRN_STANDALONE)

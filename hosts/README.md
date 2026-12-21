@@ -191,7 +191,7 @@ opens or closes it. None of this has been tried with a controller connected yet:
 numbers were read with the monitor, not played through the app.
 
 To read what a controller sends, build `oscairn-midi-monitor` (with the app or the engine) and
-run it from the build folder, for example `build-app/hosts/oscairn_midi_monitor_artefacts/RelWithDebInfo/oscairn-midi-monitor`:
+run it from the build folder, for example `build-app/midi-monitor-cargo/release/oscairn-midi-monitor`:
 it lists the MIDI inputs, prints every message (port, channel, type, number, value), and on Enter
 or Ctrl-C a table with a row per control (count, lowest and highest value, the values sent),
 ready to paste into a profile. `--list` only lists the inputs. Where there is no keyboard input

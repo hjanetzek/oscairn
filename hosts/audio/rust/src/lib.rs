@@ -11,6 +11,7 @@
 //! - `device_selection`: `DeviceSelection.h`'s device and channel selection rules;
 //! - `fifo`: `Fifo.h`'s lock-free single-producer single-consumer slot ring;
 //! - `midi_block`: `MidiBlock.h`'s physical MIDI block, with `midiToClap`'s conversion;
+//! - `midi_monitor`: the C++ monitor's event display and allocating summary table;
 //! - `midi_stream`: `MidiStream.h`'s raw MIDI byte stream splitter;
 //! - `null_backend`: `NullBackend.h`'s deterministic audio and MIDI test devices;
 //! - `raw_midi`: `RawMidi.h`'s sequencer port name derivation;
@@ -18,6 +19,7 @@
 //!
 //! `AudioSink::process` and `StreamData::render` allocate nothing and take no locks; ownership
 //! handoff is outside the paced callback loop. The audio, MIDI and FIFO paths do not panic on hostile input.
+//! `midi_monitor` is presentation/summary logic: its formatting and table allocate, and its CLI mutex is on MIDI input threads.
 //! The controller registry and surface queue synchronize their input and control threads; no test opens a
 //! device. The C++ headers stay in the engine and are the reference: `tests/` runs the same inputs through
 //! both and compares every output.
@@ -33,6 +35,7 @@ pub mod device_selection;
 pub mod fifo;
 mod json;
 pub mod midi_block;
+pub mod midi_monitor;
 pub mod midi_stream;
 pub mod null_backend;
 pub mod preinstalled_folder;
