@@ -319,10 +319,7 @@ fn configuration_folder() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(home));
     }
     if cfg!(windows) {
-        return std::env::var_os("APPDATA")
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join("Oscairn"))
-            .ok_or_else(|| "cannot find the user's configuration folder".into());
+        return windows_configuration_folder();
     }
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -335,6 +332,14 @@ fn configuration_folder() -> Result<PathBuf, String> {
     } else {
         Ok(home.join(".config/Oscairn"))
     }
+}
+
+fn windows_configuration_folder() -> Result<PathBuf, String> {
+    // SessionSetup.cpp returns an empty path when APPDATA is unavailable.
+    Ok(std::env::var_os("APPDATA")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join("Oscairn"))
+        .unwrap_or_default())
 }
 
 fn write_state(state: &State, data_home: &Path) -> Result<(), ControllerPortsError> {
@@ -521,3 +526,6 @@ impl ControllerPorts {
         out
     }
 }
+
+#[cfg(test)]
+mod windows_tests;
