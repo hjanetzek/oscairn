@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+#[cfg(all(test, unix))]
+mod unix_tests;
+
 pub use crate::profile::{control_groups, read_profile, ControlGroup, Profile};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -258,6 +261,59 @@ fn data_home() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".local/share/oscairn"))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod passwd {
+    use std::os::raw::{c_char, c_uint};
+
+    // Layouts from the macOS and Linux pwd.h declarations used by SessionSetup.cpp.
+    #[repr(C)]
+    pub struct Passwd {
+        _pw_name: *mut c_char,
+        _pw_passwd: *mut c_char,
+        _pw_uid: c_uint,
+        _pw_gid: c_uint,
+        #[cfg(target_os = "macos")]
+        _pw_change: i64,
+        #[cfg(target_os = "macos")]
+        _pw_class: *mut c_char,
+        _pw_gecos: *mut c_char,
+        pub pw_dir: *mut c_char,
+        _pw_shell: *mut c_char,
+        #[cfg(target_os = "macos")]
+        _pw_expire: i64,
+    }
+
+    unsafe extern "C" {
+        pub fn getuid() -> c_uint;
+        pub fn getpwuid(uid: c_uint) -> *mut Passwd;
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn passwd_home() -> PathBuf {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: getuid has no preconditions; getpwuid returns null or a pointer to static passwd storage.
+    let entry = unsafe { passwd::getpwuid(passwd::getuid()) };
+    if entry.is_null() {
+        return PathBuf::from("/");
+    }
+    // SAFETY: entry is non-null and points to a valid passwd; pw_dir is checked before use.
+    let directory = unsafe { (*entry).pw_dir };
+    if directory.is_null() {
+        return PathBuf::from("/");
+    }
+    // SAFETY: POSIX passwd strings are NUL-terminated, and directory is non-null.
+    let bytes = unsafe { CStr::from_ptr(directory) }.to_bytes().to_vec();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn passwd_home() -> PathBuf {
+    PathBuf::from("/")
+}
+
 fn configuration_folder() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("OSCAIRN_CONFIG_HOME").filter(|home| !home.is_empty()) {
         return Ok(PathBuf::from(home));
@@ -268,13 +324,16 @@ fn configuration_folder() -> Result<PathBuf, String> {
             .map(|home| PathBuf::from(home).join("Oscairn"))
             .ok_or_else(|| "cannot find the user's configuration folder".into());
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty()).unwrap_or_else(|| "/".into());
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(passwd_home);
     if cfg!(target_os = "macos") {
-        Ok(PathBuf::from(home).join("Library/Application Support/Oscairn"))
+        Ok(home.join("Library/Application Support/Oscairn"))
     } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|home| !home.is_empty()) {
         Ok(PathBuf::from(xdg).join("Oscairn"))
     } else {
-        Ok(PathBuf::from(home).join(".config/Oscairn"))
+        Ok(home.join(".config/Oscairn"))
     }
 }
 
