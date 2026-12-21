@@ -1979,6 +1979,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   and edits stay, and the choice is remembered for updates. Removing the package (`packages.uninstall`)
   removes its libraries and builds, and each asset library it carries unless another package carries it
   or something uses it.
+  Its answer is `{accepted:true,warnings?}`. `warnings` names each saved Performance or Sound whose
+  `dependencies.items` is satisfied at load-rule steps 1 or 2 by an item in the removed part, each
+  `{kind,id,name}` with `kind` `performance` or `sound`. Nothing is refused; another remaining copy
+  that is the load-rule pick suppresses the warning.
 - **Apps in packages** ([RFC 0022](rfcs/0022-apps-and-requests.md#packaging), #156). An `app` part
   installs this device's build only, after the libraries: into `Apps/<id>@<version>/<platform>/` in the
   data folder, the program its `app.json` names for this platform made runnable and nothing else (a
@@ -2056,8 +2060,9 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   | `files` | Files | read your library's files, and drives and folders you choose |
 - `packages.removal` takes `{id}` and optional `version` (absent: every installed version of the ID, as
   plugin packages install side by side) and says, changing nothing, what removing that package means:
-  `{package,dependents,unused}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
-  several are meant; `bytes` its size on disk). `dependents` is what needs it, each
+  `{package,dependents,unused,warnings?}`. `package` is `{id,version,kind,name,bytes}` (`version` empty when
+  several are meant; `bytes` its size on disk). `warnings` has the same meaning as for `packages.removePart`,
+  over the target package's library items; it is omitted when empty. `dependents` is what needs it, each
   `{kind,id,name,version,items}`: `library`, an installed library whose dependencies name it or whose
   items use its plugins or files, with `items` the number that do (0 when only its dependencies name
   it); `plugin` or `asset`, another package that needs it (an asset library's plugin package; `items`
@@ -2142,7 +2147,8 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `hideOfficial`: the app sets them from its profile at each start; they are not kept. With
   `hideOfficial` (heavily discouraged) the official repository is off until turned on; it is
   never removed; and the official publisher's key is not built in (`trust.list`). Each of these four returns `{"accepted":true}`.
-- `library.uninstall` takes `{library}`; `library.delete` takes `{id}`, any item's.
+- `library.uninstall` takes `{library}`; `library.delete` takes `{id}`, any item's. Its answer is
+  `{accepted:true,warnings?}`, with the same saved-Performance/Sound warnings as `packages.removePart`.
 - `library.query` items carry `library`: the installed library holding them, locked, or empty
   for the user's own, and, with a budget set, `unfit` when it does not fit this device: why, from
   its plugins' estimates ([RFC 0025](rfcs/0025-resource-budgets.md#status)); absent when it fits.

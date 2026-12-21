@@ -3,6 +3,7 @@
 //! matching core/control/src/json_rpc.cpp.
 
 use super::{boolean, fields, join, string, Failure, Result};
+use super::library::warnings_json;
 use crate::files::packages::Withdrawal;
 use crate::json::{quote, Value};
 use crate::session::{PackagePart, PackagePartInfo, Session};
@@ -111,7 +112,8 @@ pub(super) fn removal(session: &mut Session, p: &Value) -> Result<String> {
         })
         .collect();
     let unused: Vec<String> = r.unused.iter().map(|u| part_json(u, true)).collect();
-    Ok(format!(r#"{{"package":{},"dependents":{},"unused":{}}}"#, part_json(&r.package, true), join(&dependents), join(&unused)))
+    let warnings = if r.warnings.is_empty() { String::new() } else { format!(",\"warnings\":[{}]", warnings_json(&r.warnings)) };
+    Ok(format!(r#"{{"package":{},"dependents":{},"unused":{}{warnings}}}"#, part_json(&r.package, true), join(&dependents), join(&unused)))
 }
 
 pub(super) fn preinstalled(session: &mut Session, p: &Value) -> Result<String> {

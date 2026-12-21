@@ -1302,6 +1302,7 @@ namespace oscairn
             auto partsJson=[](const std::vector<Control::PackagePartInfo>& list){std::vector<std::string> out;for(const auto& q:list)out.push_back("{\"kind\":"+quote(q.kind)+",\"role\":"+quote(q.role)+",\"id\":"+quote(q.id)+
                 ",\"version\":"+quote(q.version)+",\"name\":"+quote(q.name)+",\"platform\":"+quote(q.platform)+",\"items\":"+std::to_string(q.items)+",\"size\":"+std::to_string(q.size)+",\"installed\":"+std::to_string(q.installed)+",\"here\":"+(q.here?"true":"false")+
                 (q.kind=="app"?",\"status\":"+quote(q.status):std::string())+'}');return join(out);};
+            auto warningsJson=[](const std::vector<Control::RemovalWarning>& list){std::vector<std::string> out;for(const auto& w:list)out.push_back("{\"kind\":"+quote(w.kind)+",\"id\":"+quote(w.id)+",\"name\":"+quote(w.name)+'}');return join(out);};
             auto optionalOf=[&](Value v){std::optional<std::vector<std::string>> out;if(const auto o=member(v,"optional")){out.emplace();for(auto t:array(o,4096,0))out->push_back(std::string(string(t)));}return out;};
             // Libraries from archives (RFC 0021).
             if(method=="library.contents" || method=="library.install") {
@@ -1338,9 +1339,10 @@ namespace oscairn
             if(method=="library.uninstall" || method=="library.delete") {
                 const bool uninstall=method=="library.uninstall";
                 fields(p,{uninstall?"library":"id"});const auto id=std::string(string(member(p,uninstall?"library":"id")));
-                try{if(uninstall)c.uninstallLibrary(id);else c.deleteLibraryItem(id);}
+                std::vector<Control::RemovalWarning> warnings;
+                try{if(uninstall)c.uninstallLibrary(id);else warnings=c.deleteLibraryItem(id);}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
-                return R"({"accepted":true})";
+                return std::string(R"({"accepted":true)")+(warnings.empty()?"":",\"warnings\":"+warningsJson(warnings))+'}';
             }
             // The plugin store (RFC 0006).
             if(method=="plugins.list") {
@@ -1526,7 +1528,8 @@ namespace oscairn
                 struct Clear { Control& c; bool active; ~Clear() { if(active)c.confirmApps({}); } } clear{c,add};
                 try{
                     if(add)return "{\"job\":"+std::to_string(c.addPackagePart(id,part))+'}';
-                    c.removePackagePart(id,part);return R"({"accepted":true})";
+                    const auto warnings=c.removePackagePart(id,part);
+                    return std::string(R"({"accepted":true)")+(warnings.empty()?"":",\"warnings\":"+warningsJson(warnings))+'}';
                 }catch(const std::invalid_argument& e){throw Failure{-32602,e.what()};}
                 catch(const std::logic_error& e){throw Failure{-32007,e.what(),R"({"reason":"busy"})"};}
                 catch(const std::exception& e){throw Failure{-32005,e.what()};}
@@ -1561,7 +1564,7 @@ namespace oscairn
                         dependents.push_back("{\"kind\":"+quote(d.kind)+",\"id\":"+quote(d.id)+",\"name\":"+quote(d.name)+",\"version\":"+quote(d.version)+",\"items\":"+std::to_string(d.items)+(d.kind=="own"?",\"examples\":"+join(examples):"")+'}');
                     }
                     for(const auto& u:r.unused)unused.push_back(part(u,true));
-                    return "{\"package\":"+part(r.package,true)+",\"dependents\":"+join(dependents)+",\"unused\":"+join(unused)+'}';
+                    return "{\"package\":"+part(r.package,true)+",\"dependents\":"+join(dependents)+",\"unused\":"+join(unused)+(r.warnings.empty()?"":",\"warnings\":"+warningsJson(r.warnings))+'}';
                 }catch(const std::exception& e){throw Failure{-32005,e.what()};}
             }
             // The packages that come with this release, and how installing them goes (RFC 0031).

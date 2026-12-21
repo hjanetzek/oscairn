@@ -804,7 +804,12 @@ namespace oscairn
         auto d=impl_->call("packages.addPart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}');
         return uint64_t(integer(field(field(d.get(),"result"),"job")));
     }
-    void RemoteControl::removePackagePart(const std::string& id,const std::string& part) { impl_->call("packages.removePart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}',60000); }
+    std::vector<Control::RemovalWarning> RemoteControl::removePackagePart(const std::string& id,const std::string& part) {
+        auto d=impl_->call("packages.removePart","{\"id\":"+quote(id)+",\"part\":"+quote(part)+'}',60000);
+        std::vector<Control::RemovalWarning> out;
+        if(const auto w=detail::member(field(d.get(),"result"),"warnings"))for(auto x:array(w))out.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
+        return out;
+    }
     namespace { Control::Withdrawal withdrawal(V x){V w=detail::member(x,"withdrawn");return w && w->type==json_type_object?Control::Withdrawal{string(field(w,"repository")),string(field(w,"reason")),string(field(w,"date"))}:Control::Withdrawal{};} }
     std::vector<Control::InstalledPackage> RemoteControl::installedPackages() {
         auto d=impl_->call("packages.installed","{}");std::vector<InstalledPackage> out;
@@ -815,9 +820,10 @@ namespace oscairn
     namespace { Control::PackagePart part(V x){V b=detail::member(x,"bytes");return {string(field(x,"id")),string(field(x,"version")),string(field(x,"kind")),string(field(x,"name")),b?uint64_t(integer(b)):0};} }
     Control::PackageRemoval RemoteControl::packageRemoval(const std::string& id,const std::string& version) {
         auto d=impl_->call("packages.removal","{\"id\":"+quote(id)+(version.empty()?std::string():",\"version\":"+quote(version))+'}',60000);auto r=field(d.get(),"result");
-        PackageRemoval out{part(field(r,"package")),{},{}};
+        PackageRemoval out{part(field(r,"package")),{},{},{}};
         for(auto x:array(field(r,"dependents")))out.dependents.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name")),string(field(x,"version")),uint32_t(integer(field(x,"items"))),detail::member(x,"examples")?strings(field(x,"examples")):std::vector<std::string>()});
         for(auto x:array(field(r,"unused")))out.unused.push_back(part(x));
+        if(const auto w=detail::member(r,"warnings"))for(auto x:array(w))out.warnings.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
         return out;
     }
     std::vector<Control::PackagePart> RemoteControl::uninstallPackage(const std::string& id,const std::string& version,const std::vector<std::string>& withUnused,bool allUnused,bool evenIfUsed,bool withData) {
@@ -932,7 +938,12 @@ namespace oscairn
     std::string RemoteControl::libraryCopy(const std::string& id) {
         auto d=impl_->call("library.copy","{\"id\":"+quote(id)+'}',30000);return string(field(field(d.get(),"result"),"id"));
     }
-    void RemoteControl::deleteLibraryItem(const std::string& id) { impl_->call("library.delete","{\"id\":"+quote(id)+'}',30000); }
+    std::vector<Control::RemovalWarning> RemoteControl::deleteLibraryItem(const std::string& id) {
+        auto d=impl_->call("library.delete","{\"id\":"+quote(id)+'}',30000);
+        std::vector<Control::RemovalWarning> out;
+        if(const auto w=detail::member(field(d.get(),"result"),"warnings"))for(auto x:array(w))out.push_back({string(field(x,"kind")),string(field(x,"id")),string(field(x,"name"))});
+        return out;
+    }
     uint32_t RemoteControl::libraryRescan() {
         auto d=impl_->call("library.rescan","{}",30000);return static_cast<uint32_t>(integer(field(field(d.get(),"result"),"items")));
     }

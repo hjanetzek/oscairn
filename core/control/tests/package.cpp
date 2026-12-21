@@ -487,6 +487,115 @@ int main()
                       "plugin-first order activates model items immediately");
             }
 
+            // RFC 0052 slice 8: deleting a model names both saved document kinds that use its step 1 pick.
+            {
+                clearType();
+                const auto h = root / "home-delete-warning";
+                setHome(h);
+                Session s(48000, 64);
+                s.installArchive(pluginOlib.string(), true);
+                s.installArchive(modelOlib.string(), true);
+                const auto models = s.assetItems("org.oscairn.organ.voicing", 0).items;
+                check(models.size() == 1, "the deletion fixture has one installed model");
+                if(models.size() == 1)
+                {
+                    const auto hash = models[0].hash;
+                    auto saved = [&](const fs::path& folder, const std::string& file, const std::string& format, const std::string& version, const std::string& id, const std::string& name, const std::string& dependency) {
+                        write(folder / file,
+                              "{\"format\":\"" + format + "\",\"version\":" + version +
+                              ",\"info\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"\",\"origin\":null},"
+                              "\"dependencies\":{\"items\":[{\"type\":\"org.oscairn.organ.voicing\",\"id\":\"" + dependency + "\",\"sha256\":\"" + hash + "\"}]},"
+                              "\"nodes\":[{\"key\":\"node-1\",\"name\":\"organ\",\"plugin\":{\"format\":\"clap\",\"id\":\"org.test.organ\",\"version\":\"1.0.0\",\"pathHint\":\"\"},\"inputs\":[],\"outputs\":[],\"noteInputs\":1,\"noteOutputs\":0,\"sound\":null,\"assets\":[{\"library\":\"\",\"path\":\"org.oscairn.organ.voicing:" + dependency + "\",\"sha256\":\"" + hash + "\",\"optional\":true}]}],"
+                              "\"parts\":[],\"lock\":{\"plugins\":[]}}");
+                    };
+                    saved(h / "Performances/Saved.oscairn", "performance.json", "oscairn.performance", "14", "aaaaaaaaaaaaaaaa", "Saved Performance", "other-id"); // step 2: same hash, another ID
+                    saved(h / "Sounds/Saved.osound", "sound.json", "oscairn.sound", "9", "bbbbbbbbbbbbbbbb", "Saved Sound", "b3-1958"); // step 1: exact ID and hash
+                    s.libraryRescan();
+                    const auto warnings = s.deleteLibraryItem(models[0].id);
+                    check(warnings.size() == 2 &&
+                          std::any_of(warnings.begin(), warnings.end(), [](const auto& w) { return w.kind == "performance" && w.id == "aaaaaaaaaaaaaaaa" && w.name == "Saved Performance"; }) &&
+                          std::any_of(warnings.begin(), warnings.end(), [](const auto& w) { return w.kind == "sound" && w.id == "bbbbbbbbbbbbbbbb" && w.name == "Saved Sound"; }),
+                          "library.delete names the saved Performance and Sound using the removed model");
+                }
+            }
+
+            // RFC 0052 slice 8: a package preview and an optional part removal name the same saved users.
+            {
+                clearType();
+                auto optionalManifest = modelManifest;
+                const auto role = optionalManifest.find("\"role\":\"required\"");
+                optionalManifest.replace(role, std::string("\"role\":\"required\"").size(), "\"role\":\"optional\"");
+                const auto optionalOlib = root / "hammond-optional.olib";
+                writePackage4(optionalOlib, optionalManifest, {modelSrc});
+                const auto h = root / "home-package-warning";
+                setHome(h);
+                Session s(48000, 64);
+                s.installArchive(pluginOlib.string(), true);
+                s.installArchive(optionalOlib.string(), true);
+                const auto models = s.assetItems("org.oscairn.organ.voicing", 0).items;
+                check(models.size() == 1, "the package warning fixture has one installed model");
+                if(models.size() == 1)
+                {
+                    const auto hash = models[0].hash;
+                    auto saved = [&](const fs::path& folder, const std::string& file, const std::string& format, const std::string& version, const std::string& id, const std::string& name) {
+                        write(folder / file,
+                              "{\"format\":\"" + format + "\",\"version\":" + version +
+                              ",\"info\":{\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"\",\"origin\":null},"
+                              "\"dependencies\":{\"items\":[{\"type\":\"org.oscairn.organ.voicing\",\"id\":\"b3-1958\",\"sha256\":\"" + hash + "\"}]},"
+                              "\"nodes\":[{\"key\":\"node-1\",\"name\":\"organ\",\"plugin\":{\"format\":\"clap\",\"id\":\"org.test.organ\",\"version\":\"1.0.0\",\"pathHint\":\"\"},\"inputs\":[],\"outputs\":[],\"noteInputs\":1,\"noteOutputs\":0,\"sound\":null,\"assets\":[{\"library\":\"\",\"path\":\"org.oscairn.organ.voicing:b3-1958\",\"sha256\":\"" + hash + "\",\"optional\":true}]}],"
+                              "\"parts\":[],\"lock\":{\"plugins\":[]}}");
+                    };
+                    saved(h / "Performances/Saved.oscairn", "performance.json", "oscairn.performance", "14", "aaaaaaaaaaaaaaaa", "Saved Performance");
+                    saved(h / "Sounds/Saved.osound", "sound.json", "oscairn.sound", "9", "bbbbbbbbbbbbbbbb", "Saved Sound");
+                    s.libraryRescan();
+                    const auto preview = s.packageRemoval("org.oscairn.organ.hammond", {});
+                    check(preview.warnings.size() == 2, "packages.removal names both saved users of the package's model");
+                    const auto warnings = s.removePackagePart("org.oscairn.organ.hammond", "org.oscairn.organ.hammond");
+                    check(warnings.size() == 2 &&
+                          std::any_of(warnings.begin(), warnings.end(), [](const auto& w) { return w.kind == "performance" && w.name == "Saved Performance"; }) &&
+                          std::any_of(warnings.begin(), warnings.end(), [](const auto& w) { return w.kind == "sound" && w.name == "Saved Sound"; }),
+                          "packages.removePart names both saved users of the optional part's model");
+                }
+            }
+
+            // RFC 0052's load rule picks the first exact copy: another remaining copy means no warning.
+            {
+                clearType();
+                auto optionalManifest = modelManifest;
+                const auto role = optionalManifest.find("\"role\":\"required\"");
+                optionalManifest.replace(role, std::string("\"role\":\"required\"").size(), "\"role\":\"optional\"");
+                const auto optionalOlib = root / "hammond-optional-copy.olib";
+                writePackage4(optionalOlib, optionalManifest, {modelSrc});
+                const auto h = root / "home-copy-warning";
+                setHome(h);
+                Session s(48000, 64);
+                s.installArchive(pluginOlib.string(), true);
+                s.installArchive(optionalOlib.string(), true);
+                auto otherDoc = b3Doc;
+                otherDoc.replace(otherDoc.find("1958 B3"), 7, "0 first");
+                write(h / "Libraries/other-models/library.json",
+                      R"({"format":"oscairn.library","version":1,"id":"other-models","name":"Other","items":[{"kind":"org.oscairn.organ.voicing","id":"b3-1958","name":"0 first","path":"Voicings/0 first.ovoicing","signatures":[]}]})");
+                write(h / "Libraries/other-models/Voicings/0 first.ovoicing/voicing.json", otherDoc);
+                s.libraryRescan();
+                const auto models = s.assetItems("org.oscairn.organ.voicing", 0).items;
+                check(models.size() == 2 && models[0].name == "0 first" && models[0].hash == models[1].hash,
+                      "the other exact copy sorts first and has the same managed hash");
+                if(models.size() == 2)
+                {
+                    const auto hash = models[0].hash;
+                    write(h / "Performances/Saved.oscairn/performance.json",
+                          "{\"format\":\"oscairn.performance\",\"version\":14,\"info\":{\"id\":\"aaaaaaaaaaaaaaaa\",\"name\":\"Saved Performance\",\"description\":\"\",\"tags\":[],\"color\":\"\",\"revision\":\"r\",\"parent\":\"\",\"hash\":\"\",\"origin\":null},"
+                          "\"dependencies\":{\"items\":[{\"type\":\"org.oscairn.organ.voicing\",\"id\":\"b3-1958\",\"sha256\":\"" + hash + "\"}]},"
+                          "\"nodes\":[{\"key\":\"node-1\",\"name\":\"organ\",\"plugin\":{\"format\":\"clap\",\"id\":\"org.test.organ\",\"version\":\"1.0.0\",\"pathHint\":\"\"},\"inputs\":[],\"outputs\":[],\"noteInputs\":1,\"noteOutputs\":0,\"sound\":null,\"assets\":[{\"library\":\"\",\"path\":\"org.oscairn.organ.voicing:b3-1958\",\"sha256\":\"" + hash + "\",\"optional\":true}]}],\"parts\":[],\"lock\":{\"plugins\":[]}}");
+                    s.libraryRescan();
+                    const auto preview = s.packageRemoval("org.oscairn.organ.hammond", {});
+                    check(preview.warnings.empty(), "packages.removal does not warn when another exact copy is picked");
+                    const auto warnings = s.removePackagePart("org.oscairn.organ.hammond", "org.oscairn.organ.hammond");
+                    check(warnings.empty(), "packages.removePart does not warn when another exact copy remains");
+                    check(fs::exists(h / "Libraries/other-models/Voicings/0 first.ovoicing/voicing.json"), "the satisfying copy stays installed");
+                }
+            }
+
             // Hostile dormant inputs: each limit / rule refuses cleanly with nothing installed.
             {
                 clearType();

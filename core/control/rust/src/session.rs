@@ -94,6 +94,14 @@ pub use scenes::{LaneState, Launch, PartState, Scene, SceneCurve, WireMix, WireR
 pub use trust::{SigningKey, TrustError, TrustedKey};
 pub use versions::{VersionChange, VersionError, VersionItem, VersionJob, VersionModel, VersionMove, VersionScope, VersionUndone, VersionUsed};
 
+
+/// RFC 0052 slice 8: a saved Performance or Sound named by a removal warning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemovalWarning {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+}
 /// Session::sessionStatus (control.h's SessionStatus): host and session telemetry for `session.status`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionStatus {
