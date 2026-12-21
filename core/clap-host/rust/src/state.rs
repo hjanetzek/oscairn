@@ -199,4 +199,16 @@ mod tests {
         std::fs::remove_file(path).map_err(|e| e.to_string())?;
         Ok(())
     }
+    // StateFiles.h reads exactly file_size bytes; procfs makes that prefix distinction deterministic.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_uses_the_metadata_sized_prefix() -> Result<(), String> {
+        let path = std::path::Path::new("/proc/self/status");
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        assert_eq!(size, 0, "procfs must report its metadata size separately from its contents");
+        assert!(!std::fs::read(path).map_err(|e| e.to_string())?.is_empty());
+        let data = super::read(path, 1).map_err(|e| e.message)?;
+        assert!(data.is_empty(), "the read must stop at the metadata-sized prefix");
+        Ok(())
+    }
 }
