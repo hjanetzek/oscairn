@@ -50,7 +50,7 @@ namespace
         fs::create_directories(build);
         fs::create_directories(library);
         fs::copy(fixture, build / fixture.filename(), fs::copy_options::recursive);
-        const auto host = loadPlugin(fixture, c.plugin, 48000, 256, ProcessingMode::Realtime);
+        const auto host = loadPlugin(fixture.string(), c.plugin, 48000, 256, ProcessingMode::Realtime);
         const auto version = host->descriptor().version;
         write(build / "Layouts/picker.json",
               R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},)"
