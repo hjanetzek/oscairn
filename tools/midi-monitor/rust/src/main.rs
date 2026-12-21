@@ -7,9 +7,8 @@ mod signal;
 
 use cli::Mode;
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
-use monitor::Monitor;
+use monitor::{Monitor, MonitorStream};
 use oscairn_audio_host::midi_monitor::self_test;
-use oscairn_audio_host::midi_stream::MidiStream;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -113,7 +112,7 @@ fn run(mode: Mode) -> Result<(), String> {
     for (port, name) in ports {
         let callback_monitor = Arc::clone(&monitor);
         let callback_name = name.clone();
-        let mut stream = MidiStream::new();
+        let mut stream = MonitorStream::new();
         let connection = MidiInput::new("oscairn-midi-monitor")
             .map_err(|error| error.to_string())
             .and_then(|mut input| {
