@@ -305,6 +305,46 @@ int main()
         expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[1e999]])") + tail, "knobs.json", "is not a whole number");
         expect(head + sel + "," + widget(R"(,"selection":"op","parameters":[{"id":1}],"knobs":[[0],[9223372036854775808]])") + tail, "knobs.json", "is not a bound parameter index (0 to 0)");
     }
+    // The host's item picker (RFC 0052): ids and types, optional names and versions, and a mode filter
+    // whose parameter must be stepped. The same id is unique across all of a plugin's layout files.
+    {
+        auto modes = ps;
+        Control::ParamInfo mode = param(300, "Mode", 0, 0);
+        mode.stepped = true;
+        modes.push_back(mode);
+        const auto picker = [](const std::string& fields) { return R"({"element":"item-picker",)" + fields + "}"; };
+        const auto one = picker(R"("id":"reverb","type":"org.oscairn.effects.reverb-model","label":"Model","none":"None","maxVersion":1)");
+        const auto two = picker(R"("id":"reverb-2","type":"org.oscairn.effects.reverb-model","maxVersion":0,"filter":{"field":"mode","param":300})");
+        check(layoutError(layout(one + "," + two), "pickers.json", modes).empty(), "single and multiple pickers, including a mode filter, pass");
+        for(const auto& [element, why] : std::vector<std::pair<std::string, std::string>>{
+                 {picker(R"("type":"org.example.model")"), "needs a \"id\""},
+                 {picker(R"("id":"","type":"org.example.model")"), "1 to 32 bytes"},
+                 {picker(R"("id":"Reverb","type":"org.example.model")"), "1 to 32 bytes"},
+                 {picker(R"("id":"reverb")"), "needs a \"type\""},
+                 {picker(R"("id":"reverb","type":"oscairn.performance")"), "item type's ID"},
+                 {picker(R"("id":"reverb","type":"org..model")"), "item type's ID"},
+                 {picker(R"("id":"reverb","type":"org.example.model","none":"")"), "1 to 32 bytes"},
+                 {picker(R"("id":"reverb","type":"org.example.model","maxVersion":-1)"), "0 to 4294967295"},
+                 {picker(R"("id":"reverb","type":"org.example.model","maxVersion":1.5)"), "whole number"},
+                 {picker(R"("id":"reverb","type":"org.example.model","maxVersion":4294967296)"), "0 to 4294967295"},
+                 {picker(R"("id":"reverb","type":"org.example.model","filter":{"field":"Mode","param":300})"), "1 to 32 bytes"},
+                 {picker(R"("id":"reverb","type":"org.example.model","filter":{"field":"mode","param":1})"), "not stepped"},
+                 {picker(R"("id":"reverb","type":"org.example.model","filter":{"field":"mode","param":999})"), "resolves to no parameter"},
+                 {picker(R"("id":"reverb","type":"org.example.model","filter":{"field":"mode","param":0})"), "resolves to no parameter with id 0"},
+                 {picker(R"("id":"reverb","type":"org.example.model","filter":{"field":"mode","param":4294967296})"), "is not a parameter id"},
+                 {picker(R"("id":"reverb","type":"org.example.model","parameter":{"id":1})"), "field the format does not define"},
+                 {picker(R"("id":"reverb","type":"org.example.model","fallback":{"element":"label"})"), "field the format does not define"}})
+            check(!layoutError(layout(element), "bad-picker.json", modes).empty() && layoutError(layout(element), "bad-picker.json", modes).find(why) != std::string::npos,
+                  "item-picker refused for " + why);
+        check(!layoutError(layout(one + "," + one), "duplicate.json", modes).empty(), "a picker id used twice is refused");
+        std::set<std::string> ids;
+        check(layoutError(layout(one), "one.json", modes, ids).empty(), "the first layout file's picker is valid");
+        check(!layoutError(layout(one), "two.json", modes, ids).empty(), "the same picker id in another layout file is refused");
+        std::set<std::string> untouched;
+        check(!layoutError(layout(picker(R"("id":"bad","type":"oscairn.performance")")), "bad.json", modes, untouched).empty(), "an invalid picker is refused");
+        check(untouched.empty(), "a refused file does not commit picker ids");
+    }
+
     // Not JSON at all.
     check(layoutError("not json", "x.json", ps).find("not valid JSON") != std::string::npos, "a file that is not JSON is refused");
 

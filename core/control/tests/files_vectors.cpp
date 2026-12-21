@@ -966,6 +966,51 @@ namespace
         out.push_back(file("2", widget + R"(,"selection":"op"},{"element":"selection","id":"op","count":2})"));
         return out;
     }
+    // The item-picker element (RFC 0052), against the real part10 parameter set: two pickers of one
+    // type, one filtered by its stepped mode parameter (id 1; id 6 is continuous).
+    std::string itemPickerLayout()
+    {
+        return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[)"
+               R"({"element":"item-picker","id":"reverb","type":"org.oscairn.effects.reverb-model","label":"Model","none":"Oscairn","maxVersion":1},)"
+               R"({"element":"item-picker","id":"reverb-2","type":"org.oscairn.effects.reverb-model","maxVersion":0,"filter":{"field":"mode","param":1},"place":{"x":0,"y":0,"w":3,"h":1}}]}]})";
+    }
+    // Valid boundaries, then each picker rule broken: ids/types/names/version/filter and strict fields.
+    std::vector<std::string> itemPickerCases()
+    {
+        const auto file = [](const std::string& elements) {
+            return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[)" + elements + "]}]}";
+        };
+        const auto picker = [](const std::string& fields) { return R"({"element":"item-picker",)" + fields + "}"; };
+        const std::string base = R"("id":"reverb","type":"org.example.model")";
+        std::vector<std::string> out;
+        out.push_back(file(picker(base)));
+        const std::string boundary = picker(R"("id":")" + std::string(32, 'a') + R"(","type":"org.)" + std::string(124, 'a') +
+                                           R"(","none":")" + std::string(32, 'n') + R"(","maxVersion":4294967295,"filter":{"field":")" + std::string(32, 'f') + R"(","param":1})");
+        out.push_back(file(boundary));
+        out.push_back(file(picker(base) + "," + picker(base)));
+        out.push_back(file(picker(R"("type":"org.example.model")")));
+        out.push_back(file(picker(R"("id":"reverb")")));
+        for(const std::string& id : std::vector<std::string>{std::string(), "Reverb", "a_b", std::string(33, 'a'), "bad\\n"})
+            out.push_back(file(picker(R"("id":")" + id + R"(","type":"org.example.model")")));
+        for(const std::string& type : std::vector<std::string>{std::string(), "org", "Org.example.model", "org..model", "oscairn.performance", "../org.example.model", "org." + std::string(125, 'a')})
+            out.push_back(file(picker(R"("id":"reverb","type":")" + type + R"(")")));
+        for(const std::string& none : std::vector<std::string>{std::string(), std::string(33, 'n'), "5", "true"})
+            out.push_back(file(picker(R"("id":"reverb","type":"org.example.model","none":)" + (none == "5" || none == "true" ? none : "\"" + none + "\""))));
+        for(const char* max : {"-1", "1.5", "\"1\"", "4294967296", "1e999"})
+            out.push_back(file(picker(std::string(R"("id":"reverb","type":"org.example.model","maxVersion":)") + max)));
+        for(const std::string& filter : {std::string(R"("filter":5)"), std::string(R"("filter":{})"),
+                                         std::string(R"("filter":{"field":"","param":1})"), std::string(R"("filter":{"field":"Mode","param":1})"),
+                                         R"("filter":{"field":")" + std::string(33, 'f') + R"(","param":1})",
+                                         std::string(R"("filter":{"field":"mode"})"), std::string(R"("filter":{"field":"mode","param":-1})"),
+                                         std::string(R"("filter":{"field":"mode","param":1.5})"), std::string(R"("filter":{"field":"mode","param":999})"),
+                                         std::string(R"("filter":{"field":"mode","param":6})"), std::string(R"("filter":{"field":"mode","param":1,"extra":0})")})
+            out.push_back(file(picker(R"("id":"reverb","type":"org.example.model",)" + filter)));
+        out.push_back(file(picker(base + R"(,"parameter":{"id":1})")));
+        out.push_back(file(picker(base + R"(,"fallback":{"element":"label"})")));
+        out.push_back(file(picker(base + R"(,"look":1)")));
+        return out;
+    }
+
     int64_t stampOf(const fs::path& f)
     {
         std::error_code e;
@@ -2298,6 +2343,9 @@ namespace
         // The selection (#716), after them.
         all("layout", "check", "layout-selection", selectionLayout());
         for(auto& text : selectionCases()) out.push_back({"layout", "check", std::move(text)});
+        // The item picker (RFC 0052), after the other layout elements.
+        out.push_back({"layout", "part10", itemPickerLayout()});
+        for(auto& text : itemPickerCases()) out.push_back({"layout", "part10", std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());
