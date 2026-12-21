@@ -1098,6 +1098,7 @@ impl Node {
         self.request(wire::HAS_ITEM_CHOICE, &[]).and_then(|mut r| Ok(r.u8()? != 0)).unwrap_or(false)
     }
     /// oscairn.item-choice/draft-1's set_item (RFC 0052), forwarded as one exchange with the worker's main thread.
+    #[allow(clippy::unnecessary_cast)] // c_char is u8 on some targets
     pub fn set_item(&self, picker: &[u8], type_: &[u8], item: Option<&oscairn_clap_sys::oscairn_item_t>) -> R<()> {
         let _lock = self.control_for()?;
         let mut w = self.header(wire::SET_ITEM);
