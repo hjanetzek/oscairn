@@ -1216,6 +1216,13 @@ impl Graph {
             held_off: a.held_off.load(Relaxed),
         })
     }
+    /// Graph::outputGuard: the output guard's total and current run for `node` (none if not here).
+    pub fn output_guard(&self, node: u32) -> (u64, u32) {
+        self.hosts.get(&node).map_or((0, 0), |n| {
+            let a = &n.activity;
+            (a.bad_output.load(Relaxed), a.bad_run.load(Relaxed))
+        })
+    }
 
     /// Graph::sounding: voice count currently sounding on `node`, or `u32::MAX` when absent.
     pub fn sounding(&self, node: u32) -> u32 {
