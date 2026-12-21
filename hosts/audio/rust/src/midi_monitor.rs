@@ -114,20 +114,50 @@ impl Summary {
                 port, channel, event_type, number, stats.count, stats.low, stats.high
             ));
             out.push_str(&row);
-            let mut shown = 0;
-            for value in &stats.values {
+            for (shown, value) in stats.values.iter().enumerate() {
                 if shown == 24 {
                     out.push_str(" ...");
                     break;
                 }
                 out.push(' ');
                 out.push_str(&value.to_string());
-                shown += 1;
             }
             out.push('\n');
         }
         out
     }
+}
+
+/// Runs the C++ monitor's `--self-test` checks without opening a MIDI device.
+pub fn self_test() -> Result<(), String> {
+    let cc = describe("SMK37 Elite", &[0xB0, 74, 65]).ok_or_else(|| "a CC's line".to_string())?;
+    if line(&cc) != "SMK37 Elite                  ch 1  cc            74   65" {
+        return Err("a CC's line".into());
+    }
+    let bend = describe("SMK37 Elite", &[0xE0, (8292 & 0x7F) as u8, (8292 >> 7) as u8]).ok_or_else(|| "pitch bend".to_string())?;
+    if bend.event_type != "pitch-bend" || bend.value != 100 || bend.number != -1 {
+        return Err("pitch bend, centered on 0".into());
+    }
+    let pad = describe("SMK37 Elite", &[0x99, 36, 100]).ok_or_else(|| "a pad's note".to_string())?;
+    if pad.event_type != "note-on" || pad.channel != 10 || pad.number != 36 || pad.value != 100 {
+        return Err("a pad's note".into());
+    }
+    if describe("SMK37 Elite", &[0xF8]).is_some() {
+        return Err("clock is left out".into());
+    }
+    let off = describe("SMK37 Elite", &[0x90, 36, 0]).ok_or_else(|| "a note release".to_string())?;
+    if off.event_type != "note-off" {
+        return Err("a note on with no velocity is a note off".into());
+    }
+    let mut summary = Summary::default();
+    for value in [1, 1, 65, 69] {
+        let event = describe("SMK37 Elite", &[0xB0, 19, value]).ok_or_else(|| "a control".to_string())?;
+        summary.add(&event);
+    }
+    if !summary.table().contains("SMK37 Elite                  1  cc            19   4      1    69   1 65 69") {
+        return Err("a control's row: count, low, high, values".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
