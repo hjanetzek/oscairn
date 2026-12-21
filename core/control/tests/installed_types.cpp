@@ -186,7 +186,7 @@ int main()
         {
             device(temp.path / "builtin-hash");
             write(temp.path / "builtin-hash/Performances/One.oscairn/performance.json",
-                  R"({"format":"oscairn.performance","version":13,"info":{"id":"builtin-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"nodes":[]})");
+                  R"({"format":"oscairn.performance","version":14,"info":{"id":"builtin-one","name":"One","description":"","tags":[],"color":"","revision":"r","parent":"","hash":"claimed","origin":null},"dependencies":{"items":[]},"nodes":[]})");
             write(temp.path / "builtin-hash/Performances/One.oscairn/payload.txt", "auxiliary");
             Session s(48000, 64);
             const auto items = s.assetItems("oscairn.performance", 0);

@@ -176,6 +176,7 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_install.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/find_item.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/versions.txt")
 # Not in a ThreadSanitizer build: there the fixture plugins need the TSan runtime, which the Rust driver does not link, so it cannot load them.
 if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
@@ -232,6 +233,10 @@ set(control_posix_transcripts "")
 set(control_posix_fixtures "")
 if(OSCAIRN_POSIX_HOST)
     set(control_posix_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/performance_save_assets.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_invalid.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_missing_nodes.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_library.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/instrument_pool.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/key_harmony.txt")
     set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture> --fixture follower=$<TARGET_FILE:oscairn-follower-fixture>)
@@ -244,7 +249,8 @@ set(control_items_fixtures
     --fixture empty=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/empty.olib
     --fixture one=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/one.olib
     --fixture two=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/two.olib
-    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib)
+    --fixture many=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/many.olib
+    --fixture catalog=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/catalog-repo)
 file(GLOB control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/*.txt")
 list(REMOVE_ITEM control_replay_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/apps_engine_socket.txt") # socket-only
 list(APPEND control_replay_transcripts ${control_posix_transcripts})
@@ -692,6 +698,13 @@ add_test(NAME control-performance COMMAND oscairn-performance-test
 set_tests_properties(control-performance PROPERTIES TIMEOUT 60)
 if(CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     set_tests_properties(control-performance PROPERTIES TIMEOUT 600) # 58 to 59 s in CI's ThreadSanitizer job
+endif()
+
+if(OSCAIRN_POSIX_HOST)
+add_executable(oscairn-dependencies-test tests/dependencies.cpp)
+target_link_libraries(oscairn-dependencies-test PRIVATE oscairn_control)
+add_test(NAME control-dependencies COMMAND oscairn-dependencies-test $<TARGET_FILE:oscairn-sample-fixture>)
+set_tests_properties(control-dependencies PROPERTIES TIMEOUT 120)
 endif()
 # Issue 475, engine part: Performances prepared ahead in a list, used by the open that matches them.
 add_executable(oscairn-warmth-test tests/warmth.cpp)

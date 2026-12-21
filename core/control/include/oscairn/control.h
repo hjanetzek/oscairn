@@ -561,7 +561,10 @@ namespace oscairn
         // signer of each build installed or refused. otherBuild: a different build of one of its
         // plugins was here already and kept (said in notes; not sent on its own). dependencies: a
         // repository install's packages it installed first because the package needs them, each ID and version.
-        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
+        // missingItems (RFC 0052): each model item the installed Performances and Sounds name that
+        // neither the archive nor the device has with that hash, {type, id, sha256}, sorted.
+        struct ItemRef { std::string type, id, sha256; };
+        struct Installed { uint32_t added = 0, skipped = 0; std::vector<std::string> notes; std::vector<Signer> code; bool otherBuild = false; std::vector<std::pair<std::string, std::string>> dependencies = {}; std::vector<ItemRef> missingItems = {}; std::optional<ModelsFor> modelsFor = std::nullopt; };
         // A format 4 package (RFC 0050) installs every required part (this device's builds), and
         // the optional parts named in `optional` (their IDs), every one the archive holds when it
         // is not given; its library parts go in as locked libraries unless !asLibrary. Its asset
@@ -691,6 +694,9 @@ namespace oscairn
         // reason: a failed code refusal's "unknown-source" or "permissions", empty otherwise.
         struct PackageJob { uint64_t id = 0; std::string state, error, reason, repository, name, rootKey; uint64_t serial = 0; std::vector<RepositoryPackage> packages; std::string package, version; Installed installed; std::string claimedName; };
         virtual uint64_t listRepository(const std::string& source) = 0;
+        // RFC 0052's catalog lookup: exact hash matches first, then optional same-ID inexact matches.
+        struct FoundItem { std::string repository, package, release, part, id, sha256; bool exact = false; };
+        virtual std::vector<FoundItem> findItem(const std::string& type, const std::string& sha256, const std::string& id = {}) = 0;
         // optional (RFC 0050): the optional parts of a format 4 package to install, by ID; when not
         // given, the choice remembered from its last install (a part new since then left out), or
         // every one for a first install.
@@ -828,7 +834,7 @@ namespace oscairn
         virtual PerformanceContents performanceContents(const std::string& directory) = 0;
         // parts, scenes: IDs in that file; both empty for all of it. Returns the new parts' IDs,
         // and notes on what changed on the way (renamed scenes and controls, missing ports).
-        struct Imported { std::vector<uint32_t> parts; std::vector<std::string> notes; };
+        struct Imported { std::vector<uint32_t> parts; std::vector<std::string> notes; std::vector<ItemRef> missingItems = {}; }; // missingItems as Installed's
         virtual Imported importPerformance(const std::string& directory, const std::vector<uint32_t>& parts = {}, const std::vector<uint32_t>& scenes = {}) = 0;
         // Per-node export saves the selected channel-0 instance of a hosted pool.
         virtual bool supportsState(NodeId node) const = 0;

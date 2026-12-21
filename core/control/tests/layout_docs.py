@@ -23,7 +23,7 @@ named = set()
 for line in table.splitlines():
     cell = re.match(r'\|\s*(.*?)\s*\|', line)
     if cell:
-        names = re.findall(r'`([a-z]+)`', cell.group(1))
+        names = re.findall(r'`([a-z-]+)`', cell.group(1))
         if names and names != ['element']:
             named.update(names)
 schema_elements = set(schema['$defs']['element']['properties']['element']['enum'])
@@ -63,6 +63,23 @@ assert refused({**base, 'pages': [{'id': 'p', 'title': 'Part',
                                    'elements': [{'element': 'range', 'high': range_['high']}]}]}), \
     'a range without its low end is refused'
 
+# The item picker (RFC 0052): the schema checks its shape and grammar; the parameter checks stay in
+# layout.cpp/oscairn_layout, as for the other elements.
+picker = {'element': 'item-picker', 'id': 'reverb', 'type': 'org.example.model', 'none': 'Oscairn',
+          'maxVersion': 1, 'filter': {'field': 'mode', 'param': 12}}
+def picker_file(element):
+    return {**base, 'pages': [{'id': 'p', 'title': 'P', 'elements': [element]}]}
+
+assert refused(picker_file(picker)) == [], refused(picker_file(picker))
+for bad in (
+        {'element': 'item-picker', 'type': 'org.example.model'},
+        {**picker, 'id': ''}, {**picker, 'id': 'Reverb'},
+        {**picker, 'type': 'oscairn.performance'}, {**picker, 'type': 'org..model'},
+        {**picker, 'none': ''}, {**picker, 'maxVersion': -1}, {**picker, 'maxVersion': 1.5},
+        {**picker, 'maxVersion': 4294967296}, {**picker, 'filter': {'field': 'Mode', 'param': 12}},
+        {**picker, 'parameter': {'id': 1}}, {**picker, 'fallback': {'element': 'label'}}):
+    assert refused(picker_file(bad)), bad
+
 # Nested pages and the tabs block (RFC 0051 step 3, format version 2): three levels with their own placements validate;
 # a placement outside the five, a fourth level, a page with both elements and pages, a fourth level of tabs, and either
 # in a version 1 file do not.
@@ -96,12 +113,12 @@ def once(pairs):
 
 
 needs_parameters = ('resolves to no parameter', 'uses {i}', "does not fit the screen's grid", 'needs a whole-number parameter', 'matches ',
-                    'points to no', 'uses id', 'is not a row of table')
+                    'points to no', 'uses id', 'is not a row of table', 'not stepped')
 compared = 0
 for line in (root / 'core/control/tests/vectors/files.txt').read_text(encoding='utf-8').splitlines():
     case = json.loads(line)
     text = case.get('in', '')
-    if case.get('op') != 'layout' and case.get('seed') not in ('layout-widget', 'layout-selection') or ('"element":"widget"' not in text and '"element":"selection"' not in text):
+    if case.get('op') != 'layout' and case.get('seed') not in ('layout-widget', 'layout-selection', 'layout-item-picker') or ('"element":"widget"' not in text and '"element":"selection"' not in text and '"element":"item-picker"' not in text):
         continue
     if any(n in case.get('out', '') for n in needs_parameters):
         continue

@@ -498,6 +498,21 @@ impl Graph {
         f64::from(f32::from_bits(self.exchange.voice_budget.load(Relaxed)))
     }
 
+    /// Graph::seedNoteCost: saved costs used until the audio thread has measured its own.
+    pub fn seed_note_cost(&self, node: u32, rest: f64, per_note: f64) {
+        if let Some(n) = self.hosts.get(&node) {
+            n.activity.seed_rest.set(rest as f32);
+            n.activity.seed_note.set(per_note as f32);
+        }
+    }
+
+    /// The saved costs most recently given by `seed_note_cost` (-1 when none). `note_cost` deliberately
+    /// reports only the audio thread's live values, as Graph::noteCost does.
+    pub fn seeded_note_cost(&self, node: u32) -> Option<(f32, f32)> {
+        let n = self.hosts.get(&node)?;
+        Some((n.activity.seed_rest.get(), n.activity.seed_note.get()))
+    }
+
     /// Graph::setSampleRate: pauses the audio thread while reconfiguring every live and retired plugin host at `rate`
     /// (keeping `max_frames`). Returns an error listing every host that refused, after attempting the rest.
     pub fn set_sample_rate(&mut self, rate: f64) -> Result<(), String> {
@@ -2188,5 +2203,41 @@ impl GraphAudio {
         };
         // SAFETY: the plan playing, this thread's; the block's arrays and the calls' context alive for the call.
         unsafe { crate::rust_core_run_block((*self.current).run, &block, &plugins) }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use oscairn_clap_host::{Descriptor, Instance, StandInPlugin};
+
+    #[test]
+    fn seeded_note_costs_are_used_until_live_measurements() -> Result<(), String> {
+        let (mut graph, _audio) = Graph::new(48000.0, 512).map_err(|e| e.0)?;
+        let host = Host::direct(Instance::stand_in(StandInPlugin {
+            descriptor: Descriptor::default(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            note_inputs: 1,
+            note_outputs: 0,
+            parameters: Vec::new(),
+            reason: String::new(),
+        }));
+        let node = graph.add_host(Arc::new(host))?;
+        let block_us = 512.0 / 48000.0 * 1e6;
+        graph.seed_note_cost(node, 0.01 * block_us, 0.02 * block_us);
+        let activity = &graph.hosts.get(&node).unwrap().activity;
+        assert_eq!(activity.rest.get(), -1.0);
+        assert_eq!(activity.per_note.get(), -1.0);
+        assert!((activity.rest_now() - 0.01 * block_us as f32).abs() < 1e-3);
+        assert!((activity.note_now() - 0.02 * block_us as f32).abs() < 1e-3);
+        activity.observe(100.0, 0);
+        assert!(activity.rest.get() >= 0.0, "a live rest measurement replaces the seed");
+        assert!((activity.note_now() - 0.02 * block_us as f32).abs() < 1e-3);
+        activity.observe(100.0, 1);
+        assert!(activity.per_note.get() >= 0.0, "a live per-note measurement replaces the seed");
+        assert_eq!(activity.note_now(), activity.per_note.get());
+        Ok(())
     }
 }

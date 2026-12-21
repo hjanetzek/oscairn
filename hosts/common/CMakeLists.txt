@@ -16,3 +16,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(oscairn_executable_file_test PRIVATE tests/executable_file.cpp)
     add_test(NAME common-executable-file COMMAND oscairn_executable_file_test)
 endif()
+
+# The standalone hosts/common Rust port and its C++ differential oracles (#23 stage 7).
+add_test(NAME common-rust-differential COMMAND ${CMAKE_COMMAND} -E env RUSTUP_TOOLCHAIN=${OSCAIRN_RUST_VERSION}
+    ${SAMPLEPACK_CARGO} test --locked --offline --target-dir "${CMAKE_BINARY_DIR}/hosts-common-cargo"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/rust")
+set_tests_properties(common-rust-differential PROPERTIES TIMEOUT 300)

@@ -202,6 +202,7 @@ plugin declares.
 | `detail` | `from` (a `table`'s or `selection`'s `id`), `elements` | a panel for the selected table row, its controls bound to that row's parameters (`{i}`) |
 | `widget` | `source`, `component`, `api`, `place`, `fallback` (+ optional `parameters`, `knobs`, `data`, `selection`) | version 2: a widget the plugin ships as a `.slint` file ([Widgets](#widgets)) |
 | `selection` | `id`, `count` (+ optional `label`) | version 2: a choice of one of `count` (1 to 64) shared by the page's widgets, details and rules, drawn by the host as one row of numbered buttons (a list past eight) ([A shared selection](#a-shared-selection)) |
+| `item-picker` | `id`, `type` (+ optional `none`, `maxVersion`, `filter`; common `label`, `place`, `visible`) | a host-drawn library item chooser bound to one item type, with its built-in choice first ([Item pickers](#item-pickers)) |
 
 A `table`'s `columns` are parameter references (with `{i}`), one per row. A `detail`'s `elements`
 are elements of any kind, shown for the selected row, their `{i}` naming that row.
@@ -237,6 +238,32 @@ of the `selection` (or `table`) named by `selection`, each a list of at most 128
 order the knobs play them. It needs a `selection`, has exactly as many entries as that selection has, and every index
 names one of the widget's bound parameters. Changing the selection changes the knobs at once. A `detail` from the same
 selection still plays its controls first, then the widget's mapping, then the rest of the page's knobs.
+
+### Item pickers
+
+An `item-picker` is a host-drawn library item chooser bound to an item type, not a parameter
+([RFC 0052](rfcs/0052-models-as-library-items.md#the-layout-element)). The built-in choice is first;
+the host opens the Library's pick view for the type.
+
+```json
+{ "element": "item-picker", "id": "reverb", "type": "org.oscairn.effects.reverb-model", "label": "Model",
+  "none": "Oscairn", "maxVersion": 1, "filter": { "field": "mode", "param": 12 },
+  "place": { "x": 0, "y": 0, "w": 3, "h": 1 } }
+```
+
+- `id` is required: 1 to 32 bytes of lowercase letters, digits and `-`, unique among the plugin's
+  `item-picker` elements in all its layout files, pages and placements. Several pickers may name one type.
+- `type` is required: a reverse-DNS item type ID, at most 128 bytes, declared by the plugin's package or
+  a package it depends on. Oscairn's own `oscairn.` types are not picker types.
+- `none` is an optional string of 1 to 32 bytes, default `Oscairn`: the built-in choice's name. A waveform
+  picker normally says `None`; NULL from the plugin still means its built-in or none.
+- `maxVersion` is an optional whole number from 0 to 4294967295. 0 or absent means any document version;
+  otherwise items above it are not offered. It moves with the binary that reads the format.
+- `filter` is optional: `{ "field": "mode", "param": 12 }`. `field` is 1 to 32 bytes of lowercase letters,
+  digits and `-`; `param` is the CLAP ID of a stepped parameter the plugin declares. An item's `fits.<field>`
+  is a whole number or a list of at most 64 whole numbers; no field means every mode. The picker compares
+  the parameter's current plain integer value exactly, never its display text, and refuses a non-stepped parameter.
+- `label`, `place` and `visible` work as for any element. There is no `parameter` and no `fallback`.
 
 ### A shared selection
 
@@ -365,13 +392,16 @@ the JSON path and the problem, when:
   not `top`, `bottom`, `left`, `right` or `host`, or `levels` has more than three entries or more than
   the file's pages have levels;
 - an element's `element` is not one of `knob`, `slider`, `drawbar`, `switch`, `list`, `stepper`, `button`, `range`,
-  `label`, `image`, `table`, `detail`, `view`, or `widget` or `selection` in a version 2 file;
+  `label`, `image`, `table`, `detail`, `view`, `item-picker`, or `widget` or `selection` in a version 2 file;
 - a `widget`'s `source` is not a `.slint` file under its layout folder's `widgets/` of plain names, its `component`
   is not a name, its `api` is not a whole number from 1, it lacks a `place` or a `fallback`, it binds more than 128
   `parameters`, `data` is not a list of names, its `selection` is no selection or table on the page, its `knobs` lacks a
   `selection`, has another number of entries than the selection, or names an index past its bound parameters (or not a
   whole number), or its `fallback` is not a control, a `label` or a `view` (or fails as that element would);
 - a `selection` lacks `id` or `count` (a whole number from 1 to 64), or is inside a `detail`;
+- an `item-picker` lacks a valid `id` or `type`, has an invalid `none` or `maxVersion`, reuses a picker `id`
+  in another of the plugin's layouts, has a malformed `filter`, or names a filter parameter that is not stepped
+  (or does not exist); `parameter` and `fallback` are not fields of this element;
 - a `parameter` misses a `module` or `index`, is not an object, names `field` that is not an
   `oscairn.ui` field, or does not resolve — no parameter of the plugin has that module, field and
   index, or (with `{i}`) one of the table's rows misses it; more than one parameter has that

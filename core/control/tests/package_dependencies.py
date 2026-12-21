@@ -72,8 +72,8 @@ with tempfile.TemporaryDirectory(prefix='oscairn-dependencies-') as temporary:
         tree.mkdir(parents=True)
         if not types:  # a library part is never empty (RFC 0050)
             (tree / 'Sounds' / package_id).mkdir(parents=True)
-            (tree / 'Sounds' / package_id / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 8, 'info': {
-                'id': package_id, 'name': package_id, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'nodes': []}))
+            (tree / 'Sounds' / package_id / 'sound.json').write_text(json.dumps({'format': 'oscairn.sound', 'version': 9, 'info': {
+                'id': package_id, 'name': package_id, 'description': '', 'tags': [], 'color': '', 'revision': 'r', 'parent': '', 'hash': '', 'origin': None}, 'dependencies': {'items': []}, 'nodes': []}))
         if types:
             (tree / 'Types' / package_id).mkdir(parents=True)
             manifest = json.loads(types.read_text())

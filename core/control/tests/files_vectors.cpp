@@ -61,12 +61,12 @@ namespace
 
     std::string performanceDocument()
     {
-        return R"({"format":"oscairn.performance","version":13,"info":{"id":"5f2b9c0d1e3a4b67","name":"Bass Split","description":"Left hand bass, right hand piano","tags":["split","Live"],"color":"#E5484D","revision":"3","parent":"2","hash":"","origin":null},)"
-               R"("tempo":120,"nodes":[{"id":1,"plugin":"org.oscairn.sampler","name":"Piano"}],"parts":[{"name":"Bass","zone":{"low":0,"high":59}}]})";
+        return R"({"format":"oscairn.performance","version":14,"info":{"id":"5f2b9c0d1e3a4b67","name":"Bass Split","description":"Left hand bass, right hand piano","tags":["split","Live"],"color":"#E5484D","revision":"3","parent":"2","hash":"","origin":null},)"
+               R"("dependencies":{"items":[]},"tempo":120,"nodes":[{"id":1,"plugin":"org.oscairn.sampler","name":"Piano"}],"parts":[{"name":"Bass","zone":{"low":0,"high":59}}]})";
     }
     std::string soundDocument()
     {
-        return R"({"format":"oscairn.sound","version":8,"info":{"id":"0123456789abcdef","name":"Warm Pad","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":{"library":"org.example.pads","item":"fedcba9876543210","hash":"00ff"}},"plugin":"org.oscairn.va","state":"AAEC"})";
+        return R"({"format":"oscairn.sound","version":9,"info":{"id":"0123456789abcdef","name":"Warm Pad","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":{"library":"org.example.pads","item":"fedcba9876543210","hash":"00ff"}},"dependencies":{"items":[]},"nodes":[],"plugin":"org.oscairn.va","state":"AAEC"})";
     }
     std::string setlistDocument()
     {
@@ -505,7 +505,11 @@ namespace
                 o += "\n version " + detail::quote(v.version) + detail::quote(v.channel) + detail::quote(v.yanked) + detail::quote(v.needs) + " " + v.manifestSha256 + " " + v.piecesSha256 + " " + std::to_string(v.piecesSize) + " " +
                      (v.code ? "code" : "data") + " " + list(v.platforms) + " " + std::to_string(v.size) + " " + std::to_string(v.installed) + " " + types + " " + deps + " " + list(v.exports) + " " + std::to_string(v.manifestSize) + " " +
                      std::to_string(v.signatureSize) + " " + v.signatureSha256;
-                for(const auto& t : v.parts) o += "\n  part " + detail::quote(t.kind) + detail::quote(t.role) + detail::quote(t.id) + detail::quote(t.version) + " " + std::to_string(t.items) + " " + std::to_string(t.size) + " " + std::to_string(t.installed);
+                for(const auto& t : v.parts)
+                {
+                    o += "\n  part " + detail::quote(t.kind) + detail::quote(t.role) + detail::quote(t.id) + detail::quote(t.version) + " " + std::to_string(t.items) + " " + std::to_string(t.size) + " " + std::to_string(t.installed);
+                    for(const auto& i : t.typed) o += "\n    typed " + detail::quote(i.type) + detail::quote(i.id) + detail::quote(i.sha256);
+                }
             }
         }
         replaceAll(o, platform(), "$PLATFORM");
@@ -655,7 +659,7 @@ namespace
         replaceAll(s, R"("version":1,"repository":"org.example.repo","serial":7,"packages":[)", R"("version":2,"repository":"org.example.repo","serial":7,"packages":[)");
         replaceAll(s, R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111"},"pieces":{"sha256":"2222222222222222222222222222222222222222222222222222222222222222","size":300},)",
                    R"("manifest":{"sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":900},"signature":{"sha256":"6666666666666666666666666666666666666666666666666666666666666666","size":200},)"
-                   R"("parts":[{"kind":"plugin","role":"main","id":"org.example.synth","version":"1.2.0","size":10,"installed":20},{"kind":"library","role":"sounds","id":"org.example.sounds","version":"2","items":40,"size":30,"installed":50}],)");
+                   R"("parts":[{"kind":"plugin","role":"main","id":"org.example.synth","version":"1.2.0","size":10,"installed":20},{"kind":"library","role":"sounds","id":"org.example.sounds","version":"2","items":40,"size":30,"installed":50,"typed":[{"type":"org.example.model","id":"same-id","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],)");
         replaceAll(s, R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333"},"pieces":{"sha256":"4444444444444444444444444444444444444444444444444444444444444444","size":10},)",
                    R"("manifest":{"sha256":"3333333333333333333333333333333333333333333333333333333333333333","size":1},"signature":{"sha256":"7777777777777777777777777777777777777777777777777777777777777777","size":1},)");
         replaceAll(s, R"("cache":true})", R"("cache":false})");
@@ -962,6 +966,51 @@ namespace
         out.push_back(file("2", widget + R"(,"selection":"op"},{"element":"selection","id":"op","count":2})"));
         return out;
     }
+    // The item-picker element (RFC 0052), against the real part10 parameter set: two pickers of one
+    // type, one filtered by its stepped mode parameter (id 1; id 6 is continuous).
+    std::string itemPickerLayout()
+    {
+        return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[)"
+               R"({"element":"item-picker","id":"reverb","type":"org.oscairn.effects.reverb-model","label":"Model","none":"Oscairn","maxVersion":1},)"
+               R"({"element":"item-picker","id":"reverb-2","type":"org.oscairn.effects.reverb-model","maxVersion":0,"filter":{"field":"mode","param":1},"place":{"x":0,"y":0,"w":3,"h":1}}]}]})";
+    }
+    // Valid boundaries, then each picker rule broken: ids/types/names/version/filter and strict fields.
+    std::vector<std::string> itemPickerCases()
+    {
+        const auto file = [](const std::string& elements) {
+            return R"({"format":"oscairn.layout","version":1,"screen":{"mode":"full","min":{"width":1,"height":1}},"pages":[{"id":"p","elements":[)" + elements + "]}]}";
+        };
+        const auto picker = [](const std::string& fields) { return R"({"element":"item-picker",)" + fields + "}"; };
+        const std::string base = R"("id":"reverb","type":"org.example.model")";
+        std::vector<std::string> out;
+        out.push_back(file(picker(base)));
+        const std::string boundary = picker(R"("id":")" + std::string(32, 'a') + R"(","type":"org.)" + std::string(124, 'a') +
+                                           R"(","none":")" + std::string(32, 'n') + R"(","maxVersion":4294967295,"filter":{"field":")" + std::string(32, 'f') + R"(","param":1})");
+        out.push_back(file(boundary));
+        out.push_back(file(picker(base) + "," + picker(base)));
+        out.push_back(file(picker(R"("type":"org.example.model")")));
+        out.push_back(file(picker(R"("id":"reverb")")));
+        for(const std::string& id : std::vector<std::string>{std::string(), "Reverb", "a_b", std::string(33, 'a'), "bad\\n"})
+            out.push_back(file(picker(R"("id":")" + id + R"(","type":"org.example.model")")));
+        for(const std::string& type : std::vector<std::string>{std::string(), "org", "Org.example.model", "org..model", "oscairn.performance", "../org.example.model", "org." + std::string(125, 'a')})
+            out.push_back(file(picker(R"("id":"reverb","type":")" + type + R"(")")));
+        for(const std::string& none : std::vector<std::string>{std::string(), std::string(33, 'n'), "5", "true"})
+            out.push_back(file(picker(R"("id":"reverb","type":"org.example.model","none":)" + (none == "5" || none == "true" ? none : "\"" + none + "\""))));
+        for(const char* max : {"-1", "1.5", "\"1\"", "4294967296", "1e999"})
+            out.push_back(file(picker(std::string(R"("id":"reverb","type":"org.example.model","maxVersion":)") + max)));
+        for(const std::string& filter : {std::string(R"("filter":5)"), std::string(R"("filter":{})"),
+                                         std::string(R"("filter":{"field":"","param":1})"), std::string(R"("filter":{"field":"Mode","param":1})"),
+                                         R"("filter":{"field":")" + std::string(33, 'f') + R"(","param":1})",
+                                         std::string(R"("filter":{"field":"mode"})"), std::string(R"("filter":{"field":"mode","param":-1})"),
+                                         std::string(R"("filter":{"field":"mode","param":1.5})"), std::string(R"("filter":{"field":"mode","param":999})"),
+                                         std::string(R"("filter":{"field":"mode","param":6})"), std::string(R"("filter":{"field":"mode","param":1,"extra":0})")})
+            out.push_back(file(picker(R"("id":"reverb","type":"org.example.model",)" + filter)));
+        out.push_back(file(picker(base + R"(,"parameter":{"id":1})")));
+        out.push_back(file(picker(base + R"(,"fallback":{"element":"label"})")));
+        out.push_back(file(picker(base + R"(,"look":1)")));
+        return out;
+    }
+
     int64_t stampOf(const fs::path& f)
     {
         std::error_code e;
@@ -1642,8 +1691,8 @@ namespace
     std::string q(const std::string& s) { return detail::quote(s); }
     std::string performance(const std::string& id, const std::string& name, const std::string& tags = "[]", const std::string& color = "")
     {
-        return R"({"format":"oscairn.performance","version":13,"info":{"id":)" + q(id) + R"(,"name":)" + q(name) + R"(,"description":)" + q("About " + name) + R"(,"tags":)" + tags +
-               R"(,"color":)" + q(color) + R"(,"revision":"1","parent":"","hash":"","origin":null},"tempo":120})";
+        return R"({"format":"oscairn.performance","version":14,"info":{"id":)" + q(id) + R"(,"name":)" + q(name) + R"(,"description":)" + q("About " + name) + R"(,"tags":)" + tags +
+               R"(,"color":)" + q(color) + R"(,"revision":"1","parent":"","hash":"","origin":null},"dependencies":{"items":[]},"nodes":[],"tempo":120})";
     }
     std::string file(const std::string& rel, const std::string& text, size_t pad = 0) { return "[" + q(rel) + "," + q(text) + (pad ? "," + std::to_string(pad) : "") + "]"; }
     std::string list(const std::vector<std::string>& v)
@@ -1666,7 +1715,7 @@ namespace
             file("Performances/.Saving.oscairn/performance.json", performance(p3, "Hidden")),
             file("Performances/Empty.oscairn/", ""),
             file("Performances/Bad.oscairn/performance.json", "{not json"),
-            file("Performances/Sound.oscairn/performance.json", R"({"format":"oscairn.sound","version":8,"info":{}})"),
+            file("Performances/Sound.oscairn/performance.json", R"({"format":"oscairn.sound","version":9,"info":{}})"),
             file("Performances/loose.json", performance(p3, "Loose")),
             file("Sounds/Pad.osound/sound.json", soundDocument()),
             file("Setlists/Gig.osetlist/setlist.json", setlistDocument()),
@@ -2029,11 +2078,11 @@ namespace
         // A document file: its info block found by its key, outside strings, to its matching brace.
         out.push_back({"file", "oscairn.performance", performanceDocument()});
         for(auto& h : hostile(performanceDocument())) out.push_back({"file", "oscairn.performance", std::move(h)});
-        for(const char* doc : {R"({"format":"oscairn.performance","version":13,"tempo":1,"info":{"id":"0000000000000002","name":"}{\"\\","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"x":"{"})",
-                               R"({"format":"oscairn.performance","version":13,"x":",\"info\":{","info":{"id":"0000000000000002","name":"n","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null}})",
-                               R"({"info":{"id":"0000000000000002"},"format":"oscairn.performance","version":13})",
-                               R"({"format":"oscairn.performance","version":13,"info":{"id":"0000000000000002","name":"{{{"})",
-                               R"({"format":"oscairn.performance","version":13,"info" : {"id":"0000000000000002"}})"})
+        for(const char* doc : {R"({"format":"oscairn.performance","version":14,"tempo":1,"info":{"id":"0000000000000002","name":"}{\"\\","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null},"x":"{"})",
+                               R"({"format":"oscairn.performance","version":14,"x":",\"info\":{","info":{"id":"0000000000000002","name":"n","description":"","tags":[],"color":"","revision":"","parent":"","hash":"","origin":null}})",
+                               R"({"info":{"id":"0000000000000002"},"format":"oscairn.performance","version":14})",
+                               R"({"format":"oscairn.performance","version":14,"info":{"id":"0000000000000002","name":"{{{"})",
+                               R"({"format":"oscairn.performance","version":14,"info" : {"id":"0000000000000002"}})"})
             out.push_back({"file", "oscairn.performance", doc});
         out.push_back({"file", "oscairn.performance", performanceDocument(), 4 * 1024 * 1024 - performanceDocument().size() + 1});
         // An info block and a type's fields at their limits, then one over.
@@ -2169,6 +2218,9 @@ namespace
             for(auto& [most, g] : gz) out.push_back({"gunzip", most, std::move(g)});
             all("repository", "", "repository", repositorySeed());
             out.push_back({"repository", "", repositorySeed2()});
+            auto typedBad = repositorySeed2();
+            replaceAll(typedBad, R"("sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")", R"("sha256":"x")");
+            out.push_back({"repository", "", typedBad});
             // One change each from the seed, by a text replaced.
             const std::vector<std::pair<std::string, std::string>> changes{
                 {R"("cache":true)", R"("cache":false)"},
@@ -2291,6 +2343,9 @@ namespace
         // The selection (#716), after them.
         all("layout", "check", "layout-selection", selectionLayout());
         for(auto& text : selectionCases()) out.push_back({"layout", "check", std::move(text)});
+        // The item picker (RFC 0052), after the other layout elements.
+        out.push_back({"layout", "part10", itemPickerLayout()});
+        for(auto& text : itemPickerCases()) out.push_back({"layout", "part10", std::move(text)});
         for(auto& l : libraryCases()) out.push_back({"library", "", std::move(l)});
         // The file halves of packages.cpp, preinstall.cpp and versions.cpp.
         all("known", "", "known", knownSeed());

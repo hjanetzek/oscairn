@@ -6,7 +6,7 @@ use super::packages_read::{parts_json, withdrawn_json};
 use super::packages_uninstall::signer_json;
 use super::{array, boolean, fields, integer, invalid, join, string, Failure, Result, PERMISSION_NAMES};
 use crate::json::{quote, Value};
-use crate::session::{AppConsent, InstallError, ModelsFor, PackageJobError, Session, Signer};
+use crate::session::{AppConsent, FindItemError, InstallError, ItemDependency, ModelsFor, PackageJobError, Session, Signer};
 use std::collections::BTreeMap;
 
 fn optional_of(v: &Value) -> Result<Option<Vec<String>>> {
@@ -66,6 +66,15 @@ pub(super) fn models_for_json(mf: Option<&ModelsFor>) -> String {
     }
 }
 
+/// RFC 0052's missingItems: each `{type, id, sha256}` (json_rpc.cpp's itemRefsJson).
+pub(super) fn item_refs_json(list: &[ItemDependency]) -> String {
+    let out: Vec<String> = list
+        .iter()
+        .map(|r| format!(r#"{{"type":{},"id":{},"sha256":{}}}"#, quote(&r.kind), quote(&r.id), quote(&r.sha256)))
+        .collect();
+    join(&out)
+}
+
 pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String> {
     fields(p, &["file", "asLibrary", "items", "acceptUnsignedCode", "optional", "grant"])?;
     let file = string(p.member("file"))?;
@@ -87,11 +96,12 @@ pub(super) fn library_install(session: &mut Session, p: &Value) -> Result<String
             let notes: Vec<String> = r.notes.iter().map(|n| quote(n)).collect();
             let mf = models_for_json(r.models_for.as_ref());
             Ok(format!(
-                r#"{{"added":{},"skipped":{},"notes":{},"code":{}{mf}}}"#,
+                r#"{{"added":{},"skipped":{},"notes":{},"code":{},"missingItems":{}{mf}}}"#,
                 r.added,
                 r.skipped,
                 join(&notes),
-                code_json(&r.code)
+                code_json(&r.code),
+                item_refs_json(&r.missing_items)
             ))
         }
         Err(InstallError::CodeRefused(e)) => Err(Failure::with_data(
@@ -120,6 +130,36 @@ pub(super) fn packages_list(session: &mut Session, p: &Value) -> Result<String> 
     let result = session.list_repository(source);
     session.confirm_apps(BTreeMap::new());
     map_job_result(result)
+}
+
+pub(super) fn packages_find_item(session: &mut Session, p: &Value) -> Result<String> {
+    fields(p, &["type", "sha256", "id"])?;
+    let item_type = string(p.member("type"))?;
+    let sha256 = string(p.member("sha256"))?;
+    let id = match p.member("id") {
+        Some(v) => string(Some(v))?,
+        None => "",
+    };
+    let matches = session.find_item(item_type, sha256, id).map_err(|e| match e {
+        FindItemError::Invalid(message) => invalid(&message),
+        FindItemError::Failed(message) => Failure::new(-32005, message),
+    })?;
+    let out: Vec<String> = matches
+        .iter()
+        .map(|x| {
+            format!(
+                r#"{{"repository":{},"package":{},"release":{},"part":{},"id":{},"sha256":{},"exact":{}}}"#,
+                quote(&x.repository),
+                quote(&x.package),
+                quote(&x.release),
+                quote(&x.part),
+                quote(&x.id),
+                quote(&x.sha256),
+                x.exact
+            )
+        })
+        .collect();
+    Ok(format!("{{\"matches\":{}}}", join(&out)))
 }
 
 pub(super) fn packages_install(session: &mut Session, p: &Value) -> Result<String> {

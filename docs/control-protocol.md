@@ -1410,7 +1410,8 @@ fader or name in the Performance, nor wires to or from the rest of the graph.
   Performance folder with its `id` there, `name` and `bus`, and each scene's `id` and `name`.
   `performance.import` takes `{directory}` and optional `parts` and `scenes` (IDs from
   `performance.contents`; both absent or empty for all of it; otherwise at least one part,
-  and one scene when it has any) and returns `{parts,notes}`: the new parts' IDs, and each rename or remapped port. What comes,
+  and one scene when it has any) and returns `{parts,notes,missingItems}`: the new parts' IDs, each rename or remapped port,
+  and as `library.install`'s, the model items that Performance's `dependencies.items` name that this device lacks. What comes,
   and how scenes and names are handled, is in
   [RFC 0021](rfcs/0021-sounds-performances-and-library.md#importing-a-performance). One step
   to undo; refused while graph edits are staged.
@@ -1612,7 +1613,10 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   A plugin's `id` or `version` that is empty or holds whitespace or a control character is refused
   ([the index builder's rule](rfcs/0031-package-repository-and-distribution.md), #505).
 - `library.install` takes `{file}` and optional `asLibrary`, `items` (IDs; absent or empty
-  for all) and `acceptUnsignedCode`, and returns `{added,skipped,notes,code}`. When a plugin
+  for all) and `acceptUnsignedCode`, and returns `{added,skipped,notes,code,missingItems}`.
+  `missingItems` ([RFC 0052](rfcs/0052-models-as-library-items.md#exports-and-imports)) is each
+  `{type,id,sha256}` the installed Performances' and Sounds' `dependencies.items` name that no item
+  here has with that hash once the archive is in, sorted, each once, at most 4096. When a plugin
   build the items use, not already in the store, is unsigned or by an unknown key, the install is
   refused, naming each, unless `acceptUnsignedCode` is true: the user saw `library.contents`'
   `code` and said yes. A refusal for its code carries `reason` `unknown-source` or `permissions` in
@@ -1775,6 +1779,12 @@ or a plugin package (`kind` `plugin`: plugin builds and no items).
   `{name}` (letters, digits, `.`, `-` and `_`, at most 64, not starting with `.`) and
   returns the new key's `{name,id,key}`; its private key is written to `Keys/<name>.key`,
   readable only by the user. A name already used is refused.
+- `packages.findItem` takes `{type,sha256}` and optional `id`, with the `system` permission, and
+  returns `{matches}`: at most 16 entries from the enabled repositories' signed indexes, each
+  `{repository,package,release,part,id,sha256,exact}`. `repository` is the address used by
+  `packages.install`. Exact hash matches come first, then, when `id` is given, same-ID entries with
+  another hash (`exact: false`); newest stable, non-yanked releases come first in each group. The
+  index builder computes each library part's `typed` entries from the item documents and files.
 - `packages.list` takes `{source}` and `packages.install` takes `{source,id}` and optional
   `version`, `acceptUnsignedCode` and `replace`; each returns `{job}` at once and goes on in the engine,
   off its control thread ([RFC 0031](rfcs/0031-package-repository-and-distribution.md)).

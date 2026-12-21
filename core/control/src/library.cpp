@@ -4,6 +4,7 @@
 #include "sheredom/json.h"
 #include "sqlite/sqlite3.h"
 #include "JsonInput.h"
+#include "dependencies.h"
 #include "oscairn/assets.h"
 #include "oscairn/item_types.h"
 #include "oscairn/setlist.h"
@@ -577,6 +578,7 @@ namespace oscairn
         if((needId && out.id.empty()) || out.id.size() > 64 || !validColor(out.color) || out.name.size() > 256 || out.description.size() > 4096 || out.tags.size() > maxTags ||
            std::any_of(out.tags.begin(), out.tags.end(), [](const std::string& t) { return t.empty() || t.size() > maxTag; }))
             throw std::runtime_error("invalid info");
+        if(format=="oscairn.performance" || format=="oscairn.sound") detail::checkDocumentDependencies(d);
         return out;
     }
 

@@ -3,6 +3,7 @@
 #include "../../plugin-host/src/StateFiles.h"
 #include "sheredom/json.h"
 #include "JsonInput.h"
+#include "dependencies.h"
 #include "CurveJson.h"
 #include "oscairn/discovery.h"
 #include "oscairn/item_types.h"
@@ -563,7 +564,121 @@ ItemType typeOf(const std::string& kind){auto t=itemType(kind);if(!t || !t->inde
 std::string documentOf(const std::string& kind){return typeOf(kind).document;}
 std::string formatOf(const std::string& kind){return typeOf(kind).format;}
 std::unique_ptr<json_value_s,decltype(&std::free)> document(const fs::path& root){const auto bytes=state_files::read(root/"performance.json",4*1024*1024);const auto error=detail::jsonPreflight({reinterpret_cast<const char*>(bytes.data()),bytes.size()},32);if(!error.empty())bad(std::string(error));auto* doc=json_parse(bytes.data(),bytes.size());if(!doc)bad("invalid JSON");return {doc,&std::free};}
+struct ItemDependency {
+    std::string type,id,sha256;
+};
+// RFC 0052 item references use the schema's 64 lowercase hex digits (docs/performance.schema.json:153-156).
+bool validItemHash(const std::string& hash){return hash.size()==64 && std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');});}
+// The same reverse-DNS, at-most-128-byte type ID rule as item_types.cpp's readItemType (RFC 0023).
+bool validItemType(const std::string& type){
+    if(type.size()>128 || type.find('.')==std::string::npos)return false;
+    for(size_t at=0;;){
+        const auto end=type.find('.',at);
+        const auto word=type.substr(at,end==std::string::npos?std::string::npos:end-at);
+        if(word.empty() || !std::all_of(word.begin(),word.end(),[](char c){return (c>='a' && c<='z') || (c>='0' && c<='9') || c=='-';}))return false;
+        if(end==std::string::npos)return true;
+        at=end+1;
+    }
 }
+bool validItemReference(const std::string& type,const std::string& id){return validItemType(type) && !id.empty() && id.size()<=64;}
+// An item reference is an asset dependency with no library and `<type ID>:<id>` as its path
+// (RFC 0052). Draft 4's sample: and waveform: paths have no dotted type and stay ordinary assets.
+std::optional<ItemDependency> itemDependency(const std::string& library,const std::string& path,const std::string& sha256,bool optional){
+    if(!optional || !library.empty())return std::nullopt;
+    const auto colon=path.find(':');if(colon==std::string::npos)return std::nullopt;
+    const auto type=path.substr(0,colon),id=path.substr(colon+1);
+    if(type=="sample" || type=="waveform")return std::nullopt;
+    if(!validItemReference(type,id))bad("invalid model item reference");
+    if(!validItemHash(sha256))bad("invalid item sha256");
+    return ItemDependency{type,id,sha256};
+}
+std::vector<ItemDependency> normalizedItemDependencies(std::vector<ItemDependency> items){
+    const auto less=[](const ItemDependency& a,const ItemDependency& b){return std::tie(a.type,a.id,a.sha256)<std::tie(b.type,b.id,b.sha256);};
+    std::sort(items.begin(),items.end(),less);
+    items.erase(std::unique(items.begin(),items.end(),[](const ItemDependency& a,const ItemDependency& b){
+        return a.type==b.type && a.id==b.id && a.sha256==b.sha256;
+    }),items.end());
+    if(items.size()>4096)bad("too many model item dependencies");
+    return items;
+}
+std::string itemDependenciesJson(std::vector<ItemDependency> items){
+    std::vector<std::string> out;for(const auto& i:normalizedItemDependencies(std::move(items)))
+        out.push_back("{\"type\":"+quote(i.type)+",\"id\":"+quote(i.id)+",\"sha256\":"+quote(i.sha256)+'}');
+    return "{\"items\":"+join(out)+"}";
+}
+bool duplicatedDependencyKey(V v,std::string_view key);
+std::vector<ItemDependency> itemDependenciesOf(V document){
+    std::vector<ItemDependency> out;
+    for(auto node:array(field(document,"nodes"),256)){
+        if(member(node,"assets")){
+            const auto assets=array(field(node,"assets"),65536);
+            if(duplicatedDependencyKey(node,"assets"))bad("unknown or duplicate field");
+            for(auto a:assets){
+                fields(a,{"library","path","sha256","optional"});
+                const bool optional=member(a,"optional") && boolean(field(a,"optional"));
+                if(const auto item=itemDependency(text(field(a,"library")),text(field(a,"path")),text(field(a,"sha256")),optional))out.push_back(*item);
+            }
+        }
+    }
+    return normalizedItemDependencies(std::move(out));
+}
+bool duplicatedDependencyKey(V v,std::string_view key){
+    if(!v || v->type!=json_type_object)return false;
+    size_t count=0;
+    for(auto* e=static_cast<const json_object_s*>(v->payload)->start;e;e=e->next)
+        if(std::string_view(e->name->string,e->name->string_size)==key && ++count>1)return true;
+    return false;
+}
+void checkItemDependencies(V document){
+    const auto dependencies=field(document,"dependencies");fields(dependencies,{"items"});
+    const auto saved=array(field(dependencies,"items"),4096);
+    const auto expected=itemDependenciesOf(document);
+    if(duplicatedDependencyKey(document,"nodes") || duplicatedDependencyKey(document,"dependencies"))bad("unknown or duplicate field");
+    if(saved.size()!=expected.size())bad("dependencies.items does not match the nodes' item references");
+    auto actual=saved.begin();
+    for(const auto& want:expected){
+        fields(*actual,{"type","id","sha256"});
+        const auto kind=text(field(*actual,"type")),id=text(field(*actual,"id"));
+        if(!validItemReference(kind,id))bad("invalid model item reference");
+        if(kind!=want.type || id!=want.id || text(field(*actual,"sha256"))!=want.sha256)
+            bad("dependencies.items does not match the nodes' item references");
+        ++actual;
+    }
+}
+
+// A document's saved dependencies.items (RFC 0052) as its reader checks them; none before Performance 14 and Sound 9.
+std::vector<Control::ItemRef> savedItemDependencies(V document){
+    std::vector<Control::ItemRef> out;
+    if(!member(document,"dependencies"))return out;
+    for(auto i:array(field(field(document,"dependencies"),"items"),4096)){
+        fields(i,{"type","id","sha256"});
+        Control::ItemRef d{text(field(i,"type")),text(field(i,"id")),text(field(i,"sha256"))};
+        if(!validItemReference(d.type,d.id) || !validItemHash(d.sha256))bad("invalid model item reference");
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+// The load rule's pick (RFC 0052, "Which item a state gets") among the installed items of its type in assets.items'
+// order: the step that found it, 1 to 3, with the item (its path its folder); 0 when none does (step 4).
+int pickItem(const Control::ItemRef& d,const std::vector<Control::LibraryItem>& all,Control::LibraryItem& pick){
+    std::vector<Control::LibraryItem> listed;
+    try{listed=assetItemsOf(d.type,0,all).items;}catch(const std::invalid_argument&){return 0;} // a type not known here
+    for(int step=1;step<=3;++step)for(const auto& i:listed)
+        if(step==1?i.id==d.id && i.hash==d.sha256:step==2?i.hash==d.sha256:i.id==d.id){pick=i;pick.path=fs::path(i.path).parent_path().string();return step;}
+    return 0;
+}
+// RFC 0052's missingItems: what `wanted` names that no installed item satisfies at step 1 or 2, sorted, each once, at most 4096.
+std::vector<Control::ItemRef> missingItemsOf(std::vector<Control::ItemRef> wanted,const std::vector<Control::LibraryItem>& all){
+    const auto key=[](const Control::ItemRef& r){return std::tie(r.type,r.id,r.sha256);};
+    std::sort(wanted.begin(),wanted.end(),[&](const auto& a,const auto& b){return key(a)<key(b);});
+    wanted.erase(std::unique(wanted.begin(),wanted.end(),[&](const auto& a,const auto& b){return key(a)==key(b);}),wanted.end());
+    std::vector<Control::ItemRef> out;Control::LibraryItem pick;
+    for(const auto& d:wanted)if(const auto step=pickItem(d,all,pick);(step==0 || step==3) && out.size()<4096)out.push_back(d);
+    return out;
+}
+}
+
+void detail::checkDocumentDependencies(const json_value_s* document){ checkItemDependencies(document); }
 
 void Session::savePerformance(const std::string& directory) {
     info_=writeDocument(directory,info_,nullptr,nullptr);
@@ -755,6 +870,7 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
         };
         for(const auto& m:manifests)for(auto ref:assetsOf(m)){
             if(std::string handler,id;assets::contentRef(ref.path,handler,id)){stageContent(handler,id);continue;}
+            if(ref.library.empty() && ref.path.substr(0,ref.path.find(':')).find('.')!=std::string::npos && ref.path.find(':')!=std::string::npos)continue; // a model item reference (RFC 0052): the items it names go below
             const auto source=assets_.resolve(ref);
             std::string holder,relative;
             if(assets_.libraryVersion(ref.library).empty() && assets_.locate(source.parent_path(),holder,relative) && !assets_.libraryVersion(holder).empty())ref.library=holder; // found in another library by its bytes
@@ -765,6 +881,31 @@ std::vector<std::string> Session::exportArchive(const std::string& file,const st
         }
         for(const auto& library:licensed)if(const auto from=assets_.libraryTerms(library).licenses;!from.empty())
             {fs::create_directories(stage/"Licenses");fs::copy(from,stage/"Licenses"/library,fs::copy_options::recursive);}
+        // The model items they name (RFC 0052, "Exports and imports"): each the one the load rule's steps 1 to 3 pick, whole,
+        // with its type (stageItem) and the license texts its library was installed with. A step 3 pick goes and is said
+        // changed; a step 4 entry is said missing and the export goes on.
+        // shortcut: an installed library keeps no license expression or source, so its texts go without a source; add once installs keep them.
+        {
+            const auto all=library().allItems();
+            std::set<std::tuple<std::string,std::string,std::string>> named;
+            const auto documents=manifests;
+            for(const auto& m:documents){
+                const auto bytes=state_files::read(m,4*1024*1024);
+                const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
+                if(!doc)bad("invalid JSON in "+m.string());
+                for(const auto& d:savedItemDependencies(doc.get())){
+                    if(!named.insert({d.type,d.id,d.sha256}).second)continue;
+                    LibraryItem pick;const auto step=pickItem(d,all,pick);
+                    const auto t=itemType(d.type);const auto typeName=t && !t->name.empty()?t->name:d.type;
+                    if(!step){notes.push_back(typeName+" '"+d.id+"' is not here: it was left out");continue;}
+                    if(step==3)notes.push_back(typeName+" '"+pick.name+"' has changed since it was saved; this device's goes");
+                    std::vector<PartSource> none;stageItem(pick,stage,package,none,notes);
+                    const auto texts=library().libraries()/pick.library/"Licenses";
+                    if(std::error_code e;!pick.library.empty() && fs::is_directory(fs::symlink_status(texts,e)) && !fs::exists(stage/"Licenses"/pick.library,e))
+                        {fs::create_directories(stage/"Licenses");fs::copy(texts,stage/"Licenses"/pick.library,fs::copy_options::recursive);}
+                }
+            }
+        }
         // A package with parts (RFC 0050, "Exports"): its own library part (the tree staged above), each build part of the
         // plugins its items use, every platform's the store has (this device's from its saved path while it holds the locked
         // build), the required libraries of the packages those plugins came from (their init libraries), and a licenses part.
@@ -963,6 +1104,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
     std::map<NodeId,std::string> keys{{graphInput,"input"},{graphOutput,"output"}};
     {size_t i=0;for(const auto& n:graph.nodes)if(kept(n.id))keys[n.id]="node-"+std::to_string(++i);}
     std::vector<std::string> nodes,wires,parts,mappings;std::set<std::string> libraries;
+    std::vector<ItemDependency> itemDependencies;
     std::vector<LockEntry> lock; // RFC 0006: each plugin build it uses, by its digest, per platform
     for(const auto& n:graph.nodes){if(!kept(n.id))continue;const auto& key=keys.at(n.id);auto& h=graph_.host(n.id);
         // RFC 0021 slice 3: a node sharing an engine saves its values, and the engine's first node the
@@ -978,7 +1120,10 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
         // Sound assets are dependencies (RFC 0009): record references, never the files. Asked after
         // saving, as an LV2 plugin's are the files its saved state names.
         std::vector<std::string> assets;
-        for(const auto& a:h.assetDependencies()){libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');}
+        for(const auto& a:h.assetDependencies()){
+            libraries.insert(a.library);assets.push_back("{\"library\":"+quote(a.library)+",\"path\":"+quote(a.path)+",\"sha256\":"+quote(a.sha256)+(a.optional?",\"optional\":true":"")+'}');
+            if(const auto item=itemDependency(a.library,a.path,a.sha256,a.optional))itemDependencies.push_back(*item);
+        }
         const bool lv2=lv2Path(n.plugin.path);
         lockPlugin(lock,lv2?"lv2":"clap",n.plugin.id,n.plugin.version,n.plugin.path,!h.failure().empty());
         nodes.push_back("{\"key\":"+quote(key)+",\"name\":"+quote(nodes_.at(n.id))+",\"plugin\":{\"format\":"+quote(lv2?"lv2":"clap")+",\"id\":"+quote(n.plugin.id)+",\"version\":"+quote(n.plugin.version)+",\"pathHint\":"+quote(n.plugin.path)+"},\"engine\":"+quote(alone?key:keys.at(graph_.effectSource(n.id,leaving_)))+",\"inputs\":"+ports(n.inputs)+",\"outputs\":"+ports(alone?shared->engine()->host->outputPorts():n.outputs)+",\"noteInputs\":"+std::to_string(n.noteInputs)+",\"noteOutputs\":"+std::to_string(n.noteOutputs)+",\"assets\":"+join(assets)+",\"enabled\":"+(disabled_.count(n.id)?"false":"true")+(offModes_.count(n.id)?",\"offMode\":"+quote(offModeNames[size_t(offModes_.at(n.id))]):std::string())+(roles_.count(n.id)?",\"role\":"+quote(roles_.at(n.id)):std::string())
@@ -1056,7 +1201,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
     if(sound)for(const auto& o:assignments_)if(o.part==sound->id){const auto& t=o.target;
         if(t.kind==Assignment::Kind::Parameter && keys.count(t.node))own.push_back("{\"control\":"+quote(o.control)+",\"kind\":\"parameter\",\"node\":"+quote(keys.at(t.node))+",\"param\":"+std::to_string(t.param)+(o.passes?",\"passes\":true":"")+'}');
         else if(t.kind==Assignment::Kind::Control && std::any_of(macros_.begin(),macros_.end(),[&](const Macro& m){return m.id==t.id && m.part==sound->id;}))own.push_back("{\"control\":"+quote(o.control)+",\"kind\":\"control\",\"id\":"+std::to_string(t.id)+(o.passes?",\"passes\":true":"")+'}');}
-    if(sound){head="{\"format\":\"oscairn.sound\",\"version\":8,\"info\":";tail=",\"libraries\":"+join(named)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"part\":{\"chain\":"+chainText(sound->chain)+",\"splits\":"+splitsText(*sound)+"},\"mappings\":"+join(mappings)+",\"controls\":"+join(controls)+",\"assignments\":"+join(own)+",\"lock\":"+lockText+"}\n";}
+    if(sound){head="{\"format\":\"oscairn.sound\",\"version\":9,\"info\":";tail=",\"libraries\":"+join(named)+",\"dependencies\":"+itemDependenciesJson(itemDependencies)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"part\":{\"chain\":"+chainText(sound->chain)+",\"splits\":"+splitsText(*sound)+"},\"mappings\":"+join(mappings)+",\"controls\":"+join(controls)+",\"assignments\":"+join(own)+",\"lock\":"+lockText+"}\n";}
     else{
         // Scenes: all each holds (parts.h), its scope; the parameters scenes leave alone; and the scene last selected.
         auto ref=[&](const WireRef& r){return "\"kind\":"+std::string(r.kind==WireKind::Audio?"\"audio\"":"\"notes\"")+",\"part\":"+std::to_string(r.part)+",\"from\":"+quote(keys.at(r.from))+",\"to\":"+quote(keys.at(r.to))
@@ -1091,7 +1236,7 @@ Control::PerformanceInfo Session::writeDocument(const std::string& directory,Per
                            :std::any_of(parts_.begin(),parts_.end(),[&](const Part& p){return p.id==t.id;});
             if(here)assigned.push_back("{\"control\":"+quote(o.control)+",\"kind\":"+quote(assignmentKinds[size_t(t.kind)])+",\"id\":"+std::to_string(t.id)+part+(o.passes?",\"passes\":true":"")+'}');}
         for(const auto& at:untouched_)if(keys.count(at.node))parameters.push_back("{\"node\":"+quote(keys.at(at.node))+",\"param\":"+std::to_string(at.param)+'}');
-        head="{\"format\":\"oscairn.performance\",\"version\":13,\"info\":";tail=",\"libraries\":"+join(named)+",\"transport\":{\"tempo\":"+numeric(tempo_.load())+",\"clockSource\":"+quote(clockSource_.load()==Transport::ClockSource::Internal?"internal":"midi")+"},\"audioInputs\":"+ports(graph.audioLayout.inputs)+",\"audioOutputs\":"+ports(graph.audioLayout.outputs)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"parts\":"+join(parts)+",\"mappings\":"+join(mappings)+",\"pads\":"+padsText(padMap_)+",\"key\":"+keyText(key_)+",\"master\":"+masterText(masterLevel_,masterPan_)+",\"scenes\":"+join(scenes)+",\"sceneUntouched\":"+join(parameters)+",\"scene\":"+std::to_string(scene_)+",\"controls\":"+join(controls)+",\"assignments\":"+join(assigned)+(unlinked_.empty()?std::string():",\"unlinked\":"+join([&]{std::vector<std::string> u;for(const auto& c:unlinked_)u.push_back(quote(c));return u;}()))
+        head="{\"format\":\"oscairn.performance\",\"version\":14,\"info\":";tail=",\"libraries\":"+join(named)+",\"dependencies\":"+itemDependenciesJson(itemDependencies)+",\"transport\":{\"tempo\":"+numeric(tempo_.load())+",\"clockSource\":"+quote(clockSource_.load()==Transport::ClockSource::Internal?"internal":"midi")+"},\"audioInputs\":"+ports(graph.audioLayout.inputs)+",\"audioOutputs\":"+ports(graph.audioLayout.outputs)+",\"nodes\":"+join(nodes)+",\"wires\":"+join(wires)+",\"parts\":"+join(parts)+",\"mappings\":"+join(mappings)+",\"pads\":"+padsText(padMap_)+",\"key\":"+keyText(key_)+",\"master\":"+masterText(masterLevel_,masterPan_)+",\"scenes\":"+join(scenes)+",\"sceneUntouched\":"+join(parameters)+",\"scene\":"+std::to_string(scene_)+",\"controls\":"+join(controls)+",\"assignments\":"+join(assigned)+(unlinked_.empty()?std::string():",\"unlinked\":"+join([&]{std::vector<std::string> u;for(const auto& c:unlinked_)u.push_back(quote(c));return u;}()))
             +(momentary_.empty()?std::string():",\"physicalControls\":{"+[&]{std::string o;for(const auto& c:momentary_)o+=(o.empty()?"":",")+quote(c)+":{\"latch\":false}";return o;}()+'}')
             +[&]{std::string fields;if(!polyAftertouch_.load())fields+="\"aftertouch\":\"channel\"";if(!controls_.load()){if(!fields.empty())fields+=',';fields+="\"controls\":false";}return fields.empty()?std::string():",\"input\":{"+fields+"}";}()+",\"lock\":"+lockText+"}\n";
     }
@@ -1600,9 +1745,10 @@ std::vector<bool> Session::performanceWarmth(const std::vector<std::string>& dir
 std::unique_ptr<Session::Prepared> Session::read(const fs::path& root,std::vector<Free> free,const Sharing& sharing) {
     Timing::Open stats;const auto loads=pluginInstancesLoaded();const auto began=std::chrono::steady_clock::now();
     validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
     const auto pads=padsFrom(field(d,"pads"));const auto key=keyFrom(field(d,"key"));const auto master=masterFrom(field(d,"master"));
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});const auto info=readInfo(root/"performance.json","oscairn.performance");
     auto lock=readLock(d);
     const auto transport=field(d,"transport");fields(transport,{"tempo","clockSource"});const double tempo=number(field(transport,"tempo"));
@@ -2491,9 +2637,10 @@ std::vector<std::string> Session::loadSoundInto(uint32_t partId,const fs::path& 
     if(const auto error=detail::jsonPreflight({reinterpret_cast<const char*>(bytes.data()),bytes.size()},32);!error.empty())bad(std::string(error));
     const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
     V d=doc.get();if(!d)bad("invalid JSON");
-    fields(d,{"format","version","info","libraries","nodes","wires","part","mappings","controls","assignments","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","nodes","wires","part","mappings","controls","assignments","lock"});
     mergeLock(readLock(d)); // its plugins' builds, for saving the Performance it joins
-    if(text(field(d,"format"))!="oscairn.sound" || integer(field(d,"version"))!=8)bad("not a version 8 Sound");
+    if(text(field(d,"format"))!="oscairn.sound" || integer(field(d,"version"))!=9)bad("not a version 9 Sound");
+    checkItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});
     const auto info=readInfo(root/"sound.json","oscairn.sound");
     std::vector<NodeId> added;
@@ -2697,7 +2844,8 @@ uint32_t Session::partFromSound(const std::string& id) {
 Control::PerformanceContents Session::performanceContents(const std::string& directory) {
     if(directory.empty() || directory.find('\0')!=std::string::npos)bad("invalid directory");
     const auto doc=document(fs::canonical(directory));V d=doc.get();
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
     PerformanceContents out;
     for(auto p:array(field(d,"parts"),256))out.parts.push_back({integer(field(p,"id")),text(field(p,"name")),text(field(field(p,"input"),"kind"))=="bus"});
     for(auto s:array(field(d,"scenes"),256))out.scenes.push_back({integer(field(s,"id")),text(field(s,"name"))});
@@ -2717,9 +2865,12 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     record(); // an edit waiting for its step comes first: the import is a step of its own
     if(directory.empty() || directory.find('\0')!=std::string::npos)bad("invalid directory");
     const auto root=fs::canonical(directory);validateTree(root);const auto doc=document(root);V d=doc.get();
-    fields(d,{"format","version","info","libraries","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
+    fields(d,{"format","version","info","libraries","dependencies","transport","audioInputs","audioOutputs","nodes","wires","parts","mappings","pads","key","master","scenes","sceneUntouched","scene","controls","assignments","unlinked","physicalControls","input","lock"});
     mergeLock(readLock(d));
-    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=13)bad("unsupported format version");
+    if(text(field(d,"format"))!="oscairn.performance" || integer(field(d,"version"))!=14)bad("unsupported format version");
+    checkItemDependencies(d);
+    // shortcut: the whole document's model items, even for chosen parts; narrow to their nodes' if a partial import reports too much.
+    auto wanted=savedItemDependencies(d);
     fields(field(d,"info"),{"id","name","description","tags","color","revision","parent","hash","origin"});
     // The parts that come: those chosen, and the buses they play through or send to, and theirs.
     const auto partList=array(field(d,"parts"),256);
@@ -2955,6 +3106,7 @@ Control::Imported Session::importPerformance(const std::string& directory,const 
     for(const auto& s:scenes)nextScene_=std::max(nextScene_,s.id+1);
     scenes_.insert(scenes_.end(),scenes.begin(),scenes.end());
     commit(); // one step to undo
+    result.missingItems=missingItemsOf(std::move(wanted),library().allItems());
     return result;
 }
 
@@ -3058,6 +3210,7 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
             out=installParts(p,staged,asLibrary,chosen,picked,acceptUnsignedCode,false,false,std::string(),appConsent_);
         }catch(...){std::error_code e;fs::remove_all(into,e);throw;}
         std::error_code e;fs::remove_all(into,e);
+        out.missingItems=missingItemsOf(std::move(out.missingItems),library().allItems());
         return out;
     }
     const auto p=readPackage(file,into);
@@ -3068,7 +3221,8 @@ Control::Installed Session::installArchive(const std::string& file,bool asLibrar
     const auto kind=p.kind=="asset"?std::string("asset"):p.kind!="plugin" && asLibrary?std::string("library"):std::string();
     const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
     if(const auto why=kind.empty()?std::string():ownerConflict(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer,false);!why.empty()){std::error_code e;fs::remove_all(into,e);throw std::runtime_error("refused: "+why);}
-    const auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    auto out=installUnpacked(p,into,asLibrary,chosen,acceptUnsignedCode,false);
+    out.missingItems=missingItemsOf(std::move(out.missingItems),library().allItems());
     if(!kind.empty())ownerKept(kind,p.id,p.kind=="asset"?p.assetVersion:std::string(),signer);
     // From a file, no repository and no version, but a plugin package's: its first plugin's, the package's unless that plugin names its own.
     // Its manifest's SHA-256, its identity, as a repository's index lists it (RFC 0031).
@@ -3143,6 +3297,8 @@ Control::Installed Session::installUnpacked(const Package& p,const fs::path& int
             const auto bytes=state_files::read(manifest(i),4*1024*1024);
             const std::unique_ptr<json_value_s,decltype(&std::free)> doc{json_parse(bytes.data(),bytes.size()),&std::free};
             for(auto node:nodeList(doc.get())){const V plugin=field(node,"plugin");used.insert({text(field(plugin,"format")),text(field(plugin,"id")),text(field(plugin,"version"))});}
+            // The model items it names, for installArchive's missingItems once everything is in (RFC 0052).
+            if(i.kind=="performance" || i.kind=="sound")for(auto& d:savedItemDependencies(doc.get()))out.missingItems.push_back(std::move(d));
         }
         std::set<std::pair<std::string,std::string>> revoked; // builds not installed (a revoked key's, another signer's), by plugin ID and path (a bundle holding several plugins is listed for each)
         std::set<std::pair<std::string,std::string>> replaced; // builds here, by plugin ID and platform, that `replace` puts the archive's over
@@ -3656,7 +3812,8 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
     {std::lock_guard lock(recordedMutex);records=readRecorded();}
     const auto signer=p.signature.key.empty()?std::string("unsigned"):signing::keyId(p.signature.key);
     auto add=[&](const Installed& i){out.added+=i.added;out.skipped+=i.skipped;out.otherBuild=out.otherBuild || i.otherBuild;
-        out.notes.insert(out.notes.end(),i.notes.begin(),i.notes.end());out.code.insert(out.code.end(),i.code.begin(),i.code.end());};
+        out.notes.insert(out.notes.end(),i.notes.begin(),i.notes.end());out.code.insert(out.code.end(),i.code.begin(),i.code.end());
+        out.missingItems.insert(out.missingItems.end(),i.missingItems.begin(),i.missingItems.end());};
     // Shared asset libraries: the signer owns the ID here, one listing per version, never older than what is here.
     std::vector<StagedParts::Unit*> assetsToInstall;
     for(auto& u:staged.assets){
@@ -3874,6 +4031,9 @@ Control::Installed Session::installParts(const Package4& p,StagedParts& staged,b
             if(asLibrary && !fs::exists(root))undo.push_back([this,root]{std::error_code e;fs::remove_all(root,e);});
             else if(asLibrary)keep(root);
             add(installUnpacked(u->package,u->into,asLibrary,items,acceptUnsignedCode,false,false,false,false));
+            // A locked library keeps its package's license texts, which an export of its items carries (RFC 0052).
+            if(asLibrary)for(const auto& q:p.parts)if(q.kind=="licenses" && !q.root.empty() && q.root!="-"){
+                std::error_code e;fs::remove_all(root/"Licenses",e);fs::copy(q.root,root/"Licenses",fs::copy_options::recursive);}
             // One the same as what is here (one version, one listing) is left as it is, its owner too.
             if(asLibrary && recordedListing(records,"library",p.parts[u->part].id,p.parts[u->part].version).empty())ownerKept("library",u->package.id,p.parts[u->part].version,signer);
         }

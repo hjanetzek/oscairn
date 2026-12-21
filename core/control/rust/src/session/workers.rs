@@ -285,7 +285,7 @@ impl SessionStatus {
 impl Session {
     /// budget.cpp's measure: with no CPU budget RFC 0045's load guard, notes giving way before a block is missed; with one
     /// RFC 0018's shared budget, notes stolen within the budget's share of the block.
-    // shortcut: measure()'s measurements are not ported yet, so no note costs are seeded from them (seedNoteCost).
+    // shortcut: guard_load(), not measure(), sets the voice budget every service tick.
     pub(super) fn guard_load(&self) {
         let cpu = self.budget().cpu;
         if cpu <= 0.0 {

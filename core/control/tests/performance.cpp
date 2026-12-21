@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "oscairn/session.h"
+#include "oscairn/library.h"
 #include "oscairn/package.h"
 #include "../../../plugins/step-sequencer/Parameters.h"
 #include "../../plugin-host/src/StateFiles.h"
@@ -126,7 +127,7 @@ static void native(const char* synth,const char* delay,const char* seq,const fs:
         const auto relocked=opens(root/"other-build","another build of the locked version loads, as from the store");
         check(relocked.find(other)==std::string::npos && relocked.find(bundleDigest(bundled/fs::path(synth).filename()))!=std::string::npos,"the lock then names the build that played");}
     for(int which=0;which<5;++which){if(which==1)continue;const auto bad=root/("bad"+std::to_string(which));fs::copy(file,bad,fs::copy_options::recursive);
-        if(which==0)replaceText(bad/"performance.json","\"version\":13","\"version\":999");
+        if(which==0)replaceText(bad/"performance.json","\"version\":14","\"version\":999");
         if(which==2)fs::remove(bad/"nodes/node-1/state/state.clap");
         if(which==3)replaceText(bad/"performance.json","\"engine\":\"node-1\"","\"engine\":\"node-4\"");
         if(which==4)fs::create_symlink(file/"performance.json",bad/"link");
@@ -197,6 +198,71 @@ static void topIds(const fs::path& root) {
         }
     }
 }
+static void dependencies(const fs::path& root) {
+    Session empty(48000,127);
+    const auto file=root/"dependencies-empty";
+    empty.savePerformance(file.string());
+    const auto bytes=state_files::read(file/"performance.json",4*1024*1024);
+    const std::string manifest(bytes.begin(),bytes.end());
+    check(manifest.find("\"version\":14")!=std::string::npos,"a save writes Performance version 14");
+    check(manifest.find("\"dependencies\":{\"items\":[]}")!=std::string::npos,"a save writes an empty dependencies.items list");
+    Session contents(48000,127);contents.performanceContents(file.string());
+    auto copy=[&](const fs::path& from,const char* name){const auto to=root/name;fs::copy(from,to,fs::copy_options::recursive);return to;};
+    auto refused=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.performanceContents(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"a dependencies.items mismatch is refused");};
+    auto refusedLoad=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.loadPerformance(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"Performance load refuses a dependencies.items mismatch");};
+    auto refusedImport=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.importPerformance(folder.string());}catch(const std::exception&){rejected=true;}check(rejected,"Performance import refuses a dependencies.items mismatch");};
+    auto refusedCap=[&](const fs::path& folder){Session s(48000,127);bool rejected=false;try{s.performanceContents(folder.string());}catch(const std::exception& e){rejected=std::string(e.what()).find("too many entries")!=std::string::npos;}check(rejected,"the saved dependencies.items array has its own 4096 cap");};
+    const auto missing=copy(file,"dependencies-missing");
+    replaceText(missing/"performance.json",",\"dependencies\":{\"items\":[]}","");
+    refused(missing);
+    const auto noNodes=copy(file,"dependencies-no-nodes");
+    replaceText(noNodes/"performance.json",",\"nodes\":[]",",\"nodes2\":[]");
+    refused(noNodes);
+    const auto mismatch=copy(file,"dependencies-mismatch");
+    replaceText(mismatch/"performance.json","\"dependencies\":{\"items\":[]}","\"dependencies\":{\"items\":[{\"type\":\"org.example.model\",\"id\":\"one\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}]}");
+    refused(mismatch);
+    refusedLoad(missing); refusedImport(missing);
+    refusedLoad(noNodes); refusedImport(noNodes);
+    refusedLoad(mismatch); refusedImport(mismatch);
+    // The saved array has its own 4096 cap, independently of the normalized node references (RFC 0052).
+    const auto cap=copy(file,"dependencies-cap");
+    std::string many="\"dependencies\":{\"items\":[";
+    for(int i=0;i<4097;++i){if(i)many+=',';many+="{\"type\":\"org.example.model\",\"id\":\""+std::to_string(i)+"\",\"sha256\":\""+std::string(64,'0')+"\"}";}
+    many+="]}";
+    replaceText(cap/"performance.json","\"dependencies\":{\"items\":[]}",many);
+    const auto items=copy(file,"dependencies-items");
+    refusedCap(cap); refusedLoad(cap); refusedImport(cap);
+    replaceText(items/"performance.json","\"nodes\":[]",R"json("nodes":[{"assets":[{"library":"","path":"org.z.model:z","sha256":"0000000000000000000000000000000000000000000000000000000000000000","optional":true},{"library":"","path":"org.a.model:b","sha256":"1111111111111111111111111111111111111111111111111111111111111111","optional":true},{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},{"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true},{"library":"samples","path":"sample:3333333333333333333333333333333333333333333333333333333333333333","sha256":"3333333333333333333333333333333333333333333333333333333333333333"}]}])json");
+    const std::string sorted=R"json("dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},{"type":"org.a.model","id":"b","sha256":"1111111111111111111111111111111111111111111111111111111111111111"},{"type":"org.z.model","id":"z","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]})json";
+    replaceText(items/"performance.json","\"dependencies\":{\"items\":[]}",sorted);
+    Session valid(48000,127);valid.performanceContents(items.string());
+    const auto duplicate=copy(items,"dependencies-duplicate");
+    replaceText(duplicate/"performance.json",sorted,R"json("dependencies":{"items":[{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"},{"type":"org.a.model","id":"a","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}]})json");
+    const std::string reference=R"json({"library":"","path":"org.a.model:a","sha256":"2222222222222222222222222222222222222222222222222222222222222222","optional":true})json";
+    const auto duplicateNodes=copy(file,"dependencies-duplicate-nodes");
+    replaceText(duplicateNodes/"performance.json","\"nodes\":[]","\"nodes\":[],\"nodes\":[{\"assets\":["+reference+"]}]");
+    refused(duplicateNodes);
+    const auto duplicateAssets=copy(file,"dependencies-duplicate-assets");
+    replaceText(duplicateAssets/"performance.json","\"nodes\":[]","\"nodes\":[{\"assets\":[],\"assets\":["+reference+"]}]");
+    refused(duplicateAssets);
+    const auto duplicateDependencies=copy(items,"dependencies-duplicate-dependencies");
+    replaceText(duplicateDependencies/"performance.json",sorted,sorted+",\"dependencies\":{\"items\":[]}");
+    refused(duplicateDependencies);
+    auto libraryRefused=[&](const fs::path& folder){
+        auto bytes=state_files::read(folder/"performance.json",4*1024*1024);
+        const std::string text(bytes.begin(),bytes.end());bool rejected=false;
+        try{(void)readInfo(std::string_view(text),"oscairn.performance");}catch(const std::exception&){rejected=true;}
+        check(rejected,"library read accepts duplicate dependency keys");
+    };
+    libraryRefused(duplicateNodes);libraryRefused(duplicateAssets);libraryRefused(duplicateDependencies);
+    // Both the saved list and the node references carry the same malformed hash: only syntax validation can refuse it.
+    size_t badHash=0;
+    for(const auto& hash:{std::string("x"),std::string(64,'A'),std::string(63,'0'),std::string(65,'0')}){
+        const auto folder=copy(items,("dependencies-hash-"+std::to_string(badHash++)).c_str());
+        for(int i=0;i<3;++i)replaceText(folder/"performance.json",std::string(64,'2'),hash);
+        refused(folder);
+    }
+}
 static void hosted(const char* path,const fs::path& root) {
     Session s(48000,127);const auto n=s.add("synth",path,"org.kick.test.midi");s.connectNotes(graphInput,n);s.connectAudio(n,graphOutput);s.commit();
     const auto a=s.prepareSound(n,"Quiet",{{7,.25}}),b=s.prepareSound(n,"Loud",{{7,.75}});s.selectSound(n,a,0);s.selectSound(n,b,1);
@@ -208,4 +274,4 @@ static void hosted(const char* path,const fs::path& root) {
     check(rejected && !fs::exists(root/"incomplete"),"mid-save plugin failure must not publish a partial Performance");
     for(const auto& entry:fs::directory_iterator(root))check(!entry.path().filename().string().starts_with(".oscairn-state-"),"failed save staging cleaned up");
 }
-int main(int argc,char** argv){try{check(argc==5,"synth/delay/sequencer/fixture arguments");::setenv("OSCAIRN_LOAD_GUARD","off",1); /* restored and fresh output compared sample for sample: on a machine too slow for real time (a sanitizer build) the guard gives notes up unevenly */state_files::TemporaryDirectory temp;rewindClock();native(argv[1],argv[2],argv[3],temp.path);hosted(argv[4],temp.path);topIds(temp.path);std::cout<<"ok: complete Performance roundtrip, failed-load isolation, native/pool state and concurrent publication\n";}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(int argc,char** argv){try{check(argc==5,"synth/delay/sequencer/fixture arguments");::setenv("OSCAIRN_LOAD_GUARD","off",1); /* restored and fresh output compared sample for sample: on a machine too slow for real time (a sanitizer build) the guard gives notes up unevenly */state_files::TemporaryDirectory temp;rewindClock();native(argv[1],argv[2],argv[3],temp.path);dependencies(temp.path);hosted(argv[4],temp.path);topIds(temp.path);std::cout<<"ok: complete Performance roundtrip, failed-load isolation, native/pool state and concurrent publication\n";}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

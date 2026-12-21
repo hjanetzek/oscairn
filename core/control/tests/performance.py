@@ -43,7 +43,8 @@ try:
             rpc('sounds.select', {'node': 'synth', 'context': context, 'channel': i})
         rpc('performance.save', {'directory': str(saved)})
         manifest = json.loads((saved / 'performance.json').read_text())
-        assert manifest['format'] == 'oscairn.performance' and manifest['version'] == 13
+        assert manifest['format'] == 'oscairn.performance' and manifest['version'] == 14
+        assert manifest['dependencies'] == {'items': []}
         assert manifest['nodes'][0]['key'] == 'node-1'
         assert manifest['nodes'][0]['plugin']['id'] == 'org.oscairn.basic-synth'
         # A deliberate fresh reload of the open Performance (issue 333): it rebuilds from the saved
@@ -59,6 +60,18 @@ try:
         else:
             jsonschema.Draft202012Validator.check_schema(json.loads(schema.read_text()))
             jsonschema.validate(manifest, json.loads(schema.read_text()))
+            # The schema enforces the same dependency reference syntax and bounds as both readers.
+            dependency_schema = json.loads(schema.read_text())
+            for kind, item_id in [('org..model', 'a'), ('Org.model', 'a'), ('org.example/model', 'a'),
+                                  ('org.example.model', 'a' * 65)]:
+                malformed = copy.deepcopy(manifest)
+                malformed['dependencies'] = {'items': [{'type': kind, 'id': item_id, 'sha256': '0' * 64}]}
+                try:
+                    jsonschema.validate(malformed, dependency_schema)
+                except jsonschema.ValidationError:
+                    pass
+                else:
+                    raise AssertionError(f'schema accepted malformed dependency {kind}:{item_id}')
             protocol = json.loads((schema.parent / 'control-protocol.schema.json').read_text())
             jsonschema.Draft202012Validator.check_schema(protocol)
             protocol_validator = jsonschema.Draft202012Validator(protocol)  # once: jsonschema.validate rechecks the whole schema each call

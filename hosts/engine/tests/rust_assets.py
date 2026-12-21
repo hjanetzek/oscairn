@@ -86,7 +86,7 @@ def heard(placement, worker):
                     break
                 time.sleep(0.05)
             assert found and found[0]['state'] == 'done', found
-            loudest = peak(os.path.join(found[0]['folder'], 'Main.wav'))
+            loudest = peak(os.path.join(found[0]['folder'], 'Device outputs.wav'))
             assert loudest > 0.1, '%s: the plugin resolved its asset and is heard: peak %g' % (placement, loudest)
             assert process.poll() is None, 'the engine still runs'
         finally:
