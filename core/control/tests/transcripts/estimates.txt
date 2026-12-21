@@ -1,0 +1,30 @@
+# RFC 0049 slice 9: the deterministic JSON-RPC half of control-estimates.
+# The measurement is estimates.cpp's valid `sound` case (lines 187-188), not a
+# wall-clock measurement. The real stall and CPU-timing assertions stay in C++.
+# A missing saved plugin path gives the same digest-less key as those cases;
+# no platform-specific binary digest is embedded in the fixture.
+! fixture measurements <measurements>
+! fixture voices <voices>
+! env OSCAIRN_AUDIO_CORES 1
+! session 48000 128
+> {"jsonrpc":"2.0","id":1,"method":"graph.add","params":{"name":"Voices","path":"<voices>"}}
+< {"jsonrpc":"2.0","id":1,"result":{"node":1}}
+> {"jsonrpc":"2.0","id":2,"method":"parts.add","params":{"name":"A","input":{"kind":"notes","zones":[{"keys":[0,127]}]}}}
+< {"jsonrpc":"2.0","id":2,"result":{"part":1}}
+> {"jsonrpc":"2.0","id":3,"method":"parts.insert","params":{"part":1,"index":0,"node":"Voices"}}
+< {"jsonrpc":"2.0","id":3,"result":{"accepted":true}}
+> {"jsonrpc":"2.0","id":4,"method":"graph.commit"}
+< {"jsonrpc":"2.0","id":4,"result":{"revision":1}}
+> {"jsonrpc":"2.0","id":5,"method":"performance.save","params":{"directory":"<data>/p"}}
+< {"jsonrpc":"2.0","id":5,"result":{"saved":true}}
+! replace <data>/p/performance.json <voices> <data>/missing
+! env OSCAIRN_DATA_HOME <measurements>
+> {"jsonrpc":"2.0","id":6,"method":"budget.set","params":{"cpu":0.9,"memory":0}}
+< {"jsonrpc":"2.0","id":6,"result":{"accepted":true}}
+! env OSCAIRN_DATA_HOME <data>
+> {"jsonrpc":"2.0","id":7,"method":"budget.estimate","params":{"directory":"<data>/p"}}
+< {"jsonrpc":"2.0","id":7,"result":{"cpu":0.3,"memory":1000,"fits":true,"seamless":true,"fades":false,"longest":0.3,"cores":1,"uncertain":false,"budget":{"cpu":0.9,"memory":0},"plugins":[{"name":"Voices","plugin":"org.oscairn.test.voices","cpu":0.3,"memory":1000,"measured":true,"earlier":false}]}}
+> {"jsonrpc":"2.0","id":8,"method":"budget.forget","params":{}}
+< {"jsonrpc":"2.0","id":8,"result":{"forgotten":true}}
+> {"jsonrpc":"2.0","id":9,"method":"budget.estimate","params":{"directory":"<data>/p"}}
+< {"jsonrpc":"2.0","id":9,"result":{"cpu":0.02,"memory":1000,"fits":true,"seamless":true,"fades":false,"longest":0.02,"cores":1,"uncertain":false,"budget":{"cpu":0.9,"memory":0},"plugins":[{"name":"Voices","plugin":"org.oscairn.test.voices","cpu":0.02,"memory":1000,"measured":true,"earlier":false}]}}

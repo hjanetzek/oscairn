@@ -16,6 +16,7 @@ use crate::json;
 use crate::transport::TempoCurve;
 use oscairn_clap_host::state::{fs_error, Bundle};
 use oscairn_clap_host::Port;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -123,7 +124,7 @@ pub(super) struct State {
     pub(in crate::session) notices: Vec<String>,
     /// What the documents loaded said of the builds of their plugins (lock_).
     pub(super) lock: Vec<LockEntry>,
-    digests: BTreeMap<String, Digest>,
+    digests: RefCell<BTreeMap<String, Digest>>,
     /// Keep the tempo playing when switching Performances (keepTempo_, issue #471).
     pub(in crate::session) keep_tempo: bool,
 }
@@ -856,8 +857,9 @@ impl Session {
 
     /// Session::buildDigest: a build's digest, read again once it is rebuilt (or, `fresh`, whenever asked), at most once
     /// a second otherwise; empty when it is not there or cannot be read.
-    pub(in crate::session) fn build_digest(&mut self, path: &str, fresh: bool) -> String {
-        let known = self.performance.digests.entry(path.to_owned()).or_default();
+    pub(in crate::session) fn build_digest(&self, path: &str, fresh: bool) -> String {
+        let mut digests = self.performance.digests.borrow_mut();
+        let known = digests.entry(path.to_owned()).or_default();
         let now = Instant::now();
         if !fresh && !known.digest.is_empty() && known.checked.is_some_and(|c| now - c < Duration::from_secs(1)) {
             return known.digest.clone();
