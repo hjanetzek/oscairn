@@ -1014,7 +1014,8 @@ impl App {
                 "graph.changed" => {
                     self.wake_meters();
                     self.ask_performance();
-                    if self.screen == Screen::Params {
+                    // An open picker is the Library screen, not Params; an external choice or undo still invalidates its answers.
+                    if self.screen == Screen::Params || self.library.picking().is_some() {
                         self.on_params(params::Screen::ask_chosen); // a choice made or undone: what each picker plays
                     }
                     self.on_library(library::Screen::changed);
@@ -1278,9 +1279,40 @@ impl App {
             Request::Params(r) => {
                 // A value this UI set is an edit the engine can undo, and the engine does not always say so with a
                 // params.changed of its own: what undo names is asked when the set is answered.
-                let set = matches!(r, params::Request::Set | params::Request::Choose(_)) && result.is_ok();
+                let set = match &r {
+                    params::Request::Set => result.is_ok(),
+                    params::Request::Choose(request) => result.is_ok() && self.params.choose_request_current(request),
+                    _ => false,
+                };
+                // The Library keeps its own picker open while this answer arrives; refresh its playing rows too.
+                let chosen = match (&r, &result) {
+                    (params::Request::Chosen(request), Ok(answer)) => self.library.picking().and_then(|pick| {
+                        if !self.params.chosen_request_matches_pick(request, pick) {
+                            return None;
+                        }
+                        let choice = answer["choices"].as_array()?.iter().find(|c| {
+                            c["picker"].as_str() == Some(pick.picker.as_str())
+                                && c["type"].as_str() == Some(pick.item_type.as_str())
+                                && match (&pick.filter, &pick.fits) {
+                                    // An unresolved declared filter is filled in by this answer; a known value must match.
+                                    (Some(_), None) => true,
+                                    (Some(_), Some((_, value))) => c["filterValue"].as_i64() == Some(*value),
+                                    (None, _) => c["filterValue"].is_null(),
+                                }
+                        })?;
+                        Some((
+                            choice["id"].as_str().unwrap_or_default().to_string(),
+                            choice["sha256"].as_str().unwrap_or_default().to_string(),
+                            choice["filterValue"].as_i64(),
+                        ))
+                    }),
+                    _ => None,
+                };
                 if self.on_params(|c| c.reply(r, result)) {
                     self.ask_performance();
+                }
+                if let Some((id, sha256, filter_value)) = chosen {
+                    self.on_library(|l| l.set_chosen(id, sha256, filter_value));
                 }
                 if set && has_actions(self.screen) {
                     self.ask(Request::History, "edit.history");
@@ -3013,6 +3045,15 @@ impl App {
     }
 
     fn go(&mut self, screen: Screen) {
+        self.go_inner(screen, false);
+    }
+
+    /// Back or Picked from the open item picker: keep the Params return stop.
+    fn go_picker_return(&mut self) {
+        self.go_inner(Screen::Params, true);
+    }
+
+    fn go_inner(&mut self, screen: Screen, picker_return: bool) {
         // Multi-window mode: another app's screen shows in that app's window (a plugin's item picker stays over its page).
         let picker = screen == Screen::Library && self.library.picking().is_some();
         if !picker && crate::windows::elsewhere(self.id, screen) {
@@ -3038,6 +3079,9 @@ impl App {
                 self.on_settings(settings_app::Screen::hidden);
             }
             if self.screen == Screen::Library {
+                if !picker_return {
+                    self.on_params(params::Screen::cancel_pick_return);
+                }
                 self.on_library(library::Screen::hidden);
             }
             // A cursor drops when its screen goes, as on focus loss in the JUCE lists.

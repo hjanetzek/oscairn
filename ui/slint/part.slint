@@ -25,6 +25,8 @@ export struct SettingData {
     warn: bool, // a trailing warning icon: the Performance does not fit this device (`reason` says why)
     star: bool, // a trailing star: a favorite
     reason: string,
+    status: string, // an optional calm trailing state: Changed, Missing, or Built in
+    accessible: string, // an explicit accessible label when the generic Row wording is not right
     fluid: bool, // the row's name, value and detail share its width by priority: the name, then the value, then the detail
     count: string, // the count shown after a bubble's name (a Library's libraries; the JUCE pills), empty for a tag or a listing that shows none
     columns: [string], // a row in columns (the Catalog's: name, version, publisher, state and summary), each shrunk then cut on its own
@@ -91,7 +93,7 @@ export component Row inherits Section {
     property <length> switch-height: 24px;
     property <length> switch-room: 56px;
     property <length> buttons: data.kind == 0 ? 2 * Theme.touch + Theme.pad-tight : data.kind == 1 && data.switch ? root.switch-room : 0px;
-    fill: data.editing ? Theme.accent.with-alpha(Theme.wash-light) : data.tinted && Theme.rows == RowStyle.fill ? Theme.row-fill(data.tint, Theme.surface, Theme.text, false) : Theme.surface;
+    fill: data.editing ? Theme.accent.with-alpha(Theme.wash-light) : data.status == "Built in" ? Theme.raised : data.tinted && Theme.rows == RowStyle.fill ? Theme.row-fill(data.tint, Theme.surface, Theme.text, false) : Theme.surface;
     opacity: data.off ? Theme.dim : 1;
     RowMark {
         tint: data.tint;
@@ -148,9 +150,10 @@ export component Row inherits Section {
     // width before the detail gets any, and the detail what is left, if that is worth drawing.
     // The trailing icons of a fluid row, before the value: the warning, then the star at the end.
     property <length> mark-w: Theme.icon * 0.85;
-    property <length> trail: (data.warn ? root.mark-w + Theme.pad-tight : 0px) + (data.star ? root.mark-w + Theme.pad-tight : 0px);
+    property <length> status-room: data.status == "" ? 0px : max(state-measure.preferred-width + Theme.pad, Theme.icon * 2);
+    property <length> trail: (data.warn ? root.mark-w + Theme.pad-tight : 0px) + (data.star ? root.mark-w + Theme.pad-tight : 0px) + root.status-room;
     accessible-role: list-item;
-    accessible-label: data.label + (data.warn ? ", does not fit this device: " + data.reason : "") + (data.star ? ", favorite" : "");
+    accessible-label: data.accessible != "" ? data.accessible : data.label + (data.warn ? ", does not fit this device: " + data.reason : "") + (data.star ? ", favorite" : "");
     property <length> room: root.width - 2 * Theme.pad - root.label-room - root.value-room - root.buttons - root.trail;
     property <length> name-need: name-measure.preferred-width;
     property <length> value-need: value-measure.preferred-width;
@@ -167,6 +170,11 @@ export component Row inherits Section {
         font-size: Theme.body;
         font-weight: 700;
         text: root.data.value;
+    }
+    state-measure := Text {
+        visible: false;
+        font-size: Theme.small;
+        text: root.data.status;
     }
     if !root.in-columns: FitText {
         x: Theme.pad + root.label-room;
@@ -194,8 +202,18 @@ export component Row inherits Section {
         bold: true;
         align: TextHorizontalAlignment.right;
     }
+    if data.status != "": FitText {
+        x: parent.width - Theme.pad - root.status-room;
+        width: root.status-room - Theme.pad-tight;
+        height: parent.height;
+        text: data.status;
+        size: Theme.small;
+        ink: Theme.muted;
+        bold: true;
+        align: TextHorizontalAlignment.right;
+    }
     if data.star: Text {
-        x: parent.width - Theme.pad - root.mark-w;
+        x: parent.width - Theme.pad - root.status-room - root.mark-w;
         width: root.mark-w;
         height: parent.height;
         horizontal-alignment: center;
@@ -205,7 +223,7 @@ export component Row inherits Section {
         text: "★";
     }
     if data.warn: Image {
-        x: parent.width - Theme.pad - root.mark-w - (data.star ? root.mark-w + Theme.pad-tight : 0px);
+        x: parent.width - Theme.pad - root.status-room - root.mark-w - (data.star ? root.mark-w + Theme.pad-tight : 0px);
         y: (parent.height - self.height) / 2;
         width: root.mark-w;
         height: root.mark-w;

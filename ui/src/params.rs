@@ -139,9 +139,25 @@ pub enum Request {
     /// controllers.view: the page shown, for the screen knobs.
     View,
     /// assets.chosen: what each item picker of the layout plays (RFC 0052).
-    Chosen,
-    /// assets.choose for a picker, by its id: its refusal is said.
-    Choose(String),
+    Chosen(ChosenRequest),
+    /// assets.choose for one picker, scoped to the page and layout generation that asked for it.
+    Choose(ChooseRequest),
+}
+
+/// The identity of one assets.chosen request. `pick` is the open Library picker when there is one; a page-wide read has none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChosenRequest {
+    pub node: u64,
+    pub generation: u64,
+    pub pick: Option<crate::library::Pick>,
+}
+
+/// The identity of one assets.choose request. A late answer for another node, picker or layout generation is ignored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChooseRequest {
+    pub node: u64,
+    pub picker: String,
+    pub generation: u64,
 }
 
 /// What `assets.chosen` says a picker plays: its name, whether it is the built-in, and the load rule's state (`changed`
@@ -150,6 +166,7 @@ pub enum Request {
 pub struct Chosen {
     pub picker: String,
     pub id: String,
+    pub sha256: String,
     pub name: String,
     pub state: String,
     pub filter_value: Option<i64>,
@@ -298,7 +315,11 @@ pub struct Screen {
     edited: std::collections::HashSet<u32>,
     /// What each item picker of the layout plays (`assets.chosen`), and the picker a press opened, for the shell to show.
     chosen: Vec<Chosen>,
+    /// Replies from an older node, layout or filter generation are ignored.
+    chosen_generation: u64,
     pick: Option<crate::library::Pick>,
+    /// The identity of the picker that opened the Library; `shown` finds that picker again after a relayout.
+    pick_return: Option<crate::library::Pick>,
     /// The plugin's id and version and its `Layouts` folder: a widget's file and its compiled definition's key (RFC 0051).
     plugin: (String, String, Option<std::path::PathBuf>),
     /// Each widget of the page drawn (`LayoutPage::widgets` order): its stops when it is drawn, None while its fallback is.
@@ -335,9 +356,10 @@ impl Screen {
 
     pub fn open(&mut self, node: u64, name: &str) {
         let ui = self.ui.clone();
+        let generation = self.chosen_generation.wrapping_add(1);
         #[cfg(test)]
         let grid = self.grid;
-        *self = Screen { ui, node, name: name.into(), shared: false, coalesce: self.coalesce, ..Screen::new_detached() };
+        *self = Screen { ui, node, name: name.into(), shared: false, coalesce: self.coalesce, chosen_generation: generation, ..Screen::new_detached() };
         #[cfg(test)]
         {
             self.grid = grid;
@@ -350,9 +372,10 @@ impl Screen {
     /// the parameters, and the values set go out as `params.set` for the shell to apply.
     pub fn open_local(&mut self, name: &str, layout: &str) {
         let ui = self.ui.clone();
+        let generation = self.chosen_generation.wrapping_add(1);
         #[cfg(test)]
         let grid = self.grid;
-        *self = Screen { ui, name: name.into(), coalesce: self.coalesce, local: true, layout_texts: vec![layout.to_string()], ..Screen::new_detached() };
+        *self = Screen { ui, name: name.into(), coalesce: self.coalesce, local: true, layout_texts: vec![layout.to_string()], chosen_generation: generation, ..Screen::new_detached() };
         #[cfg(test)]
         {
             self.grid = grid;
@@ -438,7 +461,9 @@ impl Screen {
             local: false,
             edited: Default::default(),
             chosen: vec![],
+            chosen_generation: 0,
             pick: None,
+            pick_return: None,
             plugin: Default::default(),
             stops: vec![],
             widget_note: String::new(),
@@ -623,11 +648,54 @@ impl Screen {
     }
 
     /// `assets.chosen` asked again (the page entered, a choice made or undone, a filter's parameter moved), when the
-    /// layout drawn has pickers and the question is not already out.
+    /// layout drawn has pickers. Each request invalidates older answers, including ones already in flight; an unsent
+    /// older request is replaced rather than left to answer a stale filter.
     pub fn ask_chosen(&mut self) {
-        if !self.pickers().is_empty() && !self.local && !self.out.iter().any(|o| o.0 == Request::Chosen) {
-            self.out.push((Request::Chosen, "assets.chosen", json!({"node": self.node})));
+        if self.pickers().is_empty() || self.local {
+            return;
         }
+        self.chosen_generation = self.chosen_generation.wrapping_add(1);
+        self.out.retain(|o| !matches!(&o.0, Request::Chosen(_)));
+        let request = self.chosen_request();
+        self.out.push((request, "assets.chosen", json!({"node": self.node})));
+    }
+
+    /// The request for the current page and, while its Library picker is open, that picker's identity and filter.
+    pub(crate) fn chosen_request(&self) -> Request {
+        Request::Chosen(ChosenRequest { node: self.node, generation: self.chosen_generation, pick: self.current_pick() })
+    }
+
+    /// The opening picker as it is now: a relayout may regenerate host parameter IDs, but not this picker's identity.
+    fn current_pick(&self) -> Option<crate::library::Pick> {
+        let returned = self.pick_return.as_ref()?;
+        let picker = self.pickers().iter().find(|p| {
+            p.id == returned.picker && p.item_type == returned.item_type && p.max_version == returned.max_version
+        })?;
+        let mut pick = returned.clone();
+        pick.filter = picker.filter.clone().map(|(field, _)| field);
+        pick.fits = self.filter_value(picker);
+        Some(pick)
+    }
+
+    fn chosen_request_current(&self, request: &ChosenRequest) -> bool {
+        if request.node != self.node || request.generation != self.chosen_generation {
+            return false;
+        }
+        match (&request.pick, self.pick_return.as_ref()) {
+            // A page-wide answer describes every picker of this node and layout; the shell checks the current row.
+            (None, _) => true,
+            (Some(want), Some(_)) => self.current_pick().is_some_and(|have| want.same_picker(&have) && want.same_filter(&have)),
+            _ => false,
+        }
+    }
+
+    /// Whether an answer can update the Library's currently open picker, not merely the same-named picker on another node.
+    /// A page-wide answer is also valid: it carries every picker of this node and layout, and the answer is checked below.
+    pub(crate) fn chosen_request_matches_pick(&self, request: &ChosenRequest, pick: &crate::library::Pick) -> bool {
+        request.node == self.node
+            && request.generation == self.chosen_generation
+            && request.pick.as_ref().is_none_or(|want| want.same_picker(pick) && want.same_filter(pick))
+            && pick.node == self.node
     }
 
     /// The picker a press opened, for the shell to show (the Library's list for its type, library/pick.rs).
@@ -635,10 +703,30 @@ impl Screen {
         self.pick.take()
     }
 
+    /// A picker left by a route other than Back or Picked: its saved focus and answers are no longer current.
+    pub fn cancel_pick_return(&mut self) {
+        self.pick_return = None;
+        self.pick = None;
+        self.chosen_generation = self.chosen_generation.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub fn picker_return_pending(&self) -> bool {
+        self.pick_return.is_some()
+    }
+
     /// The picker's choice: one `assets.choose`; the element's name follows when `assets.chosen` answers again.
     pub fn choose_item(&mut self, picker: &str, id: &str, sha256: &str) {
         self.message.clear();
-        self.out.push((Request::Choose(picker.into()), "assets.choose", json!({"node": self.node, "picker": picker, "id": id, "sha256": sha256})));
+        let request = ChooseRequest { node: self.node, picker: picker.into(), generation: self.chosen_generation };
+        self.out.push((Request::Choose(request), "assets.choose", json!({"node": self.node, "picker": picker, "id": id, "sha256": sha256})));
+    }
+
+    /// Whether an assets.choose answer still belongs to this page and picker generation.
+    pub(crate) fn choose_request_current(&self, request: &ChooseRequest) -> bool {
+        request.node == self.node
+            && request.generation == self.chosen_generation
+            && self.pickers().iter().any(|p| p.id == request.picker)
     }
 
     /// The filter parameter's value of picker `p` now: the page's value, else what `assets.chosen` said.
@@ -719,6 +807,9 @@ impl Screen {
         let pick = plugin_layout::pick(&self.layouts, self.width, if self.height > 0. { self.height } else { 405. }).filter(|_| !self.generated);
         if pick == self.picked && !self.model.pages.is_empty() {
             return;
+        }
+        if pick != self.picked {
+            self.chosen_generation = self.chosen_generation.wrapping_add(1);
         }
         self.picked = pick;
         self.ranges.clear();
@@ -1207,6 +1298,7 @@ impl Screen {
 
     /// params.list's answer: the pages, and the values of the first.
     fn listed(&mut self, list: &Value) {
+        self.chosen_generation = self.chosen_generation.wrapping_add(1);
         self.params = editor_parameters(grid::parse(list));
         self.own = self.params.len();
         if self.shared {
@@ -1257,13 +1349,18 @@ impl Screen {
                     }
                 }
             }
-            (Request::Chosen, Ok(r)) => {
+            (Request::Chosen(request), Ok(r)) if self.chosen_request_current(&request) => {
                 let text = |c: &Value, k: &str| c[k].as_str().unwrap_or_default().to_string();
-                self.chosen = r["choices"].as_array().into_iter().flatten().map(|c| Chosen { picker: text(c, "picker"), id: text(c, "id"), name: text(c, "name"), state: text(c, "state"), filter_value: c["filterValue"].as_i64() }).collect();
+                self.chosen = r["choices"].as_array().into_iter().flatten().map(|c| Chosen { picker: text(c, "picker"), id: text(c, "id"), sha256: text(c, "sha256"), name: text(c, "name"), state: text(c, "state"), filter_value: c["filterValue"].as_i64() }).collect();
             }
             // A choice taken: what plays is asked again (a graph.changed may not come before the frame does).
-            (Request::Choose(_), Ok(_)) => self.ask_chosen(),
-            (Request::Set | Request::List | Request::Choose(_), Err(e)) if e.code != 0 => {
+            (Request::Choose(request), Ok(_)) if self.choose_request_current(&request) => self.ask_chosen(),
+            (Request::Choose(request), Err(e)) if self.choose_request_current(&request) && e.code != 0 => {
+                self.message = crate::client::refusal(&e);
+                self.show();
+                return true;
+            }
+            (Request::Set | Request::List, Err(e)) if e.code != 0 => {
                 self.message = crate::client::refusal(&e);
                 self.show();
                 return true;
@@ -1279,11 +1376,16 @@ impl Screen {
         if self.gestures.contains(&param) {
             return;
         }
-        self.values.insert(param, value);
+        let moved = self.values.insert(param, value) != Some(value);
         self.ask_text(param, value);
         // A layout's visibility rule on it: the page shows what it now says.
         if self.picked.is_some_and(|k| self.params.iter().position(|p| p.id == param).is_some_and(|i| self.layouts[k].watches(i))) {
             self.relayout();
+        }
+        // A filter value arriving from params.get is just as important as params.changed: an open picker may have been
+        // waiting for this value instead of issuing an unfiltered list.
+        if moved && self.pickers().iter().any(|k| k.filter.as_ref().is_some_and(|f| f.1 == param)) {
+            self.ask_chosen();
         }
     }
 
@@ -1315,10 +1417,6 @@ impl Screen {
                     if self.values.get(&(p as u32)) != Some(&v) {
                         self.value_arrived(p as u32, v);
                         moved = true;
-                        // A picker's filter moved: the host may have reset its choice (RFC 0052 "On a mode change").
-                        if self.pickers().iter().any(|k| k.filter.as_ref().is_some_and(|f| f.1 == p as u32)) {
-                            self.ask_chosen();
-                        }
                     }
                 }
             }
@@ -1408,6 +1506,16 @@ impl Screen {
                 _ => 0,
             });
         }
+        let accessible: slint::SharedString = if t.control == Control::Picker {
+            let state = match symbol {
+                1 => ", Changed: a different version plays",
+                2 => ", Missing: not installed; the built-in plays",
+                _ => "",
+            };
+            format!("{name}: {value}{state}").into()
+        } else {
+            "".into()
+        };
         if let Some(text) = item.filter(|_| t.control == Control::Button).and_then(|x| x.text.clone()) {
             value = text;
         }
@@ -1450,6 +1558,7 @@ impl Screen {
             linked: t.linked,
             line: t.line,
             symbol,
+            accessible,
             // A range is marked when either end differs; only a range tile shows (and resets) the high end. A host page's
             // values have no plugin default to differ from: it says which differ from their reference (#531).
             default: if is_stop || t.param >= self.own {
@@ -1523,6 +1632,11 @@ impl Screen {
 
     fn show(&mut self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        // Coalesced settle and replies can arrive while the Library picker covers this page. Do not relayout behind it:
+        // the return stop and chosen generation stay valid until the actual Params return.
+        if self.pick_return.is_some() && ui.get_screen() != crate::shell::Screen::Params as i32 {
+            return;
+        }
         self.due = false;
         // A widget compiled (or refused) since the page was laid out: drawn in its fallback's place.
         #[cfg(feature = "widgets")]
@@ -1816,9 +1930,12 @@ impl Screen {
             // An item picker opens its picker over the page (the shell shows it); nothing changes until a choice there.
             Control::Picker => {
                 if let Some(k) = self.picker_of(p.id).cloned() {
-                    let chosen = self.chosen_of(&k.id).map(|c| c.id.clone()).unwrap_or_default();
+                    let (chosen, chosen_hash) = self.chosen_of(&k.id).map(|c| (c.id.clone(), c.sha256.clone())).unwrap_or_default();
+                    let filter = k.filter.clone().map(|(field, _)| field);
                     let fits = self.filter_value(&k);
-                    self.pick = Some(crate::library::Pick { node: self.node, picker: k.id, item_type: k.item_type, label: k.label, none: k.none, max_version: k.max_version, fits, chosen });
+                    let pick = crate::library::Pick { node: self.node, picker: k.id, item_type: k.item_type, label: k.label, none: k.none, max_version: k.max_version, filter, fits, chosen, chosen_hash };
+                    self.pick_return = Some(pick.clone());
+                    self.pick = Some(pick);
                 }
             }
             Control::Switch | Control::Button => {
@@ -2479,6 +2596,11 @@ impl Screen {
     pub fn hidden(&mut self) {
         self.end_gestures();
         self.edit = Edit::None;
+        if self.pick_return.is_some() {
+            // The Library owns the cursor while picking; `shown` restores this exact stop on Back and Picked.
+            self.cursor = None;
+            self.strip = None;
+        }
         // The screen knobs go back to what they play without a page.
         self.published = Value::Null;
         self.out.push((Request::View, "controllers.view", json!({"screen": {"name": "", "params": []}})));
@@ -2520,10 +2642,30 @@ impl Screen {
     }
 
     pub fn shown(&mut self) {
+        // The grid's resize callback is `shown` too. While the Library picker is open (or another screen is up), that
+        // transient callback is not the Params return: leave both the layout and the pending return stop alone.
+        if self.ui.upgrade().is_some_and(|ui| ui.get_screen() != crate::shell::Screen::Params as i32) {
+            return;
+        }
         if !self.laid.tiles.is_empty() {
             self.publish();
         }
         self.show();
+        if let Some(returned) = self.pick_return.take() {
+            self.chosen_generation = self.chosen_generation.wrapping_add(1);
+            if returned.node == self.node {
+                if let Some(k) = self.laid.tiles.iter().position(|t| {
+                    let id = self.params[t.param].id;
+                    self.picker_of(id).is_some_and(|p| {
+                        p.id == returned.picker && p.item_type == returned.item_type && p.max_version == returned.max_version
+                    })
+                }) {
+                    self.cursor = Some(k);
+                    self.strip = None;
+                    self.show();
+                }
+            }
+        }
     }
 }
 
