@@ -152,6 +152,7 @@ fn run_sign(sign: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_model_plugin(
     session: &mut Session,
     home: &TempHome,
