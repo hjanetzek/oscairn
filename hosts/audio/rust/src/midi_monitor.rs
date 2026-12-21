@@ -55,8 +55,20 @@ pub fn describe(port: &str, bytes: &[u8]) -> Option<Event> {
     }
 }
 
-/// The C++ `snprintf` buffer holds 511 bytes plus a terminator. Keep that
-/// limit without ever splitting a Rust UTF-8 code point.
+/// `snprintf` field widths count bytes, not Unicode scalar values.
+/// The display buffer below intentionally keeps UTF-8 valid at its 511-byte limit.
+fn pad_bytes(text: &str, width: usize) -> String {
+    let padding = width.saturating_sub(text.len());
+    let mut out = String::with_capacity(text.len() + padding);
+    out.push_str(text);
+    for _ in 0..padding {
+        out.push(' ');
+    }
+    out
+}
+
+/// The C++ `snprintf` buffer holds 511 bytes plus a terminator. C++ may split
+/// a UTF-8 code point there; Rust truncates at a code-point boundary instead.
 fn display_buffer(mut text: String) -> String {
     if text.len() < 512 {
         return text;
@@ -69,10 +81,11 @@ fn display_buffer(mut text: String) -> String {
     text
 }
 
-/// Formats one event exactly as the monitor's line, for ordinary UTF-8 names.
+/// Formats one event with the C++ monitor's byte-width fields.
 pub fn line(event: &Event) -> String {
     let number = if event.number < 0 { "-".to_string() } else { event.number.to_string() };
-    display_buffer(format!("{:<28} ch {:<2} {:<13} {:<4} {}", event.port, event.channel, event.event_type, number, event.value))
+    let port = pad_bytes(&event.port, 28);
+    display_buffer(format!("{} ch {:<2} {:<13} {:<4} {}", port, event.channel, event.event_type, number, event.value))
 }
 
 #[derive(Default)]
@@ -107,8 +120,9 @@ impl Summary {
         let mut out = String::from("port                         ch type          num  count  low  high values\n");
         for ((port, channel, event_type, number), stats) in &self.rows {
             let number = if *number < 0 { "-".to_string() } else { number.to_string() };
+            let port = pad_bytes(port, 28);
             let row =
-                display_buffer(format!("{:<28} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}", port, channel, event_type, number, stats.count, stats.low, stats.high));
+                display_buffer(format!("{} {:<2} {:<13} {:<4} {:<6} {:<4} {:<4}", port, channel, event_type, number, stats.count, stats.low, stats.high));
             out.push_str(&row);
             for (shown, value) in stats.values.iter().enumerate() {
                 // `midi_monitor.cpp:79` shows 24 sorted values, then ` ...`.
@@ -225,5 +239,23 @@ mod tests {
         assert!(rows[0].starts_with('a') && rows[1].starts_with('p'), "{table}");
         assert!(table.contains(" 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 ..."), "{table}");
         assert!(!rows[1].contains(" 24"), "values after the first 24 are elided");
+    }
+    #[test]
+    fn non_ascii_port_names_use_byte_widths() {
+        let event = describe("é", &[0xB0, 1, 2]).expect("CC");
+        // C++ %-28s counts the two UTF-8 bytes in é, leaving 26 spaces.
+        let padded = format!("é{}", " ".repeat(26));
+        assert!(line(&event).starts_with(&format!("{padded} ch")));
+
+        let mut summary = Summary::default();
+        summary.add(&event);
+        let table = summary.table();
+        let row = table.lines().nth(1).expect("summary row");
+        assert!(row.starts_with(&format!("{padded} 1")), "{row}");
+
+        // 26 ASCII bytes plus é is exactly the 28-byte field width.
+        let exact = "abcdefghijklmnopqrstuvwxyzé";
+        let event = describe(exact, &[0xB0, 1, 2]).expect("CC");
+        assert!(line(&event).starts_with(&format!("{exact} ch")));
     }
 }
