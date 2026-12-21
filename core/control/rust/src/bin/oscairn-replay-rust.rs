@@ -589,6 +589,17 @@ impl Replay {
                 mark(format!("< {reply}").as_bytes());
                 self.answer(&reply);
             }
+            "measurements" => {
+                // Write the admission fixture into this run's own data folder (replay.cpp's measurements).
+                let json = rest.strip_prefix("measurements").unwrap_or("").trim_start();
+                if json.is_empty() || json.len() > 4 * 1024 * 1024 || json.contains('\0') {
+                    return Err("measurements JSON".into());
+                }
+                let data = self.fixtures.get("data").ok_or("no data folder")?;
+                std::fs::write(Path::new(data).join("measurements.json"), format!("{json}\n"))
+                    .map_err(|e| format!("measurements.json: {e}"))?;
+                mark(text);
+            }
             "env" | "unenv" => {
                 // A variable the control layer reads, set or removed (replay.cpp's env).
                 let line = String::from_utf8_lossy(&self.expand(text.get(2..).unwrap_or_default(), false)).into_owned();

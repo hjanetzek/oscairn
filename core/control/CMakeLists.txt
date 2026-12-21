@@ -223,6 +223,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/standins.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_read.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/budget.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/admission.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/json_protocol.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt"
@@ -240,8 +241,10 @@ if(OSCAIRN_POSIX_HOST)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_missing_nodes.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/dependencies_library.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/instrument_pool.txt"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/key_harmony.txt")
-    set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture> --fixture follower=$<TARGET_FILE:oscairn-follower-fixture>)
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/key_harmony.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/chain_placement_chain.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/posix/chain_placement_plugin.txt")
+    set(control_posix_fixtures --fixture sample=$<TARGET_FILE:oscairn-sample-fixture> --fixture follower=$<TARGET_FILE:oscairn-follower-fixture> --fixture worker=$<TARGET_FILE:oscairn-plugin-worker> --fixture scanner=$<TARGET_FILE:oscairn-plugin-scan>)
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         list(APPEND control_rust_transcripts ${control_posix_transcripts})
     endif()
