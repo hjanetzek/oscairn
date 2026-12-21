@@ -162,7 +162,9 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let callback = std::thread::spawn(move || {
-            let _guard = callback_monitor.enter().expect("callback entered after closing");
+            let _guard = callback_monitor
+                .enter()
+                .expect("callback entered after closing");
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -185,12 +187,24 @@ mod tests {
         };
         callback.join().unwrap();
         table.join().unwrap();
-        assert!(!early_returned, "table returned before the callback finished");
-        assert!(shown.is_ok(), "table did not return after the callback finished");
+        assert!(
+            !early_returned,
+            "table returned before the callback finished"
+        );
+        assert!(
+            shown.is_ok(),
+            "table did not return after the callback finished"
+        );
 
-        assert!(monitor.lock_state().closing, "table did not enter closing state");
+        assert!(
+            monitor.lock_state().closing,
+            "table did not enter closing state"
+        );
         monitor.received("p", &[0xB0, 1, 2]);
         let after = monitor.table();
-        assert!(!after.contains("cc"), "a post-close callback was accepted: {after}");
+        assert!(
+            !after.contains("cc"),
+            "a post-close callback was accepted: {after}"
+        );
     }
 }

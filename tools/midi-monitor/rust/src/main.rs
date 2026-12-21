@@ -297,7 +297,13 @@ mod tests {
             libc::close(read_fd);
             libc::close(write_fd);
         }
-        assert!(interrupted, "process-directed SIGINT did not wake the Enter wait");
-        assert!(super::signal::stopped(), "SIGINT did not set the shared stop flag");
+        assert!(
+            interrupted,
+            "process-directed SIGINT did not wake the Enter wait"
+        );
+        assert!(
+            super::signal::stopped(),
+            "SIGINT did not set the shared stop flag"
+        );
     }
 }
