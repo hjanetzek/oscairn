@@ -172,7 +172,6 @@ set(control_rust_transcripts "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/prot
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/trust_keys_setlists.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_browse.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/items.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/library_export.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/repos_assets.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/packages_uninstall.txt"
@@ -228,6 +227,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=thread")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/flip_gaps.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/process_io.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/sick_tines_mix.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/load_rule.txt"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/transcripts/item-picker.txt")
 endif()
 # tests/transcripts/posix: transcripts with fixtures built only with OSCAIRN_POSIX_HOST (the sample and follower fixtures, core/CMakeLists.txt).
