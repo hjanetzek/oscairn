@@ -21,16 +21,18 @@ pub(crate) fn removal_warnings(lib: &Library, assets: &Path, removed: &[LibraryI
             let Ok(bytes) = info::read_bounded(&document, info::MAX_FILE) else { continue };
             let Some(doc) = json::parse(&bytes) else { continue };
             let Some(info_doc) = doc.member("info") else { continue };
+            let (Some(Value::String(id)), Some(Value::String(name))) = (info_doc.member("id"), info_doc.member("name")) else { continue };
             let item = LibraryItem {
                 kind: kind.to_owned(),
                 path: folder.to_string_lossy().into_owned(),
-                id: match info_doc.member("id") { Some(Value::String(s)) => s.clone(), _ => String::new() },
-                name: match info_doc.member("name") { Some(Value::String(s)) => s.clone(), _ => String::new() },
+                id: id.clone(),
+                name: name.clone(),
                 ..Default::default()
             };
             saved.push(item);
         }
     }
+    saved.sort_by(|a, b| (&a.kind, &a.id, &a.path, &a.name).cmp(&(&b.kind, &b.id, &b.path, &b.name)));
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut visit = |item: &LibraryItem| {
